@@ -19,6 +19,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <vector>
 
 extern "C" __device__ float __nv_expf(float);
 extern "C" __device__ float __nv_log1pf(float);
@@ -126,21 +127,76 @@ DEVI float softplus_fast(float z) {
   return z > 8.f ? z : (z < -5.f ? __expf(z) : __logf(1.f + __expf(z)));
 }
 
+// Call-form flags of the sequence/state entry (run_seq).
+enum : int {
+  SF_INIT = 1,       // initial_states given: [num_seqs, nheads, 64, 128]
+  SF_FINAL = 2,      // final states requested, same layout
+  SF_STATE_F32 = 4,  // state tensors are fp32 (bf16 otherwise)
+  SF_BIAS_F32 = 8,   // dt_bias is fp32 (bf16 otherwise)
+  SF_CU = 16,        // cu_seqlens given (one sequence [0, T) otherwise)
+};
+
+// Host-side description of the sequence/state form; `state` selects it.
+struct SeqArgs {
+  bool state = false;
+  const int* cu = nullptr;
+  const void* init = nullptr;
+  void* fin = nullptr;
+  int nseq = 1;
+  int flags = 0;
+};
+
+// One state value of a [.., 64, 128] state tensor in either state dtype.
+__device__ __forceinline__ float state_load(const void* base, size_t i, bool f32) {
+  return f32 ? static_cast<const float*>(base)[i]
+             : __bfloat162float(static_cast<const __nv_bfloat16*>(base)[i]);
+}
+__device__ __forceinline__ void state_store(void* base, size_t i, bool f32, float v) {
+  if (f32)
+    static_cast<float*>(base)[i] = v;
+  else
+    static_cast<__nv_bfloat16*>(base)[i] = __float2bfloat16_rn(v);
+}
+// Sequence s of a packed call: its first token and length, read on the device
+// and clamped into [0, total] so an invalid offset vector stays memory-safe.
+__device__ __forceinline__ void sequence_span(const int* cu, int s, int total, int flags,
+                                              int& begin, int& length) {
+  if (flags & SF_CU) {
+    const int lo = min(max(cu[s], 0), total);
+    const int hi = min(max(cu[s + 1], lo), total);
+    begin = lo;
+    length = hi - lo;
+  } else {
+    begin = 0;
+    length = total;
+  }
+}
+
 // Rare large-magnitude fp32 replay of the chunked SSD formula for one head's
 // p-columns [p0, p0+pcnt).  Defined below (after the regx kernels); shared by
-// the NH128 (regx) and NH64 escalation paths.
+// the NH128 (regx) and NH64 escalation paths.  `init` / `fin` are this
+// (sequence, head)'s [64][128] state blocks, or null.
 __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfloat16* dt,
                                           const float* A, const __nv_bfloat16* B,
-                                          const __nv_bfloat16* C, const __nv_bfloat16* D,
-                                          const __nv_bfloat16* bias, __nv_bfloat16* y, int T,
-                                          int NH, int h, int p0, int pcnt, char* scratch);
+                                          const __nv_bfloat16* C, const __nv_bfloat16* D, float dtb,
+                                          __nv_bfloat16* y, int T, int NH, int h, int p0, int pcnt,
+                                          char* scratch, const void* init, void* fin,
+                                          bool state_f32);
 
 // HD_BLK: p-values handled per block (64 -> whole head, 32 -> half head)
-template <int HD_BLK, bool FULL_T = false, bool ONE_CHUNK = false, bool DIRECT_DECAY = false>
+// STATE: the sequence/state form.  The block walks the packed sequences of
+// cu_seqlens one after another, restarting the chunk grid at each sequence
+// start, loading that sequence's initial state into the registers and storing
+// the registers as its final state.
+template <int HD_BLK, bool FULL_T = false, bool ONE_CHUNK = false, bool DIRECT_DECAY = false,
+          bool STATE = false>
 __global__ __launch_bounds__(256, 1) void ssd_kernel(
     const bf16* __restrict__ xg, const bf16* __restrict__ dtg, const float* __restrict__ Ag,
     const bf16* __restrict__ Bg, const bf16* __restrict__ Cg, const bf16* __restrict__ Dg,
-    const bf16* __restrict__ dtbg, bf16* __restrict__ yg, int T, int NH, int nchunks) {
+    const void* __restrict__ dtbg, bf16* __restrict__ yg, int T_all, int NH, int nchunks_all,
+    const int* __restrict__ cug, const void* __restrict__ initg, void* __restrict__ fing, int nseq,
+    int flags) {
+  static_assert(!STATE || (!FULL_T && !ONE_CHUNK), "the state form uses the general chunk loop");
   constexpr int P_BLOCKS = HD_BLK / 16;
   constexpr int N_PART = 16 * P_BLOCKS;
   constexpr int NT_Y = HD_BLK / 8;
@@ -193,584 +249,629 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
   const int gq = h / (HEADS >> 3);
 
   const float A_h = Ag[h] * (L2E ? 1.4426950408889634f : 1.0f);
-  const float dtb_h = __bfloat162float(dtbg[h]);
+  const float dtb_h = (STATE && (flags & SF_BIAS_F32))
+                          ? static_cast<const float*>(dtbg)[h]
+                          : __bfloat162float(static_cast<const bf16*>(dtbg)[h]);
   const float D_h = __bfloat162float(Dg[h]);
+  const bool carry_in = STATE && (flags & SF_INIT);
+  const bool state_f32 = STATE && (flags & SF_STATE_F32);
 
-  // Large-magnitude escalation flag, mirroring the NH128 path's DT_SCAN
-  // detection: a large step amplifies operand narrowing, and a large chunk
-  // prefix swallows small later increments in the fp32 scan, so subtracted
-  // cumulative values collapse later decays to exp(0) = 1.  Either condition
-  // reroutes this block's own p-columns through precise_head at the end.
-  // The flag rides in sSc's unused upper half (prolog_sc's 128 bf16 weights
-  // fill only 64 of its 128 floats per buffer): the dynamic allocation is
-  // already at the sm_120 per-block opt-in cap, so static __shared__ would
-  // push cudaFuncSetAttribute over the limit.
-  int* sPrec = reinterpret_cast<int*>(sSc + 64);
-  if (tid == 0) *sPrec = 0;
-  __syncthreads();
-
-  constexpr size_t xstride = (size_t)HEADS * 64;
-  const bf16* xbase = xg + (size_t)h * 64 + pslot * HD_BLK;
-  bf16* ybase = yg + (size_t)h * 64 + pslot * HD_BLK;
-  const bf16* bbase = Bg + (size_t)gq * 128;
-  const bf16* cbase = Cg + (size_t)gq * 128;
-  const bf16* dtbase = dtg + h;
-
-  float Sacc[NT_S][4];
-#pragma unroll
-  for (int i = 0; i < NT_S; ++i)
-#pragma unroll
-    for (int j = 0; j < 4; ++j) Sacc[i][j] = 0.f;
-
-  // ---- pipelined prologue helpers ----
-  unsigned short dtnext_bits = 0xff80u;
-  // Padding is identified by the token-activity predicate, never inferred
-  // from the dt payload: every finite bf16 dt value is a legal input.
-  bool dtnext_active = false;
-  float dtf_reg = 0.f;
-  auto fetch_dt = [&](int cc) {
-    if (tid < 128) {
-      int t = cc * 128 + tid;
-      bool active = FULL_T ? (cc < nchunks) : (t < T);
-      dtnext_active = active;
-      if (active) {
-        const bf16* p = dtbase + (size_t)t * HEADS;
-        asm volatile("ld.global.nc.L2::128B.b16 %0, [%1];\n" : "=h"(dtnext_bits) : "l"(p));
-      } else {
-        dtnext_bits = 0xff80u;
-      }
+  for (int seq = 0; seq < (STATE ? nseq : 1); ++seq) {
+    int t_begin = 0, T = T_all, nchunks = nchunks_all;
+    if constexpr (STATE) {
+      sequence_span(cug, seq, T_all, flags, t_begin, T);
+      nchunks = (T + 127) / 128;
     }
-  };
-  auto prolog_a = [&](int buf) {  // softplus + a, from prefetched dtnext
-    if (tid < 128) {
-      float dtnext = __uint_as_float((uint32_t)dtnext_bits << 16);
-      float z = dtnext + dtb_h;
-      float dtf = dtnext_active ? softplus_fast(z) : 0.f;
-      // Atomic: up to 128 threads (and prolog_scan's lane 31) can escalate
-      // concurrently; plain stores of the same value are still a data race.
-      if (dtf > 4096.f) atomicOr(sPrec, 1);
-      dtf_reg = dtf;
-      sCum[buf * 128 + tid] = dtf * A_h;
-    }
-  };
-  auto prolog_scan = [&](int buf) {
-    if (warp == 2) {  // lightest warp in the phase where the scan runs (row block 4, 1 tile)
-      float* p = sCum + buf * 128;
-      float v[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = p[lane * 4 + i];
-      float s = (v[0] + v[1]) + (v[2] + v[3]);
-      float pre = s;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        float t2 = __shfl_up_sync(0xffffffffu, pre, o);
-        if (lane >= o) pre += t2;
-      }
-      float acc = pre - s;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        acc += v[i];
-        p[lane * 4 + i] = acc;
-      }
-      // Lane 31's final acc is the whole chunk's cumulative log-decay.
-      if (lane == 31 && fabsf(acc) > 65536.f) atomicOr(sPrec, 1);
-    }
-  };
-  auto prolog_sc = [&](int buf) {
-    const float* cm = sCum + buf * 128;
-    if (tid < 128) {
-      float ref = (tid < 64) ? cm[63] : cm[127];
-      float sw = dtf_reg * dexp<L2E>(ref - cm[tid]);
-      float sw_next = __shfl_down_sync(0xffffffffu, sw, 1);
-      if (!(lane & 1))
-        *reinterpret_cast<uint32_t*>(reinterpret_cast<bf16*>(sSc + buf * 128) + tid) =
-            pack2(sw, sw_next);
-      // Form every intra-chunk weight from its non-positive row-minus-
-      // column exponent, retaining dt without a reciprocal-decay factor.
-      sLoc[buf * 128 + tid] = dtf_reg;
-    }
-  };
+    // This (sequence, head)'s [64][128] state blocks, as element offsets.
+    const size_t state_block = ((size_t)seq * HEADS + h) * (64 * 128);
 
-  auto issue_C = [&](int cc) {  // warp-private rows -> no block barrier needed
-    int cl = cc < nchunks ? cc : nchunks - 1;
-    const bf16* cs = cbase + (size_t)(cl * 128) * 1024;
-    int rem = T - cl * 128;
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      int idx = it * 32 + lane;
-      int row = 16 * I + (idx >> 4), unit = idx & 15;
-      if constexpr (FULL_T) {
-        peer_cpa16(addrU<16>(aC, row, unit), cs + row * 1024 + unit * 8, 16);
-      } else {
-        int nb = (row < rem) ? 16 : 0;
-        int ts = (row < rem) ? row : 0;
-        peer_cpa16(addrU<16>(aC, row, unit), cs + ts * 1024 + unit * 8, nb);
-      }
-    }
-    peer_cpa_commit();
-  };
-  auto issue_B = [&](int cc) {
-    int cl = cc < nchunks ? cc : nchunks - 1;
-    const bf16* bs = bbase + (size_t)(cl * 128) * 1024;
-    int rem = T - cl * 128;
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      int idx = it * 256 + tid;
-      int row = idx >> 4, unit = idx & 15;
-      if constexpr (FULL_T) {
-        peer_cpa16(addrU<16>(aB, row, unit), bs + row * 1024 + unit * 8, 16);
-      } else {
-        int nb = (row < rem) ? 16 : 0;
-        int ts = (row < rem) ? row : 0;
-        peer_cpa16(addrU<16>(aB, row, unit), bs + ts * 1024 + unit * 8, nb);
-      }
-    }
-    peer_cpa_commit();
-  };
-  auto issue_X = [&](int cc) {
-    int cl = cc < nchunks ? cc : nchunks - 1;
-    const uint32_t aXd = (cc & 1) ? aX1 : aX0;
-    const bf16* xs = xbase + (size_t)(cl * 128) * xstride;
-    int rem = T - cl * 128;
-#pragma unroll
-    for (int it = 0; it < (16 * XU) / 32; ++it) {
-      int idx = it * 32 + lane;
-      int row = 16 * I + idx / XU;
-      int unit = idx - (idx / XU) * XU;
-      if constexpr (FULL_T) {
-        peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)row * xstride + unit * 8, 16);
-      } else {
-        int nb = (row < rem) ? 16 : 0;
-        int ts = (row < rem) ? row : 0;
-        peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)ts * xstride + unit * 8, nb);
-      }
-    }
-    peer_cpa_commit();
-  };
-  // The 16 half-head CTAs sharing a B/C group cooperatively cover one pair of
-  // contiguous 128-byte cache lines per row, avoiding duplicate requests.
-  const int cohort = (h & 7) * HDSPLIT + pslot;
-  auto l2_prefetch = [&](int cc) {
-    if (tid < 256 / (8 * HDSPLIT)) {
-      const int line = cohort * (256 / (8 * HDSPLIT)) + tid;
-      const int t = cc * 128 + (line >> 1);
-      if (t < T) {
-        const size_t off = (size_t)t * 1024 + (line & 1) * 64;
-        asm volatile("prefetch.global.L2 [%0];\n" ::"l"(bbase + off));
-        asm volatile("prefetch.global.L2 [%0];\n" ::"l"(cbase + off));
-      }
-    }
-  };
-  // The next chunk's prefix scan is published while the current chunk is
-  // still computing.  Carry the derived decay scalars in registers so their
-  // five exponentials and four shared loads are off the next chunk's critical
-  // prologue.
-  float cum63, cum127, carry_cI0, carry_u0, carry_u1;
-  float carry_ebase, dec0, dec1;
-  auto load_decay = [&](int buf) {
-    const float* p = sCum + buf * 128;
-    cum63 = p[63];
-    cum127 = p[127];
-    carry_cI0 = p[16 * I];
-    const float href = (HALF == 0) ? 0.f : cum63;
-    carry_u0 = dexp<L2E>(p[16 * I + gid] - carry_cI0);
-    carry_u1 = dexp<L2E>(p[16 * I + gid + 8] - carry_cI0);
-    carry_ebase = dexp<L2E>(carry_cI0 - href);
-    dec0 = dexp<L2E>(cum63);
-    dec1 = dexp<L2E>(cum127 - cum63);
-  };
-  issue_C(0);
-  issue_X(0);
-  issue_B(0);
-  // Warm the two chunks that steady-state c+2 prefetching cannot reach, while
-  // the initial async B/C/X copies are already in flight.
-#pragma unroll
-  for (int d = 1; d <= 2; ++d)
-    if (d < nchunks) l2_prefetch(d);
-
-  fetch_dt(0);
-  prolog_a(0);
-  __syncthreads();
-  prolog_scan(0);
-  fetch_dt(1);
-  __syncthreads();
-  prolog_sc(0);
-  __syncthreads();
-  if constexpr (!DIRECT_DECAY) load_decay(0);
-
-  const int loop_chunks = ONE_CHUNK ? 1 : nchunks;
-#pragma unroll 2
-  for (int c = 0; c < loop_chunks; ++c) {
-    const int t0 = c * 128;
-    const int pb = c & 1, qb = pb ^ 1;
-    const bool has_next = c + 1 < nchunks;
-    const float* cm = sCum + pb * 128;
-    const bf16* scv = reinterpret_cast<const bf16*>(sSc + pb * 128);
-    const float* lcv = sLoc + pb * 128;
-
-    if (has_next) prolog_a(qb);
-    if (c + 2 < nchunks) {
-      fetch_dt(c + 2);
-      l2_prefetch(c + 2);
-    }
-    // The double-buffered X copy below already runs a full chunk ahead; a
-    // separate row-wise L2 prefetch here duplicates requests in both half-head
-    // CTAs and sits only a few instructions before the actual cp.async issue.
-
-    // Long sequences benefit from recomputing these factors at use: removing
-    // the eight loop-carried scalars relieves the NH64 register-latency cliff.
-    // Shorter sequences retain the scan-shadow preload, where five extra
-    // exponentials on the chunk path cost more than the register pressure.
-    float local_c63, local_c127, cI0, u0, u1, ebase;
-    if constexpr (DIRECT_DECAY) {
-      local_c63 = cm[63];
-      local_c127 = cm[127];
-      cI0 = cm[16 * I];
-      const float href = (HALF == 0) ? 0.f : local_c63;
-      u0 = dexp<L2E>(cm[16 * I + gid] - cI0);
-      u1 = dexp<L2E>(cm[16 * I + gid + 8] - cI0);
-      ebase = dexp<L2E>(cI0 - href);
-    } else {
-      local_c63 = cum63;
-      local_c127 = cum127;
-      cI0 = carry_cI0;
-      u0 = carry_u0;
-      u1 = carry_u1;
-      ebase = carry_ebase;
-    }
-    const float ec0 = u0 * ebase, ec1 = u1 * ebase;
-
-    cpa_wait<2>();  // C(c) landed (this warp's own rows)
-    __syncwarp();   // rows this lane reads were staged by other lanes of this warp
-    uint32_t Cfrag[8][4];
-#pragma unroll
-    for (int k = 0; k < 8; ++k)
-      peer_ldm4(Cfrag[k], addrU<16>(aC, 16 * I + (lane & 15), 2 * k + (lane >> 4)));
-
-    float Yacc[NT_Y][4];
-#pragma unroll
-    for (int i = 0; i < NT_Y; ++i)
-#pragma unroll
-      for (int j = 0; j < 4; ++j) Yacc[i][j] = 0.f;
-
-    __syncwarp();  // all lanes done reading sC before this warp restages it
-    if constexpr (!ONE_CHUNK) {
-      issue_C(c + 1);  // overwrites only this warp's own C rows
-      cpa_wait<1>();   // B(c), x(c) landed; C(c+1) may remain in flight
-    } else {
-      cpa_wait<0>();  // terminal chunk: wait for B(c) and x(c), no dummy C
-    }
-    const uint32_t aX = (c & 1) ? aX1 : aX0;
-    if constexpr (!ONE_CHUNK)
-      issue_X(c + 1);  // own rows into the other buffer: a full chunk of lead
-    // Publish this warp's state tile as two bf16 planes.
-    auto put_state = [&]() {
-#pragma unroll
-      for (int nt = 0; nt < NT_S; nt += 2) {
-        int n0 = WN * N_PART + nt * 8, p0 = 16 * WP;
-        const int row = p0 + (lane & 15), unit = (n0 >> 3) + (lane >> 4);
-        uint32_t hi[4], lo[4];
-        split2(Sacc[nt][0], Sacc[nt][1], hi[0], lo[0]);
-        split2(Sacc[nt][2], Sacc[nt][3], hi[1], lo[1]);
-        split2(Sacc[nt + 1][0], Sacc[nt + 1][1], hi[2], lo[2]);
-        split2(Sacc[nt + 1][2], Sacc[nt + 1][3], hi[3], lo[3]);
-        peer_stm4(addrU<16>(aSb0, row, unit), hi[0], hi[1], hi[2], hi[3]);
-        peer_stm4(addrU<16>(aSb1, row, unit), lo[0], lo[1], lo[2], lo[3]);
-      }
-    };
-    // Carried-state output over both planes, then its row decay.  It has its
-    // own accumulator: the upper half adds it after its score tiles.
-    auto y_off = [&]() {
-      float Yo[NT_Y][4];
-#pragma unroll
-      for (int i = 0; i < NT_Y; ++i)
-#pragma unroll
-        for (int j = 0; j < 4; ++j) Yo[i][j] = 0.f;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        uint32_t sh[NT_Y / 2][4], sl[NT_Y / 2][4];
-#pragma unroll
-        for (int pp = 0; pp < NT_Y / 2; ++pp) {
-          peer_ldm4(sh[pp], addrU<16>(aSb0, 16 * pp + (lane & 15), 2 * k + (lane >> 4)));
-          peer_ldm4(sl[pp], addrU<16>(aSb1, 16 * pp + (lane & 15), 2 * k + (lane >> 4)));
-        }
-#pragma unroll
-        for (int pp = 0; pp < NT_Y / 2; ++pp) {
-          mmaf(Yo[2 * pp], Cfrag[k], sh[pp][0], sh[pp][2]);
-          mmaf(Yo[2 * pp + 1], Cfrag[k], sh[pp][1], sh[pp][3]);
-          mmaf(Yo[2 * pp], Cfrag[k], sl[pp][0], sl[pp][2]);
-          mmaf(Yo[2 * pp + 1], Cfrag[k], sl[pp][1], sl[pp][3]);
-        }
-      }
-#pragma unroll
-      for (int nt = 0; nt < NT_Y; ++nt) {
-        Yacc[nt][0] += Yo[nt][0] * ec0;
-        Yacc[nt][1] += Yo[nt][1] * ec0;
-        Yacc[nt][2] += Yo[nt][2] * ec1;
-        Yacc[nt][3] += Yo[nt][3] * ec1;
-      }
-    };
-    auto state_up = [&](int kb, float dec) {
-      uint32_t sw[4][2];
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        sw[kk][0] = *(const uint32_t*)(scv + 16 * (kb + kk) + t4 * 2);
-        sw[kk][1] = *(const uint32_t*)(scv + 16 * (kb + kk) + t4 * 2 + 8);
-      }
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        int k = kb + kk;
-        uint32_t xa[4];
-        peer_ldm4t(xa, addrU<XU>(aX, 16 * k + (lane & 15), 2 * WP + (lane >> 4)));
-        uint32_t bb[NT_S / 2][4];
-#pragma unroll
-        for (int nn = 0; nn < NT_S / 2; ++nn)
-          peer_ldm4t(bb[nn], addrU<16>(aB, 16 * k + (lane & 15),
-                                       (WN * N_PART + nn * 16) / 8 + (lane >> 4)));
-        if (kk == 0) {
-#pragma unroll
-          for (int i = 0; i < NT_S; ++i)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) Sacc[i][j] *= dec;
-        }
-        uint32_t sa = sw[kk][0];
-        uint32_t sb2 = sw[kk][1];
-        uint32_t af[4];
-        af[0] = scale2_packed(xa[0], sa);
-        af[1] = scale2_packed(xa[2], sa);
-        af[2] = scale2_packed(xa[1], sb2);
-        af[3] = scale2_packed(xa[3], sb2);
-#pragma unroll
-        for (int nn = 0; nn < NT_S / 2; ++nn) {
-          mmaf(Sacc[2 * nn], af, bb[nn][0], bb[nn][1]);
-          mmaf(Sacc[2 * nn + 1], af, bb[nn][2], bb[nn][3]);
-        }
-      }
-    };
-    auto gy = [&]() {  // G + y_diag over this warp's triangular tiles
-      auto apply_off = [&](int J, float(&ga)[2][4]) {
-        uint32_t xb[NT_Y / 2][4];
-#pragma unroll
-        for (int pp = 0; pp < NT_Y / 2; ++pp)
-          peer_ldm4t(xb[pp], addrU<XU>(aX, 16 * J + (lane & 15), 2 * pp + (lane >> 4)));
-        uint32_t mf[4];
-        const int jb = 16 * J;
-        float2 lja = *(const float2*)(lcv + jb + t4 * 2);
-        float2 ljb = *(const float2*)(lcv + jb + t4 * 2 + 8);
-        float ca = cm[16 * I + gid], cb = cm[16 * I + gid + 8];
-        float2 cja = *(const float2*)(cm + jb + t4 * 2);
-        float2 cjb = *(const float2*)(cm + jb + t4 * 2 + 8);
-        mf[0] = pack2(ga[0][0] * (lja.x * dexp<L2E>(ca - cja.x)),
-                      ga[0][1] * (lja.y * dexp<L2E>(ca - cja.y)));
-        mf[1] = pack2(ga[0][2] * (lja.x * dexp<L2E>(cb - cja.x)),
-                      ga[0][3] * (lja.y * dexp<L2E>(cb - cja.y)));
-        mf[2] = pack2(ga[1][0] * (ljb.x * dexp<L2E>(ca - cjb.x)),
-                      ga[1][1] * (ljb.y * dexp<L2E>(ca - cjb.y)));
-        mf[3] = pack2(ga[1][2] * (ljb.x * dexp<L2E>(cb - cjb.x)),
-                      ga[1][3] * (ljb.y * dexp<L2E>(cb - cjb.y)));
-#pragma unroll
-        for (int pp = 0; pp < NT_Y / 2; ++pp) {
-          mmaf(Yacc[2 * pp], mf, xb[pp][0], xb[pp][1]);
-          mmaf(Yacc[2 * pp + 1], mf, xb[pp][2], xb[pp][3]);
-        }
-      };
-
-      auto apply_diag = [&](int J, float(&ga)[2][4]) {
-        uint32_t xb[NT_Y / 2][4];
-#pragma unroll
-        for (int pp = 0; pp < NT_Y / 2; ++pp)
-          peer_ldm4t(xb[pp], addrU<XU>(aX, 16 * J + (lane & 15), 2 * pp + (lane >> 4)));
-        const int jb = 16 * J;
-        float2 lja = *(const float2*)(lcv + jb + t4 * 2);
-        float2 ljb = *(const float2*)(lcv + jb + t4 * 2 + 8);
-        int ja = t4 * 2, jbb = ja + 8;
-        uint32_t mf[4];
-        float ca = cm[16 * I + gid], cb = cm[16 * I + gid + 8];
-        float2 cja = *(const float2*)(cm + jb + t4 * 2);
-        float2 cjb = *(const float2*)(cm + jb + t4 * 2 + 8);
-        mf[0] = pack2((ja <= gid) ? ga[0][0] * (lja.x * dexp<L2E>(ca - cja.x)) : 0.f,
-                      (ja + 1 <= gid) ? ga[0][1] * (lja.y * dexp<L2E>(ca - cja.y)) : 0.f);
-        mf[1] = pack2((ja <= gid + 8) ? ga[0][2] * (lja.x * dexp<L2E>(cb - cja.x)) : 0.f,
-                      (ja + 1 <= gid + 8) ? ga[0][3] * (lja.y * dexp<L2E>(cb - cja.y)) : 0.f);
-        mf[2] = pack2((jbb <= gid) ? ga[1][0] * (ljb.x * dexp<L2E>(ca - cjb.x)) : 0.f,
-                      (jbb + 1 <= gid) ? ga[1][1] * (ljb.y * dexp<L2E>(ca - cjb.y)) : 0.f);
-        mf[3] = pack2((jbb <= gid + 8) ? ga[1][2] * (ljb.x * dexp<L2E>(cb - cjb.x)) : 0.f,
-                      (jbb + 1 <= gid + 8) ? ga[1][3] * (ljb.y * dexp<L2E>(cb - cjb.y)) : 0.f);
-#pragma unroll
-        for (int pp = 0; pp < NT_Y / 2; ++pp) {
-          mmaf(Yacc[2 * pp], mf, xb[pp][0], xb[pp][1]);
-          mmaf(Yacc[2 * pp + 1], mf, xb[pp][2], xb[pp][3]);
-        }
-      };
-
-      auto gram_pair = [&](int J, float(&ga)[2][2][4]) {
-        uint32_t ba[4], bb[4], na[4], nb[4];
-        uint32_t bA0, bPX, bB0, bQX;
-        addrUB_split<16>(aB, 16 * J, lane, bA0, bPX);
-        addrUB_split<16>(aB, 16 * (J + 1), lane, bB0, bQX);
-        peer_ldm4(ba, bA0 + bPX);
-        peer_ldm4(bb, bB0 + bQX);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-          if (k < 7) {
-            peer_ldm4(na, bA0 + ((((uint32_t)k + 1) << 5) ^ bPX));
-            peer_ldm4(nb, bB0 + ((((uint32_t)k + 1) << 5) ^ bQX));
-          }
-          mmaf(ga[0][0], Cfrag[k], ba[0], ba[1]);
-          mmaf(ga[0][1], Cfrag[k], ba[2], ba[3]);
-          mmaf(ga[1][0], Cfrag[k], bb[0], bb[1]);
-          mmaf(ga[1][1], Cfrag[k], bb[2], bb[3]);
-          if (k < 7)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-              ba[q] = na[q];
-              bb[q] = nb[q];
-            }
-        }
-      };
-
-      auto gram_one = [&](int J, float(&ga)[2][4]) {
-        uint32_t bb[4], bn[4];
-        uint32_t bA0, bPX;
-        addrUB_split<16>(aB, 16 * J, lane, bA0, bPX);
-        peer_ldm4(bb, bA0 + bPX);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-          if (k < 7) peer_ldm4(bn, bA0 + ((((uint32_t)k + 1) << 5) ^ bPX));
-          mmaf(ga[0], Cfrag[k], bb[0], bb[1]);
-          mmaf(ga[1], Cfrag[k], bb[2], bb[3]);
-          if (k < 7)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) bb[q] = bn[q];
-        }
-      };
-
-      const int J0 = HALF * 4;
-      int J = J0;
-#pragma unroll
-      for (; J + 1 < I; J += 2) {
-        float ga[2][2][4] = {};
-        gram_pair(J, ga);
-        apply_off(J, ga[0]);
-        apply_off(J + 1, ga[1]);
-      }
-      if (J < I) {
-        float ga[2][2][4] = {};
-        gram_pair(J, ga);
-        apply_off(J, ga[0]);
-        apply_diag(I, ga[1]);
-      } else {
-        float ga[2][4] = {};
-        gram_one(I, ga);
-        apply_diag(I, ga);
-      }
-    };
-
-    // ---- phase 1: the lower half reads the chunk-start state while the
-    // upper half computes its score tiles, which do not depend on the state.
-    if (c > 0) put_state();
-    __syncthreads();  // chunk-start state planes visible + cp.async B/x visible
-    if (has_next) prolog_scan(qb);
-    if (HALF == 0) {
-      if (c > 0) y_off();
-    } else {
-      gy();
-    }
-    if constexpr (DIRECT_DECAY)
-      state_up(0, dexp<L2E>(local_c63));
-    else
-      state_up(0, dec0);
-    __syncthreads();  // every reader of the chunk-start planes is done
-
-    // ---- phase 2: the same planes now carry the state after row 63 ----
-    put_state();
-    // Warps 4/5 are lower-half warps that do not consume the next scan; they
-    // read neither the new planes nor the scan, so they need not wait.
-    if (warp == 4 || warp == 5)
-      asm volatile("bar.arrive 1, 256;" ::: "memory");
-    else
-      asm volatile("bar.sync 1, 256;" ::: "memory");
-    if (has_next) prolog_sc(qb);
-    if (HALF == 0)
-      gy();
-    else
-      y_off();
-    if constexpr (!ONE_CHUNK) {
-      if constexpr (DIRECT_DECAY)
-        state_up(4, dexp<L2E>(local_c127 - local_c63));
-      else
-        state_up(4, dec1);
-    }
-
-    // ---------------- epilogue ----------------
+    // Large-magnitude escalation flag, mirroring the NH128 path's DT_SCAN
+    // detection: a large step amplifies operand narrowing, and a large chunk
+    // prefix swallows small later increments in the fp32 scan, so subtracted
+    // cumulative values collapse later decays to exp(0) = 1.  Either condition
+    // reroutes this block's own p-columns through precise_head at the end.
+    // The flag rides in sSc's unused upper half (prolog_sc's 128 bf16 weights
+    // fill only 64 of its 128 floats per buffer): the dynamic allocation is
+    // already at the sm_120 per-block opt-in cap, so static __shared__ would
+    // push cudaFuncSetAttribute over the limit.
+    int* sPrec = reinterpret_cast<int*>(sSc + 64);
+    if (tid == 0) *sPrec = 0;
     __syncthreads();
-    if constexpr (!ONE_CHUNK) issue_B(c + 1);  // B buffer free from here
-    uint32_t out[NT_Y / 2][4];
+
+    constexpr size_t xstride = (size_t)HEADS * 64;
+    const bf16* xbase = xg + (size_t)t_begin * xstride + (size_t)h * 64 + pslot * HD_BLK;
+    bf16* ybase = yg + (size_t)t_begin * xstride + (size_t)h * 64 + pslot * HD_BLK;
+    const bf16* bbase = Bg + (size_t)t_begin * 1024 + (size_t)gq * 128;
+    const bf16* cbase = Cg + (size_t)t_begin * 1024 + (size_t)gq * 128;
+    const bf16* dtbase = dtg + (size_t)t_begin * HEADS + h;
+
+    // Register tile nt holds state[p][n] for p = 16*WP + gid (+8 for the upper
+    // pair) and n = WN*N_PART + 8*nt + 2*t4 (+1).
+    float Sacc[NT_S][4];
+    auto state_index = [&](int nt, int j) {
+      const int pcol = pslot * HD_BLK + 16 * WP + gid + 8 * (j >> 1);
+      const int n = WN * N_PART + 8 * nt + 2 * t4 + (j & 1);
+      return state_block + (size_t)pcol * 128 + n;
+    };
 #pragma unroll
-    for (int nt = 0; nt < NT_Y; nt += 2) {
-      int row0 = 16 * I + gid, row1 = row0 + 8;
+    for (int i = 0; i < NT_S; ++i)
 #pragma unroll
-      for (int q = 0; q < 2; ++q) {
-        uint32_t xv0, xv1;
-        asm volatile("ld.shared.b32 %0, [%1];\n"
-                     : "=r"(xv0)
-                     : "r"(addrU<XU>(aX, row0, nt + q) + t4 * 4));
-        asm volatile("ld.shared.b32 %0, [%1];\n"
-                     : "=r"(xv1)
-                     : "r"(addrU<XU>(aX, row1, nt + q) + t4 * 4));
-        float2 f0 = __bfloat1622float2(punned<__nv_bfloat162>(xv0));
-        float2 f1 = __bfloat1622float2(punned<__nv_bfloat162>(xv1));
-        out[nt / 2][2 * q] = pack2(Yacc[nt + q][0] + D_h * f0.x, Yacc[nt + q][1] + D_h * f0.y);
-        out[nt / 2][2 * q + 1] = pack2(Yacc[nt + q][2] + D_h * f1.x, Yacc[nt + q][3] + D_h * f1.y);
+      for (int j = 0; j < 4; ++j)
+        Sacc[i][j] = carry_in ? state_load(initg, state_index(i, j), state_f32) : 0.f;
+    // An empty sequence keeps its initial state and writes no output.
+    if (T > 0) {
+      // ---- pipelined prologue helpers ----
+      unsigned short dtnext_bits = 0xff80u;
+      // Padding is identified by the token-activity predicate, never inferred
+      // from the dt payload: every finite bf16 dt value is a legal input.
+      bool dtnext_active = false;
+      float dtf_reg = 0.f;
+      auto fetch_dt = [&](int cc) {
+        if (tid < 128) {
+          int t = cc * 128 + tid;
+          bool active = FULL_T ? (cc < nchunks) : (t < T);
+          dtnext_active = active;
+          if (active) {
+            const bf16* p = dtbase + (size_t)t * HEADS;
+            asm volatile("ld.global.nc.L2::128B.b16 %0, [%1];\n" : "=h"(dtnext_bits) : "l"(p));
+          } else {
+            dtnext_bits = 0xff80u;
+          }
+        }
+      };
+      auto prolog_a = [&](int buf) {  // softplus + a, from prefetched dtnext
+        if (tid < 128) {
+          float dtnext = __uint_as_float((uint32_t)dtnext_bits << 16);
+          float z = dtnext + dtb_h;
+          float dtf = dtnext_active ? softplus_fast(z) : 0.f;
+          // Atomic: up to 128 threads (and prolog_scan's lane 31) can escalate
+          // concurrently; plain stores of the same value are still a data race.
+          if (dtf > 4096.f) atomicOr(sPrec, 1);
+          dtf_reg = dtf;
+          sCum[buf * 128 + tid] = dtf * A_h;
+        }
+      };
+      auto prolog_scan = [&](int buf) {
+        if (warp == 2) {  // lightest warp in the phase where the scan runs (row block 4, 1 tile)
+          float* p = sCum + buf * 128;
+          float v[4];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) v[i] = p[lane * 4 + i];
+          float s = (v[0] + v[1]) + (v[2] + v[3]);
+          float pre = s;
+#pragma unroll
+          for (int o = 1; o < 32; o <<= 1) {
+            float t2 = __shfl_up_sync(0xffffffffu, pre, o);
+            if (lane >= o) pre += t2;
+          }
+          float acc = pre - s;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            acc += v[i];
+            p[lane * 4 + i] = acc;
+          }
+          // Lane 31's final acc is the whole chunk's cumulative log-decay.
+          if (lane == 31 && fabsf(acc) > 65536.f) atomicOr(sPrec, 1);
+        }
+      };
+      auto prolog_sc = [&](int buf) {
+        const float* cm = sCum + buf * 128;
+        if (tid < 128) {
+          float ref = (tid < 64) ? cm[63] : cm[127];
+          float sw = dtf_reg * dexp<L2E>(ref - cm[tid]);
+          float sw_next = __shfl_down_sync(0xffffffffu, sw, 1);
+          if (!(lane & 1))
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<bf16*>(sSc + buf * 128) + tid) =
+                pack2(sw, sw_next);
+          // Form every intra-chunk weight from its non-positive row-minus-
+          // column exponent, retaining dt without a reciprocal-decay factor.
+          sLoc[buf * 128 + tid] = dtf_reg;
+        }
+      };
+
+      auto issue_C = [&](int cc) {  // warp-private rows -> no block barrier needed
+        int cl = cc < nchunks ? cc : nchunks - 1;
+        const bf16* cs = cbase + (size_t)(cl * 128) * 1024;
+        int rem = T - cl * 128;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+          int idx = it * 32 + lane;
+          int row = 16 * I + (idx >> 4), unit = idx & 15;
+          if constexpr (FULL_T) {
+            peer_cpa16(addrU<16>(aC, row, unit), cs + row * 1024 + unit * 8, 16);
+          } else {
+            int nb = (row < rem) ? 16 : 0;
+            int ts = (row < rem) ? row : 0;
+            peer_cpa16(addrU<16>(aC, row, unit), cs + ts * 1024 + unit * 8, nb);
+          }
+        }
+        peer_cpa_commit();
+      };
+      auto issue_B = [&](int cc) {
+        int cl = cc < nchunks ? cc : nchunks - 1;
+        const bf16* bs = bbase + (size_t)(cl * 128) * 1024;
+        int rem = T - cl * 128;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+          int idx = it * 256 + tid;
+          int row = idx >> 4, unit = idx & 15;
+          if constexpr (FULL_T) {
+            peer_cpa16(addrU<16>(aB, row, unit), bs + row * 1024 + unit * 8, 16);
+          } else {
+            int nb = (row < rem) ? 16 : 0;
+            int ts = (row < rem) ? row : 0;
+            peer_cpa16(addrU<16>(aB, row, unit), bs + ts * 1024 + unit * 8, nb);
+          }
+        }
+        peer_cpa_commit();
+      };
+      auto issue_X = [&](int cc) {
+        int cl = cc < nchunks ? cc : nchunks - 1;
+        const uint32_t aXd = (cc & 1) ? aX1 : aX0;
+        const bf16* xs = xbase + (size_t)(cl * 128) * xstride;
+        int rem = T - cl * 128;
+#pragma unroll
+        for (int it = 0; it < (16 * XU) / 32; ++it) {
+          int idx = it * 32 + lane;
+          int row = 16 * I + idx / XU;
+          int unit = idx - (idx / XU) * XU;
+          if constexpr (FULL_T) {
+            peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)row * xstride + unit * 8, 16);
+          } else {
+            int nb = (row < rem) ? 16 : 0;
+            int ts = (row < rem) ? row : 0;
+            peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)ts * xstride + unit * 8, nb);
+          }
+        }
+        peer_cpa_commit();
+      };
+      // The 16 half-head CTAs sharing a B/C group cooperatively cover one pair of
+      // contiguous 128-byte cache lines per row, avoiding duplicate requests.
+      const int cohort = (h & 7) * HDSPLIT + pslot;
+      auto l2_prefetch = [&](int cc) {
+        if (tid < 256 / (8 * HDSPLIT)) {
+          const int line = cohort * (256 / (8 * HDSPLIT)) + tid;
+          const int t = cc * 128 + (line >> 1);
+          if (t < T) {
+            const size_t off = (size_t)t * 1024 + (line & 1) * 64;
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(bbase + off));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(cbase + off));
+          }
+        }
+      };
+      // The next chunk's prefix scan is published while the current chunk is
+      // still computing.  Carry the derived decay scalars in registers so their
+      // five exponentials and four shared loads are off the next chunk's critical
+      // prologue.
+      float cum63, cum127, carry_cI0, carry_u0, carry_u1;
+      float carry_ebase, dec0, dec1;
+      auto load_decay = [&](int buf) {
+        const float* p = sCum + buf * 128;
+        cum63 = p[63];
+        cum127 = p[127];
+        carry_cI0 = p[16 * I];
+        const float href = (HALF == 0) ? 0.f : cum63;
+        carry_u0 = dexp<L2E>(p[16 * I + gid] - carry_cI0);
+        carry_u1 = dexp<L2E>(p[16 * I + gid + 8] - carry_cI0);
+        carry_ebase = dexp<L2E>(carry_cI0 - href);
+        dec0 = dexp<L2E>(cum63);
+        dec1 = dexp<L2E>(cum127 - cum63);
+      };
+      issue_C(0);
+      issue_X(0);
+      issue_B(0);
+      // Warm the two chunks that steady-state c+2 prefetching cannot reach, while
+      // the initial async B/C/X copies are already in flight.
+#pragma unroll
+      for (int d = 1; d <= 2; ++d)
+        if (d < nchunks) l2_prefetch(d);
+
+      fetch_dt(0);
+      prolog_a(0);
+      __syncthreads();
+      prolog_scan(0);
+      fetch_dt(1);
+      __syncthreads();
+      prolog_sc(0);
+      __syncthreads();
+      if constexpr (!DIRECT_DECAY) load_decay(0);
+
+      const int loop_chunks = ONE_CHUNK ? 1 : nchunks;
+#pragma unroll 2
+      for (int c = 0; c < loop_chunks; ++c) {
+        const int t0 = c * 128;
+        const int pb = c & 1, qb = pb ^ 1;
+        const bool has_next = c + 1 < nchunks;
+        const float* cm = sCum + pb * 128;
+        const bf16* scv = reinterpret_cast<const bf16*>(sSc + pb * 128);
+        const float* lcv = sLoc + pb * 128;
+
+        if (has_next) prolog_a(qb);
+        if (c + 2 < nchunks) {
+          fetch_dt(c + 2);
+          l2_prefetch(c + 2);
+        }
+        // The double-buffered X copy below already runs a full chunk ahead; a
+        // separate row-wise L2 prefetch here duplicates requests in both half-head
+        // CTAs and sits only a few instructions before the actual cp.async issue.
+
+        // Long sequences benefit from recomputing these factors at use: removing
+        // the eight loop-carried scalars relieves the NH64 register-latency cliff.
+        // Shorter sequences retain the scan-shadow preload, where five extra
+        // exponentials on the chunk path cost more than the register pressure.
+        float local_c63, local_c127, cI0, u0, u1, ebase;
+        if constexpr (DIRECT_DECAY) {
+          local_c63 = cm[63];
+          local_c127 = cm[127];
+          cI0 = cm[16 * I];
+          const float href = (HALF == 0) ? 0.f : local_c63;
+          u0 = dexp<L2E>(cm[16 * I + gid] - cI0);
+          u1 = dexp<L2E>(cm[16 * I + gid + 8] - cI0);
+          ebase = dexp<L2E>(cI0 - href);
+        } else {
+          local_c63 = cum63;
+          local_c127 = cum127;
+          cI0 = carry_cI0;
+          u0 = carry_u0;
+          u1 = carry_u1;
+          ebase = carry_ebase;
+        }
+        const float ec0 = u0 * ebase, ec1 = u1 * ebase;
+
+        cpa_wait<2>();  // C(c) landed (this warp's own rows)
+        __syncwarp();   // rows this lane reads were staged by other lanes of this warp
+        uint32_t Cfrag[8][4];
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+          peer_ldm4(Cfrag[k], addrU<16>(aC, 16 * I + (lane & 15), 2 * k + (lane >> 4)));
+
+        float Yacc[NT_Y][4];
+#pragma unroll
+        for (int i = 0; i < NT_Y; ++i)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) Yacc[i][j] = 0.f;
+
+        __syncwarp();  // all lanes done reading sC before this warp restages it
+        if constexpr (!ONE_CHUNK) {
+          issue_C(c + 1);  // overwrites only this warp's own C rows
+          cpa_wait<1>();   // B(c), x(c) landed; C(c+1) may remain in flight
+        } else {
+          cpa_wait<0>();  // terminal chunk: wait for B(c) and x(c), no dummy C
+        }
+        const uint32_t aX = (c & 1) ? aX1 : aX0;
+        if constexpr (!ONE_CHUNK)
+          issue_X(c + 1);  // own rows into the other buffer: a full chunk of lead
+        // Publish this warp's state tile as two bf16 planes.
+        auto put_state = [&]() {
+#pragma unroll
+          for (int nt = 0; nt < NT_S; nt += 2) {
+            int n0 = WN * N_PART + nt * 8, p0 = 16 * WP;
+            const int row = p0 + (lane & 15), unit = (n0 >> 3) + (lane >> 4);
+            uint32_t hi[4], lo[4];
+            split2(Sacc[nt][0], Sacc[nt][1], hi[0], lo[0]);
+            split2(Sacc[nt][2], Sacc[nt][3], hi[1], lo[1]);
+            split2(Sacc[nt + 1][0], Sacc[nt + 1][1], hi[2], lo[2]);
+            split2(Sacc[nt + 1][2], Sacc[nt + 1][3], hi[3], lo[3]);
+            peer_stm4(addrU<16>(aSb0, row, unit), hi[0], hi[1], hi[2], hi[3]);
+            peer_stm4(addrU<16>(aSb1, row, unit), lo[0], lo[1], lo[2], lo[3]);
+          }
+        };
+        // Carried-state output over both planes, then its row decay.  It has its
+        // own accumulator: the upper half adds it after its score tiles.
+        auto y_off = [&]() {
+          float Yo[NT_Y][4];
+#pragma unroll
+          for (int i = 0; i < NT_Y; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) Yo[i][j] = 0.f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            uint32_t sh[NT_Y / 2][4], sl[NT_Y / 2][4];
+#pragma unroll
+            for (int pp = 0; pp < NT_Y / 2; ++pp) {
+              peer_ldm4(sh[pp], addrU<16>(aSb0, 16 * pp + (lane & 15), 2 * k + (lane >> 4)));
+              peer_ldm4(sl[pp], addrU<16>(aSb1, 16 * pp + (lane & 15), 2 * k + (lane >> 4)));
+            }
+#pragma unroll
+            for (int pp = 0; pp < NT_Y / 2; ++pp) {
+              mmaf(Yo[2 * pp], Cfrag[k], sh[pp][0], sh[pp][2]);
+              mmaf(Yo[2 * pp + 1], Cfrag[k], sh[pp][1], sh[pp][3]);
+              mmaf(Yo[2 * pp], Cfrag[k], sl[pp][0], sl[pp][2]);
+              mmaf(Yo[2 * pp + 1], Cfrag[k], sl[pp][1], sl[pp][3]);
+            }
+          }
+#pragma unroll
+          for (int nt = 0; nt < NT_Y; ++nt) {
+            Yacc[nt][0] += Yo[nt][0] * ec0;
+            Yacc[nt][1] += Yo[nt][1] * ec0;
+            Yacc[nt][2] += Yo[nt][2] * ec1;
+            Yacc[nt][3] += Yo[nt][3] * ec1;
+          }
+        };
+        auto state_up = [&](int kb, float dec) {
+          uint32_t sw[4][2];
+#pragma unroll
+          for (int kk = 0; kk < 4; ++kk) {
+            sw[kk][0] = *(const uint32_t*)(scv + 16 * (kb + kk) + t4 * 2);
+            sw[kk][1] = *(const uint32_t*)(scv + 16 * (kb + kk) + t4 * 2 + 8);
+          }
+#pragma unroll
+          for (int kk = 0; kk < 4; ++kk) {
+            int k = kb + kk;
+            uint32_t xa[4];
+            peer_ldm4t(xa, addrU<XU>(aX, 16 * k + (lane & 15), 2 * WP + (lane >> 4)));
+            uint32_t bb[NT_S / 2][4];
+#pragma unroll
+            for (int nn = 0; nn < NT_S / 2; ++nn)
+              peer_ldm4t(bb[nn], addrU<16>(aB, 16 * k + (lane & 15),
+                                           (WN * N_PART + nn * 16) / 8 + (lane >> 4)));
+            if (kk == 0) {
+#pragma unroll
+              for (int i = 0; i < NT_S; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) Sacc[i][j] *= dec;
+            }
+            uint32_t sa = sw[kk][0];
+            uint32_t sb2 = sw[kk][1];
+            uint32_t af[4];
+            af[0] = scale2_packed(xa[0], sa);
+            af[1] = scale2_packed(xa[2], sa);
+            af[2] = scale2_packed(xa[1], sb2);
+            af[3] = scale2_packed(xa[3], sb2);
+#pragma unroll
+            for (int nn = 0; nn < NT_S / 2; ++nn) {
+              mmaf(Sacc[2 * nn], af, bb[nn][0], bb[nn][1]);
+              mmaf(Sacc[2 * nn + 1], af, bb[nn][2], bb[nn][3]);
+            }
+          }
+        };
+        auto gy = [&]() {  // G + y_diag over this warp's triangular tiles
+          auto apply_off = [&](int J, float(&ga)[2][4]) {
+            uint32_t xb[NT_Y / 2][4];
+#pragma unroll
+            for (int pp = 0; pp < NT_Y / 2; ++pp)
+              peer_ldm4t(xb[pp], addrU<XU>(aX, 16 * J + (lane & 15), 2 * pp + (lane >> 4)));
+            uint32_t mf[4];
+            const int jb = 16 * J;
+            float2 lja = *(const float2*)(lcv + jb + t4 * 2);
+            float2 ljb = *(const float2*)(lcv + jb + t4 * 2 + 8);
+            float ca = cm[16 * I + gid], cb = cm[16 * I + gid + 8];
+            float2 cja = *(const float2*)(cm + jb + t4 * 2);
+            float2 cjb = *(const float2*)(cm + jb + t4 * 2 + 8);
+            mf[0] = pack2(ga[0][0] * (lja.x * dexp<L2E>(ca - cja.x)),
+                          ga[0][1] * (lja.y * dexp<L2E>(ca - cja.y)));
+            mf[1] = pack2(ga[0][2] * (lja.x * dexp<L2E>(cb - cja.x)),
+                          ga[0][3] * (lja.y * dexp<L2E>(cb - cja.y)));
+            mf[2] = pack2(ga[1][0] * (ljb.x * dexp<L2E>(ca - cjb.x)),
+                          ga[1][1] * (ljb.y * dexp<L2E>(ca - cjb.y)));
+            mf[3] = pack2(ga[1][2] * (ljb.x * dexp<L2E>(cb - cjb.x)),
+                          ga[1][3] * (ljb.y * dexp<L2E>(cb - cjb.y)));
+#pragma unroll
+            for (int pp = 0; pp < NT_Y / 2; ++pp) {
+              mmaf(Yacc[2 * pp], mf, xb[pp][0], xb[pp][1]);
+              mmaf(Yacc[2 * pp + 1], mf, xb[pp][2], xb[pp][3]);
+            }
+          };
+
+          auto apply_diag = [&](int J, float(&ga)[2][4]) {
+            uint32_t xb[NT_Y / 2][4];
+#pragma unroll
+            for (int pp = 0; pp < NT_Y / 2; ++pp)
+              peer_ldm4t(xb[pp], addrU<XU>(aX, 16 * J + (lane & 15), 2 * pp + (lane >> 4)));
+            const int jb = 16 * J;
+            float2 lja = *(const float2*)(lcv + jb + t4 * 2);
+            float2 ljb = *(const float2*)(lcv + jb + t4 * 2 + 8);
+            int ja = t4 * 2, jbb = ja + 8;
+            uint32_t mf[4];
+            float ca = cm[16 * I + gid], cb = cm[16 * I + gid + 8];
+            float2 cja = *(const float2*)(cm + jb + t4 * 2);
+            float2 cjb = *(const float2*)(cm + jb + t4 * 2 + 8);
+            mf[0] = pack2((ja <= gid) ? ga[0][0] * (lja.x * dexp<L2E>(ca - cja.x)) : 0.f,
+                          (ja + 1 <= gid) ? ga[0][1] * (lja.y * dexp<L2E>(ca - cja.y)) : 0.f);
+            mf[1] = pack2((ja <= gid + 8) ? ga[0][2] * (lja.x * dexp<L2E>(cb - cja.x)) : 0.f,
+                          (ja + 1 <= gid + 8) ? ga[0][3] * (lja.y * dexp<L2E>(cb - cja.y)) : 0.f);
+            mf[2] = pack2((jbb <= gid) ? ga[1][0] * (ljb.x * dexp<L2E>(ca - cjb.x)) : 0.f,
+                          (jbb + 1 <= gid) ? ga[1][1] * (ljb.y * dexp<L2E>(ca - cjb.y)) : 0.f);
+            mf[3] = pack2((jbb <= gid + 8) ? ga[1][2] * (ljb.x * dexp<L2E>(cb - cjb.x)) : 0.f,
+                          (jbb + 1 <= gid + 8) ? ga[1][3] * (ljb.y * dexp<L2E>(cb - cjb.y)) : 0.f);
+#pragma unroll
+            for (int pp = 0; pp < NT_Y / 2; ++pp) {
+              mmaf(Yacc[2 * pp], mf, xb[pp][0], xb[pp][1]);
+              mmaf(Yacc[2 * pp + 1], mf, xb[pp][2], xb[pp][3]);
+            }
+          };
+
+          auto gram_pair = [&](int J, float(&ga)[2][2][4]) {
+            uint32_t ba[4], bb[4], na[4], nb[4];
+            uint32_t bA0, bPX, bB0, bQX;
+            addrUB_split<16>(aB, 16 * J, lane, bA0, bPX);
+            addrUB_split<16>(aB, 16 * (J + 1), lane, bB0, bQX);
+            peer_ldm4(ba, bA0 + bPX);
+            peer_ldm4(bb, bB0 + bQX);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              if (k < 7) {
+                peer_ldm4(na, bA0 + ((((uint32_t)k + 1) << 5) ^ bPX));
+                peer_ldm4(nb, bB0 + ((((uint32_t)k + 1) << 5) ^ bQX));
+              }
+              mmaf(ga[0][0], Cfrag[k], ba[0], ba[1]);
+              mmaf(ga[0][1], Cfrag[k], ba[2], ba[3]);
+              mmaf(ga[1][0], Cfrag[k], bb[0], bb[1]);
+              mmaf(ga[1][1], Cfrag[k], bb[2], bb[3]);
+              if (k < 7)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                  ba[q] = na[q];
+                  bb[q] = nb[q];
+                }
+            }
+          };
+
+          auto gram_one = [&](int J, float(&ga)[2][4]) {
+            uint32_t bb[4], bn[4];
+            uint32_t bA0, bPX;
+            addrUB_split<16>(aB, 16 * J, lane, bA0, bPX);
+            peer_ldm4(bb, bA0 + bPX);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              if (k < 7) peer_ldm4(bn, bA0 + ((((uint32_t)k + 1) << 5) ^ bPX));
+              mmaf(ga[0], Cfrag[k], bb[0], bb[1]);
+              mmaf(ga[1], Cfrag[k], bb[2], bb[3]);
+              if (k < 7)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) bb[q] = bn[q];
+            }
+          };
+
+          const int J0 = HALF * 4;
+          int J = J0;
+#pragma unroll
+          for (; J + 1 < I; J += 2) {
+            float ga[2][2][4] = {};
+            gram_pair(J, ga);
+            apply_off(J, ga[0]);
+            apply_off(J + 1, ga[1]);
+          }
+          if (J < I) {
+            float ga[2][2][4] = {};
+            gram_pair(J, ga);
+            apply_off(J, ga[0]);
+            apply_diag(I, ga[1]);
+          } else {
+            float ga[2][4] = {};
+            gram_one(I, ga);
+            apply_diag(I, ga);
+          }
+        };
+
+        // ---- phase 1: the lower half reads the chunk-start state while the
+        // upper half computes its score tiles, which do not depend on the state.
+        if (c > 0 || carry_in) put_state();
+        __syncthreads();  // chunk-start state planes visible + cp.async B/x visible
+        if (has_next) prolog_scan(qb);
+        if (HALF == 0) {
+          if (c > 0 || carry_in) y_off();
+        } else {
+          gy();
+        }
+        if constexpr (DIRECT_DECAY)
+          state_up(0, dexp<L2E>(local_c63));
+        else
+          state_up(0, dec0);
+        __syncthreads();  // every reader of the chunk-start planes is done
+
+        // ---- phase 2: the same planes now carry the state after row 63 ----
+        put_state();
+        // Warps 4/5 are lower-half warps that do not consume the next scan; they
+        // read neither the new planes nor the scan, so they need not wait.
+        if (warp == 4 || warp == 5)
+          asm volatile("bar.arrive 1, 256;" ::: "memory");
+        else
+          asm volatile("bar.sync 1, 256;" ::: "memory");
+        if (has_next) prolog_sc(qb);
+        if (HALF == 0)
+          gy();
+        else
+          y_off();
+        if constexpr (!ONE_CHUNK) {
+          if constexpr (DIRECT_DECAY)
+            state_up(4, dexp<L2E>(local_c127 - local_c63));
+          else
+            state_up(4, dec1);
+        }
+
+        // ---------------- epilogue ----------------
+        __syncthreads();
+        if constexpr (!ONE_CHUNK) issue_B(c + 1);  // B buffer free from here
+        uint32_t out[NT_Y / 2][4];
+#pragma unroll
+        for (int nt = 0; nt < NT_Y; nt += 2) {
+          int row0 = 16 * I + gid, row1 = row0 + 8;
+#pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            uint32_t xv0, xv1;
+            asm volatile("ld.shared.b32 %0, [%1];\n"
+                         : "=r"(xv0)
+                         : "r"(addrU<XU>(aX, row0, nt + q) + t4 * 4));
+            asm volatile("ld.shared.b32 %0, [%1];\n"
+                         : "=r"(xv1)
+                         : "r"(addrU<XU>(aX, row1, nt + q) + t4 * 4));
+            float2 f0 = __bfloat1622float2(punned<__nv_bfloat162>(xv0));
+            float2 f1 = __bfloat1622float2(punned<__nv_bfloat162>(xv1));
+            out[nt / 2][2 * q] = pack2(Yacc[nt + q][0] + D_h * f0.x, Yacc[nt + q][1] + D_h * f0.y);
+            out[nt / 2][2 * q + 1] =
+                pack2(Yacc[nt + q][2] + D_h * f1.x, Yacc[nt + q][3] + D_h * f1.y);
+          }
+        }
+        __syncwarp();  // every lane has read its x values: the rows can be overwritten
+#pragma unroll
+        for (int nt = 0; nt < NT_Y; nt += 2) {
+          uint32_t o = addrU<XU>(aX, 16 * I + (lane & 15), nt + (lane >> 4));
+          peer_stm4(o, out[nt / 2][0], out[nt / 2][1], out[nt / 2][2], out[nt / 2][3]);
+        }
+        {
+          __syncwarp();  // all lanes finished staging this warp's output rows
+          const int unit = lane & 3;
+          const int row0 = 16 * I + (lane >> 2), row1 = row0 + 8;
+          const int ot0 = t0 + row0, ot1 = t0 + row1;
+          uint4 v0, v1;
+          bool out0, out1;
+          if constexpr (FULL_T) {
+            out0 = out1 = true;
+          } else {
+            out0 = ot0 < T;
+            out1 = ot1 < T;
+          }
+          if (out0)
+            asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(v0.x), "=r"(v0.y), "=r"(v0.z), "=r"(v0.w)
+                         : "r"(addrU<XU>(aX, row0, unit)));
+          if (out1)
+            asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(v1.x), "=r"(v1.y), "=r"(v1.z), "=r"(v1.w)
+                         : "r"(addrU<XU>(aX, row1, unit)));
+          if (out0) *(uint4*)(ybase + (size_t)ot0 * xstride + unit * 8) = v0;
+          if (out1) *(uint4*)(ybase + (size_t)ot1 * xstride + unit * 8) = v1;
+        }
+        if constexpr (!DIRECT_DECAY)
+          if (!ONE_CHUNK && has_next) load_decay(qb);
       }
-    }
-    __syncwarp();  // every lane has read its x values: the rows can be overwritten
-#pragma unroll
-    for (int nt = 0; nt < NT_Y; nt += 2) {
-      uint32_t o = addrU<XU>(aX, 16 * I + (lane & 15), nt + (lane >> 4));
-      peer_stm4(o, out[nt / 2][0], out[nt / 2][1], out[nt / 2][2], out[nt / 2][3]);
-    }
-    {
-      __syncwarp();  // all lanes finished staging this warp's output rows
-      const int unit = lane & 3;
-      const int row0 = 16 * I + (lane >> 2), row1 = row0 + 8;
-      const int ot0 = t0 + row0, ot1 = t0 + row1;
-      uint4 v0, v1;
-      bool out0, out1;
-      if constexpr (FULL_T) {
-        out0 = out1 = true;
-      } else {
-        out0 = ot0 < T;
-        out1 = ot1 < T;
+      // Rare large-magnitude replay, the same escalation the NH128 path takes
+      // through regx's DT_SCAN flag: rewrite this block's own p-columns with the
+      // fp32 chunk formula.  Both half-head CTAs trip on the same dt stream, so
+      // the whole head is rewritten consistently, each block within its own
+      // disjoint columns (no cross-CTA write ordering is needed).
+      // Drain this thread's outstanding cp.async groups first: the final
+      // iteration's dummy C/X/B copies may still be in flight, and __syncthreads
+      // alone does not order cp.async completion against the replay's reuse of
+      // the same shared memory.
+      cpa_wait<0>();
+      __syncthreads();
+      if (*sPrec) {
+        const size_t tok = (size_t)t_begin;
+        precise_head(xg + tok * xstride, dtg + tok * HEADS, Ag, Bg + tok * 1024, Cg + tok * 1024,
+                     Dg, dtb_h, yg + tok * xstride, T, NH, h, pslot * HD_BLK, HD_BLK, smem,
+                     carry_in ? static_cast<const char*>(initg) +
+                                    state_block * (state_f32 ? sizeof(float) : sizeof(bf16))
+                              : nullptr,
+                     (STATE && (flags & SF_FINAL))
+                         ? static_cast<char*>(fing) +
+                               state_block * (state_f32 ? sizeof(float) : sizeof(bf16))
+                         : nullptr,
+                     state_f32);
+        continue;  // the replay stored this sequence's final state itself
       }
-      if (out0)
-        asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n"
-                     : "=r"(v0.x), "=r"(v0.y), "=r"(v0.z), "=r"(v0.w)
-                     : "r"(addrU<XU>(aX, row0, unit)));
-      if (out1)
-        asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n"
-                     : "=r"(v1.x), "=r"(v1.y), "=r"(v1.z), "=r"(v1.w)
-                     : "r"(addrU<XU>(aX, row1, unit)));
-      if (out0) *(uint4*)(ybase + (size_t)ot0 * xstride + unit * 8) = v0;
-      if (out1) *(uint4*)(ybase + (size_t)ot1 * xstride + unit * 8) = v1;
+    }  // T > 0
+    if constexpr (STATE) {
+      if (flags & SF_FINAL) {
+#pragma unroll
+        for (int i = 0; i < NT_S; ++i)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) state_store(fing, state_index(i, j), state_f32, Sacc[i][j]);
+      }
+      __syncthreads();  // sequences are independent; keep the block in step
     }
-    if constexpr (!DIRECT_DECAY)
-      if (!ONE_CHUNK && has_next) load_decay(qb);
-  }
-  // Rare large-magnitude replay, the same escalation the NH128 path takes
-  // through regx's DT_SCAN flag: rewrite this block's own p-columns with the
-  // fp32 chunk formula.  Both half-head CTAs trip on the same dt stream, so
-  // the whole head is rewritten consistently, each block within its own
-  // disjoint columns (no cross-CTA write ordering is needed).
-  // Drain this thread's outstanding cp.async groups first: the final
-  // iteration's dummy C/X/B copies may still be in flight, and __syncthreads
-  // alone does not order cp.async completion against the replay's reuse of
-  // the same shared memory.
-  cpa_wait<0>();
-  __syncthreads();
-  if (*sPrec) {
-    precise_head(xg, dtg, Ag, Bg, Cg, Dg, dtbg, yg, T, NH, h, pslot * HD_BLK, HD_BLK, smem);
-  }
+  }  // sequences
 }
 
 // Atomic: the Python wrapper does not serialize calls, so two host threads
@@ -779,7 +880,8 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
 static std::atomic<int> g_init{0};
 
 void RunPeer(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
-             ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias, ffi::TensorView y) {
+             ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias, ffi::TensorView y,
+             const SeqArgs& sa) {
   const int T = (int)x.shape()[0];
   const int NH = (int)x.shape()[1];
   const int nchunks = (T + 127) / 128;
@@ -792,7 +894,7 @@ void RunPeer(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::Tens
   const bf16* Bp = (const bf16*)Bmat.data_ptr();
   const bf16* Cp = (const bf16*)Cmat.data_ptr();
   const bf16* Dp = (const bf16*)D.data_ptr();
-  const bf16* dbp = (const bf16*)dt_bias.data_ptr();
+  const void* dbp = dt_bias.data_ptr();
   bf16* yp = (bf16*)y.data_ptr();
   auto& initialized = g_init;
   const bool needs_setup = !initialized.load();
@@ -811,22 +913,40 @@ void RunPeer(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::Tens
           ssd_kernel<32, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SH));
       TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
           ssd_kernel<32, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SH));
+      TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(ssd_kernel<32, false, false, false, true>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    SH));
+      TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(ssd_kernel<32, false, false, true, true>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    SH));
     }
-    if (T <= 128)
-      ssd_kernel<32, false, true>
-          <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks);
+    if (sa.state) {
+      // The sequence lengths live on the device, so the variant is chosen
+      // from the packed length: long calls recompute decays at use.
+      if (T >= 12288)
+        ssd_kernel<32, false, false, true, true>
+            <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, sa.cu,
+                                          sa.init, sa.fin, sa.nseq, sa.flags);
+      else
+        ssd_kernel<32, false, false, false, true>
+            <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, sa.cu,
+                                          sa.init, sa.fin, sa.nseq, sa.flags);
+    } else if (T <= 128)
+      ssd_kernel<32, false, true><<<NH * 2, 256, SH, stream>>>(
+          xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, nullptr, nullptr, nullptr, 1, 0);
     else if (T >= 12288) {
       if ((T & 127) == 0)
-        ssd_kernel<32, true, false, true>
-            <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks);
+        ssd_kernel<32, true, false, true><<<NH * 2, 256, SH, stream>>>(
+            xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, nullptr, nullptr, nullptr, 1, 0);
       else
-        ssd_kernel<32, false, false, true>
-            <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks);
+        ssd_kernel<32, false, false, true><<<NH * 2, 256, SH, stream>>>(
+            xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, nullptr, nullptr, nullptr, 1, 0);
     } else if ((T & 127) == 0)
-      ssd_kernel<32, true>
-          <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks);
+      ssd_kernel<32, true><<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH,
+                                                        nchunks, nullptr, nullptr, nullptr, 1, 0);
     else
-      ssd_kernel<32><<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks);
+      ssd_kernel<32><<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks,
+                                                  nullptr, nullptr, nullptr, 1, 0);
   }
   TVM_FFI_CHECK_CUDA_ERROR(cudaGetLastError());
   // While Run is still unbound, a failed submission can be retried on another device.
@@ -1225,13 +1345,16 @@ __device__ __forceinline__ void gram_tail_load(__nv_bfloat16* bCur, __nv_bfloat1
   __syncthreads();
 }
 
-// One producer CTA per group.  It walks 64-row windows of B/C (two windows per
-// 128-token chunk on the NH64 path, one per chunk on the NH128 path) and emits
-// the ten causal tiles of each window.
+// One producer CTA per group.  It walks the 64-row windows of one sequence of
+// B/C and emits the ten causal tiles of each window.  `tok0` is the
+// sequence's first token in the packed stream (gB / gC already point at it)
+// and `wbase` the number of windows published for earlier sequences: ring
+// slots, watermarks and the publication counter run on the launch-wide
+// window index wbase + c, which the consumers derive the same way.
 template <int NWP, bool SPLIT_DIAG>
 __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUtensorMap* tmaC,
                                               const __nv_bfloat16* gB, const __nv_bfloat16* gC,
-                                              int g, int nwin, int T) {
+                                              int g, int nwin, int T, int tok0, int wbase) {
   extern __shared__ __align__(128) char smem_raw[];
   __nv_bfloat16* sP = (__nv_bfloat16*)smem_raw;  // [2][2][QT][LDN]
   uint64_t* bar = (uint64_t*)(sP + 4 * QT * LDN);
@@ -1254,12 +1377,12 @@ __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUt
   // and is staged by the guarded cp.async path below instead.
   if (tid == 0 && nfull > 0) {
     tma_expect(&bar[0], TBYTES);
-    tma_load_2d(sP, tmaB, &bar[0], bc_col, 0);
-    tma_load_2d(sP + QT * LDN, tmaC, &bar[0], bc_col, 0);
+    tma_load_2d(sP, tmaB, &bar[0], bc_col, tok0);
+    tma_load_2d(sP + QT * LDN, tmaC, &bar[0], bc_col, tok0);
     if (nfull > 1) {
       tma_expect(&bar[1], TBYTES);
-      tma_load_2d(sP + 2 * QT * LDN, tmaB, &bar[1], bc_col, QT);
-      tma_load_2d(sP + 3 * QT * LDN, tmaC, &bar[1], bc_col, QT);
+      tma_load_2d(sP + 2 * QT * LDN, tmaB, &bar[1], bc_col, tok0 + QT);
+      tma_load_2d(sP + 3 * QT * LDN, tmaC, &bar[1], bc_col, tok0 + QT);
     }
   }
 
@@ -1271,8 +1394,8 @@ __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUt
       tma_wait(&bar[b], (c >> 1) & 1);
     else
       gram_tail_load(bCur, cCur, gB, gC, g, c * QT, T);
-    if (c >= GWIN) {  // do not lap the slowest head CTA of this group
-      unsigned long long need = (unsigned long long)(c - GWIN + 9);
+    if (wbase + c >= GWIN) {  // do not lap the slowest head CTA of this group
+      unsigned long long need = (unsigned long long)(wbase + c - GWIN + 9);
       if (warp == 0 && lane < 16) {
         while (gld_acquire(g_gprog + g * 16 + lane) < need) {
         }
@@ -1320,7 +1443,8 @@ __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUt
       const float4 hi = make_float4(accS[1][0], accS[1][1], accS[1][2], accS[1][3]);
       float* gout =
           g_gram +
-          ((((size_t)g * GTILES + (size_t)tw) * GWIN + (size_t)(c & (GWIN - 1))) * GTILE_BF);
+          ((((size_t)g * GTILES + (size_t)tw) * GWIN + (size_t)((wbase + c) & (GWIN - 1))) *
+           GTILE_BF);
       // The first two diagonal tiles are consumed as independent low/high
       // halves. Store all tiles as two dense half tiles so each 16B lane
       // transaction coalesces, whether the reader needs one half or both.
@@ -1329,17 +1453,20 @@ __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUt
     }
     __threadfence();
     __syncthreads();
-    if (tid == 0) gst_release(g_gflag + g * 32, (unsigned int)(c + 1));
+    if (tid == 0) gst_release(g_gflag + g * 32, (unsigned int)(wbase + c + 1));
     if (tid == 0 && c + 2 < nfull) {
       tma_expect(&bar[b], TBYTES);
-      tma_load_2d(sP + 2 * b * QT * LDN, tmaB, &bar[b], bc_col, (c + 2) * QT);
-      tma_load_2d(sP + (2 * b + 1) * QT * LDN, tmaC, &bar[b], bc_col, (c + 2) * QT);
+      tma_load_2d(sP + 2 * b * QT * LDN, tmaB, &bar[b], bc_col, tok0 + (c + 2) * QT);
+      tma_load_2d(sP + (2 * b + 1) * QT * LDN, tmaC, &bar[b], bc_col, tok0 + (c + 2) * QT);
     }
   }
+}
 
-  // Retire this group's ring after its consumers finish reading it.  The
-  // terminal grid rendezvous below keeps all CTAs resident until every group
-  // has returned the protocol to the zero state required by the next launch.
+// Retire this group's ring after its consumers finish reading it.  The
+// terminal grid rendezvous keeps all CTAs resident until every group has
+// returned the protocol to the zero state required by the next launch.
+__device__ __forceinline__ void gram_retire(int g) {
+  const int tid = threadIdx.x;
   if (tid == 0) {
     while (gld_acquire(g_gdone + g) < 16u) __nanosleep(128);
     g_gdone[g] = 0u;
@@ -1358,9 +1485,10 @@ __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUt
 // dominate the absolute error bound.
 __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfloat16* dt,
                                           const float* A, const __nv_bfloat16* B,
-                                          const __nv_bfloat16* C, const __nv_bfloat16* D,
-                                          const __nv_bfloat16* bias, __nv_bfloat16* y, int T,
-                                          int NH, int h, int p0, int pcnt, char* scratch) {
+                                          const __nv_bfloat16* C, const __nv_bfloat16* D, float dtb,
+                                          __nv_bfloat16* y, int T, int NH, int h, int p0, int pcnt,
+                                          char* scratch, const void* init, void* fin,
+                                          bool state_f32) {
   // At pcnt=64: 99,328 bytes, within the PT=64 consumer's existing
   // 99,352-byte allocation.  At the NH64 kernels' pcnt=32: 82,944 bytes,
   // within their 101,376-byte allocation.
@@ -1369,9 +1497,10 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
   float* steps = score + 128 * 128;
   float* prefix = steps + 128;
   const int tid = threadIdx.x, g = h / (NH / 8);
-  const float ah = A[h], db = __bfloat162float(bias[h]);
+  const float ah = A[h], db = dtb;
   const float dh = __bfloat162float(D[h]);
-  for (int q = tid; q < pcnt * 128; q += blockDim.x) state[q] = 0.f;
+  for (int q = tid; q < pcnt * 128; q += blockDim.x)
+    state[q] = init ? state_load(init, (size_t)p0 * 128 + q, state_f32) : 0.f;
   __syncthreads();
   for (int start = 0; start < T; start += 128) {
     int count = min(128, T - start);
@@ -1473,31 +1602,35 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
     }
     __syncthreads();
   }
+  if (fin) {
+    for (int q = tid; q < pcnt * 128; q += blockDim.x)
+      state_store(fin, (size_t)p0 * 128 + q, state_f32, state[q]);
+    __syncthreads();
+  }
 }
 
 namespace regx {
 
-template <int PT, bool FULL_T = false, int CHUNK_UNROLL = 1, bool TRACK_PROGRESS = true,
-          bool SPEC = false>
-__global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
-    const __nv_bfloat16* __restrict__ gx, const __nv_bfloat16* __restrict__ gdt,
-    const float* __restrict__ gA, const __nv_bfloat16* __restrict__ gB,
-    const __nv_bfloat16* __restrict__ gC, const __nv_bfloat16* __restrict__ gD,
-    const __nv_bfloat16* __restrict__ gdtb, __nv_bfloat16* __restrict__ gy, int T, int NH,
-    int nchunks, const __grid_constant__ CUtensorMap tmaB,
-    const __grid_constant__ CUtensorMap tmaC) {
-  static_assert(PT == 64 && !SPEC, "only the NH128 whole-head launch is maintained");
-  constexpr int HEADS = (PT == 64) ? 128 : 64;  // PT=64 -> NH128, PT=32 -> NH64
+// One sequence of the NH128 consumer: everything a head CTA does between the
+// sequence's first window and the store of its final state.  The plain form
+// inlines it once.  The sequence form calls it out of line, once per
+// sequence: with the window loop nested inside a sequence loop the compiler
+// keeps the outer loop's values live across it, and this kernel has no
+// register to spare (it uses all 128 its 512-thread block allows).
+template <int PT, bool FULL_T, int CHUNK_UNROLL, bool TRACK_PROGRESS, bool SPEC, bool STATE>
+__device__ __forceinline__ void consume_sequence(
+    const __nv_bfloat16* __restrict__ gx_all, const __nv_bfloat16* __restrict__ gdt_all,
+    const float* __restrict__ gA, const __nv_bfloat16* __restrict__ gB_all,
+    const __nv_bfloat16* __restrict__ gC_all, const __nv_bfloat16* __restrict__ gD,
+    const void* __restrict__ gdtb, __nv_bfloat16* __restrict__ gy_all, int NH,
+    const CUtensorMap* tmaBp, const CUtensorMap* tmaCp, const void* __restrict__ initg,
+    void* __restrict__ fing, int flags, int seq, int tok0, int T, int nchunks, int wbase) {
+  constexpr int HEADS = (PT == 64) ? 128 : 64;
   constexpr int HEADS_PER_GROUP = HEADS / NGR;
   constexpr int NSPL = HDP / PT;
-
-  // Cooperative residency keeps every producer live while consumers poll.
-  // The preceding launch's producers left each per-group protocol zeroed, so
-  // no launch-start whole-grid reset or barrier is required.
-  if (blockIdx.x >= (unsigned)(NH * NSPL)) {
-    gram_producer<4 * (PT / 16), PT == 64>(&tmaB, &tmaC, gB, gC, (int)blockIdx.x - NH * NSPL,
-                                           nchunks, T);
-  } else {
+  const CUtensorMap& tmaB = *tmaBp;
+  const CUtensorMap& tmaC = *tmaCp;
+  {
     constexpr int LDX = PT + 8;
     constexpr int NCOL = PT / 16;  // 16-wide p column blocks
     constexpr int NW = 4 * NCOL;   // warps: one per (row block, p block)
@@ -1582,36 +1715,84 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
     // native exp2 path without repeating an e-to-2 base conversion.
     const float Ah = gA[h] * 1.4426950408889634f;
     const float Dh = __bfloat162float(gD[h]);
-    const float dtb = __bfloat162float(gdtb[h]);
+    const float dtb = (STATE && (flags & SF_BIAS_F32))
+                          ? static_cast<const float*>(gdtb)[h]
+                          : __bfloat162float(static_cast<const __nv_bfloat16*>(gdtb)[h]);
+    const bool carry_in = STATE && (flags & SF_INIT);
+    const bool state_f32 = STATE && (flags & SF_STATE_F32);
+    // Register tile n holds state[p][k] for p = 16*pm + lane/4 (+8 for the
+    // upper pair) and k = 32*nn + 8*n + 2*(lane%4) (+1).
+    auto state_index = [&](int seq, int n, int j) {
+      const int pcol = 16 * pm + (lane >> 2) + 8 * (j >> 1);
+      const int k = 8 * NSN * nn + 8 * n + 2 * (lane & 3) + (j & 1);
+      return (((size_t)seq * HEADS + h) * HDP + pcol) * DSN + k;
+    };
+    const __nv_bfloat16* gx = gx_all + (size_t)tok0 * (HEADS * HDP);
+    const __nv_bfloat16* gdt = gdt_all + (size_t)tok0 * HEADS;
+    const __nv_bfloat16* gB = gB_all + (size_t)tok0 * (NGR * DSN);
+    const __nv_bfloat16* gC = gC_all + (size_t)tok0 * (NGR * DSN);
+    __nv_bfloat16* gy = gy_all + (size_t)tok0 * (HEADS * HDP);
+    float accSt[SPEC ? 2 : 1][NSN][4];
+#pragma unroll
+    for (int n = 0; n < NSN; ++n)
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+        accSt[0][n][r] = carry_in ? state_load(initg, state_index(seq, n, r), state_f32) : 0.f;
+    bool precise_done = false;
+    // An empty sequence keeps its initial state and writes no output.
+    if (T > 0) {
+      if (tid == 0) {
+        prefetch_tma(&tmaB);
+        prefetch_tma(&tmaC);
+        tma_barrier_init(sTmaBar);
+        // Every warp arrives, not just the score producers: with the group Gram
+        // lifted out, all sixteen warps read the C tile and the state image for
+        // exactly as long, so the four non-score warps are no longer guaranteed
+        // to be past that phase when the tile is recycled below.
+        if constexpr (FULL_T) barrier_init(sPhaseBar, NW);
+      }
+      __syncthreads();
+      if (carry_in) {
+        // The first window reads the initial state like any carried state:
+        // rounded plane in sSt, residual plane in the tile that is spare in
+        // window 0.  The loop's first barrier orders these stores.
+#pragma unroll
+        for (int n = 0; n < NSN; n += 2) {
+          const int nc = 8 * NSN * nn + 8 * n;
+          const int off = (16 * pm + (lane & 15)) * LDN + nc + 8 * (lane >> 4);
+          uint32_t hi[4], lo[4];
+          split2f(accSt[0][n][0], accSt[0][n][1], hi[0], lo[0]);
+          split2f(accSt[0][n][2], accSt[0][n][3], hi[1], lo[1]);
+          split2f(accSt[0][n + 1][0], accSt[0][n + 1][1], hi[2], lo[2]);
+          split2f(accSt[0][n + 1][2], accSt[0][n + 1][3], hi[3], lo[3]);
+          asm volatile(
+              "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+              "[%0], {%1,%2,%3,%4};\n" ::"r"(sptr(sSt + off)),
+              "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]));
+          asm volatile(
+              "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+              "[%0], {%1,%2,%3,%4};\n" ::"r"(sptr(sTile + 2 * QT * LDN + off)),
+              "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]));
+        }
+      } else {
+        for (int i = tid; i < PT * LDN / 2; i += NTHR) ((uint32_t*)sSt)[i] = 0u;
+      }
 
-    if (tid == 0) {
-      prefetch_tma(&tmaB);
-      prefetch_tma(&tmaC);
-      tma_barrier_init(sTmaBar);
-      // Every warp arrives, not just the score producers: with the group Gram
-      // lifted out, all sixteen warps read the C tile and the state image for
-      // exactly as long, so the four non-score warps are no longer guaranteed
-      // to be past that phase when the tile is recycled below.
-      if constexpr (FULL_T) barrier_init(sPhaseBar, NW);
-    }
-    __syncthreads();
-    for (int i = tid; i < PT * LDN / 2; i += NTHR) ((uint32_t*)sSt)[i] = 0u;
+      constexpr int XRC = PT / 8;            // 16B units per x row
+      constexpr int XCH = QT * XRC;          // total 16B units per chunk
+      constexpr int BCQ = (QT * 16) / NTHR;  // 16B units of B (and C) per thread
 
-    constexpr int XRC = PT / 8;            // 16B units per x row
-    constexpr int XCH = QT * XRC;          // total 16B units per chunk
-    constexpr int BCQ = (QT * 16) / NTHR;  // 16B units of B (and C) per thread
+      const __nv_bfloat16* gBg = gB + (size_t)g * DSN;
+      const __nv_bfloat16* gCg = gC + (size_t)g * DSN;
+      const __nv_bfloat16* gxh = gx + (size_t)h * HDP + p0;
+      __nv_bfloat16* gyh = gy + (size_t)h * HDP + p0;
 
-    const __nv_bfloat16* gBg = gB + (size_t)g * DSN;
-    const __nv_bfloat16* gCg = gC + (size_t)g * DSN;
-    const __nv_bfloat16* gxh = gx + (size_t)h * HDP + p0;
-    __nv_bfloat16* gyh = gy + (size_t)h * HDP + p0;
-
-    constexpr int XROW = HEADS * HDP;
-    const bool xact = tid < XCH;
-    const int xr_ = xact ? tid / XRC : 0;
-    const int xcc_ = xact ? tid - xr_ * XRC : 0;
-    const int xso_ = xr_ * LDX + xcc_ * 8;
-    int4 rX;
+      constexpr int XROW = HEADS * HDP;
+      const bool xact = tid < XCH;
+      const int xr_ = xact ? tid / XRC : 0;
+      const int xcc_ = xact ? tid - xr_ * XRC : 0;
+      const int xso_ = xr_ * LDX + xcc_ * 8;
+      int4 rX;
 
 #define ISSUE_ONE(c, dst, src)                                     \
   {                                                                \
@@ -1685,227 +1866,219 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
     reinterpret_cast<__nv_bfloat16*>(pb + 3 * QT)[i] = __float2bfloat16_rn(d * exp2f(tt - cc0)); \
   }
 
-    unsigned short dv;
-    // Highest published window of this group that this thread has observed.
-    unsigned int gready = 0;
-    LOAD_DT(0, dv)
-    if constexpr (FULL_T) {
-      if (tid == 0) {
-        tma_expect(sTmaBar, 2 * QT * LDN * (int)sizeof(__nv_bfloat16));
-        tma_load_2d(sTile, &tmaB, sTmaBar, bc_col, 0);
-        tma_load_2d(sTile + QT * LDN, &tmaC, sTmaBar, bc_col, 0);
-      }
-    } else {
-      if (T >= QT) {
+      unsigned short dv;
+      // Highest published window of this group that this thread has observed.
+      unsigned int gready = 0;
+      LOAD_DT(0, dv)
+      if constexpr (FULL_T) {
         if (tid == 0) {
           tma_expect(sTmaBar, 2 * QT * LDN * (int)sizeof(__nv_bfloat16));
-          tma_load_2d(sTile, &tmaB, sTmaBar, bc_col, 0);
-          tma_load_2d(sTile + QT * LDN, &tmaC, sTmaBar, bc_col, 0);
+          tma_load_2d(sTile, &tmaB, sTmaBar, bc_col, tok0);
+          tma_load_2d(sTile + QT * LDN, &tmaC, sTmaBar, bc_col, tok0);
         }
       } else {
-        ISSUE_ONE(0, sTile + bc_shift, gBg)
-        ISSUE_ONE(0, sTile + QT * LDN + bc_shift, gCg)
-        cpa_commit();
-      }
-    }
-    DT_SCAN(0, 0, dv)
-    LOAD_X(0)
-
-    float accSt[SPEC ? 2 : 1][NSN][4];
-#pragma unroll
-    for (int m = 0; m < (SPEC ? 2 : 1); ++m)
-#pragma unroll
-      for (int n = 0; n < NSN; ++n)
-#pragma unroll
-        for (int r = 0; r < 4; ++r) accSt[m][n][r] = 0.f;
-
-    // Aligned in-scope launches do not wrap the 256-window ring.  Keeping each
-    // (group,tile) stream contiguous lets the consumer advance one pointer and
-    // gives L2 a sequential 512-byte window-to-window access pattern.
-    bool precise_output = false;
-    float peak_x = 0.f, peak_y = 0.f, peak_row_sum = 0.f;
-    const float* gpWalk = nullptr;
-    const float* gpWalk1 = nullptr;
-    if constexpr (!TRACK_PROGRESS && FULL_T) {
-      if (hasG) {
-        gpWalk = g_gram + (((size_t)g * GTILES + (size_t)gti) * GWIN * GTILE_BF);
-        if (NW == 8) gpWalk1 = g_gram + (((size_t)g * GTILES + (size_t)gti1) * GWIN * GTILE_BF);
-      }
-    }
-
-    struct GramFrag {
-      float4 lo, hi;
-    };
-    GramFrag gfrag, gfrag1;
-    float4 ghalf;
-    auto load_half = [&](const float* p) {
-      uint4 bits;
-      if constexpr (FULL_T && PT == 64)
-        gld_cg128_l2(bits, p);
-      else
-        gld_cg128(bits, p);
-      return punned<float4>(bits);
-    };
-    auto load_gram = [&](int gc) {
-      if (hasG) {
-        unsigned int want = (unsigned int)(gc + 1);
-        while (gready < want) gready = gld_acquire(g_gflag + g * 32);
-        const float* gp;
-        if constexpr (TRACK_PROGRESS || !FULL_T) {
-          gp = g_gram +
-               ((((size_t)g * GTILES + (size_t)gti) * GWIN + (size_t)(gc & (GWIN - 1))) * GTILE_BF);
+        if (T >= QT) {
+          if (tid == 0) {
+            tma_expect(sTmaBar, 2 * QT * LDN * (int)sizeof(__nv_bfloat16));
+            tma_load_2d(sTile, &tmaB, sTmaBar, bc_col, tok0);
+            tma_load_2d(sTile + QT * LDN, &tmaC, sTmaBar, bc_col, tok0);
+          }
         } else {
-          gp = gpWalk;
-          gpWalk += GTILE_BF;
+          ISSUE_ONE(0, sTile + bc_shift, gBg)
+          ISSUE_ONE(0, sTile + QT * LDN + bc_shift, gCg)
+          cpa_commit();
         }
-        if (gFull) {
-          gfrag.lo = load_half(gp + lane * 4);
-          gfrag.hi = load_half(gp + 128 + lane * 4);
-        } else {
-          ghalf = load_half(gp + ((gk == 3) ? 128 : 0) + lane * 4);
+      }
+      DT_SCAN(0, 0, dv)
+      LOAD_X(0)
+
+      // Aligned in-scope launches do not wrap the 256-window ring.  Keeping each
+      // (group,tile) stream contiguous lets the consumer advance one pointer and
+      // gives L2 a sequential 512-byte window-to-window access pattern.
+      bool precise_output = false;
+      float peak_x = 0.f, peak_y = 0.f, peak_row_sum = 0.f;
+      const float* gpWalk = nullptr;
+      const float* gpWalk1 = nullptr;
+      if constexpr (!TRACK_PROGRESS && FULL_T) {
+        if (hasG) {
+          gpWalk = g_gram + (((size_t)g * GTILES + (size_t)gti) * GWIN * GTILE_BF);
+          if (NW == 8) gpWalk1 = g_gram + (((size_t)g * GTILES + (size_t)gti1) * GWIN * GTILE_BF);
         }
-        if constexpr (NW == 8) {
-          if (gn > 1) {
-            const float* gq;
-            if constexpr (TRACK_PROGRESS || !FULL_T) {
-              gq = g_gram +
-                   ((((size_t)g * GTILES + (size_t)gti1) * GWIN + (size_t)(gc & (GWIN - 1))) *
-                    GTILE_BF);
-            } else {
-              gq = gpWalk1;
-              gpWalk1 += GTILE_BF;
+      }
+
+      struct GramFrag {
+        float4 lo, hi;
+      };
+      GramFrag gfrag, gfrag1;
+      float4 ghalf;
+      auto load_half = [&](const float* p) {
+        uint4 bits;
+        if constexpr (FULL_T && PT == 64)
+          gld_cg128_l2(bits, p);
+        else
+          gld_cg128(bits, p);
+        return punned<float4>(bits);
+      };
+      auto load_gram = [&](int gc) {
+        if (hasG) {
+          unsigned int want = (unsigned int)(gc + 1);
+          while (gready < want) gready = gld_acquire(g_gflag + g * 32);
+          const float* gp;
+          if constexpr (TRACK_PROGRESS || !FULL_T) {
+            gp = g_gram + ((((size_t)g * GTILES + (size_t)gti) * GWIN + (size_t)(gc & (GWIN - 1))) *
+                           GTILE_BF);
+          } else {
+            gp = gpWalk;
+            gpWalk += GTILE_BF;
+          }
+          if (gFull) {
+            gfrag.lo = load_half(gp + lane * 4);
+            gfrag.hi = load_half(gp + 128 + lane * 4);
+          } else {
+            ghalf = load_half(gp + ((gk == 3) ? 128 : 0) + lane * 4);
+          }
+          if constexpr (NW == 8) {
+            if (gn > 1) {
+              const float* gq;
+              if constexpr (TRACK_PROGRESS || !FULL_T) {
+                gq = g_gram +
+                     ((((size_t)g * GTILES + (size_t)gti1) * GWIN + (size_t)(gc & (GWIN - 1))) *
+                      GTILE_BF);
+              } else {
+                gq = gpWalk1;
+                gpWalk1 += GTILE_BF;
+              }
+              gfrag1.lo = load_half(gq + lane * 4);
+              gfrag1.hi = load_half(gq + 128 + lane * 4);
             }
-            gfrag1.lo = load_half(gq + lane * 4);
-            gfrag1.hi = load_half(gq + 128 + lane * 4);
           }
         }
-      }
-    };
+      };
 
-    load_gram(0);
+      load_gram(wbase);
 
 #pragma unroll CHUNK_UNROLL
-    for (int c = 0; c < nchunks; ++c) {
-      // X is independent of the B/C TMA completion.  Publish the register tile
-      // and issue the next global load before waiting so their traffic overlaps
-      // any residual TMA latency; the score-publication barrier below still
-      // makes sX visible before y_diag/state consumers.
-      STORE_X()
-      if constexpr (PT == 64) peak_x = fmaxf(peak_x, peak8(rX));
-      // Pick up this chunk's raw score tile as early as possible: the producer
-      // is several chunks ahead, so the spin is normally skipped outright and
-      // the L2 hit hides behind the C.state phase below.
-      // Short launches cannot wrap the ring, so their specialization omits the
-      // retirement store entirely.  Longer launches retain the exact coarse
-      // watermark protocol: one relaxed store every 8 windows.
-      if constexpr (TRACK_PROGRESS) {
-        // GPU-scope release: the producer recycles a ring slot after an
-        // ld.acquire.gpu of this counter, so the store must order this CTA's
-        // earlier Gram reads (CTA-scoped by the barrier below) before it at
-        // GPU scope; a relaxed store gives the producer no such guarantee.
-        if (tid == 0 && (c & 7) == 0)
-          gst_release(g_gprog + g * 16 + ((h % HEADS_PER_GROUP) * NSPL + ps),
-                      (unsigned long long)c);
-      }
-      if constexpr (FULL_T) {
-        // The later state-update overlap lets every warp require X here.
-        if constexpr (NW == 16)
-          asm volatile("bar.sync 6, 512;" ::: "memory");
-        else
-          asm volatile("bar.sync 6, 256;" ::: "memory");
-      } else {
-        if constexpr (NW == 16) {
-          // Every warp waits: the residual state plane was stored after the
-          // previous window's last barrier and is read below by all of them.
-          asm volatile("bar.sync 6, 512;" ::: "memory");
-        } else {
-          if (hasG)
-            asm volatile("bar.arrive 6, 256;" ::: "memory");
+      for (int c = 0; c < nchunks; ++c) {
+        // X is independent of the B/C TMA completion.  Publish the register tile
+        // and issue the next global load before waiting so their traffic overlaps
+        // any residual TMA latency; the score-publication barrier below still
+        // makes sX visible before y_diag/state consumers.
+        STORE_X()
+        if constexpr (PT == 64) peak_x = fmaxf(peak_x, peak8(rX));
+        // Pick up this chunk's raw score tile as early as possible: the producer
+        // is several chunks ahead, so the spin is normally skipped outright and
+        // the L2 hit hides behind the C.state phase below.
+        // Short launches cannot wrap the ring, so their specialization omits the
+        // retirement store entirely.  Longer launches retain the exact coarse
+        // watermark protocol: one relaxed store every 8 windows.
+        if constexpr (TRACK_PROGRESS) {
+          // GPU-scope release: the producer recycles a ring slot after an
+          // ld.acquire.gpu of this counter, so the store must order this CTA's
+          // earlier Gram reads (CTA-scoped by the barrier below) before it at
+          // GPU scope; a relaxed store gives the producer no such guarantee.
+          if (tid == 0 && ((wbase + c) & 7) == 0)
+            gst_release(g_gprog + g * 16 + ((h % HEADS_PER_GROUP) * NSPL + ps),
+                        (unsigned long long)(wbase + c));
+        }
+        if constexpr (FULL_T) {
+          // The later state-update overlap lets every warp require X here.
+          if constexpr (NW == 16)
+            asm volatile("bar.sync 6, 512;" ::: "memory");
           else
             asm volatile("bar.sync 6, 256;" ::: "memory");
-        }
-      }
-      if (c + 1 < nchunks) {
-        LOAD_X(c + 1)
-      }
-      if (c + 1 < nchunks) {
-        LOAD_DT(c + 1, dv)
-      }
-      // On aligned long sequences, drain the previous chunk while the current
-      // B/C transaction is still in flight.  sY is not overwritten until the
-      // epilogue below, so this moves global-store latency off the loop tail.
-      if constexpr (FULL_T)
-        if (c > 0) {
-          int tp = (c - 1) * QT;
-          for (int idx = tid; idx < XCH; idx += NTHR) {
-            int r = idx / XRC, cc = idx % XRC;
-            gst_cs128(gyh + (size_t)(tp + r) * XROW + cc * 8,
-                      *(const int4*)(sY + r * LDX + cc * 8));
+        } else {
+          if constexpr (NW == 16) {
+            // Every warp waits: the residual state plane was stored after the
+            // previous window's last barrier and is read below by all of them.
+            asm volatile("bar.sync 6, 512;" ::: "memory");
+          } else {
+            if (hasG)
+              asm volatile("bar.arrive 6, 256;" ::: "memory");
+            else
+              asm volatile("bar.sync 6, 256;" ::: "memory");
           }
         }
-      __nv_bfloat16* bBase = sTile + ((c & 1) ? 2 : 0) * (QT * LDN);
-      __nv_bfloat16* cBase = sTile + (QT * LDN);
-      __nv_bfloat16* spareBase = sTile + ((c & 1) ? 0 : 2) * (QT * LDN);
-      __nv_bfloat16* bCur = bBase + bc_shift;
-      __nv_bfloat16* cCur = cBase + bc_shift;
-      __nv_bfloat16* spare = spareBase + bc_shift;
-      const bool curFull = FULL_T || (c + 1) * QT <= T;
-      if constexpr (FULL_T) {
-        tma_wait(sTmaBar, c & 1);
-      } else {
-        if (curFull) {
+        if (c + 1 < nchunks) {
+          LOAD_X(c + 1)
+        }
+        if (c + 1 < nchunks) {
+          LOAD_DT(c + 1, dv)
+        }
+        // On aligned long sequences, drain the previous chunk while the current
+        // B/C transaction is still in flight.  sY is not overwritten until the
+        // epilogue below, so this moves global-store latency off the loop tail.
+        if constexpr (FULL_T)
+          if (c > 0) {
+            int tp = (c - 1) * QT;
+            for (int idx = tid; idx < XCH; idx += NTHR) {
+              int r = idx / XRC, cc = idx % XRC;
+              gst_cs128(gyh + (size_t)(tp + r) * XROW + cc * 8,
+                        *(const int4*)(sY + r * LDX + cc * 8));
+            }
+          }
+        __nv_bfloat16* bBase = sTile + ((c & 1) ? 2 : 0) * (QT * LDN);
+        __nv_bfloat16* cBase = sTile + (QT * LDN);
+        __nv_bfloat16* spareBase = sTile + ((c & 1) ? 0 : 2) * (QT * LDN);
+        __nv_bfloat16* bCur = bBase + bc_shift;
+        __nv_bfloat16* cCur = cBase + bc_shift;
+        __nv_bfloat16* spare = spareBase + bc_shift;
+        const bool curFull = FULL_T || (c + 1) * QT <= T;
+        if constexpr (FULL_T) {
           tma_wait(sTmaBar, c & 1);
-          if (c == 0) __syncthreads();
         } else {
-          cpa_wait();
-          __syncthreads();  // publish cp.async tail data
+          if (curFull) {
+            tma_wait(sTmaBar, c & 1);
+            if (c == 0) __syncthreads();
+          } else {
+            cpa_wait();
+            __syncthreads();  // publish cp.async tail data
+          }
         }
-      }
 
-      // Start the first C.state fragment as soon as current C is ready.  The
-      // next-B issue and pointer setup below give this LDSM useful lead before
-      // the paired state-fragment load in y_off.
-      uint32_t yoffAC[4];
-      uint32_t yoffACb = 0;
-      const int yrot = 2 * nn;  // first k tile this warp owns in registers
-      if constexpr (NPY == 2) {
-        if (c > 0) {
-          yoffACb = addr4<LDN>(cCur, 16 * (SPEC ? myi : mi), 0, lane);
-          if constexpr (SPEC) {
-            if (yrole) ldm4o<0>(yoffAC, yoffACb);
-          } else
-            ldm4(yoffAC, yoffACb + (uint32_t)(32 * yrot));
+        // Start the first C.state fragment as soon as current C is ready.  The
+        // next-B issue and pointer setup below give this LDSM useful lead before
+        // the paired state-fragment load in y_off.
+        uint32_t yoffAC[4];
+        uint32_t yoffACb = 0;
+        const int yrot = 2 * nn;  // first k tile this warp owns in registers
+        if constexpr (NPY == 2) {
+          if (c > 0 || carry_in) {
+            yoffACb = addr4<LDN>(cCur, 16 * (SPEC ? myi : mi), 0, lane);
+            if constexpr (SPEC) {
+              if (yrole) ldm4o<0>(yoffAC, yoffACb);
+            } else
+              ldm4(yoffAC, yoffACb + (uint32_t)(32 * yrot));
+          }
         }
-      }
 
-      const float* sCum = sScan + (c & 1) * (4 * QT);
-      precise_output |= sCum[4 * QT - 1] != 0.f;
-      const float* sEcum = sCum + QT;
-      const float* sDtf = sEcum + QT;
-      const __nv_bfloat16* sWt = reinterpret_cast<const __nv_bfloat16*>(sDtf + QT);
-      const bool hasNext = c + 1 < nchunks;
-      const bool nextFull = (c + 2) * QT <= T;
-      // The spare tile still holds the residual plane of the state this window
-      // reads; B(c+1) goes out after the first barrier, together with C(c+1).
+        const float* sCum = sScan + (c & 1) * (4 * QT);
+        precise_output |= sCum[4 * QT - 1] != 0.f;
+        const float* sEcum = sCum + QT;
+        const float* sDtf = sEcum + QT;
+        const __nv_bfloat16* sWt = reinterpret_cast<const __nv_bfloat16*>(sDtf + QT);
+        const bool hasNext = c + 1 < nchunks;
+        const bool nextFull = (c + 2) * QT <= T;
+        // The spare tile still holds the residual plane of the state this window
+        // reads; B(c+1) goes out after the first barrier, together with C(c+1).
 
-      // ---------------- fp16 x and decay-weighted x --------------------
-      const int ia0 = 16 * (SPEC ? myi : mi) + (lane >> 2);
+        // ---------------- fp16 x and decay-weighted x --------------------
+        const int ia0 = 16 * (SPEC ? myi : mi) + (lane >> 2);
 
-      // ---------------- y_off (C.state) --------------------------------
-      // The raw score block now arrives from the group's producer CTA, so this
-      // phase is one uniform C.state chain for every warp instead of four
-      // variants that also folded in a per-head copy of C.B^T.
-      float accY[SPEC ? 2 : 1][NPY][4];
+        // ---------------- y_off (C.state) --------------------------------
+        // The raw score block now arrives from the group's producer CTA, so this
+        // phase is one uniform C.state chain for every warp instead of four
+        // variants that also folded in a per-head copy of C.B^T.
+        float accY[SPEC ? 2 : 1][NPY][4];
 #pragma unroll
-      for (int m = 0; m < (SPEC ? 2 : 1); ++m)
+        for (int m = 0; m < (SPEC ? 2 : 1); ++m)
 #pragma unroll
-        for (int j = 0; j < NPY; ++j)
+          for (int j = 0; j < NPY; ++j)
 #pragma unroll
-          for (int r = 0; r < 4; ++r) accY[m][j][r] = 0.f;
+            for (int r = 0; r < 4; ++r) accY[m][j][r] = 0.f;
 
-      // The public contract has a zero initial state, so C.state is exactly
-      // zero in the first window.  Its uniform branch removes the first C-state
-      // MMA chain without specializing on an exact sequence length.
+        // The public contract has a zero initial state, so C.state is exactly
+        // zero in the first window.  Its uniform branch removes the first C-state
+        // MMA chain without specializing on an exact sequence length.
 #define YOFF_DECAY()                                       \
   {                                                        \
     float ea = sEcum[ia0], eb = sEcum[ia0 + 8];            \
@@ -1925,8 +2098,8 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
       }                                                    \
     }                                                      \
   }
-      // SPEC: two 16-row C fragments share one state fragment per k step, so a
-      // 32x16 output tile costs 3 ldmatrix per step instead of 2 per 16x16.
+        // SPEC: two 16-row C fragments share one state fragment per k step, so a
+        // 32x16 output tile costs 3 ldmatrix per step instead of 2 per 16x16.
 #define YOFF_SPEC()                                            \
   if (c > 0) {                                                 \
     const uint32_t aCb0 = yoffACb;                             \
@@ -1961,64 +2134,64 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
     }                                                          \
     YOFF_DECAY()                                               \
   }
-      if constexpr (!SPEC) {
-        if (c > 0) {
-          if constexpr (NPY == 2) {
-            const uint32_t aCb = yoffACb;
-            const uint32_t bTb = addr4b<LDN>(sSt, 16 * ng, 0, lane);
-            const uint32_t bLb = addr4b<LDN>(spareBase, 16 * ng, 0, lane);
-            uint32_t(&aC)[4] = yoffAC;
-            // Each k step multiplies C by both state planes.  k tiles 2*nn and
-            // 2*nn+1 come straight out of accSt in B-operand order (the same
-            // split the publication applies), so the loop is rotated to run
-            // them first and four ldmatrix per warp disappear.
+        if constexpr (!SPEC) {
+          if (c > 0 || carry_in) {
+            if constexpr (NPY == 2) {
+              const uint32_t aCb = yoffACb;
+              const uint32_t bTb = addr4b<LDN>(sSt, 16 * ng, 0, lane);
+              const uint32_t bLb = addr4b<LDN>(spareBase, 16 * ng, 0, lane);
+              uint32_t(&aC)[4] = yoffAC;
+              // Each k step multiplies C by both state planes.  k tiles 2*nn and
+              // 2*nn+1 come straight out of accSt in B-operand order (the same
+              // split the publication applies), so the loop is rotated to run
+              // them first and four ldmatrix per warp disappear.
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-              uint32_t aCn[4], bT[4], bL[4];
-              if (j < 7) ldm4(aCn, aCb + (uint32_t)(32 * ((yrot + j + 1) & 7)));
-              if (j < 2) {
-                split2f(accSt[0][2 * j][0], accSt[0][2 * j][1], bT[0], bL[0]);
-                split2f(accSt[0][2 * j + 1][0], accSt[0][2 * j + 1][1], bT[1], bL[1]);
-                split2f(accSt[0][2 * j][2], accSt[0][2 * j][3], bT[2], bL[2]);
-                split2f(accSt[0][2 * j + 1][2], accSt[0][2 * j + 1][3], bT[3], bL[3]);
-              } else {
-                ldm4(bT, bTb + (uint32_t)(32 * ((yrot + j) & 7)));
-                ldm4(bL, bLb + (uint32_t)(32 * ((yrot + j) & 7)));
+              for (int j = 0; j < 8; ++j) {
+                uint32_t aCn[4], bT[4], bL[4];
+                if (j < 7) ldm4(aCn, aCb + (uint32_t)(32 * ((yrot + j + 1) & 7)));
+                if (j < 2) {
+                  split2f(accSt[0][2 * j][0], accSt[0][2 * j][1], bT[0], bL[0]);
+                  split2f(accSt[0][2 * j + 1][0], accSt[0][2 * j + 1][1], bT[1], bL[1]);
+                  split2f(accSt[0][2 * j][2], accSt[0][2 * j][3], bT[2], bL[2]);
+                  split2f(accSt[0][2 * j + 1][2], accSt[0][2 * j + 1][3], bT[3], bL[3]);
+                } else {
+                  ldm4(bT, bTb + (uint32_t)(32 * ((yrot + j) & 7)));
+                  ldm4(bL, bLb + (uint32_t)(32 * ((yrot + j) & 7)));
+                }
+                uint32_t g0[2] = {bT[0], bT[1]}, g1[2] = {bT[2], bT[3]};
+                uint32_t l0[2] = {bL[0], bL[1]}, l1[2] = {bL[2], bL[3]};
+                mma_f32(accY[0][0], aC, g0);
+                mma_f32(accY[0][1], aC, g1);
+                mma_f32(accY[0][0], aC, l0);
+                mma_f32(accY[0][1], aC, l1);
+                if (j < 7) {
+#pragma unroll
+                  for (int z = 0; z < 4; ++z) aC[z] = aCn[z];
+                }
               }
-              uint32_t g0[2] = {bT[0], bT[1]}, g1[2] = {bT[2], bT[3]};
-              uint32_t l0[2] = {bL[0], bL[1]}, l1[2] = {bL[2], bL[3]};
-              mma_f32(accY[0][0], aC, g0);
-              mma_f32(accY[0][1], aC, g1);
-              mma_f32(accY[0][0], aC, l0);
-              mma_f32(accY[0][1], aC, l1);
-              if (j < 7) {
+            } else {
 #pragma unroll
-                for (int z = 0; z < 4; ++z) aC[z] = aCn[z];
+              for (int kt = 0; kt < 8; ++kt) {
+                uint32_t aC[4];
+                ldm4(aC, addr4<LDN>(cCur, 16 * mi, 16 * kt, lane));
+                uint32_t bT[2];
+                ldm2(bT, addr2<LDN>(sSt, 8 * ng, 16 * kt, lane));
+                mma_f32(accY[0][0], aC, bT);
               }
             }
-          } else {
-#pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-              uint32_t aC[4];
-              ldm4(aC, addr4<LDN>(cCur, 16 * mi, 16 * kt, lane));
-              uint32_t bT[2];
-              ldm2(bT, addr2<LDN>(sSt, 8 * ng, 16 * kt, lane));
-              mma_f32(accY[0][0], aC, bT);
-            }
+            YOFF_DECAY()
           }
-          YOFF_DECAY()
         }
-      }
 
-      // ---------------- scores = S_raw * decay * dt ---------------------
-      // Emitted before the barrier so a single block-wide sync publishes the
-      // staged x and the score tile together: two barriers per chunk, not three.
-      if (hasG) {
-        const int ia0 = 16 * mi + (lane >> 2);  // score tile row block
-        int ib0 = ia0 + 8;
-        float ca = sCum[ia0], cb = sCum[ib0];
-        const float row_rel = exp2f(cb - ca);
-        // Each float4 is a producer lane's m16n8 accumulator.
+        // ---------------- scores = S_raw * decay * dt ---------------------
+        // Emitted before the barrier so a single block-wide sync publishes the
+        // staged x and the score tile together: two barriers per chunk, not three.
+        if (hasG) {
+          const int ia0 = 16 * mi + (lane >> 2);  // score tile row block
+          int ib0 = ia0 + 8;
+          float ca = sCum[ia0], cb = sCum[ib0];
+          const float row_rel = exp2f(cb - ca);
+          // Each float4 is a producer lane's m16n8 accumulator.
 #define SCORE_UNPACK_FULL(FR, AS)          \
   memcpy(AS[0], &(FR).lo, sizeof(float4)); \
   memcpy(AS[1], &(FR).hi, sizeof(float4));
@@ -2078,146 +2251,147 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
       SCORE_EMIT_DIAG_LOW(JJ, accS, 0) SCORE_EMIT_DIAG_HIGH(JJ, accS, 1) \
     }                                                                    \
   }
-        if constexpr (NW == 16) {
-          if (gFull) {
-            SCORE_EMIT_TILE(gj, gfrag)
-          } else {
-            float accS[1][4];
-            memcpy(accS[0], &ghalf, sizeof(ghalf));
-            if (gk == 3) {
-              SCORE_EMIT_DIAG_HIGH(gj, accS, 0)
+          if constexpr (NW == 16) {
+            if (gFull) {
+              SCORE_EMIT_TILE(gj, gfrag)
             } else {
-              SCORE_EMIT_DIAG_LOW(gj, accS, 0)
+              float accS[1][4];
+              memcpy(accS[0], &ghalf, sizeof(ghalf));
+              if (gk == 3) {
+                SCORE_EMIT_DIAG_HIGH(gj, accS, 0)
+              } else {
+                SCORE_EMIT_DIAG_LOW(gj, accS, 0)
+              }
+            }
+          } else {
+            SCORE_EMIT_TILE(gj, gfrag)
+            if (gn > 1) {
+              SCORE_EMIT_TILE(gj1, gfrag1)
             }
           }
-        } else {
-          SCORE_EMIT_TILE(gj, gfrag)
-          if (gn > 1) {
-            SCORE_EMIT_TILE(gj1, gfrag1)
-          }
-        }
 #undef SCORE_EMIT_TILE
 #undef SCORE_EMIT_DIAG_HIGH
 #undef SCORE_EMIT_DIAG_LOW
 #undef SCORE_EMIT_OFF
 #undef SCORE_UNPACK_FULL
-      }
+        }
 
-      if (c + 1 < nchunks) load_gram(c + 1);
+        if (c + 1 < nchunks) load_gram(wbase + c + 1);
 
-      if constexpr (!FULL_T) {
-        if (!SPEC && !hasG)
-          update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
-      }
+        if constexpr (!FULL_T) {
+          if (!SPEC && !hasG)
+            update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
+        }
 
-      if constexpr (SPEC) {
-        // The two phases of a window are independent: C.state consumes the
-        // previous state image while the state update consumes this window's
-        // x/B.  Splitting them across warp halves doubles each warp's output
-        // tile, so the same MMA count reloads a third fewer operands.
-        // Arrive before the phase work, not after: the wait below then finds
-        // the barrier already satisfied instead of sixteen warps polling the
-        // mbarrier at once.  The C tile stays live past this point, so its
-        // reload moves behind the block barrier at the end of the window.
-        if constexpr (FULL_T) {
+        if constexpr (SPEC) {
+          // The two phases of a window are independent: C.state consumes the
+          // previous state image while the state update consumes this window's
+          // x/B.  Splitting them across warp halves doubles each warp's output
+          // tile, so the same MMA count reloads a third fewer operands.
+          // Arrive before the phase work, not after: the wait below then finds
+          // the barrier already satisfied instead of sixteen warps polling the
+          // mbarrier at once.  The C tile stays live past this point, so its
+          // reload moves behind the block barrier at the end of the window.
+          if constexpr (FULL_T) {
+            __syncwarp();
+            if (lane == 0) barrier_arrive(sPhaseBar);
+          }
+          if (yrole) {
+            YOFF_SPEC()
+          } else
+            update_state_tile2<NSN, LDX>(accSt, sX, bCur, sWt, sEcum, pm0, nns, lane);
+          if constexpr (FULL_T) {
+            if (c + 1 < nchunks) {
+              DT_SCAN(c + 1, (c + 1) & 1, dv)
+            }
+            tma_wait(sPhaseBar, c & 1);
+          } else {
+            if (c + 1 < nchunks) {
+              DT_SCAN(c + 1, (c + 1) & 1, dv)
+            }
+            __syncthreads();
+          }
+        } else if constexpr (FULL_T) {
+          // Score warps can advance their register-only state update while other
+          // warps finish publishing scores.  The scan warps likewise use the wait
+          // shadow, then everyone observes sSc through the acquire below.
+          // Publish every lane's score stores through a warp fence, then use a
+          // single release arrival per warp.  The acquire wait below retains the
+          // same transitive ordering for all score consumers.
           __syncwarp();
           if (lane == 0) barrier_arrive(sPhaseBar);
-        }
-        if (yrole) {
-          YOFF_SPEC()
-        } else
-          update_state_tile2<NSN, LDX>(accSt, sX, bCur, sWt, sEcum, pm0, nns, lane);
-        if constexpr (FULL_T) {
+          update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
           if (c + 1 < nchunks) {
             DT_SCAN(c + 1, (c + 1) & 1, dv)
           }
-          tma_wait(sPhaseBar, c & 1);
-        } else {
-          if (c + 1 < nchunks) {
-            DT_SCAN(c + 1, (c + 1) & 1, dv)
-          }
+          tma_wait(sPhaseBar, c & 1);  // sSc ready; sSt and the C tile free
+        } else if constexpr (!SPEC) {
           __syncthreads();
         }
-      } else if constexpr (FULL_T) {
-        // Score warps can advance their register-only state update while other
-        // warps finish publishing scores.  The scan warps likewise use the wait
-        // shadow, then everyone observes sSc through the acquire below.
-        // Publish every lane's score stores through a warp fence, then use a
-        // single release arrival per warp.  The acquire wait below retains the
-        // same transitive ordering for all score consumers.
-        __syncwarp();
-        if (lane == 0) barrier_arrive(sPhaseBar);
-        update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
-        if (c + 1 < nchunks) {
-          DT_SCAN(c + 1, (c + 1) & 1, dv)
-        }
-        tma_wait(sPhaseBar, c & 1);  // sSc ready; sSt and the C tile free
-      } else if constexpr (!SPEC) {
-        __syncthreads();
-      }
 
-      // Every warp has finished its C.state chain: the spare tile (residual
-      // state plane) and the C tile are both free for the next window's loads.
-      if (hasNext) {
-        if constexpr (FULL_T) {
-          if (tid == TMA_LEADER_TID) {
-            tma_expect(sTmaBar, 2 * QT * LDN * (int)sizeof(__nv_bfloat16));
-            tma_load_2d(spareBase, &tmaB, sTmaBar, bc_col, (c + 1) * QT);
-            tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, (c + 1) * QT);
-          }
-        } else {
-          if (nextFull) {
+        // Every warp has finished its C.state chain: the spare tile (residual
+        // state plane) and the C tile are both free for the next window's loads.
+        if (hasNext) {
+          if constexpr (FULL_T) {
             if (tid == TMA_LEADER_TID) {
               tma_expect(sTmaBar, 2 * QT * LDN * (int)sizeof(__nv_bfloat16));
-              tma_load_2d(spareBase, &tmaB, sTmaBar, bc_col, (c + 1) * QT);
-              tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, (c + 1) * QT);
+              tma_load_2d(spareBase, &tmaB, sTmaBar, bc_col, tok0 + (c + 1) * QT);
+              tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, tok0 + (c + 1) * QT);
             }
           } else {
-            ISSUE_ONE(c + 1, spare, gBg)
-            ISSUE_ONE(c + 1, cCur, gCg)
-            cpa_commit();
+            if (nextFull) {
+              if (tid == TMA_LEADER_TID) {
+                tma_expect(sTmaBar, 2 * QT * LDN * (int)sizeof(__nv_bfloat16));
+                tma_load_2d(spareBase, &tmaB, sTmaBar, bc_col, tok0 + (c + 1) * QT);
+                tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, tok0 + (c + 1) * QT);
+              }
+            } else {
+              ISSUE_ONE(c + 1, spare, gBg)
+              ISSUE_ONE(c + 1, cCur, gCg)
+              cpa_commit();
+            }
           }
         }
-      }
 
-      const bool stateFirst = !FULL_T && hasG && (mi == 3);
-      if constexpr (!FULL_T) {
-        if (stateFirst) update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
-      }
-
-      // Bound errors in the intra-window score operands *before* cancellation
-      // by measuring their absolute row sums. Only read live causal entries.
-      if constexpr (PT == 64) {
-        const int rows = min(QT, T - c * QT);
-        for (int i = warp; i < rows; i += NW) {
-          float s = 0.f;
-          for (int j = lane; j <= i; j += 32) s += fabsf(__bfloat162float(sSc[score_index(i, j)]));
-#pragma unroll
-          for (int d = 16; d; d >>= 1) s += __shfl_down_sync(0xffffffffu, s, d);
-          if (lane == 0) peak_row_sum = fmaxf(peak_row_sum, isfinite(s) ? s : CUDART_INF_F);
+        const bool stateFirst = !FULL_T && hasG && (mi == 3);
+        if constexpr (!FULL_T) {
+          if (stateFirst) update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
         }
-      }
 
-      // Reuse the X fragment for both score planes. Offsets are in bytes
-      // for ldmatrix; adjacent tiles are 512 BF16, adjacent planes 256.
-      auto score_mma = [&](float* y0, float* y1, uint32_t tile_addr, const uint32_t* x0,
-                           const uint32_t* x1) {
-        uint32_t hi[4], lo[4];
-        ldm4(hi, tile_addr);
-        ldm4o<512>(lo, tile_addr);
-        mma_f32(y0, hi, x0);
-        mma_f32(y1, hi, x1);
-        mma_f32(y0, lo, x0);
-        mma_f32(y1, lo, x1);
-      };
-      // ---------------- y_diag = scores . x -----------------------------
-      if constexpr (SPEC) {
-        if (yrole) {
-          const uint32_t aSb0 = addr4<16>(sSc + score_tile(myi, 0), 0, 0, lane);
-          const uint32_t aSb1 = addr4<16>(sSc + score_tile(myi + 1, 0), 0, 0, lane);
-          const uint32_t bXb = addr4bt<LDX>(sX, 16 * ng, 0, lane);
-          // One x fragment per k step feeds both row blocks; the upper block has
-          // one extra causal k step.
+        // Bound errors in the intra-window score operands *before* cancellation
+        // by measuring their absolute row sums. Only read live causal entries.
+        if constexpr (PT == 64) {
+          const int rows = min(QT, T - c * QT);
+          for (int i = warp; i < rows; i += NW) {
+            float s = 0.f;
+            for (int j = lane; j <= i; j += 32)
+              s += fabsf(__bfloat162float(sSc[score_index(i, j)]));
+#pragma unroll
+            for (int d = 16; d; d >>= 1) s += __shfl_down_sync(0xffffffffu, s, d);
+            if (lane == 0) peak_row_sum = fmaxf(peak_row_sum, isfinite(s) ? s : CUDART_INF_F);
+          }
+        }
+
+        // Reuse the X fragment for both score planes. Offsets are in bytes
+        // for ldmatrix; adjacent tiles are 512 BF16, adjacent planes 256.
+        auto score_mma = [&](float* y0, float* y1, uint32_t tile_addr, const uint32_t* x0,
+                             const uint32_t* x1) {
+          uint32_t hi[4], lo[4];
+          ldm4(hi, tile_addr);
+          ldm4o<512>(lo, tile_addr);
+          mma_f32(y0, hi, x0);
+          mma_f32(y1, hi, x1);
+          mma_f32(y0, lo, x0);
+          mma_f32(y1, lo, x1);
+        };
+        // ---------------- y_diag = scores . x -----------------------------
+        if constexpr (SPEC) {
+          if (yrole) {
+            const uint32_t aSb0 = addr4<16>(sSc + score_tile(myi, 0), 0, 0, lane);
+            const uint32_t aSb1 = addr4<16>(sSc + score_tile(myi + 1, 0), 0, 0, lane);
+            const uint32_t bXb = addr4bt<LDX>(sX, 16 * ng, 0, lane);
+            // One x fragment per k step feeds both row blocks; the upper block has
+            // one extra causal k step.
 #define YDIAG2_BODY(kt, BOTH)                                        \
   {                                                                  \
     uint32_t bX[4];                                                  \
@@ -2230,16 +2404,16 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
       score_mma(accY[1][0], accY[1][1], aSb1 + 1024 * (kt), g0, g1); \
     }                                                                \
   }
-          if (myi == 2) {
-            YDIAG2_BODY(0, true) YDIAG2_BODY(1, true) YDIAG2_BODY(2, true) YDIAG2_BODY(3, false)
-          } else {
-            YDIAG2_BODY(0, true) YDIAG2_BODY(1, false)
-          }
+            if (myi == 2) {
+              YDIAG2_BODY(0, true) YDIAG2_BODY(1, true) YDIAG2_BODY(2, true) YDIAG2_BODY(3, false)
+            } else {
+              YDIAG2_BODY(0, true) YDIAG2_BODY(1, false)
+            }
 #undef YDIAG2_BODY
-        }
-      } else {
-        const uint32_t aSb = addr4<16>(sSc + score_tile(mi, 0), 0, 0, lane);
-        const uint32_t bXb = addr4bt<LDX>(sX, 16 * ng, 0, lane);
+          }
+        } else {
+          const uint32_t aSb = addr4<16>(sSc + score_tile(mi, 0), 0, 0, lane);
+          const uint32_t bXb = addr4bt<LDX>(sX, 16 * ng, 0, lane);
 #define YDIAG_BODY(kt)                                            \
   {                                                               \
     static_assert(NPY == 2);                                      \
@@ -2248,236 +2422,322 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
     uint32_t g0[2] = {bX[0], bX[1]}, g1[2] = {bX[2], bX[3]};      \
     score_mma(accY[0][0], accY[0][1], aSb + 1024 * (kt), g0, g1); \
   }
-        // Score blocks with k>mi are identically zero (causal).  One uniform
-        // branch chain, each arm fully unrolled, keeps the k loop branch-free.
-        if (mi == 3) {
-          YDIAG_BODY(0) YDIAG_BODY(1) YDIAG_BODY(2) YDIAG_BODY(3)
-        } else if (mi == 2) {
-          YDIAG_BODY(0) YDIAG_BODY(1) YDIAG_BODY(2)
-        } else if (mi == 1) {
-          YDIAG_BODY(0) YDIAG_BODY(1)
-        } else {
-          YDIAG_BODY(0)
-        }
+          // Score blocks with k>mi are identically zero (causal).  One uniform
+          // branch chain, each arm fully unrolled, keeps the k loop branch-free.
+          if (mi == 3) {
+            YDIAG_BODY(0) YDIAG_BODY(1) YDIAG_BODY(2) YDIAG_BODY(3)
+          } else if (mi == 2) {
+            YDIAG_BODY(0) YDIAG_BODY(1) YDIAG_BODY(2)
+          } else if (mi == 1) {
+            YDIAG_BODY(0) YDIAG_BODY(1)
+          } else {
+            YDIAG_BODY(0)
+          }
 #undef YDIAG_BODY
-      }
+        }
 
-      // ---------------- epilogue: y = acc + D*x -------------------------
-      if constexpr (SPEC) {
-        if (yrole) {
+        // ---------------- epilogue: y = acc + D*x -------------------------
+        if constexpr (SPEC) {
+          if (yrole) {
 #pragma unroll
-          for (int rb = 0; rb < 2; ++rb) {
-            int i0 = ia0 + 16 * rb;
-            uint32_t yFrag[4];
+            for (int rb = 0; rb < 2; ++rb) {
+              int i0 = ia0 + 16 * rb;
+              uint32_t yFrag[4];
 #pragma unroll
-            for (int pt = 0; pt < 2; ++pt) {
-              int pc = 8 * (NPY * ng + pt) + 2 * (lane & 3);
-              uint32_t xr0 = *(const uint32_t*)(sX + i0 * LDX + pc);
-              uint32_t xr1 = *(const uint32_t*)(sX + (i0 + 8) * LDX + pc);
-              float2 xa = __bfloat1622float2(punned<__nv_bfloat162>(xr0));
-              float2 xb = __bfloat1622float2(punned<__nv_bfloat162>(xr1));
-              __nv_bfloat162 y0 =
-                  __floats2bfloat162_rn(accY[rb][pt][0] + Dh * xa.x, accY[rb][pt][1] + Dh * xa.y);
-              __nv_bfloat162 y1 =
-                  __floats2bfloat162_rn(accY[rb][pt][2] + Dh * xb.x, accY[rb][pt][3] + Dh * xb.y);
-              yFrag[2 * pt] = punned<uint32_t>(y0);
-              yFrag[2 * pt + 1] = punned<uint32_t>(y1);
-            }
-            uint32_t dst =
-                sptr(sY + (16 * (myi + rb) + (lane & 15)) * LDX + 8 * (NPY * ng + (lane >> 4)));
-            asm volatile(
-                "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
-                "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
-                "r"(yFrag[0]), "r"(yFrag[1]), "r"(yFrag[2]), "r"(yFrag[3]));
-          }
-        }
-      } else if constexpr (NPY == 2) {
-        // PT64 produces two adjacent 16x8 tiles per warp.  Publish the complete
-        // 16x16 BF16 tile with one collective store instead of four STS.32s.
-        uint32_t yFrag[4];
-#pragma unroll
-        for (int pt = 0; pt < 2; ++pt) {
-          int pc = 8 * (NPY * ng + pt) + 2 * (lane & 3);
-          uint32_t xr0 = *(const uint32_t*)(sX + ia0 * LDX + pc);
-          uint32_t xr1 = *(const uint32_t*)(sX + (ia0 + 8) * LDX + pc);
-          float2 xa = __bfloat1622float2(punned<__nv_bfloat162>(xr0));
-          float2 xb = __bfloat1622float2(punned<__nv_bfloat162>(xr1));
-          __nv_bfloat162 y0 =
-              __floats2bfloat162_rn(accY[0][pt][0] + Dh * xa.x, accY[0][pt][1] + Dh * xa.y);
-          __nv_bfloat162 y1 =
-              __floats2bfloat162_rn(accY[0][pt][2] + Dh * xb.x, accY[0][pt][3] + Dh * xb.y);
-          yFrag[2 * pt] = punned<uint32_t>(y0);
-          yFrag[2 * pt + 1] = punned<uint32_t>(y1);
-        }
-        uint32_t dst = sptr(sY + (16 * mi + (lane & 15)) * LDX + 8 * (NPY * ng + (lane >> 4)));
-        asm volatile(
-            "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
-            "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
-            "r"(yFrag[0]), "r"(yFrag[1]), "r"(yFrag[2]), "r"(yFrag[3]));
-      } else {
-#pragma unroll
-        for (int pt = 0; pt < NPY; ++pt) {
-          int pc = 8 * (NPY * ng + pt) + 2 * (lane & 3);
-          uint32_t xr0 = *(const uint32_t*)(sX + ia0 * LDX + pc);
-          uint32_t xr1 = *(const uint32_t*)(sX + (ia0 + 8) * LDX + pc);
-          float2 xa = __bfloat1622float2(punned<__nv_bfloat162>(xr0));
-          float2 xb = __bfloat1622float2(punned<__nv_bfloat162>(xr1));
-          *(__nv_bfloat162*)(sY + ia0 * LDX + pc) =
-              __floats2bfloat162_rn(accY[0][pt][0] + Dh * xa.x, accY[0][pt][1] + Dh * xa.y);
-          *(__nv_bfloat162*)(sY + (ia0 + 8) * LDX + pc) =
-              __floats2bfloat162_rn(accY[0][pt][2] + Dh * xb.x, accY[0][pt][3] + Dh * xb.y);
-        }
-      }
-      if constexpr (!FULL_T) {
-        if constexpr (!SPEC) {
-          if (c + 1 < nchunks) {
-            DT_SCAN(c + 1, (c + 1) & 1, dv)
-          }
-          if (hasG && !stateFirst)
-            update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
-        }
-      }
-      // ---------------- publish the rounded state plane -----------------
-      // SPEC publishes after the block barrier instead: the y warps read the
-      // previous image during their C.state chain above, and the next window's
-      // first barrier orders this store before any new read.
-      if constexpr (!SPEC) {
-#pragma unroll
-        for (int n = 0; n < NSN; n += 2) {
-          int nc = 8 * NSN * nn + 8 * n;
-          uint32_t dst = sptr(sSt + (16 * pm + (lane & 15)) * LDN + nc + 8 * (lane >> 4));
-          __nv_bfloat162 w00 = __floats2bfloat162_rn(accSt[0][n][0], accSt[0][n][1]);
-          __nv_bfloat162 w01 = __floats2bfloat162_rn(accSt[0][n][2], accSt[0][n][3]);
-          __nv_bfloat162 w10 = __floats2bfloat162_rn(accSt[0][n + 1][0], accSt[0][n + 1][1]);
-          __nv_bfloat162 w11 = __floats2bfloat162_rn(accSt[0][n + 1][2], accSt[0][n + 1][3]);
-          asm volatile(
-              "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
-              "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
-              "r"(punned<uint32_t>(w00)), "r"(punned<uint32_t>(w01)), "r"(punned<uint32_t>(w10)),
-              "r"(punned<uint32_t>(w11)));
-        }
-      }
-
-      __syncthreads();  // epilogue + next scan ready; sX/sXw readers finished
-      if constexpr (PT == 64) {
-        if (c * QT + xr_ < T) peak_y = fmaxf(peak_y, peak8(*(const int4*)(sY + xso_)));
-      }
-      // ---------------- publish the residual state plane ----------------
-      // This window's B tile is the next window's spare, and every state
-      // update that read it is behind the barrier above.  The next window's
-      // first barrier orders these stores before any read.
-      if constexpr (!SPEC) {
-        if (hasNext) {
-#pragma unroll
-          for (int n = 0; n < NSN; n += 2) {
-            int nc = 8 * NSN * nn + 8 * n;
-            uint32_t dst = sptr(bBase + (16 * pm + (lane & 15)) * LDN + nc + 8 * (lane >> 4));
-            uint32_t hi[4], lo[4];
-            split2f(accSt[0][n][0], accSt[0][n][1], hi[0], lo[0]);
-            split2f(accSt[0][n][2], accSt[0][n][3], hi[1], lo[1]);
-            split2f(accSt[0][n + 1][0], accSt[0][n + 1][1], hi[2], lo[2]);
-            split2f(accSt[0][n + 1][2], accSt[0][n + 1][3], hi[3], lo[3]);
-            asm volatile(
-                "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
-                "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
-                "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]));
-          }
-        }
-      }
-      if constexpr (SPEC) {
-        if constexpr (FULL_T) {
-          if (hasNext && tid == TMA_LEADER_TID)
-            tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, (c + 1) * QT);
-        }
-        if (!yrole) {
-#pragma unroll
-          for (int m = 0; m < 2; ++m)
-#pragma unroll
-            for (int n = 0; n < NSN; n += 2) {
-              int nc = 8 * NSN * nns + 8 * n;
+              for (int pt = 0; pt < 2; ++pt) {
+                int pc = 8 * (NPY * ng + pt) + 2 * (lane & 3);
+                uint32_t xr0 = *(const uint32_t*)(sX + i0 * LDX + pc);
+                uint32_t xr1 = *(const uint32_t*)(sX + (i0 + 8) * LDX + pc);
+                float2 xa = __bfloat1622float2(punned<__nv_bfloat162>(xr0));
+                float2 xb = __bfloat1622float2(punned<__nv_bfloat162>(xr1));
+                __nv_bfloat162 y0 =
+                    __floats2bfloat162_rn(accY[rb][pt][0] + Dh * xa.x, accY[rb][pt][1] + Dh * xa.y);
+                __nv_bfloat162 y1 =
+                    __floats2bfloat162_rn(accY[rb][pt][2] + Dh * xb.x, accY[rb][pt][3] + Dh * xb.y);
+                yFrag[2 * pt] = punned<uint32_t>(y0);
+                yFrag[2 * pt + 1] = punned<uint32_t>(y1);
+              }
               uint32_t dst =
-                  sptr(sSt + (16 * (pm0 + m) + (lane & 15)) * LDN + nc + 8 * (lane >> 4));
-              __nv_bfloat162 w00 = __floats2bfloat162_rn(accSt[m][n][0], accSt[m][n][1]);
-              __nv_bfloat162 w01 = __floats2bfloat162_rn(accSt[m][n][2], accSt[m][n][3]);
-              __nv_bfloat162 w10 = __floats2bfloat162_rn(accSt[m][n + 1][0], accSt[m][n + 1][1]);
-              __nv_bfloat162 w11 = __floats2bfloat162_rn(accSt[m][n + 1][2], accSt[m][n + 1][3]);
+                  sptr(sY + (16 * (myi + rb) + (lane & 15)) * LDX + 8 * (NPY * ng + (lane >> 4)));
               asm volatile(
                   "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
                   "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
-                  "r"(punned<uint32_t>(w00)), "r"(punned<uint32_t>(w01)),
-                  "r"(punned<uint32_t>(w10)), "r"(punned<uint32_t>(w11)));
+                  "r"(yFrag[0]), "r"(yFrag[1]), "r"(yFrag[2]), "r"(yFrag[3]));
             }
+          }
+        } else if constexpr (NPY == 2) {
+          // PT64 produces two adjacent 16x8 tiles per warp.  Publish the complete
+          // 16x16 BF16 tile with one collective store instead of four STS.32s.
+          uint32_t yFrag[4];
+#pragma unroll
+          for (int pt = 0; pt < 2; ++pt) {
+            int pc = 8 * (NPY * ng + pt) + 2 * (lane & 3);
+            uint32_t xr0 = *(const uint32_t*)(sX + ia0 * LDX + pc);
+            uint32_t xr1 = *(const uint32_t*)(sX + (ia0 + 8) * LDX + pc);
+            float2 xa = __bfloat1622float2(punned<__nv_bfloat162>(xr0));
+            float2 xb = __bfloat1622float2(punned<__nv_bfloat162>(xr1));
+            __nv_bfloat162 y0 =
+                __floats2bfloat162_rn(accY[0][pt][0] + Dh * xa.x, accY[0][pt][1] + Dh * xa.y);
+            __nv_bfloat162 y1 =
+                __floats2bfloat162_rn(accY[0][pt][2] + Dh * xb.x, accY[0][pt][3] + Dh * xb.y);
+            yFrag[2 * pt] = punned<uint32_t>(y0);
+            yFrag[2 * pt + 1] = punned<uint32_t>(y1);
+          }
+          uint32_t dst = sptr(sY + (16 * mi + (lane & 15)) * LDX + 8 * (NPY * ng + (lane >> 4)));
+          asm volatile(
+              "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+              "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
+              "r"(yFrag[0]), "r"(yFrag[1]), "r"(yFrag[2]), "r"(yFrag[3]));
+        } else {
+#pragma unroll
+          for (int pt = 0; pt < NPY; ++pt) {
+            int pc = 8 * (NPY * ng + pt) + 2 * (lane & 3);
+            uint32_t xr0 = *(const uint32_t*)(sX + ia0 * LDX + pc);
+            uint32_t xr1 = *(const uint32_t*)(sX + (ia0 + 8) * LDX + pc);
+            float2 xa = __bfloat1622float2(punned<__nv_bfloat162>(xr0));
+            float2 xb = __bfloat1622float2(punned<__nv_bfloat162>(xr1));
+            *(__nv_bfloat162*)(sY + ia0 * LDX + pc) =
+                __floats2bfloat162_rn(accY[0][pt][0] + Dh * xa.x, accY[0][pt][1] + Dh * xa.y);
+            *(__nv_bfloat162*)(sY + (ia0 + 8) * LDX + pc) =
+                __floats2bfloat162_rn(accY[0][pt][2] + Dh * xb.x, accY[0][pt][3] + Dh * xb.y);
+          }
         }
-      }
-      if constexpr (!FULL_T) {
-        int t0 = c * QT;
-        for (int idx = tid; idx < XCH; idx += NTHR) {
-          int r = idx / XRC, cc = idx % XRC;
-          int t = t0 + r;
-          if (t < T) {
-            gst_cs128(gyh + (size_t)t * XROW + cc * 8, *(const int4*)(sY + r * LDX + cc * 8));
+        if constexpr (!FULL_T) {
+          if constexpr (!SPEC) {
+            if (c + 1 < nchunks) {
+              DT_SCAN(c + 1, (c + 1) & 1, dv)
+            }
+            if (hasG && !stateFirst)
+              update_state_tile<NSN, LDX>(accSt[0], sX, bCur, sWt, sEcum, pm, nn, lane);
+          }
+        }
+        // ---------------- publish the rounded state plane -----------------
+        // SPEC publishes after the block barrier instead: the y warps read the
+        // previous image during their C.state chain above, and the next window's
+        // first barrier orders this store before any new read.
+        if constexpr (!SPEC) {
+#pragma unroll
+          for (int n = 0; n < NSN; n += 2) {
+            int nc = 8 * NSN * nn + 8 * n;
+            uint32_t dst = sptr(sSt + (16 * pm + (lane & 15)) * LDN + nc + 8 * (lane >> 4));
+            __nv_bfloat162 w00 = __floats2bfloat162_rn(accSt[0][n][0], accSt[0][n][1]);
+            __nv_bfloat162 w01 = __floats2bfloat162_rn(accSt[0][n][2], accSt[0][n][3]);
+            __nv_bfloat162 w10 = __floats2bfloat162_rn(accSt[0][n + 1][0], accSt[0][n + 1][1]);
+            __nv_bfloat162 w11 = __floats2bfloat162_rn(accSt[0][n + 1][2], accSt[0][n + 1][3]);
+            asm volatile(
+                "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+                "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
+                "r"(punned<uint32_t>(w00)), "r"(punned<uint32_t>(w01)), "r"(punned<uint32_t>(w10)),
+                "r"(punned<uint32_t>(w11)));
+          }
+        }
+
+        __syncthreads();  // epilogue + next scan ready; sX/sXw readers finished
+        if constexpr (PT == 64) {
+          if (c * QT + xr_ < T) peak_y = fmaxf(peak_y, peak8(*(const int4*)(sY + xso_)));
+        }
+        // ---------------- publish the residual state plane ----------------
+        // This window's B tile is the next window's spare, and every state
+        // update that read it is behind the barrier above.  The next window's
+        // first barrier orders these stores before any read.
+        if constexpr (!SPEC) {
+          if (hasNext) {
+#pragma unroll
+            for (int n = 0; n < NSN; n += 2) {
+              int nc = 8 * NSN * nn + 8 * n;
+              uint32_t dst = sptr(bBase + (16 * pm + (lane & 15)) * LDN + nc + 8 * (lane >> 4));
+              uint32_t hi[4], lo[4];
+              split2f(accSt[0][n][0], accSt[0][n][1], hi[0], lo[0]);
+              split2f(accSt[0][n][2], accSt[0][n][3], hi[1], lo[1]);
+              split2f(accSt[0][n + 1][0], accSt[0][n + 1][1], hi[2], lo[2]);
+              split2f(accSt[0][n + 1][2], accSt[0][n + 1][3], hi[3], lo[3]);
+              asm volatile(
+                  "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+                  "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
+                  "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]));
+            }
+          }
+        }
+        if constexpr (SPEC) {
+          if constexpr (FULL_T) {
+            if (hasNext && tid == TMA_LEADER_TID)
+              tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, tok0 + (c + 1) * QT);
+          }
+          if (!yrole) {
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+              for (int n = 0; n < NSN; n += 2) {
+                int nc = 8 * NSN * nns + 8 * n;
+                uint32_t dst =
+                    sptr(sSt + (16 * (pm0 + m) + (lane & 15)) * LDN + nc + 8 * (lane >> 4));
+                __nv_bfloat162 w00 = __floats2bfloat162_rn(accSt[m][n][0], accSt[m][n][1]);
+                __nv_bfloat162 w01 = __floats2bfloat162_rn(accSt[m][n][2], accSt[m][n][3]);
+                __nv_bfloat162 w10 = __floats2bfloat162_rn(accSt[m][n + 1][0], accSt[m][n + 1][1]);
+                __nv_bfloat162 w11 = __floats2bfloat162_rn(accSt[m][n + 1][2], accSt[m][n + 1][3]);
+                asm volatile(
+                    "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 "
+                    "[%0], {%1,%2,%3,%4};\n" ::"r"(dst),
+                    "r"(punned<uint32_t>(w00)), "r"(punned<uint32_t>(w01)),
+                    "r"(punned<uint32_t>(w10)), "r"(punned<uint32_t>(w11)));
+              }
+          }
+        }
+        if constexpr (!FULL_T) {
+          int t0 = c * QT;
+          for (int idx = tid; idx < XCH; idx += NTHR) {
+            int r = idx / XRC, cc = idx % XRC;
+            int t = t0 + r;
+            if (t < T) {
+              gst_cs128(gyh + (size_t)t * XROW + cc * 8, *(const int4*)(sY + r * LDX + cc * 8));
+            }
           }
         }
       }
-    }
-    if constexpr (FULL_T) {
-      int tp = (nchunks - 1) * QT;
-      for (int idx = tid; idx < XCH; idx += NTHR) {
-        int r = idx / XRC, cc = idx % XRC;
-        gst_cs128(gyh + (size_t)(tp + r) * XROW + cc * 8, *(const int4*)(sY + r * LDX + cc * 8));
+      if constexpr (FULL_T) {
+        int tp = (nchunks - 1) * QT;
+        for (int idx = tid; idx < XCH; idx += NTHR) {
+          int r = idx / XRC, cc = idx % XRC;
+          gst_cs128(gyh + (size_t)(tp + r) * XROW + cc * 8, *(const int4*)(sY + r * LDX + cc * 8));
+        }
       }
-    }
-    // Every ring read is upstream of the final loop barrier.  On the large-
-    // magnitude path, finish draining y before reusing the existing shared
-    // allocation for the fp32 128-token SSD calculation.
-    if constexpr (PT == 64) {
-      // Reuse the retired tile storage; all ring traffic and y drains finish
-      // before any thread enters precise_head. Reduce once per head, not per
-      // token, and make the replay decision uniform across the CTA.
-      __syncthreads();
-      float* peaks = reinterpret_cast<float*>(smem_raw);
+      // Every ring read is upstream of the final loop barrier.  On the large-
+      // magnitude path, finish draining y before reusing the existing shared
+      // allocation for the fp32 128-token SSD calculation.
+      if constexpr (PT == 64) {
+        // Reuse the retired tile storage; all ring traffic and y drains finish
+        // before any thread enters precise_head. Reduce once per head, not per
+        // token, and make the replay decision uniform across the CTA.
+        __syncthreads();
+        float* peaks = reinterpret_cast<float*>(smem_raw);
 #pragma unroll
-      for (int d = 16; d; d >>= 1) {
-        peak_x = fmaxf(peak_x, __shfl_down_sync(0xffffffffu, peak_x, d));
-        peak_y = fmaxf(peak_y, __shfl_down_sync(0xffffffffu, peak_y, d));
-      }
-      if (lane == 0) {
-        peaks[warp] = peak_x;
-        peaks[NW + warp] = peak_y;
-        peaks[2 * NW + warp] = peak_row_sum;
-      }
-      __syncthreads();
-      if (warp == 0) {
-        peak_x = lane < NW ? peaks[lane] : 0.f;
-        peak_y = lane < NW ? peaks[NW + lane] : 0.f;
-        peak_row_sum = lane < NW ? peaks[2 * NW + lane] : 0.f;
-#pragma unroll
-        for (int d = NW / 2; d; d >>= 1) {
+        for (int d = 16; d; d >>= 1) {
           peak_x = fmaxf(peak_x, __shfl_down_sync(0xffffffffu, peak_x, d));
           peak_y = fmaxf(peak_y, __shfl_down_sync(0xffffffffu, peak_y, d));
-          peak_row_sum = fmaxf(peak_row_sum, __shfl_down_sync(0xffffffffu, peak_row_sum, d));
         }
         if (lane == 0) {
-          // Bound loss from staging the FP32 weighted score, not loss
-          // from approximating the recurrence itself. For normal operands
-          // |v-hi| <= u/(1-u)*|hi|, u=2^-8. Rounding that residual costs
-          // at most u times its magnitude. Keep slack for the row-sum
-          // reduction and the old absolute floor for tiny operands.
-          double err = (0.000016 * peak_row_sum + QT * 4098.0 * 0x1p-126) * peak_x;
-          precise_output |=
-              Ah > 0.f || !isfinite(err) || !isfinite(peak_y) || err > 0.015 * (peak_y + 1.e-9);
+          peaks[warp] = peak_x;
+          peaks[NW + warp] = peak_y;
+          peaks[2 * NW + warp] = peak_row_sum;
+        }
+        __syncthreads();
+        if (warp == 0) {
+          peak_x = lane < NW ? peaks[lane] : 0.f;
+          peak_y = lane < NW ? peaks[NW + lane] : 0.f;
+          peak_row_sum = lane < NW ? peaks[2 * NW + lane] : 0.f;
+#pragma unroll
+          for (int d = NW / 2; d; d >>= 1) {
+            peak_x = fmaxf(peak_x, __shfl_down_sync(0xffffffffu, peak_x, d));
+            peak_y = fmaxf(peak_y, __shfl_down_sync(0xffffffffu, peak_y, d));
+            peak_row_sum = fmaxf(peak_row_sum, __shfl_down_sync(0xffffffffu, peak_row_sum, d));
+          }
+          if (lane == 0) {
+            // Bound loss from staging the FP32 weighted score, not loss
+            // from approximating the recurrence itself. For normal operands
+            // |v-hi| <= u/(1-u)*|hi|, u=2^-8. Rounding that residual costs
+            // at most u times its magnitude. Keep slack for the row-sum
+            // reduction and the old absolute floor for tiny operands.
+            double err = (0.000016 * peak_row_sum + QT * 4098.0 * 0x1p-126) * peak_x;
+            precise_output |=
+                Ah > 0.f || !isfinite(err) || !isfinite(peak_y) || err > 0.015 * (peak_y + 1.e-9);
+          }
+        }
+        if (__syncthreads_or(precise_output)) {
+          const size_t block =
+              ((size_t)seq * HEADS + h) * (HDP * DSN) * (state_f32 ? sizeof(float) : 2);
+          precise_head(gx, gdt, gA, gB, gC, gD, dtb, gy, T, NH, h, 0, 64, smem_raw,
+                       carry_in ? static_cast<const char*>(initg) + block : nullptr,
+                       (STATE && (flags & SF_FINAL)) ? static_cast<char*>(fing) + block : nullptr,
+                       state_f32);
+          precise_done = true;
         }
       }
-      if (__syncthreads_or(precise_output)) {
-        precise_head(gx, gdt, gA, gB, gC, gD, gdtb, gy, T, NH, h, 0, 64, smem_raw);
+    }  // T > 0
+    if constexpr (STATE) {
+      if ((flags & SF_FINAL) && !precise_done) {
+#pragma unroll
+        for (int n = 0; n < NSN; ++n)
+#pragma unroll
+          for (int r = 0; r < 4; ++r)
+            state_store(fing, state_index(seq, n, r), state_f32, accSt[0][n][r]);
       }
+      __syncthreads();
     }
-    if (tid == 0) atomicAdd(g_gdone + g, 1u);
 #undef LOAD_DT
 #undef DT_SCAN
 #undef ISSUE_ONE
 #undef LOAD_X
 #undef STORE_X
+  }
+}
+template <int PT, bool FULL_T, int CHUNK_UNROLL, bool TRACK_PROGRESS, bool SPEC, bool STATE>
+__device__ __noinline__ void consume_sequence_call(
+    const __nv_bfloat16* gx_all, const __nv_bfloat16* gdt_all, const float* gA,
+    const __nv_bfloat16* gB_all, const __nv_bfloat16* gC_all, const __nv_bfloat16* gD,
+    const void* gdtb, __nv_bfloat16* gy_all, int NH, const CUtensorMap* tmaBp,
+    const CUtensorMap* tmaCp, const void* initg, void* fing, int flags, int seq, int tok0, int T,
+    int nchunks, int wbase) {
+  consume_sequence<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE>(
+      gx_all, gdt_all, gA, gB_all, gC_all, gD, gdtb, gy_all, NH, tmaBp, tmaCp, initg, fing, flags,
+      seq, tok0, T, nchunks, wbase);
+}
+
+// STATE: the sequence/state form (see the NH64 kernel): every CTA walks the
+// packed sequences one after another, restarting the window grid at each
+// sequence start.
+template <int PT, bool FULL_T = false, int CHUNK_UNROLL = 1, bool TRACK_PROGRESS = true,
+          bool SPEC = false, bool STATE = false>
+__global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
+    const __nv_bfloat16* __restrict__ gx_all, const __nv_bfloat16* __restrict__ gdt_all,
+    const float* __restrict__ gA, const __nv_bfloat16* __restrict__ gB_all,
+    const __nv_bfloat16* __restrict__ gC_all, const __nv_bfloat16* __restrict__ gD,
+    const void* __restrict__ gdtb, __nv_bfloat16* __restrict__ gy_all, int T_all, int NH,
+    int nchunks_all, const __grid_constant__ CUtensorMap tmaB,
+    const __grid_constant__ CUtensorMap tmaC, const int* __restrict__ cug,
+    const void* __restrict__ initg, void* __restrict__ fing, int nseq, int flags) {
+  static_assert(PT == 64 && !SPEC, "only the NH128 whole-head launch is maintained");
+  static_assert(!STATE || (!FULL_T && TRACK_PROGRESS), "the state form uses the general loop");
+  constexpr int HEADS = (PT == 64) ? 128 : 64;  // PT=64 -> NH128, PT=32 -> NH64
+  constexpr int HEADS_PER_GROUP = HEADS / NGR;
+  constexpr int NSPL = HDP / PT;
+
+  // Cooperative residency keeps every producer live while consumers poll.
+  // The preceding launch's producers left each per-group protocol zeroed, so
+  // no launch-start whole-grid reset or barrier is required.
+  if (blockIdx.x >= (unsigned)(NH * NSPL)) {
+    const int pg = (int)blockIdx.x - NH * NSPL;
+    int wbase = 0;
+    for (int seq = 0; seq < (STATE ? nseq : 1); ++seq) {
+      int tok0 = 0, T = T_all, nwin = nchunks_all;
+      if constexpr (STATE) {
+        sequence_span(cug, seq, T_all, flags, tok0, T);
+        nwin = (T + QT - 1) / QT;
+      }
+      if (nwin > 0)
+        gram_producer<4 * (PT / 16), PT == 64>(&tmaB, &tmaC, gB_all + (size_t)tok0 * (NGR * DSN),
+                                               gC_all + (size_t)tok0 * (NGR * DSN), pg, nwin, T,
+                                               tok0, wbase);
+      wbase += nwin;
+    }
+    gram_retire(pg);
+  } else {
+    if constexpr (STATE) {
+      int wbase = 0;  // windows of earlier sequences: the ring runs on wbase + c
+      for (int seq = 0; seq < nseq; ++seq) {
+        int tok0 = 0, T = 0;
+        sequence_span(cug, seq, T_all, flags, tok0, T);
+        const int nwin = (T + QT - 1) / QT;
+        consume_sequence_call<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE>(
+            gx_all, gdt_all, gA, gB_all, gC_all, gD, gdtb, gy_all, NH, &tmaB, &tmaC, initg, fing,
+            flags, seq, tok0, T, nwin, wbase);
+        wbase += nwin;
+      }
+    } else {
+      consume_sequence<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE>(
+          gx_all, gdt_all, gA, gB_all, gC_all, gD, gdtb, gy_all, NH, &tmaB, &tmaC, initg, fing,
+          flags, 0, 0, T_all, nchunks_all, 0);
+    }
+    if (threadIdx.x == 0) atomicAdd(g_gdone + (int)(blockIdx.x / NSPL) / HEADS_PER_GROUP, 1u);
   }
 
   // Keep every CTA resident until all groups have retired their ring reads
@@ -2497,6 +2757,7 @@ static CooperativeLaunchState g_coop64;
 static CooperativeLaunchState g_coop64_full;
 static CooperativeLaunchState g_coop64_noprog;
 static CooperativeLaunchState g_coop64_full_noprog;
+static CooperativeLaunchState g_coop64_state;
 
 static inline CUresult make_bc_tma(CUtensorMap* map, const __nv_bfloat16* ptr, int T) {
   const uint64_t dims[2] = {(uint64_t)(NGR * DSN), (uint64_t)T};
@@ -2509,7 +2770,8 @@ static inline CUresult make_bc_tma(CUtensorMap* map, const __nv_bfloat16* ptr, i
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 }
 void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bm,
-         ffi::TensorView Cm, ffi::TensorView D, ffi::TensorView dtb, ffi::TensorView y) {
+         ffi::TensorView Cm, ffi::TensorView D, ffi::TensorView dtb, ffi::TensorView y,
+         const SeqArgs& sa) {
   cudaStream_t stream =
       static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, x.device().device_id));
   int T = (int)x.shape()[0];
@@ -2523,7 +2785,11 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   const __nv_bfloat16* pB = (const __nv_bfloat16*)Bm.data_ptr();
   const __nv_bfloat16* pC = (const __nv_bfloat16*)Cm.data_ptr();
   const __nv_bfloat16* pD = (const __nv_bfloat16*)D.data_ptr();
-  const __nv_bfloat16* pdb = (const __nv_bfloat16*)dtb.data_ptr();
+  const void* pdb = dtb.data_ptr();
+  const int* pcu = sa.cu;
+  const void* pinit = sa.init;
+  void* pfin = sa.fin;
+  int nseq = sa.nseq, flags = sa.flags;
   __nv_bfloat16* py = (__nv_bfloat16*)y.data_ptr();
 
   alignas(64) CUtensorMap tmaB{}, tmaC{};
@@ -2541,7 +2807,8 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
                                 CooperativeLaunchState& state, int threads) {
     const int device = x.device().device_id;
     auto submit = [&] {
-      void* args[] = {&px, &pdt, &pA, &pB, &pC, &pD, &pdb, &py, &T, &NH, &nchunks, &tmaB, &tmaC};
+      void* args[] = {&px, &pdt,     &pA,   &pB,   &pC,  &pD,    &pdb,  &py,   &T,
+                      &NH, &nchunks, &tmaB, &tmaC, &pcu, &pinit, &pfin, &nseq, &flags};
       const cudaError_t launch_status =
           cudaLaunchCooperativeKernel(kernel, dim3(grid), dim3(threads), args, smem, stream);
       const cudaError_t last_status = cudaGetLastError();
@@ -2590,7 +2857,10 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   // CTAs.  Cooperative launch makes all 136 blocks resident before execution.
 
   // NH64 never reaches this entry: Run sends it to RunPeer.
-  {
+  if (sa.state) {
+    launch_cooperative((const void*)ssd_kernel<64, false, 1, true, false, true>, NH + NGR, smem64,
+                       g_coop64_state, 512);
+  } else {
     if ((T & 63) == 0) {
       if (nchunks > GWIN)
         launch_cooperative((const void*)ssd_kernel<64, true, 4, true, false>, NH + NGR, smem64,
@@ -2611,8 +2881,13 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
 }  // namespace regx
 #undef DI
 
-void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
-         ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias, ffi::TensorView y) {
+// Operand validation, device binding and launch shared by both entries.
+// `extra` lists the state tensors of the sequence form that y must not
+// overlap (and that the caller has already checked for form).
+static void Launch(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
+                   ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias,
+                   ffi::TensorView y, const SeqArgs& sa,
+                   const std::vector<const ffi::TensorView*>& extra = {}) {
   auto dev = x.device();
   TVM_FFI_ICHECK_EQ((int)dev.device_type, (int)kDLCUDA) << "x must be a CUDA tensor";
   auto same_device = [&](const ffi::TensorView& t, const char* name) {
@@ -2653,7 +2928,8 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   check_form(Bmat, "B", {T, 8, 128}, bf);
   check_form(Cmat, "C", {T, 8, 128}, bf);
   check_form(D, "D", {NH}, bf);
-  check_form(dt_bias, "dt_bias", {NH}, bf);
+  const bool bias_f32 = (sa.flags & SF_BIAS_F32) != 0;
+  check_form(dt_bias, "dt_bias", {NH}, bias_f32 ? fp : bf);
   check_form(y, "y", {T, NH, 64}, bf);
   auto address = [](const ffi::TensorView& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); };
   TVM_FFI_ICHECK(((address(x) | address(Bmat) | address(Cmat) | address(y)) & 15) == 0)
@@ -2673,7 +2949,12 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   disjoint(Bmat, bc_bytes, "B");
   disjoint(Cmat, bc_bytes, "C");
   disjoint(D, heads * sizeof(bf16), "D");
-  disjoint(dt_bias, heads * sizeof(bf16), "dt_bias");
+  disjoint(dt_bias, heads * (bias_f32 ? sizeof(float) : sizeof(bf16)), "dt_bias");
+  for (const ffi::TensorView* t : extra) {
+    size_t bytes = (t->dtype().bits + 7) / 8;
+    for (int i = 0; i < t->ndim(); ++i) bytes *= static_cast<size_t>(t->shape()[i]);
+    disjoint(*t, bytes, "a state tensor or cu_seqlens");
+  }
   // The module binds its per-kernel launch state (shared-memory opt-in,
   // cooperative residency capacity) to the first CUDA device that runs it.
   // Enforce that binding here so a direct native caller on another device
@@ -2697,9 +2978,9 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
           << "stream belongs to another CUDA context";
     }
     if ((int)x.shape()[1] >= 96)
-      regx::Run(x, dt, A, Bmat, Cmat, D, dt_bias, y);
+      regx::Run(x, dt, A, Bmat, Cmat, D, dt_bias, y, sa);
     else
-      RunPeer(x, dt, A, Bmat, Cmat, D, dt_bias, y);
+      RunPeer(x, dt, A, Bmat, Cmat, D, dt_bias, y, sa);
   };
   int bound = bound_device.load(std::memory_order_acquire);
   if (bound == -1) {
@@ -2721,4 +3002,92 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   launch();
 }
 
+void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
+         ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias, ffi::TensorView y) {
+  Launch(x, dt, A, Bmat, Cmat, D, dt_bias, y, SeqArgs{});
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);
+
+// Sequence/state form.  `call_flags` carries SF_CU / SF_INIT / SF_FINAL; a
+// tensor whose flag is clear is ignored (the caller passes any placeholder).
+// cu_seqlens: int32 [num_seqs + 1] offsets into the packed token axis, read
+// on the device.  initial_states / final_states: [num_seqs, nheads, 64, 128]
+// in bf16 or fp32 (the same dtype when both are given).  dt_bias: bf16 or
+// fp32.  Without SF_CU the call is one sequence [0, T).
+void RunSeq(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
+            ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias, ffi::TensorView y,
+            ffi::TensorView cu_seqlens, ffi::TensorView initial_states,
+            ffi::TensorView final_states, int64_t call_flags) {
+  TVM_FFI_ICHECK((call_flags & ~int64_t(SF_CU | SF_INIT | SF_FINAL)) == 0) << "unknown call flag";
+  TVM_FFI_ICHECK_EQ(x.ndim(), 3) << "x must have rank 3";
+  auto dev = x.device();
+  auto on_device = [&](const ffi::TensorView& t, const char* name) {
+    TVM_FFI_ICHECK(t.device().device_type == dev.device_type &&
+                   t.device().device_id == dev.device_id)
+        << name << " must reside on the same CUDA device as x";
+  };
+  SeqArgs sa;
+  sa.state = true;
+  sa.flags = static_cast<int>(call_flags);
+  if (dt_bias.dtype().code == kDLFloat && dt_bias.dtype().bits == 32) sa.flags |= SF_BIAS_F32;
+  if (call_flags & SF_CU) {
+    on_device(cu_seqlens, "cu_seqlens");
+    auto dtype = cu_seqlens.dtype();
+    TVM_FFI_ICHECK(cu_seqlens.ndim() == 1 && cu_seqlens.shape()[0] >= 2 &&
+                   cu_seqlens.shape()[0] <= INT_MAX && dtype.code == kDLInt && dtype.bits == 32 &&
+                   cu_seqlens.IsContiguous())
+        << "cu_seqlens must be a contiguous int32 vector of at least two offsets";
+    sa.cu = static_cast<const int*>(cu_seqlens.data_ptr());
+    sa.nseq = static_cast<int>(cu_seqlens.shape()[0]) - 1;
+  }
+  int state_bits = 0;
+  auto state_form = [&](const ffi::TensorView& t, const char* name) {
+    on_device(t, name);
+    auto dtype = t.dtype();
+    const bool f32 = dtype.code == kDLFloat && dtype.bits == 32;
+    const bool b16 = dtype.code == kDLBfloat && dtype.bits == 16;
+    TVM_FFI_ICHECK(f32 || b16) << name << " must be bfloat16 or float32";
+    TVM_FFI_ICHECK(state_bits == 0 || state_bits == dtype.bits)
+        << "initial_states and final_states must share a dtype";
+    state_bits = dtype.bits;
+    TVM_FFI_ICHECK(t.ndim() == 4 && t.shape()[0] == sa.nseq && t.shape()[1] == x.shape()[1] &&
+                   t.shape()[2] == 64 && t.shape()[3] == 128)
+        << name << " must have shape [num_seqs, nheads, 64, 128]";
+    TVM_FFI_ICHECK(t.IsContiguous()) << name << " must be contiguous";
+  };
+  if (call_flags & SF_INIT) {
+    state_form(initial_states, "initial_states");
+    sa.init = initial_states.data_ptr();
+  }
+  if (call_flags & SF_FINAL) {
+    state_form(final_states, "final_states");
+    sa.fin = final_states.data_ptr();
+    // The final states are written while every input is still being read.
+    const size_t bytes = static_cast<size_t>(sa.nseq) * x.shape()[1] * 64 * 128 * (state_bits / 8);
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(sa.fin);
+    auto apart = [&](const ffi::TensorView& t, const char* name) {
+      size_t n = (t.dtype().bits + 7) / 8;
+      for (int i = 0; i < t.ndim(); ++i) n *= static_cast<size_t>(t.shape()[i]);
+      const uintptr_t a = reinterpret_cast<uintptr_t>(t.data_ptr());
+      TVM_FFI_ICHECK(a + n <= lo || lo + bytes <= a) << "final_states must not overlap " << name;
+    };
+    apart(x, "x");
+    apart(dt, "dt");
+    apart(A, "A");
+    apart(Bmat, "B");
+    apart(Cmat, "C");
+    apart(D, "D");
+    apart(dt_bias, "dt_bias");
+    if (call_flags & SF_CU) apart(cu_seqlens, "cu_seqlens");
+    if (call_flags & SF_INIT) apart(initial_states, "initial_states");
+  }
+  if (state_bits == 32) sa.flags |= SF_STATE_F32;
+  std::vector<const ffi::TensorView*> extra;
+  if (call_flags & SF_CU) extra.push_back(&cu_seqlens);
+  if (call_flags & SF_INIT) extra.push_back(&initial_states);
+  if (call_flags & SF_FINAL) extra.push_back(&final_states);
+  Launch(x, dt, A, Bmat, Cmat, D, dt_bias, y, sa, extra);
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_seq, RunSeq);

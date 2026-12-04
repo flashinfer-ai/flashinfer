@@ -1,7 +1,9 @@
 """Specialized Mamba2 SSD chunk-scan prefill for SM120 (RTX PRO 6000):
-single-sequence, zero-initial-state, chunk_size=128, headdim=64, dstate=128,
-ngroups=8, bf16 io with fp32 state/accumulation, ``dt_softplus``, no z, no
-final-state output.
+chunk_size=128, headdim=64, dstate=128, ngroups=8, 64 or 128 heads, bf16 io
+with fp32 state/accumulation, ``dt_softplus``, no z.  One call serves a
+packed stream of one or more sequences (``cu_seqlens``, batch dimension 1),
+with optional dense per-sequence ``initial_states`` and returned per-sequence
+final states in bf16 or fp32.
 
 This is an agent-generated kernel (CUDA, tvm-ffi destination-passing entry,
 JIT-built for ``sm_120a``): a cooperative persistent-CTA design that keeps the
@@ -61,9 +63,18 @@ _allowlist_cache: Optional[dict] = None
 _stats: Dict[str, Any] = {
     "calls": 0,
     "specialized_dispatches": 0,
+    # Dispatches that used the sequence/state entry (cu_seqlens with more or
+    # fewer than one sequence, initial or final states, fp32 dt_bias).
+    "sequence_form_dispatches": 0,
+    # Calls whose x / dt / B / C arrived as strided views and were copied.
+    "strided_input_copies": 0,
     "fallback_dispatches": 0,
     "fallback_reasons": {},
 }
+
+# Flags of the native ``run_seq`` entry (mirrors the SF_* enum in the source).
+_SF_INIT, _SF_FINAL, _SF_CU = 1, 2, 16
+_STATE_DTYPES = (torch.bfloat16, torch.float32)
 
 
 def _bump_fallback(reason: str) -> str:
@@ -152,6 +163,12 @@ def _kernel_entry():
     return _get_cuda_module().run
 
 
+def _kernel_entry_seq():
+    """The sequence/state entry: ``run`` plus cu_seqlens, initial_states,
+    final_states and a flag word."""
+    return _get_cuda_module().run_seq
+
+
 def construction_supported(
     *,
     chunk_size: int,
@@ -164,6 +181,7 @@ def construction_supported(
     d_has_hdim: bool,
     has_z: bool,
     has_initial_states: bool = False,
+    state_dtype: torch.dtype = torch.bfloat16,
 ) -> Optional[str]:
     """Constructor-time (GPU-free) half of the guard: ``None`` when the
     specialized backend can serve instances with this geometry, else the
@@ -187,8 +205,11 @@ def construction_supported(
         return "d_form"
     if has_z:
         return "z_unsupported"
-    if has_initial_states:
-        return "initial_states_unsupported"
+    # Dense per-sequence initial states are served; the state dtype matters
+    # only to calls that pass initial states or ask for final states.
+    del has_initial_states
+    if state_dtype not in _STATE_DTYPES:
+        return "state_dtype"
     return None
 
 
@@ -200,6 +221,23 @@ def _device_cc(device_index: int) -> Tuple[int, int]:
 @functools.cache
 def _device_sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _sequence_form(
+    dt_bias: Optional[torch.Tensor],
+    initial_states: Optional[torch.Tensor],
+    return_final_states: bool,
+    cu_seqlens: Optional[torch.Tensor],
+) -> bool:
+    """Whether a call needs the sequence/state entry.  A ``cu_seqlens`` of
+    exactly two offsets with nothing else is the legacy single-sequence form
+    (its offsets are trusted as ``[0, T]``)."""
+    return (
+        initial_states is not None
+        or return_final_states
+        or (cu_seqlens is not None and cu_seqlens.numel() != 2)
+        or (dt_bias is not None and dt_bias.dtype == torch.float32)
+    )
 
 
 def _guard_call(
@@ -220,8 +258,11 @@ def _guard_call(
     cu_seqlens: Optional[torch.Tensor],
     extras_none: bool,
     geo: Tuple[int, int, int, int],
+    has_initial_states: bool = False,
+    state_dtype: torch.dtype = torch.bfloat16,
 ) -> Optional[str]:
-    """Per-call half of the guard; ``None`` when servable."""
+    """Per-call half of the guard; ``None`` when servable.  ``x``, ``dt``,
+    ``B`` and ``C`` are checked after any strided view has been copied."""
     if os.environ.get(_DISABLE_ENV, "0") == "1":
         return "kill_switch"
     allow = _load_allowlist()
@@ -231,33 +272,47 @@ def _guard_call(
     # --- GPU-free call-form checks ---
     if not extras_none:
         return "unsupported_call_arguments"
-    if z is not None or initial_states is not None:
-        return "z_or_initial_states"
+    if z is not None:
+        return "z_unsupported"
     if not dt_softplus:
         return "dt_softplus_required"
     if not (dt_limit[0] == 0.0 and dt_limit[1] == float("inf")):
         return "dt_limit"
-    if return_final_states:
-        return "final_states_unsupported"
     if D is None or dt_bias is None:
         return "d_dt_bias_required"
     if x.ndim != 4 or x.shape[0] != 1:
         return "batch_form"
-    if num_seqs not in (None, 1):
-        return "multi_sequence"
+    count = 1
     if cu_seqlens is not None:
-        if cu_seqlens.numel() != 2:
-            return "multi_sequence"
-        # Metadata-only checks (never a device sync): require the documented
-        # device int32 offset-vector form.  The two offset values themselves
-        # are trusted as [0, T] — the single-sequence caller precondition of
-        # ``SSDCombined.run`` — because validating them would synchronize.
+        # Metadata-only checks (never a device sync): the documented device
+        # int32 offset-vector form.  The offsets themselves are read on the
+        # device; the kernel clamps them into [0, T], and a two-offset
+        # vector without state arguments is trusted as [0, T].
         if (
             cu_seqlens.dim() != 1
+            or cu_seqlens.numel() < 2
             or cu_seqlens.dtype != torch.int32
             or cu_seqlens.device != x.device
+            or not cu_seqlens.is_contiguous()
         ):
             return "cu_seqlens_form"
+        count = cu_seqlens.numel() - 1
+    if num_seqs is not None and num_seqs != count:
+        return "num_seqs_mismatch"
+    if initial_states is not None:
+        if not has_initial_states:
+            return "initial_states_without_constructor_flag"
+        if (
+            initial_states.shape != (count, nheads, headdim, dstate)
+            or initial_states.dtype != state_dtype
+            or not initial_states.is_contiguous()
+            or initial_states.device != x.device
+        ):
+            return "initial_states_form"
+    if (initial_states is not None or return_final_states) and (
+        state_dtype not in _STATE_DTYPES
+    ):
+        return "state_dtype"
     T = x.shape[1]
     if T < 1:
         return "empty_sequence"
@@ -290,7 +345,7 @@ def _guard_call(
         return "d_form"
     if (
         dt_bias.shape != (nheads,)
-        or dt_bias.dtype != torch.bfloat16
+        or dt_bias.dtype not in (torch.bfloat16, torch.float32)
         or not dt_bias.is_contiguous()
     ):
         return "dt_bias_form"
@@ -318,7 +373,12 @@ def _guard_call(
         # Output stores must never land in memory an input still reads.
         o0 = out.data_ptr()
         o1 = o0 + out.numel() * out.element_size()
-        for t in (x, dt, A, B, C, D, dt_bias):
+        inputs = [x, dt, A, B, C, D, dt_bias]
+        if cu_seqlens is not None:
+            inputs.append(cu_seqlens)
+        if initial_states is not None:
+            inputs.append(initial_states)
+        for t in inputs:
             t0 = t.data_ptr()
             t1 = t0 + t.numel() * t.element_size()
             if o0 < t1 and t0 < o1:
@@ -337,16 +397,17 @@ def _guard_call(
         return "insufficient_sm_count"
     if _native_device is not None and x.device.index != _native_device:
         return "native_state_other_device"
-    # CUDA-graph rule: the first call JIT-compiles and initializes the
-    # cooperative-launch state on the host — never under capture.  Query the
-    # capture state on the operand's device: the launch runs on that
+    # CUDA-graph rule: the first call of each entry JIT-compiles and
+    # initializes its launch state on the host — never under capture.  Query
+    # the capture state on the operand's device: the launch runs on that
     # device's current stream, not on the host-current device's.
     if x.device.index == torch.cuda.current_device():
         capturing = torch.cuda.is_current_stream_capturing()
     else:
         with torch.cuda.device(x.device):
             capturing = torch.cuda.is_current_stream_capturing()
-    if capturing and (x.device.index or 0, nheads) not in _warmed:
+    seq_form = _sequence_form(dt_bias, initial_states, return_final_states, cu_seqlens)
+    if capturing and (x.device.index or 0, nheads, seq_form) not in _warmed:
         return "capture_unwarmed"
     return None
 
@@ -370,14 +431,37 @@ def maybe_run_specialized(
     cu_seqlens: Optional[torch.Tensor],
     extras_none: bool,
     geo: Tuple[int, int, int, int],
-) -> Tuple[Optional[Tuple[torch.Tensor, None]], Optional[str]]:
+    has_initial_states: bool = False,
+    state_dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]], Optional[str]]:
     """Dispatch to the specialized kernel when the guard passes.
 
-    Returns ``((out, None), None)`` when served (token-major
-    ``[1, seqlen, nheads, headdim]`` output, no final states), else
-    ``(None, reason)`` with the reason recorded in ``fallback_reasons``.
+    Returns ``((out, final_states), None)`` when served: the token-major
+    ``[1, seqlen, nheads, headdim]`` output and, with
+    ``return_final_states=True``, a new ``[num_seqs, nheads, headdim,
+    dstate]`` tensor in ``state_dtype`` (``None`` otherwise).  Returns
+    ``(None, reason)`` with the reason recorded in ``fallback_reasons`` when
+    the call is not served.
+
+    ``x``, ``dt``, ``B`` and ``C`` may be strided views (for example slices
+    of one projection output): they are copied to contiguous storage first.
     """
     _stats["calls"] += 1
+    # Strided views of the right dtype and device are copied; anything else
+    # is left for the guard to refuse by name.
+    copied = False
+    if (
+        os.environ.get(_DISABLE_ENV, "0") != "1"
+        and extras_none
+        and all(isinstance(t, torch.Tensor) for t in (x, dt, B, C))
+    ):
+        views = []
+        for t in (x, dt, B, C):
+            if t.dtype == torch.bfloat16 and not t.is_contiguous():
+                t = t.contiguous()
+                copied = True
+            views.append(t)
+        x, dt, B, C = views
     reason = _guard_call(
         x,
         dt,
@@ -396,16 +480,19 @@ def maybe_run_specialized(
         cu_seqlens,
         extras_none,
         geo,
+        has_initial_states,
+        state_dtype,
     )
     if reason is not None:
         return None, _bump_fallback(reason)
-    run = _kernel_entry()
     T, nheads, headdim = x.shape[1], x.shape[2], x.shape[3]
+    seq_form = _sequence_form(dt_bias, initial_states, return_final_states, cu_seqlens)
     if out is None:
         out = torch.empty(
             (1, T, nheads, headdim), dtype=torch.bfloat16, device=x.device
         )
-    run(
+    final_states = None
+    operands = (
         x.view(T, nheads, headdim),
         dt.view(T, nheads),
         A,
@@ -415,16 +502,43 @@ def maybe_run_specialized(
         dt_bias,
         out.view(T, nheads, headdim),
     )
+    if seq_form:
+        flags = 0
+        count = 1
+        if cu_seqlens is not None:
+            flags |= _SF_CU
+            count = cu_seqlens.numel() - 1
+        if initial_states is not None:
+            flags |= _SF_INIT
+        if return_final_states:
+            flags |= _SF_FINAL
+            final_states = torch.empty(
+                (count, nheads, headdim, geo[3]), dtype=state_dtype, device=x.device
+            )
+        # An absent tensor is never read natively; A stands in for it.
+        _kernel_entry_seq()(
+            *operands,
+            cu_seqlens if cu_seqlens is not None else A,
+            initial_states if initial_states is not None else A,
+            final_states if final_states is not None else A,
+            flags,
+        )
+        _stats["sequence_form_dispatches"] += 1
+    else:
+        _kernel_entry()(*operands)
     global _native_device
     _native_device = x.device.index
-    _warmed.add((x.device.index or 0, nheads))
+    _warmed.add((x.device.index or 0, nheads, seq_form))
     _stats["specialized_dispatches"] += 1
-    return (out, None), None
+    if copied:
+        _stats["strided_input_copies"] += 1
+    return (out, final_states), None
 
 
 def warmup(nheads: int, device=None) -> None:
-    """Pre-build the module and run one eager call per nheads variant
-    (CUDA-graph rule: an unwarmed variant never dispatches under capture)."""
+    """Pre-build the module and run one eager call of each entry (plain and
+    sequence/state) for this head count (CUDA-graph rule: an unwarmed entry
+    never dispatches under capture)."""
     global _native_device
     allow = _load_allowlist()
     if allow is None or nheads not in allow["nheads"]:
@@ -450,7 +564,7 @@ def warmup(nheads: int, device=None) -> None:
     # NH128 variant on a device that cannot hold the whole grid would raise.
     if nheads >= 96 and _device_sm_count(device.index) < nheads + 8:
         return
-    run = _kernel_entry()
+    run, run_seq = _kernel_entry(), _kernel_entry_seq()
     hd, ds, ng = allow["headdim"], allow["dstate"], allow["ngroups"]
     T = allow["chunk_size"]
     x = torch.zeros(T, nheads, hd, dtype=torch.bfloat16, device=device)
@@ -462,6 +576,8 @@ def warmup(nheads: int, device=None) -> None:
     db = torch.zeros(nheads, dtype=torch.bfloat16, device=device)
     y = torch.empty(T, nheads, hd, dtype=torch.bfloat16, device=device)
     run(x, dt, A, B, C, D, db, y)
+    run_seq(x, dt, A, B, C, D, db, y, A, A, A, 0)
     torch.cuda.synchronize(device)
     _native_device = device.index
-    _warmed.add((device.index or 0, nheads))
+    _warmed.add((device.index or 0, nheads, False))
+    _warmed.add((device.index or 0, nheads, True))

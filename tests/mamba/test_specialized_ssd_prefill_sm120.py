@@ -15,9 +15,9 @@ limitations under the License.
 """
 
 """Tests for the "specialized" SM120 backend of ``SSDCombined`` (the
-agent-generated Mamba2 SSD chunk-scan prefill kernel: single-sequence,
-zero-initial-state, chunk_size=128, headdim=64, dstate=128, ngroups=8,
-bf16 io, dt_softplus, no z, no final states).
+agent-generated Mamba2 SSD chunk-scan prefill kernel: chunk_size=128,
+headdim=64, dstate=128, ngroups=8, bf16 io, dt_softplus, no z; one or more
+packed sequences with optional per-sequence initial and final states).
 
 On SM120 the stock backends refuse the arch outright, so the dispatch tests
 verify fail-closed semantics: auto constructs the specialized backend
@@ -121,7 +121,7 @@ HD, DS, NG, CHUNK = 64, 128, 8, 128
 REL_TOL = 2e-2
 
 
-def _make_ssd(nheads, headdim=HD, backend=None):
+def _make_ssd(nheads, headdim=HD, backend=None, **extra):
     from flashinfer.mamba import SSDCombined
 
     kwargs = dict(
@@ -130,6 +130,7 @@ def _make_ssd(nheads, headdim=HD, backend=None):
         headdim=headdim,
         dstate=DS,
         ngroups=NG,
+        **extra,
     )
     if backend is not None:
         kwargs["backend"] = backend
@@ -1033,6 +1034,443 @@ def test_skip_path_is_exact_and_allocates_nothing(nheads, monkeypatch):
         _run(ssd, p, t, nheads, out)
     torch.cuda.synchronize()
     assert torch.equal(out[0], p["x"])
+
+
+# ---------------------------------------------------------------------------
+# Sequence/state form: packed sequences (cu_seqlens), dense per-sequence
+# initial states, returned final states, bf16 or fp32 state, strided views,
+# fp32 dt_bias.
+# ---------------------------------------------------------------------------
+
+
+def _reference_sequences(p, lengths, nheads, initial=None):
+    """The fp64 recurrence run sequence by sequence over a packed stream:
+    outputs ``[T, nheads, HD]`` and final states ``[S, nheads, HD, DS]``."""
+    rep = nheads // NG
+    gidx = torch.arange(nheads, device=DEVICE) // rep
+    x = p["x"].to(torch.float64)
+    b = p["B"].to(torch.float64)
+    c = p["C"].to(torch.float64)
+    a = p["A"].to(torch.float64)
+    dts = F.softplus(p["dt"].to(torch.float64) + p["dt_bias"].to(torch.float64)[None])
+    d_coef = p["D"].to(torch.float64)
+    total = sum(lengths)
+    y = torch.empty(total, nheads, HD, dtype=torch.float64, device=DEVICE)
+    finals = torch.empty(
+        len(lengths), nheads, HD, DS, dtype=torch.float64, device=DEVICE
+    )
+    step = 0
+    for index, length in enumerate(lengths):
+        if initial is None:
+            state = torch.zeros(nheads, HD, DS, dtype=torch.float64, device=DEVICE)
+        else:
+            state = initial[index].to(torch.float64).clone()
+        for _ in range(length):
+            decay = torch.exp(dts[step] * a)
+            b_t, c_t = b[step][gidx], c[step][gidx]
+            state.mul_(decay[:, None, None]).add_(
+                (dts[step][:, None] * x[step])[:, :, None] * b_t[:, None, :]
+            )
+            y[step] = torch.einsum("hpn,hn->hp", state, c_t) + d_coef[:, None] * x[step]
+            step += 1
+        finals[index] = state
+    return y, finals
+
+
+def _cu(lengths):
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    return torch.tensor(offsets, dtype=torch.int32, device=DEVICE)
+
+
+def _run_sequences(ssd, p, lengths, nheads, initial=None, final=True, cu=True):
+    t = sum(lengths)
+    out, states = ssd.run(
+        x=p["x"].view(1, t, nheads, HD),
+        dt=p["dt"].view(1, t, nheads),
+        A=p["A"],
+        B=p["B"].view(1, t, NG, DS),
+        C=p["C"].view(1, t, NG, DS),
+        D=p["D"],
+        dt_bias=p["dt_bias"],
+        dt_softplus=True,
+        initial_states=initial,
+        cu_seqlens=_cu(lengths) if cu else None,
+        return_final_states=final,
+    )
+    return out.view(t, nheads, HD), states
+
+
+def _initial_states(count, nheads, state_dtype, seed):
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randn(count, nheads, HD, DS, generator=gen).to(state_dtype).to(DEVICE)
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("with_initial", [False, True])
+@pytest.mark.parametrize(
+    "lengths",
+    [(120,), (64, 300, 1), (128, 128), (5, 0, 200, 129), (700, 63, 65)],
+)
+def test_packed_sequences_with_states(nheads, state_dtype, with_initial, lengths):
+    """Packed sequences with boundaries off the chunk grid (and an empty
+    sequence), against the fp64 recurrence run per sequence: outputs and
+    final states.  The packed call must also equal, bit for bit, one call
+    per sequence."""
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
+
+    _skip_unless_resident(nheads)
+    t = sum(lengths)
+    p = _make_inputs(t, nheads, seed=t + nheads)
+    initial = (
+        _initial_states(len(lengths), nheads, state_dtype, seed=t)
+        if with_initial
+        else None
+    )
+    ssd = _make_ssd(
+        nheads,
+        backend="specialized",
+        has_initial_states=with_initial,
+        state_dtype=state_dtype,
+        has_varlen=True,
+    )
+    before = impl.specialized_ssd_prefill_stats()["sequence_form_dispatches"]
+    out, finals = _run_sequences(ssd, p, lengths, nheads, initial)
+    assert (
+        impl.specialized_ssd_prefill_stats()["sequence_form_dispatches"] == before + 1
+    )
+    assert finals.shape == (len(lengths), nheads, HD, DS)
+    assert finals.dtype == state_dtype
+    ref_y, ref_states = _reference_sequences(p, lengths, nheads, initial)
+    assert _rel_max(out, ref_y) <= REL_TOL
+    assert _rel_max(finals, ref_states) <= REL_TOL
+    start = 0
+    for index, length in enumerate(lengths):
+        if length == 0:
+            # An empty sequence keeps its initial state exactly.
+            expected = (
+                torch.zeros_like(finals[index]) if initial is None else initial[index]
+            )
+            assert torch.equal(finals[index], expected)
+            continue
+        q = {
+            k: (v[start : start + length] if v.shape[0] == t and v.dim() > 1 else v)
+            for k, v in p.items()
+        }
+        one_out, one_state = _run_sequences(
+            ssd,
+            q,
+            (length,),
+            nheads,
+            None if initial is None else initial[index : index + 1],
+        )
+        assert torch.equal(out[start : start + length], one_out)
+        assert torch.equal(finals[index : index + 1], one_state)
+        start += length
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_chunked_prefill_continues_from_final_state(nheads):
+    """A prefill split into two calls, the second starting from the first
+    call's fp32 final state, against the fp64 recurrence over the whole
+    sequence (the form a serving engine uses for chunked prefill)."""
+    _skip_unless_resident(nheads)
+    t, cut = 1000, 437
+    p = _make_inputs(t, nheads, seed=77)
+    ssd = _make_ssd(
+        nheads,
+        backend="specialized",
+        has_initial_states=True,
+        state_dtype=torch.float32,
+    )
+    head = {k: (v[:cut] if v.dim() > 1 else v) for k, v in p.items()}
+    tail = {k: (v[cut:] if v.dim() > 1 else v) for k, v in p.items()}
+    out0, state0 = _run_sequences(ssd, head, (cut,), nheads, cu=False)
+    out1, state1 = _run_sequences(ssd, tail, (t - cut,), nheads, state0, cu=False)
+    ref_y, ref_states = _reference_sequences(p, (t,), nheads)
+    assert _rel_max(torch.cat([out0, out1]), ref_y) <= REL_TOL
+    assert _rel_max(state1, ref_states) <= REL_TOL
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_sequence_form_matches_triton_reference(nheads):
+    """Initial states in, final states out, against the reference chunk scan
+    (one reference call per sequence; whole chunks, which it requires)."""
+    fn = _triton_reference()
+    if fn is None:
+        pytest.skip("the reference chunk scan needs Triton")
+    _skip_unless_resident(nheads)
+    lengths = (256, 128, 384)
+    t = sum(lengths)
+    p = _make_inputs(t, nheads, seed=5)
+    initial = _initial_states(len(lengths), nheads, torch.float32, seed=6)
+    ssd = _make_ssd(
+        nheads,
+        backend="specialized",
+        has_initial_states=True,
+        state_dtype=torch.float32,
+    )
+    out, finals = _run_sequences(ssd, p, lengths, nheads, initial)
+    start = 0
+    for index, length in enumerate(lengths):
+        ref_out = torch.empty(
+            1, length, nheads, HD, dtype=torch.bfloat16, device=DEVICE
+        )
+        ref_state = fn(
+            p["x"][start : start + length].view(1, length, nheads, HD),
+            p["dt"][start : start + length].view(1, length, nheads),
+            p["A"],
+            p["B"][start : start + length].view(1, length, NG, DS),
+            p["C"][start : start + length].view(1, length, NG, DS),
+            CHUNK,
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            initial_states=initial[index : index + 1],
+            # With initial states the reference wants its chunk tables: one
+            # sequence, whole chunks, each starting at offset 0.
+            seq_idx=torch.zeros(1, length, dtype=torch.int32, device=DEVICE),
+            chunk_indices=torch.arange(
+                length // CHUNK, dtype=torch.int32, device=DEVICE
+            ),
+            chunk_offsets=torch.zeros(
+                length // CHUNK, dtype=torch.int32, device=DEVICE
+            ),
+            out=ref_out,
+            return_final_states=True,
+            state_dtype=torch.float32,
+        )
+        assert _rel_max(out[start : start + length], ref_out[0].double()) <= REL_TOL
+        assert _rel_max(finals[index], ref_state[0].double()) <= REL_TOL
+        start += length
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_strided_views_and_fp32_dt_bias(nheads):
+    """x / dt / B / C as strided views of wider tensors and an fp32 dt_bias
+    (the forms a model's mixer passes) give the bits of the contiguous bf16
+    call when the bias is bf16-representable, and follow the fp32 bias
+    otherwise."""
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
+
+    _skip_unless_resident(nheads)
+    t = 300
+    p = _make_inputs(t, nheads, seed=31)
+    ssd = _make_ssd(nheads, backend="specialized")
+    base = _run(ssd, p, t, nheads)
+
+    def widen(v):
+        # The wanted tensor as every other element of a wider last dim.
+        wide = torch.zeros(v.shape + (2,), dtype=v.dtype, device=DEVICE)
+        wide[..., 0] = v
+        view = wide[..., 0]
+        assert not view.is_contiguous()
+        return view
+
+    q = dict(p)
+    for key in ("x", "dt", "B", "C"):
+        q[key] = widen(p[key])
+    q["dt_bias"] = p["dt_bias"].float()
+    before = impl.specialized_ssd_prefill_stats()["strided_input_copies"]
+    out, state = ssd.run(
+        x=q["x"].unsqueeze(0),
+        dt=q["dt"].unsqueeze(0),
+        A=q["A"],
+        B=q["B"].unsqueeze(0),
+        C=q["C"].unsqueeze(0),
+        D=q["D"],
+        dt_bias=q["dt_bias"],
+        dt_softplus=True,
+        return_final_states=False,
+    )
+    assert state is None
+    assert impl.specialized_ssd_prefill_stats()["strided_input_copies"] == before + 1
+    assert _rel_max(out.view(t, nheads, HD), _reference(p, t, nheads)) <= REL_TOL
+    # The plain entry and the sequence entry are different kernel variants,
+    # so the comparison with the contiguous bf16 call is numerical.
+    assert _rel_max(out.view(t, nheads, HD), base.double()) <= REL_TOL
+    # A bias that bf16 cannot hold: the result follows the fp32 value.
+    q["dt_bias"] = q["dt_bias"] + 2.0**-12
+    out2, _ = ssd.run(
+        x=p["x"].unsqueeze(0),
+        dt=p["dt"].unsqueeze(0),
+        A=p["A"],
+        B=p["B"].unsqueeze(0),
+        C=p["C"].unsqueeze(0),
+        D=p["D"],
+        dt_bias=q["dt_bias"],
+        dt_softplus=True,
+        return_final_states=False,
+    )
+    ref = _reference(dict(p, dt_bias=q["dt_bias"]), t, nheads)
+    assert _rel_max(out2.view(t, nheads, HD), ref) <= REL_TOL
+
+
+def _sequence_graph_worker(device, nh):
+    from flashinfer.mamba import specialized_ssd_prefill_warmup
+
+    torch.cuda.set_device(device)
+    specialized_ssd_prefill_warmup(nh, device=device)
+    lengths = (130, 60, 194)
+    t = sum(lengths)
+    p = _make_inputs(t, nh, seed=9)
+    initial = _initial_states(len(lengths), nh, torch.bfloat16, seed=10)
+    ssd = _make_ssd(nh, has_initial_states=True)
+    cu = _cu(lengths)
+
+    def call():
+        return ssd.run(
+            x=p["x"].view(1, t, nh, HD),
+            dt=p["dt"].view(1, t, nh),
+            A=p["A"],
+            B=p["B"].view(1, t, NG, DS),
+            C=p["C"].view(1, t, NG, DS),
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            initial_states=initial,
+            cu_seqlens=cu,
+            return_final_states=True,
+        )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, states = call()
+    # The offsets and the states are read on the device at replay time.
+    for other in ((130, 60, 194), (1, 250, 133), (384, 0, 0)):
+        cu.copy_(_cu(other))
+        initial.neg_()
+        out.fill_(float("nan"))
+        states.fill_(float("nan"))
+        graph.replay()
+        eager_out, eager_states = call()
+        assert torch.equal(out, eager_out)
+        assert torch.equal(states, eager_states)
+        ref_y, ref_states = _reference_sequences(p, other, nh, initial)
+        assert _rel_max(eager_out.view(t, nh, HD), ref_y) <= REL_TOL
+        assert _rel_max(eager_states, ref_states) <= REL_TOL
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nh", [64, 128])
+def test_sequence_form_graph_replay_reads_offsets_on_device(nh):
+    import multiprocessing
+
+    _skip_unless_resident(nh)
+    child = multiprocessing.get_context("spawn").Process(
+        target=_sequence_graph_worker, args=(torch.cuda.current_device(), nh)
+    )
+    child.start()
+    try:
+        child.join(timeout=600)
+        assert child.exitcode == 0, f"graph worker exit code: {child.exitcode}"
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_large_step_with_states(nheads):
+    """The large-step replay path starts from the initial state and returns
+    the final state as well."""
+    _skip_unless_resident(nheads)
+    lengths = (129, 70)
+    t = sum(lengths)
+    p = _make_inputs(t, nheads, seed=3)
+    for value in p.values():
+        value.zero_()
+    p["dt"][64] = 2.0**30
+    p["B"][:, :, 0] = 1.0
+    p["C"][:, :, 0] = 1.0
+    p["x"].fill_(2.0**-30)
+    p["A"].fill_(-1.0)
+    initial = torch.zeros(2, nheads, HD, DS, dtype=torch.float32, device=DEVICE)
+    initial[:, :, :, 0] = 0.25
+    ssd = _make_ssd(
+        nheads,
+        backend="specialized",
+        has_initial_states=True,
+        state_dtype=torch.float32,
+    )
+    out, finals = _run_sequences(ssd, p, lengths, nheads, initial)
+    ref_y, ref_states = _reference_sequences(p, lengths, nheads, initial)
+    assert _rel_max(out, ref_y) <= REL_TOL
+    assert _rel_max(finals, ref_states) <= REL_TOL
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "initial_without_flag",
+        "initial_shape",
+        "initial_dtype",
+        "cu_dtype",
+        "cu_cpu",
+        "num_seqs",
+        "fp16_state",
+    ],
+)
+def test_sequence_form_refusals(monkeypatch, case):
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as backend
+
+    monkeypatch.setattr(
+        backend, "_kernel_entry_seq", lambda: pytest.fail("entered JIT")
+    )
+    nh, lengths = 64, (100, 156)
+    t = sum(lengths)
+    p = _make_inputs(t, nh, seed=1)
+    kwargs = dict(has_initial_states=True)
+    initial = torch.zeros(2, nh, HD, DS, dtype=torch.bfloat16, device=DEVICE)
+    cu = _cu(lengths)
+    num_seqs = None
+    reason = {
+        "initial_without_flag": "initial_states_without_constructor_flag",
+        "initial_shape": "initial_states_form",
+        "initial_dtype": "initial_states_form",
+        "cu_dtype": "cu_seqlens_form",
+        "cu_cpu": "cu_seqlens_form",
+        "num_seqs": "num_seqs_mismatch",
+    }.get(case)
+    if case == "fp16_state":
+        with pytest.raises(NotImplementedError, match=r"reason: state_dtype\)"):
+            _make_ssd(nh, backend="specialized", state_dtype=torch.float16)
+        return
+    if case == "initial_without_flag":
+        kwargs = {}
+    elif case == "initial_shape":
+        initial = initial[:1]
+    elif case == "initial_dtype":
+        initial = initial.float()
+    elif case == "cu_dtype":
+        cu = cu.long()
+    elif case == "cu_cpu":
+        cu = cu.cpu()
+    elif case == "num_seqs":
+        num_seqs = 3
+    ssd = _make_ssd(nh, backend="specialized", **kwargs)
+    with pytest.raises(NotImplementedError, match=rf"reason: {reason}\)"):
+        ssd.run(
+            x=p["x"].view(1, t, nh, HD),
+            dt=p["dt"].view(1, t, nh),
+            A=p["A"],
+            B=p["B"].view(1, t, NG, DS),
+            C=p["C"].view(1, t, NG, DS),
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            initial_states=initial,
+            cu_seqlens=cu,
+            num_seqs=num_seqs,
+            return_final_states=True,
+        )
 
 
 @requires_toolkit

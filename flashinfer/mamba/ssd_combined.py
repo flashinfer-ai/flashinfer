@@ -299,10 +299,21 @@ class SSDCombined:
     backend (checked at construction for routing and again at call time).
 
     The specialized backend's call contract is stricter than the generic
-    dtype table above: bf16 ``x``/``dt``/``B``/``C``/``D``/``dt_bias``
-    (fp32 ``A``), ``D`` and ``dt_bias`` required (``D`` per head, no hdim),
-    ``dt_softplus=True``, the default ``dt_limit``, no ``z``, no initial
-    states, ``return_final_states=False``, and a single sequence per call.
+    dtype table above: bf16 ``x``/``dt``/``B``/``C``/``D`` (fp32 ``A``, bf16
+    or fp32 ``dt_bias``), ``D`` and ``dt_bias`` required (``D`` per head, no
+    hdim), ``dt_softplus=True``, the default ``dt_limit``, no ``z``, batch
+    dimension 1.  It serves one sequence, or several packed sequences
+    through ``cu_seqlens`` (int32 offsets read on the device; boundaries
+    need not be chunk-aligned; an empty sequence keeps its initial state),
+    dense per-sequence ``initial_states`` ``[num_seqs, nheads, headdim,
+    dstate]`` (constructor ``has_initial_states=True``) and
+    ``return_final_states=True``, which returns a new tensor of that shape;
+    the state dtype is bf16 or fp32.  ``x``, ``dt``, ``B`` and ``C`` may be
+    strided views (they are copied).  Caller-owned ``final_states``, state
+    slots and flags, ``null_slot_id``, the ``seq_idx`` / ``chunk_indices`` /
+    ``chunk_offsets`` triple, ``seq_chunk_cumsum``, checkpoints, batch > 1
+    and fp16 state are not served: the call raises ``NotImplementedError``
+    with the reason.
     It writes and returns the token-major ``[1, seqlen, nheads, headdim]``
     output directly (never the CuTe chunked buffer).  The module JIT-builds
     for ``sm_120a`` on first use, which requires a CUDA >= 13.3 toolkit.
@@ -370,6 +381,7 @@ class SSDCombined:
                         d_has_hdim=d_has_hdim,
                         has_z=has_z,
                         has_initial_states=has_initial_states,
+                        state_dtype=state_dtype,
                     )
                     is None
                 ):
@@ -390,6 +402,7 @@ class SSDCombined:
                 d_has_hdim=d_has_hdim,
                 has_z=has_z,
                 has_initial_states=has_initial_states,
+                state_dtype=state_dtype,
             )
             if reason is None and (major, minor) != (12, 0):
                 reason = "compute_capability"
@@ -400,7 +413,7 @@ class SSDCombined:
                 raise NotImplementedError(
                     "backend='specialized' cannot serve this SSDCombined "
                     f"geometry (reason: {reason}); it serves the SM120 "
-                    "single-sequence bf16 prefill surface declared in "
+                    "bf16 prefill surface declared in "
                     "flashinfer/mamba/specialized/"
                     "ssd_prefill_sm120_workload.json"
                 )
@@ -946,6 +959,8 @@ class SSDCombined:
                 cu_seqlens=cu_seqlens,
                 extras_none=extras_none,
                 geo=(self.chunk_size, self.nheads, self.headdim, self.dstate),
+                has_initial_states=self._has_init_states,
+                state_dtype=self._state_torch_dtype,
             )
             if served is not None:
                 return served
