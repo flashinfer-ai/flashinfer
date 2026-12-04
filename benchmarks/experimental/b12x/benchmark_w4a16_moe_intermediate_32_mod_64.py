@@ -142,7 +142,11 @@ def main() -> None:
     args = parser.parse_args()
     if args.intermediate % 64 != 32:
         raise SystemExit("--intermediate must be 32 mod 64")
-    padded = args.padded or ((args.intermediate + 63) // 64) * 64
+    padded = (
+        args.padded
+        if args.padded is not None
+        else ((args.intermediate + 63) // 64) * 64
+    )
     if padded <= args.intermediate or padded % 64 != 0:
         raise SystemExit("--padded must be a multiple of 64 above --intermediate")
 
