@@ -183,6 +183,27 @@ class HCSumW8A16Plan:
 
     @flashinfer_api
     def bootstrap(self, residual, *, out_sum=None):
+        """Compute initial FP32 square sums from stored BF16 residuals.
+
+        Subsequent blocks can consume the sums returned by :meth:`apply`
+        directly, without bootstrapping again.
+
+        Parameters
+        ----------
+        residual : torch.Tensor
+            Contiguous, 32-byte aligned BF16 residual ``[T,4*H]`` on this
+            plan's CUDA device.
+        out_sum : torch.Tensor, optional
+            Contiguous, 16-byte aligned FP32 ``[T,4]`` destination on the
+            same device, disjoint from residual and all prepared weights.
+            Omit to allocate a destination.
+
+        Returns
+        -------
+        torch.Tensor
+            Initial FP32 square sums ``[T,4]`` in the supplied or allocated
+            destination.
+        """
         rows = self._residual(residual)
         if out_sum is None:
             out_sum = torch.empty(
@@ -240,6 +261,30 @@ class HCSumW8A16Plan:
 
     @flashinfer_api
     def mix(self, residual, sum_sq, workspace):
+        """Produce mixed block input and final alpha, and reset next sums.
+
+        Call this before the corresponding :meth:`apply`, including on each
+        graph replay. Returned tensors alias workspace buffers and remain
+        valid until the workspace is reused.
+
+        Parameters
+        ----------
+        residual : torch.Tensor
+            Contiguous, 32-byte aligned BF16 residual ``[T,4*H]`` on this
+            plan's CUDA device.
+        sum_sq : torch.Tensor
+            Read-only, contiguous, 16-byte aligned FP32 sums ``[T,4]`` on
+            the same device, from :meth:`bootstrap` or the preceding apply.
+        workspace : HCWorkspace
+            This plan's workspace for T, disjoint from inputs, prepared
+            weights and other live invocations.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            BF16 mixed input ``[T,H]`` and final FP32 alpha ``[T,4]``, stored
+            in ``workspace.mixed`` and ``workspace.alpha``.
+        """
         rows = self._workspace(workspace, residual, sum_sq)
         if rows:
             with torch.cuda.device(self.norm.device):
@@ -275,6 +320,31 @@ class HCSumW8A16Plan:
 
     @flashinfer_api
     def apply(self, block_output, residual, workspace):
+        """Apply final alpha and produce the next residual and FP32 sums.
+
+        Square sums use the FP32 fused update before BF16 storage rounding.
+        Atomic mode accumulates into sums reset by the corresponding mix.
+        Returned tensors alias workspace buffers and remain valid until the
+        workspace is reused.
+
+        Parameters
+        ----------
+        block_output : torch.Tensor
+            Caller-computed, contiguous, 32-byte aligned BF16 block output
+            ``[T,H]`` on this plan's CUDA device.
+        residual : torch.Tensor
+            Current BF16 residual ``[T,4*H]`` supplied to the corresponding
+            mix, contiguous and 32-byte aligned on the same device.
+        workspace : HCWorkspace
+            This plan's live workspace for T from the corresponding mix,
+            carrying alpha and output buffers disjoint from inputs and weights.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            Next BF16 residual ``[T,4*H]`` and pre-storage-rounding FP32 sums
+            ``[T,4]``, stored in ``workspace.residual`` and ``workspace.sum_sq``.
+        """
         rows = self._residual(residual)
         if (
             not isinstance(workspace, HCWorkspace)

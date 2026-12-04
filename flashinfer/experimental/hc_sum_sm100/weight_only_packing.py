@@ -35,7 +35,9 @@ def quantize_pack_rows(
     payload = quantized.to(torch.float8_e4m3fn).view(torch.uint8)
     k = weight.shape[-1]
     padded_k = -(-k // pad_k_to) * pad_k_to
-    packed = torch.zeros((*weight.shape[:-1], padded_k), dtype=torch.uint8)
+    packed = torch.zeros(
+        (*weight.shape[:-1], padded_k), dtype=torch.uint8, device=weight.device
+    )
     packed[..., :k] = payload
     return packed, scale.contiguous()
 

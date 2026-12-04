@@ -295,6 +295,70 @@ def test_default_down_matches_reference(h, lowrank):
             assert torch.equal(outputs[0][1], outputs[1][1])
 
 
+@pytest.mark.parametrize("rows", [17, 80])
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_down_falls_back_on_green_context_stream(rows, use_graph):
+    pytest.importorskip("cuda.bindings.driver")
+    from flashinfer.experimental.hc_sum_sm100.weight_only import _module
+    from flashinfer.green_ctx import split_device_green_ctx
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    streams, resources = split_device_green_ctx(device, num_groups=1, min_count=8)
+    if resources[0].sm.smCount >= 16:
+        pytest.skip("requires a green context with fewer than 16 SMs")
+    stream = streams[0]
+    h, lowrank = 512, 64
+    plan = prepare_hc_sum_w8a16_weights(*weights(h, lowrank), device=device)
+    module = _module(h)
+    residual = torch.randn(rows, 4 * h, device=device, dtype=torch.bfloat16)
+    sums = plan.bootstrap(residual)
+    actual, expected = (plan.allocate_workspace(rows) for _ in range(2))
+
+    def run(down, workspace):
+        down(
+            residual,
+            sums,
+            plan.packed_down,
+            plan.down_scale,
+            workspace.down,
+            workspace.alpha,
+            lowrank,
+            plan.rms_eps,
+        )
+
+    run(module.down, actual)
+    run(module.down_legacy, expected)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        actual.down.fill_(float("nan"))
+        actual.alpha.fill_(float("nan"))
+        run(module.down, actual)
+        if use_graph:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run(module.down, actual)
+            actual.down.fill_(float("nan"))
+            actual.alpha.fill_(float("nan"))
+            graph.replay()
+    stream.synchronize()
+    torch.testing.assert_close(actual.down, expected.down, rtol=0, atol=0)
+    torch.testing.assert_close(actual.alpha, expected.alpha, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("default_device", ["meta", "cuda:1"])
+def test_prepare_cpu_weights_with_non_cpu_default(default_device):
+    if default_device == "cuda:1" and torch.cuda.device_count() < 2:
+        pytest.skip("requires two CUDA devices")
+    checkpoint = weights(512, 64)
+    target = torch.device("cuda:0")
+    expected = prepare_hc_sum_w8a16_weights(*checkpoint, device=target)
+    with torch.device(default_device):
+        actual = prepare_hc_sum_w8a16_weights(*checkpoint, device=target)
+    for result, reference in zip(actual._weights, expected._weights, strict=True):
+        assert result.device == target
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def test_same_fp8_storage_across_small_large_boundary():
     plan = prepare_hc_sum_w8a16_weights(*weights(512, 64), device="cuda")
     pointers = tuple(x.data_ptr() for x in plan._weights)

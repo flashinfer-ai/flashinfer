@@ -51,6 +51,22 @@ def test_pack_rounding_scale_and_natural_order():
     assert torch.equal(weight, before)
 
 
+@pytest.mark.parametrize("default_device", ["meta", "cuda:0", "cuda:1"])
+def test_pack_keeps_cpu_storage_with_non_cpu_default(default_device):
+    device = torch.device(default_device)
+    if device.type == "cuda" and (
+        not torch.cuda.is_available() or torch.cuda.device_count() <= device.index
+    ):
+        pytest.skip(f"requires {default_device}")
+    weight = torch.tensor([[0.0, -1.0, 2.0], [0.0, 0.0, 0.0]], device="cpu")
+    expected = quantize_pack_rows(weight)
+    with device:
+        actual = quantize_pack_rows(weight)
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == weight.device
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "k,pad_k_to,padded_k",
     [

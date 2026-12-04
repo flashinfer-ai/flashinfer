@@ -2,7 +2,7 @@
 // Small-T FP8 Down+Inject for H <= 11264 and T <= small_rows_cap<H>().
 // A 16-CTA cluster keeps all token tiles in each CTA. The register-ring
 // fallback retains the small-path numerical contract for larger H or when
-// the current context cannot schedule such a cluster.
+// the launch stream's resources cannot schedule such a cluster.
 //
 // Down is a large-K, narrow-N GEMM (K = 4H, N = L + 4, M = T): K is split over
 // a 16-CTA cluster (four ranks per branch) and partial dots meet through DSMEM.
@@ -390,10 +390,10 @@ cudaError_t launch(const detail::DownParams& params, int64_t tiles, cudaStream_t
   return cudaLaunchKernelEx(&config, down_nt_kernel<H, NT>, params);
 }
 
-// Query the current context: device-only caching misses resource partitions and
+// Query the launch stream: device-only caching misses resource partitions and
 // a mutable process-wide cache would race between independent host callers.
 template <int H, int NT>
-bool cluster_supported() {
+bool cluster_supported(cudaStream_t stream) {
   size_t smem = 0;
   int clusters = 0;
   cudaError_t err = configure<H, NT>(smem);
@@ -407,6 +407,7 @@ bool cluster_supported() {
     config.gridDim = dim3(kClusterSize);
     config.blockDim = dim3(kThreads);
     config.dynamicSmemBytes = smem;
+    config.stream = stream;
     config.attrs = &attr;
     config.numAttrs = 1;
     err = cudaOccupancyMaxActiveClusters(&clusters, down_nt_kernel<H, NT>, &config);
@@ -472,7 +473,7 @@ cudaError_t launch_down(const nv_bfloat16* residual, const float* sums, const ui
       if constexpr (NT * kTokenTile > kRowsCap) {
         return cudaErrorInvalidValue;
       } else {
-        if (!detail_launch::cluster_supported<H, NT>()) return fallback();
+        if (!detail_launch::cluster_supported<H, NT>(stream)) return fallback();
         return detail_launch::launch<H, NT>(params, tiles, stream);
       }
     };
