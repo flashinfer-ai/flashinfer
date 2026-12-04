@@ -560,6 +560,7 @@ class CudnnBatchInvariantAttention:
             self._plan_graph(
                 dict(
                     dt=dt,
+                    kv_dt=kv_dt,
                     D=D,
                     Hq=Hq,
                     Hkv=Hkv,
