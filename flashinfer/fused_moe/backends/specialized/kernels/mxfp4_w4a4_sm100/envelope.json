@@ -1,0 +1,9 @@
+{
+  "compute_capabilities": [[10, 0], [10, 3]],
+  "top_k": [8],
+  "num_experts": {"min": 128, "max": 384},
+  "expert_parallel_max_split": 64,
+  "hidden_size": {"min": 4096, "max": 7168, "multiple_of": 256},
+  "intermediate_size": {"min": 256, "max": 2048, "multiple_of": 256},
+  "max_tokens": 16384
+}

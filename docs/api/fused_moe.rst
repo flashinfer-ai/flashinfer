@@ -229,6 +229,90 @@ The old ``flashinfer.experimental.cudnn_frost_selected_kernels_moe_grouped_gemm`
 imports are compatibility aliases for one release after graduation. The separate
 ``cudnn_frost_grouped_gemm1_swiglu`` API remains experimental.
 
+Specialized backend
+~~~~~~~~~~~~~~~~~~~
+
+``SpecializedMoEConfig`` is the backend of MoE kernels generated for one served
+configuration each: a model's expert geometry, routing, quantization and token
+counts on one GPU architecture. Each kernel registers automatically as a
+subpackage of ``flashinfer/fused_moe/backends/specialized/kernels/`` and reads
+the weight view of the backend whose data path it computes, so the default
+backend list includes it, first, at no preparation cost. ``MoELayer`` binds the
+kernels that serve its configuration and runs every other call on its other
+candidates. A kernel admits only the calls where it was measured faster than the
+other backends, so outside :func:`flashinfer.autotune` ``MoELayer`` runs a call
+a kernel admits on it without timing the other candidates; under
+``autotune(True)`` it times the backend against them like any candidate. A
+kernel is built for a device by the first eager call it admits. Under CUDA Graph
+capture it runs a call only when the layer already selected it eagerly for that
+token count; any other captured call, including the first call of a token count
+under capture, is captured on another candidate, untimed. That fallback needs
+another configured backend that accepts the call and whose weight view is
+prepared (in the default list, the backend whose view the kernel reads); with
+``SpecializedMoEConfig`` alone the call raises ``NotImplementedError``. Make an
+eager call of every token count before capturing it.
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` keeps every call on the other
+candidates, including a selection stored before it was set.
+``flashinfer.fused_moe.backends.specialized.registered_kernels()`` lists the
+kernels and ``flashinfer.fused_moe.backends.specialized.stats()`` returns their
+diagnostics.
+
+A kernel may instead own its weight view, one layout for all of its token counts:
+``SpecializedMoEConfig.prepare_weights`` builds it for a layer the kernel serves,
+and the caller registers it with ``MoEWeightPack.prepare_for("specialized", view)``.
+The choice is made once per layer, when the weights are prepared: for a layer no
+such kernel serves, or while ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is set,
+``prepare_weights`` raises ``NotImplementedError`` and the caller prepares another
+backend's view instead. A layer holding the view runs every call on the kernel
+(it holds no other copy of its experts), also when the kill switch is set later
+and under CUDA Graph capture: the capture rule above is for kernels that read
+another backend's view, while a layer holding the kernel's own view has no other
+candidate, so its captured calls run on the kernel. Its first eager call, or
+``prepare_weights`` given the layer's ``MoEConfig``, builds every token count up
+to ``tune_max_num_tokens``, so a capture never compiles; a call captured before
+either raises. The kernel ``mxfp4_w4a4_sm100`` works
+this way: MXFP4 x MXFP4 on SM100 and SM103 for top-k 8, 128 to 384 experts (all
+local or an equal slice of at least 1/64 of them), hidden size 4096 to 7168 and
+intermediate size 256 to 2048 in multiples of 256, with BF16 activations
+(quantized in-kernel), pre-routed or with single-group DeepSeek-V3 routing from
+router logits, and every token count up to the layer's ``tune_max_num_tokens``
+(``MoELayer`` rejects a larger call, as for every backend). The pipelines are
+built for at most 16384 tokens per launch, so with a ceiling above that a call of
+more than 16384 tokens runs as full 16384-token slices followed by the remainder,
+on the same workspaces. A MXFP4 x MXFP4 layer outside that envelope that
+``BatchInvariantFp4Config`` serves (the full expert set with
+``do_finalize=True``, which both backends require, and a routing bias with
+DeepSeek-V3 routing from router logits), for example intermediate size 128,
+top-k other than 8 or grouped DeepSeek-V3 routing, is prepared for it instead,
+and one ``MoELayer`` built with
+``BackendOptions((SpecializedMoEConfig(), BatchInvariantFp4Config()))`` serves
+both kinds of layer, each holding one weight view. The batch-invariant backend
+is the correctness and rollback path of the layers it serves, not an accelerated
+one: those layers (GLM-5.3 at MoE TP16 among them) run correctly on it, and the
+kill switch moves every layer whose weights are prepared while it is set onto
+it, at about 1.1x to 2.2x the kernel's time per call. The switch is read when the
+weights are prepared, so it does not move a layer that already holds the
+kernel's view: to roll a loaded model back, set it, prepare the weights again,
+rebuild the ``MoELayer`` and capture its CUDA Graphs again. Give it pre-routed
+top-k ids where the caller has them (its router-logits path adds 7 to
+23 us at one token). It serves no expert-parallel shard, so a shard the kernel
+declines (outside its envelope, or any shard while the kill switch is set) has
+no MXFP4 x MXFP4 backend: ``prepare_weights`` given the layer's ``MoEConfig``
+raises ``NoEligibleBackend`` with the reason while the weights are loaded. That
+is the fail-fast check: building the ``MoELayer`` raises it too only for a shard
+outside the envelope, while under the kill switch (which construction does not
+read) a shard inside the envelope builds its ``MoELayer`` and would fail only at
+its first call. The kernel's
+workspaces are shared by the layers of one geometry on a device (GLM-5.3 TP4:
+about 2.9 GB up to 8192 tokens, 3.9 GB for a ceiling of 16384 tokens or more;
+TP1 4.7 GB, EP8 2.4 GB), so run those layers in stream order on one stream, as a
+model's layers run.
+
+.. autosummary::
+    :toctree: ../generated
+
+    SpecializedMoEConfig
+
 Utility Functions
 -----------------
 
