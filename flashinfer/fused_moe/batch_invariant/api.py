@@ -670,8 +670,11 @@ def launch_handle(
     if h is None:
         from .blocks.compile import raster_arg
 
+        kernel = build(
+            *args
+        )  # first: a record outside the space is refused by its compile
         clusters = persistent_clusters(device, config)
-        h = LaunchHandle(build(*args), clusters, raster_arg(config))
+        h = LaunchHandle(kernel, clusters, raster_arg(config))
         if (
             config.grid_clusters
             or _CO_RESIDENT.get((index, config.cluster_m * config.cluster_n))

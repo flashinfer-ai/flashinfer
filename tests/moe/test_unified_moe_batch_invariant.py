@@ -4357,3 +4357,24 @@ def test_a_weight_view_for_another_shape_is_unsupported_not_malformed():
             layer(pack, W)
         view[name] = saved
         assert torch.equal(bits(layer(pack, W)), ref), name
+
+
+def test_a_launch_handle_builds_its_kernel_before_it_asks_the_cluster_count(
+    monkeypatch,
+):
+    """``api.launch_handle`` fetches the compiled object first: a record outside the record space fails in its compile
+    (the getter's own refusal), not in the device's cluster query for a cluster shape no device has."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    asked = []
+    monkeypatch.setattr(api, "persistent_clusters", lambda d, c: asked.append(1) or 1)
+
+    def build():
+        raise AssertionError("no such record")
+
+    cfg = Knobs((128, 128), (1, 2), False, True, "m", 1)
+    api.clear_kernel_cache()
+    with pytest.raises(AssertionError, match="no such record"):
+        api.launch_handle(torch.device("cuda", 0), cfg, ("probe",), build)
+    assert not asked and not api._HANDLES
