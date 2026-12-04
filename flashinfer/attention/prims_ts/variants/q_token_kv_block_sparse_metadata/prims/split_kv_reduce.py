@@ -99,7 +99,7 @@ def fused_split_kv_reduce_16w(
                 )
                 lse_lane = lse_p.load(alignment=4)
 
-            max_bfly_s = 32 if cfg.use_adaptive_wf else cfg.splits_kv
+            max_bfly_s = 32
             m_max = lse_lane
             for bi in cutlass.range_constexpr(5):
                 if cutlass.const_expr((16 >> bi) < max_bfly_s):
@@ -423,13 +423,14 @@ def cluster_dsmem_split_reduce_16w(
     cur_q_off: Int32,
     cur_q_len: Int32,
     active_splits: Int32,
+    runtime_splits: Int32,
     dsmem_o_base: Int32,
     dsmem_lse_base: Int32,
     o_ptr: cute.Pointer,
     *,
     cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
 ) -> None:
-    """All-S-CTAs x 16-warp cooperative Cluster-DSMEM split-KV reduction.
+    """All-S-CTAs x 16-warp cooperative Cluster-DSMEM split-KV reduction with runtime S.
 
     Every split CTA holds its normalized BF16 O (XOR-swizzled 0-way conflict)
     and FP32 LSE inside dead sXF SMEM. Each CTA reduces 1/S of the output rows
@@ -438,93 +439,102 @@ def cluster_dsmem_split_reduce_16w(
     total_valid_rows = cur_q_len * Int32(cfg.heads_q_per_kv)
     col_byte_off = Int64(lane * 16)
 
-    # Parallel multi-warp-per-row DSMEM reduction for G=1 S in {4, 8, 16}!
-    # All S peer DSMEM reads fire simultaneously across S warps per row instead of 1 serial warp!
-    if cutlass.const_expr(cfg.is_direct_q1 and (cfg.splits_kv in (4, 8, 16))):
-        smem_scratch_base = dsmem_o_base - Int32(cfg.smem_xf_offset)
-        s_shift = 2 if cfg.splits_kv == 4 else (3 if cfg.splits_kv == 8 else 4)
-        rows_per_cta = max(1, cfg.heads_q_per_kv // cfg.splits_kv)
-        row_slot = warp_idx >> Int32(s_shift)
-        s_peer = warp_idx & Int32(cfg.splits_kv - 1)
-        active_w = row_slot < Int32(rows_per_cta)
-        r_idx = cluster_rank + row_slot * Int32(cfg.splits_kv)
-        if active_w & (r_idx < total_valid_rows):
-            lse_lane = Float32(-Float32.inf)
-            if lane < active_splits:
-                lse_lane = ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
-            m_max = lse_lane
-            for bi in cutlass.range_constexpr(4):
-                if cutlass.const_expr((8 >> bi) < cfg.splits_kv):
+    skip_generic = cutlass.Boolean(False)
+
+    # Parallel multi-warp-per-row DSMEM reduction for G=1 with S in {4, 8, 16}.
+    if cutlass.const_expr(cfg.is_direct_q1):
+        is_pow2_mw = (
+            (runtime_splits == Int32(4))
+            | (runtime_splits == Int32(8))
+            | (runtime_splits == Int32(16))
+        )
+        if is_pow2_mw:
+            skip_generic = cutlass.Boolean(True)
+            smem_scratch_base = dsmem_o_base - Int32(cfg.smem_xf_offset)
+            s_shift = cutlass.select_(
+                runtime_splits == Int32(4),
+                Int32(2),
+                cutlass.select_(runtime_splits == Int32(8), Int32(3), Int32(4)),
+            )
+            rows_per_cta = cute.math.max(Int32(1), Int32(cfg.heads_q_per_kv) >> s_shift)
+            row_slot = warp_idx >> s_shift
+            s_peer = warp_idx & (runtime_splits - Int32(1))
+            active_w = row_slot < rows_per_cta
+            r_idx = cluster_rank + row_slot * runtime_splits
+            if active_w & (r_idx < total_valid_rows):
+                lse_lane = Float32(-Float32.inf)
+                if lane < active_splits:
+                    lse_lane = ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
+                m_max = lse_lane
+                for bi in cutlass.range_constexpr(4):
                     peer = Float32(
                         prims.shfl_sync(
                             0xFFFFFFFF, m_max, (8 >> bi), 0x1F, prims.Shfl.BFLY
                         )
                     )
                     m_max = cute.math.max(m_max, peer, ftz=True)
-            w_lane = Float32(0.0)
-            if (lane < active_splits) & (lse_lane > Float32(-1.0e30)):
-                w_lane = cute.math.exp2(lse_lane - m_max, fastmath=True)
-            w_sum = w_lane
-            for bi in cutlass.range_constexpr(4):
-                if cutlass.const_expr((8 >> bi) < cfg.splits_kv):
+                w_lane = Float32(0.0)
+                if (lane < active_splits) & (lse_lane > Float32(-1.0e30)):
+                    w_lane = cute.math.exp2(lse_lane - m_max, fastmath=True)
+                w_sum = w_lane
+                for bi in cutlass.range_constexpr(4):
                     peer_w = Float32(
                         prims.shfl_sync(
                             0xFFFFFFFF, w_sum, (8 >> bi), 0x1F, prims.Shfl.BFLY
                         )
                     )
                     w_sum = w_sum + peer_w
-            inv_sum = cute.math.rcp(
-                cute.math.max(w_sum, Float32(1.0e-12), ftz=True), approx=True
-            )
-            norm_w_lane = w_lane * inv_sum
-            ws = Float32(
-                prims.shfl_sync(0xFFFFFFFF, norm_w_lane, s_peer, 0x1F, prims.Shfl.IDX)
-            )
-            a0 = Float32(0.0)
-            a1 = Float32(0.0)
-            a2 = Float32(0.0)
-            a3 = Float32(0.0)
-            a4 = Float32(0.0)
-            a5 = Float32(0.0)
-            a6 = Float32(0.0)
-            a7 = Float32(0.0)
-            if s_peer < active_splits:
-                swz_off = (lane ^ (r_idx & Int32(7))) << Int32(4)
-                row_smem_addr = dsmem_o_base + (r_idx << Int32(9)) + swz_off
-                q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, s_peer)
-                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-                    q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
+                inv_sum = cute.math.rcp(
+                    cute.math.max(w_sum, Float32(1.0e-12), ftz=True), approx=True
                 )
-            # Store 8 scaled FP32 dims per lane into dead sQ SMEM (0-way bank conflict: 128 B/dim!)
-            w_base = smem_scratch_base + warp_idx * Int32(1024) + (lane << Int32(2))
-            st_shared_f32(w_base + Int32(0), a0)
-            st_shared_f32(w_base + Int32(128), a1)
-            st_shared_f32(w_base + Int32(256), a2)
-            st_shared_f32(w_base + Int32(384), a3)
-            st_shared_f32(w_base + Int32(512), a4)
-            st_shared_f32(w_base + Int32(640), a5)
-            st_shared_f32(w_base + Int32(768), a6)
-            st_shared_f32(w_base + Int32(896), a7)
+                norm_w_lane = w_lane * inv_sum
+                ws = Float32(
+                    prims.shfl_sync(
+                        0xFFFFFFFF, norm_w_lane, s_peer, 0x1F, prims.Shfl.IDX
+                    )
+                )
+                a0 = Float32(0.0)
+                a1 = Float32(0.0)
+                a2 = Float32(0.0)
+                a3 = Float32(0.0)
+                a4 = Float32(0.0)
+                a5 = Float32(0.0)
+                a6 = Float32(0.0)
+                a7 = Float32(0.0)
+                if s_peer < active_splits:
+                    swz_off = (lane ^ (r_idx & Int32(7))) << Int32(4)
+                    row_smem_addr = dsmem_o_base + (r_idx << Int32(9)) + swz_off
+                    q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, s_peer)
+                    a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
+                        q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
+                    )
+                w_base = smem_scratch_base + warp_idx * Int32(1024) + (lane << Int32(2))
+                st_shared_f32(w_base + Int32(0), a0)
+                st_shared_f32(w_base + Int32(128), a1)
+                st_shared_f32(w_base + Int32(256), a2)
+                st_shared_f32(w_base + Int32(384), a3)
+                st_shared_f32(w_base + Int32(512), a4)
+                st_shared_f32(w_base + Int32(640), a5)
+                st_shared_f32(w_base + Int32(768), a6)
+                st_shared_f32(w_base + Int32(896), a7)
 
-        # CTA-wide barrier outside predicate so all 512 threads converge cleanly
-        prims.barrier_cta_sync(2, thread_count=512)
+            prims.barrier_cta_sync(2, thread_count=512)
 
-        is_reducer = (s_peer == Int32(0)) & active_w & (r_idx < total_valid_rows)
-        if is_reducer:
-            base_w = row_slot << Int32(s_shift)
-            r0 = Float32(0.0)
-            r1 = Float32(0.0)
-            r2 = Float32(0.0)
-            r3 = Float32(0.0)
-            r4 = Float32(0.0)
-            r5 = Float32(0.0)
-            r6 = Float32(0.0)
-            r7 = Float32(0.0)
-            for s in cutlass.range_constexpr(cfg.splits_kv):
-                if Int32(s) < active_splits:
+            is_reducer = (s_peer == Int32(0)) & active_w & (r_idx < total_valid_rows)
+            if is_reducer:
+                base_w = row_slot << s_shift
+                r0 = Float32(0.0)
+                r1 = Float32(0.0)
+                r2 = Float32(0.0)
+                r3 = Float32(0.0)
+                r4 = Float32(0.0)
+                r5 = Float32(0.0)
+                r6 = Float32(0.0)
+                r7 = Float32(0.0)
+                for s in cutlass.range(active_splits, unroll=1):
                     sb = (
                         smem_scratch_base
-                        + (base_w + Int32(s)) * Int32(1024)
+                        + (base_w + s) * Int32(1024)
                         + (lane << Int32(2))
                     )
                     r0 = r0 + cute.arch.inline_ptx(
@@ -567,22 +577,18 @@ def cluster_dsmem_split_reduce_16w(
                         write_only_types=[Float32],
                         read_only_args=[sb + Int32(896)],
                     )
-            o0, o1, o2, o3 = scale_pack8_o_bf16(r0, r1, r2, r3, r4, r5, r6, r7)
-            phys_row = (
-                cur_q_off * Int32(cfg.num_kv_heads * cfg.heads_q_per_kv)
-                + cur_hk * Int32(cfg.heads_q_per_kv)
-                + r_idx
-            )
-            dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
-            st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
-        return
+                o0, o1, o2, o3 = scale_pack8_o_bf16(r0, r1, r2, r3, r4, r5, r6, r7)
+                phys_row = (
+                    cur_q_off * Int32(cfg.num_kv_heads * cfg.heads_q_per_kv)
+                    + cur_hk * Int32(cfg.heads_q_per_kv)
+                    + r_idx
+                )
+                dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
+                st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
 
-    # 2-warp-per-row parallel Cluster-4 DSMEM reduction for Q64 with <= 32 valid rows (16Q/2KV M=64 G=4)!
-    skip_generic = cutlass.Boolean(False)
-    if cutlass.const_expr(
-        (not cfg.is_direct_q1) and (cfg.tile_q == 64) and (cfg.splits_kv == 4)
-    ):
-        if total_valid_rows <= Int32(32):
+    # 2-warp-per-row parallel Cluster-4 DSMEM reduction for Q64 with <= 32 valid rows.
+    if cutlass.const_expr((not cfg.is_direct_q1) and (cfg.tile_q == 64)):
+        if (runtime_splits == Int32(4)) & (total_valid_rows <= Int32(32)):
             skip_generic = cutlass.Boolean(True)
             cluster4_q32_reduce_16w(
                 warp_idx,
@@ -599,10 +605,10 @@ def cluster_dsmem_split_reduce_16w(
             )
 
     max_rows = cfg.heads_q_per_kv if cfg.is_direct_q1 else cfg.tile_q
-    n_passes = (max_rows + 16 * cfg.splits_kv - 1) // (16 * cfg.splits_kv)
+    n_passes = (max_rows + 31) // 32
 
     for pass_i in cutlass.range_constexpr(n_passes):
-        r_idx = cluster_rank + (Int32(pass_i * 16) + warp_idx) * Int32(cfg.splits_kv)
+        r_idx = cluster_rank + (Int32(pass_i * 16) + warp_idx) * runtime_splits
         if (not skip_generic) & (r_idx < total_valid_rows):
             lse_lane = Float32(-Float32.inf)
             if lane < active_splits:
@@ -610,17 +616,16 @@ def cluster_dsmem_split_reduce_16w(
 
             m_max = lse_lane
             for bi in cutlass.range_constexpr(4):
-                if cutlass.const_expr((8 >> bi) < cfg.splits_kv):
-                    peer = Float32(
-                        prims.shfl_sync(
-                            thread_mask=0xFFFFFFFF,
-                            val=m_max,
-                            offset=(8 >> bi),
-                            mask_and_clamp=0x1F,
-                            kind=prims.Shfl.BFLY,
-                        )
+                peer = Float32(
+                    prims.shfl_sync(
+                        thread_mask=0xFFFFFFFF,
+                        val=m_max,
+                        offset=(8 >> bi),
+                        mask_and_clamp=0x1F,
+                        kind=prims.Shfl.BFLY,
                     )
-                    m_max = cute.math.max(m_max, peer, ftz=True)
+                )
+                m_max = cute.math.max(m_max, peer, ftz=True)
 
             w_lane = Float32(0.0)
             if (lane < active_splits) & (lse_lane > Float32(-1.0e30)):
@@ -628,17 +633,16 @@ def cluster_dsmem_split_reduce_16w(
 
             w_sum = w_lane
             for bi in cutlass.range_constexpr(4):
-                if cutlass.const_expr((8 >> bi) < cfg.splits_kv):
-                    peer_w = Float32(
-                        prims.shfl_sync(
-                            thread_mask=0xFFFFFFFF,
-                            val=w_sum,
-                            offset=(8 >> bi),
-                            mask_and_clamp=0x1F,
-                            kind=prims.Shfl.BFLY,
-                        )
+                peer_w = Float32(
+                    prims.shfl_sync(
+                        thread_mask=0xFFFFFFFF,
+                        val=w_sum,
+                        offset=(8 >> bi),
+                        mask_and_clamp=0x1F,
+                        kind=prims.Shfl.BFLY,
                     )
-                    w_sum = w_sum + peer_w
+                )
+                w_sum = w_sum + peer_w
 
             inv_sum = cute.math.rcp(
                 cute.math.max(w_sum, Float32(1.0e-12), ftz=True), approx=True
@@ -657,17 +661,14 @@ def cluster_dsmem_split_reduce_16w(
             swz_off = (lane ^ (r_idx & Int32(7))) << Int32(4)
             row_smem_addr = dsmem_o_base + (r_idx << Int32(9)) + swz_off
 
-            for s in cutlass.range_constexpr(cfg.splits_kv):
-                if Int32(s) < active_splits:
-                    ws = Float32(
-                        prims.shfl_sync(
-                            0xFFFFFFFF, norm_w_lane, Int32(s), 0x1F, prims.Shfl.IDX
-                        )
-                    )
-                    q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, Int32(s))
-                    a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-                        q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
-                    )
+            for s in cutlass.range(active_splits, unroll=1):
+                ws = Float32(
+                    prims.shfl_sync(0xFFFFFFFF, norm_w_lane, s, 0x1F, prims.Shfl.IDX)
+                )
+                q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, s)
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
+                    q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
+                )
 
             o0, o1, o2, o3 = scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
             q_tok_in_grp = r_idx // Int32(cfg.heads_q_per_kv)

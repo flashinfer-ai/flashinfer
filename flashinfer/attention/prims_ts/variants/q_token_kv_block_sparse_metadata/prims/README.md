@@ -43,7 +43,8 @@ four warp groups with zero local spills:
   `kv_len <= 64` single-pass overlapped `mma.sync.m16n8k16` mma.sync kernel).
 - **Cooperative Cluster-DSMEM split-KV (`split_kv_reduce.py`):** post-mainloop,
   all 16 warps cooperatively reduce partials in dead `sXF` SMEM across
-  `cluster=[S, 1, 1]` (`S = 2..16`), eliminating standalone `reduction.py` launches.
+  dynamic `cluster=(runtime_splits, 1, 1)` (`S = 2..8, 16`) from one compiled cubin
+  per tile regime, eliminating both per-`S` recompilation and standalone `reduction.py` launches.
 - **Persistent CLC + Tail-64 2-Split (`nvfp4_tcgen05_kernel.py`, `launch.py`):**
   wave-aware tail splitting splits the final 64 longest-first routes into two
   halves with a lock-free WG0 L2 blend when `W >= 400` and `0 < W % 152 <= 88`.

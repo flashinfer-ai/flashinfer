@@ -132,6 +132,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
     num_routes: Int32,
     runtime_q_cap_rows: Int32,
     tail_unsplit_n: Int32,
+    runtime_splits: Int32,
     cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
 ) -> None:
     """16-warp (512-thread) prims QToken-KvBlock-Sparse NVFP4 BF16 attention kernel."""
@@ -449,7 +450,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
         while cur_valid:
             total_kv_tiles, tile_begin, n_tiles, active_splits = (
                 compute_cta_kv_tile_range(
-                    cur_seq_kv, init_split_idx, cur_tail_slot, cur_split_id, cfg=cfg
+                    cur_seq_kv,
+                    init_split_idx,
+                    cur_tail_slot,
+                    cur_split_id,
+                    runtime_splits,
+                    cfg=cfg,
                 )
             )
             if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
@@ -761,7 +767,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                         cfg.num_kv_heads
                                     ) + Int64(cur_hk)
                                     partial_row = (
-                                        logical_kv_idx * Int64(cfg.splits_kv)
+                                        logical_kv_idx * Int64(runtime_splits)
                                         + Int64(init_split_idx)
                                     ) * Int64(runtime_q_cap_rows) + Int64(row_idx)
                                     dst_base64 = (
@@ -1654,7 +1660,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                     ) + Int64(row_idx)
                                 else:
                                     partial_row = (
-                                        logical_kv_idx * Int64(cfg.splits_kv)
+                                        logical_kv_idx * Int64(runtime_splits)
                                         + Int64(init_split_idx)
                                     ) * Int64(runtime_q_cap_rows) + Int64(row_idx)
                                 dst_base64 = (
@@ -2055,6 +2061,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                 cur_q_off,
                 cur_q_len,
                 active_splits,
+                runtime_splits,
                 dsmem_o_base,
                 dsmem_lse_base,
                 o_ptr,
@@ -2078,7 +2085,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                     else:
                         sb0 = (
                             Int64(cur_route) * Int64(cfg.num_kv_heads) + Int64(cur_hk)
-                        ) * Int64(cfg.splits_kv)
+                        ) * Int64(runtime_splits)
                     fused_split_kv_reduce_16w(
                         warp_idx,
                         lane,
@@ -2168,7 +2175,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
 
         while cur_valid:
             _, _, n_tiles, _ = compute_cta_kv_tile_range(
-                cur_seq_kv, init_split_idx, cur_tail_slot, cur_split_id, cfg=cfg
+                cur_seq_kv,
+                init_split_idx,
+                cur_tail_slot,
+                cur_split_id,
+                runtime_splits,
+                cfg=cfg,
             )
             if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                 # Order matches Loader & MMA: K(0), [K(t+1), V(t)] for t=0..n_tiles-2, V(n_tiles-1)
@@ -2404,17 +2416,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
             prims.barrier_cluster_arrive()
             prims.barrier_cluster_wait()
             t_tot = (init_seq_kv + Int32(127)) >> Int32(7)
-            if cutlass.const_expr(cfg.splits_kv in (2, 4, 8, 16)):
-                t_act = cute.math.min(
-                    Int32(cfg.splits_kv), cute.math.max(t_tot, Int32(1))
-                )
-            else:
-                t_loc = cute.math.max(
-                    (t_tot + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv), Int32(1)
-                )
-                t_act = cute.math.min(
-                    Int32(cfg.splits_kv), (t_tot + t_loc - Int32(1)) // t_loc
-                )
+            t_act = cute.math.min(runtime_splits, cute.math.max(t_tot, Int32(1)))
             dsmem_o_base = smem_base_addr + Int32(cfg.smem_xf_offset)
             dsmem_lse_base = dsmem_o_base + Int32(cfg.tile_q * 512)
             cluster_dsmem_split_reduce_16w(
@@ -2425,6 +2427,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                 init_q_off,
                 init_q_len,
                 t_act,
+                runtime_splits,
                 dsmem_o_base,
                 dsmem_lse_base,
                 o_ptr,
@@ -2444,21 +2447,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                     )
                 else:
                     t_tot = (init_seq_kv + Int32(127)) >> Int32(7)
-                    if cutlass.const_expr(cfg.splits_kv in (2, 4, 8, 16)):
-                        t_act = cute.math.min(
-                            Int32(cfg.splits_kv), cute.math.max(t_tot, Int32(1))
-                        )
-                    else:
-                        t_loc = cute.math.max(
-                            (t_tot + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv),
-                            Int32(1),
-                        )
-                        t_act = cute.math.min(
-                            Int32(cfg.splits_kv), (t_tot + t_loc - Int32(1)) // t_loc
-                        )
+                    t_act = cute.math.min(
+                        runtime_splits, cute.math.max(t_tot, Int32(1))
+                    )
                     sb12 = (
                         Int64(init_route) * Int64(cfg.num_kv_heads) + Int64(init_hk)
-                    ) * Int64(cfg.splits_kv)
+                    ) * Int64(runtime_splits)
                 fused_split_kv_reduce_16w(
                     warp_idx,
                     lane,
@@ -2563,7 +2557,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
 
             while cur_valid:
                 _, _, n_tiles, _ = compute_cta_kv_tile_range(
-                    cur_seq_kv, init_split_idx, cur_tail_slot, cur_split_id, cfg=cfg
+                    cur_seq_kv,
+                    init_split_idx,
+                    cur_tail_slot,
+                    cur_split_id,
+                    runtime_splits,
+                    cfg=cfg,
                 )
                 if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                     # Wait Q tile
@@ -3115,7 +3114,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
 
             while cur_valid:
                 _, tile_begin, n_tiles, _ = compute_cta_kv_tile_range(
-                    cur_seq_kv, init_split_idx, cur_q1_req, cur_q1_vis, cfg=cfg
+                    cur_seq_kv,
+                    init_split_idx,
+                    cur_q1_req,
+                    cur_q1_vis,
+                    runtime_splits,
+                    cfg=cfg,
                 )
                 if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                     num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
@@ -3511,7 +3515,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
 
                 while cur_valid:
                     _, tile_begin, n_tiles, _ = compute_cta_kv_tile_range(
-                        cur_seq_kv, init_split_idx, cur_q1_req, cur_q1_vis, cfg=cfg
+                        cur_seq_kv,
+                        init_split_idx,
+                        cur_q1_req,
+                        cur_q1_vis,
+                        runtime_splits,
+                        cfg=cfg,
                     )
                     if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                         num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
@@ -3992,17 +4001,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
             prims.barrier_cluster_arrive()
             prims.barrier_cluster_wait()
             t_tot = (init_seq_kv + Int32(127)) >> Int32(7)
-            if cutlass.const_expr(cfg.splits_kv in (2, 4, 8, 16)):
-                t_act = cute.math.min(
-                    Int32(cfg.splits_kv), cute.math.max(t_tot, Int32(1))
-                )
-            else:
-                t_loc = cute.math.max(
-                    (t_tot + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv), Int32(1)
-                )
-                t_act = cute.math.min(
-                    Int32(cfg.splits_kv), (t_tot + t_loc - Int32(1)) // t_loc
-                )
+            t_act = cute.math.min(runtime_splits, cute.math.max(t_tot, Int32(1)))
             dsmem_o_base = smem_base_addr + Int32(cfg.smem_xf_offset)
             dsmem_lse_base = dsmem_o_base + Int32(cfg.tile_q * 512)
             cluster_dsmem_split_reduce_16w(
@@ -4013,6 +4012,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                 init_q_off,
                 init_q_len,
                 t_act,
+                runtime_splits,
                 dsmem_o_base,
                 dsmem_lse_base,
                 o_ptr,
@@ -4028,21 +4028,12 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                     sb3 = Int64(init_hk) * Int64(tail_unsplit_n) + Int64(init_q1_vis)
                 else:
                     t_tot = (init_seq_kv + Int32(127)) >> Int32(7)
-                    if cutlass.const_expr(cfg.splits_kv in (2, 4, 8, 16)):
-                        t_act = cute.math.min(
-                            Int32(cfg.splits_kv), cute.math.max(t_tot, Int32(1))
-                        )
-                    else:
-                        t_loc = cute.math.max(
-                            (t_tot + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv),
-                            Int32(1),
-                        )
-                        t_act = cute.math.min(
-                            Int32(cfg.splits_kv), (t_tot + t_loc - Int32(1)) // t_loc
-                        )
+                    t_act = cute.math.min(
+                        runtime_splits, cute.math.max(t_tot, Int32(1))
+                    )
                     sb3 = (
                         Int64(init_route) * Int64(cfg.num_kv_heads) + Int64(init_hk)
-                    ) * Int64(cfg.splits_kv)
+                    ) * Int64(runtime_splits)
                 fused_split_kv_reduce_16w(
                     warp_idx,
                     lane,

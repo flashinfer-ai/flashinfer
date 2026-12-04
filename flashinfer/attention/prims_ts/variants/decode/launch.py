@@ -581,6 +581,9 @@ def get_compiled_decode(
                 direct_q1_inputs,
                 stream,
                 prims_cfg,
+                requested_splits
+                if static_cfg.runtime_split_kv
+                else Int32(static_cfg.splits_kv),
                 Int32(partial_o.shape[-2])
                 if static_cfg.use_split_kv
                 else max_q_len * Int32(static_num_qo_heads // static_num_kv_heads),
@@ -1677,7 +1680,24 @@ def resolve_decode_launch_spec(
                 )
 
     requested_splits = int(cfg.splits_kv)
-    if cfg.use_split_kv and not use_q_token_kv_block_sparse_route:
+    if (
+        cfg.use_split_kv
+        and use_q_token_kv_block_sparse_route
+        and uses_nvfp4_prims_scratch(cfg, head_dim)
+        and page_size == 4
+        and (storage_page_size or page_size) % 4 == 0
+        and not cfg.use_persistent_scheduler
+        and not cfg.use_cluster_smem_reduction
+    ):
+        # Collapse all split-KV fanouts S in {2..32} into one compiled cubin
+        # per tile regime via runtime requested_splits and dynamic cluster launch.
+        cfg = replace(
+            cfg,
+            splits_kv=32,
+            max_splits_kv=32,
+            runtime_split_kv=True,
+        )
+    elif cfg.use_split_kv and not use_q_token_kv_block_sparse_route:
         sm_count = get_device_sm_count(torch.device("cuda", device_index))
         requested_splits = min(requested_splits, sm_count)
         # GMEM capacity is a device bound, independent of the runtime fanout.

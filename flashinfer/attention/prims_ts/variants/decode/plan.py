@@ -357,7 +357,11 @@ def prepare_batch_decode_plan(
         # Longest-first dispatch pays for multi-wave persistent CLC AND multi-wave
         # split-KV (e.g. M=1024 S=2 = 256 CTAs / 1.68 waves on 152 SMs at P>=32K).
         tile = sparse_selection.TILE_SIZE_KV
-        split_fanout = int(spec.config.splits_kv) if spec.config.use_split_kv else 1
+        split_fanout = (
+            int(spec.requested_splits or spec.config.splits_kv)
+            if spec.config.use_split_kv
+            else 1
+        )
         work_items = batch_size * num_kv_heads * split_fanout
         sm_count = get_device_sm_count(torch.device("cuda", device_index))
         if spec.config.use_persistent_scheduler:

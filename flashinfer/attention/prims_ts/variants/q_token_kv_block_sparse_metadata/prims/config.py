@@ -149,10 +149,8 @@ class Nvfp4PrimsConfig:
     use_persistent: bool
     # True when longest-first route ordering is stored after seq_lens_kv.
     use_route_order: bool
-    # True to partition each route across splits_kv CTAs and reduce internally.
+    # True to partition each route across runtime_splits CTAs and reduce internally.
     use_split_kv: bool
-    # Configured split-KV fanout (1 when not split).
-    splits_kv: int
     # True to wait on programmatic dependent launch (PDL) from metadata.
     use_pdl: bool
     # Head span encoded into head-aware flat HND rows locators (1 or num_kv_heads).
@@ -178,9 +176,12 @@ class Nvfp4PrimsConfig:
     # True when launch-time wave analysis enables Tail-64 2-Split on the final 64 routes
     # of a multi-wave persistent Q64/Q128 launch to eliminate wave-tail quantization.
     enable_tail_split: bool = False
-    # True when launch-time policy enables 1-wave 152-SM on-GPU minimax water-filling
+    # True when launch-time policy enables 1-wave SM-wide on-GPU minimax water-filling
     # split-KV on interleaved-rows launches with num_routes * num_kv_heads == 64.
     enable_adaptive_wf: bool = False
+    # True for the dynamic Cluster-DSMEM split-KV specialization (launched with
+    # runtime cluster=(runtime_splits, 1, 1) for all S in {2..8, 16}).
+    use_cluster_dsmem: bool = False
 
     @property
     def subpages_per_page(self) -> int:
@@ -215,19 +216,13 @@ class Nvfp4PrimsConfig:
 
     @property
     def use_cluster_dsmem_reduce(self) -> bool:
-        """Whether split-KV partials are reduced across the CTA cluster via DSMEM.
-
-        Adaptive water-filling uses variable per-route split counts over L2;
-        fixed split-KV launches with S in [2, 8] (plus S = 16 for G = 1) fit in
-        one hardware wave of CTA clusters and reduce directly in dead sXF SMEM.
-        """
-        if self.use_adaptive_wf:
-            return False
-        if not (self.use_split_kv and (not self.use_persistent)):
-            return False
-        if self.is_direct_q1:
-            return (2 <= self.splits_kv <= 6) or (self.splits_kv in (8, 16))
-        return 2 <= self.splits_kv <= 8
+        """Whether split-KV partials are reduced across the CTA cluster via DSMEM."""
+        return (
+            self.use_cluster_dsmem
+            and self.use_split_kv
+            and (not self.use_persistent)
+            and (not self.use_adaptive_wf)
+        )
 
     @property
     def use_fused_split_reduce(self) -> bool:
@@ -235,9 +230,7 @@ class Nvfp4PrimsConfig:
         return (
             self.use_cluster_dsmem_reduce
             or self.use_adaptive_wf
-            or (
-                self.use_split_kv and (not self.use_persistent) and self.splits_kv <= 32
-            )
+            or (self.use_split_kv and (not self.use_persistent))
         )
 
     @property
@@ -424,7 +417,6 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
         use_persistent=bool(cfg.use_persistent_scheduler),
         use_route_order=bool(cfg.balanced_scheduler),
         use_split_kv=bool(cfg.use_split_kv),
-        splits_kv=int(cfg.splits_kv) if cfg.use_split_kv else 1,
         use_pdl=bool(cfg.use_pdl),
         flat_locator_heads=(
             int(cfg.flat_native_kv_num_heads) if cfg.use_flat_native_kv_tma else 1

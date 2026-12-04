@@ -504,14 +504,14 @@ def compute_cta_kv_tile_range(
     init_split_idx: Int32,
     slot_or_req: Int32,
     split_or_vis: Int32,
+    runtime_splits: Int32,
     *,
     cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
 ):
     """Compute ``(total_kv_tiles, tile_begin, n_tiles, active_splits)`` for this CTA.
 
-    Handles all five KV-partitioning modes uniformly across WG0, WG1-2, MMA,
-    and loader warps: adaptive water-filling, power-of-two balanced split-KV,
-    general split-KV, persistent Tail-64 2-Split, and unsplit routes.
+    Handles adaptive water-filling, balanced floor/ceil runtime split-KV for any
+    ``runtime_splits >= 2``, persistent Tail-64 2-Split, and unsplit routes.
     """
     total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
     tile_begin = Int32(0)
@@ -527,38 +527,20 @@ def compute_cta_kv_tile_range(
                 init_split_idx < rem_t, Int32(1), Int32(0)
             )
             active_splits = slot_or_req
-    elif cutlass.const_expr(cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))):
-        s_shift = (
-            1
-            if cfg.splits_kv == 2
-            else (2 if cfg.splits_kv == 4 else (3 if cfg.splits_kv == 8 else 4))
-        )
-        s_mask = cfg.splits_kv - 1
+    elif cutlass.const_expr(cfg.use_split_kv):
         tile_begin = init_split_idx
         n_tiles = cutlass.select_(init_split_idx < total_kv_tiles, Int32(1), Int32(0))
         active_splits = cute.math.max(total_kv_tiles, Int32(1))
-        if total_kv_tiles >= Int32(cfg.splits_kv):
-            base_t = total_kv_tiles >> Int32(s_shift)
-            rem_t = total_kv_tiles & Int32(s_mask)
-            first_big = Int32(cfg.splits_kv) - rem_t
+        if total_kv_tiles >= runtime_splits:
+            base_t = total_kv_tiles // runtime_splits
+            rem_t = total_kv_tiles - base_t * runtime_splits
+            first_big = runtime_splits - rem_t
             extra_before = cute.math.max(init_split_idx - first_big, Int32(0))
             tile_begin = init_split_idx * base_t + extra_before
             n_tiles = base_t + cutlass.select_(
                 init_split_idx >= first_big, Int32(1), Int32(0)
             )
-            active_splits = Int32(cfg.splits_kv)
-    elif cutlass.const_expr(cfg.use_split_kv):
-        local_kv_tiles = cute.math.max(
-            (total_kv_tiles + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv),
-            Int32(1),
-        )
-        tile_begin = init_split_idx * local_kv_tiles
-        tile_end = cute.math.min(tile_begin + local_kv_tiles, total_kv_tiles)
-        n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
-        active_splits = cute.math.min(
-            Int32(cfg.splits_kv),
-            (total_kv_tiles + local_kv_tiles - Int32(1)) // local_kv_tiles,
-        )
+            active_splits = runtime_splits
     elif cutlass.const_expr(cfg.use_tail_split):
         if slot_or_req >= Int32(0):
             if total_kv_tiles >= Int32(2):

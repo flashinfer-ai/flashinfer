@@ -53,6 +53,7 @@ def launch_nvfp4_prims(
     direct_q1_inputs: tuple,
     stream: cuda_drv.CUstream,
     prims_cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
+    runtime_splits: Int32,
     runtime_q_cap_rows: Int32,
     runtime_max_kv_len: Int32,
 ) -> None:
@@ -145,6 +146,7 @@ def launch_nvfp4_prims(
                 direct_q1_inputs,
                 stream,
                 prims_cfg,
+                runtime_splits,
                 runtime_q_cap_rows,
                 runtime_max_kv_len,
             )
@@ -169,6 +171,7 @@ def launch_nvfp4_prims(
             direct_q1_inputs,
             stream,
             prims_cfg,
+            runtime_splits,
             runtime_q_cap_rows,
             runtime_max_kv_len,
         )
@@ -195,6 +198,7 @@ def launch_nvfp4_prims_tcgen05(
     direct_q1_inputs: tuple,
     stream: cuda_drv.CUstream,
     prims_cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
+    runtime_splits: Int32,
     runtime_q_cap_rows: Int32,
     runtime_max_kv_len: Int32,
 ) -> None:
@@ -360,8 +364,7 @@ def launch_nvfp4_prims_tcgen05(
         q1_model_len = Int32(0)
 
     softmax_scale_log2 = Float32(softmax_scale * math.log2(math.e))
-    grid_x = Int32(prims_cfg.splits_kv) if prims_cfg.use_split_kv else Int32(1)
-    cluster_x = prims_cfg.splits_kv if prims_cfg.use_cluster_dsmem_reduce else 1
+    grid_x = runtime_splits if prims_cfg.use_split_kv else Int32(1)
     if cutlass.const_expr(
         prims_cfg.use_persistent
         and (not prims_cfg.use_split_kv)
@@ -413,6 +416,7 @@ def launch_nvfp4_prims_tcgen05(
                 num_routes,
                 runtime_q_cap_rows,
                 tail_unsplit_n,
+                Int32(1),
                 ts_cfg,
             ).launch(
                 grid=(Int32(1), Int32(1), tail_unsplit_n + tail_n + tail_n),
@@ -455,6 +459,7 @@ def launch_nvfp4_prims_tcgen05(
                 num_routes,
                 runtime_q_cap_rows,
                 Int32(0),
+                Int32(1),
                 prims_cfg,
             ).launch(
                 grid=(grid_x, h_k, num_routes),
@@ -464,18 +469,20 @@ def launch_nvfp4_prims_tcgen05(
                 min_blocks_per_mp=1,
                 use_pdl=prims_cfg.use_pdl,
             )
-    elif cutlass.const_expr(
-        prims_cfg.use_split_kv
-        and (not prims_cfg.use_persistent)
-        and (not prims_cfg.is_direct_q1)
-    ):
+    elif cutlass.const_expr(prims_cfg.use_split_kv and (not prims_cfg.use_persistent)):
         from dataclasses import replace
 
-        if cutlass.const_expr(prims_cfg.interleaved_kv) and (
-            (num_routes * h_k == Int32(64)) & (runtime_max_kv_len > Int32(2048))
-        ):
+        can_cluster = (runtime_splits >= Int32(2)) & (
+            (runtime_splits <= Int32(8))
+            | (cutlass.Boolean(prims_cfg.is_direct_q1) & (runtime_splits == Int32(16)))
+        )
+        if cutlass.const_expr(
+            prims_cfg.interleaved_kv and (not prims_cfg.is_direct_q1)
+        ) and ((num_routes * h_k == Int32(64)) & (runtime_max_kv_len > Int32(2048))):
             wf_budget = Int32(prims_cfg.sm_count) // h_k
-            wf_cfg = replace(prims_cfg, enable_adaptive_wf=True)
+            wf_cfg = replace(
+                prims_cfg, enable_adaptive_wf=True, use_cluster_dsmem=False
+            )
             q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,
                 tma_desc_k,
@@ -508,6 +515,7 @@ def launch_nvfp4_prims_tcgen05(
                 num_routes,
                 runtime_q_cap_rows,
                 wf_budget,
+                runtime_splits,
                 wf_cfg,
             ).launch(
                 grid=(Int32(1), h_k, wf_budget),
@@ -517,7 +525,8 @@ def launch_nvfp4_prims_tcgen05(
                 min_blocks_per_mp=1,
                 use_pdl=prims_cfg.use_pdl,
             )
-        else:
+        elif can_cluster:
+            dsmem_cfg = replace(prims_cfg, use_cluster_dsmem=True)
             q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,
                 tma_desc_k,
@@ -550,11 +559,56 @@ def launch_nvfp4_prims_tcgen05(
                 num_routes,
                 runtime_q_cap_rows,
                 Int32(0),
-                prims_cfg,
+                runtime_splits,
+                dsmem_cfg,
             ).launch(
-                grid=(grid_x, h_k, num_routes),
+                grid=(runtime_splits, h_k, num_routes),
                 block=[512, 1, 1],
-                cluster=[cluster_x, 1, 1],
+                cluster=(runtime_splits, Int32(1), Int32(1)),
+                stream=stream,
+                min_blocks_per_mp=1,
+                use_pdl=prims_cfg.use_pdl,
+            )
+        else:
+            l2_cfg = replace(prims_cfg, use_cluster_dsmem=False)
+            q_token_kv_block_nvfp4_tcgen05_kernel(
+                tma_desc_q,
+                tma_desc_k,
+                tma_desc_v,
+                tma_desc_k_sf,
+                tma_desc_v_sf,
+                k_sf_cache.iterator,
+                v_sf_cache.iterator,
+                out.iterator,
+                partial_o.iterator,
+                partial_stats.iterator,
+                split_kv_counter.iterator,
+                seq_lens_kv.iterator,
+                cu_seqlens_q.iterator,
+                block_table.iterator,
+                Int64(block_table.stride[0]),
+                memberships.iterator,
+                Int32(memberships.stride[0]),
+                g_q1_block_ids,
+                q1_block_ids_stride,
+                q1_block_topk,
+                g_q1_block_table,
+                q1_block_table_stride,
+                q1_block_table_width,
+                g_q1_t2r,
+                g_q1_pos,
+                q1_model_len,
+                softmax_scale_log2,
+                output_scale,
+                num_routes,
+                runtime_q_cap_rows,
+                Int32(0),
+                runtime_splits,
+                l2_cfg,
+            ).launch(
+                grid=(runtime_splits, h_k, num_routes),
+                block=[512, 1, 1],
+                cluster=[1, 1, 1],
                 stream=stream,
                 min_blocks_per_mp=1,
                 use_pdl=prims_cfg.use_pdl,
@@ -592,11 +646,12 @@ def launch_nvfp4_prims_tcgen05(
             num_routes,
             runtime_q_cap_rows,
             Int32(0),
+            Int32(1),
             prims_cfg,
         ).launch(
             grid=(grid_x, h_k, num_routes),
             block=[512, 1, 1],
-            cluster=[cluster_x, 1, 1],
+            cluster=[1, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
             use_pdl=prims_cfg.use_pdl,
