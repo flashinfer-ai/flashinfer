@@ -37,6 +37,7 @@ class NativeNemotronTest(unittest.TestCase):
         from flashinfer.fused_moe.nemotron_mxfp8 import (
             pack_nemotron_mxfp8_weights,
             prepare_nemotron_mxfp8_local_experts,
+            refit_nemotron_mxfp8_weights,
         )
 
         torch.manual_seed(17)
@@ -185,6 +186,15 @@ class NativeNemotronTest(unittest.TestCase):
         ids[:, 0] = 383
         plan.run(x, ids, probs, out=out)
         torch.testing.assert_close(limit.run(x, ids, probs), out, rtol=0, atol=0)
+        torch.cuda.synchronize()
+        # Negating FC2 flips the result for the same input and routing.
+        graph.replay()
+        before = out.clone()
+        self.assertGreater(before.norm().item(), 0)
+        w2[127].copy_(-w2[127].float())
+        refit_nemotron_mxfp8_weights(weights, w1, s1, w2, s2)
+        graph.replay()
+        torch.testing.assert_close(out, -before, rtol=0, atol=0)
         torch.cuda.synchronize()
         limit.close()
         dense.close()
