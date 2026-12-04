@@ -29,8 +29,10 @@ from typing import Any, Optional
 import torch
 
 _SOURCE = Path(__file__).with_name("cake_gdp_qk_l2norm.cu")
-# Architectures of the Blackwell prefill body, as ``device_arch`` names them.
+# Architectures the normalizer is built for, as ``device_arch`` names them: the SM90 prefill and the Blackwell
+# prefill body.
 _GENCODE = {
+    "sm_90a": "-gencode=arch=compute_90a,code=sm_90a",
     "sm_100a": "-gencode=arch=compute_100a,code=sm_100a",
     "sm_103a": "-gencode=arch=compute_103a,code=sm_103a",
 }
