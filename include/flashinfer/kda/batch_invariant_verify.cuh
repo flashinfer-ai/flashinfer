@@ -19,18 +19,32 @@
 // Record and settlement of the multi-token verify of kda.bf16.c16: bytes and counts, no row
 // arithmetic.
 
-#include <flashinfer/kda/batch_invariant_decode.cuh>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace flashinfer {
 namespace kda {
 namespace bi_verify {
 
-using bi_decode::CH;
-using bi_decode::D;
-using bi_decode::STAMP;
+// the step kernels' constants (flashinfer/batch_invariant/kda/step_kernel.py)
+constexpr int D = 128;
+constexpr int CH = 16;
+constexpr int STAMP = 8;
 constexpr int NTHR = 256;
 // per (slot, head): rows pending, count word after, open rows before, cached rows recorded (-1)
 constexpr int META = 4;
+
+__device__ __forceinline__ uint32_t f2bf_x2(float lo, float hi) {
+  uint32_t d;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(d) : "f"(hi), "f"(lo));
+  return d;
+}
+// open rows in the low four bits; the bits above number the writes of a (slot, head)
+__device__ __forceinline__ int next_count(int c0, int p) {
+  return ((((c0 < 0 ? 0 : c0 >> 4) + 1) & 0x7ffffff) << 4) | p;
+}
 
 // 16 bytes at a time; a thread issues up to sixteen loads before its first store
 __device__ __forceinline__ void copy16(void* dst, const void* src, size_t bytes, int tid) {
@@ -106,8 +120,8 @@ __global__ void __launch_bounds__(NTHR)
       *reinterpret_cast<float4*>(S32 + e8) = x[i];
       *reinterpret_cast<float4*>(S32 + e8 + 4) = y[i];
       *reinterpret_cast<uint4*>(S16 + e8) =
-          make_uint4(bi_decode::f2bf_x2(x[i].x, x[i].y), bi_decode::f2bf_x2(x[i].z, x[i].w),
-                     bi_decode::f2bf_x2(y[i].x, y[i].y), bi_decode::f2bf_x2(y[i].z, y[i].w));
+          make_uint4(f2bf_x2(x[i].x, x[i].y), f2bf_x2(x[i].z, x[i].w), f2bf_x2(y[i].x, y[i].y),
+                     f2bf_x2(y[i].z, y[i].w));
     }
     if (tid < STAMP) stamp[sh * STAMP + tid] = V32[tid];
     copy16(Kc + r16, vK + r16, (size_t)saved * D * 2, tid);
@@ -121,7 +135,7 @@ __global__ void __launch_bounds__(NTHR)
   if (n <= 0) {
     if (tid == 0) {
       meta[sh * META] = 0;
-      if (back) cnt[sh] = bi_decode::next_count(c0, p);
+      if (back) cnt[sh] = next_count(c0, p);
     }
     return;
   }
@@ -138,8 +152,8 @@ __global__ void __launch_bounds__(NTHR)
     copy16(vL + sh * CH * CH, Lc + sh * CH * CH, (size_t)rows * CH * 2, tid);
   }
   // the word the span leaves: one more write behind the count as this kernel leaves it
-  const int c1 = back ? bi_decode::next_count(c0, p) : c0;
-  const int c2 = bi_decode::next_count(c1, (p + n) & (CH - 1));
+  const int c1 = back ? next_count(c0, p) : c0;
+  const int c2 = next_count(c1, (p + n) & (CH - 1));
   if (tid < META) {
     const int w[META] = {n, c2, p, rows < 0 ? -1 : rows};
     meta[sh * META + tid] = w[tid];

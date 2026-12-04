@@ -47,11 +47,12 @@ _POOLS: Dict[_Key, Tuple["ExactPool", Any]] = {}
 _RETIRED: Dict[_Key, "ExactPool"] = {}
 
 
-@functools.cache
-def _module():
-    from ...jit.kda_batch_invariant import gen_kda_batch_invariant_module
+#: What the step entries raise for a q / k / v (/ g) pointer the kernels cannot load from.
+_MISALIGNED = "a tensor read 16 bytes at a time (v of a step: 4) does not start at such a boundary"
 
-    return gen_kda_batch_invariant_module().build_and_load()
+
+def _refuse(what: str):
+    return unsupported(CLASS, what, "tensors of the shapes the step kernels address")
 
 
 @functools.cache
@@ -192,6 +193,58 @@ class ExactPool:
         """The tensors a step may change besides the pool and the cached rows of the row it writes."""
         return (self.cnt, self.stamp, self.state_bf16, self.prefix)
 
+    def _check_pool(self, pool) -> None:
+        if (
+            tuple(pool.shape) != (self.slots, self.H, HEAD_DIM, HEAD_DIM)
+            or pool.dtype != torch.float32
+            or not pool.is_contiguous()
+            or pool.data_ptr() % 16
+        ):
+            raise _refuse(
+                "a pool of another extent or layout than the one this state was made for"
+            )
+
+    def _check_ints(self, pool, *ids) -> None:
+        for t in ids:
+            if (
+                t.ndim != 1
+                or t.dtype != torch.int32
+                or t.device != pool.device
+                or not t.is_contiguous()
+                or t.data_ptr() % 4
+            ):
+                raise _refuse(
+                    "slot ids, starts or lens that are not contiguous int32 vectors on the pool's device"
+                )
+
+    def _check(self, pool, rows, tokens, beta, out, A_log, dt_bias) -> None:
+        """The kernels address every tensor by its base and the batch's shape: refuse any other shape or layout.
+        ``api.py`` has made these checks on its own arguments and skips them (``checked=False``)."""
+        H = self.H
+        shape = (rows, H, HEAD_DIM)
+        self._check_pool(pool)
+        for t, want in (*((t, shape) for t in (*tokens, out)), (beta, (rows, H))):
+            if (
+                tuple(t.shape) != want
+                or t.dtype != _IO
+                or t.device != pool.device
+                or not t.is_contiguous()
+                or t.data_ptr() % 2
+            ):
+                raise _refuse(
+                    f"a token, beta or output tensor {tuple(t.shape)} {t.dtype}, not contiguous bf16 {want} on the pool's device"
+                )
+        for t, n in ((A_log, H), (dt_bias, H * HEAD_DIM)):
+            if (
+                t.numel() != n
+                or t.dtype != torch.float32
+                or t.device != pool.device
+                or t.data_ptr() % 4
+            ):
+                raise _refuse(
+                    "A_log / dt_bias that are not fp32 of the pool's head count on its device"
+                )
+
     def step(
         self,
         pool: torch.Tensor,
@@ -206,10 +259,26 @@ class ExactPool:
         lower_bound: float,
         scale: float,
         out: torch.Tensor,
+        checked: bool = True,
     ) -> torch.Tensor:
         """One token per active slot (``slot_ids`` int32 ``[B]``; token inputs ``[B, HV, 128]`` / ``[B, HV]`` bf16,
         contiguous); writes bf16 ``[B, HV, 128]`` into ``out`` and returns it. One launch."""
-        _module().kda_batch_invariant_decode_step(
+        from .step_kernel import step_fn
+
+        if checked:
+            self._check_ints(pool, slot_ids)
+            self._check(
+                pool,
+                slot_ids.shape[0],
+                (q_t, k_t, v_t, g_t),
+                beta_t,
+                out,
+                A_log,
+                dt_bias,
+            )
+        if (q_t.data_ptr() | k_t.data_ptr()) % 16 or v_t.data_ptr() % 4:
+            raise RuntimeError(_MISALIGNED)
+        step_fn()(
             q_t,
             k_t,
             v_t,
@@ -227,7 +296,7 @@ class ExactPool:
             self.update_rows,
             self.l_rows,
             self.stamp,
-            A_log.contiguous(),
+            A_log.reshape(self.H).contiguous(),
             dt_bias.reshape(self.H, HEAD_DIM).contiguous(),
             float(scale),
             float(lower_bound) * GATE_LOG2_E * 0.5,
@@ -238,9 +307,11 @@ class ExactPool:
         """The pool states of ``slots`` (int32) are taken as chunk boundaries: open rows dropped, stamp and bf16 copy
         refreshed. One launch."""
         if slots.numel():
-            _module().kda_batch_invariant_begin(
-                slots, pool, self.state_bf16, self.cnt, self.stamp
-            )
+            from .step_kernel import begin_fn
+
+            self._check_ints(pool, slots)
+            self._check_pool(pool)
+            begin_fn()(slots, pool, self.state_bf16, self.cnt, self.stamp)
             if self.record is not None:
                 # a slot taken as a boundary has no verify left to settle
                 self.record.meta.index_fill_(0, slots.long(), 0)
@@ -285,42 +356,66 @@ class ExactPool:
         lens: Optional[torch.Tensor] = None,
         stride: int = 0,
         prefix_rows: Optional[torch.Tensor] = None,
+        checked: bool = True,
     ) -> None:
         """Sequence ``i`` appends packed rows ``[starts[i], starts[i] + lens[i])`` (int32, on the device; ``stride``
         rows from row ``i * stride`` when ``stride`` is given instead) to slot ``slot_ids[i]`` and writes their rows
         into ``out`` at the same positions. One launch: each block loops over its rows and commits every chunk it
         completes. ``prefix_rows`` (fp32 ``[slots, HV, cap, 128]``) receives the decay prefix after each row."""
         q, k, v, g, beta = packed
-        if not stride and (starts is None or lens is None):
-            raise ValueError("span needs starts and lens, or a stride")
-        # with a stride the kernel ignores starts and lens: any int32 tensor stands in for them
-        _module().kda_batch_invariant_decode_span(
+        from .step_kernel import span_fn
+
+        if stride < 0 or (not stride and (starts is None or lens is None)):
+            raise _refuse("a span without starts and lens or a positive stride")
+        if checked:
+            self._check_ints(pool, slot_ids, *(() if stride else (starts, lens)))
+            if not (stride or starts.shape == lens.shape == slot_ids.shape):
+                raise _refuse("starts and lens that are not one entry per sequence")
+            self._check(pool, q.shape[0], (q, k, v, g), beta, out, A_log, dt_bias)
+            if stride and slot_ids.shape[0] * int(stride) > q.shape[0]:
+                raise _refuse("spans that leave the packed rows")
+            if prefix_rows is not None and (
+                prefix_rows.ndim != 4
+                or tuple(prefix_rows.shape[:2]) != (self.slots, self.H)
+                or prefix_rows.shape[3] != HEAD_DIM
+                or prefix_rows.dtype != torch.float32
+                or prefix_rows.device != pool.device
+                or not prefix_rows.is_contiguous()
+            ):
+                raise _refuse(
+                    "prefix_rows that is not contiguous fp32 [slots, heads, cap, 128] on the pool's device"
+                )
+        if (q.data_ptr() | k.data_ptr() | v.data_ptr() | g.data_ptr()) % 16:
+            raise RuntimeError(_MISALIGNED)
+        # with a stride the kernel ignores starts and lens, without prefix_rows the history: any tensor of the
+        # type stands in for them
+        span_fn()(
             q,
             k,
             v,
             g,
             beta,
             slot_ids,
-            slot_ids if stride else starts,
-            slot_ids if stride else lens,
-            int(stride),
             out,
             pool,
             self.state_bf16,
             self.cnt,
             self.prefix,
-            self.prefix if prefix_rows is None else prefix_rows,
-            0 if prefix_rows is None else int(prefix_rows.shape[2]),
             self.k_inv_rows,
             self.k_inv_f32_rows,
             self.rhs_rows,
             self.update_rows,
             self.l_rows,
             self.stamp,
-            A_log.contiguous(),
+            A_log.reshape(self.H).contiguous(),
             dt_bias.reshape(self.H, HEAD_DIM).contiguous(),
+            slot_ids if stride else starts,
+            slot_ids if stride else lens,
+            self.k_inv_f32_rows if prefix_rows is None else prefix_rows,
             float(scale),
             float(lower_bound) * GATE_LOG2_E * 0.5,
+            int(stride),
+            0 if prefix_rows is None else int(prefix_rows.shape[2]),
         )
 
     def verify_record(self) -> "VerifyRecord":
@@ -383,6 +478,7 @@ class ExactPool:
         scale: float,
         tokens: int,
         caller_output: bool = False,
+        checked: bool = True,
     ) -> None:
         """The slots' pending verifies settled with ``accepted``, then ``tokens`` packed rows per sequence appended
         behind a record; their rows go to ``out``. Two launches, nothing read back. A ``caller_output`` that shares
@@ -421,6 +517,16 @@ class ExactPool:
                         f"an output that shares memory with {name}",
                         "an output buffer of its own",
                     )
+        if checked:
+            # a refusal comes before the settlement changes the slot
+            q, k, v, g, beta = packed
+            lower_bound, scale = float(lower_bound), float(scale)
+            self._check_ints(pool, slot_ids, *(() if accepted is None else (accepted,)))
+            self._check(pool, q.shape[0], (q, k, v, g), beta, out, A_log, dt_bias)
+            if tokens <= 0 or slot_ids.shape[0] * int(tokens) > q.shape[0]:
+                raise _refuse("spans that leave the packed rows")
+            if (q.data_ptr() | k.data_ptr() | v.data_ptr() | g.data_ptr()) % 16:
+                raise RuntimeError(_MISALIGNED)
         self.settle(pool, slot_ids, accepted, tokens)
         self.span(
             pool,
@@ -433,6 +539,7 @@ class ExactPool:
             scale,
             stride=tokens,
             prefix_rows=rec.prefix_rows,
+            checked=False,
         )
 
 
