@@ -66,6 +66,7 @@ from .api import (
     _grouped_out,
     _permute_plan_run,
     _WeightView,
+    check_plan,
     combine_rows,
     interleave_fc1,
     launch_handle,
@@ -1179,6 +1180,14 @@ def fused_moe_mxfp8(
         raise ValueError(
             f"{name}: the plan's form (padded: 3 tensors, dual: 5) must match the packing"
         )
+    if plan is not None:
+        # the padded form's rows are its ``src``'s: whole atoms covering the padded positions of any routing of these slots
+        n_src = None if path == "dense" else padded_rows_bound(T, k, E)
+        check_plan(name, plan, T, k, E, dual=path == "dense", n_src=n_src)
+        if path != "dense" and (plan[2].dim() != 1 or plan[2].shape[0] % GROUP_ALIGN):
+            raise ValueError(
+                f"{name}: the padded plan's src is its rows, whole {GROUP_ALIGN}-row scale-factor atoms"
+            )
     check_records(name, config1, config2, w, H, I, E, in_fmt, requant, mixed)
     return _fused_moe_mxfp8_run(
         xq, xsf8, experts, scales, w, out, config1, config2, in_fmt, path, requant, in_kernel, T, H, k, E, I,

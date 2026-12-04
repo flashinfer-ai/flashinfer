@@ -43,6 +43,7 @@ from .api import (
     _check_weight_tensor,
     _permute_plan_run,
     _WeightView,
+    check_plan,
     interleave_fc1,
     launch_handle,
     launch_operands,
@@ -1648,6 +1649,8 @@ def fused_moe_fp4(
     if path == "dense":
         check_weights(w, op)
         check_records(op, config1, config2, w, H, I, E, in1, in2)
+        if plan is not None:
+            check_plan(op, plan, T, k, E, dual=True)
         return _fused_moe_fp4_run(
             w, x_rows, x4, x_sf, x_pts, sf_src, unit_pts, experts, scales, out, config1, config2, in1, in2,
             T, H, k, E, I, gsi, plan=plan, round_scales=round_scales, return_intermediates=return_intermediates,

@@ -1195,6 +1195,43 @@ def padded_rows_bound(T: int, k: int, E: int, align: int = 128) -> int:
     return -(-(n + (align - 1) * min(E, n)) // align) * align
 
 
+_PLAN = ("counts", "dest", "src")
+_PLAN_DUAL = _PLAN + ("dest_pad", "pos_pad")
+
+
+def check_plan(
+    name: str,
+    plan: Sequence[torch.Tensor],
+    T: int,
+    k: int,
+    E: int,
+    dual: bool = False,
+    n_src: Optional[int] = None,
+) -> None:
+    """A caller's plan as host errors before a launch reads it: ``counts`` a contiguous int32 ``[E]``, every map a contiguous
+    int32 covering the entries the launches read through it (``T k``; ``n_src`` for ``src`` where the form's row count is
+    another). ``dual``: the dual form's five tensors. The entries are the caller's: a map's values are not read on the host."""
+    names = _PLAN_DUAL if dual else _PLAN
+    if len(plan) != len(names):
+        raise ValueError(
+            f"{name}: the plan is ({', '.join(names)}), got {len(plan)} entries"
+        )
+    n = T * k
+    for label, t in zip(names, plan, strict=True):
+        need = n_src if label == "src" and n_src is not None else n
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.int32
+            or not t.is_contiguous()
+            or (tuple(t.shape) != (E,) if label == "counts" else t.numel() < need)
+        ):
+            rule = f"[E] (E = {E})" if label == "counts" else f"of at least {need} entries"  # fmt: skip
+            raise ValueError(
+                f"{name}: the plan's {label} must be a contiguous int32 {rule} "
+                f"(the plan of these {T} x {k} slots over these experts)"
+            )
+
+
 def permute_plan(
     experts: torch.Tensor,
     E: int,
@@ -1330,6 +1367,8 @@ def fused_moe(
         config1, config2 = config1 or c1, config2 or c2
     if gather and not config1.swap_ab:
         raise ValueError("fused_moe: the gather form belongs to the swapped records")
+    if plan is not None:
+        check_plan("fused_moe", plan, T, k, E)
     return _fused_moe_run(
         x, experts, scales, w, out, config1, config2, T, H, k, E, I,
         plan=plan, finalize=finalize, return_intermediates=return_intermediates,
