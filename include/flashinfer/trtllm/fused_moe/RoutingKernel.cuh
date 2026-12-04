@@ -161,6 +161,11 @@ __forceinline__ __device__ float loadScalar(void const* ptr, int idx,
 
 static __device__ inline float sigmoid_accurate(float x) { return 0.5f * tanhf(0.5f * x) + 0.5f; }
 
+/// The 1 / (1 + exp(-x)) form of torch.sigmoid. Unlike sigmoid_accurate, it keeps its relative
+/// precision for very negative x down to about -87: tanhf rounds to -1 near x = -18, so
+/// sigmoid_accurate returns 0 there, while sigmoid(-20) is still 2.06e-9.
+static __device__ inline float sigmoid_exp(float x) { return 1.0f / (1.0f + expf(-x)); }
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T>

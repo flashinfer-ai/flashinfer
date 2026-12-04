@@ -304,7 +304,8 @@ struct LogitBiasPreprocess {
   }
 
   /// Block-per-token interface: compute (sigmoid, score+bias) per expert.
-  /// `smemAux[e] = sigmoid(score[e])`   — read by LogitBiasScaledSumPostprocess
+  /// `smemAux[e] = sigmoid(score[e])`   — read by LogitBiasScaledSumPostprocess (sigmoid_exp,
+  ///   which keeps very negative logits nonzero when they are selected through the bias)
   /// `smemBiased[e] = score[e] + bias[e]` — used as the topK selection key
   /// The two arrays must be distinct (cannot alias).
   template <typename SmemT, typename InputT, typename ParamsT>
@@ -315,7 +316,7 @@ struct LogitBiasPreprocess {
     for (int e = block.thread_rank(); e < numExperts; e += block.size()) {
       float raw = static_cast<float>(ptrScores[e]);
       float bias = loadScalar(params.ptrRoutingBias, e, params.dtypeBias);
-      smemAux[e] = static_cast<SmemT>(sigmoid_accurate(raw));
+      smemAux[e] = static_cast<SmemT>(sigmoid_exp(raw));
       smemBiased[e] = static_cast<SmemT>(raw + bias);
     }
   }
@@ -504,7 +505,10 @@ struct SigmoidPostprocess {
 /// RuntimeNormalize: whether Data::mNormTopkProb selects between that and
 /// final_weight = sigmoid(raw) * routeScale (no renormalization). Without it the weights are
 /// always renormalized, with no runtime check in the kernels.
-template <bool RuntimeNormalize>
+/// ExpSigmoid: recompute sigmoid(raw) with sigmoid_exp instead of sigmoid_accurate. LogitBias
+/// selects on raw + bias, so a large bias can select experts whose raw logits are below about
+/// -18, where sigmoid_accurate returns 0 and the renormalized weights would all be 0.
+template <bool RuntimeNormalize, bool ExpSigmoid>
 struct ScaledSigmoidPostprocessBase {
   /// Opts into the block-per-token kernel (provides applyWithAux below).
   static constexpr bool kSupportsBlockPerToken = true;
@@ -533,6 +537,14 @@ struct ScaledSigmoidPostprocessBase {
     }
   };
 
+  __forceinline__ __device__ static float sigmoid(float raw) {
+    if constexpr (ExpSigmoid) {
+      return sigmoid_exp(raw);
+    } else {
+      return sigmoid_accurate(raw);
+    }
+  }
+
   /// Final weight of one selected expert from its un-biased sigmoid and the top-K sum.
   template <typename ParamsT>
   __forceinline__ __device__ static float finalWeight(float sigmoidScore, float sum,
@@ -557,7 +569,7 @@ struct ScaledSigmoidPostprocessBase {
     float sigmoidScore = 0.f;
     if (laneIdx < topK) {
       int32_t const expertIdx = warpTopKExpertIdx[laneIdx];
-      sigmoidScore = sigmoid_accurate(static_cast<float>(ptrScores[expertIdx]));
+      sigmoidScore = sigmoid(static_cast<float>(ptrScores[expertIdx]));
     }
 
     float sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
@@ -574,7 +586,7 @@ struct ScaledSigmoidPostprocessBase {
       int32_t laneTopKExpertIdx, int32_t laneIdx, int32_t topK, InputType const* ptrScores,
       ParamsT const& params) {
     float const sigmoidScore =
-        laneIdx < topK ? sigmoid_accurate(static_cast<float>(ptrScores[laneTopKExpertIdx])) : 0.f;
+        laneIdx < topK ? sigmoid(static_cast<float>(ptrScores[laneTopKExpertIdx])) : 0.f;
     float const sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
     if (laneIdx < topK) {
       laneTopKScore = static_cast<DataType>(finalWeight(sigmoidScore, sum, params));
@@ -597,8 +609,8 @@ struct ScaledSigmoidPostprocessBase {
   }
 
   /// Block-per-token variant: read un-biased sigmoid directly from smemAux
-  /// (written by SigmoidBiasPreprocess::applyToSmem) instead of reloading bias
-  /// and subtracting.  Saves one global memory read + one FMA per top-K lane.
+  /// (written by SigmoidBiasPreprocess or LogitBiasPreprocess::applyToSmem) instead of reloading
+  /// bias and subtracting.  Saves one global memory read + one FMA per top-K lane.
   template <typename DataType, int K, typename SmemT, typename ParamsT>
   __forceinline__ __device__ static void applyWithAux(cg::thread_block_tile<WarpSize> const& warp,
                                                       DataType (&warpTopKScore)[K],
@@ -615,10 +627,12 @@ struct ScaledSigmoidPostprocessBase {
 };
 
 /// SigmoidBias (DeepSeek-style, MiniMax2): always renormalized.
-struct ScaledSumNormalizePostprocess : ScaledSigmoidPostprocessBase</*RuntimeNormalize=*/false> {};
+struct ScaledSumNormalizePostprocess
+    : ScaledSigmoidPostprocessBase</*RuntimeNormalize=*/false, /*ExpSigmoid=*/false> {};
 
 /// LogitBias (LogitBiasSigmoidRenorm / LogitBiasSigmoid): renormalized iff Data::mNormTopkProb.
-struct LogitBiasScaledSumPostprocess : ScaledSigmoidPostprocessBase</*RuntimeNormalize=*/true> {};
+struct LogitBiasScaledSumPostprocess
+    : ScaledSigmoidPostprocessBase</*RuntimeNormalize=*/true, /*ExpSigmoid=*/true> {};
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // ExpertSelectPolicy: encapsulates the entire expert selection logic.

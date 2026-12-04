@@ -317,19 +317,19 @@ def test_minimax2_routing(
 
 
 def make_logit_bias_inputs(
-    num_tokens, num_experts, top_k, logits_dtype, bias_dtype, seed
+    num_tokens, num_experts, top_k, logits_dtype, bias_dtype, seed, logits_offset=0.0
 ):
     """Logits and bias whose selection key ``logits.float() + bias.float()`` has no
     tie at the top-k boundary of any row (the kernel breaks ties by the lower expert
     index; ``torch.topk`` leaves them unspecified). Rows with a boundary tie are
     redrawn. The bias spread is comparable to the logits', so it changes the
-    selection relative to ``topk(logits)``.
+    selection relative to ``topk(logits)``. The logits are ``2 * randn + logits_offset``.
     """
     gen = torch.Generator().manual_seed(seed)
     bias = torch.randn(num_experts, generator=gen).to(bias_dtype)
-    logits = (2.0 * torch.randn(num_tokens, num_experts, generator=gen)).to(
-        logits_dtype
-    )
+    logits = (
+        2.0 * torch.randn(num_tokens, num_experts, generator=gen) + logits_offset
+    ).to(logits_dtype)
     for _ in range(100):
         key = logits.float() + bias.float()
         ordered = key.sort(dim=1, descending=True).values
@@ -338,6 +338,7 @@ def make_logit_bias_inputs(
             return logits.cuda(), bias.cuda()
         logits[tied] = (
             2.0 * torch.randn(int(tied.sum()), num_experts, generator=gen)
+            + logits_offset
         ).to(logits_dtype)
     raise AssertionError("could not draw tie-free routing keys")
 
@@ -496,6 +497,56 @@ def test_logit_bias_masked_experts(num_tokens, num_experts, top_k):
         8,
         routing_bias=bias,
         routed_scaling_factor=2.5,
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 150, 768, 4096])
+@pytest.mark.parametrize("num_experts,top_k", [(128, 8), (256, 8), (512, 22)])
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("routing_method", LOGIT_BIAS_METHODS)
+def test_logit_bias_very_negative_logits(
+    routing_method, num_tokens, num_experts, top_k, logits_dtype
+):
+    """Every selected logit is below -19, where 0.5 * tanh(0.5 * x) + 0.5 rounds to 0
+    in fp32. The weights must still follow torch.sigmoid: below 1e-8 times the scale
+    without renormalization, and summing to the scale with it. The check is
+    relative, since WEIGHT_ATOL alone would accept all-zero weights."""
+    seed = stable_seed(
+        "logit_bias_very_negative", num_tokens, num_experts, top_k, str(logits_dtype)
+    )
+    logits, bias = make_logit_bias_inputs(
+        num_tokens,
+        num_experts,
+        top_k,
+        logits_dtype,
+        torch.float32,
+        seed,
+        logits_offset=-32.0,
+    )
+    assert logits.float().max() < -19.0
+    permute_info, ref_scores = routing_reference_logit_bias_sigmoid(
+        logits,
+        bias,
+        top_k,
+        num_experts,
+        8,
+        2.5,
+        renormalize=routing_method == RoutingMethodType.LogitBiasSigmoidRenorm,
+    )
+    result = trtllm_gen_routing(
+        logits,
+        bias,
+        routing_method,
+        top_k,
+        tile_tokens_dim=8,
+        routed_scaling_factor=2.5,
+    )
+    check_selection(result, permute_info, ref_scores, top_k)
+    check_permutation(result, permute_info, num_tokens, top_k)
+    want = ref_scores.float().gather(1, result.topk_ids.long())
+    assert (want > 0).all()
+    torch.testing.assert_close(
+        result.topk_weights.float(), want, atol=0.0, rtol=WEIGHT_RTOL
     )
 
 
