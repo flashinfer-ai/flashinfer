@@ -13,9 +13,11 @@ bits differ from ``attention.bf16`` and match a cuDNN-FE training forward with t
 its class (``cudnnGraphNotSupportedError``); that surfaces as :class:`BatchInvariantUnsupportedError` and nothing falls back,
 since a fallback would mix two classes in one model.
 
-Supported: fp16 / bf16 queries, KV cache and output of one dtype; causal (bottom-right) with an optional left window, or
+Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype, or an fp8 (e4m3 / e5m2) cache with
+per-tensor ``k_scale`` / ``v_scale`` at head dims 64 and 128 on SM100 / SM103 (``k_scale`` joins the score scale; the output
+is multiplied by ``v_scale`` after the graph, an elementwise step that keeps the bits invariant); causal (bottom-right) with an optional left window, or
 non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are cuDNN's: 64 and
-128 everywhere, 256 on SM90 and for SM100 decode. Not supported: low-bit KV caches, custom masks, ranges, soft cap,
+128 everywhere, 256 on SM90 and for SM100 decode. Not supported: NVFP4 and per-(token, head)-scaled KV caches, custom masks, ranges, soft cap,
 ``use_cuda_graph=True`` wrappers. Eager ``run()`` after ``plan()`` may be captured into a CUDA graph once the same batch
 geometry has run eagerly (the first run of a geometry builds the cuDNN graph)."""
 
@@ -44,6 +46,10 @@ def _f32(x: float) -> float:
 
 _GRAPHS_KEPT = 32
 _DTYPES = (torch.float16, torch.bfloat16)
+# fp8 KV caches with per-tensor k_scale / v_scale: cuDNN's class widens the fp8 values exactly into its half KV ring;
+# k_scale joins sm_scale in attn_scale and v_scale multiplies the output after the graph (one more rounding, elementwise).
+_FP8_KV = (torch.float8_e4m3fn, torch.float8_e5m2)
+_FP8_HEAD_DIMS = (64, 128)
 
 
 def _cudnn():
@@ -207,7 +213,7 @@ class CudnnBatchInvariantAttention:
             window_left=window_left,
             logits_soft_cap=None,
             pos_encoding_mode=None,
-            q_data_type=kv_data_type,
+            q_data_type=None if kv_data_type in _FP8_KV else kv_data_type,
             kv_data_type=kv_data_type,
             o_data_type=None,
             sm_scale=None,
@@ -282,18 +288,29 @@ class CudnnBatchInvariantAttention:
                 "num_qo_heads a positive multiple of num_kv_heads",
             )
         dt = self._dtype(q_data_type, "q_data_type")
-        for name, x in (("kv_data_type", kv_data_type), ("o_data_type", o_data_type)):
-            if x is not None and self._dtype(x, name) != dt:
+        kv_dt = (
+            dt if kv_data_type is None else self._dtype(kv_data_type, "kv_data_type")
+        )
+        for name, x in (("kv_data_type", kv_dt), ("o_data_type", o_data_type)):
+            if x is None or (name == "kv_data_type" and x in _FP8_KV):
+                continue
+            if self._dtype(x, name) != dt:
                 raise unsupported(
                     CLASS,
                     f"{name} {self._dtype(x, name)} with q_data_type {dt}",
-                    "one fp16 or bf16 dtype for Q, K / V and O",
+                    "fp16 or bf16 Q and O of one dtype, over a KV cache of that dtype or fp8 (e4m3 / e5m2)",
                 )
         if dt not in _DTYPES:
             raise unsupported(
                 CLASS,
                 f"q_data_type {dt}",
-                "fp16 or bf16 (low-bit KV caches run FlashInfer's own classes)",
+                "fp16 or bf16 queries (an fp8 query is not in the class)",
+            )
+        if kv_dt in _FP8_KV and D not in _FP8_HEAD_DIMS:
+            raise unsupported(
+                CLASS,
+                f"head_dim {D} with an fp8 KV cache",
+                "head dims 64 or 128 with an fp8 KV cache",
             )
         if custom_mask is not None or packed_custom_mask is not None:
             raise unsupported(
@@ -530,6 +547,7 @@ class CudnnBatchInvariantAttention:
             ).to(dev)
         self._planned = {
             "dt": dt,
+            "kv_dt": kv_dt,
             "D": D,
             "Hq": Hq,
             "Hkv": Hkv,
@@ -640,8 +658,16 @@ class CudnnBatchInvariantAttention:
                 "the fp32 softmax of the class",
             )
         if kv_cache_sf is not None:
-            raise unsupported(CLASS, "kv_cache_sf", "an unscaled fp16 / bf16 KV cache")
-        neutral.check_unit_scales(CLASS, scales)
+            raise unsupported(
+                CLASS,
+                "kv_cache_sf",
+                "an fp16 / bf16 KV cache, or an fp8 one with per-tensor k_scale / v_scale",
+            )
+        fp8 = p["kv_dt"] in _FP8_KV
+        neutral.check_unit_scales(
+            CLASS, scales, free=("k_scale", "v_scale") if fp8 else ()
+        )
+        k_scale, v_scale = self._kv_scales(scales) if fp8 else (1.0, 1.0)
         if window_left is not None and int(window_left) != p["window"]:
             raise unsupported(
                 CLASS,
@@ -661,11 +687,17 @@ class CudnnBatchInvariantAttention:
         q = q.reshape(-1, Hq, D) if q.dim() != 3 else q
         if not q.is_contiguous():
             q = q.contiguous()  # the graph's Q layout is packed (T, H, D)
-        if q.shape != (T, Hq, D) or q.dtype != dt or k.dtype != dt or v.dtype != dt:
+        kv_dt = p["kv_dt"]
+        if (
+            q.shape != (T, Hq, D)
+            or q.dtype != dt
+            or k.dtype != kv_dt
+            or v.dtype != kv_dt
+        ):
             raise unsupported(
                 CLASS,
-                f"q {tuple(q.shape)} {q.dtype}, K / V {k.dtype}",
-                f"q ({T}, {Hq}, {D}) and K / V of the planned dtype {dt}",
+                f"q {tuple(q.shape)} {q.dtype}, K / V {k.dtype} / {v.dtype}",
+                f"q ({T}, {Hq}, {D}) of dtype {dt} and K / V of the planned dtype {kv_dt}",
             )
         if sinks is not None:
             err = engine.check_sinks(sinks, Hq, q.device)
@@ -732,7 +764,9 @@ class CudnnBatchInvariantAttention:
             else None
         )
         if T:
-            self._execute(p, q, k, v, out3, stats, sinks)
+            self._execute(p, q, k, v, out3, stats, sinks, k_scale)
+            if v_scale != 1.0:
+                out3.mul_(v_scale)
         rows = p["null_rows"]
         if rows is not None:
             # a decode request without keys: zeros, and the LSE of the sink alone (natural log here) or -inf
@@ -753,6 +787,27 @@ class CudnnBatchInvariantAttention:
             lse.copy_(result.view(lse.shape))
             result = lse
         return out, result
+
+    @staticmethod
+    def _kv_scales(scales) -> tuple:
+        """The per-tensor ``(k_scale, v_scale)`` of an fp8 cache as host numbers (1.0 when None). ``k_scale`` joins the
+        score scale, so it must be positive and finite; each distinct value builds its own cuDNN graph."""
+        names = neutral.SCALE_NAMES
+        got = [
+            neutral.resolve_scale(
+                CLASS,
+                names[i],
+                scales[i] if len(scales) > i else None,
+                "per-tensor fp8 KV scales",
+            )
+            for i in (1, 2)
+        ]
+        k_scale, v_scale = (1.0 if x is None else float(x) for x in got)
+        if not (k_scale > 0 and math.isfinite(k_scale)):
+            raise unsupported(CLASS, f"k_scale {k_scale}", "a positive finite k_scale")
+        if not math.isfinite(v_scale):
+            raise unsupported(CLASS, f"v_scale {v_scale}", "a finite v_scale")
+        return k_scale, v_scale
 
     def _check_kv(self, p, k: torch.Tensor, v: torch.Tensor) -> None:
         """The caches' shapes against the plan; page indices past the pool are refused (the pool size is a run input)."""
@@ -794,15 +849,24 @@ class CudnnBatchInvariantAttention:
             )
         return tuple(x.shape), x.stride()
 
-    def _execute(self, p, q, k, v, out, stats, sinks) -> None:
+    def _execute(self, p, q, k, v, out, stats, sinks, k_scale=1.0) -> None:
         from ...cudnn.utils import get_cudnn_attention_handle
 
         cudnn = _cudnn()
         handle = get_cudnn_attention_handle(cudnn, device=q.device)
         kd, ks = self._kv_view(k)
         vd, vs = self._kv_view(v)
+        scale = p["scale"] if k_scale == 1.0 else _f32(p["scale"]) * k_scale
+        if not (_f32(scale) > 0 and math.isfinite(_f32(_f32(scale) * _LOG2E))):
+            raise unsupported(
+                CLASS,
+                f"sm_scale {p['scale']} with k_scale {k_scale}",
+                "a positive finite sm_scale * k_scale in binary32",
+            )
         key = (
             p["dt"],
+            p["kv_dt"],
+            scale,
             p["D"],
             p["Hq"],
             p["Hkv"],
@@ -828,7 +892,7 @@ class CudnnBatchInvariantAttention:
             entry = self._build(
                 cudnn,
                 handle,
-                p,
+                {**p, "scale": scale},
                 q,
                 out,
                 kd,
@@ -882,11 +946,13 @@ class CudnnBatchInvariantAttention:
         return self._own_ws
 
     def _build(self, cudnn, handle, p, q, out, kd, ks, vd, vs, with_stats, with_sinks):
-        io = (
-            cudnn.data_type.BFLOAT16
-            if p["dt"] == torch.bfloat16
-            else cudnn.data_type.HALF
-        )
+        types = {
+            torch.bfloat16: cudnn.data_type.BFLOAT16,
+            torch.float16: cudnn.data_type.HALF,
+            torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3,
+            torch.float8_e5m2: cudnn.data_type.FP8_E5M2,
+        }
+        io, kv_io = types[p["dt"]], types[p["kv_dt"]]
         g = cudnn.pygraph(
             io_data_type=io,
             intermediate_data_type=cudnn.data_type.FLOAT,
@@ -914,14 +980,14 @@ class CudnnBatchInvariantAttention:
             for name, (_dims, strides) in (("k", (kd, ks)), ("v", (vd, vs))):
                 t, h = strides[0], strides[1]
                 nodes[name] = g.tensor(
-                    dim=[Bc, Hkv, Skv, D], stride=[Skv * t, h, t, 1], data_type=io
+                    dim=[Bc, Hkv, Skv, D], stride=[Skv * t, h, t, 1], data_type=kv_io
                 )
                 if not p["dense"]:
                     ragged(nodes[name], dev["kv_off"], name + "_off", t)
         else:
             for name, (dims, strides) in (("k", (kd, ks)), ("v", (vd, vs))):
                 nodes[name] = g.tensor(
-                    dim=list(dims), stride=list(strides), data_type=io
+                    dim=list(dims), stride=list(strides), data_type=kv_io
                 )
                 nodes[name + "_table"] = g.tensor_like(dev["table"])
             paging = dict(
