@@ -117,6 +117,10 @@ class CudnnBatchInvariantAttention:
         if kv_layout not in ("NHD", "HND"):
             raise unsupported(CLASS, f"kv_layout {kv_layout!r}", '"NHD" or "HND"')
         self.device = float_workspace_buffer.device
+        if self.device.type != "cuda":
+            raise unsupported(
+                CLASS, f"a workspace on {self.device}", "a CUDA device workspace"
+            )
         if _cudnn() is None:
             raise unsupported(
                 CLASS,
@@ -587,7 +591,10 @@ class CudnnBatchInvariantAttention:
                 'lse_base "log2" or "ln", lse_layout "NH" or "HN"',
             )
         Hq, _Hkv, D, dt, T = p["Hq"], p["Hkv"], p["D"], p["dt"], p["total_q"]
+        q_source = q
         q = q.reshape(-1, Hq, D) if q.dim() != 3 else q
+        if not q.is_contiguous():
+            q = q.contiguous()  # the graph's Q layout is packed (T, H, D)
         if q.shape != (T, Hq, D) or q.dtype != dt or k.dtype != dt or v.dtype != dt:
             raise unsupported(
                 CLASS,
@@ -616,7 +623,7 @@ class CudnnBatchInvariantAttention:
                 f"a contiguous {dt} ({T}, {Hq}, {D}) output on {q.device}",
             )
         elif engine._output_overlaps_kv(out, k, v) or engine._overlaps_any(
-            out, (q, self.workspace, *p["dev"].values())
+            out, (q, q_source, self.workspace, *p["dev"].values())
         ):
             raise unsupported(
                 CLASS,
@@ -632,6 +639,7 @@ class CudnnBatchInvariantAttention:
                 k,
                 v,
                 shape,
+                q_source=q_source,
                 storage=(self.workspace,),
                 tables=tuple(p["dev"].values()),
             )
