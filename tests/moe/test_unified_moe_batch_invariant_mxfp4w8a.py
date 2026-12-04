@@ -3062,3 +3062,47 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
             lambda *a, **kw: pytest.fail("the layer's plan is its own"),
         )
     assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_a_packed_weight_off_the_unpacking_formats_alignment_is_refused():
+    """The SM100 / SM103 class's TMA reads the packed e2m1 weight through its unpacking format, which takes a 32-byte-aligned
+    address: a view whose weight sits 16 bytes off one is refused by the class's weight check with the typed error naming
+    the alignment (the view enters no launch); the SM107 class reads the packed weight and takes it, with the same bits."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    from flashinfer.fused_moe.batch_invariant import api_mxfp8 as P
+    from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import mx_class_of
+
+    T, k, H, I, E = 5, 2, 512, 256, 64
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=23)
+    layer, W, pack = _layer(k, E, I), _weights(w1, w2), _logits_pack(x, logits)
+    key = layer.runners[0].backend_key
+    view = W.get_view(key)
+    ref = bits(layer(pack, W))
+    here = mx_class_of(torch.device("cuda"))
+    for name in ("gemm1_weights", "gemm2_weights"):
+        for off in (16, 48, 32):
+            t = view[name]
+            buf = torch.empty(t.numel() + 64, dtype=t.dtype, device=t.device)
+            moved = buf[off : off + t.numel()].view(t.shape)
+            moved.copy_(t)
+            assert moved.data_ptr() % 32 == off % 32
+            other = type(view)(view)
+            other[name] = moved
+            w = MoEWeightsFp4.from_view(other)
+            P.check_weights(w, "mxfp4w8a_k64")
+            refused = pytest.raises(
+                BatchInvariantUnsupportedError, match="not 32-byte aligned"
+            )
+            if off % 32:
+                with refused:
+                    P.check_weights(w, "mxfp4w8a")
+            else:
+                P.check_weights(w, "mxfp4w8a")
+            W_off = MoEWeightPack({})
+            W_off.prepare_for(key, other)
+            if off % 32 and here == "mxfp4w8a":
+                with refused:
+                    layer(pack, W_off)
+            else:
+                assert torch.equal(bits(layer(pack, W_off)), ref)

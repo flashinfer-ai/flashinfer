@@ -52,7 +52,11 @@ from ...batch_invariant.support import (
     compute_capability,
     unsupported,
 )
-from ...gemm.batch_invariant.api import sm_count_of
+from ...gemm.batch_invariant.api import (
+    _UNPACKED_E2M1_ALIGN_BYTES,
+    _check_base,
+    sm_count_of,
+)
 from ...gemm.batch_invariant.generator import Knobs
 from ...gemm.batch_invariant.heuristic import family_of
 from ...gemm.batch_invariant.schedule import chunks_for, mx_class_for
@@ -760,6 +764,16 @@ def check_weights(w: Any, in_fmt: str, name: Optional[str] = None) -> None:
     shapes = []
     for what, t, sf in (("w1", w.w1, w.w1_sf), ("w2", w.w2, w.w2_sf)):
         E, N, K = _check_weight_tensor(name, what, t, dtype, kind, w_align, k_align, 8, w_pack)  # fmt: skip
+        if in_fmt == "mxfp4w8a":
+            # the SM100 / SM103 mixed class reads the packed e2m1 weight through the TMA's unpacking format (the dense mixed
+            # GEMM's rule on its B operand); the SM107 class reads the packed weight
+            _check_base(
+                t,
+                f"{name}: the weight view's {what}",
+                w.pair.cls,
+                "packed e2m1 weight (the SM100 / SM103 instruction reads it through the TMA's unpacking format)",
+                align=_UNPACKED_E2M1_ALIGN_BYTES,
+            )
         if _bytes(sf, f"{name}: the weight view's {what}_sf").numel() < E * sf_numel(
             N, K
         ):
