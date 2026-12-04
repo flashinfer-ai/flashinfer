@@ -5,6 +5,7 @@
 
 import functools
 import inspect
+import math
 import typing
 
 import pytest
@@ -140,6 +141,37 @@ def test_mm_bf16(
             input.float(), mat2.float(), bias.float() if bias is not None else None
         ).to(res_dtype)
         torch.testing.assert_close(out, fp32_reference, rtol=2e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+@pytest.mark.parametrize("operand", ["out", "bias"])
+def test_mm_bf16_rejects_strided_out_and_bias(backend, operand):
+    _skip_unless_supported("cudnn")
+    a = torch.empty((3, 512), device="cuda", dtype=torch.bfloat16)
+    b = torch.empty((256, 512), device=a.device, dtype=a.dtype).T
+    shape = (3, 512) if operand == "out" else (512,)
+    strided = torch.empty(shape, device=a.device, dtype=a.dtype)[..., ::2]
+
+    with pytest.raises(ValueError, match=f"requires contiguous {operand}"):
+        mm_bf16(a, b, backend=backend, **{operand: strided})
+
+
+@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+@pytest.mark.parametrize("operand", ["a", "b", "out", "bias"])
+def test_mm_bf16_rejects_misaligned_addresses(backend, operand):
+    _skip_unless_supported("cudnn")
+    shapes = {"a": (3, 512), "b": (256, 512), "out": (3, 256), "bias": (256,)}
+    tensors = {}
+    for name, shape in shapes.items():
+        offset = int(name == operand)
+        storage = torch.empty(
+            math.prod(shape) + offset, device="cuda", dtype=torch.bfloat16
+        )
+        tensors[name] = storage[offset:].view(shape)
+    tensors["b"] = tensors["b"].T
+
+    with pytest.raises(ValueError, match=f"requires 16-byte aligned {operand}"):
+        mm_bf16(backend=backend, **tensors)
 
 
 @pytest.mark.parametrize("backend", ["auto", "cudnn"])
