@@ -13,9 +13,11 @@ import cutlass
 import cutlass.cute as cute
 
 from ....batch_invariant import jit
-from ..plan import GROUP_FIELDS
+from ..plan import GROUP_FIELDS, MASK_SUFFIX
+from ..spec import MASK_CAUSAL
 from ..blocks.operands import run_pages, split_pages
 from .kernel import SwapsKernel
+from .operands import check_swaps_mask_mode
 
 MODULE = "batch_invariant_attention"
 
@@ -29,7 +31,7 @@ def kernel_name(
     cap: int = 0,
     pdl: bool = False,
     *,
-    causal: bool = True,
+    mask_mode: str = MASK_CAUSAL,
     sinks: bool = False,
     fixed: bool = False,
     gather: bool = False,
@@ -42,7 +44,7 @@ def kernel_name(
         + ("r" if run_pages(page, ragged) and not gather else "")
         + (f"_c{cap >> 10}" if cap else "")
         + ("_pdl" if pdl else "")
-        + ("" if causal else "_nc")
+        + MASK_SUFFIX[check_swaps_mask_mode(mask_mode)]
         + ("_sink" if sinks else "")
         + ("_cg" if fixed else "")
     )
@@ -58,7 +60,7 @@ def get_compiled_swaps(
     cap: int = 0,
     pdl: bool = False,
     *,
-    causal: bool = True,
+    mask_mode: str = MASK_CAUSAL,
     sinks: bool = False,
     fixed: bool = False,
     gather: bool = False,
@@ -67,8 +69,9 @@ def get_compiled_swaps(
     its name. ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
     table), part of its name. ``sinks``: the kernel of the class's sink member, part of its name. ``cap``: the shared-memory capacity the ring is sized for (the execution device's; the current device's when 0): part of
     the kernel's identity in this process's cache and on disk; ``pdl``: launched as a programmatic dependent (its load warp waits
-    for the preceding grid before the first TMA). ``causal``: the mask mode, a compile-time constant (``_nc`` names the non-causal
-    object; the causal body is unchanged)."""
+    for the preceding grid before the first TMA). ``mask_mode`` (keyword-only): what a row sees, a compile-time constant -- one of the two
+    modes this body implements (``operands.SWAPS_MASK_MODES``; ``_nc`` names the non-causal object, the causal body is
+    unchanged)."""
     from .operands import arch_smem_cap
 
     cap = cap or arch_smem_cap()
@@ -80,7 +83,7 @@ def get_compiled_swaps(
         ragged,
         cap,
         pdl,
-        causal=causal,
+        mask_mode=mask_mode,
         sinks=sinks,
         fixed=fixed,
         gather=gather,
@@ -159,7 +162,7 @@ def get_compiled_swaps(
             ragged,
             cap,
             pdl,
-            causal=causal,
+            mask_mode=mask_mode,
             sinks=sinks,
             fixed=fixed,
             gather=gather,
