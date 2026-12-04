@@ -189,11 +189,12 @@ class ExactPool:
         if (
             tuple(pool.shape) != (self.slots, self.H, HEAD_DIM, HEAD_DIM)
             or pool.dtype != torch.float32
+            or pool.device != self.device
             or not pool.is_contiguous()
             or pool.data_ptr() % 16
         ):
             raise _refuse(
-                "a pool of another extent or layout than the one this state was made for"
+                "a pool of another extent, layout or device than the one this state was made for"
             )
 
     def _check_ints(self, pool, *ids) -> None:

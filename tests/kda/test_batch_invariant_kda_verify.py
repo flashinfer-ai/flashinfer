@@ -809,6 +809,7 @@ def test_direct_settlement_checks_its_arguments():
         lambda: ep.settle(pool, ids, kept, spec.CHUNK + 1),
         lambda: ep.settle(pool, ids, kept, -1),
         lambda: ep.settle(pool[:1], ids, kept),
+        lambda: ep.settle(pool.cpu(), ids.cpu(), kept.cpu()),
         lambda: ep.settle(pool.view(2 * pool.shape[0], h // 2, D, D), ids, kept),
     ):
         with pytest.raises(BatchInvariantUnsupportedError):
