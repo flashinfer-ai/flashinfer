@@ -1,226 +1,394 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """Memory, tensor-core and control instructions of the GDN class's step kernel as inline PTX on raw addresses (global
-addresses are ``Int64`` byte addresses, shared ones ``Int32``). None of them rounds: the kernel's scalar floating point
-is :mod:`.cute_ext`."""
+addresses are ``Int64`` byte addresses, shared ones ``Int32``), one user op per instruction. None of them rounds: the
+kernel's scalar floating point is :mod:`.cute_ext`."""
 
 from __future__ import annotations
 
+from typing import Sequence
+
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import T, dsl_user_op
 
-_TY = {"r": T.i32, "f": T.f32, "l": T.i64}
-_WRAP = {"r": Int32, "f": Float32, "l": Int64}
+_MLIR = {Int32: T.i32, Int64: T.i64, Float32: T.f32}
 
 
-def _asm(code: str, outs: str, ins: str, args, side_effects: bool = True):
-    """``outs`` / ``ins`` are constraint letters (r: 32-bit, f: fp32, l: 64-bit); with no output a dummy register is
-    written so the call is kept."""
-    vals = [_WRAP[c](a).ir_value() for c, a in zip(ins, args, strict=True)]
-    dummy = not outs
-    if dummy:
-        outs = "r"
-        for i in reversed(range(len(ins))):
-            code = code.replace(f"${i}", f"$@{i + 1}")
-        code = "{ " + code.replace("$@", "$") + " mov.u32 $0, 0; }"
-    types = [_TY[c]() for c in outs]
-    res_ty = types[0] if len(types) == 1 else llvm.StructType.get_literal(types)
+def _inline(results, operands, code: str, constraints: str, loc, ip):
+    """``operands`` are ``(dsl type, value)`` pairs in ``$`` order after the results; no result gives a void op."""
+    vals = [ty(v).ir_value(loc=loc, ip=ip) for ty, v in operands]
+    if not results:
+        res_ty = None
+    elif len(results) == 1:
+        res_ty = _MLIR[results[0]]()
+    else:
+        res_ty = llvm.StructType.get_literal([_MLIR[ty]() for ty in results])
     r = llvm.inline_asm(
         res_ty,
         vals,
         code,
-        ",".join([f"={c}" for c in outs] + list(ins)),
-        has_side_effects=side_effects,
+        constraints,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
-    if dummy:
+    if not results:
         return None
-    if len(outs) == 1:
-        return _WRAP[outs](r)
+    if len(results) == 1:
+        return results[0](r)
     return tuple(
-        _WRAP[c](llvm.extractvalue(_TY[c](), r, [i])) for i, c in enumerate(outs)
+        ty(llvm.extractvalue(_MLIR[ty](), r, [i])) for i, ty in enumerate(results)
     )
 
 
 # ---- global memory
-def ldg_v4(a):
-    return _asm("ld.global.v4.u32 {$0,$1,$2,$3}, [$4];", "rrrr", "l", [a])
+@dsl_user_op
+def ld_global_v4_u32(addr: Int64, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    return _inline(
+        (Int32,) * 4,
+        [(Int64, addr)],
+        "ld.global.v4.u32 {$0,$1,$2,$3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc,
+        ip,
+    )
 
 
-def ldg_v4f(a):
-    return _asm("ld.global.v4.f32 {$0,$1,$2,$3}, [$4];", "ffff", "l", [a])
+@dsl_user_op
+def ld_global_v4_f32(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    return _inline(
+        (Float32,) * 4,
+        [(Int64, addr)],
+        "ld.global.v4.f32 {$0,$1,$2,$3}, [$4];",
+        "=f,=f,=f,=f,l",
+        loc,
+        ip,
+    )
 
 
-def ldg_f32(a):
-    return _asm("ld.global.f32 $0, [$1];", "f", "l", [a])
+@dsl_user_op
+def ld_global_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return _inline(
+        (Float32,), [(Int64, addr)], "ld.global.f32 $0, [$1];", "=f,l", loc, ip
+    )
 
 
-def ldg_s32(a):
-    return _asm("ld.global.s32 $0, [$1];", "r", "l", [a])
+@dsl_user_op
+def ld_global_s32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return _inline(
+        (Int32,), [(Int64, addr)], "ld.global.s32 $0, [$1];", "=r,l", loc, ip
+    )
 
 
-def ldg_s32_volatile(a):
-    return _asm("ld.volatile.global.s32 $0, [$1];", "r", "l", [a])
+@dsl_user_op
+def ld_volatile_global_s32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return _inline(
+        (Int32,), [(Int64, addr)], "ld.volatile.global.s32 $0, [$1];", "=r,l", loc, ip
+    )
 
 
-def stg_v4(a, x0, x1, x2, x3):
-    _asm("st.global.v4.u32 [$0], {$1,$2,$3,$4};", "", "lrrrr", [a, x0, x1, x2, x3])
+@dsl_user_op
+def st_global_v4_u32(
+    addr: Int64, v0: Int32, v1: Int32, v2: Int32, v3: Int32, *, loc=None, ip=None
+) -> None:
+    _inline(
+        (),
+        [(Int64, addr), (Int32, v0), (Int32, v1), (Int32, v2), (Int32, v3)],
+        "st.global.v4.u32 [$0], {$1,$2,$3,$4};",
+        "l,r,r,r,r",
+        loc,
+        ip,
+    )
 
 
-def stg_v2(a, x0, x1):
-    _asm("st.global.v2.u32 [$0], {$1,$2};", "", "lrr", [a, x0, x1])
+@dsl_user_op
+def st_global_v2_u32(addr: Int64, v0: Int32, v1: Int32, *, loc=None, ip=None) -> None:
+    _inline(
+        (),
+        [(Int64, addr), (Int32, v0), (Int32, v1)],
+        "st.global.v2.u32 [$0], {$1,$2};",
+        "l,r,r",
+        loc,
+        ip,
+    )
 
 
-def stg_u16(a, x):
-    _asm("st.global.u16 [$0], $1;", "", "lr", [a, x])
+@dsl_user_op
+def st_global_u16(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _inline(
+        (), [(Int64, addr), (Int32, v)], "st.global.u16 [$0], $1;", "l,r", loc, ip
+    )
 
 
-def stg_s32(a, x):
-    _asm("st.global.s32 [$0], $1;", "", "lr", [a, x])
+@dsl_user_op
+def st_global_s32(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _inline(
+        (), [(Int64, addr), (Int32, v)], "st.global.s32 [$0], $1;", "l,r", loc, ip
+    )
 
 
-def stg_f32(a, x):
-    _asm("st.global.f32 [$0], $1;", "", "lf", [a, x])
+@dsl_user_op
+def st_global_f32(addr: Int64, v: Float32, *, loc=None, ip=None) -> None:
+    _inline(
+        (), [(Int64, addr), (Float32, v)], "st.global.f32 [$0], $1;", "l,f", loc, ip
+    )
 
 
 # ---- shared memory
-def lds_v4(a):
-    return _asm("ld.shared.v4.u32 {$0,$1,$2,$3}, [$4];", "rrrr", "r", [a])
+@dsl_user_op
+def ld_shared_v4_u32(addr: Int32, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    return _inline(
+        (Int32,) * 4,
+        [(Int32, addr)],
+        "ld.shared.v4.u32 {$0,$1,$2,$3}, [$4];",
+        "=r,=r,=r,=r,r",
+        loc,
+        ip,
+    )
 
 
-def lds_v4f(a):
-    return _asm("ld.shared.v4.f32 {$0,$1,$2,$3}, [$4];", "ffff", "r", [a])
+@dsl_user_op
+def ld_shared_v4_f32(addr: Int32, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    return _inline(
+        (Float32,) * 4,
+        [(Int32, addr)],
+        "ld.shared.v4.f32 {$0,$1,$2,$3}, [$4];",
+        "=f,=f,=f,=f,r",
+        loc,
+        ip,
+    )
 
 
-def lds_v2f(a):
-    return _asm("ld.shared.v2.f32 {$0,$1}, [$2];", "ff", "r", [a])
+@dsl_user_op
+def ld_shared_v2_f32(addr: Int32, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    return _inline(
+        (Float32,) * 2,
+        [(Int32, addr)],
+        "ld.shared.v2.f32 {$0,$1}, [$2];",
+        "=f,=f,r",
+        loc,
+        ip,
+    )
 
 
-def lds_f32(a):
-    return _asm("ld.shared.f32 $0, [$1];", "f", "r", [a])
+@dsl_user_op
+def ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
+    return _inline(
+        (Float32,), [(Int32, addr)], "ld.shared.f32 $0, [$1];", "=f,r", loc, ip
+    )
 
 
-def lds_u32(a):
-    return _asm("ld.shared.u32 $0, [$1];", "r", "r", [a])
+@dsl_user_op
+def ld_shared_u32(addr: Int32, *, loc=None, ip=None) -> Int32:
+    return _inline(
+        (Int32,), [(Int32, addr)], "ld.shared.u32 $0, [$1];", "=r,r", loc, ip
+    )
 
 
-def lds_u16(a):
-    return _asm("ld.shared.u16 $0, [$1];", "r", "r", [a])
+@dsl_user_op
+def ld_shared_u16(addr: Int32, *, loc=None, ip=None) -> Int32:
+    return _inline(
+        (Int32,), [(Int32, addr)], "ld.shared.u16 $0, [$1];", "=r,r", loc, ip
+    )
 
 
-def sts_v4(a, x0, x1, x2, x3):
-    _asm("st.shared.v4.u32 [$0], {$1,$2,$3,$4};", "", "rrrrr", [a, x0, x1, x2, x3])
+@dsl_user_op
+def st_shared_v4_u32(
+    addr: Int32, v0: Int32, v1: Int32, v2: Int32, v3: Int32, *, loc=None, ip=None
+) -> None:
+    _inline(
+        (),
+        [(Int32, addr), (Int32, v0), (Int32, v1), (Int32, v2), (Int32, v3)],
+        "st.shared.v4.u32 [$0], {$1,$2,$3,$4};",
+        "r,r,r,r,r",
+        loc,
+        ip,
+    )
 
 
-def sts_v2(a, x0, x1):
-    _asm("st.shared.v2.u32 [$0], {$1,$2};", "", "rrr", [a, x0, x1])
+@dsl_user_op
+def st_shared_v2_u32(addr: Int32, v0: Int32, v1: Int32, *, loc=None, ip=None) -> None:
+    _inline(
+        (),
+        [(Int32, addr), (Int32, v0), (Int32, v1)],
+        "st.shared.v2.u32 [$0], {$1,$2};",
+        "r,r,r",
+        loc,
+        ip,
+    )
 
 
-def sts_v2f(a, x0, x1):
-    _asm("st.shared.v2.f32 [$0], {$1,$2};", "", "rff", [a, x0, x1])
+@dsl_user_op
+def st_shared_v2_f32(
+    addr: Int32, v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> None:
+    _inline(
+        (),
+        [(Int32, addr), (Float32, v0), (Float32, v1)],
+        "st.shared.v2.f32 [$0], {$1,$2};",
+        "r,f,f",
+        loc,
+        ip,
+    )
 
 
-def sts_u32(a, x):
-    _asm("st.shared.u32 [$0], $1;", "", "rr", [a, x])
+@dsl_user_op
+def st_shared_u32(addr: Int32, v: Int32, *, loc=None, ip=None) -> None:
+    _inline(
+        (), [(Int32, addr), (Int32, v)], "st.shared.u32 [$0], $1;", "r,r", loc, ip
+    )
 
 
-def sts_u16(a, x):
-    _asm("st.shared.u16 [$0], $1;", "", "rr", [a, x])
+@dsl_user_op
+def st_shared_u16(addr: Int32, v: Int32, *, loc=None, ip=None) -> None:
+    _inline(
+        (), [(Int32, addr), (Int32, v)], "st.shared.u16 [$0], $1;", "r,r", loc, ip
+    )
 
 
-def sts_f32(a, x):
-    _asm("st.shared.f32 [$0], $1;", "", "rf", [a, x])
+@dsl_user_op
+def st_shared_f32(addr: Int32, v: Float32, *, loc=None, ip=None) -> None:
+    _inline(
+        (), [(Int32, addr), (Float32, v)], "st.shared.f32 [$0], $1;", "r,f", loc, ip
+    )
 
 
-def cp_async16(s, g):
-    _asm("cp.async.cg.shared.global [$0], [$1], 16;", "", "rl", [s, g])
+@dsl_user_op
+def cp_async_shared_global_16(
+    shared: Int32, global_: Int64, *, loc=None, ip=None
+) -> None:
+    _inline(
+        (),
+        [(Int32, shared), (Int64, global_)],
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l",
+        loc,
+        ip,
+    )
 
 
-def cp_async16_if(flag, s, g):
-    """``cp_async16`` when ``flag`` (an ``Int32``) is nonzero, without a branch."""
-    _asm(
+@dsl_user_op
+def cp_async_shared_global_16_if(
+    flag: Int32, shared: Int32, global_: Int64, *, loc=None, ip=None
+) -> None:
+    """``cp_async_shared_global_16`` when ``flag`` is nonzero, without a branch."""
+    _inline(
+        (),
+        [(Int32, shared), (Int64, global_), (Int32, flag)],
         "{ .reg .pred _p; setp.ne.s32 _p, $2, 0; @_p cp.async.cg.shared.global [$0], [$1], 16; }",
-        "",
-        "rlr",
-        [s, g, flag],
+        "r,l,r",
+        loc,
+        ip,
     )
 
 
-def cp_async4_if(flag, s, g):
-    _asm(
+@dsl_user_op
+def cp_async_shared_global_4_if(
+    flag: Int32, shared: Int32, global_: Int64, *, loc=None, ip=None
+) -> None:
+    _inline(
+        (),
+        [(Int32, shared), (Int64, global_), (Int32, flag)],
         "{ .reg .pred _p; setp.ne.s32 _p, $2, 0; @_p cp.async.ca.shared.global [$0], [$1], 4; }",
-        "",
-        "rlr",
-        [s, g, flag],
+        "r,l,r",
+        loc,
+        ip,
     )
 
 
-def cp_async_commit():
-    _asm("cp.async.commit_group;", "", "", [])
+@dsl_user_op
+def cp_async_commit_group(*, loc=None, ip=None) -> None:
+    _inline((), [], "cp.async.commit_group;", "", loc, ip)
 
 
-def cp_async_wait_all():
-    _asm("cp.async.wait_all;", "", "", [])
+@dsl_user_op
+def cp_async_wait_all(*, loc=None, ip=None) -> None:
+    _inline((), [], "cp.async.wait_all;", "", loc, ip)
 
 
-def cp_async_wait_all_but_last():
+@dsl_user_op
+def cp_async_wait_group_1(*, loc=None, ip=None) -> None:
     """Waits for every committed ``cp.async`` group except the most recent one."""
-    _asm("cp.async.wait_group 1;", "", "", [])
+    _inline((), [], "cp.async.wait_group 1;", "", loc, ip)
 
 
 # ---- tensor core
-def ldsm_x4(a):
-    return _asm(
+@dsl_user_op
+def ldmatrix_x4(addr: Int32, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    return _inline(
+        (Int32,) * 4,
+        [(Int32, addr)],
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0,$1,$2,$3}, [$4];",
-        "rrrr",
-        "r",
-        [a],
+        "=r,=r,=r,=r,r",
+        loc,
+        ip,
     )
 
 
-def ldsm_x4t(a):
-    return _asm(
+@dsl_user_op
+def ldmatrix_x4_trans(addr: Int32, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    return _inline(
+        (Int32,) * 4,
+        [(Int32, addr)],
         "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {$0,$1,$2,$3}, [$4];",
-        "rrrr",
-        "r",
-        [a],
+        "=r,=r,=r,=r,r",
+        loc,
+        ip,
     )
 
 
-def ldsm_x2t(a):
-    return _asm(
-        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {$0,$1}, [$2];", "rr", "r", [a]
+@dsl_user_op
+def ldmatrix_x2_trans(addr: Int32, *, loc=None, ip=None) -> tuple[Int32, ...]:
+    return _inline(
+        (Int32,) * 2,
+        [(Int32, addr)],
+        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {$0,$1}, [$2];",
+        "=r,=r,r",
+        loc,
+        ip,
     )
 
 
-def mma16(d, a, b0, b1):
-    """``d += A B`` (m16n8k16, bf16 operands, fp32 accumulator); ``d`` is four ``Float32``, ``a`` four registers."""
-    return _asm(
+@dsl_user_op
+def mma_m16n8k16_bf16(
+    d: Sequence[Float32], a: Sequence[Int32], b0: Int32, b1: Int32, *, loc=None, ip=None
+) -> tuple[Float32, ...]:
+    """``d += A B`` (bf16 operands, fp32 accumulator); ``d`` is four ``Float32``, ``a`` four registers."""
+    return _inline(
+        (Float32,) * 4,
+        [(Float32, x) for x in d] + [(Int32, x) for x in a] + [(Int32, b0), (Int32, b1)],
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0,$1,$2,$3}, {$8,$9,$10,$11}, {$12,$13},"
         " {$4,$5,$6,$7};",
-        "ffff",
-        "ffffrrrrrr",
-        [*d, *a, b0, b1],
+        "=f,=f,=f,=f,f,f,f,f,r,r,r,r,r,r",
+        loc,
+        ip,
     )
 
 
-def mma8(d, a0, a1, b0):
-    """``d += A B`` (m16n8k8)."""
-    return _asm(
+@dsl_user_op
+def mma_m16n8k8_bf16(
+    d: Sequence[Float32], a0: Int32, a1: Int32, b0: Int32, *, loc=None, ip=None
+) -> tuple[Float32, ...]:
+    """``d += A B`` (bf16 operands, fp32 accumulator)."""
+    return _inline(
+        (Float32,) * 4,
+        [(Float32, x) for x in d] + [(Int32, a0), (Int32, a1), (Int32, b0)],
         "mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 {$0,$1,$2,$3}, {$8,$9}, {$10}, {$4,$5,$6,$7};",
-        "ffff",
-        "ffffrrr",
-        [*d, a0, a1, b0],
+        "=f,=f,=f,=f,f,f,f,f,r,r,r",
+        loc,
+        ip,
     )
 
 
-def exit_if(flag):
-    """The thread ends when ``flag`` (an ``Int32``) is nonzero."""
-    _asm(
+@dsl_user_op
+def exit_if(flag: Int32, *, loc=None, ip=None) -> None:
+    """The thread ends when ``flag`` is nonzero."""
+    _inline(
+        (),
+        [(Int32, flag)],
         "{ .reg .pred _p; setp.ne.s32 _p, $0, 0; @_p exit; }",
-        "",
         "r",
-        [flag],
+        loc,
+        ip,
     )

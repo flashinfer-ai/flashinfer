@@ -79,13 +79,13 @@ def _sel(cond, a, b):
 
 def _norm_row(raw, lane):
     """``normalize_qk``'s operation order for one 128-wide row (16 lanes of 8 elements)."""
-    x = [F.widen(raw[i >> 1] >> (16 * (i & 1))) for i in range(8)]
+    x = [F.widen_bits(raw[i >> 1] >> (16 * (i & 1))) for i in range(8)]
     ss = Float32(0.0)
     for i in range(8):
         ss = F.add(ss, F.mul(x[i], x[i]))
     for off in (8, 4, 2, 1):
         ss = F.add(ss, cute.arch.shuffle_sync_bfly(ss, off))
-    inv = F.rsqrt(F.add(ss, Float32(1e-6)))
+    inv = F.rsqrt_approx(F.add(ss, Float32(1e-6)))
     return tuple(
         F.bf16x2(F.mul(x[2 * i], inv), F.mul(x[2 * i + 1], inv)) for i in range(4)
     )
@@ -107,7 +107,7 @@ def _load_a(base, lane):
     p = base + ((lane & 7) + 8 * ((lane >> 3) & 1)) * (SD * 2) + (lane >> 4) * 16
     r = []
     for ks in range(8):
-        r += ptx.ldsm_x4(p + 32 * ks)
+        r += ptx.ldmatrix_x4(p + 32 * ks)
     return r
 
 
@@ -116,14 +116,14 @@ def _load_b(row, lane):
     p = row + ((lane >> 3) & 1) * 16 + (lane >> 4) * 32
     r = []
     for x in range(4):
-        r += ptx.ldsm_x4(p + 64 * x)
+        r += ptx.ldmatrix_x4(p + 64 * x)
     return r
 
 
 def _mma128(A, B):
     d = (Float32(0.0),) * 4
     for ks in range(8):
-        d = ptx.mma16(d, A[4 * ks : 4 * ks + 4], B[2 * ks], B[2 * ks + 1])
+        d = ptx.mma_m16n8k16_bf16(d, A[4 * ks : 4 * ks + 4], B[2 * ks], B[2 * ks + 1])
     return d
 
 
@@ -148,11 +148,11 @@ def _stage_token(stage, row, warp, lane, tid, addr, on):
         _sel(warp == 1, q_a, k_a) + ((row * Int64(HQ) + Int64(kh)) * (D * 2) + col),
     )
     slot = _sel(warp < 2, warp, Int32(2))
-    ptx.cp_async16_if(on & _i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src)
+    ptx.cp_async_shared_global_16_if(on & _i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src)
     gate = (row * Int64(HV) + Int64(h)) * 4
-    ptx.cp_async4_if(on & _i(tid == 96), stage + 3 * D * 2, gl_a + gate)
-    ptx.cp_async4_if(on & _i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate)
-    ptx.cp_async_commit()
+    ptx.cp_async_shared_global_4_if(on & _i(tid == 96), stage + 3 * D * 2, gl_a + gate)
+    ptx.cp_async_shared_global_4_if(on & _i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate)
+    ptx.cp_async_commit_group()
 
 
 def _pair(lo, hi):
@@ -205,21 +205,21 @@ def _step_kernel(
     gb_a = gb.iterator.toint()
     out_a = out.iterator.toint()
 
-    slot_raw = ptx.ldg_s32(idx.iterator.toint() + Int64(b) * 4)
+    slot_raw = ptx.ld_global_s32(idx.iterator.toint() + Int64(b) * 4)
     no_slot = _i(slot_raw < 0) | _i(slot_raw >= num_slots)
     slot = _sel(no_slot != 0, Int32(0), slot_raw)
     sh = Int64(slot) * Int64(HV) + Int64(h)
     cnt_cell = cnt.iterator.toint() + sh * 4
-    c0 = _sel(no_slot != 0, Int32(-1), ptx.ldg_s32_volatile(cnt_cell))
+    c0 = _sel(no_slot != 0, Int32(-1), ptx.ld_volatile_global_s32(cnt_cell))
     p = c0 & 63
     stale = (c0 >> 8) & 1
     bad = _i(c0 < 0)
     row0 = b
     ntok = Int32(1)
     if cutlass.const_expr(SPAN):
-        row0 = ptx.ldg_s32(starts.iterator.toint() + Int64(b) * 4)
-        ntok = ptx.ldg_s32(ends.iterator.toint() + Int64(b) * 4) - row0
-        e = ptx.ldg_s32(prefix.iterator.toint() + Int64(b) * 4)
+        row0 = ptx.ld_global_s32(starts.iterator.toint() + Int64(b) * 4)
+        ntok = ptx.ld_global_s32(ends.iterator.toint() + Int64(b) * 4) - row0
+        e = ptx.ld_global_s32(prefix.iterator.toint() + Int64(b) * 4)
         ptx.exit_if(_i(row0 < 0) | _i(ntok < 0) | _i(row0 + ntok > num_tokens))
         # a launch without an output builds rows a prefill left unbuilt, and nothing else
         ptx.exit_if((1 - hout) & _i(c0 != PENDING))
@@ -236,7 +236,7 @@ def _step_kernel(
         # no such slot, unbuilt rows or another open-row count than the call states: NaN rows
         if tid < D and hout != 0:
             for it_ in cutlass.range(ntok):
-                ptx.stg_u16(
+                ptx.st_global_u16(
                     out_a
                     + ((Int64(row0 + it_) * Int64(HV) + Int64(h)) * D + Int64(tid)) * 2,
                     Int32(0x7FC0),
@@ -246,7 +246,7 @@ def _step_kernel(
         if ntok <= 0:
             # an empty run at a boundary: the next row refreshes the bf16 state copy
             if tid == 0 and stale != 0:
-                ptx.stg_s32(cnt_cell, Int32(STALE))
+                ptx.st_global_s32(cnt_cell, Int32(STALE))
         ptx.exit_if(_i(ntok <= 0))
 
     sb = Int32(
@@ -324,22 +324,22 @@ def _step_kernel(
             if it == 0:
                 _stage_token(stage, bt, warp, lane, tid, addr, Int32(1))
             ptx.cp_async_wait_all()
-            raw = ptx.lds_v4(
+            raw = ptx.ld_shared_v4_u32(
                 stage + _sel(warp < 2, warp, Int32(2)) * (D * 2) + (lane & 15) * 16
             )
-            graw = ptx.lds_f32(stage + 3 * D * 2)
-            braw = ptx.lds_f32(stage + 3 * D * 2 + 4)
+            graw = ptx.ld_shared_f32(stage + 3 * D * 2)
+            braw = ptx.ld_shared_f32(stage + 3 * D * 2 + 4)
         if fresh != 0:
             if stale == 0:
                 for i in cutlass.range_constexpr(D * 16 // NTHR):
                     u = tid + NTHR * i
-                    ptx.cp_async16(
+                    ptx.cp_async_shared_global_16(
                         Ss + (u >> 4) * (SD * 2) + (u & 15) * 16, S16 + Int64(u) * 16
                     )
             for i in cutlass.range_constexpr(4):
                 u = tid + NTHR * i
                 if u < p * 16:
-                    ptx.cp_async16(
+                    ptx.cp_async_shared_global_16(
                         Ks + (u >> 4) * (SD * 2) + (u & 15) * 16,
                         Kpool + Int64(u >> 4) * krow + Int64((u & 15) * 16),
                     )
@@ -347,31 +347,31 @@ def _step_kernel(
                 for i in cutlass.range_constexpr(4):
                     u = tid + NTHR * i
                     if u < p * 16:
-                        ptx.cp_async16(
+                        ptx.cp_async_shared_global_16(
                             Vs + (u >> 4) * (SD * 2) + (u & 15) * 16,
                             Vpool + Int64(u) * 16,
                         )
-                        ptx.cp_async16(
+                        ptx.cp_async_shared_global_16(
                             Ns + (u >> 4) * (SD * 2) + (u & 15) * 16,
                             Npool + Int64(u) * 16,
                         )
                 for i in cutlass.range_constexpr(2):
                     u = tid + NTHR * i
                     if u < p * 8:
-                        ptx.cp_async16(
+                        ptx.cp_async_shared_global_16(
                             Xs + (u >> 3) * (XS * 2) + (u & 7) * 16,
                             Xpool + Int64(u) * 16,
                         )
                 um = tid + mlo0 * 8
                 if um < p * 8:
-                    ptx.cp_async16(
+                    ptx.cp_async_shared_global_16(
                         Ms + (um >> 3) * (SC * 2) + (um & 7) * 16,
                         Mpool + Int64(um) * 16,
                     )
-            ptx.cp_async_commit()
+            ptx.cp_async_commit_group()
             if tid < p:
-                lj = ptx.ldg_f32(Lpool + Int64(tid) * 4)
-                bj = ptx.ldg_f32(Bpool + Int64(tid) * 4)
+                lj = ptx.ld_global_f32(Lpool + Int64(tid) * 4)
+                bj = ptx.ld_global_f32(Bpool + Int64(tid) * 4)
         if cutlass.const_expr(SPAN):
             # the next row's inputs, the most recent group: the waits inside this row leave it in flight
             more = _i(it + 1 < ntok)
@@ -384,14 +384,14 @@ def _step_kernel(
                     _sel(warp == 0, k_a, q_a)
                     + ((bt * Int64(HQ) + Int64(kh)) * (D * 2) + tcol),
                 )
-                r_ = ptx.ldg_v4(ta)
+                r_ = ptx.ld_global_v4_u32(ta)
                 rn0 = r_[0]
                 rn1 = r_[1]
                 rn2 = r_[2]
                 rn3 = r_[3]
             if tid == 96:
-                graw_n = ptx.ldg_f32(gl_a + (bt * Int64(HV) + Int64(h)) * 4)
-                braw_n = ptx.ldg_f32(gb_a + (bt * Int64(HV) + Int64(h)) * 4)
+                graw_n = ptx.ld_global_f32(gl_a + (bt * Int64(HV) + Int64(h)) * 4)
+                braw_n = ptx.ld_global_f32(gb_a + (bt * Int64(HV) + Int64(h)) * 4)
             raw = (rn0, rn1, rn2, rn3)
             graw = graw_n
             braw = braw_n
@@ -399,67 +399,67 @@ def _step_kernel(
             # the bf16 copy is rebuilt from the fp32 state, four loads issued per round
             for r in cutlass.range_constexpr(4):
                 f_ = [
-                    ptx.ldg_v4f(S32 + Int64(tid + NTHR * (4 * r + i)) * 16)
+                    ptx.ld_global_v4_f32(S32 + Int64(tid + NTHR * (4 * r + i)) * 16)
                     for i in range(4)
                 ]
                 for i in cutlass.range_constexpr(4):
                     el = 4 * (tid + NTHR * (4 * r + i))
                     x0 = F.bf16x2(f_[i][0], f_[i][1])
                     x1 = F.bf16x2(f_[i][2], f_[i][3])
-                    ptx.sts_v2(Ss + ((el >> 7) * SD + (el & 127)) * 2, x0, x1)
-                    ptx.stg_v2(S16 + Int64(el) * 2, x0, x1)
+                    ptx.st_shared_v2_u32(Ss + ((el >> 7) * SD + (el & 127)) * 2, x0, x1)
+                    ptx.st_global_v2_u32(S16 + Int64(el) * 2, x0, x1)
         if fresh != 0 and tid < p:
-            ptx.sts_f32(lsm + tid * 4, lj)
-            ptx.sts_f32(bsm + tid * 4, bj)
+            ptx.st_shared_f32(lsm + tid * 4, lj)
+            ptx.st_shared_f32(bsm + tid * 4, bj)
         if cutlass.const_expr(SPAN):
             if fresh != 0 or (p & 15) == 0:
                 # rows after p of p's 16-row group are read by the transposing loads
                 nz = (15 - (p & 15)) * (SD // 2)
                 for e_ in cutlass.range(tid, 2 * nz, NTHR):
                     za = _sel(e_ < nz, Vs + e_ * 4, Ns + (e_ - nz) * 4)
-                    ptx.sts_u32(za + (p + 1) * (SD * 2), Int32(0))
+                    ptx.st_shared_u32(za + (p + 1) * (SD * 2), Int32(0))
         if warp < 2:
             kn_ = _norm_row(raw, lane)
             if warp == 0:
                 if lane < 16:
-                    ptx.sts_v4(Ks + p * (SD * 2) + 16 * lane, *kn_)
-                    ptx.sts_v4(knrow + 16 * lane, *kn_)
-                    ptx.stg_v4(Kpool + Int64(p) * krow + Int64(16 * lane), *kn_)
-                ptx.sts_u32(xrow + 4 * tid, Int32(0))
+                    ptx.st_shared_v4_u32(Ks + p * (SD * 2) + 16 * lane, *kn_)
+                    ptx.st_shared_v4_u32(knrow + 16 * lane, *kn_)
+                    ptx.st_global_v4_u32(Kpool + Int64(p) * krow + Int64(16 * lane), *kn_)
+                ptx.st_shared_u32(xrow + 4 * tid, Int32(0))
             else:
                 if lane < 16:
-                    ptx.sts_v4(Qs + 16 * lane, *kn_)
+                    ptx.st_shared_v4_u32(Qs + 16 * lane, *kn_)
         if warp == 2 and lane < 16:
-            ptx.sts_v4(vrow + 16 * lane, *raw)
+            ptx.st_shared_v4_u32(vrow + 16 * lane, *raw)
         if tid == 96:
             alpha = F.exp(graw)
-            lp = F.lg2(F.add(alpha, Float32(1e-10)))
-            ptx.sts_f32(lsm + p * 4, lp)
-            ptx.sts_f32(bsm + p * 4, braw)
-            ptx.stg_f32(Lpool + Int64(p) * 4, lp)
-            ptx.stg_f32(Bpool + Int64(p) * 4, braw)
+            lp = F.lg2_approx(F.add(alpha, Float32(1e-10)))
+            ptx.st_shared_f32(lsm + p * 4, lp)
+            ptx.st_shared_f32(bsm + p * 4, braw)
+            ptx.st_global_f32(Lpool + Int64(p) * 4, lp)
+            ptx.st_global_f32(Bpool + Int64(p) * 4, braw)
         if cutlass.const_expr(SPAN):
-            ptx.cp_async_wait_all_but_last()
+            ptx.cp_async_wait_group_1()
         else:
             ptx.cp_async_wait_all()
         cute.arch.sync_threads()
 
         # ---- gate scan (warp 0), then GEMMs 1-4
         if warp == 0:
-            g0 = _sel(lane <= p, ptx.lds_f32(lsm + lane * 4), Z)
-            g1 = _sel(lane + 32 <= p, ptx.lds_f32(lsm + (lane + 32) * 4), Z)
+            g0 = _sel(lane <= p, ptx.ld_shared_f32(lsm + lane * 4), Z)
+            g1 = _sel(lane + 32 <= p, ptx.ld_shared_f32(lsm + (lane + 32) * 4), Z)
             g0, g1 = _gate_scan(g0, g1, lane)
             c0p = cute.arch.shuffle_sync(g0, p & 31)
             c1p = cute.arch.shuffle_sync(g1, p & 31)
             csp = _sel(p < 32, c0p, c1p)
-            ptx.sts_f32(cssm + lane * 4, g0)
-            ptx.sts_f32(cssm + (lane + 32) * 4, g1)
-            ptx.sts_f32(Tsm + lane * 4, _sel(lane <= p, F.ex2(F.sub(csp, g0)), Z))
-            ptx.sts_f32(
-                Tsm + (lane + 32) * 4, _sel(lane + 32 <= p, F.ex2(F.sub(csp, g1)), Z)
+            ptx.st_shared_f32(cssm + lane * 4, g0)
+            ptx.st_shared_f32(cssm + (lane + 32) * 4, g1)
+            ptx.st_shared_f32(Tsm + lane * 4, _sel(lane <= p, F.ex2_approx(F.sub(csp, g0)), Z))
+            ptx.st_shared_f32(
+                Tsm + (lane + 32) * 4, _sel(lane + 32 <= p, F.ex2_approx(F.sub(csp, g1)), Z)
             )
             if lane == 0:
-                ptx.sts_f32(misc, F.ex2(csp))
+                ptx.st_shared_f32(misc, F.ex2_approx(csp))
         Breg = _load_b(_sel((lane & 7) == 0, Ks + p * (SD * 2), Qs), lane)
         Areg = _load_a(Ss + warp * (16 * SD * 2), lane)
         if cutlass.const_expr(not SPAN):
@@ -469,82 +469,82 @@ def _step_kernel(
             dst = Ss + warp * (16 * SD * 2)
             nr = _sel(p - j0 < 16, p - j0, Int32(16))
             for uv in cutlass.range(lane, nr * 16, 32):
-                ptx.cp_async16(
+                ptx.cp_async_shared_global_16(
                     dst + (uv >> 4) * (SD * 2) + (uv & 15) * 16,
                     src + Int64((j0 + (uv >> 4)) * (D * 2) + (uv & 15) * 16),
                 )
-            ptx.cp_async_commit()
+            ptx.cp_async_commit_group()
             if (p >> 4) == (warp & 3):
                 for e_ in cutlass.range(lane, (15 - (p & 15)) * (SD // 2), 32):
-                    ptx.sts_u32(dst + ((p & 15) + 1) * (SD * 2) + e_ * 4, Int32(0))
+                    ptx.st_shared_u32(dst + ((p & 15) + 1) * (SD * 2) + e_ * 4, Int32(0))
         d_ = _mma128(Areg, Breg)
         if t4 == 0:
             r = 16 * warp + g
-            ptx.sts_f32(ABs + r * 4, d_[0])
-            ptx.sts_f32(ABs + (D + r) * 4, d_[1])
-            ptx.sts_f32(ABs + (r + 8) * 4, d_[2])
-            ptx.sts_f32(ABs + (D + r + 8) * 4, d_[3])
+            ptx.st_shared_f32(ABs + r * 4, d_[0])
+            ptx.st_shared_f32(ABs + (D + r) * 4, d_[1])
+            ptx.st_shared_f32(ABs + (r + 8) * 4, d_[2])
+            ptx.st_shared_f32(ABs + (D + r + 8) * 4, d_[3])
         if warp < ((p + 16) >> 4):
             j = 16 * warp + g
             A2 = _load_a(Ks + warp * (16 * SD * 2), lane)
             d2_ = _mma128(A2, Breg)
             if t4 == 0:
-                ptx.sts_f32(KQs + (2 * j) * 4, d2_[0])
-                ptx.sts_f32(KQs + (2 * j + 1) * 4, d2_[1])
-                ptx.sts_f32(KQs + (2 * (j + 8)) * 4, d2_[2])
-                ptx.sts_f32(KQs + (2 * (j + 8) + 1) * 4, d2_[3])
+                ptx.st_shared_f32(KQs + (2 * j) * 4, d2_[0])
+                ptx.st_shared_f32(KQs + (2 * j + 1) * 4, d2_[1])
+                ptx.st_shared_f32(KQs + (2 * (j + 8)) * 4, d2_[2])
+                ptx.st_shared_f32(KQs + (2 * (j + 8) + 1) * 4, d2_[3])
         cute.arch.sync_threads()
         if cutlass.const_expr(not SPAN):
             # the K tile is consumed: earlier blocks' X rows and the M rows of p's block take its place
             for i in cutlass.range_constexpr(2):
                 u = tid + NTHR * i
                 if u < xhi * 8:
-                    ptx.cp_async16(
+                    ptx.cp_async_shared_global_16(
                         Xs + (u >> 3) * (XS * 2) + (u & 7) * 16, Xpool + Int64(u) * 16
                     )
             um = tid + mlo * 8
             if um < p * 8:
-                ptx.cp_async16(
+                ptx.cp_async_shared_global_16(
                     Ms + ((um >> 3) - mlo) * (SC * 2) + (um & 7) * 16,
                     Mpool + Int64(um) * 16,
                 )
-            ptx.cp_async_commit()
+            ptx.cp_async_commit_group()
 
         # ---- epilogues: M row p, W row p, VKS row p, scaled QS
-        prodp = ptx.lds_f32(misc)
-        betap = ptx.lds_f32(bsm + p * 4)
+        prodp = ptx.ld_shared_f32(misc)
+        betap = ptx.ld_shared_f32(bsm + p * 4)
         mrow = Ms + (p - mlo) * (SC * 2)
         if tid < CH:
-            T_ = ptx.lds_f32(Tsm + tid * 4)
+            T_ = ptx.ld_shared_f32(Tsm + tid * 4)
             m_ = _sel(
                 tid < p,
-                F.bf16(F.mul(F.mul(ptx.lds_f32(KQs + (2 * tid) * 4), T_), betap)),
+                F.bf16(F.mul(F.mul(ptx.ld_shared_f32(KQs + (2 * tid) * 4), T_), betap)),
                 Int32(0),
             )
             w_ = _sel(
                 tid <= p,
-                F.bf16(F.mul(F.mul(ptx.lds_f32(KQs + (2 * tid + 1) * 4), T_), scale)),
+                F.bf16(F.mul(F.mul(ptx.ld_shared_f32(KQs + (2 * tid + 1) * 4), T_), scale)),
                 Int32(0),
             )
-            ptx.sts_u16(mrow + tid * 2, m_)
-            ptx.stg_u16(Mpool + Int64(p * CH + tid) * 2, m_)
-            ptx.sts_u16(wrow + tid * 2, w_)
+            ptx.st_shared_u16(mrow + tid * 2, m_)
+            ptx.st_global_u16(Mpool + Int64(p * CH + tid) * 2, m_)
+            ptx.st_shared_u16(wrow + tid * 2, w_)
         if tid >= CH and tid < SC:
-            ptx.sts_u16(wrow + tid * 2, Int32(0))
+            ptx.st_shared_u16(wrow + tid * 2, Int32(0))
         if tid >= D:
             vv = tid - D
-            ks_ = F.mul(ptx.lds_f32(ABs + vv * 4), prodp)
+            ks_ = F.mul(ptx.ld_shared_f32(ABs + vv * 4), prodp)
             x_ = F.bf16(
-                F.sub(F.widen(ptx.lds_u16(vrow + vv * 2)), F.widen(F.bf16(ks_)))
+                F.sub(F.widen_bits(ptx.ld_shared_u16(vrow + vv * 2)), F.widen_bits(F.bf16(ks_)))
             )
-            ptx.sts_u16(Vs + p * (SD * 2) + vv * 2, x_)
-            ptx.stg_u16(Vpool + Int64(p * D + vv) * 2, x_)
-            ptx.sts_f32(
+            ptx.st_shared_u16(Vs + p * (SD * 2) + vv * 2, x_)
+            ptx.st_global_u16(Vpool + Int64(p * D + vv) * 2, x_)
+            ptx.st_shared_f32(
                 ABs + (D + vv) * 4,
-                F.mul(F.mul(ptx.lds_f32(ABs + (D + vv) * 4), prodp), scale),
+                F.mul(F.mul(ptx.ld_shared_f32(ABs + (D + vv) * 4), prodp), scale),
             )
         if cutlass.const_expr(SPAN):
-            ptx.cp_async_wait_all_but_last()
+            ptx.cp_async_wait_group_1()
         else:
             ptx.cp_async_wait_all()
         cute.arch.sync_threads()
@@ -558,7 +558,7 @@ def _step_kernel(
             row = [
                 _sel(
                     _i(ri <= p) & _i(Int32(i) < r8) != 0,
-                    F.widen(ptx.lds_u16(mbase + (ri * SC + b8 + i) * 2)),
+                    F.widen_bits(ptx.ld_shared_u16(mbase + (ri * SC + b8 + i) * 2)),
                     Z,
                 )
                 for i in range(8)
@@ -573,37 +573,37 @@ def _step_kernel(
             if lane == (p & 7):
                 for i in cutlass.range_constexpr(8):
                     if i <= r8:
-                        ptx.sts_u16(xrow + (b8 + i) * 2, F.bf16(row[i]))
+                        ptx.st_shared_u16(xrow + (b8 + i) * 2, F.bf16(row[i]))
             cute.arch.sync_warp()
             if (p & 15) >= 8:
                 b16 = p & ~15
                 r0 = b16 + 8 + 2 * t4
-                a0 = _sel(g == 0, ptx.lds_u32(xrow + (b16 + 8 + 2 * t4) * 2), Int32(0))
+                a0 = _sel(g == 0, ptx.ld_shared_u32(xrow + (b16 + 8 + 2 * t4) * 2), Int32(0))
                 b0 = _pair(
                     _sel(
-                        r0 <= p, ptx.lds_u16(mbase + (r0 * SC + b16 + g) * 2), Int32(0)
+                        r0 <= p, ptx.ld_shared_u16(mbase + (r0 * SC + b16 + g) * 2), Int32(0)
                     ),
                     _sel(
                         r0 + 1 <= p,
-                        ptx.lds_u16(mbase + ((r0 + 1) * SC + b16 + g) * 2),
+                        ptx.ld_shared_u16(mbase + ((r0 + 1) * SC + b16 + g) * 2),
                         Int32(0),
                     ),
                 )
-                dd = ptx.mma8((Z, Z, Z, Z), a0, Int32(0), b0)
+                dd = ptx.mma_m16n8k8_bf16((Z, Z, Z, Z), a0, Int32(0), b0)
                 a0 = _sel(g == 0, F.bf16x2(F.sub(Z, dd[0]), F.sub(Z, dd[1])), Int32(0))
                 b0 = _pair(
-                    ptx.lds_u16(Xs + ((b16 + 2 * t4) * XS + b16 + g) * 2),
-                    ptx.lds_u16(Xs + ((b16 + 2 * t4 + 1) * XS + b16 + g) * 2),
+                    ptx.ld_shared_u16(Xs + ((b16 + 2 * t4) * XS + b16 + g) * 2),
+                    ptx.ld_shared_u16(Xs + ((b16 + 2 * t4 + 1) * XS + b16 + g) * 2),
                 )
-                ee = ptx.mma8((Z, Z, Z, Z), a0, Int32(0), b0)
+                ee = ptx.mma_m16n8k8_bf16((Z, Z, Z, Z), a0, Int32(0), b0)
                 if g == 0:
-                    ptx.sts_u32(xrow + (b16 + 2 * t4) * 2, F.bf16x2(ee[0], ee[1]))
+                    ptx.st_shared_u32(xrow + (b16 + 2 * t4) * 2, F.bf16x2(ee[0], ee[1]))
                 cute.arch.sync_warp()
             if (p & 31) >= 16:
                 b32 = p & ~31
                 db = b32 + 16
-                a0 = _sel(g == 0, ptx.lds_u32(xrow + (db + 2 * t4) * 2), Int32(0))
-                a2 = _sel(g == 0, ptx.lds_u32(xrow + (db + 8 + 2 * t4) * 2), Int32(0))
+                a0 = _sel(g == 0, ptx.ld_shared_u32(xrow + (db + 2 * t4) * 2), Int32(0))
+                a2 = _sel(g == 0, ptx.ld_shared_u32(xrow + (db + 8 + 2 * t4) * 2), Int32(0))
                 dc = []
                 for nt in cutlass.range_constexpr(2):
                     col = b32 + 8 * nt + g
@@ -614,17 +614,17 @@ def _step_kernel(
                             _pair(
                                 _sel(
                                     r0 <= p,
-                                    ptx.lds_u16(mbase + (r0 * SC + col) * 2),
+                                    ptx.ld_shared_u16(mbase + (r0 * SC + col) * 2),
                                     Int32(0),
                                 ),
                                 _sel(
                                     r0 + 1 <= p,
-                                    ptx.lds_u16(mbase + ((r0 + 1) * SC + col) * 2),
+                                    ptx.ld_shared_u16(mbase + ((r0 + 1) * SC + col) * 2),
                                     Int32(0),
                                 ),
                             )
                         )
-                    dd = ptx.mma16(
+                    dd = ptx.mma_m16n8k16_bf16(
                         (Z, Z, Z, Z), (a0, Int32(0), a2, Int32(0)), bb[0], bb[1]
                     )
                     dc.append(F.bf16x2(F.neg(dd[0]), F.neg(dd[1])))
@@ -637,22 +637,22 @@ def _step_kernel(
                         r0 = b32 + 8 * hh + 2 * t4
                         bb.append(
                             _pair(
-                                ptx.lds_u16(Xs + (r0 * XS + col) * 2),
-                                ptx.lds_u16(Xs + ((r0 + 1) * XS + col) * 2),
+                                ptx.ld_shared_u16(Xs + (r0 * XS + col) * 2),
+                                ptx.ld_shared_u16(Xs + ((r0 + 1) * XS + col) * 2),
                             )
                         )
-                    ee = ptx.mma16(
+                    ee = ptx.mma_m16n8k16_bf16(
                         (Z, Z, Z, Z), (a0, Int32(0), a2, Int32(0)), bb[0], bb[1]
                     )
                     if g == 0:
-                        ptx.sts_u32(
+                        ptx.st_shared_u32(
                             xrow + (b32 + 8 * nt + 2 * t4) * 2, F.bf16x2(ee[0], ee[1])
                         )
                 cute.arch.sync_warp()
             if p >= 32:
                 aa = [
                     _sel(
-                        g == 0, ptx.lds_u32(xrow + (32 + 8 * x + 2 * t4) * 2), Int32(0)
+                        g == 0, ptx.ld_shared_u32(xrow + (32 + 8 * x + 2 * t4) * 2), Int32(0)
                     )
                     for x in range(4)
                 ]
@@ -668,17 +668,17 @@ def _step_kernel(
                                 _pair(
                                     _sel(
                                         r0 <= p,
-                                        ptx.lds_u16(mbase + (r0 * SC + col) * 2),
+                                        ptx.ld_shared_u16(mbase + (r0 * SC + col) * 2),
                                         Int32(0),
                                     ),
                                     _sel(
                                         r0 + 1 <= p,
-                                        ptx.lds_u16(mbase + ((r0 + 1) * SC + col) * 2),
+                                        ptx.ld_shared_u16(mbase + ((r0 + 1) * SC + col) * 2),
                                         Int32(0),
                                     ),
                                 )
                             )
-                        dd = ptx.mma16(
+                        dd = ptx.mma_m16n8k16_bf16(
                             dd,
                             (aa[2 * s_], Int32(0), aa[2 * s_ + 1], Int32(0)),
                             bb[0],
@@ -695,39 +695,39 @@ def _step_kernel(
                             r0 = 16 * s_ + 8 * hh + 2 * t4
                             bb.append(
                                 _pair(
-                                    ptx.lds_u16(Xs + (r0 * XS + col) * 2),
-                                    ptx.lds_u16(Xs + ((r0 + 1) * XS + col) * 2),
+                                    ptx.ld_shared_u16(Xs + (r0 * XS + col) * 2),
+                                    ptx.ld_shared_u16(Xs + ((r0 + 1) * XS + col) * 2),
                                 )
                             )
-                        ee = ptx.mma16(
+                        ee = ptx.mma_m16n8k16_bf16(
                             ee,
                             (aa[2 * s_], Int32(0), aa[2 * s_ + 1], Int32(0)),
                             bb[0],
                             bb[1],
                         )
                     if g == 0:
-                        ptx.sts_u32(
+                        ptx.st_shared_u32(
                             xrow + (8 * nt + 2 * t4) * 2, F.bf16x2(ee[0], ee[1])
                         )
                 cute.arch.sync_warp()
             # A_inv row p = bf16(f32(X[p][j]) * beta[j]); X row p to the pool
             for c in cutlass.range_constexpr(2):
                 jx = lane + 32 * c
-                xv = ptx.lds_u16(xrow + jx * 2)
-                ptx.sts_u16(
+                xv = ptx.ld_shared_u16(xrow + jx * 2)
+                ptx.st_shared_u16(
                     ainv + jx * 2,
                     _sel(
                         jx <= p,
-                        F.bf16(F.mul(F.widen(xv), ptx.lds_f32(bsm + jx * 4))),
+                        F.bf16(F.mul(F.widen_bits(xv), ptx.ld_shared_f32(bsm + jx * 4))),
                         Int32(0),
                     ),
                 )
-                ptx.stg_u16(Xpool + Int64(p * CH + jx) * 2, xv)
+                ptx.st_global_u16(Xpool + Int64(p * CH + jx) * 2, xv)
                 if cutlass.const_expr(SPAN):
                     if p < CH - 1:
-                        ptx.sts_u16(Xs + (p * XS + jx) * 2, xv)
+                        ptx.st_shared_u16(Xs + (p * XS + jx) * 2, xv)
             if lane < SC - CH:
-                ptx.sts_u16(ainv + (CH + lane) * 2, Int32(0))
+                ptx.st_shared_u16(ainv + (CH + lane) * 2, Int32(0))
         cute.arch.sync_threads()
 
         # ---- GEMM 5: NV row p = sum_i VKS[i] * A_inv[p][i]
@@ -739,43 +739,43 @@ def _step_kernel(
         e3 = Z
         for js in cutlass.range_constexpr(4):
             if js < nks:
-                ar = ptx.ldsm_x4t(pa + js * (16 * SD * 2))
-                b0 = _sel(g == 0, ptx.lds_u32(ainv + (16 * js + 2 * t4) * 2), Int32(0))
+                ar = ptx.ldmatrix_x4_trans(pa + js * (16 * SD * 2))
+                b0 = _sel(g == 0, ptx.ld_shared_u32(ainv + (16 * js + 2 * t4) * 2), Int32(0))
                 b1 = _sel(
-                    g == 0, ptx.lds_u32(ainv + (16 * js + 8 + 2 * t4) * 2), Int32(0)
+                    g == 0, ptx.ld_shared_u32(ainv + (16 * js + 8 + 2 * t4) * 2), Int32(0)
                 )
-                er = ptx.mma16((e0, e1, e2, e3), ar, b0, b1)
+                er = ptx.mma_m16n8k16_bf16((e0, e1, e2, e3), ar, b0, b1)
                 e0 = er[0]
                 e1 = er[1]
                 e2 = er[2]
                 e3 = er[3]
         if t4 == 0:
-            ptx.sts_f32(nvs + (16 * warp + g) * 4, e0)
-            ptx.sts_f32(nvs + (16 * warp + g + 8) * 4, e2)
+            ptx.st_shared_f32(nvs + (16 * warp + g) * 4, e0)
+            ptx.st_shared_f32(nvs + (16 * warp + g + 8) * 4, e2)
         cute.arch.sync_threads()
         if tid < D:
-            x_ = F.bf16(ptx.lds_f32(nvs + tid * 4))
-            ptx.sts_u16(Ns + p * (SD * 2) + tid * 2, x_)
-            ptx.stg_u16(Npool + Int64(p * D + tid) * 2, x_)
+            x_ = F.bf16(ptx.ld_shared_f32(nvs + tid * 4))
+            ptx.st_shared_u16(Ns + p * (SD * 2) + tid * 2, x_)
+            ptx.st_global_u16(Npool + Int64(p * D + tid) * 2, x_)
         cute.arch.sync_threads()
 
         # ---- GEMM 6: O row p = scaled QS + sum_j NV_bf16[j] * W[p][j]
         if hout != 0:
             pn = _at_addr(Ns, 16 * warp, lane)
-            o0 = _sel(t4 == 0, ptx.lds_f32(ABs + (D + 16 * warp + g) * 4), Z)
+            o0 = _sel(t4 == 0, ptx.ld_shared_f32(ABs + (D + 16 * warp + g) * 4), Z)
             o1 = Z
-            o2 = _sel(t4 == 0, ptx.lds_f32(ABs + (D + 16 * warp + g + 8) * 4), Z)
+            o2 = _sel(t4 == 0, ptx.ld_shared_f32(ABs + (D + 16 * warp + g + 8) * 4), Z)
             o3 = Z
             for js in cutlass.range_constexpr(4):
                 if js < nks:
-                    ar = ptx.ldsm_x4t(pn + js * (16 * SD * 2))
+                    ar = ptx.ldmatrix_x4_trans(pn + js * (16 * SD * 2))
                     b0 = _sel(
-                        g == 0, ptx.lds_u32(wrow + (16 * js + 2 * t4) * 2), Int32(0)
+                        g == 0, ptx.ld_shared_u32(wrow + (16 * js + 2 * t4) * 2), Int32(0)
                     )
                     b1 = _sel(
-                        g == 0, ptx.lds_u32(wrow + (16 * js + 8 + 2 * t4) * 2), Int32(0)
+                        g == 0, ptx.ld_shared_u32(wrow + (16 * js + 8 + 2 * t4) * 2), Int32(0)
                     )
-                    er = ptx.mma16((o0, o1, o2, o3), ar, b0, b1)
+                    er = ptx.mma_m16n8k16_bf16((o0, o1, o2, o3), ar, b0, b1)
                     o0 = er[0]
                     o1 = er[1]
                     o2 = er[2]
@@ -784,12 +784,12 @@ def _step_kernel(
                 oa = (
                     out_a + ((bt * Int64(HV) + Int64(h)) * D + Int64(16 * warp + g)) * 2
                 )
-                ptx.stg_u16(oa, F.bf16(o0))
-                ptx.stg_u16(oa + 16, F.bf16(o2))
+                ptx.st_global_u16(oa, F.bf16(o0))
+                ptx.st_global_u16(oa + 16, F.bf16(o2))
         last = _i(it + 1 == ntok)
         if p + 1 < CH:
             if last != 0 and tid == 0:
-                ptx.stg_s32(cnt_cell, p + 1)
+                ptx.st_global_s32(cnt_cell, p + 1)
             p = p + 1
             fresh = Int32(0)
         else:
@@ -797,19 +797,19 @@ def _step_kernel(
             cute.arch.sync_threads()
             AV = []
             for js in cutlass.range_constexpr(4):
-                AV += ptx.ldsm_x4t(pa + js * (16 * SD * 2))
-            cs63 = ptx.lds_f32(cssm + (CH - 1) * 4)
+                AV += ptx.ldmatrix_x4_trans(pa + js * (16 * SD * 2))
+            cs63 = ptx.ld_shared_f32(cssm + (CH - 1) * 4)
             if tid < CH:
-                ptx.sts_f32(
+                ptx.st_shared_f32(
                     Tsm + tid * 4,
-                    F.ex2(F.add(cs63, F.neg(ptx.lds_f32(cssm + tid * 4)))),
+                    F.ex2_approx(F.add(cs63, F.neg(ptx.ld_shared_f32(cssm + tid * 4)))),
                 )
             if warp == 1:
-                gg = F.lg2(F.add(Float32(1.0), Float32(1e-10)))
+                gg = F.lg2_approx(F.add(Float32(1.0), Float32(1e-10)))
                 gs0, gs1 = _gate_scan(gg, gg, lane)
                 if lane == 31:
-                    ptx.sts_f32(misc + 4, F.ex2(gs1))
-                    ptx.sts_f32(misc + 8, F.ex2(cs63))
+                    ptx.st_shared_f32(misc + 4, F.ex2_approx(gs1))
+                    ptx.st_shared_f32(misc + 8, F.ex2_approx(cs63))
             cute.arch.sync_threads()
             if cutlass.const_expr(SPAN):
                 blk_hi = Vs
@@ -822,11 +822,11 @@ def _step_kernel(
             if warp < 4:
                 for i in cutlass.range_constexpr(8):
                     uc = lane + 32 * i
-                    ptx.cp_async16(
+                    ptx.cp_async_shared_global_16(
                         blk + (uc >> 4) * (FS * 4) + (uc & 15) * 16,
                         Srow + Int64((uc >> 4) * (D * 4) + (uc & 15) * 16),
                     )
-                ptx.cp_async_commit()
+                ptx.cp_async_commit_group()
             As = Ns
             for i in cutlass.range_constexpr(CH * CH // NTHR):
                 e_ = tid + NTHR * i
@@ -834,14 +834,14 @@ def _step_kernel(
                 ic = e_ & 63
                 xv = _sel(
                     jr == CH - 1,
-                    ptx.lds_u16(xrow + ic * 2),
-                    ptx.lds_u16(Xs + (jr * XS + ic) * 2),
+                    ptx.ld_shared_u16(xrow + ic * 2),
+                    ptx.ld_shared_u16(Xs + (jr * XS + ic) * 2),
                 )
-                ptx.sts_u16(
+                ptx.st_shared_u16(
                     As + (jr * SC + ic) * 2,
                     _sel(
                         ic <= jr,
-                        F.bf16(F.mul(F.widen(xv), ptx.lds_f32(bsm + ic * 4))),
+                        F.bf16(F.mul(F.widen_bits(xv), ptx.ld_shared_f32(bsm + ic * 4))),
                         Int32(0),
                     ),
                 )
@@ -849,11 +849,11 @@ def _step_kernel(
             if warp >= 4:
                 for i in cutlass.range_constexpr(8):
                     ud = lane + 32 * i
-                    ptx.cp_async16(
+                    ptx.cp_async_shared_global_16(
                         blk + (ud >> 4) * (FS * 4) + (ud & 15) * 16,
                         Srow + Int64((ud >> 4) * (D * 4) + (ud & 15) * 16),
                     )
-                ptx.cp_async_commit()
+                ptx.cp_async_commit_group()
             ADV = [None] * 16
             for nt in cutlass.range_constexpr(8):
                 pr = (
@@ -865,14 +865,14 @@ def _step_kernel(
                     )
                     * 2
                 )
-                bb = list(ptx.ldsm_x4(pr)) + list(ptx.ldsm_x4(pr + 64))
+                bb = list(ptx.ldmatrix_x4(pr)) + list(ptx.ldmatrix_x4(pr + 64))
                 dd = (Z, Z, Z, Z)
                 for js in cutlass.range_constexpr(4):
-                    dd = ptx.mma16(
+                    dd = ptx.mma_m16n8k16_bf16(
                         dd, AV[4 * js : 4 * js + 4], bb[2 * js], bb[2 * js + 1]
                     )
-                t0 = ptx.lds_f32(Tsm + (8 * nt + 2 * t4) * 4)
-                t1 = ptx.lds_f32(Tsm + (8 * nt + 2 * t4 + 1) * 4)
+                t0 = ptx.ld_shared_f32(Tsm + (8 * nt + 2 * t4) * 4)
+                t1 = ptx.ld_shared_f32(Tsm + (8 * nt + 2 * t4 + 1) * 4)
                 ADV[4 * (nt >> 1) + 2 * (nt & 1)] = F.bf16x2(
                     F.mul(dd[0], t0), F.mul(dd[1], t1)
                 )
@@ -884,28 +884,28 @@ def _step_kernel(
                 for i in cutlass.range_constexpr(4):
                     u = tid + NTHR * i
                     if u < (CH - 1) * 16:
-                        ptx.cp_async16(
+                        ptx.cp_async_shared_global_16(
                             Ns + (u >> 4) * (SD * 2) + (u & 15) * 16,
                             Kpool + Int64(u >> 4) * krow + Int64((u & 15) * 16),
                         )
-                ptx.cp_async_commit()
+                ptx.cp_async_commit_group()
                 if tid < 16:
-                    ptx.sts_v4(
+                    ptx.st_shared_v4_u32(
                         Ns + (CH - 1) * (SD * 2) + 16 * tid,
-                        *ptx.lds_v4(knrow + 16 * tid),
+                        *ptx.ld_shared_v4_u32(knrow + 16 * tid),
                     )
             ptx.cp_async_wait_all()
             cute.arch.sync_threads()
-            cpt = ptx.lds_f32(misc + 8)
-            c2 = ptx.lds_f32(misc + 4)
+            cpt = ptx.ld_shared_f32(misc + 8)
+            c2 = ptx.ld_shared_f32(misc + 4)
             for hf in cutlass.range_constexpr(2):
                 for kq in cutlass.range_constexpr(8):
                     kg = 8 * hf + kq
                     kc = 8 * kq + 2 * t4
                     plo = blk + (g * FS + kc) * 4
                     phi = blk + ((g + 8) * FS + kc) * 4
-                    lo = ptx.lds_v2f(plo)
-                    hi = ptx.lds_v2f(phi)
+                    lo = ptx.ld_shared_v2_f32(plo)
+                    hi = ptx.ld_shared_v2_f32(phi)
                     dd = (
                         F.mul(lo[0], cpt),
                         F.mul(lo[1], cpt),
@@ -915,33 +915,33 @@ def _step_kernel(
                     pb = Kb + (8 * kg + ((lane & 7) + 8 * ((lane >> 3) & 1)) * SD) * 2
                     bb = []
                     for js in cutlass.range_constexpr(4):
-                        bb += ptx.ldsm_x2t(pb + js * (16 * SD * 2))
+                        bb += ptx.ldmatrix_x2_trans(pb + js * (16 * SD * 2))
                     for js in cutlass.range_constexpr(4):
-                        dd = ptx.mma16(
+                        dd = ptx.mma_m16n8k16_bf16(
                             dd, ADV[4 * js : 4 * js + 4], bb[2 * js], bb[2 * js + 1]
                         )
-                    ptx.sts_v2f(
+                    ptx.st_shared_v2_f32(
                         plo, F.add(F.mul(dd[0], c2), Z), F.add(F.mul(dd[1], c2), Z)
                     )
-                    ptx.sts_v2f(
+                    ptx.st_shared_v2_f32(
                         phi, F.add(F.mul(dd[2], c2), Z), F.add(F.mul(dd[3], c2), Z)
                     )
                 cute.arch.sync_warp()
                 for i in cutlass.range_constexpr(8):
                     u = lane + 32 * i
-                    ptx.stg_v4(
+                    ptx.st_global_v4_u32(
                         S32
                         + Int64(
                             ((16 * warp + (u >> 4)) * D + 64 * hf + (u & 15) * 4) * 4
                         ),
-                        *ptx.lds_v4(blk + ((u >> 4) * FS + (u & 15) * 4) * 4),
+                        *ptx.ld_shared_v4_u32(blk + ((u >> 4) * FS + (u & 15) * 4) * 4),
                     )
                 for i in cutlass.range_constexpr(4):
                     u = lane + 32 * i
                     fa = blk + ((u >> 3) * FS + (u & 7) * 8) * 4
-                    xf = ptx.lds_v4f(fa)
-                    yf = ptx.lds_v4f(fa + 16)
-                    ptx.stg_v4(
+                    xf = ptx.ld_shared_v4_f32(fa)
+                    yf = ptx.ld_shared_v4_f32(fa + 16)
+                    ptx.st_global_v4_u32(
                         S16
                         + Int64(
                             ((16 * warp + (u >> 3)) * D + 64 * hf + (u & 7) * 8) * 2
@@ -955,16 +955,16 @@ def _step_kernel(
                     cute.arch.sync_warp()
                     for i in cutlass.range_constexpr(8):
                         u = lane + 32 * i
-                        ptx.cp_async16(
+                        ptx.cp_async_shared_global_16(
                             blk + (u >> 4) * (FS * 4) + (u & 15) * 16,
                             Srow + Int64((u >> 4) * (D * 4) + 64 * 4 + (u & 15) * 16),
                         )
-                    ptx.cp_async_commit()
+                    ptx.cp_async_commit_group()
                     ptx.cp_async_wait_all()
                     cute.arch.sync_warp()
             if last != 0:
                 if tid == 0:
-                    ptx.stg_s32(cnt_cell, Int32(0))
+                    ptx.st_global_s32(cnt_cell, Int32(0))
             else:
                 # the next chunk starts from the bf16 copy just written
                 cute.arch.sync_threads()
@@ -997,14 +997,14 @@ def _stash_kernel(
     HV = Int32(v.shape[1])
     i = bid // (CH - 1)
     j = bid % (CH - 1)
-    slot = ptx.ldg_s32(idx.iterator.toint() + Int64(i) * 4)
+    slot = ptx.ld_global_s32(idx.iterator.toint() + Int64(i) * 4)
     ptx.exit_if(_i(slot < 0) | _i(slot >= Int32(state.shape[0])))
-    start = ptx.ldg_s32(starts.iterator.toint() + Int64(i) * 4)
-    n = ptx.ldg_s32(ends.iterator.toint() + Int64(i) * 4) - start
+    start = ptx.ld_global_s32(starts.iterator.toint() + Int64(i) * 4)
+    n = ptx.ld_global_s32(ends.iterator.toint() + Int64(i) * 4) - start
     if j == 0:
         mark = _sel(n > 0, Int32(PENDING), Int32(STALE))
         for h in cutlass.range(tid, HV, NTHR):
-            ptx.stg_s32(
+            ptx.st_global_s32(
                 cnt.iterator.toint() + (Int64(slot) * Int64(HV) + Int64(h)) * 4, mark
             )
     ptx.exit_if(_i(j >= n))
@@ -1013,16 +1013,16 @@ def _stash_kernel(
     ks = k.iterator.toint() + src * Int64(HQ) * (D * 2)
     kd = hk.iterator.toint() + dst * Int64(HQ) * (D * 2)
     for u in cutlass.range(tid, HQ * 16, NTHR):
-        ptx.stg_v4(kd + Int64(u) * 16, *ptx.ldg_v4(ks + Int64(u) * 16))
+        ptx.st_global_v4_u32(kd + Int64(u) * 16, *ptx.ld_global_v4_u32(ks + Int64(u) * 16))
     vs = v.iterator.toint() + src * Int64(HV) * (D * 2)
     vd = hv.iterator.toint() + dst * Int64(HV) * (D * 2)
     for u in cutlass.range(tid, HV * 16, NTHR):
-        ptx.stg_v4(vd + Int64(u) * 16, *ptx.ldg_v4(vs + Int64(u) * 16))
+        ptx.st_global_v4_u32(vd + Int64(u) * 16, *ptx.ld_global_v4_u32(vs + Int64(u) * 16))
     for h in cutlass.range(tid, HV, NTHR):
         o_s = (src * Int64(HV) + Int64(h)) * 4
         o_d = (dst * Int64(HV) + Int64(h)) * 4
-        ptx.stg_f32(hg.iterator.toint() + o_d, ptx.ldg_f32(gl.iterator.toint() + o_s))
-        ptx.stg_f32(hb.iterator.toint() + o_d, ptx.ldg_f32(gb.iterator.toint() + o_s))
+        ptx.st_global_f32(hg.iterator.toint() + o_d, ptx.ld_global_f32(gl.iterator.toint() + o_s))
+        ptx.st_global_f32(hb.iterator.toint() + o_d, ptx.ld_global_f32(gb.iterator.toint() + o_s))
 
 
 @cute.jit

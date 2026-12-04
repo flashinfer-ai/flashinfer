@@ -106,11 +106,11 @@ def sub_rn(a, b, *, loc=None, ip=None) -> Float32:
 class GdnF32(CuteF32):
     sub = staticmethod(sub_rn)
     neg = staticmethod(neg_f32)
-    lg2 = staticmethod(lg2_approx)
-    ex2 = staticmethod(ex2_approx)
-    rsqrt = staticmethod(rsqrt_approx)
+    lg2_approx = staticmethod(lg2_approx)
+    ex2_approx = staticmethod(ex2_approx)
+    rsqrt_approx = staticmethod(rsqrt_approx)
     bf16x2 = staticmethod(cvt_bf16x2)
-    widen = staticmethod(bf16_bits_as_f32)
+    widen_bits = staticmethod(bf16_bits_as_f32)
 
     @staticmethod
     def exp(a):
