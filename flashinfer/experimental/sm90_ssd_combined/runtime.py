@@ -13,11 +13,22 @@
 # limitations under the License.
 
 import math
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
 from .jit import get_sm90_ssd_module
+
+_SM_COUNT_CACHE: Dict[int, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _SM_COUNT_CACHE.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _SM_COUNT_CACHE[idx] = count
+    return count
 
 
 def chunk_cumsum(
@@ -601,14 +612,42 @@ def sm90_ssd_combined_fwd(
     dA_cs = torch.empty(
         (batch, nheads, nchunks, chunk_size), dtype=torch.float32, device=dev
     )
-    states = torch.empty(
-        (batch, nchunks, nheads, dDim, nDim), dtype=torch.float32, device=dev
-    )
     CB = torch.empty(
         (batch, nchunks, ngroups, chunk_size, chunk_size),
         dtype=torch.float32,
         device=dev,
     )
+
+    nd_tiles = (dDim + 63) // 64
+    full_state_bytes = batch * nchunks * nheads * dDim * nDim * 4
+    sc_eligible = (
+        nDim <= 128
+        and dDim % 8 == 0
+        and nDim % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and B.data_ptr() % 16 == 0
+        and C.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+        and (z is None or z.data_ptr() % 16 == 0)
+        and full_state_bytes > 16 * 1024 * 1024
+    )
+    num_sc = nchunks
+    if sc_eligible:
+        target_ctas = 3 * _get_sm_count(dev)
+        num_sc = min(nchunks, max(1, target_ctas // (batch * nheads * nd_tiles)))
+
+    if sc_eligible and num_sc < nchunks:
+        states = torch.empty(
+            (batch, num_sc, nheads, dDim, nDim), dtype=torch.float32, device=dev
+        )
+        dA_sc_end: Optional[torch.Tensor] = torch.empty(
+            (batch, nheads, num_sc), dtype=torch.float32, device=dev
+        )
+    else:
+        states = torch.empty(
+            (batch, nchunks, nheads, dDim, nDim), dtype=torch.float32, device=dev
+        )
+        dA_sc_end = None
 
     d_has_dDim = D is not None and D.ndim == 2
 
@@ -629,6 +668,7 @@ def sm90_ssd_combined_fwd(
         dt_proc,
         dA_cs,
         states,
+        dA_sc_end,
         CB,
         out,
         final_states_buf,

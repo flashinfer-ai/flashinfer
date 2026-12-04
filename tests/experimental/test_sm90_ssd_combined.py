@@ -836,3 +836,158 @@ def test_cpu_validation_rejects_invalid_inputs():
 
     with pytest.raises(ValueError, match="CUDA"):
         chunk_scan(x_cpu, C_cpu, CB_cpu, dt_proc_cpu, dA_cs_cpu, S_cpu)
+
+
+# ---------------------------------------------------------------------------
+# Section F: Super-Chunk K3b_sc Unit, Stress, and CUDA Graph Tests
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "batch,seqlen,nheads,ngroups,headdim,dstate,num_sc,d_mode,use_z,use_init",
+    [
+        (1, 512, 8, 1, 64, 128, 1, "1d", False, False),
+        (1, 600, 8, 1, 64, 128, 2, "2d", True, True),
+        (1, 1000, 16, 2, 128, 64, 3, "1d", True, True),
+        (2, 700, 8, 2, 64, 128, 3, None, False, True),
+    ],
+)
+def test_super_chunk_scan_direct_vs_fp64(
+    batch, seqlen, nheads, ngroups, headdim, dstate, num_sc, d_mode, use_z, use_init
+):
+    """Direct K1_sc -> K2_sc -> K3a -> K3b_sc parity against the FP64 oracle."""
+    from flashinfer.experimental.sm90_ssd_combined.jit import get_sm90_ssd_module
+
+    inputs = _make_inputs(
+        batch=batch,
+        seqlen=seqlen,
+        nheads=nheads,
+        ngroups=ngroups,
+        headdim=headdim,
+        dstate=dstate,
+        d_mode=d_mode,
+        use_z=use_z,
+        use_initial_states=use_init,
+        seed=101,
+    )
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
+
+    nchunks = (seqlen + 127) // 128
+    dev = inputs["x"].device
+    dt_proc = torch.empty(
+        (batch, nheads, nchunks, 128), dtype=torch.float32, device=dev
+    )
+    dA_cs = torch.empty((batch, nheads, nchunks, 128), dtype=torch.float32, device=dev)
+    S_sc = torch.empty(
+        (batch, num_sc, nheads, headdim, dstate), dtype=torch.float32, device=dev
+    )
+    dA_sc_end = torch.empty((batch, nheads, num_sc), dtype=torch.float32, device=dev)
+    CB = torch.empty(
+        (batch, nchunks, ngroups, 128, 128), dtype=torch.float32, device=dev
+    )
+    out = torch.empty_like(inputs["x"])
+    final_state = torch.empty(
+        (batch, nheads, headdim, dstate), dtype=torch.float32, device=dev
+    )
+
+    mod = get_sm90_ssd_module()
+    mod.super_chunk_state(
+        inputs["x"],
+        inputs["B"],
+        inputs["dt"],
+        inputs["A"],
+        inputs["dt_bias"],
+        True,
+        0.0,
+        float("inf"),
+        dt_proc,
+        dA_cs,
+        S_sc,
+        dA_sc_end,
+    )
+    mod.pass_state(S_sc, dA_sc_end, inputs["initial_states"], S_sc, final_state)
+    mod.bmm_cb(inputs["B"], inputs["C"], CB)
+    mod.super_chunk_scan(
+        inputs["x"],
+        inputs["B"],
+        inputs["C"],
+        CB,
+        dt_proc,
+        dA_cs,
+        S_sc,
+        inputs["D"],
+        inputs["D"] is not None and inputs["D"].ndim == 2,
+        inputs["z"],
+        out,
+    )
+    _assert_ssd_close(out, final_state, ref_out, ref_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("use_z", [False, True])
+def test_super_chunk_combined_fwd_and_cuda_graph(use_z):
+    """End-to-end super-chunk path (H=32, T=5350 > 16 MB state) accuracy, determinism, and Graph."""
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=5350,
+        nheads=32,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="1d",
+        use_z=use_z,
+        use_initial_states=True,
+        seed=77,
+    )
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+    # Bitwise determinism across repeated calls
+    got_out2, got_fs2 = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    assert torch.equal(got_out, got_out2)
+    assert got_fs is not None and got_fs2 is not None
+    assert torch.equal(got_fs, got_fs2)
+
+    # CUDA Graph capture and replay with updated inputs
+    out_buf = torch.empty_like(inputs["x"])
+    fs_buf = torch.empty_like(got_fs)
+    sm90_ssd_combined_fwd(**inputs, dt_softplus=True, out=out_buf, final_states=fs_buf)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sm90_ssd_combined_fwd(
+            **inputs, dt_softplus=True, out=out_buf, final_states=fs_buf
+        )
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_buf, got_out)
+    assert torch.equal(fs_buf, got_fs)
+
+
+@_requires_sm90
+def test_super_chunk_extreme_dt_absorption():
+    """PR #9574 extreme dt=2^30 absorption on the super-chunk path."""
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=4240,
+        nheads=32,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="1d",
+        use_z=False,
+        use_initial_states=True,
+        seed=91,
+    )
+    # Inject extreme dt=2^30 inside a super-chunk to verify zero NaN/Inf and exact absorption.
+    inputs["dt"][:, 512, :] = float(2**30)
+    inputs["dt"][:, 2000, :] = float(2**30)
+
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=False)
+    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=False)
+    assert torch.isfinite(got_out).all()
+    assert got_fs is not None and torch.isfinite(got_fs).all()
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
