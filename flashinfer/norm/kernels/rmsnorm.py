@@ -24,6 +24,7 @@ Includes:
 
 import functools
 import math
+import os
 
 import cutlass
 import cutlass.cute as cute
@@ -48,7 +49,12 @@ from ..utils import (
     make_tv_layout,
     _torch_dtype_to_str,
     get_cutlass_dtype,
+    build_and_load_norm_kernel,
 )
+
+_NORM_UTILS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "utils.py")
+# Sources whose edits invalidate this file's kernels in the CuTe-DSL disk cache.
+_KEY_FILES = (__file__, _NORM_UTILS_FILE)
 
 
 # =============================================================================
@@ -1191,19 +1197,28 @@ def _get_compiled_rmsnorm_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        x_fake,
-        w_fake,
-        y_fake,
-        Int64(1),
-        Float32(1e-6),
-        enable_pdl,
-        stream_fake,
-        options="--enable-tvm-ffi",
+    return build_and_load_norm_kernel(
+        "cute_rmsnorm",
+        lambda: cute.compile(
+            kernel_obj,
+            x_fake,
+            w_fake,
+            y_fake,
+            Int64(1),
+            Float32(1e-6),
+            enable_pdl,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        key_files=_KEY_FILES,
+        kind="rmsnorm",
+        dtype=dtype_str,
+        h=H,
+        wb=weight_bias,
+        pdl=enable_pdl,
+        sm=sm_version,
+        contig=contiguous,
     )
-
-    return compiled_kernel
 
 
 @functools.cache
@@ -1245,20 +1260,28 @@ def _get_compiled_qk_rmsnorm_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        x_fake,
-        w_fake,
-        y_fake,
-        Int64(1),  # Dummy B
-        Int64(1),  # Dummy N
-        Float32(1e-6),  # Dummy eps
-        enable_pdl,
-        stream_fake,
-        options="--enable-tvm-ffi",
+    return build_and_load_norm_kernel(
+        "cute_rmsnorm",
+        lambda: cute.compile(
+            kernel_obj,
+            x_fake,
+            w_fake,
+            y_fake,
+            Int64(1),  # Dummy B
+            Int64(1),  # Dummy N
+            Float32(1e-6),  # Dummy eps
+            enable_pdl,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        key_files=_KEY_FILES,
+        kind="qk_rmsnorm",
+        dtype=dtype_str,
+        d=head_dim,
+        wb=weight_bias,
+        pdl=enable_pdl,
+        sm=sm_version,
     )
-
-    return compiled_kernel
 
 
 @functools.cache
@@ -1309,20 +1332,31 @@ def _get_compiled_rmsnorm_quant_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        x_fake,
-        w_fake,
-        y_fake,
-        Int64(1),
-        s_fake,
-        Float32(1e-6),
-        enable_pdl,
-        stream_fake,
-        options="--enable-tvm-ffi",
+    return build_and_load_norm_kernel(
+        "cute_rmsnorm",
+        lambda: cute.compile(
+            kernel_obj,
+            x_fake,
+            w_fake,
+            y_fake,
+            Int64(1),
+            s_fake,
+            Float32(1e-6),
+            enable_pdl,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        key_files=_KEY_FILES,
+        kind="rmsnorm_quant",
+        dtype=dtype_str,
+        out=out_dtype_str,
+        h=H,
+        wb=weight_bias,
+        pdl=enable_pdl,
+        hwfp8=use_hw_fp8,
+        sm=sm_version,
+        contig=contiguous,
     )
-
-    return compiled_kernel
 
 
 # =============================================================================
