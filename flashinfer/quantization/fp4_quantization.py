@@ -15,7 +15,6 @@ limitations under the License.
 """
 
 import functools
-import os
 from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -298,57 +297,23 @@ def get_fp4_quantization_module(backend: str = "100"):
     if backend not in backend_modules:
         raise ValueError(f"Invalid backend: {backend}")
 
-    spec = backend_modules[backend]()
-    module = spec.build_and_load()
+    module = backend_modules[backend]().build_and_load()
     tensor_scale_fn: Optional[Callable] = None
 
     def _get_tensor_scale_fn() -> Callable:
         nonlocal tensor_scale_fn
-        if tensor_scale_fn is not None:
-            return tensor_scale_fn
-        try:
+        if tensor_scale_fn is None:
             fn = getattr(module, "nvfp4_quant_and_per_token_scale_tensor", None)
-        except Exception as exc:
-            raise RuntimeError(
-                "Loaded fp4_quantization module does not export "
-                "nvfp4_quant_and_per_token_scale_tensor (likely a stale "
-                "flashinfer-jit-cache package), and JIT fallback failed. "
-                "Uninstall flashinfer-jit-cache or upgrade it to match "
-                "this flashinfer version."
-            ) from exc
-        if fn is not None:
-            tensor_scale_fn = fn
-            return fn
-        if not os.environ.get("FLASHINFER_DISABLE_JIT"):
-            from ..jit.core import JitSpecNvcc, logger
-
-            if isinstance(spec, JitSpecNvcc):
-                logger.warning(
-                    "Prebuilt %s module is missing "
-                    "nvfp4_quant_and_per_token_scale_tensor "
-                    "(stale flashinfer-jit-cache); falling back to JIT compilation.",
-                    spec.name,
+            if fn is None:
+                raise RuntimeError(
+                    "Device-tensor global scale in per-token NVFP4 quantization "
+                    "needs nvfp4_quant_and_per_token_scale_tensor, which this "
+                    "fp4_quantization module does not export; it was built from "
+                    "an older FlashInfer. Rebuild the module or uninstall the "
+                    "stale flashinfer-jit-cache package."
                 )
-                try:
-                    jit_module = spec._build_and_load_jit_fallback()
-                except Exception as exc:
-                    raise RuntimeError(
-                        "Loaded fp4_quantization module does not export "
-                        "nvfp4_quant_and_per_token_scale_tensor (likely a stale "
-                        "flashinfer-jit-cache package), and JIT fallback failed. "
-                        "Uninstall flashinfer-jit-cache or upgrade it to match "
-                        "this flashinfer version."
-                    ) from exc
-                fn = getattr(jit_module, "nvfp4_quant_and_per_token_scale_tensor", None)
-                if fn is not None:
-                    tensor_scale_fn = fn
-                    return fn
-        raise RuntimeError(
-            "Loaded fp4_quantization module does not export "
-            "nvfp4_quant_and_per_token_scale_tensor (likely a stale "
-            "flashinfer-jit-cache package). Uninstall flashinfer-jit-cache "
-            "or upgrade it to match this flashinfer version."
-        )
+            tensor_scale_fn = fn
+        return tensor_scale_fn
 
     @register_custom_op(
         "flashinfer::fp4_quantize_sm100",

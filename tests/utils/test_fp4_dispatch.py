@@ -459,9 +459,7 @@ def test_nvfp4_per_token_cpu_tensor_scale_uses_host_scalar_and_validates_recipe(
 
 
 @pytest.mark.cpu_only
-def test_stale_fp4_aot_module_fallback_and_float_compatibility(monkeypatch):
-    from flashinfer.jit.core import JitSpecNvcc
-
+def test_stale_fp4_module_missing_tensor_export_raises_lazily(monkeypatch):
     stale_scalar_fn = Mock()
     stale_module = SimpleNamespace(nvfp4_quant_and_per_token_scale=stale_scalar_fn)
     fresh_scalar_fn = Mock()
@@ -471,92 +469,47 @@ def test_stale_fp4_aot_module_fallback_and_float_compatibility(monkeypatch):
         nvfp4_quant_and_per_token_scale_tensor=fresh_tensor_fn,
     )
 
-    spec = JitSpecNvcc(
-        name="fp4_quantization_100",
-        sources=[],
-        extra_cflags=None,
-        extra_cuda_cflags=None,
-        extra_ldflags=None,
-        extra_include_dirs=None,
+    loaded_module = stale_module
+    monkeypatch.setattr(
+        fp4,
+        "gen_fp4_quantization_sm100_module",
+        lambda: SimpleNamespace(build_and_load=Mock(return_value=loaded_module)),
     )
-    monkeypatch.setattr(spec, "build_and_load", Mock(return_value=stale_module))
-    fallback_mock = Mock(return_value=fresh_module)
-    monkeypatch.setattr(spec, "_build_and_load_jit_fallback", fallback_mock)
-    monkeypatch.setattr(fp4, "gen_fp4_quantization_sm100_module", lambda: spec)
 
     x = torch.empty((2, 32), dtype=torch.bfloat16, device="meta")
     out = torch.empty((2, 16), dtype=torch.uint8, device="meta")
     sf = torch.empty((2, 2), dtype=torch.uint8, device="meta")
     pts = torch.empty((2,), dtype=torch.float32, device="meta")
+    dev_scale = torch.empty((1,), dtype=torch.float32, device="meta")
 
     fp4.get_fp4_quantization_module.cache_clear()
     try:
-        # Loading a stale module must not eagerly compile; scalar/CPU-tensor
-        # calls keep using the 8-arg export, and JIT fallback runs lazily once
-        # when a device tensor actually requires the new export.
-        monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+        # Loading an older module succeeds and scalar/CPU-tensor calls keep
+        # using the 8-arg export; only device-tensor calls fail with a clear
+        # RuntimeError naming the missing export and rebuild.
         mod = fp4.get_fp4_quantization_module("100")
-        fallback_mock.assert_not_called()
 
         mod.nvfp4_quant_and_per_token_scale_out_sm100(x, 1.0, out, sf, pts)
         mod.nvfp4_quant_and_per_token_scale_out_sm100(
             x, torch.tensor([1.0], dtype=torch.float32), out, sf, pts
         )
-        fallback_mock.assert_not_called()
         assert stale_scalar_fn.call_count == 2
         assert all(len(c.args) == 8 for c in stale_scalar_fn.call_args_list)
-
-        dev_scale = torch.empty((1,), dtype=torch.float32, device="meta")
-        mod.nvfp4_quant_and_per_token_scale_out_sm100(x, dev_scale, out, sf, pts)
-        mod.nvfp4_quant_and_per_token_scale_out_sm100(x, dev_scale, out, sf, pts)
-        fallback_mock.assert_called_once()
-        assert fresh_tensor_fn.call_count == 2
-        assert len(fresh_tensor_fn.call_args.args) == 8
-
-        # If lazy JIT fallback fails (e.g. no nvcc), loading and scalar calls
-        # still work while device-tensor calls raise a clear error naming the
-        # missing export.
-        fp4.get_fp4_quantization_module.cache_clear()
-        stale_scalar_fn.reset_mock()
-        compile_err = RuntimeError("nvcc not found")
-        failing_fallback = Mock(side_effect=compile_err)
-        monkeypatch.setattr(spec, "_build_and_load_jit_fallback", failing_fallback)
-        stale_mod_no_nvcc = fp4.get_fp4_quantization_module("100")
-        failing_fallback.assert_not_called()
-
-        stale_mod_no_nvcc.nvfp4_quant_and_per_token_scale_out_sm100(
-            x, 1.0, out, sf, pts
-        )
-        stale_scalar_fn.assert_called_once()
-        failing_fallback.assert_not_called()
-
-        with pytest.raises(
-            RuntimeError, match="nvfp4_quant_and_per_token_scale_tensor"
-        ) as excinfo:
-            stale_mod_no_nvcc.nvfp4_quant_and_per_token_scale_out_sm100(
-                x, dev_scale, out, sf, pts
-            )
-        assert excinfo.value.__cause__ is compile_err
-
-        # With JIT disabled, stale module stays usable for 8-arg float/CPU scale
-        # calls and raises a clear error without invoking fallback on device tensors.
-        fp4.get_fp4_quantization_module.cache_clear()
-        stale_scalar_fn.reset_mock()
-        fallback_mock.reset_mock()
-        monkeypatch.setattr(spec, "_build_and_load_jit_fallback", fallback_mock)
-        monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
-        stale_mod = fp4.get_fp4_quantization_module("100")
-        fallback_mock.assert_not_called()
-
-        stale_mod.nvfp4_quant_and_per_token_scale_out_sm100(x, 1.0, out, sf, pts)
-        stale_scalar_fn.assert_called_once()
 
         with pytest.raises(
             RuntimeError, match="nvfp4_quant_and_per_token_scale_tensor"
         ):
-            stale_mod.nvfp4_quant_and_per_token_scale_out_sm100(
-                x, dev_scale, out, sf, pts
-            )
-        fallback_mock.assert_not_called()
+            mod.nvfp4_quant_and_per_token_scale_out_sm100(x, dev_scale, out, sf, pts)
+
+        # A current module dispatches device-tensor calls to the 8-arg tensor
+        # export and caches the lookup across calls.
+        fp4.get_fp4_quantization_module.cache_clear()
+        loaded_module = fresh_module
+        fresh_mod = fp4.get_fp4_quantization_module("100")
+
+        fresh_mod.nvfp4_quant_and_per_token_scale_out_sm100(x, dev_scale, out, sf, pts)
+        fresh_mod.nvfp4_quant_and_per_token_scale_out_sm100(x, dev_scale, out, sf, pts)
+        assert fresh_tensor_fn.call_count == 2
+        assert len(fresh_tensor_fn.call_args.args) == 8
     finally:
         fp4.get_fp4_quantization_module.cache_clear()

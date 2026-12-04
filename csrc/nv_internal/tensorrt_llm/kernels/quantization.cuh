@@ -952,6 +952,7 @@ __global__ void nvfp4QuantAndPerTokenScaleKernel(
     rowIdx = expandedIdxToPermutedIdx[rowIdx];
   }
   if (rowIdx < 0) return;
+  float const scaleInv = globalScaleInvPtr != nullptr ? __ldg(globalScaleInvPtr) : globalScaleInv;
   using InType = PackedVec<T, SF_VEC_SIZE>;  // bf16x8
   using PackedFp4Type = std::conditional_t<SF_VEC_SIZE == 16, uint64_t, uint32_t>;
   InType vec_in;
@@ -1000,7 +1001,6 @@ __global__ void nvfp4QuantAndPerTokenScaleKernel(
   float globalEncodeScale;
   if constexpr (IsNVFP44Over6Config<NVFP4_4OVER6_CONFIG>::value && DISABLE_FP4_QUANT_FAST_MATH) {
     if (threadIdx.x == 0) {
-      float const scaleInv = globalScaleInvPtr != nullptr ? *globalScaleInvPtr : globalScaleInv;
       float const globalScale = __fdiv_rn(1.0f, scaleInv);
       if (rowAmax != 0.0f) {
         float const rowEncodeScale = fminf(__fdiv_rn(globalScale, rowAmax), FLT_MAX);
@@ -1027,7 +1027,6 @@ __global__ void nvfp4QuantAndPerTokenScaleKernel(
   } else if constexpr (!IsNVFP44Over6Config<NVFP4_4OVER6_CONFIG>::value &&
                        DISABLE_FP4_QUANT_FAST_MATH) {
     if (threadIdx.x == 0) {
-      float const scaleInv = globalScaleInvPtr != nullptr ? *globalScaleInvPtr : globalScaleInv;
       float const globalScale = __fdiv_rn(1.0f, scaleInv);
       float const rowEncodeScale =
           rowAmax != 0.0f ? fminf(__fdiv_rn(globalScale, rowAmax), FLT_MAX) : FLT_MAX;
@@ -1042,7 +1041,6 @@ __global__ void nvfp4QuantAndPerTokenScaleKernel(
     }
   } else {
     if (threadIdx.x == 0) {
-      float const scaleInv = globalScaleInvPtr != nullptr ? *globalScaleInvPtr : globalScaleInv;
       perTokenScaleOutput[rowIdx] = rowAmax * scaleInv;
     }
     __syncthreads();
@@ -1105,6 +1103,7 @@ __global__ void nvfp4QuantAndPerTokenScaleFP32Kernel(
     rowIdx = expandedIdxToPermutedIdx[rowIdx];
   }
   if (rowIdx < 0) return;
+  float const scaleInv = globalScaleInvPtr != nullptr ? __ldg(globalScaleInvPtr) : globalScaleInv;
   using VecType = std::array<float, ELTS_PER_THREAD>;  // fp32x8
   using PackedFp4Type = std::conditional_t<ELTS_PER_THREAD == 16, uint64_t, uint32_t>;
   VecType vec;
@@ -1153,7 +1152,6 @@ __global__ void nvfp4QuantAndPerTokenScaleFP32Kernel(
 
   // save the per-token scale
   if (threadIdx.x == 0) {
-    float const scaleInv = globalScaleInvPtr != nullptr ? *globalScaleInvPtr : globalScaleInv;
     perTokenScaleOutput[rowIdx] = globalAmax * scaleInv;
   }
   __syncthreads();
