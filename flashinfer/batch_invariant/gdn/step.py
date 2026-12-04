@@ -148,8 +148,9 @@ def _stage_token(stage, row, warp, lane, tid, addr, on):
         _sel(warp == 1, q_a, k_a) + ((row * Int64(HQ) + Int64(kh)) * (D * 2) + col),
     )
     slot = _sel(warp < 2, warp, Int32(2))
+    # one writer per cell, the lane that uses it
     ptx.cp_async_shared_global_16_if(
-        on & _i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src
+        on & _i(warp < 3) & _i(lane < 16), stage + slot * (D * 2) + lane * 16, src
     )
     gate = (row * Int64(HV) + Int64(h)) * 4
     ptx.cp_async_shared_global_4_if(on & _i(tid == 96), stage + 3 * D * 2, gl_a + gate)
@@ -209,11 +210,13 @@ def _step_kernel(
     gb_a = gb.iterator.toint()
     out_a = out.iterator.toint()
 
-    slot_raw = ptx.ld_global_s32(idx.iterator.toint() + Int64(b) * 4)
+    idx_cell = idx.iterator.toint() + Int64(b) * 4
+    slot_raw = ptx.ld_global_s32(idx_cell)
     no_slot = _i(slot_raw < 0) | _i(slot_raw >= num_slots)
     slot = _sel(no_slot != 0, Int32(0), slot_raw)
     sh = Int64(slot) * Int64(HV) + Int64(h)
-    cnt_cell = cnt.iterator.toint() + sh * 4
+    # without a slot the load below reads the index cell: the count buffer may be empty
+    cnt_cell = _sel(no_slot != 0, idx_cell, cnt.iterator.toint() + sh * 4)
     c0 = _sel(no_slot != 0, Int32(-1), ptx.ld_volatile_global_s32(cnt_cell))
     p = c0 & 63
     stale = (c0 >> 8) & 1
