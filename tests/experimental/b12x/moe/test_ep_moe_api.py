@@ -14,6 +14,7 @@ from b12x.moe.ep_moe._impl import (
 from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights
 from b12x.moe._shared.kernels.w4a16.host import (
     max_packed_route_slots,
+    packed_gemm_scratch_elements,
     route_block_sizes_for_capacity,
     route_pack_token_capacity,
 )
@@ -143,6 +144,54 @@ def test_ep_scratch_reserves_route_pack_power_of_two_capacity(
     assert layout["packed_route_indices"].elements == expected_slots
     assert layout["block_expert_ids"].elements == expected_blocks
     assert layout["intermediate_cache2"].elements == 3 * 2 * 128
+
+
+@pytest.mark.parametrize("max_tokens", (1, 2, 8))
+def test_ep_scratch_covers_fc1_n_tail_width(
+    monkeypatch: pytest.MonkeyPatch,
+    max_tokens: int,
+) -> None:
+    """Intermediate 160 (N = 320) runs FC1 tiles with a logical N tail, whose
+    split-K slots span N rounded up to 128. Small layouts, where the route-slot
+    term binds instead of the SM cap, must plan the FC1 scratch at that width."""
+    monkeypatch.setattr(ep_moe, "get_num_sm", lambda _device: 188)
+    global_experts, topk = 512, 10
+    weight_plan = plan_b12x_fp4_moe_weights(
+        quant_modes="w4a16",
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=global_experts // 2,
+        hidden_size=2560,
+        intermediate_size=160,
+        w13_layout="w13",
+    )
+    plan = _materialize_layout(
+        EPMoEScratchCaps(
+            max_tokens=max_tokens,
+            num_topk=topk,
+            global_num_experts=global_experts,
+            device="cpu",
+            weight_plan=weight_plan,
+        )
+    )
+
+    layout = {spec.name: spec for spec in plan._layout}
+    capacity_rows = route_pack_token_capacity(max_tokens, topk) * topk
+    need = max(
+        packed_gemm_scratch_elements(
+            size_n=384,
+            route_slots=max_packed_route_slots(
+                capacity_rows, block_size, global_experts
+            ),
+            moe_block_size=block_size,
+            sms=188,
+        )
+        for block_size in route_block_sizes_for_capacity(
+            max_tokens, topk, global_experts
+        )
+    )
+    assert layout["fc1_c_tmp"].elements >= need
 
 
 def test_ep_contract_requires_w4a16_bf16() -> None:

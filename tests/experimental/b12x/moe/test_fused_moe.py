@@ -9,6 +9,7 @@ freeze -> capture serving discipline.
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import b12x
@@ -194,4 +195,48 @@ def test_run_w4a16_m9_graph_replay_with_prequeued_aux_work() -> None:
         assert output.isfinite().all()
         assert output.abs().sum().item() > 0
         torch.testing.assert_close(output, expected, atol=2e-3, rtol=0.0)
+        del graph
+
+
+@pytest.mark.parametrize("m", [1, 2, 8])
+def test_run_w4a16_fc1_n_tail_small_capacity_graph_replay(m: int) -> None:
+    """Intermediate 160 (N = 320) runs FC1 tiles with a logical N tail, whose
+    split-K slots span N rounded up to 128. At small token capacities the
+    workspace FC1 scratch must be planned at that width, or graph capture
+    finds it too small."""
+    require_b12x()
+    torch.manual_seed(20261130 + m)
+
+    from b12x.moe import fused_moe
+
+    global_e, hidden_size, intermediate_size, topk = 512, 2560, 160, 10
+    a = (torch.randn(m, hidden_size, device="cuda") * 0.25).to(torch.bfloat16)
+    weights = make_modelopt_weights(
+        experts=global_e, hidden_size=hidden_size, intermediate_size=intermediate_size
+    )
+    experts = prepare_experts(a, weights, torch.arange(global_e))
+    topk_ids = (
+        torch.rand(m, global_e, device="cuda").topk(topk, dim=1).indices.to(torch.int32)
+    )
+    topk_weights = torch.softmax(torch.randn(m, topk, device="cuda"), dim=-1)
+
+    with make_tp_moe_fp4_binding(
+        a=a,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=torch.empty_like(a),
+        quant_mode="w4a16",
+    ) as binding:
+        eager = fused_moe.run(binding=binding).clone()
+        torch.cuda.synchronize()
+        assert eager.isfinite().all()
+        assert int(torch.count_nonzero(eager).item()) > 0
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = fused_moe.run(binding=binding)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(captured, eager, rtol=0, atol=0)
         del graph
