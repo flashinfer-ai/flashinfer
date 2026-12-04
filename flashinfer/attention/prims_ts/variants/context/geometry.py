@@ -382,6 +382,7 @@ def make_context_kernel(
     max_kv_len: int | None = None,
     vc_attention: str | None = None,
     sage_scale_layout: SageScaleLayout | None = None,
+    enable_pdl: bool = False,
 ):
     """Build one context kernel from its batch-independent static topology."""
 
@@ -438,6 +439,7 @@ def make_context_kernel(
             torch.cuda.get_device_capability(device_index) in ((10, 0), (10, 3))
         ),
         sage_scale_layout=sage_scale_layout,
+        enable_pdl=enable_pdl,
         **paged_kwargs,
     )
     return fmha

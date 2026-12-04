@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from ..block_sparse.common import num_sparse_pattern_heads
 from ...common.scales import GlobalScale, resolve_scale
 from .selection import membership_planes
-from flashinfer.utils import device_support_pdl
+from flashinfer.utils import resolve_enable_pdl
 from typing import Any, Optional
 
 
@@ -50,7 +50,10 @@ class MetadataPlan:
     sparse_block_size: int
     storage_page_size: int
     max_seq_len_kv: int
-    release_attention_pdl: bool
+    # The metadata kernel's PDL switch. The combined plan passes the
+    # enable_pdl it also requests for attention, which runs with PDL where
+    # its decode configuration supports it.
+    enable_pdl: bool
     locator_head_multiplier: int = 1
     count_current_block_in_topk: bool = True
     fixed_query_len: int = 0
@@ -84,7 +87,7 @@ class MetadataPlan:
                 self.storage_page_size,
                 self.sparse_block_size,
                 self.max_seq_len_kv,
-                self.release_attention_pdl,
+                self.enable_pdl,
                 self.locator_head_multiplier,
                 self.count_current_block_in_topk,
                 self.fixed_query_len,
@@ -105,7 +108,7 @@ class MetadataPlan:
                 self.storage_page_size,
                 self.sparse_block_size,
                 self.max_seq_len_kv,
-                self.release_attention_pdl,
+                self.enable_pdl,
                 self.locator_head_multiplier,
                 self.count_current_block_in_topk,
                 self.fixed_query_len,
@@ -137,6 +140,7 @@ class PlanConfig:
     out_dtype: torch.dtype
     sm_scale: GlobalScale
     v_scale: GlobalScale
+    enable_pdl: bool
 
 
 @dataclass(frozen=True)
@@ -378,6 +382,7 @@ def build_metadata(
     out: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
+    enable_pdl: Optional[bool] = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build dense QToken-KvBlock-Sparse-Attention page indices and memberships from sparse-block IDs.
 
@@ -438,6 +443,13 @@ def build_metadata(
         True (default) uses one pattern per query, shared by KV heads.
         False uses independent per-KV-head patterns. Match this setting in
         workspace sizing and planning; it does not change the attention grid.
+    enable_pdl : Optional[bool]
+        Launch with programmatic dependent launch (PDL). ``False`` (default)
+        keeps plain stream ordering; ``None`` enables PDL on devices that
+        support it. A PDL launch waits for the preceding grid before it reads
+        its inputs and releases its dependents after its last output store; a
+        PDL-launched consumer must still wait for this grid before it reads
+        the outputs.
 
     Returns
     -------
@@ -460,6 +472,7 @@ def build_metadata(
         out=out,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -475,9 +488,9 @@ def build_plan_metadata(
     sparse_block_size: int = 4,
     qo_indptr: Optional[torch.Tensor] = None,
     out: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
-    release_attention_pdl: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
+    enable_pdl: Optional[bool] = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build dense QToken-KvBlock-Sparse-Attention indices and memberships from compact sparse-block IDs.
 
@@ -504,8 +517,12 @@ def build_plan_metadata(
     ``group_size * (block_topk + 1)`` candidates with a shared map or radix
     sort, OR membership bits, and map the sorted unique logical blocks through
     the dense block table. A map is used only when it fits shared memory and
-    requires no extra CTA waves. The combined API releases attention at
-    metadata entry; the consumer wait still covers every output store.
+    requires no extra CTA waves. ``enable_pdl`` is the metadata kernel's PDL
+    switch; ``False`` (default) keeps plain stream ordering, and ``None``
+    enables PDL on devices that support it. A PDL launch waits for the
+    preceding grid before it reads its inputs and releases its dependents after
+    its last output store; a PDL-launched consumer must still wait for this
+    grid before it reads the outputs.
     Packed ``qo_indptr`` must be an Int32 device copy of CPU-validated route
     offsets; this builder checks only its structural tensor contract and does
     not read route values back to the host.
@@ -523,6 +540,7 @@ def build_plan_metadata(
         share_pattern_across_kv_heads,
         count_current_block_in_topk,
     )
+    enable_pdl = resolve_enable_pdl(enable_pdl, block_indices.device)
     rows, block_topk = block_indices.shape[0], block_indices.shape[-1]
     pattern_heads = block_indices.shape[1] if block_indices.ndim == 3 else 1
     packed_query = qo_indptr is not None
@@ -575,9 +593,7 @@ def build_plan_metadata(
     validate_wide_metadata_fits(
         group_size, max_seq_len_kv, sparse_block_size, block_indices.device.index
     )
-    enable_pdl = device_support_pdl(block_indices.device)
     metadata_module = get_metadata_module()
-    release_attention_pdl = enable_pdl and release_attention_pdl
     if packed_query:
         metadata_module.run_packed(
             block_indices,
@@ -592,7 +608,7 @@ def build_plan_metadata(
             storage_page_size,
             sparse_block_size,
             max_seq_len_kv,
-            release_attention_pdl,
+            enable_pdl,
             1,
             count_current_block_in_topk,
             0,
@@ -613,7 +629,7 @@ def build_plan_metadata(
             storage_page_size,
             sparse_block_size,
             max_seq_len_kv,
-            release_attention_pdl,
+            enable_pdl,
             1,
             count_current_block_in_topk,
             0,
@@ -841,10 +857,11 @@ def get_workspace_layout(
         packed_query,
         -1,
         storage_page_size,
-        True,
-        True,
-        split_kv,
-        share_pattern_across_kv_heads,
+        use_q_token_kv_block_sparse_route=True,
+        # PDL changes neither the selected launch nor its scratch.
+        use_pdl=False,
+        split_kv=split_kv,
+        share_pattern_across_kv_heads=share_pattern_across_kv_heads,
     )
     # Eligible Keeps G2..G8/page-4 profiles consume one bit-plane per query.
     # Other profiles and the standalone metadata API retain page-byte masks.
@@ -1031,6 +1048,7 @@ def prepare_metadata_plan(
     locator_head_multiplier: int = 1,
     count_current_block_in_topk: bool = True,
     fixed_query_len: int = 0,
+    enable_pdl: Optional[bool] = None,
 ) -> MetadataPlan:
     """Freeze validated metadata tensors and launch constants.
 
@@ -1039,7 +1057,12 @@ def prepare_metadata_plan(
     The rank-two tensor flattens eight slots per tile, with unused slots and
     tail bits zero. This encoding must match the attention plan. Standalone
     metadata retains per-fragment membership bytes; Q/K/V layouts, the union,
-    and page indices are unchanged.
+    and page indices are unchanged. ``enable_pdl`` (``None`` resolves to
+    device support) launches the metadata kernel with PDL: it waits for the
+    preceding grid before it reads its inputs and releases its dependents
+    after its per-route output stores. A route order, which the last CTA
+    writes after that release, is still covered by the attention's wait. The
+    combined plan passes the enable_pdl it also requests for attention.
     """
 
     sparse_block_size = validate_sparse_block_size(sparse_block_size)
@@ -1054,7 +1077,7 @@ def prepare_metadata_plan(
         max_seq_len_kv,
         block_table_token_capacity=block_table.shape[1] * storage_page_size,
     )
-    release_attention_pdl = device_support_pdl(block_indices.device)
+    enable_pdl = resolve_enable_pdl(enable_pdl, block_indices.device)
     metadata_module = get_metadata_module()
     if query_major_memberships:
         metadata_run = (
@@ -1077,7 +1100,7 @@ def prepare_metadata_plan(
         sparse_block_size=sparse_block_size,
         storage_page_size=storage_page_size,
         max_seq_len_kv=max_seq_len_kv,
-        release_attention_pdl=release_attention_pdl,
+        enable_pdl=enable_pdl,
         locator_head_multiplier=locator_head_multiplier,
         count_current_block_in_topk=count_current_block_in_topk,
         fixed_query_len=fixed_query_len,

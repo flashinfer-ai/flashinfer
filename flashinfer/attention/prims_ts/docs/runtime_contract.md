@@ -132,6 +132,25 @@ only between completed launches or replays.
 4. Replanning invalidates graphs captured from the previous plan. Let earlier
    launches and replays finish before you replan.
 
+## Programmatic dependent launch
+
+Every planning and one-shot entry point takes `enable_pdl`, as does the
+VC-Attention preparation. It launches the PrimTS kernels of a run with
+programmatic dependent launch (PDL): a kernel may start while the grid ahead of
+it on the stream finishes, and it waits for that grid in-kernel before it reads
+memory an earlier grid may write, including device
+[global scale operands](#global-scale-operands). `None` (default) enables it on
+devices that support PDL; `False` keeps plain stream ordering. The flag is fixed
+when the plan is built (the CuTe DSL kernels compile it in), so wrappers take it
+in `plan()`; it changes neither kernel selection nor workspace sizes. Split FMHA
+decode launches (`BatchDecodePagedTSWrapper`, `batch_decode_with_paged_kv_cache`,
+`prepare_prims_ts_batch_decode_with_kv_cache`) whose reduction is fused into
+attention or runs across a cluster keep plain stream ordering, and the
+synchronous inspection of the block-sparse one-shot APIs is a plain launch. So
+is the MLA neutral-row writer that context parallelism (`cp_world > 1` with
+`zero_empty_rows`) runs before attention: stream order covers its reads, and
+the attention grid's entry wait covers its stores.
+
 ## Global scale operands
 
 Each global scale accepts either a positive finite Python number or a
@@ -162,7 +181,8 @@ use natural-exponential units; the conversion to base 2 is internal.
 - FP8 dequantization is composed by the caller: the effective QK scale is
   `attention_scale * q_scale * k_scale`, and the output scale includes
   `v_scale`. A GPU quantizer can write these products into the scale tensors;
-  attention reads them in stream order without a host readback.
+  attention reads them in stream order (under PDL, after its in-kernel wait)
+  without a host readback.
 - A captured graph keeps the float values and tensor addresses seen at
   capture. Update tensor contents in place before replay. Replacing a tensor or
   changing a Python float affects only later eager launches or new captures.
