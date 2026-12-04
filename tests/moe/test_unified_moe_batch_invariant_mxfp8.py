@@ -4263,3 +4263,217 @@ def test_masked_quantizer_dead_rows_keep_their_codes_and_zero_their_scales():
         # no row: empty outputs, no launch (the masked kernel reads the mark of a clamped row)
         c0, s0 = mx_quantize(x[:0], fmt, layout, valid=valid[:0])
         assert c0.shape == (0, K) and s0.numel() == 0
+
+
+@needs_device
+def test_forward_memoises_the_ranking_and_the_launch_handles(monkeypatch):
+    """A forward after the first at a shape ranks nothing (the ranked lists the pick, the plan form and the decode rule all
+    read are memoised per token count and hidden size) and fetches no compiled object (the cached launch handles of the MX
+    bodies), at a decode count and a prefill count; the public op on the same records gives the runner's bits."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant import runner_mxfp8 as RM
+    from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
+        MoEWeightsMXFP8,
+        fused_moe_mxfp8,
+    )
+
+    k, H, I, E = 4, 256, 128, 16
+    layer = _layer(k, E, I)
+    runner = layer.runners[0]
+    W = None
+    calls = []
+    real = RM._names.ranked_mx  # the dispatcher's ranking the runner's memo guards
+
+    def counted(*args, **kw):
+        calls.append(1)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(RM._names, "ranked_mx", counted)
+    for T, seed in ((5, 77), (300, 78)):
+        x, logits, w1, w2 = _problem(T, k, H, I, E, seed=seed)
+        if W is None:
+            W = _weights(w1, w2)
+        xq, xsf = _quant(x)
+        pack = _logits_pack((xq, xsf), logits)
+        ref = bits(layer(pack, W))
+        api.clear_kernel_cache()
+        runner._picks.clear()
+        del calls[:]
+        assert torch.equal(bits(layer(pack, W)), ref)
+        handles = dict(api._HANDLES)
+        n = len(calls)
+        assert n >= 1 and len(handles) >= 2
+        assert torch.equal(bits(layer(pack, W)), ref)
+        assert len(calls) == n and handles == api._HANDLES
+        ids, wts = api.route(logits, k, runner._method)
+        c1, c2 = runner._pick(T)
+        w = MoEWeightsMXFP8.from_view(W.get_view(runner.backend_key))
+        out = fused_moe_mxfp8(
+            (xq, xsf), ids, wts, w, config1=c1, config2=c2, in_fmt=runner._in_fmt
+        )
+        assert torch.equal(bits(out), ref)
+
+
+@needs_device
+def test_a_malformed_weight_view_is_refused_where_it_enters():
+    """The launch runs on operands the pack validated, the weight view's tensors among them (the grouped entries' rules on
+    the weights; nothing else reads a view's tensors before the kernels do): a view with a scale buffer shorter than the weight's 128x4 layouts (the kernels would read past it), scale bytes of another dtype or a weight of another dtype is refused by the layer
+    and by the public op with a host error naming the view, and the well-formed view still gives its bits."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
+        MoEWeightsMXFP8,
+        fused_moe_mxfp8,
+    )
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=79)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    runner = layer.runners[0]
+    xq, xsf = _quant(x)
+    pack = _logits_pack((xq, xsf), logits)
+    ref = bits(layer(pack, W))
+    view = W.get_view(KEY)
+    sf2 = view["w2_sf"]
+    ids, wts = api.route(logits, k, runner._method)
+    for name, bad, err in (
+        ("w2_sf", sf2.reshape(-1)[: sf2.numel() // 2].clone(), ValueError),
+        ("w2_sf", sf2.reshape(-1).view(torch.uint8).float(), TypeError),
+        ("w1", view["w1"].view(torch.uint8), TypeError),
+    ):
+        malformed = dict(view)
+        malformed[name] = bad
+        Wb = MoEWeightPack({})
+        Wb.prepare_for(KEY, malformed)
+        with pytest.raises(err, match="weight view"):
+            layer(pack, Wb)
+        with pytest.raises(err, match="weight view"):
+            fused_moe_mxfp8((xq, xsf), ids, wts, MoEWeightsMXFP8.from_view(malformed))
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
+    """The view ``prepare_weights`` hands out keeps the weights object the runner built and checked from it: it is read
+    and checked at the first call and not at the next ones; an item replaced or a tensor changed in place is noticed (a
+    malformed one is refused, the restored view gives its bits); a copy of the view is a plain mapping, read at every
+    call; and what is kept lives in the view: the layer holds nothing of a weight pack that was dropped."""
+    import gc
+    import weakref
+
+    from flashinfer.fused_moe.batch_invariant.api_mxfp8 import MoEWeightsMXFP8
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=83)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(_quant(x), logits)
+    runner = layer.runners[0]
+    ref = bits(layer(pack, W))
+    view = W.get_view(KEY)
+    reads = []
+    from_view = MoEWeightsMXFP8.from_view
+    monkeypatch.setattr(
+        MoEWeightsMXFP8,
+        "from_view",
+        staticmethod(lambda v: (reads.append(1), from_view(v))[1]),
+    )
+    kept = runner.pack_inputs(pack, W).weights
+    assert runner.pack_inputs(pack, W).weights is kept and not reads
+    assert torch.equal(bits(layer(pack, W)), ref) and not reads
+    # an item replaced: read and checked again
+    good = view["w1"]
+    view["w1"] = good.view(torch.uint8)
+    with pytest.raises(TypeError, match="weight view"):
+        layer(pack, W)
+    view["w1"] = good
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    # a tensor changed in place: read and checked again
+    view["w2"].transpose_(1, 2)
+    with pytest.raises(ValueError, match="weight view"):
+        layer(pack, W)
+    view["w2"].transpose_(1, 2)
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 4
+    # a copy is a plain mapping: read at every call
+    Wc = MoEWeightPack({})
+    Wc.prepare_for(KEY, dict(view))
+    assert torch.equal(bits(layer(pack, Wc)), ref)
+    assert torch.equal(bits(layer(pack, Wc)), ref) and len(reads) == 6
+    # a well-formed weight in its place, by replacement and by an in-place write: the launch reads the view as it is
+    # now (the bits of a plain copy of it), nothing derived from the weight it held before
+    good, other = (
+        view["w2"],
+        _weights(*_problem(T, k, H, I, E, seed=89)[2:]).get_view(KEY)["w2"],
+    )
+    assert other.shape == good.shape and not torch.equal(other, good)
+
+    def as_a_copy():
+        Wd = MoEWeightPack({})
+        Wd.prepare_for(KEY, dict(view))
+        return bits(layer(pack, Wd))
+
+    view["w2"] = other
+    replaced = bits(layer(pack, W))
+    assert torch.equal(replaced, as_a_copy()) and not torch.equal(replaced, ref)
+    view["w2"] = good
+    assert torch.equal(bits(layer(pack, W)), ref)
+    saved = good.clone()
+    good.copy_(other)
+    assert torch.equal(bits(layer(pack, W)), replaced)
+    good.copy_(saved)
+    assert torch.equal(bits(layer(pack, W)), ref)
+    # a pack prepared and called under inference mode (its tensors track no version) is kept as well
+    with torch.inference_mode():
+        Wi = _weights(w1, w2)
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+        assert (
+            runner.pack_inputs(pack, Wi).weights is runner.pack_inputs(pack, Wi).weights
+        )
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+    # the kept object lives in the view: a dropped pack is released
+    W2 = _weights(w1, w2)
+    assert torch.equal(bits(layer(pack, W2)), ref)
+    alive = weakref.ref(W2.get_view(KEY)["w1"])
+    del W2
+    gc.collect()
+    assert alive() is None
+
+
+@needs_device
+def test_the_shape_rule_the_decode_rule_and_gemm1s_form_are_derived_once_per_shape(
+    monkeypatch,
+):
+    """What a call derives from the configuration and the shape alone -- the class's shape rule, the decode form's rule
+    of a from-logits pack, GEMM1's form at the picked records -- is derived at the first call at a shape and kept with the
+    runner's picks; a clear of the rankings retires it with them; the bits are the same throughout."""
+    from flashinfer.fused_moe.batch_invariant import runner_mxfp8 as RM
+    from flashinfer.gemm.batch_invariant.heuristic import clear_rank_cache
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=101)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    runner = layer.runners[0]
+    pack = _logits_pack(_quant(x), logits)
+    ref = bits(layer(pack, W))
+    calls = {"check_shape_mxfp8": 0, "decode_form_default": 0, "mx_forms": 0}
+
+    def counted(name):
+        real = getattr(RM._names, name)
+
+        def call(*args, **kw):
+            calls[name] += 1
+            return real(*args, **kw)
+
+        return call
+
+    for name in calls:
+        monkeypatch.setattr(RM._names, name, counted(name))
+    runner._picks.clear()
+    assert torch.equal(bits(layer(pack, W)), ref)
+    first = dict(calls)
+    assert all(n == 1 for n in first.values()), first
+    for _ in range(2):
+        assert torch.equal(bits(layer(pack, W)), ref)
+    assert calls == first
+    clear_rank_cache()
+    assert torch.equal(bits(layer(pack, W)), ref)
+    assert all(calls[n] == 2 for n in calls), calls
