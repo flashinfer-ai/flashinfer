@@ -106,8 +106,6 @@ tests/quantization/                 @kahyunnam @saltyminty @qsang-nv @samuellees
 tests/utils/test_*quant*            @kahyunnam @saltyminty @qsang-nv @samuellees @feih-nv @Aneureka @yzh119 @bkryu @yongwww @aleozlx @Jingfan-Sun @YangXu1990uiuc @yyihuang @Anerudhan
 
 # ── MOE ──
-# Keep after generic csrc rules so MoE quantization retains MoE ownership.
-# Match MoE files at any depth and all files within MoE directories.
 csrc/**/*moe*                       @aleozlx @yzh119 @jiahanc @IwakuraRein @nv-yunzheq @samuellees @feih-nv @Aneureka @StudyingShao @Jingfan-Sun @YangXu1990uiuc @bkryu @yyihuang @yanqinz2 @Anerudhan
 csrc/**/*moe*/**                    @aleozlx @yzh119 @jiahanc @IwakuraRein @nv-yunzheq @samuellees @feih-nv @Aneureka @StudyingShao @Jingfan-Sun @YangXu1990uiuc @bkryu @yyihuang @yanqinz2 @Anerudhan
 csrc/dsv3_router_gemm.cu            @aleozlx @yzh119 @jiahanc @IwakuraRein @nv-yunzheq @samuellees @feih-nv @Aneureka @StudyingShao @Jingfan-Sun @YangXu1990uiuc @bkryu @yyihuang @yanqinz2 @Anerudhan
