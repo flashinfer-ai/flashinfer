@@ -116,16 +116,12 @@ def st_global_v2_u32(addr: Int64, v0: Int32, v1: Int32, *, loc=None, ip=None) ->
 
 @dsl_user_op
 def st_global_u16(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
-    _inline(
-        (), [(Int64, addr), (Int32, v)], "st.global.u16 [$0], $1;", "l,r", loc, ip
-    )
+    _inline((), [(Int64, addr), (Int32, v)], "st.global.u16 [$0], $1;", "l,r", loc, ip)
 
 
 @dsl_user_op
 def st_global_s32(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
-    _inline(
-        (), [(Int64, addr), (Int32, v)], "st.global.s32 [$0], $1;", "l,r", loc, ip
-    )
+    _inline((), [(Int64, addr), (Int32, v)], "st.global.s32 [$0], $1;", "l,r", loc, ip)
 
 
 @dsl_user_op
@@ -235,16 +231,12 @@ def st_shared_v2_f32(
 
 @dsl_user_op
 def st_shared_u32(addr: Int32, v: Int32, *, loc=None, ip=None) -> None:
-    _inline(
-        (), [(Int32, addr), (Int32, v)], "st.shared.u32 [$0], $1;", "r,r", loc, ip
-    )
+    _inline((), [(Int32, addr), (Int32, v)], "st.shared.u32 [$0], $1;", "r,r", loc, ip)
 
 
 @dsl_user_op
 def st_shared_u16(addr: Int32, v: Int32, *, loc=None, ip=None) -> None:
-    _inline(
-        (), [(Int32, addr), (Int32, v)], "st.shared.u16 [$0], $1;", "r,r", loc, ip
-    )
+    _inline((), [(Int32, addr), (Int32, v)], "st.shared.u16 [$0], $1;", "r,r", loc, ip)
 
 
 @dsl_user_op
@@ -357,7 +349,9 @@ def mma_m16n8k16_bf16(
     """``d += A B`` (bf16 operands, fp32 accumulator); ``d`` is four ``Float32``, ``a`` four registers."""
     return _inline(
         (Float32,) * 4,
-        [(Float32, x) for x in d] + [(Int32, x) for x in a] + [(Int32, b0), (Int32, b1)],
+        [(Float32, x) for x in d]
+        + [(Int32, x) for x in a]
+        + [(Int32, b0), (Int32, b1)],
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0,$1,$2,$3}, {$8,$9,$10,$11}, {$12,$13},"
         " {$4,$5,$6,$7};",
         "=f,=f,=f,=f,f,f,f,f,r,r,r,r,r,r",

@@ -148,10 +148,14 @@ def _stage_token(stage, row, warp, lane, tid, addr, on):
         _sel(warp == 1, q_a, k_a) + ((row * Int64(HQ) + Int64(kh)) * (D * 2) + col),
     )
     slot = _sel(warp < 2, warp, Int32(2))
-    ptx.cp_async_shared_global_16_if(on & _i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src)
+    ptx.cp_async_shared_global_16_if(
+        on & _i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src
+    )
     gate = (row * Int64(HV) + Int64(h)) * 4
     ptx.cp_async_shared_global_4_if(on & _i(tid == 96), stage + 3 * D * 2, gl_a + gate)
-    ptx.cp_async_shared_global_4_if(on & _i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate)
+    ptx.cp_async_shared_global_4_if(
+        on & _i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate
+    )
     ptx.cp_async_commit_group()
 
 
@@ -424,7 +428,9 @@ def _step_kernel(
                 if lane < 16:
                     ptx.st_shared_v4_u32(Ks + p * (SD * 2) + 16 * lane, *kn_)
                     ptx.st_shared_v4_u32(knrow + 16 * lane, *kn_)
-                    ptx.st_global_v4_u32(Kpool + Int64(p) * krow + Int64(16 * lane), *kn_)
+                    ptx.st_global_v4_u32(
+                        Kpool + Int64(p) * krow + Int64(16 * lane), *kn_
+                    )
                 ptx.st_shared_u32(xrow + 4 * tid, Int32(0))
             else:
                 if lane < 16:
@@ -454,9 +460,12 @@ def _step_kernel(
             csp = _sel(p < 32, c0p, c1p)
             ptx.st_shared_f32(cssm + lane * 4, g0)
             ptx.st_shared_f32(cssm + (lane + 32) * 4, g1)
-            ptx.st_shared_f32(Tsm + lane * 4, _sel(lane <= p, F.ex2_approx(F.sub(csp, g0)), Z))
             ptx.st_shared_f32(
-                Tsm + (lane + 32) * 4, _sel(lane + 32 <= p, F.ex2_approx(F.sub(csp, g1)), Z)
+                Tsm + lane * 4, _sel(lane <= p, F.ex2_approx(F.sub(csp, g0)), Z)
+            )
+            ptx.st_shared_f32(
+                Tsm + (lane + 32) * 4,
+                _sel(lane + 32 <= p, F.ex2_approx(F.sub(csp, g1)), Z),
             )
             if lane == 0:
                 ptx.st_shared_f32(misc, F.ex2_approx(csp))
@@ -476,7 +485,9 @@ def _step_kernel(
             ptx.cp_async_commit_group()
             if (p >> 4) == (warp & 3):
                 for e_ in cutlass.range(lane, (15 - (p & 15)) * (SD // 2), 32):
-                    ptx.st_shared_u32(dst + ((p & 15) + 1) * (SD * 2) + e_ * 4, Int32(0))
+                    ptx.st_shared_u32(
+                        dst + ((p & 15) + 1) * (SD * 2) + e_ * 4, Int32(0)
+                    )
         d_ = _mma128(Areg, Breg)
         if t4 == 0:
             r = 16 * warp + g
@@ -523,7 +534,9 @@ def _step_kernel(
             )
             w_ = _sel(
                 tid <= p,
-                F.bf16(F.mul(F.mul(ptx.ld_shared_f32(KQs + (2 * tid + 1) * 4), T_), scale)),
+                F.bf16(
+                    F.mul(F.mul(ptx.ld_shared_f32(KQs + (2 * tid + 1) * 4), T_), scale)
+                ),
                 Int32(0),
             )
             ptx.st_shared_u16(mrow + tid * 2, m_)
@@ -535,7 +548,10 @@ def _step_kernel(
             vv = tid - D
             ks_ = F.mul(ptx.ld_shared_f32(ABs + vv * 4), prodp)
             x_ = F.bf16(
-                F.sub(F.widen_bits(ptx.ld_shared_u16(vrow + vv * 2)), F.widen_bits(F.bf16(ks_)))
+                F.sub(
+                    F.widen_bits(ptx.ld_shared_u16(vrow + vv * 2)),
+                    F.widen_bits(F.bf16(ks_)),
+                )
             )
             ptx.st_shared_u16(Vs + p * (SD * 2) + vv * 2, x_)
             ptx.st_global_u16(Vpool + Int64(p * D + vv) * 2, x_)
@@ -578,10 +594,14 @@ def _step_kernel(
             if (p & 15) >= 8:
                 b16 = p & ~15
                 r0 = b16 + 8 + 2 * t4
-                a0 = _sel(g == 0, ptx.ld_shared_u32(xrow + (b16 + 8 + 2 * t4) * 2), Int32(0))
+                a0 = _sel(
+                    g == 0, ptx.ld_shared_u32(xrow + (b16 + 8 + 2 * t4) * 2), Int32(0)
+                )
                 b0 = _pair(
                     _sel(
-                        r0 <= p, ptx.ld_shared_u16(mbase + (r0 * SC + b16 + g) * 2), Int32(0)
+                        r0 <= p,
+                        ptx.ld_shared_u16(mbase + (r0 * SC + b16 + g) * 2),
+                        Int32(0),
                     ),
                     _sel(
                         r0 + 1 <= p,
@@ -603,7 +623,9 @@ def _step_kernel(
                 b32 = p & ~31
                 db = b32 + 16
                 a0 = _sel(g == 0, ptx.ld_shared_u32(xrow + (db + 2 * t4) * 2), Int32(0))
-                a2 = _sel(g == 0, ptx.ld_shared_u32(xrow + (db + 8 + 2 * t4) * 2), Int32(0))
+                a2 = _sel(
+                    g == 0, ptx.ld_shared_u32(xrow + (db + 8 + 2 * t4) * 2), Int32(0)
+                )
                 dc = []
                 for nt in cutlass.range_constexpr(2):
                     col = b32 + 8 * nt + g
@@ -619,7 +641,9 @@ def _step_kernel(
                                 ),
                                 _sel(
                                     r0 + 1 <= p,
-                                    ptx.ld_shared_u16(mbase + ((r0 + 1) * SC + col) * 2),
+                                    ptx.ld_shared_u16(
+                                        mbase + ((r0 + 1) * SC + col) * 2
+                                    ),
                                     Int32(0),
                                 ),
                             )
@@ -652,7 +676,9 @@ def _step_kernel(
             if p >= 32:
                 aa = [
                     _sel(
-                        g == 0, ptx.ld_shared_u32(xrow + (32 + 8 * x + 2 * t4) * 2), Int32(0)
+                        g == 0,
+                        ptx.ld_shared_u32(xrow + (32 + 8 * x + 2 * t4) * 2),
+                        Int32(0),
                     )
                     for x in range(4)
                 ]
@@ -673,7 +699,9 @@ def _step_kernel(
                                     ),
                                     _sel(
                                         r0 + 1 <= p,
-                                        ptx.ld_shared_u16(mbase + ((r0 + 1) * SC + col) * 2),
+                                        ptx.ld_shared_u16(
+                                            mbase + ((r0 + 1) * SC + col) * 2
+                                        ),
                                         Int32(0),
                                     ),
                                 )
@@ -718,7 +746,9 @@ def _step_kernel(
                     ainv + jx * 2,
                     _sel(
                         jx <= p,
-                        F.bf16(F.mul(F.widen_bits(xv), ptx.ld_shared_f32(bsm + jx * 4))),
+                        F.bf16(
+                            F.mul(F.widen_bits(xv), ptx.ld_shared_f32(bsm + jx * 4))
+                        ),
                         Int32(0),
                     ),
                 )
@@ -740,9 +770,13 @@ def _step_kernel(
         for js in cutlass.range_constexpr(4):
             if js < nks:
                 ar = ptx.ldmatrix_x4_trans(pa + js * (16 * SD * 2))
-                b0 = _sel(g == 0, ptx.ld_shared_u32(ainv + (16 * js + 2 * t4) * 2), Int32(0))
+                b0 = _sel(
+                    g == 0, ptx.ld_shared_u32(ainv + (16 * js + 2 * t4) * 2), Int32(0)
+                )
                 b1 = _sel(
-                    g == 0, ptx.ld_shared_u32(ainv + (16 * js + 8 + 2 * t4) * 2), Int32(0)
+                    g == 0,
+                    ptx.ld_shared_u32(ainv + (16 * js + 8 + 2 * t4) * 2),
+                    Int32(0),
                 )
                 er = ptx.mma_m16n8k16_bf16((e0, e1, e2, e3), ar, b0, b1)
                 e0 = er[0]
@@ -770,10 +804,14 @@ def _step_kernel(
                 if js < nks:
                     ar = ptx.ldmatrix_x4_trans(pn + js * (16 * SD * 2))
                     b0 = _sel(
-                        g == 0, ptx.ld_shared_u32(wrow + (16 * js + 2 * t4) * 2), Int32(0)
+                        g == 0,
+                        ptx.ld_shared_u32(wrow + (16 * js + 2 * t4) * 2),
+                        Int32(0),
                     )
                     b1 = _sel(
-                        g == 0, ptx.ld_shared_u32(wrow + (16 * js + 8 + 2 * t4) * 2), Int32(0)
+                        g == 0,
+                        ptx.ld_shared_u32(wrow + (16 * js + 8 + 2 * t4) * 2),
+                        Int32(0),
                     )
                     er = ptx.mma_m16n8k16_bf16((o0, o1, o2, o3), ar, b0, b1)
                     o0 = er[0]
@@ -841,7 +879,9 @@ def _step_kernel(
                     As + (jr * SC + ic) * 2,
                     _sel(
                         ic <= jr,
-                        F.bf16(F.mul(F.widen_bits(xv), ptx.ld_shared_f32(bsm + ic * 4))),
+                        F.bf16(
+                            F.mul(F.widen_bits(xv), ptx.ld_shared_f32(bsm + ic * 4))
+                        ),
                         Int32(0),
                     ),
                 )
@@ -1013,16 +1053,24 @@ def _stash_kernel(
     ks = k.iterator.toint() + src * Int64(HQ) * (D * 2)
     kd = hk.iterator.toint() + dst * Int64(HQ) * (D * 2)
     for u in cutlass.range(tid, HQ * 16, NTHR):
-        ptx.st_global_v4_u32(kd + Int64(u) * 16, *ptx.ld_global_v4_u32(ks + Int64(u) * 16))
+        ptx.st_global_v4_u32(
+            kd + Int64(u) * 16, *ptx.ld_global_v4_u32(ks + Int64(u) * 16)
+        )
     vs = v.iterator.toint() + src * Int64(HV) * (D * 2)
     vd = hv.iterator.toint() + dst * Int64(HV) * (D * 2)
     for u in cutlass.range(tid, HV * 16, NTHR):
-        ptx.st_global_v4_u32(vd + Int64(u) * 16, *ptx.ld_global_v4_u32(vs + Int64(u) * 16))
+        ptx.st_global_v4_u32(
+            vd + Int64(u) * 16, *ptx.ld_global_v4_u32(vs + Int64(u) * 16)
+        )
     for h in cutlass.range(tid, HV, NTHR):
         o_s = (src * Int64(HV) + Int64(h)) * 4
         o_d = (dst * Int64(HV) + Int64(h)) * 4
-        ptx.st_global_f32(hg.iterator.toint() + o_d, ptx.ld_global_f32(gl.iterator.toint() + o_s))
-        ptx.st_global_f32(hb.iterator.toint() + o_d, ptx.ld_global_f32(gb.iterator.toint() + o_s))
+        ptx.st_global_f32(
+            hg.iterator.toint() + o_d, ptx.ld_global_f32(gl.iterator.toint() + o_s)
+        )
+        ptx.st_global_f32(
+            hb.iterator.toint() + o_d, ptx.ld_global_f32(gb.iterator.toint() + o_s)
+        )
 
 
 @cute.jit
