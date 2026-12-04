@@ -6001,3 +6001,44 @@ def test_the_memo_of_picks_is_bounded(pair):
     for T in range(1, 1025, 97):
         for gf in forms:
             assert r._ranked(T, H, gf) == seen[(T, gf)]
+
+
+@all_pairs
+def test_a_ranking_computed_across_a_clear_of_the_rankings_is_not_kept(
+    pair, monkeypatch
+):
+    """A ranking read before another thread cleared the rankings (``clear_rank_cache()``; that thread's own call then
+    takes the runner's memo at the new generation) is returned but not kept: the generation is read before the rankings
+    and the result is stored only when it is unchanged, in a memo that belongs to one generation."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    r = _runner(_QUANT[pair])
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    if pair.mixed:
+        r._in_fmt = "mxfp4w8a_k64"
+    H, T = 256, 7
+    calls = []
+
+    def then_cleared(orig):
+        def ranked(*args, **kw):
+            out = orig(*args, **kw)
+            calls.append(1)
+            if len(calls) == 1:
+                rank.cache_clear()  # another thread clears the rankings ...
+                r._memo()  # ... and takes the memo for its own call
+            return out
+
+        return ranked
+
+    for name in ("ranked_mx",) if pair.mixed else ("rank_grouped_fp4",):
+        monkeypatch.setattr(M._names, name, then_cleared(getattr(M._names, name)))
+    g = pick_generation()
+    first = r._ranked(T, H, False)
+    n = len(calls)
+    assert (
+        pick_generation() == g + 1 and not r._picks
+    )  # nothing derived from the cleared rankings is kept
+    assert r._ranked(T, H, False) == first and len(calls) == 2 * n and r._picks
+    assert r._ranked(T, H, False) == first and len(calls) == 2 * n

@@ -316,10 +316,11 @@ class BatchInvariantFp4Runner(MoERunner):
         return a
 
     def _memo(self) -> Dict[tuple, tuple]:
-        """The runner's memoised rankings, emptied when the rankings were cleared since they were taken."""
+        """The runner's memoised rankings: a new memo when the rankings were cleared since the last one was taken (not the
+        old one emptied: a ranking another thread is still computing from the cleared ones lands in the memo it took)."""
         gen = pick_generation()
         if self._picks_gen != gen:
-            self._picks.clear()
+            self._picks = {}
             self._picks_gen = gen
         return self._picks
 
@@ -806,6 +807,7 @@ class BatchInvariantFp4Runner(MoERunner):
         r = memo.get(key)
         if r is not None:
             return r
+        gen = pick_generation()  # before the rankings are read
         cfg, pair = self.config, self.pair
         E, k, I = (
             cfg.routing.num_experts,
@@ -837,7 +839,7 @@ class BatchInvariantFp4Runner(MoERunner):
             if _names.packing_for(r1[0], r2[0]) == "padded":
                 r1 = [c for c in r1 if not c.swap_ab]
                 r2 = [c for c in r2 if not c.swap_ab]
-            keep_pick(memo, key, (r1, r2))
+            keep_pick(memo, key, (r1, r2), gen)
             return r1, r2
         rows, n_act = _names.rows_per_expert(T, k, E), _names.active_experts(T, k, E)
         in1, in2 = pair.classes(H, I, family, a.gated)
@@ -856,7 +858,7 @@ class BatchInvariantFp4Runner(MoERunner):
                 rows, H, I, E, chain2, in2, sm_count, family, top_k, n_active=n_act
             )
         )  # fmt: skip
-        keep_pick(memo, key, (r1, r2))
+        keep_pick(memo, key, (r1, r2), gen)
         return r1, r2
 
     def _records_per_gemm(self) -> int:
@@ -962,9 +964,13 @@ class BatchInvariantFp4Runner(MoERunner):
             key = ("pick", int(x.shape[0]), H, gather_form)
             pick = memo.get(key)
             if pick is None:
+                gen = pick_generation()  # before the rankings are read
                 r1, r2 = self._ranked(key[1], H, gather_form)
                 pick = keep_pick(
-                    memo, key, (_names.gather_form_rule(r1[0], gather_form), r2[0])
+                    memo,
+                    key,
+                    (_names.gather_form_rule(r1[0], gather_form), r2[0]),
+                    gen,
                 )
             c1, c2 = pick
         else:

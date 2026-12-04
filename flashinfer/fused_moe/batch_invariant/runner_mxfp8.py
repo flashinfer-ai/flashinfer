@@ -29,7 +29,7 @@ import torch
 from ...batch_invariant.support import unsupported
 from ..api import MoEActivationPack, MoEWeightPack
 from ...batch_invariant.support import LazyNames
-from .runner import keep_pick
+from .runner import keep_pick, pick_generation
 from .runner_fp8_block import PAIR_MXFP8, BatchInvariantFp8BlockRunner
 from .spec_mxfp8 import BLOCK, CLASS, MOE_MXFP8_ARCHS, VIEW_PAIR
 
@@ -189,6 +189,7 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
         key = ("plan_in_kernel", T, H)
         rule = memo.get(key)
         if rule is None:
+            gen = pick_generation()  # before the rankings are read
             k, E_local = self.config.routing.top_k, self._local_experts()[1]
             r1, r2 = self._ranked(T, H)
             rule = keep_pick(
@@ -203,6 +204,7 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
                         )
                     ),
                 ),
+                gen,
             )
         return rule[0]
 
@@ -258,6 +260,7 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
         r = memo.get(key)
         if r is not None:
             return r
+        gen = pick_generation()  # before the rankings are read
         cfg = self.config
         E, k, I = (
             cfg.routing.num_experts,
@@ -273,7 +276,7 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
         if _names.packing_for(r1[0], r2[0]) == "padded":
             r1 = [c for c in r1 if not c.swap_ab]
             r2 = [c for c in r2 if not c.swap_ab]
-        keep_pick(memo, key, (r1, r2))
+        keep_pick(memo, key, (r1, r2), gen)
         return r1, r2
 
     def _packing(self, T: int, H: int) -> str:

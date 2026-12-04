@@ -2435,3 +2435,31 @@ def test_the_memo_of_picks_is_bounded():
     picks = {T: r._pick(T) for T in range(1, 1025)}
     assert 0 < len(r._picks) <= R.PICKS_MAX
     assert all(r._pick(T) == picks[T] for T in range(1, 1025, 97))
+
+
+def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
+    """A pick whose rankings were read before another thread cleared them (``clear_rank_cache()``; that thread's own
+    pick then takes the runner's memo at the new generation) is returned but not kept: the generation is read before the
+    rankings and the pick is stored only when it is unchanged, in a memo that belongs to one generation."""
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    r = BatchInvariantFp8PerTensorRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    orig, calls = r._ranked, []
+
+    def ranked_then_cleared(T):
+        out = orig(T)
+        calls.append(T)
+        if len(calls) == 1:
+            rank.cache_clear()  # another thread clears the rankings ...
+            r._memo()  # ... and takes the memo for its own pick
+        return out
+
+    r._ranked = ranked_then_cleared  # type: ignore[method-assign]
+    g = pick_generation()
+    first = r._pick(7)
+    assert pick_generation() == g + 1 and (7, 1024) not in r._picks
+    assert r._pick(7) == first and calls == [7, 7] and (7, 1024) in r._picks
+    assert r._pick(7) == first and calls == [7, 7]

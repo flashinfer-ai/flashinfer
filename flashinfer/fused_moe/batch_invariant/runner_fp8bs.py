@@ -344,9 +344,12 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
             p = (r1[0], r2[0], fused)
             # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
             # that thread the recomputation
-            if len(self._picks) >= PICKS_MAX:
-                self._picks.clear()
-            self._picks[key] = p
+            if (
+                pick_generation() == key[0]
+            ):  # the rankings were not cleared while they were read
+                if len(self._picks) >= PICKS_MAX:
+                    self._picks.clear()
+                self._picks[key] = p
         return p
 
     def _fit(self, tactic: tuple, T: int, H: int, block: int):

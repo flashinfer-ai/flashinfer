@@ -4810,3 +4810,28 @@ def test_the_memo_of_picks_is_bounded():
             assert r._fit(_tactic_bs(c1, c2, fused), T, H, block) == (c1, c2, fused)
         assert len(r._picks) <= R.PICKS_MAX and len(r._fits) <= R.PICKS_MAX
     assert r._picks and r._fits
+
+
+def test_a_default_computed_across_a_clear_of_the_rankings_is_not_kept():
+    """The DeepSeek runner's default records are keyed by the pick generation read before the rankings: a default whose
+    rankings were read before another thread cleared them is returned but not stored, and the next call ranks again."""
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    r = _runner(k=8, E=64, I=256)
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    orig, calls = r._ranked_bs, []
+
+    def ranked_then_cleared(*args, **kw):
+        out = orig(*args, **kw)
+        calls.append(1)
+        if len(calls) == 1:
+            rank.cache_clear()  # another thread clears the rankings
+        return out
+
+    r._ranked_bs = ranked_then_cleared  # type: ignore[method-assign]
+    g = pick_generation()
+    first = r._default(7, 1024, 128)
+    assert pick_generation() == g + 1 and not r._picks
+    assert r._default(7, 1024, 128) == first and len(calls) == 2 and len(r._picks) == 1
+    assert r._default(7, 1024, 128) == first and len(calls) == 2
