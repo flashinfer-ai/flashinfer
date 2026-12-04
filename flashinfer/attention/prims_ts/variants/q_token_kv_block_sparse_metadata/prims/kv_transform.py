@@ -21,111 +21,19 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.experimental import primitives as prims
 
-from .config import _MB_RAW_EMPTY, _MB_XF_EMPTY, _MB_XF_FULL, Nvfp4PrimsConfig
-from .ptx import (
-    _dequant_chunk16_and_store_sw128,
-    _ld_shared_b32,
-    _ld_shared_v4_b32,
-    _load_v_sep_scale_word,
-    _mbar_wait,
-    _sf4_to_bf16x2_pairs,
-    _store_dequant_pair_sw128,
+from .config import MB_RAW_EMPTY, MB_XF_EMPTY, MB_XF_FULL, Nvfp4PrimsConfig
+from .ptx_intrinsics import (
+    dequant_chunk16_and_store_sw128,
+    ld_shared_b32,
+    ld_shared_v4_b32,
+    load_v_sep_scale_word,
+    mbar_wait,
+    sf4_to_bf16x2_pairs,
 )
 
 
 @cute.jit
-def _load_raw_d1_only(
-    raw_stage_addr: Int32,
-    token: Int32,
-    slab_in_half: Int32,
-    lane: Int32,
-    *,
-    is_v: cutlass.Constexpr[bool],
-    cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
-):
-    """Preload ONLY d_half=1 raw NVFP4 data (9 regs) so mb_raw_empty can release early!"""
-    slab = Int32(2) + slab_in_half
-    if cutlass.const_expr(cfg.interleaved_kv):
-        row_addr = raw_stage_addr + (
-            (token >> Int32(2)) * Int32(640) + (token & Int32(3)) * Int32(144)
-            if cfg.is_nhd_kv
-            else token * Int32(144)
-        )
-        p_base = row_addr + (slab << Int32(5))
-        sf_word = _ld_shared_b32(row_addr + Int32(128) + (slab << Int32(2)))
-        w0, w1, w2, w3 = _ld_shared_v4_b32(p_base)
-        w4, w5, w6, w7 = _ld_shared_v4_b32(p_base + Int32(16))
-        return sf_word, w0, w1, w2, w3, w4, w5, w6, w7
-    else:
-        row_addr = raw_stage_addr + token * Int32(128)
-        sf_stage_addr = raw_stage_addr + Int32(16384)
-        if cutlass.const_expr(is_v):
-            group_addr = (
-                sf_stage_addr + ((token & Int32(-4)) << Int32(4)) + (slab << Int32(4))
-            )
-            sf_word = _load_v_sep_scale_word(group_addr, token & Int32(3))
-        else:
-            sf_word = _ld_shared_b32(
-                sf_stage_addr + (token << Int32(4)) + (slab << Int32(2))
-            )
-        if cutlass.const_expr(cfg.sep_sw128_4d):
-            swz = token & Int32(7)
-            w0, w1, w2, w3 = _ld_shared_v4_b32(
-                row_addr + ((((slab << Int32(1)) + Int32(0)) ^ swz) << Int32(4))
-            )
-            w4, w5, w6, w7 = _ld_shared_v4_b32(
-                row_addr + ((((slab << Int32(1)) + Int32(1)) ^ swz) << Int32(4))
-            )
-            return sf_word, w0, w1, w2, w3, w4, w5, w6, w7
-        else:
-            flip = slab_in_half ^ (token & Int32(1))
-            p_base = row_addr + (slab << Int32(5))
-            c0_off = flip << Int32(4)
-            c1_off = (flip ^ Int32(1)) << Int32(4)
-            w0, w1, w2, w3 = _ld_shared_v4_b32(p_base + c0_off)
-            w4, w5, w6, w7 = _ld_shared_v4_b32(p_base + c1_off)
-            return sf_word, w0, w1, w2, w3, w4, w5, w6, w7
-
-
-@cute.jit
-def _dequant_d1_regs_to_xf_stage(
-    xf_stage_addr: Int32,
-    token: Int32,
-    slab_in_half: Int32,
-    sf_word: Int32,
-    w0: Int32,
-    w1: Int32,
-    w2: Int32,
-    w3: Int32,
-    w4: Int32,
-    w5: Int32,
-    w6: Int32,
-    w7: Int32,
-    *,
-    cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
-) -> None:
-    swz = token & Int32(7)
-    dst_row = xf_stage_addr + slab_in_half * Int32(16384) + token * Int32(128)
-    if cutlass.const_expr(cfg.interleaved_kv or cfg.sep_sw128_4d):
-        sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_word)
-        _dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row, swz, 0)
-        _dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row, swz, 4)
-    else:
-        flip = slab_in_half ^ (token & Int32(1))
-        sf_sel = Int32(0x3210) ^ (flip * Int32(0x2222))
-        sf_ord = cute.arch.inline_ptx(
-            "prmt.b32 {$w0}, {$r0}, {$r0}, {$r1};",
-            write_only_types=[Int32],
-            read_only_args=[sf_word, sf_sel],
-        )
-        sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_ord)
-        _store_dequant_pair_sw128(
-            w0, w1, w2, w3, w4, w5, w6, w7, sf0, sf1, sf2, sf3, dst_row, swz, flip
-        )
-
-
-@cute.jit
-def _transform_half_tile(
+def transform_half_tile(
     raw_stage_addr: Int32,
     xf_stage_addr: Int32,
     token: Int32,
@@ -148,12 +56,12 @@ def _transform_half_tile(
             else token * Int32(144)
         )
         p_base = row_addr + (slab << Int32(5))
-        sf_word = _ld_shared_b32(row_addr + Int32(128) + (slab << Int32(2)))
-        w0, w1, w2, w3 = _ld_shared_v4_b32(p_base)
-        w4, w5, w6, w7 = _ld_shared_v4_b32(p_base + Int32(16))
-        sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_word)
-        _dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row, swz, 0)
-        _dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row, swz, 4)
+        sf_word = ld_shared_b32(row_addr + Int32(128) + (slab << Int32(2)))
+        w0, w1, w2, w3 = ld_shared_v4_b32(p_base)
+        w4, w5, w6, w7 = ld_shared_v4_b32(p_base + Int32(16))
+        sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_word)
+        dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row, swz, 0)
+        dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row, swz, 4)
     else:
         row_addr = raw_stage_addr + token * Int32(128)
         sf_stage_addr = raw_stage_addr + Int32(16384)
@@ -161,34 +69,34 @@ def _transform_half_tile(
             group_addr = (
                 sf_stage_addr + ((token & Int32(-4)) << Int32(4)) + (slab << Int32(4))
             )
-            sf_word = _load_v_sep_scale_word(group_addr, token & Int32(3))
+            sf_word = load_v_sep_scale_word(group_addr, token & Int32(3))
         else:
-            sf_word = _ld_shared_b32(
+            sf_word = ld_shared_b32(
                 sf_stage_addr + (token << Int32(4)) + (slab << Int32(2))
             )
         if cutlass.const_expr(cfg.sep_sw128_4d):
             c0_addr = row_addr + ((((slab << Int32(1)) + Int32(0)) ^ swz) << Int32(4))
             c1_addr = row_addr + ((((slab << Int32(1)) + Int32(1)) ^ swz) << Int32(4))
-            w0, w1, w2, w3 = _ld_shared_v4_b32(c0_addr)
-            w4, w5, w6, w7 = _ld_shared_v4_b32(c1_addr)
-            sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_word)
-            _dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row, swz, 0)
-            _dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row, swz, 4)
+            w0, w1, w2, w3 = ld_shared_v4_b32(c0_addr)
+            w4, w5, w6, w7 = ld_shared_v4_b32(c1_addr)
+            sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_word)
+            dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row, swz, 0)
+            dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row, swz, 4)
         else:
             # Conflict-minimized gather4 transform with hoisted payload loads
             flip = slab_in_half ^ (token & Int32(1))
             p_base = row_addr + (slab << Int32(5))
             c0_off = flip << Int32(4)
             c1_off = (flip ^ Int32(1)) << Int32(4)
-            w0, w1, w2, w3 = _ld_shared_v4_b32(p_base + c0_off)
-            w4, w5, w6, w7 = _ld_shared_v4_b32(p_base + c1_off)
+            w0, w1, w2, w3 = ld_shared_v4_b32(p_base + c0_off)
+            w4, w5, w6, w7 = ld_shared_v4_b32(p_base + c1_off)
             sf_sel = Int32(0x3210) ^ (flip * Int32(0x2222))
             sf_ord = cute.arch.inline_ptx(
                 "prmt.b32 {$w0}, {$r0}, {$r0}, {$r1};",
                 write_only_types=[Int32],
                 read_only_args=[sf_word, sf_sel],
             )
-            sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_ord)
+            sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_ord)
             seg0_base = flip << Int32(2)
             seg1_base = (flip ^ Int32(1)) << Int32(2)
             s0 = ((seg0_base + Int32(0)) ^ swz) << Int32(4)
@@ -286,7 +194,7 @@ def _transform_half_tile(
 
 
 @cute.jit
-def _transform_rows_tile_both_halves(
+def transform_rows_tile_both_halves(
     r_addr: Int32,
     xf_base_addr: Int32,
     xf_slot: Int32,
@@ -298,15 +206,15 @@ def _transform_rows_tile_both_halves(
     *,
     cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
 ):
-    """Transform full K or V rows tile (d_half=0 and d_half=1) with 0-way LDS.128 scales."""
+    """Transform full K or V rows tile (d_half=0 and d_half=1) with 0-way 16-byte ld.shared scales."""
     row_addr = r_addr + (
         (token >> Int32(2)) * Int32(640) + (token & Int32(3)) * Int32(144)
         if cfg.is_nhd_kv
         else token * Int32(144)
     )
     swz = token & Int32(7)
-    # Single 0-way bank-conflict LDS.128 loads ALL 4 slab scale words at once!
-    sfa, sfb, sfc, sfd = _ld_shared_v4_b32(row_addr + Int32(128))
+    # Single 0-way bank-conflict 16-byte ld.shared loads ALL 4 slab scale words at once!
+    sfa, sfb, sfc, sfd = ld_shared_v4_b32(row_addr + Int32(128))
     sf_d0 = sfa
     sf_d1 = sfc
     if slab_in_half != Int32(0):
@@ -315,20 +223,20 @@ def _transform_rows_tile_both_halves(
 
     # d_half = 0: hoist payload loads before XF_EMPTY wait
     p0 = row_addr + (slab_in_half << Int32(5))
-    w0, w1, w2, w3 = _ld_shared_v4_b32(p0)
-    w4, w5, w6, w7 = _ld_shared_v4_b32(p0 + Int32(16))
-    _mbar_wait(mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(), xf_empty_phase)
+    w0, w1, w2, w3 = ld_shared_v4_b32(p0)
+    w4, w5, w6, w7 = ld_shared_v4_b32(p0 + Int32(16))
+    mbar_wait(mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(), xf_empty_phase)
     dst_row0 = (
         xf_base_addr
         + xf_slot * Int32(cfg.xf_stage_bytes)
         + slab_in_half * Int32(16384)
         + token * Int32(128)
     )
-    sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_d0)
-    _dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row0, swz, 0)
-    _dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row0, swz, 4)
+    sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_d0)
+    dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row0, swz, 0)
+    dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row0, swz, 4)
     cute.arch.fence_view_async_shared()
-    prims.mbarrier_arrive(mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr())
+    prims.mbarrier_arrive(mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr())
     xf_slot = xf_slot + Int32(1)
     if xf_slot == Int32(cfg.num_xf_stages):
         xf_slot = Int32(0)
@@ -336,22 +244,22 @@ def _transform_rows_tile_both_halves(
 
     # d_half = 1: hoist payload loads before XF_EMPTY wait; arrive RAW_EMPTY before fence!
     p1 = row_addr + ((Int32(2) + slab_in_half) << Int32(5))
-    u0, u1, u2, u3 = _ld_shared_v4_b32(p1)
-    u4, u5, u6, u7 = _ld_shared_v4_b32(p1 + Int32(16))
-    _mbar_wait(mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(), xf_empty_phase)
+    u0, u1, u2, u3 = ld_shared_v4_b32(p1)
+    u4, u5, u6, u7 = ld_shared_v4_b32(p1 + Int32(16))
+    mbar_wait(mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(), xf_empty_phase)
     dst_row1 = (
         xf_base_addr
         + xf_slot * Int32(cfg.xf_stage_bytes)
         + slab_in_half * Int32(16384)
         + token * Int32(128)
     )
-    sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_pairs(sf_d1)
-    _dequant_chunk16_and_store_sw128(u0, u1, u2, u3, sf0, sf1, dst_row1, swz, 0)
-    _dequant_chunk16_and_store_sw128(u4, u5, u6, u7, sf2, sf3, dst_row1, swz, 4)
+    sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_d1)
+    dequant_chunk16_and_store_sw128(u0, u1, u2, u3, sf0, sf1, dst_row1, swz, 0)
+    dequant_chunk16_and_store_sw128(u4, u5, u6, u7, sf2, sf3, dst_row1, swz, 4)
     # All raw loads (u0..u7) have been consumed -> release RAW_EMPTY BEFORE async fence!
-    prims.mbarrier_arrive(mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr())
+    prims.mbarrier_arrive(mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr())
     cute.arch.fence_view_async_shared()
-    prims.mbarrier_arrive(mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr())
+    prims.mbarrier_arrive(mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr())
     xf_slot = xf_slot + Int32(1)
     if xf_slot == Int32(cfg.num_xf_stages):
         xf_slot = Int32(0)

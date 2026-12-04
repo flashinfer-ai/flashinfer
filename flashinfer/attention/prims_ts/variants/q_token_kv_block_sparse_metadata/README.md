@@ -180,7 +180,7 @@ flowchart TD
 | [`prims_ts_q_token_kv_block_sparse_metadata.cu`](../../../../../csrc/prims_ts_q_token_kv_block_sparse_metadata.cu) | TVM-FFI host entry points that check geometry and call the launchers |
 | [`q_token_kv_block_sparse_metadata.cuh`](../../../../../include/flashinfer/attention/prims_ts/q_token_kv_block_sparse_metadata.cuh) | Metadata kernels, their launchers and the PDL release |
 | [`direct_sparse_metadata.py`](../decode/kernel/device/direct_sparse_metadata.py) | G1 metadata resolved inside attention |
-| [`prims/`](prims/README.md) | Direct CuTe-DSL + primitives NVFP4 attention kernels (`config.py`, `ptx.py`, `load.py`, `transform.py`, `reduce.py`, `kernel.py`, `g1_direct.py`, `launch.py`) |
+| [`prims/`](prims/README.md) | Direct CuTe-DSL + primitives NVFP4 attention kernels (`config.py`, `ptx_intrinsics.py`, `kv_loader.py`, `kv_transform.py`, `split_kv_reduce.py`, `nvfp4_tcgen05_kernel.py`, `nvfp4_small_kv_g1_kernels.py`, `launch.py`) |
 
 ## Tests
 

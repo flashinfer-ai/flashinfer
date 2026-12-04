@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host-side TMA descriptor setup and launch dispatch for NVFP4 QSA prims kernels."""
+"""Host-side TMA descriptor setup and launch dispatch for NVFP4 QToken-KvBlock-Sparse prims kernels."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from ....device.tensor_map import (
     create_tensor_map_tiled_from_view,
 )
 from .config import Nvfp4PrimsConfig
-from .kernel import qsa_nvfp4_prims_kernel
+from .nvfp4_tcgen05_kernel import q_token_kv_block_nvfp4_tcgen05_kernel
 
 
 @cute.jit
@@ -56,11 +56,11 @@ def launch_nvfp4_prims(
     runtime_q_cap_rows: Int32,
     runtime_max_kv_len: Int32,
 ) -> None:
-    """Create TMA descriptors and launch ``qsa_nvfp4_prims_kernel`` (or G1 fast kernel)."""
+    """Create TMA descriptors and launch ``q_token_kv_block_nvfp4_tcgen05_kernel`` (or G1 fast kernel)."""
     if cutlass.const_expr(prims_cfg.is_direct_q1 and not prims_cfg.use_split_kv):
         g1_fast_limit = 4 if prims_cfg.heads_q_per_kv <= 8 else 8
         if runtime_max_kv_len <= Int32(g1_fast_limit):
-            from .g1_direct import launch_nvfp4_g1_fast
+            from .nvfp4_small_kv_g1_kernels import launch_nvfp4_g1_fast
 
             launch_nvfp4_g1_fast(
                 q,
@@ -82,9 +82,9 @@ def launch_nvfp4_prims(
                 runtime_q_cap_rows,
             )
         elif runtime_max_kv_len <= Int32(64):
-            from .g1_direct import launch_nvfp4_g1_hmma
+            from .nvfp4_small_kv_g1_kernels import launch_nvfp4_g1_mma_sync
 
-            launch_nvfp4_g1_hmma(
+            launch_nvfp4_g1_mma_sync(
                 q,
                 k_cache,
                 v_cache,
@@ -108,9 +108,9 @@ def launch_nvfp4_prims(
             and (Int32(direct_q1_inputs[1].shape[0]) == Int32(1))
             and (runtime_max_kv_len <= Int32(direct_q1_inputs[0].shape[-1]) * Int32(4))
         ):
-            from .g1_direct import launch_nvfp4_g1_hmma
+            from .nvfp4_small_kv_g1_kernels import launch_nvfp4_g1_mma_sync
 
-            launch_nvfp4_g1_hmma(
+            launch_nvfp4_g1_mma_sync(
                 q,
                 k_cache,
                 v_cache,
@@ -128,7 +128,7 @@ def launch_nvfp4_prims(
                 True,
             )
         else:
-            _launch_nvfp4_prims_tcgen05(
+            launch_nvfp4_prims_tcgen05(
                 q,
                 k_cache,
                 v_cache,
@@ -152,7 +152,7 @@ def launch_nvfp4_prims(
                 runtime_max_kv_len,
             )
     else:
-        _launch_nvfp4_prims_tcgen05(
+        launch_nvfp4_prims_tcgen05(
             q,
             k_cache,
             v_cache,
@@ -178,7 +178,7 @@ def launch_nvfp4_prims(
 
 
 @cute.jit
-def _launch_nvfp4_prims_tcgen05(
+def launch_nvfp4_prims_tcgen05(
     q: cute.Tensor,
     k_cache: cute.Tensor,
     v_cache: cute.Tensor,
@@ -201,6 +201,7 @@ def _launch_nvfp4_prims_tcgen05(
     runtime_q_cap_rows: Int32,
     runtime_max_kv_len: Int32,
 ) -> None:
+    """Build Q and K/V TMA descriptors and enqueue ``q_token_kv_block_nvfp4_tcgen05_kernel``."""
     num_routes = Int32(cute.size(seq_lens_kv))
     total_q_tokens = Int32(q.shape[0])
     h_q = Int32(prims_cfg.heads_q_per_kv * prims_cfg.num_kv_heads)
@@ -270,7 +271,7 @@ def _launch_nvfp4_prims_tcgen05(
                 swizzle=cuda.TensorMapSwizzle.none,
                 l2_promotion=kv_l2_promo,
             )
-            # NHD sep scales load via warp-wide LDG.128 -> STS.128 in Warps 13 & 14.
+            # NHD sep scales load via warp-wide 16-byte ld.global -> 16-byte st.shared in Warps 13 & 14.
             tma_desc_k_sf = tma_desc_k
             tma_desc_v_sf = tma_desc_v
     elif cutlass.const_expr(prims_cfg.interleaved_kv):
@@ -408,7 +409,7 @@ def _launch_nvfp4_prims_tcgen05(
         and (not prims_cfg.is_direct_q1)
         and (prims_cfg.tile_q in (64, 128))
     ):
-        from dataclasses import replace as _dc_replace
+        from dataclasses import replace
 
         total_logical = num_routes * h_k
         tail_rem = total_logical % Int32(152)
@@ -420,8 +421,8 @@ def _launch_nvfp4_prims_tcgen05(
         ):
             tail_n = Int32(64)
             tail_unsplit_n = total_logical - tail_n
-            ts_cfg = _dc_replace(prims_cfg, enable_tail_split=True)
-            qsa_nvfp4_prims_kernel(
+            ts_cfg = replace(prims_cfg, enable_tail_split=True)
+            q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,
                 tma_desc_k,
                 tma_desc_v,
@@ -463,7 +464,7 @@ def _launch_nvfp4_prims_tcgen05(
                 use_pdl=prims_cfg.use_pdl,
             )
         else:
-            qsa_nvfp4_prims_kernel(
+            q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,
                 tma_desc_k,
                 tma_desc_v,
@@ -509,14 +510,14 @@ def _launch_nvfp4_prims_tcgen05(
         and (not prims_cfg.use_persistent)
         and (not prims_cfg.is_direct_q1)
     ):
-        from dataclasses import replace as _dc_replace
+        from dataclasses import replace
 
         if cutlass.const_expr(prims_cfg.interleaved_kv) and (
             (num_routes * h_k == Int32(64)) & (runtime_max_kv_len > Int32(2048))
         ):
             wf_budget = Int32(152) // h_k
-            wf_cfg = _dc_replace(prims_cfg, enable_adaptive_wf=True)
-            qsa_nvfp4_prims_kernel(
+            wf_cfg = replace(prims_cfg, enable_adaptive_wf=True)
+            q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,
                 tma_desc_k,
                 tma_desc_v,
@@ -558,7 +559,7 @@ def _launch_nvfp4_prims_tcgen05(
                 use_pdl=prims_cfg.use_pdl,
             )
         else:
-            qsa_nvfp4_prims_kernel(
+            q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,
                 tma_desc_k,
                 tma_desc_v,
@@ -600,7 +601,7 @@ def _launch_nvfp4_prims_tcgen05(
                 use_pdl=prims_cfg.use_pdl,
             )
     else:
-        qsa_nvfp4_prims_kernel(
+        q_token_kv_block_nvfp4_tcgen05_kernel(
             tma_desc_q,
             tma_desc_k,
             tma_desc_v,

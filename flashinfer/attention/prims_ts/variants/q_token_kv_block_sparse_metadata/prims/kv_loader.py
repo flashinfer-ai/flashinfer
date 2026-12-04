@@ -21,11 +21,11 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
 from .config import Nvfp4PrimsConfig
-from .ptx import _cp_async_cg_16, _cp_async_mbarrier_arrive, _gather4_lane
+from .ptx_intrinsics import cp_async_cg_16, cp_async_mbarrier_arrive, gather4_lane
 
 
 @cute.jit
-def _resolve_direct_q1_route(
+def resolve_direct_q1_route(
     route_idx: Int32,
     g_cu_seqlens_q: cute.Pointer,
     g_q1_t2r: cute.Pointer,
@@ -53,7 +53,7 @@ def _resolve_direct_q1_route(
 
 
 @cute.jit
-def _decode_tail_split_idx(
+def decode_tail_split_idx(
     linear_idx: Int32,
     tail_unsplit_n: Int32,
     num_routes: Int32,
@@ -84,7 +84,7 @@ def _decode_tail_split_idx(
 
 
 @cute.jit
-def _resolve_init_work(
+def resolve_init_work(
     init_work,
     g_seqlens_kv: cute.Pointer,
     g_cu_seqlens_q: cute.Pointer,
@@ -123,9 +123,9 @@ def _resolve_init_work(
             Int32(init_work[Int32(7)])
         )  # own_sbase in [0, wf_budget)
     elif cutlass.const_expr(cfg.use_tail_split):
-        _bx, _by, bid_z = cute.arch.block_idx()
+        _, _, bid_z = cute.arch.block_idx()
         lin = cute.arch.make_warp_uniform(Int32(bid_z))
-        r, hk, tslot, sid = _decode_tail_split_idx(
+        r, hk, tslot, sid = decode_tail_split_idx(
             lin, tail_unsplit_n, num_routes, g_seqlens_kv, cfg=cfg
         )
         init_route = cute.arch.make_warp_uniform(r)
@@ -174,7 +174,7 @@ def _resolve_init_work(
 
 
 @cute.jit
-def _load_tile_fragment_locators(
+def load_tile_fragment_locators(
     route_idx: Int32,
     h_k_idx: Int32,
     tile_idx: Int32,
@@ -286,7 +286,7 @@ def _load_tile_fragment_locators(
 
 
 @cute.jit
-def _issue_raw_kv_half(
+def issue_raw_kv_half(
     raw_stage_addr: Int32,
     mbar_addr: Int32,
     sf_mbar_addr: Int32,
@@ -339,7 +339,7 @@ def _issue_raw_kv_half(
                 ],
                 predicate=in_half,
             )
-            # Asynchronous 2x LDGSTS.128 across all 32 lanes (64 tokens = 1,024 B/warp)
+            # Asynchronous 2x cp.async.cg 16-byte across all 32 lanes (64 tokens = 1,024 B/warp)
             # tracked by cp.async.mbarrier.arrive (zero warp HBM stall, zero TMA contention).
             f_local = lane >> Int32(1)
             f_tok_base = (lane & Int32(1)) << Int32(1)
@@ -358,14 +358,14 @@ def _issue_raw_kv_half(
             sf_a0 = sf_ptr.toint() + (
                 Int64(sf_tok0) * Int64(cfg.num_kv_heads) + Int64(h_k_idx)
             ) * Int64(16)
-            _cp_async_cg_16(sf_dst0, sf_a0, sf_sz)
-            _cp_async_cg_16(sf_dst0 + Int32(16), sf_a0 + sf_step, sf_sz)
-            _cp_async_mbarrier_arrive(sf_mbar_addr)
+            cp_async_cg_16(sf_dst0, sf_a0, sf_sz)
+            cp_async_cg_16(sf_dst0 + Int32(16), sf_a0 + sf_step, sf_sz)
+            cp_async_mbarrier_arrive(sf_mbar_addr)
     elif cutlass.const_expr(cfg.interleaved_kv):
         r1 = cute.arch.shuffle_sync(loc, (lane + Int32(1)) & Int32(31))
         r2 = cute.arch.shuffle_sync(loc, (lane + Int32(2)) & Int32(31))
         r3 = cute.arch.shuffle_sync(loc, (lane + Int32(3)) & Int32(31))
-        _gather4_lane(
+        gather4_lane(
             raw_stage_addr + frag_idx * Int32(576),
             tma_desc_kv,
             mbar_addr,
@@ -399,7 +399,7 @@ def _issue_raw_kv_half(
         s1 = cute.arch.shuffle_sync(sf_row, (lane + Int32(1)) & Int32(31))
         s2 = cute.arch.shuffle_sync(sf_row, (lane + Int32(2)) & Int32(31))
         s3 = cute.arch.shuffle_sync(sf_row, (lane + Int32(3)) & Int32(31))
-        _gather4_lane(
+        gather4_lane(
             raw_stage_addr + Int32(16384) + frag_idx * Int32(64),
             tma_desc_sf,
             mbar_addr,
@@ -413,7 +413,7 @@ def _issue_raw_kv_half(
         r1 = cute.arch.shuffle_sync(loc, (lane + Int32(1)) & Int32(31))
         r2 = cute.arch.shuffle_sync(loc, (lane + Int32(2)) & Int32(31))
         r3 = cute.arch.shuffle_sync(loc, (lane + Int32(3)) & Int32(31))
-        _gather4_lane(
+        gather4_lane(
             raw_stage_addr + frag_idx * Int32(512),
             tma_desc_kv,
             mbar_addr,
@@ -424,7 +424,7 @@ def _issue_raw_kv_half(
             is_leader4,
         )
         if cutlass.const_expr(not cfg.use_3warp_sep_loader):
-            _gather4_lane(
+            gather4_lane(
                 raw_stage_addr + Int32(16384) + frag_idx * Int32(64),
                 tma_desc_sf,
                 mbar_addr,
@@ -437,7 +437,7 @@ def _issue_raw_kv_half(
 
 
 @cute.jit
-def _issue_raw_sep_scales_full(
+def issue_raw_sep_scales_full(
     raw_stage_addr: Int32,
     mbar_addr: Int32,
     tma_desc_sf: cute.Pointer,
@@ -465,7 +465,7 @@ def _issue_raw_sep_scales_full(
         r1 = cute.arch.shuffle_sync(loc, (lane + Int32(1)) & Int32(31))
         r2 = cute.arch.shuffle_sync(loc, (lane + Int32(2)) & Int32(31))
         r3 = cute.arch.shuffle_sync(loc, (lane + Int32(3)) & Int32(31))
-        _gather4_lane(
+        gather4_lane(
             raw_stage_addr + Int32(16384) + lane * Int32(64),
             tma_desc_sf,
             mbar_addr,
@@ -478,7 +478,7 @@ def _issue_raw_sep_scales_full(
 
 
 @cute.jit
-def _load_membership_keep_word(
+def load_membership_keep_word(
     route_idx: Int32,
     tile_idx: Int32,
     q_token_idx: Int32,
@@ -535,5 +535,5 @@ def _load_membership_keep_word(
 
 
 # ---------------------------------------------------------------------------
-# Main Prims QSA NVFP4 Attention Kernel
+# Main Prims QToken-KvBlock-Sparse NVFP4 Attention Kernel
 # ---------------------------------------------------------------------------

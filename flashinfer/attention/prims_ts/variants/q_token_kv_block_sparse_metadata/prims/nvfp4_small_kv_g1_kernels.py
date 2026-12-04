@@ -12,17 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ultra-low-latency prims 1-warp-per-head direct-Q1 NVFP4 kernel.
+"""Zero-TMEM direct G = 1 short-context NVFP4 QToken-KvBlock-Sparse kernels.
 
-Zero TMEM, zero TMA, zero SMEM merge, zero CTA barriers on non-split P=0:
-  - Block size = heads_q_per_kv * 32 (512 threads = 16 warps for Hq/Hkv=16,
-    256 threads = 8 warps for Hq/Hkv=8): each warp owns exactly 1 Q head!
-  - All warps walk the same 4-token KV blocks in lockstep (100% L1 broadcast),
-    issuing all 4 tokens' K+V loads back-to-back per block for 4x L2 MLP.
-  - Only ~40 registers/thread (zero spills), native SM103 E2M1/E4M3 PTX
-    dequant, FP32 dot + lazy online softmax (1 rebase check per 4-token block).
-  - For split-KV, all warps participate in 1-pass coalesced L2 reduction.
-"""
+Bypasses the 16-warp ``tcgen05`` TMEM/TMA prologue for short contexts
+(``kv_len <= 8`` via 1-warp-per-head SIMT ``fma.rn.bf16x2`` and
+``kv_len <= 64`` via single-pass overlapped ``mma.sync.m16n8k16`` mma.sync)
+across packed and fixed-shape ``B >= 1`` batches in compact HND or NHD layout."""
 
 from __future__ import annotations
 
@@ -34,13 +29,24 @@ from cuda.bindings import driver as cuda_drv
 from cutlass import Float32, Int32, Int64, Uint8
 from cutlass.experimental import primitives as prims
 
-
-_LAZY_REBASE_LOG2 = 16.0
-_NEG_INF_F32 = -3.4028234663852886e38
+from .config import LAZY_REBASE_MARGIN_LOG2, NEG_INF_SCORE
+from .ptx_intrinsics import (
+    ballot_sync_i32,
+    bf16x2_fma8_accum,
+    fence_and_atomic_add_s32,
+    ld_global_v4_b32,
+    ld_shared_v4_b32,
+    sf4_to_bf16x2_pairs,
+    st_global_relaxed_s32,
+    st_global_v4_b32_cs,
+    st_shared_f32,
+    st_shared_v4_b32,
+)
 
 
 @cute.jit
-def _ld_global_nc_u32(addr64: Int64) -> Int32:
+def ld_global_nc_u32(addr64: Int64) -> Int32:
+    """Load one 32-bit word from read-only global memory via ``ld.global.nc``."""
     return cute.arch.inline_ptx(
         "ld.global.nc.u32 {$w0}, [{$r0}];",
         write_only_types=[Int32],
@@ -49,7 +55,8 @@ def _ld_global_nc_u32(addr64: Int64) -> Int32:
 
 
 @cute.jit
-def _ld_global_nc_u8(addr64: Int64) -> Int32:
+def ld_global_nc_u8(addr64: Int64) -> Int32:
+    """Load one unsigned byte (zero-extended to int32) via ``ld.global.nc.u8``."""
     return cute.arch.inline_ptx(
         "ld.global.nc.u8 {$w0}, [{$r0}];",
         write_only_types=[Int32],
@@ -58,7 +65,8 @@ def _ld_global_nc_u8(addr64: Int64) -> Int32:
 
 
 @cute.jit
-def _ld_global_nc_v4_b32(addr64: Int64):
+def ld_global_nc_v4_b32(addr64: Int64):
+    """Load 16 bytes (four 32-bit words) from read-only global memory via ``ld.global.nc.v4``."""
     return cute.arch.inline_ptx(
         "ld.global.nc.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
         write_only_types=[Int32, Int32, Int32, Int32],
@@ -67,43 +75,7 @@ def _ld_global_nc_v4_b32(addr64: Int64):
 
 
 @cute.jit
-def _ld_global_v4_b32(addr64: Int64):
-    return cute.arch.inline_ptx(
-        "ld.global.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
-        write_only_types=[Int32, Int32, Int32, Int32],
-        read_only_args=[addr64],
-    )
-
-
-@cute.jit
-def _st_global_v4_b32_cs(
-    addr64: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32
-) -> None:
-    cute.arch.inline_ptx(
-        "st.global.L1::no_allocate.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
-        read_only_args=[addr64, w0, w1, w2, w3],
-    )
-
-
-@cute.jit
-def _fence_and_atomic_add_s32(addr64: Int64) -> Int32:
-    return cute.arch.inline_ptx(
-        "fence.acq_rel.gpu;\natom.acq_rel.gpu.global.add.s32 {$w0}, [{$r0}], 1;",
-        write_only_types=[Int32],
-        read_only_args=[addr64],
-    )
-
-
-@cute.jit
-def _st_global_relaxed_s32(addr64: Int64, val: Int32) -> None:
-    cute.arch.inline_ptx(
-        "st.relaxed.gpu.global.s32 [{$r0}], {$r1};",
-        read_only_args=[addr64, val],
-    )
-
-
-@cute.jit
-def _dequant_dot8_nvfp4(
+def dequant_dot8_nvfp4(
     q0: Int32,
     q1: Int32,
     q2: Int32,
@@ -149,7 +121,7 @@ def _dequant_dot8_nvfp4(
 
 
 @cute.jit
-def _dequant_fma8_nvfp4_v(
+def dequant_fma8_nvfp4_v(
     v_u32: Int32,
     v_sf_u8: Int32,
     pw: Float32,
@@ -206,7 +178,8 @@ def _dequant_fma8_nvfp4_v(
 
 
 @cute.jit
-def _warp_sum_f32(val: Float32) -> Float32:
+def warp_sum_f32(val: Float32) -> Float32:
+    """Reduce an FP32 value across all 32 warp lanes via butterfly ``shfl.sync.bfly`` additions."""
     v = val
     for off in cutlass.range_constexpr(5):
         peer = Float32(
@@ -223,51 +196,7 @@ def _warp_sum_f32(val: Float32) -> Float32:
 
 
 @cute.jit
-def _bf16x2_fma8_accum(
-    p0: Int32,
-    p1: Int32,
-    p2: Int32,
-    p3: Int32,
-    w: Float32,
-    a0: Float32,
-    a1: Float32,
-    a2: Float32,
-    a3: Float32,
-    a4: Float32,
-    a5: Float32,
-    a6: Float32,
-    a7: Float32,
-):
-    return cute.arch.inline_ptx(
-        """{
-            .reg .b32 z, lo, hi;
-            .reg .f32 f0, f1;
-            mov.b32 z, 0;
-            prmt.b32 lo, {$r0}, z, 0x1044; mov.b32 f0, lo; fma.rn.f32 {$w0}, f0, {$r4}, {$r5};
-            prmt.b32 hi, {$r0}, z, 0x3244; mov.b32 f1, hi; fma.rn.f32 {$w1}, f1, {$r4}, {$r6};
-            prmt.b32 lo, {$r1}, z, 0x1044; mov.b32 f0, lo; fma.rn.f32 {$w2}, f0, {$r4}, {$r7};
-            prmt.b32 hi, {$r1}, z, 0x3244; mov.b32 f1, hi; fma.rn.f32 {$w3}, f1, {$r4}, {$r8};
-            prmt.b32 lo, {$r2}, z, 0x1044; mov.b32 f0, lo; fma.rn.f32 {$w4}, f0, {$r4}, {$r9};
-            prmt.b32 hi, {$r2}, z, 0x3244; mov.b32 f1, hi; fma.rn.f32 {$w5}, f1, {$r4}, {$r10};
-            prmt.b32 lo, {$r3}, z, 0x1044; mov.b32 f0, lo; fma.rn.f32 {$w6}, f0, {$r4}, {$r11};
-            prmt.b32 hi, {$r3}, z, 0x3244; mov.b32 f1, hi; fma.rn.f32 {$w7}, f1, {$r4}, {$r12};
-        }""",
-        write_only_types=[
-            Float32,
-            Float32,
-            Float32,
-            Float32,
-            Float32,
-            Float32,
-            Float32,
-            Float32,
-        ],
-        read_only_args=[p0, p1, p2, p3, w, a0, a1, a2, a3, a4, a5, a6, a7],
-    )
-
-
-@cute.jit
-def _scale_pack8_f32_to_bf16x2(
+def scale_pack8_f32_to_bf16x2(
     o0: Float32,
     o1: Float32,
     o2: Float32,
@@ -278,6 +207,7 @@ def _scale_pack8_f32_to_bf16x2(
     o7: Float32,
     sc: Float32,
 ):
+    """Multiply 8 FP32 accumulators by ``inv_l`` and pack them into 4 BF16x2 words."""
     return cute.arch.inline_ptx(
         """{
             .reg .b64 sc2, v0, v1, v2, v3;
@@ -294,7 +224,7 @@ def _scale_pack8_f32_to_bf16x2(
 
 
 @cute.jit
-def _fused_split_kv_reduce_1pass(
+def fused_split_kv_reduce_1pass(
     warp_idx: Int32,
     lane: Int32,
     cur_route: Int32,
@@ -405,20 +335,20 @@ def _fused_split_kv_reduce_1pass(
             )
         )
         b0 = slot0_addr64 + Int64(sp0) * split_byte_stride
-        q00, q01, q02, q03 = _ld_global_v4_b32(b0)
-        q10, q11, q12, q13 = _ld_global_v4_b32(b0 + split_byte_stride)
-        q20, q21, q22, q23 = _ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
-        q30, q31, q32, q33 = _ld_global_v4_b32(b0 + split_byte_stride * Int64(3))
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        q00, q01, q02, q03 = ld_global_v4_b32(b0)
+        q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
+        q20, q21, q22, q23 = ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
+        q30, q31, q32, q33 = ld_global_v4_b32(b0 + split_byte_stride * Int64(3))
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q20, q21, q22, q23, w2, a0, a1, a2, a3, a4, a5, a6, a7
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q30, q31, q32, q33, w3, a0, a1, a2, a3, a4, a5, a6, a7
         )
 
@@ -428,10 +358,10 @@ def _fused_split_kv_reduce_1pass(
         w0 = Float32(
             prims.shfl_sync(0xFFFFFFFF, norm_w_lane, rem_start, 0x1F, prims.Shfl.IDX)
         )
-        q00, q01, q02, q03 = _ld_global_v4_b32(
+        q00, q01, q02, q03 = ld_global_v4_b32(
             slot0_addr64 + Int64(rem_start) * split_byte_stride
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
         )
     elif rem == Int32(2):
@@ -444,12 +374,12 @@ def _fused_split_kv_reduce_1pass(
             )
         )
         b0 = slot0_addr64 + Int64(rem_start) * split_byte_stride
-        q00, q01, q02, q03 = _ld_global_v4_b32(b0)
-        q10, q11, q12, q13 = _ld_global_v4_b32(b0 + split_byte_stride)
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        q00, q01, q02, q03 = ld_global_v4_b32(b0)
+        q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
         )
     elif rem == Int32(3):
@@ -467,20 +397,20 @@ def _fused_split_kv_reduce_1pass(
             )
         )
         b0 = slot0_addr64 + Int64(rem_start) * split_byte_stride
-        q00, q01, q02, q03 = _ld_global_v4_b32(b0)
-        q10, q11, q12, q13 = _ld_global_v4_b32(b0 + split_byte_stride)
-        q20, q21, q22, q23 = _ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        q00, q01, q02, q03 = ld_global_v4_b32(b0)
+        q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
+        q20, q21, q22, q23 = ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
         )
-        a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
             q20, q21, q22, q23, w2, a0, a1, a2, a3, a4, a5, a6, a7
         )
 
-    o0, o1, o2, o3 = _scale_pack8_f32_to_bf16x2(
+    o0, o1, o2, o3 = scale_pack8_f32_to_bf16x2(
         a0, a1, a2, a3, a4, a5, a6, a7, Float32(1.0)
     )
     phys_row = (
@@ -489,11 +419,11 @@ def _fused_split_kv_reduce_1pass(
         + r_idx
     )
     dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
-    _st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
+    st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
 
 
 @cute.kernel
-def qsa_nvfp4_g1_fast_kernel(
+def q_token_kv_block_nvfp4_simt_g1_kernel(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -570,11 +500,11 @@ def qsa_nvfp4_g1_fast_kernel(
         # 1 warp = 1 Q head! Load 8 BF16 dims (4 BF16x2 Int32s) into registers!
         head_id = cur_hk * Int32(heads_q_per_kv) + warp_idx
         phys_row = q_row * Int32(num_kv_heads * heads_q_per_kv) + head_id
-        q0, q1, q2, q3 = _ld_global_nc_v4_b32(
+        q0, q1, q2, q3 = ld_global_nc_v4_b32(
             q_ptr.toint() + Int64(phys_row) * Int64(512) + Int64(lane * 16)
         )
 
-        m_val = Float32(_NEG_INF_F32)
+        m_val = Float32(NEG_INF_SCORE)
         l_val = Float32(0.0)
         o0 = Float32(0.0)
         o1 = Float32(0.0)
@@ -672,14 +602,14 @@ def qsa_nvfp4_g1_fast_kernel(
 
                         if is_full4:
                             # Issue ALL 4 tokens' K+V loads back-to-back (4x L2 MLP + L1 broadcast!)
-                            ku0 = _ld_global_nc_u32(k_b0)
-                            ku1 = _ld_global_nc_u32(k_b0 + tok_stride)
-                            ku2 = _ld_global_nc_u32(k_b0 + tok_stride * Int64(2))
-                            ku3 = _ld_global_nc_u32(k_b0 + tok_stride * Int64(3))
-                            vu0 = _ld_global_nc_u32(v_b0)
-                            vu1 = _ld_global_nc_u32(v_b0 + tok_stride)
-                            vu2 = _ld_global_nc_u32(v_b0 + tok_stride * Int64(2))
-                            vu3 = _ld_global_nc_u32(v_b0 + tok_stride * Int64(3))
+                            ku0 = ld_global_nc_u32(k_b0)
+                            ku1 = ld_global_nc_u32(k_b0 + tok_stride)
+                            ku2 = ld_global_nc_u32(k_b0 + tok_stride * Int64(2))
+                            ku3 = ld_global_nc_u32(k_b0 + tok_stride * Int64(3))
+                            vu0 = ld_global_nc_u32(v_b0)
+                            vu1 = ld_global_nc_u32(v_b0 + tok_stride)
+                            vu2 = ld_global_nc_u32(v_b0 + tok_stride * Int64(2))
+                            vu3 = ld_global_nc_u32(v_b0 + tok_stride * Int64(3))
                             if cutlass.const_expr(interleaved_kv):
                                 ks_b0 = (
                                     k_base64
@@ -695,14 +625,14 @@ def qsa_nvfp4_g1_fast_kernel(
                                     + Int64(128)
                                     + lane_sf_off
                                 )
-                                ks0 = _ld_global_nc_u8(ks_b0)
-                                ks1 = _ld_global_nc_u8(ks_b0 + tok_stride)
-                                ks2 = _ld_global_nc_u8(ks_b0 + tok_stride * Int64(2))
-                                ks3 = _ld_global_nc_u8(ks_b0 + tok_stride * Int64(3))
-                                vs0 = _ld_global_nc_u8(vs_b0)
-                                vs1 = _ld_global_nc_u8(vs_b0 + tok_stride)
-                                vs2 = _ld_global_nc_u8(vs_b0 + tok_stride * Int64(2))
-                                vs3 = _ld_global_nc_u8(vs_b0 + tok_stride * Int64(3))
+                                ks0 = ld_global_nc_u8(ks_b0)
+                                ks1 = ld_global_nc_u8(ks_b0 + tok_stride)
+                                ks2 = ld_global_nc_u8(ks_b0 + tok_stride * Int64(2))
+                                ks3 = ld_global_nc_u8(ks_b0 + tok_stride * Int64(3))
+                                vs0 = ld_global_nc_u8(vs_b0)
+                                vs1 = ld_global_nc_u8(vs_b0 + tok_stride)
+                                vs2 = ld_global_nc_u8(vs_b0 + tok_stride * Int64(2))
+                                vs3 = ld_global_nc_u8(vs_b0 + tok_stride * Int64(3))
                             else:
                                 ks_b0 = (
                                     ksf_base64
@@ -710,17 +640,17 @@ def qsa_nvfp4_g1_fast_kernel(
                                     + Int64(tok0) * sf_tok_stride
                                     + lane_sf_off
                                 )
-                                ks0 = _ld_global_nc_u8(ks_b0)
-                                ks1 = _ld_global_nc_u8(ks_b0 + sf_tok_stride)
-                                ks2 = _ld_global_nc_u8(ks_b0 + sf_tok_stride * Int64(2))
-                                ks3 = _ld_global_nc_u8(ks_b0 + sf_tok_stride * Int64(3))
+                                ks0 = ld_global_nc_u8(ks_b0)
+                                ks1 = ld_global_nc_u8(ks_b0 + sf_tok_stride)
+                                ks2 = ld_global_nc_u8(ks_b0 + sf_tok_stride * Int64(2))
+                                ks3 = ld_global_nc_u8(ks_b0 + sf_tok_stride * Int64(3))
                                 # TRT-LLM 4-token interleaved V_sf: row (tok0 + lane_sf_off//4), col (lane_sf_off%4)*4
                                 vs_row_off = Int64(
                                     tok0 + Int32(lane_sf_off >> Int64(2))
                                 ) * sf_tok_stride + (
                                     (lane_sf_off & Int64(3)) << Int64(2)
                                 )
-                                vs_w = _ld_global_nc_u32(
+                                vs_w = ld_global_nc_u32(
                                     vsf_base64 + sf_head_off + vs_row_off
                                 )
                                 vs0 = vs_w & Int32(0xFF)
@@ -729,26 +659,26 @@ def qsa_nvfp4_g1_fast_kernel(
                                 vs3 = (vs_w >> Int32(24)) & Int32(0xFF)
 
                             s0 = (
-                                _warp_sum_f32(
-                                    _dequant_dot8_nvfp4(q0, q1, q2, q3, ku0, ks0)
+                                warp_sum_f32(
+                                    dequant_dot8_nvfp4(q0, q1, q2, q3, ku0, ks0)
                                 )
                                 * softmax_scale_log2
                             )
                             s1 = (
-                                _warp_sum_f32(
-                                    _dequant_dot8_nvfp4(q0, q1, q2, q3, ku1, ks1)
+                                warp_sum_f32(
+                                    dequant_dot8_nvfp4(q0, q1, q2, q3, ku1, ks1)
                                 )
                                 * softmax_scale_log2
                             )
                             s2 = (
-                                _warp_sum_f32(
-                                    _dequant_dot8_nvfp4(q0, q1, q2, q3, ku2, ks2)
+                                warp_sum_f32(
+                                    dequant_dot8_nvfp4(q0, q1, q2, q3, ku2, ks2)
                                 )
                                 * softmax_scale_log2
                             )
                             s3 = (
-                                _warp_sum_f32(
-                                    _dequant_dot8_nvfp4(q0, q1, q2, q3, ku3, ks3)
+                                warp_sum_f32(
+                                    dequant_dot8_nvfp4(q0, q1, q2, q3, ku3, ks3)
                                 )
                                 * softmax_scale_log2
                             )
@@ -760,7 +690,7 @@ def qsa_nvfp4_g1_fast_kernel(
                             )
                             if m_val < Float32(-1.0e30):
                                 m_val = bmax
-                            elif bmax > m_val + Float32(_LAZY_REBASE_LOG2):
+                            elif bmax > m_val + Float32(LAZY_REBASE_MARGIN_LOG2):
                                 alpha = cute.math.exp2(m_val - bmax, fastmath=True)
                                 m_val = bmax
                                 l_val = l_val * alpha
@@ -779,33 +709,33 @@ def qsa_nvfp4_g1_fast_kernel(
                             p3 = cute.math.exp2(s3 - m_val, fastmath=True)
                             l_val = l_val + (p0 + p1) + (p2 + p3)
 
-                            o0, o1, o2, o3, o4, o5, o6, o7 = _dequant_fma8_nvfp4_v(
+                            o0, o1, o2, o3, o4, o5, o6, o7 = dequant_fma8_nvfp4_v(
                                 vu0, vs0, p0, o0, o1, o2, o3, o4, o5, o6, o7
                             )
-                            o0, o1, o2, o3, o4, o5, o6, o7 = _dequant_fma8_nvfp4_v(
+                            o0, o1, o2, o3, o4, o5, o6, o7 = dequant_fma8_nvfp4_v(
                                 vu1, vs1, p1, o0, o1, o2, o3, o4, o5, o6, o7
                             )
-                            o0, o1, o2, o3, o4, o5, o6, o7 = _dequant_fma8_nvfp4_v(
+                            o0, o1, o2, o3, o4, o5, o6, o7 = dequant_fma8_nvfp4_v(
                                 vu2, vs2, p2, o0, o1, o2, o3, o4, o5, o6, o7
                             )
-                            o0, o1, o2, o3, o4, o5, o6, o7 = _dequant_fma8_nvfp4_v(
+                            o0, o1, o2, o3, o4, o5, o6, o7 = dequant_fma8_nvfp4_v(
                                 vu3, vs3, p3, o0, o1, o2, o3, o4, o5, o6, o7
                             )
                         else:
                             # Partial causal tail (1, 2, or 3 tokens)
                             for tk in cutlass.range(tail, unroll=1):
                                 tok_in_page = tok0 + tk
-                                ku = _ld_global_nc_u32(k_b0 + Int64(tk) * tok_stride)
-                                vu = _ld_global_nc_u32(v_b0 + Int64(tk) * tok_stride)
+                                ku = ld_global_nc_u32(k_b0 + Int64(tk) * tok_stride)
+                                vu = ld_global_nc_u32(v_b0 + Int64(tk) * tok_stride)
                                 if cutlass.const_expr(interleaved_kv):
-                                    ks = _ld_global_nc_u8(
+                                    ks = ld_global_nc_u8(
                                         k_base64
                                         + k_head_off
                                         + Int64(tok_in_page) * tok_stride
                                         + Int64(128)
                                         + lane_sf_off
                                     )
-                                    vs = _ld_global_nc_u8(
+                                    vs = ld_global_nc_u8(
                                         v_base64
                                         + k_head_off
                                         + Int64(tok_in_page) * tok_stride
@@ -813,7 +743,7 @@ def qsa_nvfp4_g1_fast_kernel(
                                         + lane_sf_off
                                     )
                                 else:
-                                    ks = _ld_global_nc_u8(
+                                    ks = ld_global_nc_u8(
                                         ksf_base64
                                         + sf_head_off
                                         + Int64(tok_in_page) * sf_tok_stride
@@ -824,21 +754,21 @@ def qsa_nvfp4_g1_fast_kernel(
                                     ) * sf_tok_stride + (
                                         (lane_sf_off & Int64(3)) << Int64(2)
                                     )
-                                    vs = _ld_global_nc_u8(
+                                    vs = ld_global_nc_u8(
                                         vsf_base64
                                         + sf_head_off
                                         + vs_row_off
                                         + Int64(tk)
                                     )
                                 st = (
-                                    _warp_sum_f32(
-                                        _dequant_dot8_nvfp4(q0, q1, q2, q3, ku, ks)
+                                    warp_sum_f32(
+                                        dequant_dot8_nvfp4(q0, q1, q2, q3, ku, ks)
                                     )
                                     * softmax_scale_log2
                                 )
                                 if m_val < Float32(-1.0e30):
                                     m_val = st
-                                elif st > m_val + Float32(_LAZY_REBASE_LOG2):
+                                elif st > m_val + Float32(LAZY_REBASE_MARGIN_LOG2):
                                     alpha = cute.math.exp2(m_val - st, fastmath=True)
                                     m_val = st
                                     l_val = l_val * alpha
@@ -852,14 +782,14 @@ def qsa_nvfp4_g1_fast_kernel(
                                     o7 = o7 * alpha
                                 pt = cute.math.exp2(st - m_val, fastmath=True)
                                 l_val = l_val + pt
-                                o0, o1, o2, o3, o4, o5, o6, o7 = _dequant_fma8_nvfp4_v(
+                                o0, o1, o2, o3, o4, o5, o6, o7 = dequant_fma8_nvfp4_v(
                                     vu, vs, pt, o0, o1, o2, o3, o4, o5, o6, o7
                                 )
 
         norm_sc = output_scale * cute.math.rcp(
             cute.math.max(l_val, Float32(1.0e-12), ftz=True), approx=True
         )
-        p0, p1, p2, p3 = _scale_pack8_f32_to_bf16x2(
+        p0, p1, p2, p3 = scale_pack8_f32_to_bf16x2(
             o0, o1, o2, o3, o4, o5, o6, o7, norm_sc
         )
 
@@ -872,7 +802,7 @@ def qsa_nvfp4_g1_fast_kernel(
                 dst64 = (
                     partial_o_ptr.toint() + partial_row * Int64(512) + Int64(lane * 16)
                 )
-                _st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
+                st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
                 if lane == Int32(0):
                     lse_val = Float32(-Float32.inf)
                     if l_val > Float32(0.0):
@@ -888,14 +818,14 @@ def qsa_nvfp4_g1_fast_kernel(
                     cnt_addr64 = split_kv_counter_ptr.toint() + logical_kv_idx * Int64(
                         4
                     )
-                    prev = _fence_and_atomic_add_s32(cnt_addr64)
+                    prev = fence_and_atomic_add_s32(cnt_addr64)
                     is_last = prev == (active_splits - Int32(1))
                     smem_flag[Int32(0)] = cutlass.select_(is_last, Int32(1), Int32(0))
                     if is_last:
-                        _st_global_relaxed_s32(cnt_addr64, Int32(0))
+                        st_global_relaxed_s32(cnt_addr64, Int32(0))
                 prims.barrier_cta_sync(0)
                 if Int32(smem_flag[Int32(0)]) != Int32(0):
-                    _fused_split_kv_reduce_1pass(
+                    fused_split_kv_reduce_1pass(
                         warp_idx,
                         lane,
                         cur_route,
@@ -912,10 +842,10 @@ def qsa_nvfp4_g1_fast_kernel(
                     )
             else:
                 dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + Int64(lane * 16)
-                _st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
+                st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
         else:
             dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + Int64(lane * 16)
-            _st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
+            st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
 
 
 @cute.jit
@@ -951,7 +881,7 @@ def launch_nvfp4_g1_fast(
     grid = (grid_x, Int32(prims_cfg.num_kv_heads), num_routes)
     block_threads = prims_cfg.heads_q_per_kv * 32
 
-    qsa_nvfp4_g1_fast_kernel(
+    q_token_kv_block_nvfp4_simt_g1_kernel(
         q.iterator,
         k_cache.iterator,
         v_cache.iterator,
@@ -992,49 +922,14 @@ def launch_nvfp4_g1_fast(
 
 
 @cute.jit
-def _ballot_sync_i32(cond_i32: Int32) -> Int32:
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .pred p;\n"
-        "  setp.ne.s32 p, {$r0}, 0;\n"
-        "  vote.sync.ballot.b32 {$w0}, p, 0xffffffff;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[cond_i32],
-    )
-
-
-@cute.jit
-def _st_shared_v4_b32_g1(
-    addr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32
-) -> None:
-    cute.arch.inline_ptx(
-        "st.shared.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
-        read_only_args=[addr, w0, w1, w2, w3],
-    )
-
-
-@cute.jit
-def _ld_shared_v4_b32_g1(addr: Int32):
-    return cute.arch.inline_ptx(
-        "ld.shared.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
-        write_only_types=[Int32, Int32, Int32, Int32],
-        read_only_args=[addr],
-    )
-
-
-@cute.jit
-def _st_shared_b32_g1(addr: Int32, val: Int32) -> None:
+def st_shared_b32(addr: Int32, val: Int32) -> None:
+    """Store one 32-bit integer word to CTA shared-memory address ``addr``."""
     cute.arch.inline_ptx("st.shared.b32 [{$r0}], {$r1};", read_only_args=[addr, val])
 
 
 @cute.jit
-def _st_shared_f32_g1(addr: Int32, val: Float32) -> None:
-    cute.arch.inline_ptx("st.shared.f32 [{$r0}], {$r1};", read_only_args=[addr, val])
-
-
-@cute.jit
-def _ld_shared_f32_g1(addr: Int32) -> Float32:
+def ld_shared_f32(addr: Int32) -> Float32:
+    """Load one FP32 scalar from CTA shared-memory address ``addr``."""
     return cute.arch.inline_ptx(
         "ld.shared.f32 {$w0}, [{$r0}];",
         write_only_types=[Float32],
@@ -1043,9 +938,10 @@ def _ld_shared_f32_g1(addr: Int32) -> Float32:
 
 
 @cute.jit
-def _st_shared_v4_f32_g1(
+def st_shared_v4_f32(
     addr: Int32, f0: Float32, f1: Float32, f2: Float32, f3: Float32
 ) -> None:
+    """Store four FP32 values (16 bytes) to CTA shared-memory address ``addr``."""
     cute.arch.inline_ptx(
         "st.shared.v4.f32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
         read_only_args=[addr, f0, f1, f2, f3],
@@ -1053,7 +949,8 @@ def _st_shared_v4_f32_g1(
 
 
 @cute.jit
-def _ld_shared_v4_f32_g1(addr: Int32):
+def ld_shared_v4_f32(addr: Int32):
+    """Load four FP32 values (16 bytes) from CTA shared-memory address ``addr``."""
     return cute.arch.inline_ptx(
         "ld.shared.v4.f32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
         write_only_types=[Float32, Float32, Float32, Float32],
@@ -1062,7 +959,8 @@ def _ld_shared_v4_f32_g1(addr: Int32):
 
 
 @cute.jit
-def _ldmatrix_x4(addr: Int32):
+def ldmatrix_x4(addr: Int32):
+    """Load four 8x8 BF16 matrix fragments from shared memory via ``ldmatrix.sync.aligned.x4``."""
     return cute.arch.inline_ptx(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
         write_only_types=[Int32, Int32, Int32, Int32],
@@ -1071,7 +969,8 @@ def _ldmatrix_x4(addr: Int32):
 
 
 @cute.jit
-def _ldmatrix_x2(addr: Int32):
+def ldmatrix_x2(addr: Int32):
+    """Load two 8x8 BF16 matrix fragments from shared memory via ``ldmatrix.sync.aligned.x2``."""
     return cute.arch.inline_ptx(
         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{$w0}, {$w1}}, [{$r0}];",
         write_only_types=[Int32, Int32],
@@ -1080,7 +979,8 @@ def _ldmatrix_x2(addr: Int32):
 
 
 @cute.jit
-def _ldmatrix_x2_trans(addr: Int32):
+def ldmatrix_x2_trans(addr: Int32):
+    """Load two transposed 8x8 BF16 matrix fragments from shared memory via ``ldmatrix.sync.aligned.x2.trans``."""
     return cute.arch.inline_ptx(
         "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{$w0}, {$w1}}, [{$r0}];",
         write_only_types=[Int32, Int32],
@@ -1089,7 +989,7 @@ def _ldmatrix_x2_trans(addr: Int32):
 
 
 @cute.jit
-def _mma_m16n8k16_bf16(
+def mma_m16n8k16_bf16(
     a0: Int32,
     a1: Int32,
     a2: Int32,
@@ -1101,6 +1001,7 @@ def _mma_m16n8k16_bf16(
     c2: Float32,
     c3: Float32,
 ):
+    """Execute one warp-level ``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`` instruction."""
     return cute.arch.inline_ptx(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{{$w0}, {$w1}, {$w2}, {$w3}}, "
@@ -1113,7 +1014,8 @@ def _mma_m16n8k16_bf16(
 
 
 @cute.jit
-def _pack_bf16x2_f32(lo: Float32, hi: Float32) -> Int32:
+def pack_bf16x2_f32(lo: Float32, hi: Float32) -> Int32:
+    """Convert two FP32 scalars ``(lo, hi)`` into one packed BF16x2 int32 register."""
     return cute.arch.inline_ptx(
         "cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};",
         write_only_types=[Int32],
@@ -1122,26 +1024,7 @@ def _pack_bf16x2_f32(lo: Float32, hi: Float32) -> Int32:
 
 
 @cute.jit
-def _sf4_to_bf16x2_g1(sf_word: Int32):
-    return cute.arch.inline_ptx(
-        """{
-            .reg .b16 lo16, hi16;
-            .reg .b32 s_lo, s_hi;
-            mov.b32 {lo16, hi16}, {$r0};
-            cvt.rn.bf16x2.e4m3x2 s_lo, lo16;
-            cvt.rn.bf16x2.e4m3x2 s_hi, hi16;
-            prmt.b32 {$w0}, s_lo, s_lo, 0x1010;
-            prmt.b32 {$w1}, s_lo, s_lo, 0x3232;
-            prmt.b32 {$w2}, s_hi, s_hi, 0x1010;
-            prmt.b32 {$w3}, s_hi, s_hi, 0x3232;
-        }""",
-        write_only_types=[Int32, Int32, Int32, Int32],
-        read_only_args=[sf_word],
-    )
-
-
-@cute.jit
-def _dequant16_store_swz(
+def dequant16_store_swz(
     w0: Int32,
     w1: Int32,
     w2: Int32,
@@ -1152,6 +1035,7 @@ def _dequant16_store_swz(
     c_base: Int32,
     swz: Int32,
 ) -> None:
+    """Dequantize 16 NVFP4 values (2 payload words + 1 scale pair) and store swizzled BF16 to SMEM."""
     s0 = dst_row + (((c_base + Int32(0)) ^ swz) << Int32(4))
     s1 = dst_row + (((c_base + Int32(1)) ^ swz) << Int32(4))
     s2 = dst_row + (((c_base + Int32(2)) ^ swz) << Int32(4))
@@ -1190,7 +1074,8 @@ def _dequant16_store_swz(
 
 
 @cute.jit
-def _load_v_sep_sf4_gmem(group_addr64: Int64, tok_byte: Int32) -> Int32:
+def load_v_sep_sf4_gmem(group_addr64: Int64, tok_byte: Int32) -> Int32:
+    """Extract four E4M3 scale bytes for token ``tok_byte`` from a 4-token interleaved global V scale block."""
     sel = tok_byte * Int32(0x11) + Int32(0x40)
     return cute.arch.inline_ptx(
         """{
@@ -1206,7 +1091,7 @@ def _load_v_sep_sf4_gmem(group_addr64: Int64, tok_byte: Int32) -> Int32:
 
 
 @cute.jit
-def _store_dequant_regs_dhalf_to_smem(
+def store_dequant_regs_dhalf_to_smem(
     sKV_g: Int32,
     v_key: Int32,
     q_half: Int32,
@@ -1228,31 +1113,31 @@ def _store_dequant_regs_dhalf_to_smem(
     sub_slab = (d_half << Int32(1)) | q_half
     c_slab = sub_slab << Int32(3)
     if tok_valid:
-        sf0, sf1, sf2, sf3 = _sf4_to_bf16x2_g1(sf_w)
+        sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_w)
         if q_half == Int32(0):
-            _dequant16_store_swz(
+            dequant16_store_swz(
                 w0, w1, w2, w3, sf0, sf1, dst_row, c_slab + Int32(0), swz
             )
-            _dequant16_store_swz(
+            dequant16_store_swz(
                 w4, w5, w6, w7, sf2, sf3, dst_row, c_slab + Int32(4), swz
             )
         else:
-            _dequant16_store_swz(
+            dequant16_store_swz(
                 w4, w5, w6, w7, sf2, sf3, dst_row, c_slab + Int32(4), swz
             )
-            _dequant16_store_swz(
+            dequant16_store_swz(
                 w0, w1, w2, w3, sf0, sf1, dst_row, c_slab + Int32(0), swz
             )
     else:
         z = Int32(0)
         for j in cutlass.range_constexpr(8):
-            _st_shared_v4_b32_g1(
+            st_shared_v4_b32(
                 dst_row + (((c_slab + Int32(j)) ^ swz) << Int32(4)), z, z, z, z
             )
 
 
 @cute.kernel
-def qsa_nvfp4_g1_hmma_kernel(
+def q_token_kv_block_nvfp4_mma_sync_g1_kernel(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -1307,7 +1192,7 @@ def qsa_nvfp4_g1_hmma_kernel(
     tid = warp_idx * Int32(32) + lane
     g_id = lane >> Int32(2)
     t_id = lane & Int32(3)
-    _bid_x, bid_y, bid_z = cute.arch.block_idx()
+    _, bid_y, bid_z = cute.arch.block_idx()
 
     cur_hk = Int32(bid_y)
     r0_idx = (Int32(bid_z) << Int32(1)) if pack2_q else Int32(bid_z)
@@ -1358,7 +1243,7 @@ def qsa_nvfp4_g1_hmma_kernel(
     q_chunks = eff_q_rows * 32
     q_passes = (q_chunks + n_threads - 1) // n_threads
 
-    # Issue Q LDG.128 into registers (1 or 2 passes -> only 4 or 8 regs!)
+    # Issue Q 16-byte ld.global into registers (1 or 2 passes -> only 4 or 8 regs!)
     qr_a = Int32(0)
     qc_a = Int32(0)
     qa0 = Int32(0)
@@ -1381,7 +1266,7 @@ def qsa_nvfp4_g1_hmma_kernel(
             )
         else:
             q_phys_a = q_row0_head + qr_a
-        qa0, qa1, qa2, qa3 = _ld_global_nc_v4_b32(
+        qa0, qa1, qa2, qa3 = ld_global_nc_v4_b32(
             q_ptr.toint() + Int64(q_phys_a) * Int64(512) + Int64(qc_a << Int32(4))
         )
     if cutlass.const_expr(q_passes >= 2):
@@ -1395,7 +1280,7 @@ def qsa_nvfp4_g1_hmma_kernel(
                 )
             else:
                 q_phys_b = q_row0_head + qr_b
-            qb0, qb1, qb2, qb3 = _ld_global_nc_v4_b32(
+            qb0, qb1, qb2, qb3 = ld_global_nc_v4_b32(
                 q_ptr.toint() + Int64(q_phys_b) * Int64(512) + Int64(qc_b << Int32(4))
             )
 
@@ -1512,21 +1397,21 @@ def qsa_nvfp4_g1_hmma_kernel(
                 v_row64 = v_ptr.toint() + row_off64
                 slab_off64 = Int64(sub_slab << Int32(5))
                 if cutlass.const_expr(interleaved_kv):
-                    ksf = _ld_global_nc_u32(
+                    ksf = ld_global_nc_u32(
                         k_row64 + Int64(128) + Int64(sub_slab << Int32(2))
                     )
-                    vsf = _ld_global_nc_u32(
+                    vsf = ld_global_nc_u32(
                         v_row64 + Int64(128) + Int64(sub_slab << Int32(2))
                     )
                 else:
-                    ksf = _ld_global_nc_u32(k_sf_ptr.toint() + ksf_off64)
-                    vsf = _load_v_sep_sf4_gmem(v_sf_ptr.toint() + vsf_off64, my_tk)
-                kw0, kw1, kw2, kw3 = _ld_global_nc_v4_b32(k_row64 + slab_off64)
-                kw4, kw5, kw6, kw7 = _ld_global_nc_v4_b32(
+                    ksf = ld_global_nc_u32(k_sf_ptr.toint() + ksf_off64)
+                    vsf = load_v_sep_sf4_gmem(v_sf_ptr.toint() + vsf_off64, my_tk)
+                kw0, kw1, kw2, kw3 = ld_global_nc_v4_b32(k_row64 + slab_off64)
+                kw4, kw5, kw6, kw7 = ld_global_nc_v4_b32(
                     k_row64 + slab_off64 + Int64(16)
                 )
-                vw0, vw1, vw2, vw3 = _ld_global_nc_v4_b32(v_row64 + slab_off64)
-                vw4, vw5, vw6, vw7 = _ld_global_nc_v4_b32(
+                vw0, vw1, vw2, vw3 = ld_global_nc_v4_b32(v_row64 + slab_off64)
+                vw4, vw5, vw6, vw7 = ld_global_nc_v4_b32(
                     v_row64 + slab_off64 + Int64(16)
                 )
             else:
@@ -1536,7 +1421,7 @@ def qsa_nvfp4_g1_hmma_kernel(
 
     # Now store Q -> sQ AND dequantize K -> sKV_g, then ONE SINGLE barrier_cta_sync(0)!
     if tid < Int32(q_chunks):
-        _st_shared_v4_b32_g1(
+        st_shared_v4_b32(
             sQ_base + (qr_a << Int32(9)) + ((qc_a ^ (qr_a & Int32(7))) << Int32(4)),
             qa0,
             qa1,
@@ -1545,7 +1430,7 @@ def qsa_nvfp4_g1_hmma_kernel(
         )
     if cutlass.const_expr(q_passes >= 2):
         if (tid + Int32(n_threads)) < Int32(q_chunks):
-            _st_shared_v4_b32_g1(
+            st_shared_v4_b32(
                 sQ_base + (qr_b << Int32(9)) + ((qc_b ^ (qr_b & Int32(7))) << Int32(4)),
                 qb0,
                 qb1,
@@ -1553,19 +1438,19 @@ def qsa_nvfp4_g1_hmma_kernel(
                 qb3,
             )
 
-    bm = _ballot_sync_i32(cutlass.select_(tok_valid, Int32(1), Int32(0)))
+    bm = ballot_sync_i32(cutlass.select_(tok_valid, Int32(1), Int32(0)))
     bm_lo = (
-        _ballot_sync_i32(cutlass.select_(tok_valid_lo, Int32(1), Int32(0)))
+        ballot_sync_i32(cutlass.select_(tok_valid_lo, Int32(1), Int32(0)))
         if pack2_q
         else bm
     )
     bm_hi = (
-        _ballot_sync_i32(cutlass.select_(tok_valid_hi, Int32(1), Int32(0)))
+        ballot_sync_i32(cutlass.select_(tok_valid_hi, Int32(1), Int32(0)))
         if pack2_q
         else bm
     )
     if bm != Int32(0):
-        _store_dequant_regs_dhalf_to_smem(
+        store_dequant_regs_dhalf_to_smem(
             sKV_g,
             v_key,
             q_half,
@@ -1584,8 +1469,8 @@ def qsa_nvfp4_g1_hmma_kernel(
 
     prims.barrier_cta_sync(0)
 
-    lse_lo = Float32(_NEG_INF_F32)
-    lse_hi = Float32(_NEG_INF_F32)
+    lse_lo = Float32(NEG_INF_SCORE)
+    lse_hi = Float32(NEG_INF_SCORE)
 
     if bm != Int32(0):
         # 2) Half-D QK^T (8 K-steps x 2 N-tiles = 16 mma.sync)
@@ -1607,19 +1492,19 @@ def qsa_nvfp4_g1_hmma_kernel(
         s13 = Float32(0.0)
         for ks in cutlass.range_constexpr(8):
             qc = ks_base + Int32(ks * 2) + q_c_hi
-            qa0_m, qa1_m, qa2_m, qa3_m = _ldmatrix_x4(
+            qa0_m, qa1_m, qa2_m, qa3_m = ldmatrix_x4(
                 sQ_base + (q_row_ld << Int32(9)) + ((qc ^ q_swz) << Int32(4))
             )
             kc = ks_base + Int32(ks * 2) + k_c_hi
             kc_swz_off = (kc ^ k_swz) << Int32(4)
-            kb0, kb1 = _ldmatrix_x2(sKV_g + (k_row_ld << Int32(9)) + kc_swz_off)
-            s00, s01, s02, s03 = _mma_m16n8k16_bf16(
+            kb0, kb1 = ldmatrix_x2(sKV_g + (k_row_ld << Int32(9)) + kc_swz_off)
+            s00, s01, s02, s03 = mma_m16n8k16_bf16(
                 qa0_m, qa1_m, qa2_m, qa3_m, kb0, kb1, s00, s01, s02, s03
             )
-            kb2, kb3 = _ldmatrix_x2(
+            kb2, kb3 = ldmatrix_x2(
                 sKV_g + ((k_row_ld + Int32(8)) << Int32(9)) + kc_swz_off
             )
-            s10, s11, s12, s13 = _mma_m16n8k16_bf16(
+            s10, s11, s12, s13 = mma_m16n8k16_bf16(
                 qa0_m, qa1_m, qa2_m, qa3_m, kb2, kb3, s10, s11, s12, s13
             )
 
@@ -1633,17 +1518,17 @@ def qsa_nvfp4_g1_hmma_kernel(
             + ((d_half ^ Int32(1)) << Int32(10))
             + (lane << Int32(5))
         )
-        _st_shared_v4_f32_g1(sS_my, s00, s01, s10, s11)
+        st_shared_v4_f32(sS_my, s00, s01, s10, s11)
         if cutlass.const_expr(eff_q_rows == 16):
-            _st_shared_v4_f32_g1(sS_my + Int32(16), s02, s03, s12, s13)
+            st_shared_v4_f32(sS_my + Int32(16), s02, s03, s12, s13)
         prims.barrier_cta_sync(kv_grp + Int32(1), thread_count=64)
-        p_s00, p_s01, p_s10, p_s11 = _ld_shared_v4_f32_g1(sS_peer)
+        p_s00, p_s01, p_s10, p_s11 = ld_shared_v4_f32(sS_peer)
         s00 = s00 + p_s00
         s01 = s01 + p_s01
         s10 = s10 + p_s10
         s11 = s11 + p_s11
         if cutlass.const_expr(eff_q_rows == 16):
-            p_s02, p_s03, p_s12, p_s13 = _ld_shared_v4_f32_g1(sS_peer + Int32(16))
+            p_s02, p_s03, p_s12, p_s13 = ld_shared_v4_f32(sS_peer + Int32(16))
             s02 = s02 + p_s02
             s03 = s03 + p_s03
             s12 = s12 + p_s12
@@ -1658,10 +1543,10 @@ def qsa_nvfp4_g1_hmma_kernel(
         pa0 = Int32(0)
         pa2 = Int32(0)
         if bm_lo != Int32(0):
-            s00 = cutlass.select_(v0, s00 * softmax_scale_log2, Float32(_NEG_INF_F32))
-            s01 = cutlass.select_(v1, s01 * softmax_scale_log2, Float32(_NEG_INF_F32))
-            s10 = cutlass.select_(v4, s10 * softmax_scale_log2, Float32(_NEG_INF_F32))
-            s11 = cutlass.select_(v5, s11 * softmax_scale_log2, Float32(_NEG_INF_F32))
+            s00 = cutlass.select_(v0, s00 * softmax_scale_log2, Float32(NEG_INF_SCORE))
+            s01 = cutlass.select_(v1, s01 * softmax_scale_log2, Float32(NEG_INF_SCORE))
+            s10 = cutlass.select_(v4, s10 * softmax_scale_log2, Float32(NEG_INF_SCORE))
+            s11 = cutlass.select_(v5, s11 * softmax_scale_log2, Float32(NEG_INF_SCORE))
             m_lo = cute.math.max(
                 cute.math.max(s00, s01, ftz=True),
                 cute.math.max(s10, s11, ftz=True),
@@ -1700,8 +1585,8 @@ def qsa_nvfp4_g1_hmma_kernel(
                 cute.math.max(l_lo, Float32(1.0e-12), ftz=True), approx=True
             )
             lse_lo = m_lo + cute.math.log2(l_lo, fastmath=True)
-            pa0 = _pack_bf16x2_f32(p00 * inv_l_lo, p01 * inv_l_lo)
-            pa2 = _pack_bf16x2_f32(p10 * inv_l_lo, p11 * inv_l_lo)
+            pa0 = pack_bf16x2_f32(p00 * inv_l_lo, p01 * inv_l_lo)
+            pa2 = pack_bf16x2_f32(p10 * inv_l_lo, p11 * inv_l_lo)
 
         pa1 = Int32(0)
         pa3 = Int32(0)
@@ -1716,16 +1601,16 @@ def qsa_nvfp4_g1_hmma_kernel(
                     0
                 )
                 s02 = cutlass.select_(
-                    u0, s02 * softmax_scale_log2, Float32(_NEG_INF_F32)
+                    u0, s02 * softmax_scale_log2, Float32(NEG_INF_SCORE)
                 )
                 s03 = cutlass.select_(
-                    u1, s03 * softmax_scale_log2, Float32(_NEG_INF_F32)
+                    u1, s03 * softmax_scale_log2, Float32(NEG_INF_SCORE)
                 )
                 s12 = cutlass.select_(
-                    u4, s12 * softmax_scale_log2, Float32(_NEG_INF_F32)
+                    u4, s12 * softmax_scale_log2, Float32(NEG_INF_SCORE)
                 )
                 s13 = cutlass.select_(
-                    u5, s13 * softmax_scale_log2, Float32(_NEG_INF_F32)
+                    u5, s13 * softmax_scale_log2, Float32(NEG_INF_SCORE)
                 )
                 m_hi = cute.math.max(
                     cute.math.max(s02, s03, ftz=True),
@@ -1769,11 +1654,11 @@ def qsa_nvfp4_g1_hmma_kernel(
                     cute.math.max(l_hi, Float32(1.0e-12), ftz=True), approx=True
                 )
                 lse_hi = m_hi + cute.math.log2(l_hi, fastmath=True)
-                pa1 = _pack_bf16x2_f32(p02 * inv_l_hi, p03 * inv_l_hi)
-                pa3 = _pack_bf16x2_f32(p12 * inv_l_hi, p13 * inv_l_hi)
+                pa1 = pack_bf16x2_f32(p02 * inv_l_hi, p03 * inv_l_hi)
+                pa3 = pack_bf16x2_f32(p12 * inv_l_hi, p13 * inv_l_hi)
 
         # 4) ZERO global loads for V! Dequantize already-loaded vw0..vw7 straight into sKV_g!
-        _store_dequant_regs_dhalf_to_smem(
+        store_dequant_regs_dhalf_to_smem(
             sKV_g,
             v_key,
             q_half,
@@ -1799,10 +1684,10 @@ def qsa_nvfp4_g1_hmma_kernel(
         row_hi_base = sKV_g + ((g_id + Int32(8)) << Int32(9))
         for nd in cutlass.range_constexpr(16):
             c_nd = nd_base + Int32(nd)
-            vb0, vb1 = _ldmatrix_x2_trans(
+            vb0, vb1 = ldmatrix_x2_trans(
                 sKV_g + (v_key_ld << Int32(9)) + ((c_nd ^ v_swz) << Int32(4))
             )
-            d0, d1, d2, d3 = _mma_m16n8k16_bf16(
+            d0, d1, d2, d3 = mma_m16n8k16_bf16(
                 pa0,
                 pa1,
                 pa2,
@@ -1815,20 +1700,20 @@ def qsa_nvfp4_g1_hmma_kernel(
                 Float32(0.0),
             )
             off_b = (((c_nd ^ g_id) << Int32(2)) | t_id) << Int32(2)
-            _st_shared_b32_g1(row_lo_base + off_b, _pack_bf16x2_f32(d0, d1))
+            st_shared_b32(row_lo_base + off_b, pack_bf16x2_f32(d0, d1))
             if cutlass.const_expr(eff_q_rows == 16):
-                _st_shared_b32_g1(row_hi_base + off_b, _pack_bf16x2_f32(d2, d3))
+                st_shared_b32(row_hi_base + off_b, pack_bf16x2_f32(d2, d3))
 
     if (d_half == Int32(0)) & (t_id == Int32(0)):
-        _st_shared_f32_g1(sLSE_base + ((kv_grp * Int32(16) + g_id) << Int32(2)), lse_lo)
+        st_shared_f32(sLSE_base + ((kv_grp * Int32(16) + g_id) << Int32(2)), lse_lo)
         if cutlass.const_expr(eff_q_rows == 16):
-            _st_shared_f32_g1(
+            st_shared_f32(
                 sLSE_base + ((kv_grp * Int32(16) + g_id + Int32(8)) << Int32(2)), lse_hi
             )
 
     prims.barrier_cta_sync(0)
 
-    # --- Epilogue: Merge num_kv_groups partials in parallel -> direct STG.128! ---
+    # --- Epilogue: Merge num_kv_groups partials in parallel -> direct st.global.128! ---
     num_warps = num_kv_groups * 2
     merge_passes = (eff_q_rows + num_warps - 1) // num_warps
     col_byte_off = Int64(lane << Int32(4))
@@ -1840,11 +1725,9 @@ def qsa_nvfp4_g1_hmma_kernel(
             else (r < Int32(eff_q_rows))
         )
         if row_live:
-            lse_w = Float32(_NEG_INF_F32)
+            lse_w = Float32(NEG_INF_SCORE)
             if lane < Int32(num_kv_groups):
-                lse_w = _ld_shared_f32_g1(
-                    sLSE_base + ((lane * Int32(16) + r) << Int32(2))
-                )
+                lse_w = ld_shared_f32(sLSE_base + ((lane * Int32(16) + r) << Int32(2)))
             m_max = lse_w
             if cutlass.const_expr(num_kv_groups == 8):
                 m_max = cute.math.max(
@@ -1898,13 +1781,13 @@ def qsa_nvfp4_g1_hmma_kernel(
                     prims.shfl_sync(0xFFFFFFFF, nw, Int32(g), 0x1F, prims.Shfl.IDX)
                 )
                 if ww > Float32(0.0):
-                    q0, q1, q2, q3 = _ld_shared_v4_b32_g1(
+                    q0, q1, q2, q3 = ld_shared_v4_b32(
                         sKV_base + Int32(g * 8192) + (r << Int32(9)) + swz_off
                     )
-                    a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                    a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                         q0, q1, q2, q3, ww, a0, a1, a2, a3, a4, a5, a6, a7
                     )
-            p0, p1, p2, p3 = _scale_pack8_f32_to_bf16x2(
+            p0, p1, p2, p3 = scale_pack8_f32_to_bf16x2(
                 a0, a1, a2, a3, a4, a5, a6, a7, output_scale
             )
             if cutlass.const_expr(pack2_q):
@@ -1913,7 +1796,7 @@ def qsa_nvfp4_g1_hmma_kernel(
                 )
             else:
                 out_phys_row = q_row0_head + r
-            _st_global_v4_b32_cs(
+            st_global_v4_b32_cs(
                 o_ptr.toint() + Int64(out_phys_row) * Int64(512) + col_byte_off,
                 p0,
                 p1,
@@ -1923,7 +1806,7 @@ def qsa_nvfp4_g1_hmma_kernel(
 
 
 @cute.jit
-def launch_nvfp4_g1_hmma(
+def launch_nvfp4_g1_mma_sync(
     q: cute.Tensor,
     k_cache: cute.Tensor,
     v_cache: cute.Tensor,
@@ -1940,7 +1823,7 @@ def launch_nvfp4_g1_hmma(
     num_kv_groups: cutlass.Constexpr[int] = 4,
     pack2_q: cutlass.Constexpr[bool] = False,
 ) -> None:
-    """Launch the single-pass overlapped Q+K+V zero-TMEM warp-HMMA direct-Q1 kernel."""
+    """Launch the single-pass overlapped Q+K+V zero-TMEM warp mma.sync direct-Q1 kernel."""
     num_routes = Int32(cute.size(seq_lens_kv))
     q1_block_ids = direct_q1_inputs[0]
     q1_block_table = direct_q1_inputs[1]
@@ -1950,7 +1833,7 @@ def launch_nvfp4_g1_hmma(
 
     softmax_scale_log2 = Float32(softmax_scale * math.log2(math.e))
     grid_z = ((num_routes + Int32(1)) >> Int32(1)) if pack2_q else num_routes
-    qsa_nvfp4_g1_hmma_kernel(
+    q_token_kv_block_nvfp4_mma_sync_g1_kernel(
         q.iterator,
         k_cache.iterator,
         v_cache.iterator,

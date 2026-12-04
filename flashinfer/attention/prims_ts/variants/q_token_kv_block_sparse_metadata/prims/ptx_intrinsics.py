@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inline PTX intrinsics for SM100/SM103 NVFP4 QSA prims kernels."""
+"""Inline PTX intrinsics for SM100/SM103 NVFP4 QToken-KvBlock-Sparse prims kernels."""
 
 from __future__ import annotations
 
@@ -21,17 +21,19 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.experimental import primitives as prims
 
-from .config import _TMEM_O_COL
+from .config import TMEM_O_COL
 
 
 @cute.jit
-def _mbar_wait(mbar_ptr: cute.Pointer, phase: Int32) -> None:
+def mbar_wait(mbar_ptr: cute.Pointer, phase: Int32) -> None:
+    """Spin-wait on shared-memory mbarrier ``mbar_ptr`` until ``phase`` completes."""
     while not prims.mbarrier_try_wait_parity(mbar_ptr, phase):
         pass
 
 
 @cute.jit
-def _ld_shared_b32(addr: Int32) -> Int32:
+def ld_shared_b32(addr: Int32) -> Int32:
+    """Load one 32-bit word from CTA shared-memory address ``addr``."""
     return cute.arch.inline_ptx(
         "ld.shared.b32 {$w0}, [{$r0}];",
         write_only_types=[Int32],
@@ -40,16 +42,8 @@ def _ld_shared_b32(addr: Int32) -> Int32:
 
 
 @cute.jit
-def _ld_shared_v2_b32(addr: Int32):
-    return cute.arch.inline_ptx(
-        "ld.shared.v2.b32 {{$w0}, {$w1}}, [{$r0}];",
-        write_only_types=[Int32, Int32],
-        read_only_args=[addr],
-    )
-
-
-@cute.jit
-def _ld_shared_v4_b32(addr: Int32):
+def ld_shared_v4_b32(addr: Int32):
+    """Load four contiguous 32-bit words (128 bits) from CTA shared memory."""
     return cute.arch.inline_ptx(
         "ld.shared.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
         write_only_types=[Int32, Int32, Int32, Int32],
@@ -58,7 +52,8 @@ def _ld_shared_v4_b32(addr: Int32):
 
 
 @cute.jit
-def _st_shared_v4_b32(addr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32) -> None:
+def st_shared_v4_b32(addr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32) -> None:
+    """Store four 32-bit words (128 bits) to CTA shared-memory address ``addr``."""
     cute.arch.inline_ptx(
         "st.shared.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
         read_only_args=[addr, w0, w1, w2, w3],
@@ -66,7 +61,8 @@ def _st_shared_v4_b32(addr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32) -
 
 
 @cute.jit
-def _st_shared_f32(addr: Int32, val: Float32) -> None:
+def st_shared_f32(addr: Int32, val: Float32) -> None:
+    """Store one FP32 scalar to CTA shared-memory address ``addr``."""
     cute.arch.inline_ptx(
         "st.shared.f32 [{$r0}], {$r1};",
         read_only_args=[addr, val],
@@ -74,7 +70,8 @@ def _st_shared_f32(addr: Int32, val: Float32) -> None:
 
 
 @cute.jit
-def _ld_dsmem_f32(smem_addr: Int32, peer_rank: Int32) -> Float32:
+def ld_dsmem_f32(smem_addr: Int32, peer_rank: Int32) -> Float32:
+    """Load one FP32 scalar from cluster peer CTA ``peer_rank`` via distributed shared memory."""
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .u32 daddr;\n"
@@ -87,7 +84,8 @@ def _ld_dsmem_f32(smem_addr: Int32, peer_rank: Int32) -> Float32:
 
 
 @cute.jit
-def _ld_dsmem_v4_b32(smem_addr: Int32, peer_rank: Int32):
+def ld_dsmem_v4_b32(smem_addr: Int32, peer_rank: Int32):
+    """Load four 32-bit words (128 bits) from cluster peer CTA ``peer_rank`` via DSMEM."""
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .u32 daddr;\n"
@@ -100,9 +98,10 @@ def _ld_dsmem_v4_b32(smem_addr: Int32, peer_rank: Int32):
 
 
 @cute.jit
-def _st_global_v4_b32_cs(
+def st_global_v4_b32_cs(
     addr64: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32
 ) -> None:
+    """Write 16 bytes to global memory with cache-streaming (``cs``) eviction hint."""
     cute.arch.inline_ptx(
         "st.global.L1::no_allocate.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
         read_only_args=[addr64, w0, w1, w2, w3],
@@ -110,7 +109,7 @@ def _st_global_v4_b32_cs(
 
 
 @cute.jit
-def _st_global_v8_b32_cs(
+def st_global_v8_b32_cs(
     addr64: Int64,
     w0: Int32,
     w1: Int32,
@@ -121,6 +120,7 @@ def _st_global_v8_b32_cs(
     w6: Int32,
     w7: Int32,
 ) -> None:
+    """Write 32 bytes (``32-byte st.global.v8.b32``) to global memory with ``L1::no_allocate`` cache hint."""
     cute.arch.inline_ptx(
         "st.global.L1::no_allocate.v8.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}, {$r5}, {$r6}, {$r7}, {$r8}};",
         read_only_args=[addr64, w0, w1, w2, w3, w4, w5, w6, w7],
@@ -128,7 +128,8 @@ def _st_global_v8_b32_cs(
 
 
 @cute.jit
-def _ld_global_v4_b32(addr64: Int64):
+def ld_global_v4_b32(addr64: Int64):
+    """Load 16 bytes (four 32-bit words) from global memory address ``addr64``."""
     return cute.arch.inline_ptx(
         "ld.global.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
         write_only_types=[Int32, Int32, Int32, Int32],
@@ -137,7 +138,7 @@ def _ld_global_v4_b32(addr64: Int64):
 
 
 @cute.jit
-def _fence_and_atomic_add_s32(addr64: Int64) -> Int32:
+def fence_and_atomic_add_s32(addr64: Int64) -> Int32:
     """Release all CTA global stores to L2/GPU scope, then atomically add 1."""
     return cute.arch.inline_ptx(
         "fence.acq_rel.gpu;\natom.acq_rel.gpu.global.add.s32 {$w0}, [{$r0}], 1;",
@@ -147,7 +148,8 @@ def _fence_and_atomic_add_s32(addr64: Int64) -> Int32:
 
 
 @cute.jit
-def _st_global_relaxed_s32(addr64: Int64, val: Int32) -> None:
+def st_global_relaxed_s32(addr64: Int64, val: Int32) -> None:
+    """Store an int32 value to global memory with GPU-scope relaxed semantics."""
     cute.arch.inline_ptx(
         "st.relaxed.gpu.global.s32 [{$r0}], {$r1};",
         read_only_args=[addr64, val],
@@ -155,7 +157,8 @@ def _st_global_relaxed_s32(addr64: Int64, val: Int32) -> None:
 
 
 @cute.jit
-def _ld_global_acquire_s32(addr64: Int64) -> Int32:
+def ld_global_acquire_s32(addr64: Int64) -> Int32:
+    """Load an int32 value from global memory with GPU-scope acquire semantics."""
     return cute.arch.inline_ptx(
         "ld.acquire.gpu.global.s32 {$w0}, [{$r0}];",
         write_only_types=[Int32],
@@ -164,7 +167,8 @@ def _ld_global_acquire_s32(addr64: Int64) -> Int32:
 
 
 @cute.jit
-def _atomic_add_relaxed_s32(addr64: Int64) -> Int32:
+def atomic_add_relaxed_s32(addr64: Int64) -> Int32:
+    """Atomically increment an int32 global counter with GPU-scope relaxed ordering and return the old value."""
     return cute.arch.inline_ptx(
         "atom.relaxed.gpu.global.add.s32 {$w0}, [{$r0}], 1;",
         write_only_types=[Int32],
@@ -173,7 +177,7 @@ def _atomic_add_relaxed_s32(addr64: Int64) -> Int32:
 
 
 @cute.jit
-def _bf16x2_fma8_accum(
+def bf16x2_fma8_accum(
     p0: Int32,
     p1: Int32,
     p2: Int32,
@@ -218,7 +222,7 @@ def _bf16x2_fma8_accum(
 
 
 @cute.jit
-def _scale_pack8_o_bf16(
+def scale_pack8_o_bf16(
     o0: Float32,
     o1: Float32,
     o2: Float32,
@@ -242,7 +246,7 @@ def _scale_pack8_o_bf16(
 
 
 @cute.jit
-def _blend4_bf16x2(
+def blend4_bf16x2(
     m0: Int32,
     m1: Int32,
     m2: Int32,
@@ -293,7 +297,8 @@ def _blend4_bf16x2(
 
 
 @cute.jit
-def _shfl_up_i32_pp(val: Int32, delta: Int32) -> Int32:
+def shfl_up_i32(val: Int32, delta: Int32) -> Int32:
+    """Perform a full-warp ``shfl.sync.up`` prefix exchange of ``val`` by ``delta`` lanes."""
     return cute.arch.inline_ptx(
         "shfl.sync.up.b32 {$w0}, {$r0}, {$r1}, 0, 0xffffffff;",
         write_only_types=[Int32],
@@ -302,7 +307,8 @@ def _shfl_up_i32_pp(val: Int32, delta: Int32) -> Int32:
 
 
 @cute.jit
-def _ballot_sync_i32_pp(cond_i32: Int32) -> Int32:
+def ballot_sync_i32(cond_i32: Int32) -> Int32:
+    """Return the 32-bit warp ballot bitmask for lanes where ``cond_i32 != 0``."""
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .pred p;\n"
@@ -315,7 +321,8 @@ def _ballot_sync_i32_pp(cond_i32: Int32) -> Int32:
 
 
 @cute.jit
-def _ctz_i32_pp(val: Int32) -> Int32:
+def ctz_i32(val: Int32) -> Int32:
+    """Return the count of trailing zero bits in ``val`` (32 if ``val == 0``)."""
     return cute.arch.inline_ptx(
         "{\n  .reg .b32 r;\n  brev.b32 r, {$r0};\n  clz.b32 {$w0}, r;\n}",
         write_only_types=[Int32],
@@ -324,7 +331,7 @@ def _ctz_i32_pp(val: Int32) -> Int32:
 
 
 @cute.jit
-def _gather4_lane(
+def gather4_lane(
     dst_addr: Int32,
     tma_desc: cute.Pointer,
     mbar_addr: Int32,
@@ -334,6 +341,7 @@ def _gather4_lane(
     r3: Int32,
     pred: cutlass.Boolean,
 ) -> None:
+    """Issue one predicated 2-D TMA ``tile::gather4`` copy of four fragment rows ``(r0..r3)``."""
     cute.arch.inline_ptx(
         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4"
         ".mbarrier::complete_tx::bytes "
@@ -353,7 +361,7 @@ def _gather4_lane(
 
 
 @cute.jit
-def _sf4_to_bf16x2_pairs(sf_word: Int32):
+def sf4_to_bf16x2_pairs(sf_word: Int32):
     """Convert 4 packed E4M3 scale bytes into 4 duplicated BF16x2 pairs (2 cvts)."""
     return cute.arch.inline_ptx(
         """{
@@ -373,7 +381,7 @@ def _sf4_to_bf16x2_pairs(sf_word: Int32):
 
 
 @cute.jit
-def _dequant_chunk16_and_store_sw128(
+def dequant_chunk16_and_store_sw128(
     w0: Int32,
     w1: Int32,
     w2: Int32,
@@ -442,7 +450,7 @@ def _dequant_chunk16_and_store_sw128(
 
 
 @cute.jit
-def _load_v_sep_scale_word(group_addr: Int32, tok_byte: Int32) -> Int32:
+def load_v_sep_scale_word(group_addr: Int32, tok_byte: Int32) -> Int32:
     """Gather 4 TRT-LLM interleaved V E4M3 scale bytes into one Int32 word."""
     sel = tok_byte * Int32(0x11) + Int32(0x40)
     return cute.arch.inline_ptx(
@@ -459,7 +467,7 @@ def _load_v_sep_scale_word(group_addr: Int32, tok_byte: Int32) -> Int32:
 
 
 @cute.jit
-def _mask_fmax16(
+def mask_fmax16(
     s0: Float32,
     s1: Float32,
     s2: Float32,
@@ -558,7 +566,7 @@ def _mask_fmax16(
 
 
 @cute.jit
-def _fmax8(
+def fmax8(
     a0: Float32,
     a1: Float32,
     a2: Float32,
@@ -583,7 +591,7 @@ def _fmax8(
 
 
 @cute.jit
-def _exp2_pack16_bf16(
+def exp2_pack16_bf16(
     s0: Float32,
     s1: Float32,
     s2: Float32,
@@ -609,7 +617,7 @@ def _exp2_pack16_bf16(
 ):
     """Fused 16-score Softmax block: FMA2 + EX2 + 4-chain FADD2 + BF16x2 pack.
 
-    Single unbroken inline_ptx scheduling region so ptxas overlaps FMA2/FADD2/CVT
+    Single contiguous inline_ptx scheduling region so ptxas overlaps FMA2/FADD2/CVT
     inside the ~16-cycle MUFU.EX2 latency shadow.
     Returns (p0..p7 [Int32 BF16x2], new_acc0..new_acc3 [Float32]).
     """
@@ -738,7 +746,7 @@ def _exp2_pack16_bf16(
 
 
 @cute.jit
-def _scale_pack16_o_bf16(
+def scale_pack16_o_bf16(
     o0: Float32,
     o1: Float32,
     o2: Float32,
@@ -796,13 +804,14 @@ def _scale_pack16_o_bf16(
 
 
 @cute.jit
-def _tmem_ld(
+def tmem_ld(
     tmem_addr: Int32,
     *,
     num: cutlass.Constexpr[int],
     tile_q: cutlass.Constexpr[int],
     q64_offset: cutlass.Constexpr[int],
 ):
+    """Load ``num`` FP32 words from TMEM column address ``addr`` for ``tile_q`` (64 or 128)."""
     ptr = prims.make_tmem_ptr(tmem_addr, Float32)
     if cutlass.const_expr(tile_q == 128):
         return prims.tcgen05_ld("32x32b", ptr, num=num)
@@ -810,13 +819,14 @@ def _tmem_ld(
 
 
 @cute.jit
-def _tmem_st_i32(
+def tmem_st_i32(
     tmem_addr: Int32,
     val,
     *,
     tile_q: cutlass.Constexpr[int],
     q64_offset: cutlass.Constexpr[int],
 ) -> None:
+    """Store ``num`` packed int32 words to TMEM column address ``addr`` for ``tile_q``."""
     ptr = prims.make_tmem_ptr(tmem_addr, Int32)
     if cutlass.const_expr(tile_q == 128):
         prims.tcgen05_st("32x32b", ptr, val)
@@ -825,13 +835,14 @@ def _tmem_st_i32(
 
 
 @cute.jit
-def _tmem_st_f32(
+def tmem_st_f32(
     tmem_addr: Int32,
     val,
     *,
     tile_q: cutlass.Constexpr[int],
     q64_offset: cutlass.Constexpr[int],
 ) -> None:
+    """Store ``num`` FP32 words to TMEM column address ``addr`` for ``tile_q``."""
     ptr = prims.make_tmem_ptr(tmem_addr, Float32)
     if cutlass.const_expr(tile_q == 128):
         prims.tcgen05_st("32x32b", ptr, val)
@@ -840,7 +851,7 @@ def _tmem_st_f32(
 
 
 @cute.jit
-def _scale_tmem_o_inline(
+def scale_tmem_o_inline(
     tmem_base: Int32,
     alpha: Float32,
     *,
@@ -851,15 +862,15 @@ def _scale_tmem_o_inline(
     chunk = 8
     alpha2 = (alpha, alpha)
     for c_idx in cutlass.range_constexpr(cols_per_lane // chunk):
-        addr = tmem_base + Int32(_TMEM_O_COL + c_idx * chunk)
-        vals = _tmem_ld(addr, num=chunk, tile_q=tile_q, q64_offset=128)
+        addr = tmem_base + Int32(TMEM_O_COL + c_idx * chunk)
+        vals = tmem_ld(addr, num=chunk, tile_q=tile_q, q64_offset=128)
         prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
         out = cutlass.Array(Float32, chunk, space=cutlass.AddressSpace.rmem)
         for p in cutlass.range_constexpr(chunk // 2):
             v = cute.arch.mul_packed_f32x2((vals[2 * p], vals[2 * p + 1]), alpha2)
             out[2 * p] = v[0]
             out[2 * p + 1] = v[1]
-        _tmem_st_f32(
+        tmem_st_f32(
             addr,
             out.data_ptr().load(count=chunk, alignment=4),
             tile_q=tile_q,
@@ -869,7 +880,7 @@ def _scale_tmem_o_inline(
 
 
 @cute.jit
-def _store_dequant_pair_sw128(
+def store_dequant_pair_sw128(
     w0: Int32,
     w1: Int32,
     w2: Int32,
@@ -984,7 +995,8 @@ def _store_dequant_pair_sw128(
 
 
 @cute.jit
-def _cp_async_cg_16(dst_smem: Int32, src_gmem: Int64, src_size: Int32) -> None:
+def cp_async_cg_16(dst_smem: Int32, src_gmem: Int64, src_size: Int32) -> None:
+    """Issue an asynchronous 16-byte L1-bypassing global-to-shared copy (zero-filled when ``src_size == 0``)."""
     cute.arch.inline_ptx(
         "cp.async.cg.shared.global [{$r0}], [{$r1}], 16, {$r2};",
         read_only_args=[dst_smem, src_gmem, src_size],
@@ -992,7 +1004,8 @@ def _cp_async_cg_16(dst_smem: Int32, src_gmem: Int64, src_size: Int32) -> None:
 
 
 @cute.jit
-def _cp_async_mbarrier_arrive(mbar_addr: Int32) -> None:
+def cp_async_mbarrier_arrive(mbar_addr: Int32) -> None:
+    """Track prior ``cp.async`` copies in this thread on shared mbarrier ``mbar_addr`` without extra arrival increment."""
     cute.arch.inline_ptx(
         "cp.async.mbarrier.arrive.noinc.shared.b64 [{$r0}];",
         read_only_args=[mbar_addr],

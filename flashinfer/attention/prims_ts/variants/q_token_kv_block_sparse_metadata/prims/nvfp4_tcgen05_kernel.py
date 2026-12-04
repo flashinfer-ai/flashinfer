@@ -23,81 +23,81 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass.experimental import primitives as prims
 
 from .config import (
-    _LAZY_REBASE_MARGIN_LOG2,
-    _MB_CLC,
-    _MB_CLC_GO,
-    _MB_O_EMPTY,
-    _MB_P_FULL,
-    _MB_P_HI,
-    _MB_PV_DONE,
-    _MB_Q_EMPTY,
-    _MB_Q_FULL,
-    _MB_RAW_EMPTY,
-    _MB_RAW_FULL,
-    _MB_SF_FULL,
-    _MB_S_FULL,
-    _MB_WORK_EMPTY,
-    _MB_WORK_FULL,
-    _MB_XF_EMPTY,
-    _MB_XF_FULL,
-    _META_CLC_OFF,
-    _META_EPI_FLAG_OFF,
-    _META_INIT_WORK_OFF,
-    _META_MBAR_OFF,
-    _META_TMEM_OFF,
-    _META_WORK_OFF,
-    _NEG_INF_SCORE,
-    _NUM_MBARS,
-    _TMEM_O_COL,
-    _TMEM_S0_COL,
-    _TMEM_S1_COL,
-    _TMEM_TOTAL_COLS,
-    _WORK_STRIDE_I32,
+    LAZY_REBASE_MARGIN_LOG2,
+    MB_CLC,
+    MB_CLC_GO,
+    MB_O_EMPTY,
+    MB_P_FULL,
+    MB_P_HI,
+    MB_PV_DONE,
+    MB_Q_EMPTY,
+    MB_Q_FULL,
+    MB_RAW_EMPTY,
+    MB_RAW_FULL,
+    MB_SF_FULL,
+    MB_S_FULL,
+    MB_WORK_EMPTY,
+    MB_WORK_FULL,
+    MB_XF_EMPTY,
+    MB_XF_FULL,
+    META_CLC_OFF,
+    META_EPI_FLAG_OFF,
+    META_INIT_WORK_OFF,
+    META_MBAR_OFF,
+    META_TMEM_OFF,
+    META_WORK_OFF,
+    NEG_INF_SCORE,
+    NUM_MBARS,
+    TMEM_O_COL,
+    TMEM_S0_COL,
+    TMEM_S1_COL,
+    TMEM_TOTAL_COLS,
+    WORK_STRIDE_I32,
     Nvfp4PrimsConfig,
 )
-from .load import (
-    _decode_tail_split_idx,
-    _issue_raw_kv_half,
-    _issue_raw_sep_scales_full,
-    _load_membership_keep_word,
-    _load_tile_fragment_locators,
-    _resolve_direct_q1_route,
-    _resolve_init_work,
+from .kv_loader import (
+    decode_tail_split_idx,
+    issue_raw_kv_half,
+    issue_raw_sep_scales_full,
+    load_membership_keep_word,
+    load_tile_fragment_locators,
+    resolve_direct_q1_route,
+    resolve_init_work,
 )
-from .ptx import (
-    _atomic_add_relaxed_s32,
-    _ballot_sync_i32_pp,
-    _ld_global_acquire_s32,
-    _blend4_bf16x2,
-    _ctz_i32_pp,
-    _exp2_pack16_bf16,
-    _fence_and_atomic_add_s32,
-    _fmax8,
-    _ld_global_v4_b32,
-    _mask_fmax16,
-    _mbar_wait,
-    _scale_pack16_o_bf16,
-    _scale_tmem_o_inline,
-    _shfl_up_i32_pp,
-    _st_global_relaxed_s32,
-    _st_global_v8_b32_cs,
-    _st_shared_f32,
-    _st_shared_v4_b32,
-    _tmem_ld,
-    _tmem_st_i32,
+from .ptx_intrinsics import (
+    atomic_add_relaxed_s32,
+    ballot_sync_i32,
+    ld_global_acquire_s32,
+    blend4_bf16x2,
+    ctz_i32,
+    exp2_pack16_bf16,
+    fence_and_atomic_add_s32,
+    fmax8,
+    ld_global_v4_b32,
+    mask_fmax16,
+    mbar_wait,
+    scale_pack16_o_bf16,
+    scale_tmem_o_inline,
+    shfl_up_i32,
+    st_global_relaxed_s32,
+    st_global_v8_b32_cs,
+    st_shared_f32,
+    st_shared_v4_b32,
+    tmem_ld,
+    tmem_st_i32,
 )
-from .reduce import (
-    _cluster_dsmem_split_reduce_16w,
-    _fused_split_kv_reduce_16w,
+from .split_kv_reduce import (
+    cluster_dsmem_split_reduce_16w,
+    fused_split_kv_reduce_16w,
 )
-from .transform import (
-    _transform_half_tile,
-    _transform_rows_tile_both_halves,
+from .kv_transform import (
+    transform_half_tile,
+    transform_rows_tile_both_halves,
 )
 
 
 @cute.kernel
-def qsa_nvfp4_prims_kernel(
+def q_token_kv_block_nvfp4_tcgen05_kernel(
     tma_desc_q: cutlass.GridConstant[cuda.TensorMap],
     tma_desc_k: cutlass.GridConstant[cuda.TensorMap],
     tma_desc_v: cutlass.GridConstant[cuda.TensorMap],
@@ -133,7 +133,7 @@ def qsa_nvfp4_prims_kernel(
     tail_unsplit_n: Int32,
     cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
 ) -> None:
-    """16-warp (512-thread) prims QSA NVFP4 BF16 attention kernel."""
+    """16-warp (512-thread) prims QToken-KvBlock-Sparse NVFP4 BF16 attention kernel."""
 
     # --- Dynamic SMEM Arena (1024-byte aligned, <= 227 KiB) ---
     smem = cutlass.Array(
@@ -146,36 +146,36 @@ def qsa_nvfp4_prims_kernel(
     meta_addr = smem_base_addr + Int32(cfg.smem_meta_offset)
 
     mbar_arr = cutlass.Array(
-        smem.data_ptr() + cfg.smem_meta_offset + _META_MBAR_OFF,
+        smem.data_ptr() + cfg.smem_meta_offset + META_MBAR_OFF,
         dtype=Int64,
-        shape=(_NUM_MBARS,),
+        shape=(NUM_MBARS,),
         addrspace=3,
     )
     tmem_addr_smem = cutlass.Array(
-        smem.data_ptr() + cfg.smem_meta_offset + _META_TMEM_OFF,
+        smem.data_ptr() + cfg.smem_meta_offset + META_TMEM_OFF,
         dtype=Int32,
         shape=(1,),
         addrspace=3,
     )
     clc_resp_ptr = cute.make_ptr(
         cutlass.Int128,
-        smem.data_ptr() + cfg.smem_meta_offset + _META_CLC_OFF,
+        smem.data_ptr() + cfg.smem_meta_offset + META_CLC_OFF,
         mem_space=cutlass.AddressSpace.smem,
     )
     work_ring = cutlass.Array(
-        smem.data_ptr() + cfg.smem_meta_offset + _META_WORK_OFF,
+        smem.data_ptr() + cfg.smem_meta_offset + META_WORK_OFF,
         dtype=Int32,
-        shape=(2 * _WORK_STRIDE_I32,),
+        shape=(2 * WORK_STRIDE_I32,),
         addrspace=3,
     )
     init_work = cutlass.Array(
-        smem.data_ptr() + cfg.smem_meta_offset + _META_INIT_WORK_OFF,
+        smem.data_ptr() + cfg.smem_meta_offset + META_INIT_WORK_OFF,
         dtype=Int32,
-        shape=(_WORK_STRIDE_I32,),
+        shape=(WORK_STRIDE_I32,),
         addrspace=3,
     )
     epi_flag = cutlass.Array(
-        smem.data_ptr() + cfg.smem_meta_offset + _META_EPI_FLAG_OFF,
+        smem.data_ptr() + cfg.smem_meta_offset + META_EPI_FLAG_OFF,
         dtype=Int32,
         shape=(4,),
         addrspace=3,
@@ -188,32 +188,30 @@ def qsa_nvfp4_prims_kernel(
         l0 = cute.arch.lane_idx()
         raw_full_arrivals = Int32(3 if cfg.use_3warp_sep_loader else 2)
         cnt_l0 = Int32(1)
-        if (l0 >= Int32(_MB_RAW_FULL)) & (l0 < Int32(_MB_RAW_FULL + 3)):
+        if (l0 >= Int32(MB_RAW_FULL)) & (l0 < Int32(MB_RAW_FULL + 3)):
             cnt_l0 = raw_full_arrivals
-        elif (l0 >= Int32(_MB_RAW_EMPTY)) & (l0 < Int32(_MB_RAW_EMPTY + 3)) or (
-            l0 >= Int32(_MB_XF_FULL)
-        ) & (l0 < Int32(_MB_XF_FULL + 4)):
+        elif (l0 >= Int32(MB_RAW_EMPTY)) & (l0 < Int32(MB_RAW_EMPTY + 3)) or (
+            l0 >= Int32(MB_XF_FULL)
+        ) & (l0 < Int32(MB_XF_FULL + 4)):
             cnt_l0 = Int32(256)
-        elif (l0 >= Int32(_MB_P_FULL)) & (l0 < Int32(_MB_P_FULL + 2)) or l0 == Int32(
-            _MB_O_EMPTY
+        elif (l0 >= Int32(MB_P_FULL)) & (l0 < Int32(MB_P_FULL + 2)) or l0 == Int32(
+            MB_O_EMPTY
         ):
             cnt_l0 = Int32(128)
-        elif (l0 >= Int32(_MB_WORK_EMPTY)) & (l0 < Int32(_MB_WORK_EMPTY + 2)):
+        elif (l0 >= Int32(MB_WORK_EMPTY)) & (l0 < Int32(MB_WORK_EMPTY + 2)):
             cnt_l0 = Int32(15)
-        elif l0 == Int32(_MB_P_HI):
+        elif l0 == Int32(MB_P_HI):
             cnt_l0 = Int32(128)
         prims.mbarrier_init(mbar_arr.subview(l0).data_ptr(), cnt_l0)
         if l0 < Int32(3):
-            prims.mbarrier_init(
-                mbar_arr.subview(_MB_SF_FULL + l0).data_ptr(), Int32(64)
-            )
+            prims.mbarrier_init(mbar_arr.subview(MB_SF_FULL + l0).data_ptr(), Int32(64))
         if l0 == Int32(0):
-            prims.mbarrier_init(mbar_arr.subview(_MB_P_HI + 1).data_ptr(), 128)
+            prims.mbarrier_init(mbar_arr.subview(MB_P_HI + 1).data_ptr(), 128)
             work_ring[Int32(0)] = Int32(0)
             if cutlass.const_expr(cfg.is_direct_q1):
                 bx0, by0, bz0 = cute.arch.block_idx()
                 r0 = Int32(bz0)
-                q1_r, q1_req, q1_vis, q1_skv = _resolve_direct_q1_route(
+                q1_r, q1_req, q1_vis, q1_skv = resolve_direct_q1_route(
                     r0,
                     g_cu_seqlens_q,
                     g_q1_t2r,
@@ -231,9 +229,7 @@ def qsa_nvfp4_prims_kernel(
                 init_work[Int32(5)] = Int32(bx0) if cfg.use_split_kv else Int32(0)
                 init_work[Int32(6)] = q1_req
                 init_work[Int32(7)] = q1_vis
-        prims.tcgen05_alloc(
-            tmem_addr_smem, _TMEM_TOTAL_COLS, group=prims.CTAGroup.CTA_1
-        )
+        prims.tcgen05_alloc(tmem_addr_smem, TMEM_TOTAL_COLS, group=prims.CTAGroup.CTA_1)
         prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_1)
 
     prims.fence_mbarrier_init()
@@ -246,7 +242,7 @@ def qsa_nvfp4_prims_kernel(
     # 1-warp exact minimax water-filling over num_routes <= 64 (0.03 us, zero extra metadata!)
     if cutlass.const_expr(cfg.use_adaptive_wf):
         if warp_idx == Int32(0):
-            _bx0, by0, bz0 = cute.arch.block_idx()
+            _, by0, bz0 = cute.arch.block_idx()
             my_hk = Int32(by0)
             my_slot = Int32(bz0)
             wf_budget = tail_unsplit_n
@@ -311,7 +307,7 @@ def qsa_nvfp4_prims_kernel(
             inc0 = s0
             for d in cutlass.range_constexpr(5):
                 sh = Int32(1 << d)
-                up = _shfl_up_i32_pp(inc0, sh)
+                up = shfl_up_i32(inc0, sh)
                 if l0 >= sh:
                     inc0 = inc0 + up
             excl0 = inc0 - s0
@@ -322,21 +318,21 @@ def qsa_nvfp4_prims_kernel(
             inc1 = s1
             for d in cutlass.range_constexpr(5):
                 sh = Int32(1 << d)
-                up = _shfl_up_i32_pp(inc1, sh)
+                up = shfl_up_i32(inc1, sh)
                 if l0 >= sh:
                     inc1 = inc1 + up
             excl1 = (inc1 - s1) + sum_lo
 
             hit0 = (r0 < num_routes) & (my_slot >= excl0) & (my_slot < (excl0 + s0))
             hit1 = (r1 < num_routes) & (my_slot >= excl1) & (my_slot < (excl1 + s1))
-            bm0 = _ballot_sync_i32_pp(cutlass.select_(hit0, Int32(1), Int32(0)))
-            bm1 = _ballot_sync_i32_pp(cutlass.select_(hit1, Int32(1), Int32(0)))
+            bm0 = ballot_sync_i32(cutlass.select_(hit0, Int32(1), Int32(0)))
+            bm1 = ballot_sync_i32(cutlass.select_(hit1, Int32(1), Int32(0)))
 
             own_route = Int32(0)
             own_sr = Int32(0)
             own_sbase = Int32(0)
             if bm0 != Int32(0):
-                ol = _ctz_i32_pp(bm0)
+                ol = ctz_i32(bm0)
                 own_route = ol
                 own_sr = Int32(
                     prims.shfl_sync(0xFFFFFFFF, s0, ol, 0x1F, prims.Shfl.IDX)
@@ -345,7 +341,7 @@ def qsa_nvfp4_prims_kernel(
                     prims.shfl_sync(0xFFFFFFFF, excl0, ol, 0x1F, prims.Shfl.IDX)
                 )
             elif bm1 != Int32(0):
-                ol = _ctz_i32_pp(bm1)
+                ol = ctz_i32(bm1)
                 own_route = ol + Int32(32)
                 own_sr = Int32(
                     prims.shfl_sync(0xFFFFFFFF, s1, ol, 0x1F, prims.Shfl.IDX)
@@ -403,10 +399,10 @@ def qsa_nvfp4_prims_kernel(
             init_seq_kv,
             init_q_off,
             init_q_len,
-            _init_q1_row,
-            _init_q1_req,
-            _init_q1_vis,
-        ) = _resolve_init_work(
+            init_q1_row_unused,
+            init_q1_req_unused,
+            init_q1_vis_unused,
+        ) = resolve_init_work(
             init_work,
             g_seqlens_kv,
             g_cu_seqlens_q,
@@ -441,8 +437,8 @@ def qsa_nvfp4_prims_kernel(
         cur_seq_kv = init_seq_kv
         cur_q_off = init_q_off
         cur_q_len = init_q_len
-        cur_tail_slot = _init_q1_req
-        cur_split_id = _init_q1_vis
+        cur_tail_slot = init_q1_req_unused
+        cur_split_id = init_q1_vis_unused
         cur_valid = cutlass.Boolean(True)
         active_splits = Int32(1)
         epilogue_ready = cutlass.Boolean(False)
@@ -528,60 +524,60 @@ def qsa_nvfp4_prims_kernel(
                         for local_t in cutlass.range(n_tiles, unroll=1):
                             s_slot = local_t & Int32(1)
                             if s_slot == Int32(0):
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 0).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                                     s_phase0,
                                 )
                                 s_phase0 = s_phase0 ^ Int32(1)
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 0).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 0).data_ptr()
                                 )
                             else:
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 1).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 1).data_ptr(),
                                     s_phase1,
                                 )
                                 s_phase1 = s_phase1 ^ Int32(1)
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 1).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 1).data_ptr()
                                 )
                         pv_global_idx = pv_global_idx + n_tiles
                         g_last = pv_global_idx - Int32(1)
                         last_slot = g_last & Int32(1)
                         last_phase = (g_last >> Int32(1)) & Int32(1)
                         if last_slot == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(), last_phase
                             )
                         else:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                             )
-                        prims.mbarrier_arrive(mbar_arr.subview(_MB_O_EMPTY).data_ptr())
+                        prims.mbarrier_arrive(mbar_arr.subview(MB_O_EMPTY).data_ptr())
                     else:
                         num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
-                        m_log2 = Float32(_NEG_INF_SCORE)
+                        m_log2 = Float32(NEG_INF_SCORE)
                         acc_sum = Float32(0.0)
                         has_valid_mass = cutlass.Boolean(False)
                         g_row_base = pv_global_idx
                         for local_t in cutlass.range(n_tiles, unroll=1):
                             t_abs = tile_begin + local_t
                             s_slot = local_t & Int32(1)
-                            s_tmem_col = Int32(_TMEM_S0_COL)
+                            s_tmem_col = Int32(TMEM_S0_COL)
                             if s_slot == Int32(0):
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 0).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                                     s_phase0,
                                 )
                                 s_phase0 = s_phase0 ^ Int32(1)
-                                s_tmem_col = Int32(_TMEM_S0_COL)
+                                s_tmem_col = Int32(TMEM_S0_COL)
                             else:
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 1).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 1).data_ptr(),
                                     s_phase1,
                                 )
                                 s_phase1 = s_phase1 ^ Int32(1)
-                                s_tmem_col = Int32(_TMEM_S1_COL)
+                                s_tmem_col = Int32(TMEM_S1_COL)
                             num_s_regs = 64
                             s_base = tmem_base + s_tmem_col
                             s_vals = cutlass.Array(
@@ -590,7 +586,7 @@ def qsa_nvfp4_prims_kernel(
                             loaded_chunks = []
                             for ci in cutlass.range_constexpr(2):
                                 loaded_chunks.append(
-                                    _tmem_ld(
+                                    tmem_ld(
                                         s_base + Int32(ci * 32),
                                         num=32,
                                         tile_q=cfg.tile_q,
@@ -608,11 +604,11 @@ def qsa_nvfp4_prims_kernel(
                                         tile_off_k + col_base + Int32(rj)
                                     ) < cur_seq_kv
                                     s_vals[rj] = cutlass.select_(
-                                        ok, s_vals[rj], Float32(_NEG_INF_SCORE)
+                                        ok, s_vals[rj], Float32(NEG_INF_SCORE)
                                     )
-                            t_max = Float32(_NEG_INF_SCORE)
+                            t_max = Float32(NEG_INF_SCORE)
                             for g8 in cutlass.range_constexpr(8):
-                                m8 = _fmax8(
+                                m8 = fmax8(
                                     s_vals[g8 * 8 + 0],
                                     s_vals[g8 * 8 + 1],
                                     s_vals[g8 * 8 + 2],
@@ -642,7 +638,7 @@ def qsa_nvfp4_prims_kernel(
                                     m_log2 = t_max_log2
                                     has_valid_mass = cutlass.Boolean(True)
                                 elif t_max_log2 > m_log2 + Float32(
-                                    _LAZY_REBASE_MARGIN_LOG2
+                                    LAZY_REBASE_MARGIN_LOG2
                                 ):
                                     alpha = cute.math.exp2(
                                         m_log2 - t_max_log2, fastmath=True
@@ -658,18 +654,16 @@ def qsa_nvfp4_prims_kernel(
                                 prev_slot = g_prev & Int32(1)
                                 prev_phase = (g_prev >> Int32(1)) & Int32(1)
                                 if prev_slot == Int32(0):
-                                    _mbar_wait(
-                                        mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(),
+                                    mbar_wait(
+                                        mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
                                         prev_phase,
                                     )
                                 else:
-                                    _mbar_wait(
-                                        mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(),
+                                    mbar_wait(
+                                        mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                         prev_phase,
                                     )
-                                _scale_tmem_o_inline(
-                                    tmem_base, alpha, tile_q=cfg.tile_q
-                                )
+                                scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
                             neg_m = Float32(0.0) - m_log2
                             if not has_valid_mass:
                                 neg_m = Float32(0.0)
@@ -682,7 +676,7 @@ def qsa_nvfp4_prims_kernel(
                             )
                             for b32 in cutlass.range_constexpr(2):
                                 base0 = b32 * 32
-                                r0 = _exp2_pack16_bf16(
+                                r0 = exp2_pack16_bf16(
                                     s_vals[base0 + 0],
                                     s_vals[base0 + 1],
                                     s_vals[base0 + 2],
@@ -710,7 +704,7 @@ def qsa_nvfp4_prims_kernel(
                                     p_buf[k] = r0[k]
                                 a0, a1, a2, a3 = r0[8], r0[9], r0[10], r0[11]
                                 base1 = b32 * 32 + 16
-                                r1 = _exp2_pack16_bf16(
+                                r1 = exp2_pack16_bf16(
                                     s_vals[base1 + 0],
                                     s_vals[base1 + 1],
                                     s_vals[base1 + 2],
@@ -737,7 +731,7 @@ def qsa_nvfp4_prims_kernel(
                                 for k in cutlass.range_constexpr(8):
                                     p_buf[8 + k] = r1[k]
                                 a0, a1, a2, a3 = r1[8], r1[9], r1[10], r1[11]
-                                _tmem_st_i32(
+                                tmem_st_i32(
                                     s_base + Int32(b32 * 16),
                                     p_buf.data_ptr().load(count=16, alignment=4),
                                     tile_q=cfg.tile_q,
@@ -747,23 +741,23 @@ def qsa_nvfp4_prims_kernel(
                             cute.arch.fence_view_async_tmem_store()
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 0).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 0).data_ptr()
                                 )
                             else:
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 1).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 1).data_ptr()
                                 )
                         pv_global_idx = g_row_base + n_tiles
                         g_last = pv_global_idx - Int32(1)
                         last_slot = g_last & Int32(1)
                         last_phase = (g_last >> Int32(1)) & Int32(1)
                         if last_slot == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(), last_phase
                             )
                         else:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                             )
                         acc_sum = acc_sum + Float32(
                             prims.shfl_sync(
@@ -794,14 +788,14 @@ def qsa_nvfp4_prims_kernel(
                                 Int32, 64, space=cutlass.AddressSpace.rmem
                             )
                             for blk in cutlass.range_constexpr(8):
-                                o_vals = _tmem_ld(
-                                    tmem_base + Int32(_TMEM_O_COL + blk * 16),
+                                o_vals = tmem_ld(
+                                    tmem_base + Int32(TMEM_O_COL + blk * 16),
                                     num=16,
                                     tile_q=cfg.tile_q,
                                     q64_offset=128,
                                 )
                                 prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
-                                p_lo = _scale_pack16_o_bf16(
+                                p_lo = scale_pack16_o_bf16(
                                     o_vals[0],
                                     o_vals[1],
                                     o_vals[2],
@@ -823,7 +817,7 @@ def qsa_nvfp4_prims_kernel(
                                 for k in cutlass.range_constexpr(8):
                                     packed_o[blk * 8 + k] = p_lo[k]
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_O_EMPTY).data_ptr()
+                                mbar_arr.subview(MB_O_EMPTY).data_ptr()
                             )
                             if cutlass.const_expr(cfg.use_split_kv):
                                 if active_splits > Int32(1):
@@ -841,7 +835,7 @@ def qsa_nvfp4_prims_kernel(
                                     )
                                     if valid_out_row:
                                         for sec in cutlass.range_constexpr(8):
-                                            _st_global_v8_b32_cs(
+                                            st_global_v8_b32_cs(
                                                 dst_base64 + Int64(sec * 32),
                                                 packed_o[sec * 8 + 0],
                                                 packed_o[sec * 8 + 1],
@@ -879,7 +873,7 @@ def qsa_nvfp4_prims_kernel(
                                     )
                                     if valid_out_row:
                                         for sec in cutlass.range_constexpr(8):
-                                            _st_global_v8_b32_cs(
+                                            st_global_v8_b32_cs(
                                                 dst_base64 + Int64(sec * 32),
                                                 packed_o[sec * 8 + 0],
                                                 packed_o[sec * 8 + 1],
@@ -904,7 +898,7 @@ def qsa_nvfp4_prims_kernel(
                                 )
                                 if valid_out_row:
                                     for sec in cutlass.range_constexpr(8):
-                                        _st_global_v8_b32_cs(
+                                        st_global_v8_b32_cs(
                                             dst_base64 + Int64(sec * 32),
                                             packed_o[sec * 8 + 0],
                                             packed_o[sec * 8 + 1],
@@ -929,13 +923,13 @@ def qsa_nvfp4_prims_kernel(
                                     split_kv_counter_ptr.toint()
                                     + logical_kv_idx * Int64(4)
                                 )
-                                prev = _fence_and_atomic_add_s32(cnt_addr64)
+                                prev = fence_and_atomic_add_s32(cnt_addr64)
                                 is_last = prev == (active_splits - Int32(1))
                                 work_ring[Int32(0)] = cutlass.select_(
                                     is_last, Int32(1), Int32(0)
                                 )
                                 if is_last:
-                                    _st_global_relaxed_s32(cnt_addr64, Int32(0))
+                                    st_global_relaxed_s32(cnt_addr64, Int32(0))
                 elif cutlass.const_expr(
                     cfg.tile_q == 64 and (cfg.group_size * cfg.heads_q_per_kv) <= 32
                 ):
@@ -944,36 +938,36 @@ def qsa_nvfp4_prims_kernel(
                         for local_t in cutlass.range(n_tiles, unroll=1):
                             s_slot = local_t & Int32(1)
                             if s_slot == Int32(0):
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 0).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                                     s_phase0,
                                 )
                                 s_phase0 = s_phase0 ^ Int32(1)
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 0).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 0).data_ptr()
                                 )
                             else:
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 1).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 1).data_ptr(),
                                     s_phase1,
                                 )
                                 s_phase1 = s_phase1 ^ Int32(1)
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 1).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 1).data_ptr()
                                 )
                         pv_global_idx = pv_global_idx + n_tiles
                         g_last = pv_global_idx - Int32(1)
                         last_slot = g_last & Int32(1)
                         last_phase = (g_last >> Int32(1)) & Int32(1)
                         if last_slot == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(), last_phase
                             )
                         else:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                             )
-                        prims.mbarrier_arrive(mbar_arr.subview(_MB_O_EMPTY).data_ptr())
+                        prims.mbarrier_arrive(mbar_arr.subview(MB_O_EMPTY).data_ptr())
                     else:
                         num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
                         causal_end = cur_seq_kv - cur_q_len + q_tok_in_grp + Int32(1)
@@ -981,12 +975,12 @@ def qsa_nvfp4_prims_kernel(
                         causal_tail_blk_tok = causal_end - causal_tail_toks
                         unmasked_end_limit = cur_seq_kv - cur_q_len
 
-                        m_log2 = Float32(_NEG_INF_SCORE)
+                        m_log2 = Float32(NEG_INF_SCORE)
                         acc_sum = Float32(0.0)
                         has_valid_mass = cutlass.Boolean(False)
                         g_row_base = pv_global_idx
 
-                        next_keep = _load_membership_keep_word(
+                        next_keep = load_membership_keep_word(
                             cur_route,
                             tile_begin,
                             q_tok_in_grp,
@@ -999,24 +993,24 @@ def qsa_nvfp4_prims_kernel(
                         for local_t in cutlass.range(n_tiles, unroll=1):
                             t_abs = tile_begin + local_t
                             s_slot = local_t & Int32(1)
-                            s_tmem_col = Int32(_TMEM_S0_COL)
+                            s_tmem_col = Int32(TMEM_S0_COL)
                             if s_slot == Int32(0):
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 0).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                                     s_phase0,
                                 )
                                 s_phase0 = s_phase0 ^ Int32(1)
-                                s_tmem_col = Int32(_TMEM_S0_COL)
+                                s_tmem_col = Int32(TMEM_S0_COL)
                             else:
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_S_FULL + 1).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_S_FULL + 1).data_ptr(),
                                     s_phase1,
                                 )
                                 s_phase1 = s_phase1 ^ Int32(1)
-                                s_tmem_col = Int32(_TMEM_S1_COL)
+                                s_tmem_col = Int32(TMEM_S1_COL)
                             keep_word = next_keep
                             if local_t + Int32(1) < n_tiles:
-                                next_keep = _load_membership_keep_word(
+                                next_keep = load_membership_keep_word(
                                     cur_route,
                                     t_abs + Int32(1),
                                     q_tok_in_grp,
@@ -1030,10 +1024,10 @@ def qsa_nvfp4_prims_kernel(
                             s_vals = cutlass.Array(
                                 Float32, 64, space=cutlass.AddressSpace.rmem
                             )
-                            c0 = _tmem_ld(
+                            c0 = tmem_ld(
                                 s_base, num=32, tile_q=cfg.tile_q, q64_offset=64
                             )
-                            c1 = _tmem_ld(
+                            c1 = tmem_ld(
                                 s_base + Int32(32),
                                 num=32,
                                 tile_q=cfg.tile_q,
@@ -1047,11 +1041,11 @@ def qsa_nvfp4_prims_kernel(
                             tile_unmasked = (
                                 tile_off_k + Int32(128)
                             ) <= unmasked_end_limit
-                            t_max = Float32(_NEG_INF_SCORE)
+                            t_max = Float32(NEG_INF_SCORE)
                             if tile_unmasked:
                                 for g16 in cutlass.range_constexpr(4):
                                     b0 = g16 * 16
-                                    mf = _mask_fmax16(
+                                    mf = mask_fmax16(
                                         s_vals[b0 + 0],
                                         s_vals[b0 + 1],
                                         s_vals[b0 + 2],
@@ -1096,10 +1090,10 @@ def qsa_nvfp4_prims_kernel(
                                         s_vals[blk * 4 + tk] = cutlass.select_(
                                             ok,
                                             s_vals[blk * 4 + tk],
-                                            Float32(_NEG_INF_SCORE),
+                                            Float32(NEG_INF_SCORE),
                                         )
                                 for g8 in cutlass.range_constexpr(8):
-                                    m8 = _fmax8(
+                                    m8 = fmax8(
                                         s_vals[g8 * 8 + 0],
                                         s_vals[g8 * 8 + 1],
                                         s_vals[g8 * 8 + 2],
@@ -1125,7 +1119,7 @@ def qsa_nvfp4_prims_kernel(
                                     m_log2 = t_max_log2
                                     has_valid_mass = cutlass.Boolean(True)
                                 elif t_max_log2 > m_log2 + Float32(
-                                    _LAZY_REBASE_MARGIN_LOG2
+                                    LAZY_REBASE_MARGIN_LOG2
                                 ):
                                     alpha = cute.math.exp2(
                                         m_log2 - t_max_log2, fastmath=True
@@ -1141,18 +1135,16 @@ def qsa_nvfp4_prims_kernel(
                                 prev_slot = g_prev & Int32(1)
                                 prev_phase = (g_prev >> Int32(1)) & Int32(1)
                                 if prev_slot == Int32(0):
-                                    _mbar_wait(
-                                        mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(),
+                                    mbar_wait(
+                                        mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
                                         prev_phase,
                                     )
                                 else:
-                                    _mbar_wait(
-                                        mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(),
+                                    mbar_wait(
+                                        mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                         prev_phase,
                                     )
-                                _scale_tmem_o_inline(
-                                    tmem_base, alpha, tile_q=cfg.tile_q
-                                )
+                                scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
                             neg_m = Float32(0.0) - m_log2
                             if not has_valid_mass:
                                 neg_m = Float32(0.0)
@@ -1165,7 +1157,7 @@ def qsa_nvfp4_prims_kernel(
                             )
                             for b32 in cutlass.range_constexpr(2):
                                 base0 = b32 * 32
-                                r0 = _exp2_pack16_bf16(
+                                r0 = exp2_pack16_bf16(
                                     s_vals[base0 + 0],
                                     s_vals[base0 + 1],
                                     s_vals[base0 + 2],
@@ -1193,7 +1185,7 @@ def qsa_nvfp4_prims_kernel(
                                     p_buf[k] = r0[k]
                                 a0, a1, a2, a3 = r0[8], r0[9], r0[10], r0[11]
                                 base1 = b32 * 32 + 16
-                                r1 = _exp2_pack16_bf16(
+                                r1 = exp2_pack16_bf16(
                                     s_vals[base1 + 0],
                                     s_vals[base1 + 1],
                                     s_vals[base1 + 2],
@@ -1220,7 +1212,7 @@ def qsa_nvfp4_prims_kernel(
                                 for k in cutlass.range_constexpr(8):
                                     p_buf[8 + k] = r1[k]
                                 a0, a1, a2, a3 = r1[8], r1[9], r1[10], r1[11]
-                                _tmem_st_i32(
+                                tmem_st_i32(
                                     s_base + Int32(b32 * 16),
                                     p_buf.data_ptr().load(count=16, alignment=4),
                                     tile_q=cfg.tile_q,
@@ -1230,23 +1222,23 @@ def qsa_nvfp4_prims_kernel(
                             cute.arch.fence_view_async_tmem_store()
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 0).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 0).data_ptr()
                                 )
                             else:
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 1).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 1).data_ptr()
                                 )
                         pv_global_idx = g_row_base + n_tiles
                         g_last = pv_global_idx - Int32(1)
                         last_slot = g_last & Int32(1)
                         last_phase = (g_last >> Int32(1)) & Int32(1)
                         if last_slot == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(), last_phase
                             )
                         else:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(), last_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                             )
                         acc_sum = acc_sum + Float32(
                             prims.shfl_sync(
@@ -1273,14 +1265,14 @@ def qsa_nvfp4_prims_kernel(
                                 Int32, 64, space=cutlass.AddressSpace.rmem
                             )
                             for blk in cutlass.range_constexpr(8):
-                                o_vals = _tmem_ld(
-                                    tmem_base + Int32(_TMEM_O_COL + blk * 16),
+                                o_vals = tmem_ld(
+                                    tmem_base + Int32(TMEM_O_COL + blk * 16),
                                     num=16,
                                     tile_q=cfg.tile_q,
                                     q64_offset=128,
                                 )
                                 prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
-                                p_lo = _scale_pack16_o_bf16(
+                                p_lo = scale_pack16_o_bf16(
                                     o_vals[0],
                                     o_vals[1],
                                     o_vals[2],
@@ -1302,7 +1294,7 @@ def qsa_nvfp4_prims_kernel(
                                 for k in cutlass.range_constexpr(8):
                                     packed_o[blk * 8 + k] = p_lo[k]
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_O_EMPTY).data_ptr()
+                                mbar_arr.subview(MB_O_EMPTY).data_ptr()
                             )
                             phys_row = (
                                 (cur_q_off + q_tok_in_grp)
@@ -1317,7 +1309,7 @@ def qsa_nvfp4_prims_kernel(
                             )
                             if valid_out_row:
                                 for sec in cutlass.range_constexpr(8):
-                                    _st_global_v8_b32_cs(
+                                    st_global_v8_b32_cs(
                                         dst_base64 + Int64(sec * 32),
                                         packed_o[sec * 8 + 0],
                                         packed_o[sec * 8 + 1],
@@ -1335,13 +1327,13 @@ def qsa_nvfp4_prims_kernel(
                     causal_tail_blk_tok = causal_end - causal_tail_toks
                     unmasked_end_limit = cur_seq_kv - cur_q_len
 
-                    m_log2 = Float32(_NEG_INF_SCORE)
+                    m_log2 = Float32(NEG_INF_SCORE)
                     acc_sum = Float32(0.0)
                     has_valid_mass = cutlass.Boolean(False)
                     g_row_base = pv_global_idx
 
                     # Preload tile 0's membership word before waiting on S0
-                    next_keep = _load_membership_keep_word(
+                    next_keep = load_membership_keep_word(
                         cur_route,
                         tile_begin,
                         q_tok_in_grp,
@@ -1355,23 +1347,23 @@ def qsa_nvfp4_prims_kernel(
                     for local_t in cutlass.range(n_tiles, unroll=1):
                         t_abs = tile_begin + local_t
                         s_slot = local_t & Int32(1)
-                        s_tmem_col = Int32(_TMEM_S0_COL)
+                        s_tmem_col = Int32(TMEM_S0_COL)
                         if s_slot == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_S_FULL + 0).data_ptr(), s_phase0
+                            mbar_wait(
+                                mbar_arr.subview(MB_S_FULL + 0).data_ptr(), s_phase0
                             )
                             s_phase0 = s_phase0 ^ Int32(1)
-                            s_tmem_col = Int32(_TMEM_S0_COL)
+                            s_tmem_col = Int32(TMEM_S0_COL)
                         else:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_S_FULL + 1).data_ptr(), s_phase1
+                            mbar_wait(
+                                mbar_arr.subview(MB_S_FULL + 1).data_ptr(), s_phase1
                             )
                             s_phase1 = s_phase1 ^ Int32(1)
-                            s_tmem_col = Int32(_TMEM_S1_COL)
+                            s_tmem_col = Int32(TMEM_S1_COL)
 
                         keep_word = next_keep
                         if local_t + Int32(1) < n_tiles:
-                            next_keep = _load_membership_keep_word(
+                            next_keep = load_membership_keep_word(
                                 cur_route,
                                 t_abs + Int32(1),
                                 q_tok_in_grp,
@@ -1391,7 +1383,7 @@ def qsa_nvfp4_prims_kernel(
                         loaded_chunks = []
                         for ci in cutlass.range_constexpr(num_s_regs // 32):
                             loaded_chunks.append(
-                                _tmem_ld(
+                                tmem_ld(
                                     s_base + Int32(ci * 32),
                                     num=32,
                                     tile_q=cfg.tile_q,
@@ -1405,12 +1397,12 @@ def qsa_nvfp4_prims_kernel(
 
                         tile_off_k = t_abs * Int32(128)
                         tile_unmasked = (tile_off_k + Int32(128)) <= unmasked_end_limit
-                        t_max = Float32(_NEG_INF_SCORE)
+                        t_max = Float32(NEG_INF_SCORE)
 
                         if tile_unmasked:
                             for g16 in cutlass.range_constexpr(num_s_regs // 16):
                                 b0 = g16 * 16
-                                mf = _mask_fmax16(
+                                mf = mask_fmax16(
                                     s_vals[b0 + 0],
                                     s_vals[b0 + 1],
                                     s_vals[b0 + 2],
@@ -1455,10 +1447,10 @@ def qsa_nvfp4_prims_kernel(
                                     s_vals[blk * 4 + tk] = cutlass.select_(
                                         ok,
                                         s_vals[blk * 4 + tk],
-                                        Float32(_NEG_INF_SCORE),
+                                        Float32(NEG_INF_SCORE),
                                     )
                             for g8 in cutlass.range_constexpr(num_s_regs // 8):
-                                m8 = _fmax8(
+                                m8 = fmax8(
                                     s_vals[g8 * 8 + 0],
                                     s_vals[g8 * 8 + 1],
                                     s_vals[g8 * 8 + 2],
@@ -1491,9 +1483,7 @@ def qsa_nvfp4_prims_kernel(
                             if not has_valid_mass:
                                 m_log2 = t_max_log2
                                 has_valid_mass = cutlass.Boolean(True)
-                            elif t_max_log2 > m_log2 + Float32(
-                                _LAZY_REBASE_MARGIN_LOG2
-                            ):
+                            elif t_max_log2 > m_log2 + Float32(LAZY_REBASE_MARGIN_LOG2):
                                 alpha = cute.math.exp2(
                                     m_log2 - t_max_log2, fastmath=True
                                 )
@@ -1511,16 +1501,16 @@ def qsa_nvfp4_prims_kernel(
                             prev_slot = g_prev & Int32(1)
                             prev_phase = (g_prev >> Int32(1)) & Int32(1)
                             if prev_slot == Int32(0):
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
                                     prev_phase,
                                 )
                             else:
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                     prev_phase,
                                 )
-                            _scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
+                            scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
 
                         # Fused Softmax exp2 + BF16x2 pack + in-place TMEM P store
                         neg_m = Float32(0.0) - m_log2
@@ -1535,7 +1525,7 @@ def qsa_nvfp4_prims_kernel(
                         )
                         for b32 in cutlass.range_constexpr(num_s_regs // 32):
                             base0 = b32 * 32
-                            r0 = _exp2_pack16_bf16(
+                            r0 = exp2_pack16_bf16(
                                 s_vals[base0 + 0],
                                 s_vals[base0 + 1],
                                 s_vals[base0 + 2],
@@ -1564,7 +1554,7 @@ def qsa_nvfp4_prims_kernel(
                             a0, a1, a2, a3 = r0[8], r0[9], r0[10], r0[11]
 
                             base1 = b32 * 32 + 16
-                            r1 = _exp2_pack16_bf16(
+                            r1 = exp2_pack16_bf16(
                                 s_vals[base1 + 0],
                                 s_vals[base1 + 1],
                                 s_vals[base1 + 2],
@@ -1592,7 +1582,7 @@ def qsa_nvfp4_prims_kernel(
                                 p_buf[8 + k] = r1[k]
                             a0, a1, a2, a3 = r1[8], r1[9], r1[10], r1[11]
 
-                            _tmem_st_i32(
+                            tmem_st_i32(
                                 s_base + Int32(b32 * 16),
                                 p_buf.data_ptr().load(count=16, alignment=4),
                                 tile_q=cfg.tile_q,
@@ -1604,11 +1594,11 @@ def qsa_nvfp4_prims_kernel(
                                 cute.arch.fence_view_async_tmem_store()
                                 if s_slot == Int32(0):
                                     prims.mbarrier_arrive(
-                                        mbar_arr.subview(_MB_P_FULL + 0).data_ptr()
+                                        mbar_arr.subview(MB_P_FULL + 0).data_ptr()
                                     )
                                 else:
                                     prims.mbarrier_arrive(
-                                        mbar_arr.subview(_MB_P_FULL + 1).data_ptr()
+                                        mbar_arr.subview(MB_P_FULL + 1).data_ptr()
                                     )
 
                         acc_sum = acc_sum + (a0 + a1) + (a2 + a3)
@@ -1616,20 +1606,20 @@ def qsa_nvfp4_prims_kernel(
                         if cutlass.const_expr(cfg.tile_q == 128):
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_HI + 0).data_ptr()
+                                    mbar_arr.subview(MB_P_HI + 0).data_ptr()
                                 )
                             else:
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_HI + 1).data_ptr()
+                                    mbar_arr.subview(MB_P_HI + 1).data_ptr()
                                 )
                         else:
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 0).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 0).data_ptr()
                                 )
                             else:
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_P_FULL + 1).data_ptr()
+                                    mbar_arr.subview(MB_P_FULL + 1).data_ptr()
                                 )
 
                     # --- Epilogue: Wait final PV, drain TMEM O -> Regs, release TMEM O EARLY, store! ---
@@ -1638,12 +1628,12 @@ def qsa_nvfp4_prims_kernel(
                     last_slot = g_last & Int32(1)
                     last_phase = (g_last >> Int32(1)) & Int32(1)
                     if last_slot == Int32(0):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(), last_phase
+                        mbar_wait(
+                            mbar_arr.subview(MB_PV_DONE + 0).data_ptr(), last_phase
                         )
                     else:
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(), last_phase
+                        mbar_wait(
+                            mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                         )
 
                     if cutlass.const_expr(cfg.tile_q == 64):
@@ -1681,14 +1671,14 @@ def qsa_nvfp4_prims_kernel(
                             Int32, o_cols // 2, space=cutlass.AddressSpace.rmem
                         )
                         for blk in cutlass.range_constexpr(o_cols // 16):
-                            o_vals = _tmem_ld(
-                                tmem_base + Int32(_TMEM_O_COL + blk * 16),
+                            o_vals = tmem_ld(
+                                tmem_base + Int32(TMEM_O_COL + blk * 16),
                                 num=16,
                                 tile_q=cfg.tile_q,
                                 q64_offset=128,
                             )
                             prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
-                            p_lo = _scale_pack16_o_bf16(
+                            p_lo = scale_pack16_o_bf16(
                                 o_vals[0],
                                 o_vals[1],
                                 o_vals[2],
@@ -1710,7 +1700,7 @@ def qsa_nvfp4_prims_kernel(
                             for k in cutlass.range_constexpr(8):
                                 packed_o[blk * 8 + k] = p_lo[k]
 
-                        prims.mbarrier_arrive(mbar_arr.subview(_MB_O_EMPTY).data_ptr())
+                        prims.mbarrier_arrive(mbar_arr.subview(MB_O_EMPTY).data_ptr())
 
                         if cutlass.const_expr(cfg.use_split_kv):
                             if active_splits > Int32(1):
@@ -1738,7 +1728,7 @@ def qsa_nvfp4_prims_kernel(
                                 )
                                 if valid_out_row:
                                     for sec in cutlass.range_constexpr(o_cols // 16):
-                                        _st_global_v8_b32_cs(
+                                        st_global_v8_b32_cs(
                                             dst_base64 + Int64(sec * 32),
                                             packed_o[sec * 8 + 0],
                                             packed_o[sec * 8 + 1],
@@ -1769,9 +1759,9 @@ def qsa_nvfp4_prims_kernel(
                                             split_kv_counter_ptr.toint()
                                             + logical_kv_idx * Int64(4)
                                         )
-                                        _prev = _fence_and_atomic_add_s32(cnt_addr64)
+                                        _ = fence_and_atomic_add_s32(cnt_addr64)
                                         while (
-                                            _ld_global_acquire_s32(cnt_addr64)
+                                            ld_global_acquire_s32(cnt_addr64)
                                             < active_splits
                                         ):
                                             pass
@@ -1783,13 +1773,13 @@ def qsa_nvfp4_prims_kernel(
                                             split_kv_counter_ptr.toint()
                                             + logical_kv_idx * Int64(4)
                                         )
-                                        prev = _fence_and_atomic_add_s32(cnt_addr64)
+                                        prev = fence_and_atomic_add_s32(cnt_addr64)
                                         is_last = prev == (active_splits - Int32(1))
                                         work_ring[Int32(0)] = cutlass.select_(
                                             is_last, Int32(1), Int32(0)
                                         )
                                         if is_last:
-                                            _st_global_relaxed_s32(cnt_addr64, Int32(0))
+                                            st_global_relaxed_s32(cnt_addr64, Int32(0))
                             else:
                                 phys_row = (
                                     (cur_q_off + q_tok_in_grp)
@@ -1804,7 +1794,7 @@ def qsa_nvfp4_prims_kernel(
                                 )
                                 if valid_out_row:
                                     for sec in cutlass.range_constexpr(o_cols // 16):
-                                        _st_global_v8_b32_cs(
+                                        st_global_v8_b32_cs(
                                             dst_base64 + Int64(sec * 32),
                                             packed_o[sec * 8 + 0],
                                             packed_o[sec * 8 + 1],
@@ -1832,7 +1822,7 @@ def qsa_nvfp4_prims_kernel(
                                 )
                                 if valid_out_row:
                                     for sec in cutlass.range_constexpr(o_cols // 16):
-                                        _st_global_v8_b32_cs(
+                                        st_global_v8_b32_cs(
                                             dst_p64 + Int64(sec * 32),
                                             packed_o[sec * 8 + 0],
                                             packed_o[sec * 8 + 1],
@@ -1856,13 +1846,13 @@ def qsa_nvfp4_prims_kernel(
                                     cnt64 = split_kv_counter_ptr.toint() + Int64(
                                         cur_tail_slot
                                     ) * Int64(4)
-                                    prev = _fence_and_atomic_add_s32(cnt64)
+                                    prev = fence_and_atomic_add_s32(cnt64)
                                     is_second = prev == Int32(1)
                                     epi_flag[Int32(0)] = cutlass.select_(
                                         is_second, Int32(1), Int32(0)
                                     )
                                     if is_second:
-                                        _st_global_relaxed_s32(cnt64, Int32(0))
+                                        st_global_relaxed_s32(cnt64, Int32(0))
                                 prims.barrier_cta_sync(2, thread_count=128)
                                 if Int32(epi_flag[Int32(0)]) != Int32(0):
                                     if valid_out_row:
@@ -1920,19 +1910,19 @@ def qsa_nvfp4_prims_kernel(
                                         for sec in cutlass.range_constexpr(
                                             o_cols // 16
                                         ):
-                                            m0, m1, m2, m3 = _ld_global_v4_b32(
+                                            m0, m1, m2, m3 = ld_global_v4_b32(
                                                 dst_p64 + Int64(sec * 32)
                                             )
-                                            m4, m5, m6, m7 = _ld_global_v4_b32(
+                                            m4, m5, m6, m7 = ld_global_v4_b32(
                                                 dst_p64 + Int64(sec * 32 + 16)
                                             )
-                                            q0, q1, q2, q3 = _ld_global_v4_b32(
+                                            q0, q1, q2, q3 = ld_global_v4_b32(
                                                 peer_base64 + Int64(sec * 32)
                                             )
-                                            q4, q5, q6, q7 = _ld_global_v4_b32(
+                                            q4, q5, q6, q7 = ld_global_v4_b32(
                                                 peer_base64 + Int64(sec * 32 + 16)
                                             )
-                                            r0, r1, r2, r3 = _blend4_bf16x2(
+                                            r0, r1, r2, r3 = blend4_bf16x2(
                                                 m0,
                                                 m1,
                                                 m2,
@@ -1944,7 +1934,7 @@ def qsa_nvfp4_prims_kernel(
                                                 w_me,
                                                 w_peer,
                                             )
-                                            r4, r5, r6, r7 = _blend4_bf16x2(
+                                            r4, r5, r6, r7 = blend4_bf16x2(
                                                 m4,
                                                 m5,
                                                 m6,
@@ -1956,7 +1946,7 @@ def qsa_nvfp4_prims_kernel(
                                                 w_me,
                                                 w_peer,
                                             )
-                                            _st_global_v8_b32_cs(
+                                            st_global_v8_b32_cs(
                                                 dst_base64 + Int64(sec * 32),
                                                 r0,
                                                 r1,
@@ -1981,7 +1971,7 @@ def qsa_nvfp4_prims_kernel(
                                 )
                                 if valid_out_row:
                                     for sec in cutlass.range_constexpr(o_cols // 16):
-                                        _st_global_v8_b32_cs(
+                                        st_global_v8_b32_cs(
                                             dst_base64 + Int64(sec * 32),
                                             packed_o[sec * 8 + 0],
                                             packed_o[sec * 8 + 1],
@@ -2006,7 +1996,7 @@ def qsa_nvfp4_prims_kernel(
                             )
                             if valid_out_row:
                                 for sec in cutlass.range_constexpr(o_cols // 16):
-                                    _st_global_v8_b32_cs(
+                                    st_global_v8_b32_cs(
                                         dst_base64 + Int64(sec * 32),
                                         packed_o[sec * 8 + 0],
                                         packed_o[sec * 8 + 1],
@@ -2019,8 +2009,8 @@ def qsa_nvfp4_prims_kernel(
                                     )
 
             if cutlass.const_expr(cfg.use_persistent):
-                _mbar_wait(mbar_arr.subview(_MB_WORK_FULL + w_slot).data_ptr(), w_phase)
-                wb = w_slot * Int32(_WORK_STRIDE_I32)
+                mbar_wait(mbar_arr.subview(MB_WORK_FULL + w_slot).data_ptr(), w_phase)
+                wb = w_slot * Int32(WORK_STRIDE_I32)
                 cur_route = cute.arch.make_warp_uniform(Int32(work_ring[wb + Int32(0)]))
                 cur_hk = cute.arch.make_warp_uniform(Int32(work_ring[wb + Int32(1)]))
                 cur_seq_kv = cute.arch.make_warp_uniform(
@@ -2041,7 +2031,7 @@ def qsa_nvfp4_prims_kernel(
                 cute.arch.sync_warp()
                 if prims.elect_sync():
                     prims.mbarrier_arrive(
-                        mbar_arr.subview(_MB_WORK_EMPTY + w_slot).data_ptr()
+                        mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr()
                     )
                 w_slot = w_slot ^ Int32(1)
                 if w_slot == Int32(0):
@@ -2063,14 +2053,14 @@ def qsa_nvfp4_prims_kernel(
                 r_swz = row_idx & Int32(7)
                 c_base = o_col_base >> Int32(3)
                 for blk in cutlass.range_constexpr(o_cols // 16):
-                    o_vals = _tmem_ld(
-                        tmem_base + Int32(_TMEM_O_COL + blk * 16),
+                    o_vals = tmem_ld(
+                        tmem_base + Int32(TMEM_O_COL + blk * 16),
                         num=16,
                         tile_q=cfg.tile_q,
                         q64_offset=128,
                     )
                     prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
-                    p_lo = _scale_pack16_o_bf16(
+                    p_lo = scale_pack16_o_bf16(
                         o_vals[0],
                         o_vals[1],
                         o_vals[2],
@@ -2089,14 +2079,14 @@ def qsa_nvfp4_prims_kernel(
                         o_vals[15],
                         epilogue_norm_scale,
                     )
-                    _st_shared_v4_b32(
+                    st_shared_v4_b32(
                         row_smem + (((c_base + Int32(blk * 2)) ^ r_swz) << Int32(4)),
                         p_lo[0],
                         p_lo[1],
                         p_lo[2],
                         p_lo[3],
                     )
-                    _st_shared_v4_b32(
+                    st_shared_v4_b32(
                         row_smem
                         + (((c_base + Int32(blk * 2 + 1)) ^ r_swz) << Int32(4)),
                         p_lo[4],
@@ -2105,23 +2095,23 @@ def qsa_nvfp4_prims_kernel(
                         p_lo[7],
                     )
                 if o_col_base == Int32(0):
-                    _st_shared_f32(dsmem_lse_base + (row_idx << Int32(2)), epilogue_lse)
+                    st_shared_f32(dsmem_lse_base + (row_idx << Int32(2)), epilogue_lse)
             else:
                 if o_col_base == Int32(0):
-                    _st_shared_f32(
+                    st_shared_f32(
                         dsmem_lse_base + (row_idx << Int32(2)), Float32(-Float32.inf)
                     )
             prims.barrier_cta_sync(2, thread_count=128)
             if warp_idx == Int32(0):
                 prims.tcgen05_dealloc(
                     prims.make_tmem_ptr(tmem_base, cutlass.Int8),
-                    _TMEM_TOTAL_COLS,
+                    TMEM_TOTAL_COLS,
                     group=prims.CTAGroup.CTA_1,
                 )
             prims.barrier_cta_sync(1, thread_count=512)
             prims.barrier_cluster_arrive()
             prims.barrier_cluster_wait()
-            _cluster_dsmem_split_reduce_16w(
+            cluster_dsmem_split_reduce_16w(
                 warp_idx,
                 lane,
                 init_split_idx,
@@ -2140,7 +2130,7 @@ def qsa_nvfp4_prims_kernel(
             if warp_idx == Int32(0):
                 prims.tcgen05_dealloc(
                     prims.make_tmem_ptr(tmem_base, cutlass.Int8),
-                    _TMEM_TOTAL_COLS,
+                    TMEM_TOTAL_COLS,
                     group=prims.CTAGroup.CTA_1,
                 )
             if cutlass.const_expr(cfg.use_fused_split_reduce):
@@ -2153,7 +2143,7 @@ def qsa_nvfp4_prims_kernel(
                         sb0 = (
                             Int64(cur_route) * Int64(cfg.num_kv_heads) + Int64(cur_hk)
                         ) * Int64(cfg.splits_kv)
-                    _fused_split_kv_reduce_16w(
+                    fused_split_kv_reduce_16w(
                         warp_idx,
                         lane,
                         cur_route,
@@ -2179,10 +2169,10 @@ def qsa_nvfp4_prims_kernel(
                             e_a = split_kv_counter_ptr.toint() + (
                                 Int64(64) + lkv
                             ) * Int64(4)
-                            p2 = _atomic_add_relaxed_s32(e_a)
+                            p2 = atomic_add_relaxed_s32(e_a)
                             if p2 == (active_splits - Int32(1)):
-                                _st_global_relaxed_s32(c_a, Int32(0))
-                                _st_global_relaxed_s32(e_a, Int32(0))
+                                st_global_relaxed_s32(c_a, Int32(0))
+                                st_global_relaxed_s32(e_a, Int32(0))
             elif cutlass.const_expr(cfg.use_pdl and cfg.use_split_kv):
                 prims.barrier_cta_sync(2, thread_count=128)
                 prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
@@ -2200,10 +2190,10 @@ def qsa_nvfp4_prims_kernel(
             init_seq_kv,
             init_q_off,
             init_q_len,
-            _init_q1_row,
-            _init_q1_req,
-            _init_q1_vis,
-        ) = _resolve_init_work(
+            init_q1_row_unused,
+            init_q1_req_unused,
+            init_q1_vis_unused,
+        ) = resolve_init_work(
             init_work,
             g_seqlens_kv,
             g_cu_seqlens_q,
@@ -2233,8 +2223,8 @@ def qsa_nvfp4_prims_kernel(
 
         cur_seq_kv = init_seq_kv
         cur_q_len = init_q_len
-        cur_tail_slot = _init_q1_req
-        cur_split_id = _init_q1_vis
+        cur_tail_slot = init_q1_req_unused
+        cur_split_id = init_q1_vis_unused
         cur_valid = cutlass.Boolean(True)
 
         raw_base_addr = smem_base_addr + Int32(cfg.smem_raw_offset)
@@ -2298,20 +2288,20 @@ def qsa_nvfp4_prims_kernel(
             if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                 # Order matches Loader & MMA: K(0), [K(t+1), V(t)] for t=0..n_tiles-2, V(n_tiles-1)
                 if cutlass.const_expr(cfg.interleaved_kv):
-                    # Rows layout is identical for K and V -> 1 unified 0-way LDS.128 scale loop!
+                    # Rows layout is identical for K and V -> 1 unified 0-way 16-byte ld.shared scale loop!
                     total_raw_tiles = n_tiles + n_tiles
-                    for _rt in cutlass.range(total_raw_tiles, unroll=1):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr(),
+                    for _ in cutlass.range(total_raw_tiles, unroll=1):
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr(),
                             raw_phase,
                         )
                         if cutlass.const_expr(cfg.is_nhd_kv and not cfg.interleaved_kv):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_SF_FULL + raw_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_SF_FULL + raw_slot).data_ptr(),
                                 raw_phase,
                             )
                         r_addr = raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes)
-                        xf_slot, xf_empty_phase = _transform_rows_tile_both_halves(
+                        xf_slot, xf_empty_phase = transform_rows_tile_both_halves(
                             r_addr,
                             xf_base_addr,
                             xf_slot,
@@ -2328,21 +2318,21 @@ def qsa_nvfp4_prims_kernel(
                             raw_phase = raw_phase ^ Int32(1)
                 else:
                     # Head: K(0)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr(), raw_phase
+                    mbar_wait(
+                        mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr(), raw_phase
                     )
                     if cutlass.const_expr(cfg.is_nhd_kv and not cfg.interleaved_kv):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_SF_FULL + raw_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_SF_FULL + raw_slot).data_ptr(),
                             raw_phase,
                         )
                     r_addr = raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes)
                     for d_half in cutlass.range_constexpr(2):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                             xf_empty_phase,
                         )
-                        _transform_half_tile(
+                        transform_half_tile(
                             r_addr,
                             xf_base_addr + xf_slot * Int32(cfg.xf_stage_bytes),
                             token,
@@ -2353,11 +2343,11 @@ def qsa_nvfp4_prims_kernel(
                         )
                         if cutlass.const_expr(d_half == 1):
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr()
+                                mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr()
                             )
                         cute.arch.fence_view_async_shared()
                         prims.mbarrier_arrive(
-                            mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr()
+                            mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr()
                         )
                         xf_slot = xf_slot + Int32(1)
                         if xf_slot == Int32(cfg.num_xf_stages):
@@ -2369,23 +2359,23 @@ def qsa_nvfp4_prims_kernel(
                         raw_phase = raw_phase ^ Int32(1)
 
                     # Loop: K(t+1), then V(t)
-                    for _t in cutlass.range(n_tiles - Int32(1), unroll=1):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr(),
+                    for _ in cutlass.range(n_tiles - Int32(1), unroll=1):
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr(),
                             raw_phase,
                         )
                         if cutlass.const_expr(cfg.is_nhd_kv and not cfg.interleaved_kv):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_SF_FULL + raw_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_SF_FULL + raw_slot).data_ptr(),
                                 raw_phase,
                             )
                         r_addr = raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes)
                         for d_half in cutlass.range_constexpr(2):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 xf_empty_phase,
                             )
-                            _transform_half_tile(
+                            transform_half_tile(
                                 r_addr,
                                 xf_base_addr + xf_slot * Int32(cfg.xf_stage_bytes),
                                 token,
@@ -2396,13 +2386,11 @@ def qsa_nvfp4_prims_kernel(
                             )
                             if cutlass.const_expr(d_half == 1):
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(
-                                        _MB_RAW_EMPTY + raw_slot
-                                    ).data_ptr()
+                                    mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr()
                                 )
                             cute.arch.fence_view_async_shared()
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr()
+                                mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr()
                             )
                             xf_slot = xf_slot + Int32(1)
                             if xf_slot == Int32(cfg.num_xf_stages):
@@ -2413,22 +2401,22 @@ def qsa_nvfp4_prims_kernel(
                             raw_slot = Int32(0)
                             raw_phase = raw_phase ^ Int32(1)
 
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr(),
                             raw_phase,
                         )
                         if cutlass.const_expr(cfg.is_nhd_kv and not cfg.interleaved_kv):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_SF_FULL + raw_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_SF_FULL + raw_slot).data_ptr(),
                                 raw_phase,
                             )
                         r_addr = raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes)
                         for d_half in cutlass.range_constexpr(2):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 xf_empty_phase,
                             )
-                            _transform_half_tile(
+                            transform_half_tile(
                                 r_addr,
                                 xf_base_addr + xf_slot * Int32(cfg.xf_stage_bytes),
                                 token,
@@ -2439,13 +2427,11 @@ def qsa_nvfp4_prims_kernel(
                             )
                             if cutlass.const_expr(d_half == 1):
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(
-                                        _MB_RAW_EMPTY + raw_slot
-                                    ).data_ptr()
+                                    mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr()
                                 )
                             cute.arch.fence_view_async_shared()
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr()
+                                mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr()
                             )
                             xf_slot = xf_slot + Int32(1)
                             if xf_slot == Int32(cfg.num_xf_stages):
@@ -2457,21 +2443,21 @@ def qsa_nvfp4_prims_kernel(
                             raw_phase = raw_phase ^ Int32(1)
 
                     # Tail: V(n_tiles - 1)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr(), raw_phase
+                    mbar_wait(
+                        mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr(), raw_phase
                     )
                     if cutlass.const_expr(cfg.is_nhd_kv and not cfg.interleaved_kv):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_SF_FULL + raw_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_SF_FULL + raw_slot).data_ptr(),
                             raw_phase,
                         )
                     r_addr = raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes)
                     for d_half in cutlass.range_constexpr(2):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                             xf_empty_phase,
                         )
-                        _transform_half_tile(
+                        transform_half_tile(
                             r_addr,
                             xf_base_addr + xf_slot * Int32(cfg.xf_stage_bytes),
                             token,
@@ -2482,11 +2468,11 @@ def qsa_nvfp4_prims_kernel(
                         )
                         if cutlass.const_expr(d_half == 1):
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr()
+                                mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr()
                             )
                         cute.arch.fence_view_async_shared()
                         prims.mbarrier_arrive(
-                            mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr()
+                            mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr()
                         )
                         xf_slot = xf_slot + Int32(1)
                         if xf_slot == Int32(cfg.num_xf_stages):
@@ -2498,8 +2484,8 @@ def qsa_nvfp4_prims_kernel(
                         raw_phase = raw_phase ^ Int32(1)
 
             if cutlass.const_expr(cfg.use_persistent):
-                _mbar_wait(mbar_arr.subview(_MB_WORK_FULL + w_slot).data_ptr(), w_phase)
-                wb = w_slot * Int32(_WORK_STRIDE_I32)
+                mbar_wait(mbar_arr.subview(MB_WORK_FULL + w_slot).data_ptr(), w_phase)
+                wb = w_slot * Int32(WORK_STRIDE_I32)
                 cur_seq_kv = cute.arch.make_warp_uniform(
                     Int32(work_ring[wb + Int32(2)])
                 )
@@ -2517,7 +2503,7 @@ def qsa_nvfp4_prims_kernel(
                 cute.arch.sync_warp()
                 if prims.elect_sync():
                     prims.mbarrier_arrive(
-                        mbar_arr.subview(_MB_WORK_EMPTY + w_slot).data_ptr()
+                        mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr()
                     )
                 w_slot = w_slot ^ Int32(1)
                 if w_slot == Int32(0):
@@ -2546,7 +2532,7 @@ def qsa_nvfp4_prims_kernel(
                 )
             dsmem_o_base = smem_base_addr + Int32(cfg.smem_xf_offset)
             dsmem_lse_base = dsmem_o_base + Int32(cfg.tile_q * 512)
-            _cluster_dsmem_split_reduce_16w(
+            cluster_dsmem_split_reduce_16w(
                 warp_idx,
                 lane,
                 init_split_idx,
@@ -2567,8 +2553,10 @@ def qsa_nvfp4_prims_kernel(
             prims.barrier_cta_sync(1, thread_count=512)
             if Int32(work_ring[Int32(0)]) != Int32(0):
                 if cutlass.const_expr(cfg.use_adaptive_wf):
-                    t_act = _init_q1_req
-                    sb12 = Int64(init_hk) * Int64(tail_unsplit_n) + Int64(_init_q1_vis)
+                    t_act = init_q1_req_unused
+                    sb12 = Int64(init_hk) * Int64(tail_unsplit_n) + Int64(
+                        init_q1_vis_unused
+                    )
                 else:
                     t_tot = (init_seq_kv + Int32(127)) >> Int32(7)
                     if cutlass.const_expr(cfg.splits_kv in (2, 4, 8, 16)):
@@ -2586,7 +2574,7 @@ def qsa_nvfp4_prims_kernel(
                     sb12 = (
                         Int64(init_route) * Int64(cfg.num_kv_heads) + Int64(init_hk)
                     ) * Int64(cfg.splits_kv)
-                _fused_split_kv_reduce_16w(
+                fused_split_kv_reduce_16w(
                     warp_idx,
                     lane,
                     init_route,
@@ -2623,7 +2611,7 @@ def qsa_nvfp4_prims_kernel(
             init_q1_row,
             init_q1_req,
             init_q1_vis,
-        ) = _resolve_init_work(
+        ) = resolve_init_work(
             init_work,
             g_seqlens_kv,
             g_cu_seqlens_q,
@@ -2756,8 +2744,8 @@ def qsa_nvfp4_prims_kernel(
 
                 if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                     # Wait Q tile
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_Q_FULL + q_slot).data_ptr(), q_full_phase
+                    mbar_wait(
+                        mbar_arr.subview(MB_Q_FULL + q_slot).data_ptr(), q_full_phase
                     )
                     q_desc_stage = q_desc_root.advance_start_address(
                         q_slot * Int32(cfg.q_stage_bytes)
@@ -2765,11 +2753,11 @@ def qsa_nvfp4_prims_kernel(
 
                     # --- HEAD: QK(0) -> S0 ---
                     s0_ptr = prims.make_tmem_ptr(
-                        tmem_base + Int32(_TMEM_S0_COL), Float32
+                        tmem_base + Int32(TMEM_S0_COL), Float32
                     )
                     # K_d0(0)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                         xf_full_phase,
                     )
                     k_desc = kv_desc_root.advance_start_address(
@@ -2792,7 +2780,7 @@ def qsa_nvfp4_prims_kernel(
                                 cutlass.Boolean(ki != 0),
                             )
                         prims.tcgen05_commit(
-                            mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                            mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                             group=prims.CTAGroup.CTA_1,
                         )
                     xf_slot = xf_slot + Int32(1)
@@ -2801,8 +2789,8 @@ def qsa_nvfp4_prims_kernel(
                         xf_full_phase = xf_full_phase ^ Int32(1)
 
                     # K_d1(0)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                         xf_full_phase,
                     )
                     k_desc = kv_desc_root.advance_start_address(
@@ -2825,16 +2813,16 @@ def qsa_nvfp4_prims_kernel(
                                 cutlass.Boolean(True),
                             )
                         prims.tcgen05_commit(
-                            mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                            mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                             group=prims.CTAGroup.CTA_1,
                         )
                         prims.tcgen05_commit(
-                            mbar_arr.subview(_MB_S_FULL + 0).data_ptr(),
+                            mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                             group=prims.CTAGroup.CTA_1,
                         )
                         if n_tiles == Int32(1):
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_Q_EMPTY + q_slot).data_ptr(),
+                                mbar_arr.subview(MB_Q_EMPTY + q_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                     xf_slot = xf_slot + Int32(1)
@@ -2843,27 +2831,25 @@ def qsa_nvfp4_prims_kernel(
                         xf_full_phase = xf_full_phase ^ Int32(1)
 
                     # --- LOOP: QK(t+1), then PV(t) for t = 0 .. n_tiles - 2 ---
-                    o0_ptr = prims.make_tmem_ptr(
-                        tmem_base + Int32(_TMEM_O_COL), Float32
-                    )
+                    o0_ptr = prims.make_tmem_ptr(tmem_base + Int32(TMEM_O_COL), Float32)
                     o1_ptr = prims.make_tmem_ptr(
-                        tmem_base + Int32(_TMEM_O_COL + 128), Float32
+                        tmem_base + Int32(TMEM_O_COL + 128), Float32
                     )
 
                     for t in cutlass.range(n_tiles - Int32(1), unroll=1):
                         next_s_slot = (t + Int32(1)) & Int32(1)
                         s_next_col = cutlass.select_(
                             next_s_slot == Int32(0),
-                            Int32(_TMEM_S0_COL),
-                            Int32(_TMEM_S1_COL),
+                            Int32(TMEM_S0_COL),
+                            Int32(TMEM_S1_COL),
                         )
                         s_next_ptr = prims.make_tmem_ptr(
                             tmem_base + s_next_col, Float32
                         )
 
                         # QK_d0(t+1)
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                             xf_full_phase,
                         )
                         k_desc = kv_desc_root.advance_start_address(
@@ -2888,7 +2874,7 @@ def qsa_nvfp4_prims_kernel(
                                     cutlass.Boolean(ki != 0),
                                 )
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                         xf_slot = xf_slot + Int32(1)
@@ -2897,8 +2883,8 @@ def qsa_nvfp4_prims_kernel(
                             xf_full_phase = xf_full_phase ^ Int32(1)
 
                         # QK_d1(t+1)
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                             xf_full_phase,
                         )
                         k_desc = kv_desc_root.advance_start_address(
@@ -2923,22 +2909,22 @@ def qsa_nvfp4_prims_kernel(
                                     cutlass.Boolean(True),
                                 )
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                             if next_s_slot == Int32(0):
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_S_FULL + 0).data_ptr(),
+                                    mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                             else:
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_S_FULL + 1).data_ptr(),
+                                    mbar_arr.subview(MB_S_FULL + 1).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                             if t + Int32(2) == n_tiles:
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_Q_EMPTY + q_slot).data_ptr(),
+                                    mbar_arr.subview(MB_Q_EMPTY + q_slot).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                         xf_slot = xf_slot + Int32(1)
@@ -2948,32 +2934,32 @@ def qsa_nvfp4_prims_kernel(
 
                         # PV(t): wait TMEM O empty before tile 0's PV; wait P(t) ready!
                         if t == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_O_EMPTY).data_ptr(), o_empty_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_O_EMPTY).data_ptr(), o_empty_phase
                             )
                             o_empty_phase = o_empty_phase ^ Int32(1)
                         cur_p_slot = t & Int32(1)
-                        p_tmem_col = Int32(_TMEM_S0_COL)
+                        p_tmem_col = Int32(TMEM_S0_COL)
                         cur_p_phase = Int32(0)
                         if cur_p_slot == Int32(0):
                             cur_p_phase = p_phase0
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_P_FULL + 0).data_ptr(), p_phase0
+                            mbar_wait(
+                                mbar_arr.subview(MB_P_FULL + 0).data_ptr(), p_phase0
                             )
                             p_phase0 = p_phase0 ^ Int32(1)
-                            p_tmem_col = Int32(_TMEM_S0_COL)
+                            p_tmem_col = Int32(TMEM_S0_COL)
                         else:
                             cur_p_phase = p_phase1
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_P_FULL + 1).data_ptr(), p_phase1
+                            mbar_wait(
+                                mbar_arr.subview(MB_P_FULL + 1).data_ptr(), p_phase1
                             )
                             p_phase1 = p_phase1 ^ Int32(1)
-                            p_tmem_col = Int32(_TMEM_S1_COL)
+                            p_tmem_col = Int32(TMEM_S1_COL)
                         accum_o = t != Int32(0)
 
                         # PV_d0(t) -> O[0..127]
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                             xf_full_phase,
                         )
                         v_desc = kv_desc_root.advance_start_address(
@@ -2995,13 +2981,13 @@ def qsa_nvfp4_prims_kernel(
                                         cutlass.Boolean(accum_o or (ki != 0)),
                                     )
                             if cur_p_slot == Int32(0):
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_P_HI + 0).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_P_HI + 0).data_ptr(),
                                     cur_p_phase,
                                 )
                             else:
-                                _mbar_wait(
-                                    mbar_arr.subview(_MB_P_HI + 1).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_P_HI + 1).data_ptr(),
                                     cur_p_phase,
                                 )
                             if prims.elect_sync():
@@ -3022,7 +3008,7 @@ def qsa_nvfp4_prims_kernel(
                                         cutlass.Boolean(True),
                                     )
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                    mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                         else:
@@ -3041,7 +3027,7 @@ def qsa_nvfp4_prims_kernel(
                                         cutlass.Boolean(accum_o or (ki != 0)),
                                     )
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                    mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                         xf_slot = xf_slot + Int32(1)
@@ -3050,8 +3036,8 @@ def qsa_nvfp4_prims_kernel(
                             xf_full_phase = xf_full_phase ^ Int32(1)
 
                         # PV_d1(t) -> O[128..255]
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                             xf_full_phase,
                         )
                         v_desc = kv_desc_root.advance_start_address(
@@ -3072,17 +3058,17 @@ def qsa_nvfp4_prims_kernel(
                                     cutlass.Boolean(accum_o or (ki != 0)),
                                 )
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                             if (pv_global_idx & Int32(1)) == Int32(0):
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(),
+                                    mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                             else:
                                 prims.tcgen05_commit(
-                                    mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(),
+                                    mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                     group=prims.CTAGroup.CTA_1,
                                 )
                         pv_global_idx = pv_global_idx + Int32(1)
@@ -3093,32 +3079,28 @@ def qsa_nvfp4_prims_kernel(
 
                     # --- TAIL: PV(n_tiles - 1) ---
                     if n_tiles == Int32(1):
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_O_EMPTY).data_ptr(), o_empty_phase
+                        mbar_wait(
+                            mbar_arr.subview(MB_O_EMPTY).data_ptr(), o_empty_phase
                         )
                         o_empty_phase = o_empty_phase ^ Int32(1)
                     tail_p_slot = (n_tiles - Int32(1)) & Int32(1)
-                    p_tmem_col = Int32(_TMEM_S0_COL)
+                    p_tmem_col = Int32(TMEM_S0_COL)
                     tail_p_phase = Int32(0)
                     if tail_p_slot == Int32(0):
                         tail_p_phase = p_phase0
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_P_FULL + 0).data_ptr(), p_phase0
-                        )
+                        mbar_wait(mbar_arr.subview(MB_P_FULL + 0).data_ptr(), p_phase0)
                         p_phase0 = p_phase0 ^ Int32(1)
-                        p_tmem_col = Int32(_TMEM_S0_COL)
+                        p_tmem_col = Int32(TMEM_S0_COL)
                     else:
                         tail_p_phase = p_phase1
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_P_FULL + 1).data_ptr(), p_phase1
-                        )
+                        mbar_wait(mbar_arr.subview(MB_P_FULL + 1).data_ptr(), p_phase1)
                         p_phase1 = p_phase1 ^ Int32(1)
-                        p_tmem_col = Int32(_TMEM_S1_COL)
+                        p_tmem_col = Int32(TMEM_S1_COL)
                     accum_tail = n_tiles != Int32(1)
 
                     # PV_d0(tail)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                         xf_full_phase,
                     )
                     v_desc = kv_desc_root.advance_start_address(
@@ -3140,12 +3122,12 @@ def qsa_nvfp4_prims_kernel(
                                     cutlass.Boolean(accum_tail or (ki != 0)),
                                 )
                         if tail_p_slot == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_P_HI + 0).data_ptr(), tail_p_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_P_HI + 0).data_ptr(), tail_p_phase
                             )
                         else:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_P_HI + 1).data_ptr(), tail_p_phase
+                            mbar_wait(
+                                mbar_arr.subview(MB_P_HI + 1).data_ptr(), tail_p_phase
                             )
                         if prims.elect_sync():
                             for ki in cutlass.range_constexpr(4):
@@ -3164,7 +3146,7 @@ def qsa_nvfp4_prims_kernel(
                                     cutlass.Boolean(True),
                                 )
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                     else:
@@ -3183,7 +3165,7 @@ def qsa_nvfp4_prims_kernel(
                                     cutlass.Boolean(accum_tail or (ki != 0)),
                                 )
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                                mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                     xf_slot = xf_slot + Int32(1)
@@ -3192,8 +3174,8 @@ def qsa_nvfp4_prims_kernel(
                         xf_full_phase = xf_full_phase ^ Int32(1)
 
                     # PV_d1(tail)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_XF_FULL + xf_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_XF_FULL + xf_slot).data_ptr(),
                         xf_full_phase,
                     )
                     v_desc = kv_desc_root.advance_start_address(
@@ -3214,17 +3196,17 @@ def qsa_nvfp4_prims_kernel(
                                 cutlass.Boolean(accum_tail or (ki != 0)),
                             )
                         prims.tcgen05_commit(
-                            mbar_arr.subview(_MB_XF_EMPTY + xf_slot).data_ptr(),
+                            mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                             group=prims.CTAGroup.CTA_1,
                         )
                         if (pv_global_idx & Int32(1)) == Int32(0):
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_PV_DONE + 0).data_ptr(),
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                         else:
                             prims.tcgen05_commit(
-                                mbar_arr.subview(_MB_PV_DONE + 1).data_ptr(),
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
                     pv_global_idx = pv_global_idx + Int32(1)
@@ -3240,10 +3222,10 @@ def qsa_nvfp4_prims_kernel(
                         q_full_phase = q_full_phase ^ Int32(1)
 
                 if cutlass.const_expr(cfg.use_persistent):
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_WORK_FULL + w_slot).data_ptr(), w_phase
+                    mbar_wait(
+                        mbar_arr.subview(MB_WORK_FULL + w_slot).data_ptr(), w_phase
                     )
-                    wb = w_slot * Int32(_WORK_STRIDE_I32)
+                    wb = w_slot * Int32(WORK_STRIDE_I32)
                     cur_seq_kv = cute.arch.make_warp_uniform(
                         Int32(work_ring[wb + Int32(2)])
                     )
@@ -3263,7 +3245,7 @@ def qsa_nvfp4_prims_kernel(
                     cute.arch.sync_warp()
                     if prims.elect_sync():
                         prims.mbarrier_arrive(
-                            mbar_arr.subview(_MB_WORK_EMPTY + w_slot).data_ptr()
+                            mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr()
                         )
                     w_slot = w_slot ^ Int32(1)
                     if w_slot == Int32(0):
@@ -3394,13 +3376,11 @@ def qsa_nvfp4_prims_kernel(
 
                     if q_first:
                         if ld_rank == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_Q_EMPTY + q_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_Q_EMPTY + q_slot).data_ptr(),
                                 q_empty_phase,
                             )
-                            q_mbar_ptr = mbar_arr.subview(
-                                _MB_Q_FULL + q_slot
-                            ).data_ptr()
+                            q_mbar_ptr = mbar_arr.subview(MB_Q_FULL + q_slot).data_ptr()
                             q_stage_byte_off = Int32(
                                 cfg.smem_q_offset
                             ) + q_slot * Int32(cfg.q_stage_bytes)
@@ -3428,7 +3408,7 @@ def qsa_nvfp4_prims_kernel(
                                 q_empty_phase = q_empty_phase ^ Int32(1)
 
                     # --- HEAD: issue K(0) IMMEDIATELY, then prefetch tile 1 locators! ---
-                    prev_loc = _load_tile_fragment_locators(
+                    prev_loc = load_tile_fragment_locators(
                         cur_route,
                         cur_hk,
                         tile_begin,
@@ -3447,22 +3427,22 @@ def qsa_nvfp4_prims_kernel(
                         q1_block_table_width,
                         cfg=cfg,
                     )
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                         raw_empty_phase,
                     )
-                    r_mbar_ptr = mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr()
+                    r_mbar_ptr = mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr()
                     r_mbar_addr = meta_addr + Int32(
-                        _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                        META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                     )
                     if prims.elect_sync():
                         prims.mbarrier_arrive_expect_tx(r_mbar_ptr, half_raw_bytes)
-                    _issue_raw_kv_half(
+                    issue_raw_kv_half(
                         raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                         r_mbar_addr,
                         meta_addr
-                        + Int32(_META_MBAR_OFF)
-                        + (Int32(_MB_SF_FULL) + raw_slot) * Int32(8),
+                        + Int32(META_MBAR_OFF)
+                        + (Int32(MB_SF_FULL) + raw_slot) * Int32(8),
                         tma_k_ptr,
                         tma_ksf_ptr,
                         k_sf_ptr,
@@ -3479,7 +3459,7 @@ def qsa_nvfp4_prims_kernel(
                     next_loc = Int32(-1)
                     if cutlass.const_expr(not cfg.is_direct_q1):
                         if n_tiles > Int32(1):
-                            next_loc = _load_tile_fragment_locators(
+                            next_loc = load_tile_fragment_locators(
                                 cur_route,
                                 cur_hk,
                                 tile_begin + Int32(1),
@@ -3501,13 +3481,11 @@ def qsa_nvfp4_prims_kernel(
 
                     if not q_first:
                         if ld_rank == Int32(0):
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_Q_EMPTY + q_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_Q_EMPTY + q_slot).data_ptr(),
                                 q_empty_phase,
                             )
-                            q_mbar_ptr = mbar_arr.subview(
-                                _MB_Q_FULL + q_slot
-                            ).data_ptr()
+                            q_mbar_ptr = mbar_arr.subview(MB_Q_FULL + q_slot).data_ptr()
                             q_stage_byte_off = Int32(
                                 cfg.smem_q_offset
                             ) + q_slot * Int32(cfg.q_stage_bytes)
@@ -3541,14 +3519,14 @@ def qsa_nvfp4_prims_kernel(
                         if (ld_rank == Int32(0)) & (n_tiles <= Int32(2)):
                             if prims.elect_sync():
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_CLC_GO).data_ptr()
+                                    mbar_arr.subview(MB_CLC_GO).data_ptr()
                                 )
 
                     # --- LOOP: K(t+1), then V(t) with 1-tile lookahead locator prefetch (grouped)! ---
                     for t in cutlass.range(n_tiles - Int32(1), unroll=1):
                         lookahead_loc = Int32(-1)
                         if cutlass.const_expr(cfg.is_direct_q1):
-                            next_loc = _load_tile_fragment_locators(
+                            next_loc = load_tile_fragment_locators(
                                 cur_route,
                                 cur_hk,
                                 tile_begin + t + Int32(1),
@@ -3569,7 +3547,7 @@ def qsa_nvfp4_prims_kernel(
                             )
                         else:
                             if t + Int32(2) < n_tiles:
-                                lookahead_loc = _load_tile_fragment_locators(
+                                lookahead_loc = load_tile_fragment_locators(
                                     cur_route,
                                     cur_hk,
                                     tile_begin + t + Int32(2),
@@ -3588,25 +3566,23 @@ def qsa_nvfp4_prims_kernel(
                                     q1_block_table_width,
                                     cfg=cfg,
                                 )
-                        # K(t+1) using already-prefetched next_loc (zero LDG stall!)
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                        # K(t+1) using already-prefetched next_loc (zero global-load stall!)
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                             raw_empty_phase,
                         )
-                        r_mbar_ptr = mbar_arr.subview(
-                            _MB_RAW_FULL + raw_slot
-                        ).data_ptr()
+                        r_mbar_ptr = mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr()
                         r_mbar_addr = meta_addr + Int32(
-                            _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                            META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                         )
                         if prims.elect_sync():
                             prims.mbarrier_arrive_expect_tx(r_mbar_ptr, half_raw_bytes)
-                        _issue_raw_kv_half(
+                        issue_raw_kv_half(
                             raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                             r_mbar_addr,
                             meta_addr
-                            + Int32(_META_MBAR_OFF)
-                            + (Int32(_MB_SF_FULL) + raw_slot) * Int32(8),
+                            + Int32(META_MBAR_OFF)
+                            + (Int32(MB_SF_FULL) + raw_slot) * Int32(8),
                             tma_k_ptr,
                             tma_ksf_ptr,
                             k_sf_ptr,
@@ -3622,24 +3598,22 @@ def qsa_nvfp4_prims_kernel(
                             raw_empty_phase = raw_empty_phase ^ Int32(1)
 
                         # V(t) using prev_loc!
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                             raw_empty_phase,
                         )
-                        r_mbar_ptr = mbar_arr.subview(
-                            _MB_RAW_FULL + raw_slot
-                        ).data_ptr()
+                        r_mbar_ptr = mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr()
                         r_mbar_addr = meta_addr + Int32(
-                            _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                            META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                         )
                         if prims.elect_sync():
                             prims.mbarrier_arrive_expect_tx(r_mbar_ptr, half_raw_bytes)
-                        _issue_raw_kv_half(
+                        issue_raw_kv_half(
                             raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                             r_mbar_addr,
                             meta_addr
-                            + Int32(_META_MBAR_OFF)
-                            + (Int32(_MB_SF_FULL) + raw_slot) * Int32(8),
+                            + Int32(META_MBAR_OFF)
+                            + (Int32(MB_SF_FULL) + raw_slot) * Int32(8),
                             tma_v_ptr,
                             tma_vsf_ptr,
                             v_sf_ptr,
@@ -3666,26 +3640,26 @@ def qsa_nvfp4_prims_kernel(
                             ):
                                 if prims.elect_sync():
                                     prims.mbarrier_arrive(
-                                        mbar_arr.subview(_MB_CLC_GO).data_ptr()
+                                        mbar_arr.subview(MB_CLC_GO).data_ptr()
                                     )
 
                     # --- TAIL: V(n_tiles - 1) ---
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                         raw_empty_phase,
                     )
-                    r_mbar_ptr = mbar_arr.subview(_MB_RAW_FULL + raw_slot).data_ptr()
+                    r_mbar_ptr = mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr()
                     r_mbar_addr = meta_addr + Int32(
-                        _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                        META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                     )
                     if prims.elect_sync():
                         prims.mbarrier_arrive_expect_tx(r_mbar_ptr, half_raw_bytes)
-                    _issue_raw_kv_half(
+                    issue_raw_kv_half(
                         raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                         r_mbar_addr,
                         meta_addr
-                        + Int32(_META_MBAR_OFF)
-                        + (Int32(_MB_SF_FULL) + raw_slot) * Int32(8),
+                        + Int32(META_MBAR_OFF)
+                        + (Int32(MB_SF_FULL) + raw_slot) * Int32(8),
                         tma_v_ptr,
                         tma_vsf_ptr,
                         v_sf_ptr,
@@ -3706,14 +3680,14 @@ def qsa_nvfp4_prims_kernel(
                         if ld_rank == Int32(0):
                             if prims.elect_sync():
                                 prims.mbarrier_arrive(
-                                    mbar_arr.subview(_MB_CLC_GO).data_ptr()
+                                    mbar_arr.subview(MB_CLC_GO).data_ptr()
                                 )
 
                 if cutlass.const_expr(cfg.use_persistent):
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_WORK_FULL + w_slot).data_ptr(), w_phase
+                    mbar_wait(
+                        mbar_arr.subview(MB_WORK_FULL + w_slot).data_ptr(), w_phase
                     )
-                    wb = w_slot * Int32(_WORK_STRIDE_I32)
+                    wb = w_slot * Int32(WORK_STRIDE_I32)
                     cur_route = cute.arch.make_warp_uniform(
                         Int32(work_ring[wb + Int32(0)])
                     )
@@ -3744,7 +3718,7 @@ def qsa_nvfp4_prims_kernel(
                     cute.arch.sync_warp()
                     if prims.elect_sync():
                         prims.mbarrier_arrive(
-                            mbar_arr.subview(_MB_WORK_EMPTY + w_slot).data_ptr()
+                            mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr()
                         )
                     w_slot = w_slot ^ Int32(1)
                     if w_slot == Int32(0):
@@ -3775,7 +3749,7 @@ def qsa_nvfp4_prims_kernel(
                 w_slot = Int32(0)
                 w_empty_phase = Int32(1)
                 clc_phase = Int32(0)
-                clc_mbar_ptr = mbar_arr.subview(_MB_CLC).data_ptr()
+                clc_mbar_ptr = mbar_arr.subview(MB_CLC).data_ptr()
                 clc_mbar_cute_ptr = cute.make_ptr(
                     Int64, clc_mbar_ptr, mem_space=cutlass.AddressSpace.smem
                 )
@@ -3857,7 +3831,7 @@ def qsa_nvfp4_prims_kernel(
                         num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
                         clc_trigger_t = cute.math.max(n_tiles - Int32(3), Int32(0))
                         # HEAD: issue K_sf(0) IMMEDIATELY, then prefetch tile 1 locators
-                        prev_loc = _load_tile_fragment_locators(
+                        prev_loc = load_tile_fragment_locators(
                             cur_route,
                             cur_hk,
                             tile_begin,
@@ -3876,19 +3850,17 @@ def qsa_nvfp4_prims_kernel(
                             q1_block_table_width,
                             cfg=cfg,
                         )
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                             raw_empty_phase,
                         )
-                        r_mbar_ptr = mbar_arr.subview(
-                            _MB_RAW_FULL + raw_slot
-                        ).data_ptr()
+                        r_mbar_ptr = mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr()
                         r_mbar_addr = meta_addr + Int32(
-                            _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                            META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                         )
                         if prims.elect_sync():
                             prims.mbarrier_arrive_expect_tx(r_mbar_ptr, sf_tile_bytes)
-                        _issue_raw_sep_scales_full(
+                        issue_raw_sep_scales_full(
                             raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                             r_mbar_addr,
                             tma_ksf_ptr,
@@ -3904,7 +3876,7 @@ def qsa_nvfp4_prims_kernel(
                         next_loc = Int32(-1)
                         if cutlass.const_expr(not cfg.is_direct_q1):
                             if n_tiles > Int32(1):
-                                next_loc = _load_tile_fragment_locators(
+                                next_loc = load_tile_fragment_locators(
                                     cur_route,
                                     cur_hk,
                                     tile_begin + Int32(1),
@@ -3927,10 +3899,8 @@ def qsa_nvfp4_prims_kernel(
                         # Short route (n_tiles <= 2): issue early non-blocking CLC query right away!
                         if cutlass.const_expr(cfg.use_persistent):
                             if n_tiles <= Int32(2):
-                                _mbar_wait(
-                                    mbar_arr.subview(
-                                        _MB_WORK_EMPTY + w_slot
-                                    ).data_ptr(),
+                                mbar_wait(
+                                    mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr(),
                                     w_empty_phase,
                                 )
                                 if prims.elect_sync():
@@ -3946,7 +3916,7 @@ def qsa_nvfp4_prims_kernel(
                         for t in cutlass.range(n_tiles - Int32(1), unroll=1):
                             lookahead_loc = Int32(-1)
                             if cutlass.const_expr(cfg.is_direct_q1):
-                                next_loc = _load_tile_fragment_locators(
+                                next_loc = load_tile_fragment_locators(
                                     cur_route,
                                     cur_hk,
                                     tile_begin + t + Int32(1),
@@ -3967,7 +3937,7 @@ def qsa_nvfp4_prims_kernel(
                                 )
                             else:
                                 if t + Int32(2) < n_tiles:
-                                    lookahead_loc = _load_tile_fragment_locators(
+                                    lookahead_loc = load_tile_fragment_locators(
                                         cur_route,
                                         cur_hk,
                                         tile_begin + t + Int32(2),
@@ -3986,21 +3956,21 @@ def qsa_nvfp4_prims_kernel(
                                         q1_block_table_width,
                                         cfg=cfg,
                                     )
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                                 raw_empty_phase,
                             )
                             r_mbar_ptr = mbar_arr.subview(
-                                _MB_RAW_FULL + raw_slot
+                                MB_RAW_FULL + raw_slot
                             ).data_ptr()
                             r_mbar_addr = meta_addr + Int32(
-                                _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                                META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                             )
                             if prims.elect_sync():
                                 prims.mbarrier_arrive_expect_tx(
                                     r_mbar_ptr, sf_tile_bytes
                                 )
-                            _issue_raw_sep_scales_full(
+                            issue_raw_sep_scales_full(
                                 raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                                 r_mbar_addr,
                                 tma_ksf_ptr,
@@ -4014,21 +3984,21 @@ def qsa_nvfp4_prims_kernel(
                                 raw_slot = Int32(0)
                                 raw_empty_phase = raw_empty_phase ^ Int32(1)
 
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                                 raw_empty_phase,
                             )
                             r_mbar_ptr = mbar_arr.subview(
-                                _MB_RAW_FULL + raw_slot
+                                MB_RAW_FULL + raw_slot
                             ).data_ptr()
                             r_mbar_addr = meta_addr + Int32(
-                                _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                                META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                             )
                             if prims.elect_sync():
                                 prims.mbarrier_arrive_expect_tx(
                                     r_mbar_ptr, sf_tile_bytes
                                 )
-                            _issue_raw_sep_scales_full(
+                            issue_raw_sep_scales_full(
                                 raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                                 r_mbar_addr,
                                 tma_vsf_ptr,
@@ -4046,9 +4016,9 @@ def qsa_nvfp4_prims_kernel(
 
                             if cutlass.const_expr(cfg.use_persistent):
                                 if (n_tiles > Int32(2)) & (t == clc_trigger_t):
-                                    _mbar_wait(
+                                    mbar_wait(
                                         mbar_arr.subview(
-                                            _MB_WORK_EMPTY + w_slot
+                                            MB_WORK_EMPTY + w_slot
                                         ).data_ptr(),
                                         w_empty_phase,
                                     )
@@ -4064,19 +4034,17 @@ def qsa_nvfp4_prims_kernel(
                                     clc_issued = cutlass.Boolean(True)
 
                         # TAIL: V_sf(n_tiles - 1)
-                        _mbar_wait(
-                            mbar_arr.subview(_MB_RAW_EMPTY + raw_slot).data_ptr(),
+                        mbar_wait(
+                            mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
                             raw_empty_phase,
                         )
-                        r_mbar_ptr = mbar_arr.subview(
-                            _MB_RAW_FULL + raw_slot
-                        ).data_ptr()
+                        r_mbar_ptr = mbar_arr.subview(MB_RAW_FULL + raw_slot).data_ptr()
                         r_mbar_addr = meta_addr + Int32(
-                            _META_MBAR_OFF + (_MB_RAW_FULL + raw_slot) * 8
+                            META_MBAR_OFF + (MB_RAW_FULL + raw_slot) * 8
                         )
                         if prims.elect_sync():
                             prims.mbarrier_arrive_expect_tx(r_mbar_ptr, sf_tile_bytes)
-                        _issue_raw_sep_scales_full(
+                        issue_raw_sep_scales_full(
                             raw_base_addr + raw_slot * Int32(cfg.raw_stage_bytes),
                             r_mbar_addr,
                             tma_vsf_ptr,
@@ -4092,8 +4060,8 @@ def qsa_nvfp4_prims_kernel(
 
                     if cutlass.const_expr(cfg.use_persistent):
                         if not clc_issued:
-                            _mbar_wait(
-                                mbar_arr.subview(_MB_WORK_EMPTY + w_slot).data_ptr(),
+                            mbar_wait(
+                                mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr(),
                                 w_empty_phase,
                             )
                             if prims.elect_sync():
@@ -4101,20 +4069,20 @@ def qsa_nvfp4_prims_kernel(
                                 cute.arch.issue_clc_query(
                                     clc_mbar_cute_ptr, clc_resp_ptr, multicast=False
                                 )
-                        _mbar_wait(clc_mbar_ptr, clc_phase)
+                        mbar_wait(clc_mbar_ptr, clc_phase)
                         clc_phase = clc_phase ^ Int32(1)
 
-                        _cx, next_hk, next_rpos, is_valid_i32 = cute.arch.clc_response(
+                        _, next_hk, next_rpos, is_valid_i32 = cute.arch.clc_response(
                             clc_resp_ptr
                         )
                         cute.arch.fence_proxy("async.shared", space="cta")
                         is_valid = is_valid_i32 != Int32(0)
-                        wb = w_slot * Int32(_WORK_STRIDE_I32)
+                        wb = w_slot * Int32(WORK_STRIDE_I32)
                         if prims.elect_sync():
                             if is_valid:
                                 if cutlass.const_expr(cfg.use_tail_split):
                                     next_route, dec_hk, n_tslot, n_sid = (
-                                        _decode_tail_split_idx(
+                                        decode_tail_split_idx(
                                             next_rpos,
                                             tail_unsplit_n,
                                             num_routes,
@@ -4144,7 +4112,7 @@ def qsa_nvfp4_prims_kernel(
                                     else:
                                         next_route = next_rpos
                                     if cutlass.const_expr(cfg.is_direct_q1):
-                                        nr, nreq, nvis, nskv = _resolve_direct_q1_route(
+                                        nr, nreq, nvis, nskv = resolve_direct_q1_route(
                                             next_route,
                                             g_cu_seqlens_q,
                                             g_q1_t2r,
@@ -4212,7 +4180,7 @@ def qsa_nvfp4_prims_kernel(
                         cute.arch.sync_warp()
                         if prims.elect_sync():
                             prims.mbarrier_arrive(
-                                mbar_arr.subview(_MB_WORK_FULL + w_slot).data_ptr()
+                                mbar_arr.subview(MB_WORK_FULL + w_slot).data_ptr()
                             )
                         w_slot = w_slot ^ Int32(1)
                         if w_slot == Int32(0):
@@ -4225,17 +4193,17 @@ def qsa_nvfp4_prims_kernel(
                 clc_phase = Int32(0)
                 clc_go_phase = Int32(0)
                 keep_going = cutlass.Boolean(True)
-                clc_mbar_ptr = mbar_arr.subview(_MB_CLC).data_ptr()
+                clc_mbar_ptr = mbar_arr.subview(MB_CLC).data_ptr()
                 clc_mbar_cute_ptr = cute.make_ptr(
                     Int64, clc_mbar_ptr, mem_space=cutlass.AddressSpace.smem
                 )
 
                 while keep_going:
                     # Wait until Loader is ~2 tiles from finishing current route (true dynamic LPT!)
-                    _mbar_wait(mbar_arr.subview(_MB_CLC_GO).data_ptr(), clc_go_phase)
+                    mbar_wait(mbar_arr.subview(MB_CLC_GO).data_ptr(), clc_go_phase)
                     clc_go_phase = clc_go_phase ^ Int32(1)
-                    _mbar_wait(
-                        mbar_arr.subview(_MB_WORK_EMPTY + w_slot).data_ptr(),
+                    mbar_wait(
+                        mbar_arr.subview(MB_WORK_EMPTY + w_slot).data_ptr(),
                         w_empty_phase,
                     )
                     if prims.elect_sync():
@@ -4243,20 +4211,20 @@ def qsa_nvfp4_prims_kernel(
                         cute.arch.issue_clc_query(
                             clc_mbar_cute_ptr, clc_resp_ptr, multicast=False
                         )
-                    _mbar_wait(clc_mbar_ptr, clc_phase)
+                    mbar_wait(clc_mbar_ptr, clc_phase)
                     clc_phase = clc_phase ^ Int32(1)
 
-                    _cx, next_hk, next_rpos, is_valid_i32 = cute.arch.clc_response(
+                    _, next_hk, next_rpos, is_valid_i32 = cute.arch.clc_response(
                         clc_resp_ptr
                     )
                     cute.arch.fence_proxy("async.shared", space="cta")
                     is_valid = is_valid_i32 != Int32(0)
-                    wb = w_slot * Int32(_WORK_STRIDE_I32)
+                    wb = w_slot * Int32(WORK_STRIDE_I32)
                     if prims.elect_sync():
                         if is_valid:
                             if cutlass.const_expr(cfg.use_tail_split):
                                 next_route, dec_hk, n_tslot, n_sid = (
-                                    _decode_tail_split_idx(
+                                    decode_tail_split_idx(
                                         next_rpos,
                                         tail_unsplit_n,
                                         num_routes,
@@ -4285,7 +4253,7 @@ def qsa_nvfp4_prims_kernel(
                                 else:
                                     next_route = next_rpos
                                 if cutlass.const_expr(cfg.is_direct_q1):
-                                    nr, nreq, nvis, nskv = _resolve_direct_q1_route(
+                                    nr, nreq, nvis, nskv = resolve_direct_q1_route(
                                         next_route,
                                         g_cu_seqlens_q,
                                         g_q1_t2r,
@@ -4324,7 +4292,7 @@ def qsa_nvfp4_prims_kernel(
                             work_ring[wb + Int32(4)] = Int32(0)
                             work_ring[wb + Int32(5)] = Int32(0)
                         prims.mbarrier_arrive(
-                            mbar_arr.subview(_MB_WORK_FULL + w_slot).data_ptr()
+                            mbar_arr.subview(MB_WORK_FULL + w_slot).data_ptr()
                         )
                     w_slot = w_slot ^ Int32(1)
                     if w_slot == Int32(0):
@@ -4351,7 +4319,7 @@ def qsa_nvfp4_prims_kernel(
                 )
             dsmem_o_base = smem_base_addr + Int32(cfg.smem_xf_offset)
             dsmem_lse_base = dsmem_o_base + Int32(cfg.tile_q * 512)
-            _cluster_dsmem_split_reduce_16w(
+            cluster_dsmem_split_reduce_16w(
                 warp_idx,
                 lane,
                 init_split_idx,
@@ -4389,7 +4357,7 @@ def qsa_nvfp4_prims_kernel(
                     sb3 = (
                         Int64(init_route) * Int64(cfg.num_kv_heads) + Int64(init_hk)
                     ) * Int64(cfg.splits_kv)
-                _fused_split_kv_reduce_16w(
+                fused_split_kv_reduce_16w(
                     warp_idx,
                     lane,
                     init_route,

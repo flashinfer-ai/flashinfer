@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Direct CuTe-DSL + prims NVFP4 QToken-KvBlock-Sparse attention kernels."""
+"""Direct CuTe-DSL primitives NVFP4 QToken-KvBlock-Sparse attention kernels."""
 
 from .config import (
     Nvfp4PrimsConfig,

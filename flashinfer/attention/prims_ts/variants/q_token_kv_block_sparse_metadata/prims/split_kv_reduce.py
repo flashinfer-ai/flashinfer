@@ -22,19 +22,19 @@ from cutlass import Float32, Int32, Int64
 from cutlass.experimental import primitives as prims
 
 from .config import Nvfp4PrimsConfig
-from .ptx import (
-    _bf16x2_fma8_accum,
-    _ld_dsmem_f32,
-    _ld_dsmem_v4_b32,
-    _ld_global_v4_b32,
-    _scale_pack8_o_bf16,
-    _st_global_v4_b32_cs,
-    _st_shared_f32,
+from .ptx_intrinsics import (
+    bf16x2_fma8_accum,
+    ld_dsmem_f32,
+    ld_dsmem_v4_b32,
+    ld_global_v4_b32,
+    scale_pack8_o_bf16,
+    st_global_v4_b32_cs,
+    st_shared_f32,
 )
 
 
 @cute.jit
-def _fused_split_kv_reduce_16w(
+def fused_split_kv_reduce_16w(
     warp_idx: Int32,
     lane: Int32,
     cur_route: Int32,
@@ -173,24 +173,20 @@ def _fused_split_kv_reduce_16w(
                     )
                 )
                 b0 = slot0_addr64 + Int64(sp0) * split_byte_stride
-                q00, q01, q02, q03 = _ld_global_v4_b32(b0)
-                q10, q11, q12, q13 = _ld_global_v4_b32(b0 + split_byte_stride)
-                q20, q21, q22, q23 = _ld_global_v4_b32(
-                    b0 + split_byte_stride * Int64(2)
-                )
-                q30, q31, q32, q33 = _ld_global_v4_b32(
-                    b0 + split_byte_stride * Int64(3)
-                )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                q00, q01, q02, q03 = ld_global_v4_b32(b0)
+                q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
+                q20, q21, q22, q23 = ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
+                q30, q31, q32, q33 = ld_global_v4_b32(b0 + split_byte_stride * Int64(3))
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q20, q21, q22, q23, w2, a0, a1, a2, a3, a4, a5, a6, a7
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q30, q31, q32, q33, w3, a0, a1, a2, a3, a4, a5, a6, a7
                 )
 
@@ -202,10 +198,10 @@ def _fused_split_kv_reduce_16w(
                         0xFFFFFFFF, norm_w_lane, rem_start, 0x1F, prims.Shfl.IDX
                     )
                 )
-                q00, q01, q02, q03 = _ld_global_v4_b32(
+                q00, q01, q02, q03 = ld_global_v4_b32(
                     slot0_addr64 + Int64(rem_start) * split_byte_stride
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
                 )
             elif rem == Int32(2):
@@ -224,12 +220,12 @@ def _fused_split_kv_reduce_16w(
                     )
                 )
                 b0 = slot0_addr64 + Int64(rem_start) * split_byte_stride
-                q00, q01, q02, q03 = _ld_global_v4_b32(b0)
-                q10, q11, q12, q13 = _ld_global_v4_b32(b0 + split_byte_stride)
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                q00, q01, q02, q03 = ld_global_v4_b32(b0)
+                q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
                 )
             elif rem == Int32(3):
@@ -257,22 +253,20 @@ def _fused_split_kv_reduce_16w(
                     )
                 )
                 b0 = slot0_addr64 + Int64(rem_start) * split_byte_stride
-                q00, q01, q02, q03 = _ld_global_v4_b32(b0)
-                q10, q11, q12, q13 = _ld_global_v4_b32(b0 + split_byte_stride)
-                q20, q21, q22, q23 = _ld_global_v4_b32(
-                    b0 + split_byte_stride * Int64(2)
-                )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                q00, q01, q02, q03 = ld_global_v4_b32(b0)
+                q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
+                q20, q21, q22, q23 = ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
                 )
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q20, q21, q22, q23, w2, a0, a1, a2, a3, a4, a5, a6, a7
                 )
 
-            o0, o1, o2, o3 = _scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
+            o0, o1, o2, o3 = scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
             q_tok_in_grp = r_idx // Int32(cfg.heads_q_per_kv)
             local_head = r_idx - q_tok_in_grp * Int32(cfg.heads_q_per_kv)
             phys_row = (
@@ -282,11 +276,11 @@ def _fused_split_kv_reduce_16w(
                 + local_head
             )
             dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
-            _st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
+            st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
 
 
 @cute.jit
-def _cluster4_q32_reduce_16w(
+def cluster4_q32_reduce_16w(
     warp_idx: Int32,
     lane: Int32,
     cluster_rank: Int32,
@@ -317,7 +311,7 @@ def _cluster4_q32_reduce_16w(
     if r_idx < total_valid_rows:
         lse_lane = Float32(-Float32.inf)
         if lane < active_splits:
-            lse_lane = _ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
+            lse_lane = ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
         m_max = lse_lane
         m_max = cute.math.max(
             m_max,
@@ -350,20 +344,20 @@ def _cluster4_q32_reduce_16w(
                 ws = Float32(
                     prims.shfl_sync(0xFFFFFFFF, norm_w_lane, s_p, 0x1F, prims.Shfl.IDX)
                 )
-                q0, q1, q2, q3 = _ld_dsmem_v4_b32(row_smem_addr, s_p)
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, s_p)
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
                 )
         if s_half == Int32(1):
             wb = smem_scratch_base + row_slot * Int32(1024) + (lane << Int32(2))
-            _st_shared_f32(wb + Int32(0), a0)
-            _st_shared_f32(wb + Int32(128), a1)
-            _st_shared_f32(wb + Int32(256), a2)
-            _st_shared_f32(wb + Int32(384), a3)
-            _st_shared_f32(wb + Int32(512), a4)
-            _st_shared_f32(wb + Int32(640), a5)
-            _st_shared_f32(wb + Int32(768), a6)
-            _st_shared_f32(wb + Int32(896), a7)
+            st_shared_f32(wb + Int32(0), a0)
+            st_shared_f32(wb + Int32(128), a1)
+            st_shared_f32(wb + Int32(256), a2)
+            st_shared_f32(wb + Int32(384), a3)
+            st_shared_f32(wb + Int32(512), a4)
+            st_shared_f32(wb + Int32(640), a5)
+            st_shared_f32(wb + Int32(768), a6)
+            st_shared_f32(wb + Int32(896), a7)
     prims.barrier_cta_sync(2, thread_count=512)
     if (s_half == Int32(0)) & (r_idx < total_valid_rows):
         sb = smem_scratch_base + row_slot * Int32(1024) + (lane << Int32(2))
@@ -407,7 +401,7 @@ def _cluster4_q32_reduce_16w(
             write_only_types=[Float32],
             read_only_args=[sb + Int32(896)],
         )
-        o0, o1, o2, o3 = _scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
+        o0, o1, o2, o3 = scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
         q_tok_in_grp = r_idx // Int32(cfg.heads_q_per_kv)
         local_head = r_idx - q_tok_in_grp * Int32(cfg.heads_q_per_kv)
         phys_row = (
@@ -415,13 +409,13 @@ def _cluster4_q32_reduce_16w(
             + cur_hk * Int32(cfg.heads_q_per_kv)
             + local_head
         )
-        _st_global_v4_b32_cs(
+        st_global_v4_b32_cs(
             o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off, o0, o1, o2, o3
         )
 
 
 @cute.jit
-def _cluster_dsmem_split_reduce_16w(
+def cluster_dsmem_split_reduce_16w(
     warp_idx: Int32,
     lane: Int32,
     cluster_rank: Int32,
@@ -457,7 +451,7 @@ def _cluster_dsmem_split_reduce_16w(
         if active_w & (r_idx < total_valid_rows):
             lse_lane = Float32(-Float32.inf)
             if lane < active_splits:
-                lse_lane = _ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
+                lse_lane = ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
             m_max = lse_lane
             for bi in cutlass.range_constexpr(4):
                 if cutlass.const_expr((8 >> bi) < cfg.splits_kv):
@@ -497,20 +491,20 @@ def _cluster_dsmem_split_reduce_16w(
             if s_peer < active_splits:
                 swz_off = (lane ^ (r_idx & Int32(7))) << Int32(4)
                 row_smem_addr = dsmem_o_base + (r_idx << Int32(9)) + swz_off
-                q0, q1, q2, q3 = _ld_dsmem_v4_b32(row_smem_addr, s_peer)
-                a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, s_peer)
+                a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                     q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
                 )
             # Store 8 scaled FP32 dims per lane into dead sQ SMEM (0-way bank conflict: 128 B/dim!)
             w_base = smem_scratch_base + warp_idx * Int32(1024) + (lane << Int32(2))
-            _st_shared_f32(w_base + Int32(0), a0)
-            _st_shared_f32(w_base + Int32(128), a1)
-            _st_shared_f32(w_base + Int32(256), a2)
-            _st_shared_f32(w_base + Int32(384), a3)
-            _st_shared_f32(w_base + Int32(512), a4)
-            _st_shared_f32(w_base + Int32(640), a5)
-            _st_shared_f32(w_base + Int32(768), a6)
-            _st_shared_f32(w_base + Int32(896), a7)
+            st_shared_f32(w_base + Int32(0), a0)
+            st_shared_f32(w_base + Int32(128), a1)
+            st_shared_f32(w_base + Int32(256), a2)
+            st_shared_f32(w_base + Int32(384), a3)
+            st_shared_f32(w_base + Int32(512), a4)
+            st_shared_f32(w_base + Int32(640), a5)
+            st_shared_f32(w_base + Int32(768), a6)
+            st_shared_f32(w_base + Int32(896), a7)
 
         # CTA-wide barrier outside predicate so all 512 threads converge cleanly
         prims.barrier_cta_sync(2, thread_count=512)
@@ -573,14 +567,14 @@ def _cluster_dsmem_split_reduce_16w(
                         write_only_types=[Float32],
                         read_only_args=[sb + Int32(896)],
                     )
-            o0, o1, o2, o3 = _scale_pack8_o_bf16(r0, r1, r2, r3, r4, r5, r6, r7)
+            o0, o1, o2, o3 = scale_pack8_o_bf16(r0, r1, r2, r3, r4, r5, r6, r7)
             phys_row = (
                 cur_q_off * Int32(cfg.num_kv_heads * cfg.heads_q_per_kv)
                 + cur_hk * Int32(cfg.heads_q_per_kv)
                 + r_idx
             )
             dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
-            _st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
+            st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
         return
 
     # 2-warp-per-row parallel Cluster-4 DSMEM reduction for Q64 with <= 32 valid rows (16Q/2KV M=64 G=4)!
@@ -590,7 +584,7 @@ def _cluster_dsmem_split_reduce_16w(
     ):
         if total_valid_rows <= Int32(32):
             skip_generic = cutlass.Boolean(True)
-            _cluster4_q32_reduce_16w(
+            cluster4_q32_reduce_16w(
                 warp_idx,
                 lane,
                 cluster_rank,
@@ -612,7 +606,7 @@ def _cluster_dsmem_split_reduce_16w(
         if (not skip_generic) & (r_idx < total_valid_rows):
             lse_lane = Float32(-Float32.inf)
             if lane < active_splits:
-                lse_lane = _ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
+                lse_lane = ld_dsmem_f32(dsmem_lse_base + (r_idx << Int32(2)), lane)
 
             m_max = lse_lane
             for bi in cutlass.range_constexpr(4):
@@ -670,12 +664,12 @@ def _cluster_dsmem_split_reduce_16w(
                             0xFFFFFFFF, norm_w_lane, Int32(s), 0x1F, prims.Shfl.IDX
                         )
                     )
-                    q0, q1, q2, q3 = _ld_dsmem_v4_b32(row_smem_addr, Int32(s))
-                    a0, a1, a2, a3, a4, a5, a6, a7 = _bf16x2_fma8_accum(
+                    q0, q1, q2, q3 = ld_dsmem_v4_b32(row_smem_addr, Int32(s))
+                    a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
                         q0, q1, q2, q3, ws, a0, a1, a2, a3, a4, a5, a6, a7
                     )
 
-            o0, o1, o2, o3 = _scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
+            o0, o1, o2, o3 = scale_pack8_o_bf16(a0, a1, a2, a3, a4, a5, a6, a7)
             q_tok_in_grp = r_idx // Int32(cfg.heads_q_per_kv)
             local_head = r_idx - q_tok_in_grp * Int32(cfg.heads_q_per_kv)
             phys_row = (
@@ -685,4 +679,4 @@ def _cluster_dsmem_split_reduce_16w(
                 + local_head
             )
             dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
-            _st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
+            st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
