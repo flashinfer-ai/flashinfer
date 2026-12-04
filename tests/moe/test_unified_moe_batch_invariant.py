@@ -4146,3 +4146,17 @@ def test_a_launch_handle_is_kept_only_at_the_devices_recorded_cluster_count(
         api._CO_RESIDENT.clear()
         api._CO_RESIDENT.update(saved)
         api.clear_kernel_cache()
+
+
+def test_the_memo_of_picks_is_bounded():
+    """A runner's memo of picks does not grow with the token counts it has seen: it starts over at
+    ``runner.PICKS_MAX`` entries, and a pick taken again afterwards is the same pick."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    picks = {T: r._pick(T) for T in range(1, 1025)}
+    assert 0 < len(r._picks) <= R.PICKS_MAX
+    assert all(r._pick(T) == picks[T] for T in range(1, 1025, 97))
+    assert len(r._picks) <= R.PICKS_MAX

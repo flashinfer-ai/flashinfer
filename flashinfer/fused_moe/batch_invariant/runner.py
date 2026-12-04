@@ -128,6 +128,20 @@ def pick_generation() -> int:
     return _PICK_GENERATION[0]
 
 
+#: Entries a runner's memo of picks holds before it starts over: a serving process sees many token counts, and a memo
+#: with an entry or more per count would grow with them.
+PICKS_MAX = 256
+
+
+def keep_pick(memo: Dict[tuple, tuple], key: tuple, value: tuple) -> tuple:
+    """``value`` kept under ``key`` in a runner's memo of picks (and returned); the memo starts over at ``PICKS_MAX``
+    entries."""
+    if len(memo) >= PICKS_MAX:
+        memo.clear()
+    memo[key] = value
+    return value
+
+
 def _tactic(c1, c2) -> tuple:
     """A pair of records as a flat tuple of scalars (JSON round-trip safe for the autotuner's cache): the tile, the cluster,
     the CTA group, the raster and the swapped flag (the record's body: the grouped or the swapped one) per record."""
@@ -679,7 +693,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         p = memo.get(key)
         if p is None:
             r1, r2 = self._ranked(T)
-            p = memo[key] = (r1[0], r2[0])
+            p = keep_pick(memo, key, (r1[0], r2[0]))
         return p
 
     def _cache_key_extras(self) -> tuple:

@@ -26,7 +26,13 @@ import torch
 
 from ...batch_invariant.support import LazyNames, unsupported
 from ..api import MoEActivationPack, MoEWeightPack
-from .runner import _TACTIC_FIELDS, _configs_from_tactic, _tactic, pick_generation
+from .runner import (
+    _TACTIC_FIELDS,
+    PICKS_MAX,
+    _configs_from_tactic,
+    _tactic,
+    pick_generation,
+)
 from .runner_fp8_block import PAIR_DEEPSEEK_FP8, BatchInvariantFp8BlockRunner
 from .spec_fp8bs import BLOCK as QBLOCK
 from .spec_fp8bs import CLASS, CLASS_OF, MOE_FP8BS_ARCHS, VIEW_PAIR
@@ -338,7 +344,7 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
             p = (r1[0], r2[0], fused)
             # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
             # that thread the recomputation
-            if len(self._picks) >= 256:
+            if len(self._picks) >= PICKS_MAX:
                 self._picks.clear()
             self._picks[key] = p
         return p
@@ -376,7 +382,7 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
             )
             # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
             # that thread the recomputation
-            if len(self._fits) >= 256:
+            if len(self._fits) >= PICKS_MAX:
                 self._fits.clear()
             self._fits[key] = fit
         c1, c2, fused = fit
