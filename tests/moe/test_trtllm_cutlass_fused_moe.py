@@ -1351,6 +1351,34 @@ def test_moe_nvfp4(
     use_4over6,
     use_autotune,
 ):
+    _run_moe_nvfp4(
+        batch_size,
+        hidden_size,
+        num_experts,
+        top_k,
+        intermediate_size,
+        otype,
+        wtype,
+        quantized_input,
+        activation_type,
+        use_4over6,
+        use_autotune,
+    )
+
+
+def _run_moe_nvfp4(
+    batch_size,
+    hidden_size,
+    num_experts,
+    top_k,
+    intermediate_size,
+    otype,
+    wtype,
+    quantized_input,
+    activation_type,
+    use_4over6,
+    use_autotune,
+):
     # Skip invalid configurations
     if top_k > num_experts:
         pytest.skip(
@@ -1499,6 +1527,112 @@ def test_moe_nvfp4(
         swiglu_limit=7.0 if activation_type == ActivationType.SwigluStep else None,
     )
     torch.testing.assert_close(ref_output, flash_output, rtol=2e-1, atol=2e-1)
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
+    reason="FINALIZE profiling coverage requires Blackwell SM100 or SM103",
+)
+def test_moe_nvfp4_autotune_profiles_finalize(monkeypatch):
+    """Cold autotuning must profile a real GEMM2 FINALIZE specialization."""
+    import math
+
+    from flashinfer.autotuner import AutoTuner
+    from torch.profiler import ProfilerActivity, profile
+
+    # Probe CUPTI separately so an unavailable profiler does not masquerade as
+    # a missing FINALIZE kernel. The original numerical tests still run normally.
+    probe = torch.ones(1, device="cuda")
+    with profile(activities=[ProfilerActivity.CUDA]) as trace:
+        probe.add_(1)
+        torch.cuda.synchronize()
+    if not any(
+        event.device_type == torch.autograd.DeviceType.CUDA for event in trace.events()
+    ):
+        pytest.skip("torch.profiler records no CUDA activity on this device")
+
+    # Isolate this cold-cache assertion from earlier tests and persisted winners.
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+    original_profile = AutoTuner._profile_single_kernel
+    finalized_tactics = set()
+    successful_profiles = 0
+    successful_cuda_profiles = 0
+
+    def observe_profile(self, runner, inputs, tactic, tuning_config, *args, **kwargs):
+        nonlocal successful_profiles, successful_cuda_profiles
+
+        if (
+            kwargs.get("gemm_idx") != 2
+            or not getattr(runner, "use_fused_finalize", False)
+            or finalized_tactics
+        ):
+            return original_profile(
+                self, runner, inputs, tactic, tuning_config, *args, **kwargs
+            )
+        # Observe the actual profiling invocation, not a later forward or an
+        # inference from tactic IDs. Keep candidates and returned timings intact.
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as trace:
+            elapsed = original_profile(
+                self, runner, inputs, tactic, tuning_config, *args, **kwargs
+            )
+        if not math.isfinite(elapsed):
+            return elapsed
+        successful_profiles += 1
+        cuda_events = [
+            event
+            for event in trace.events()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+        ]
+        successful_cuda_profiles += bool(cuda_events)
+        if any(
+            # These are the two SwapAB variants of the Blackwell FINALIZE
+            # fusion op; an unfused finalizeMoeRoutingKernel must not count.
+            any(
+                fusion_op in event.name
+                for fusion_op in (
+                    "ScaledAccPerRowBiasPerColScaleScatter",
+                    "ScaledAccPerColBiasPerRowScaleScatter",
+                )
+            )
+            for event in cuda_events
+        ):
+            finalized_tactics.add(tactic)
+        return elapsed
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", observe_profile)
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        # Reuse the existing quantization-aware numerical oracle. One real token
+        # bucket is sufficient; the workspace bound also depends on the tactics.
+        with autotune(True, tuning_buckets=(1,)):
+            _run_moe_nvfp4(
+                batch_size=1,
+                hidden_size=128,
+                num_experts=2,
+                top_k=2,
+                intermediate_size=128,
+                otype=torch.float16,
+                wtype=torch.float8_e4m3fn,
+                quantized_input=False,
+                activation_type=ActivationType.Swiglu,
+                use_4over6=False,
+                use_autotune=True,
+            )
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+
+    # A long JIT build can invalidate the initial probe. Wait until all tactics
+    # and the numerical check finish before treating empty traces as unavailable.
+    if not finalized_tactics and successful_profiles and not successful_cuda_profiles:
+        pytest.skip(
+            "torch.profiler records no CUDA activity during successful GEMM2 profiling"
+        )
+    assert finalized_tactics, "Cold GEMM2 autotuning did not profile a FINALIZE kernel"
 
 
 def test_moe_nvfp4_pinned_4over6_requires_nvfp4():
@@ -2911,17 +3045,21 @@ def test_moe_w4a8(
     reason="NVFP4 is only supported on SM100+",
 )
 @_CUTLASS_MOE_ARCH_SKIP
-def test_moe_nvfp4_unswizzled_input_sf():
+@pytest.mark.parametrize("hidden_size", [128, 96, 160])
+def test_moe_nvfp4_unswizzled_input_sf(hidden_size):
     """Test cutlass_fused_moe with swizzled_input_sf=False (linear layout input_sf).
 
     In FP4 allgather/alltoall scenarios, the input scaling factors received after
     communication are in linear layout (not swizzled). This test verifies that
     passing swizzled_input_sf=False produces the same output as first swizzling
     the input_sf and passing swizzled_input_sf=True.
+
+    hidden_size 96 and 160 are not multiples of 64: the kernel pads its own
+    scale-factor block to 64 columns, while a linear input row keeps
+    hidden_size / 16 scale factors.
     """
     torch.manual_seed(42)
     batch_size = 32
-    hidden_size = 128
     intermediate_size = 128
     num_experts = 4
     top_k = 2
@@ -3028,6 +3166,63 @@ def test_moe_nvfp4_unswizzled_input_sf():
     )
 
     torch.testing.assert_close(output_swizzled, output_linear, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] not in [10],
+    reason="MXFP8xMXFP8 is only supported on SM100 for now",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("hidden_size", [128, 64, 192])
+def test_moe_mxfp8_mxfp8_unswizzled_input_sf(hidden_size):
+    """MXFP8xMXFP8 with linear input_sf must match the swizzled input_sf result.
+
+    hidden_size 64 and 192 are not multiples of 128: the kernel pads its own
+    scale-factor block to 128 columns, while a linear input row keeps
+    hidden_size / 32 scale factors.
+    """
+    torch.manual_seed(42)
+    otype = torch.bfloat16
+    e, m, n, k, top_k = 4, 32, 128, hidden_size, 2
+
+    x = torch.randn(m, k, dtype=otype).cuda()
+    w1 = torch.randn((e, 2 * n, k), device="cuda", dtype=otype) / 10
+    w2 = torch.randn((e, k, n), device="cuda", dtype=otype) / 10
+    mxfp8_w1, mxfp8_w1_scale = quant_mxfp8_batches(w1, e)
+    mxfp8_w2, mxfp8_w2_scale = quant_mxfp8_batches(w2, e)
+
+    router_logits = torch.randn(m, e, dtype=otype).cuda()
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+
+    fake_input_scale = torch.ones(e, device=x.device, dtype=torch.float32)
+    quant_scales = [
+        pack_mxfp8_scales_u8_to_int32_batches(mxfp8_w1_scale, 2 * n, k),
+        fake_input_scale,
+        pack_mxfp8_scales_u8_to_int32_batches(mxfp8_w2_scale, k, n),
+        fake_input_scale,
+    ]
+
+    outputs = {}
+    hidden_states = {}
+    for swizzled in (True, False):
+        hidden_states[swizzled], input_sf = mxfp8_quantize(x, swizzled, 32)
+        outputs[swizzled] = torch.zeros_like(x)
+        fused_moe.cutlass_fused_moe(
+            hidden_states[swizzled],
+            selected_experts.to(torch.int),
+            routing_weights,
+            mxfp8_w1.contiguous(),
+            mxfp8_w2.contiguous(),
+            otype,
+            quant_scales=quant_scales,
+            input_sf=input_sf,
+            swizzled_input_sf=swizzled,
+            use_mxfp8_act_scaling=True,
+            output=outputs[swizzled],
+        )
+
+    assert torch.equal(hidden_states[True], hidden_states[False])
+    torch.testing.assert_close(outputs[True], outputs[False], rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])

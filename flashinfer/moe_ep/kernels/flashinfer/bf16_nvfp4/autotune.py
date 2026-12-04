@@ -137,9 +137,10 @@ def autotune_bf16_nvfp4_mega_moe(
     warmup_iters: int = 3,
     timed_iters: int = 10,
     process_group: Any = None,
+    force_tune: bool = True,
     swiglu_alpha: Optional[float] = None,
     swiglu_beta: Optional[float] = None,
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     """Collectively tune W4A16 on staged BF16 inputs and prepared NVFP4 weights.
 
     Time the asynchronous full wrapper, including post-FC2 routing reduction,
@@ -149,6 +150,8 @@ def autotune_bf16_nvfp4_mega_moe(
     At least one eager preparation forward runs before each capture, even
     when ``warmup_iters=0``, to compile the integrated kernel.
     ``process_group`` selects the EP group; ``None`` uses the default group.
+    Explicit calls search afresh by default. ``force_tune=False`` follows the
+    active v2 context and returns None on a replay miss.
     Candidate failures abort the sweep; distributed failure recovery belongs
     to the caller, since preparation also allocates symmetric storage.
     """
@@ -172,7 +175,6 @@ def autotune_bf16_nvfp4_mega_moe(
 
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         _session_candidates,
-        autotune_knobs,
         resolve_gate_up_clamp,
         tuner,
     )
@@ -251,50 +253,39 @@ def autotune_bf16_nvfp4_mega_moe(
             _sample_graph_seconds(candidate_launch, timed_iters, process_group)
         )
 
-    def record(winner, p50_s):
-        from flashinfer.moe_ep.core.tuning import tuning_live_tokens
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            record_knobs,
-        )
-
+    def record_fields():
         current = frontend.config
-        live_tokens = tuning_live_tokens(
-            num_tokens, current.num_tokens_per_rank, process_group
+        return dict(
+            dtype="bf16_nvfp4",
+            world_size=current.world_size,
+            hidden=current.hidden,
+            intermediate=current.intermediate,
+            num_experts=current.num_total_experts,
+            topk=current.num_topk,
+            max_tokens=current.num_tokens_per_rank,
+            combine_dtype="bf16",
+            apply_routing_weights_before_fc2=current.apply_routing_weights_before_fc2,
+            use_custom_finalize=current.use_custom_finalize,
+            gate_up_clamp=current.gate_up_clamp,
+            batch_invariant=current.batch_invariant,
+            handoff_norm=current.has_fc1_norm_const,
+            **batch_invariant_variant_kwargs(current)
+            if current.batch_invariant
+            else {},
+            source="autotune_graph_events",
         )
-        if current.rank == 0:
-            record_knobs(
-                winner,
-                dtype="bf16_nvfp4",
-                world_size=current.world_size,
-                hidden=current.hidden,
-                intermediate=current.intermediate,
-                num_experts=current.num_total_experts,
-                topk=current.num_topk,
-                max_tokens=current.num_tokens_per_rank,
-                live_tokens=live_tokens,
-                combine_dtype="bf16",
-                apply_routing_weights_before_fc2=current.apply_routing_weights_before_fc2,
-                use_custom_finalize=current.use_custom_finalize,
-                gate_up_clamp=current.gate_up_clamp,
-                batch_invariant=current.batch_invariant,
-                handoff_norm=current.has_fc1_norm_const,
-                **(
-                    batch_invariant_variant_kwargs(current)
-                    if current.batch_invariant
-                    else {}
-                ),
-                p50_us=p50_s * 1e6,
-                source="autotune_graph_events",
-            )
 
-    return autotune_knobs(
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol import (
+        choose_knobs,
+    )
+
+    return choose_knobs(
         frontend,
         launch,
         candidates,
         label="bf16_nvfp4_mega",
         warmup_iters=warmup_iters,
         timed_iters=timed_iters,
-        on_winner=record,
         prepare_launch=prepare_launch,
         config_overrides=overrides,
         candidate_filter=lambda proposed: _session_candidates(
@@ -305,6 +296,14 @@ def autotune_bf16_nvfp4_mega_moe(
         ),
         process_group=process_group,
         measure_launch=measure,
+        workspace=symm_buffer,
+        record_fields=record_fields,
+        num_tokens=num_tokens,
+        force_tune=force_tune,
+        valid_knobs=tuner.is_valid_bf16_nvfp4_for_config,
+        execution_contract={
+            "output": "unfinalized" if cfg.use_custom_finalize else "copy"
+        },
     )
 
 

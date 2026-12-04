@@ -378,8 +378,19 @@ it, since the crossovers depend on the fabric.
 ``(world_size, numel, elem_size)`` triple, and returns ``None`` only for shapes
 the kernels cannot run.
 
-The kernels spin on peer flags with no timeout, so ranks that disagree on
-shape, dtype or call order hang rather than raise. One workspace serves one
+By default the kernels spin on peer flags with no timeout, so ranks that
+disagree on shape, dtype or call order usually hang rather than raise; two
+swapped calls with the same shape and configuration can instead complete and
+combine unrelated inputs, which no timeout detects. Setting
+``FLASHINFER_PCIE_IPC_TIMEOUT_S`` before the first workspace is built bounds
+the kernels' wait for a peer: a rank that waits longer than that many seconds
+reports where it was waiting and traps, so the call fails with a CUDA error
+instead of hanging. The CUDA context is unusable afterwards, so the process
+must restart. The bound covers the kernels only: the first call for a shape
+without an explicit launch configuration runs a process-group collective,
+which the process group's own timeout governs. Unset or ``0`` keeps the
+unbounded wait and builds the same kernels as before.
+One workspace serves one
 CUDA stream; use :meth:`~PcieIpcAllReduceWorkspace.rebind_stream` after
 ordering the two if a move is genuinely needed.
 
@@ -1135,6 +1146,8 @@ MNNVL CuTe DSL Fused Collectives
     supports_all_gather_gated_residual_next_rmsnorm
     all_gather_gated_residual_next_rmsnorm
     MNNVLCuteDSLAllGatherNormQuantWorkspace
+    PushPlane
+    supports_push_plane
     supports_all_gather_rmsnorm_fp4_quantize
     all_gather_rmsnorm_fp4_quantize
 
@@ -1150,3 +1163,32 @@ Mixed Communication
     MixedCommMode
     MixedCommHandler
     run_mixed_comm
+
+RDMA MoE AlltoAll
+----------------
+
+Expert-major dispatch and weighted combine on SM120 with RDMA-capable NICs.
+Supports independent BF16, FP8 and NVFP4 dispatch/combine codecs, optional
+BF16 receive conversion, and opaque byte-preserving dispatch.
+The implementation uses JIT compilation against the validated NCCL/GDAKI SDK.
+See the :doc:`usage and numerical contracts <rdma_moe_alltoall>` and
+:doc:`dependency requirements <../development/rdma_moe_alltoall_dependencies>`.
+
+.. currentmodule:: flashinfer.comm
+
+.. autoclass:: RdmaDispatchLayout
+    :members:
+
+.. autoclass:: RdmaMoeAlltoAllConfig
+    :members:
+
+.. autoclass:: RdmaMoeAlltoAll
+    :members: dispatch, combine, backend_info, close
+
+.. currentmodule:: flashinfer.comm.rdma_moe_alltoall
+
+.. autoclass:: DispatchResult
+    :members:
+
+.. autoclass:: CombineResult
+    :members:

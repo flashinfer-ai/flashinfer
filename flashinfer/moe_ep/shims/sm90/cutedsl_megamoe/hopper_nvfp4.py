@@ -37,7 +37,17 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, Literal, Optional, Protocol, Tuple
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    Literal,
+    Optional,
+    Protocol,
+    Tuple,
+    cast,
+)
 
 import torch
 
@@ -56,6 +66,7 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
     sym_zeros,
 )
 from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+    default_fp4_fc2_act_scale_k,
     MegaMoEHopperMxfp4Config,
     MegaMoEHopperMxfp4Frontend,
     MegaMoEHopperMxfp4Inputs,
@@ -382,7 +393,9 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             ("fc2_logical_storage_k", c.intermediate, c.intermediate // 2),
             ("nvfp4_conversion", dataclasses.astuple(c.nvfp4_conversion)),
             ("compact_pull_buffer", c.compact_pull_buffer),
+            ("fc2_act_scale_k", c.fc2_act_scale_k),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
+            ("fc2_row_store", c.fc2_row_store),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 
@@ -601,8 +614,15 @@ def resolve_hopper_nvfp4_knobs(
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     use_tuning_cache: bool = True,
+    fc2_act_scale_k: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Read a compatible NV tuning entry, then use the reference heuristic."""
+    """Read a compatible NV tuning entry, then use the reference heuristic.
+
+    Cache entries are keyed by the h block; every choice must be able to
+    form it (M=256 cooperative for 1x128).
+    """
+    if fc2_act_scale_k is None:
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
     if type(use_tuning_cache) is not bool:
         raise ValueError("use_tuning_cache must be a bool")
     routing_profile = normalize_sm90_routing_profile(routing_profile)
@@ -634,9 +654,15 @@ def resolve_hopper_nvfp4_knobs(
     if effective_overlap is None and profile is not None:
         effective_overlap = profile["requested_config"]["nvfp4_fc1_k256_overlap"]
 
+    from .mxfp4_tuner import is_hopper_mxfp4_tactic_h_block_compatible
+
     def compatible(tactic: Dict[str, Any]) -> bool:
         tile = tactic["mma_tiler_mnk"]
         if hidden % tile[2] or intermediate % tile[2]:
+            return False
+        if not is_hopper_mxfp4_tactic_h_block_compatible(
+            tactic, fc2_act_scale_k=fc2_act_scale_k
+        ):
             return False
         try:
             validate_nvfp4_fc1_overlap_override(
@@ -680,6 +706,7 @@ def resolve_hopper_nvfp4_knobs(
                 intermediate=intermediate,
                 num_experts=num_total_experts,
                 world_size=world_size,
+                fc2_act_scale_k=fc2_act_scale_k,
             ),
         )
         if cached is not None:
@@ -692,16 +719,33 @@ def resolve_hopper_nvfp4_knobs(
             if cached is not None and compatible(cached):
                 return cached
 
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
+        hopper_fp4_shared_default_tactic,
+    )
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner import (
         _ordered_base_candidates,
     )
 
-    choices = ([] if profile is None else [profile["requested_tactic"]]) + list(
+    shared = hopper_fp4_shared_default_tactic(
+        num_max_tokens,
+        hidden=hidden,
+        intermediate=intermediate,
+        num_experts=num_total_experts,
+        world_size=world_size,
+        num_topk=num_topk,
+        routing_profile=routing_profile,
+        fc2_act_scale_k=fc2_act_scale_k,
+    )
+    choices = (
+        ([] if profile is None else [profile["requested_tactic"]])
+        + ([] if shared is None else [shared])
+    ) + list(
         _ordered_base_candidates(
             num_max_tokens,
             hidden=hidden,
             intermediate=intermediate,
             routing_profile=routing_profile,
+            fc2_act_scale_k=fc2_act_scale_k,
         )
     )
     for candidate in choices:
@@ -757,8 +801,11 @@ def _resolve_hopper_nvfp4_mega_moe_config(
     nvfp4_kperm: int = 64,
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
+    fc2_act_scale_k: Optional[int] = None,
 ) -> MegaMoEHopperNvfp4Config:
     """Resolve the complete NVFP4 constructor request without allocation."""
+    if fc2_act_scale_k is None:
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
 
     routing_profile = normalize_sm90_routing_profile(routing_profile)
     manual_geometry = any(
@@ -807,8 +854,11 @@ def _resolve_hopper_nvfp4_mega_moe_config(
             pingpong=False if pingpong is None else pingpong,
             mma_tiler_mnk=(
                 (
-                    (128, 32, 256)
+                    # One 1x128 h block per M=256 task tile.
+                    (256 if fc2_act_scale_k == 128 else 128, 32, 256)
                     if nvfp4_fc1_k256_overlap is True
+                    else (256, 32, 128)
+                    if fc2_act_scale_k == 128
                     else _NVFP4_MMA_TILER_DEFAULT
                 )
                 if mma_tiler_mnk is None
@@ -833,6 +883,7 @@ def _resolve_hopper_nvfp4_mega_moe_config(
             routing_profile=routing_profile,
             nvfp4_kperm=nvfp4_kperm,
             nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap,
+            fc2_act_scale_k=fc2_act_scale_k,
         )
         # Match the established FP8 shim's precedence rule: an explicit
         # caller token-back choice wins over a cache entry.
@@ -883,14 +934,20 @@ def _resolve_hopper_nvfp4_mega_moe_config(
         epi_flag_batch=epi_flag_batch,
         nvfp4_kperm=nvfp4_kperm,
         routing_profile=routing_profile,
+        # Placeholder valid for the M=128 base geometry; the requested h
+        # block is applied together with the resolved geometry below.
+        fc2_act_scale_k=64,
     )
-    if resolved:
+    if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
         # complete tactic (legacy 17/19-field inputs reset omitted strategies).
         # Manual selection uses an internal geometry
         # mapping assembled above; the concrete config performs value
         # validation without pretending it is a complete external tactic.
-        config = dataclasses.replace(config, **resolved)
+        # The h scale block is validated against the final geometry.
+        config = dataclasses.replace(
+            config, **resolved, fc2_act_scale_k=cast(Literal[64, 128], fc2_act_scale_k)
+        )
         if not isinstance(config, MegaMoEHopperNvfp4Config):
             raise RuntimeError("NVFP4 knob application changed config type.")
     if not manual_selector and knobs is None and nvfp4_fc1_k256_overlap is None:
@@ -959,6 +1016,7 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
     nvfp4_kperm: int = 64,
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
+    fc2_act_scale_k: Optional[int] = None,
 ) -> MegaMoEHopperNvfp4SymmBuffer:
     """Allocate symmetric inputs and a fused NVFP4 frontend.
 
@@ -1013,6 +1071,7 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
         nvfp4_kperm=nvfp4_kperm,
         nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap,
         routing_profile=routing_profile,
+        fc2_act_scale_k=fc2_act_scale_k,
     )
     return _get_symm_buffer_for_hopper_nvfp4_mega_moe_from_resolved_config(config)
 

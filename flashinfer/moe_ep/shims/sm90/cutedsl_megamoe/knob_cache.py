@@ -124,14 +124,16 @@ def _is_mxfp4_dtype(dtype: Any) -> bool:
 
 
 def _format_label(dtype: str) -> str:
+    if dtype.startswith("sm90_w_int4_"):
+        return "INT4"
     return "NVFP4" if dtype.startswith("sm90_w_nvfp4_") else "MXFP4"
 
 
 def _requires_hardware_provenance(dtype: Any) -> bool:
-    # NV uses the same strict hardware axes, with its own format/domain hash.
+    # Packed formats share hardware axes, with independent format/domain hashes.
     # Existing MX keys and matching behavior remain unchanged.
     return _is_mxfp4_dtype(dtype) or (
-        isinstance(dtype, str) and dtype.startswith("sm90_w_nvfp4_")
+        isinstance(dtype, str) and dtype.startswith(("sm90_w_nvfp4_", "sm90_w_int4_"))
     )
 
 
@@ -473,6 +475,9 @@ def resolve_knobs(
     max_tokens: int,
     live_tokens: Optional[int] = None,
     gate_up_clamp: Optional[float] = None,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    ranks_per_node: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else built-in heuristic.
 
@@ -492,11 +497,42 @@ def resolve_knobs(
         live_tokens=live_tokens,
         gate_up_clamp=gate_up_clamp,
     )
-    if cached is not None:
-        return cached, "cache"
-    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.tuner import default_knobs
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.tuner import (
+        GEOMETRY_KNOBS,
+        default_knobs,
+        is_valid,
+    )
 
-    return default_knobs(max_tokens, fp8_scale_mode=fp8_scale_mode), "heuristic"
+    if cached is not None and fp8_scale_mode not in ("per_tensor", "blockwise"):
+        return cached, "cache"
+    knobs = default_knobs(
+        max_tokens,
+        fp8_scale_mode=fp8_scale_mode,
+        world_size=world_size,
+        num_experts=num_experts,
+        num_topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        generate_c=generate_c,
+        deterministic=deterministic,
+        ranks_per_node=ranks_per_node,
+    )
+    if cached is not None:
+        # FP8 entries carry no kernel-version axis: skip a winner the current
+        # kernel rejects (e.g. a blockwise M128 / ping-pong tile recorded
+        # before the 1x128 FC2-activation scales) instead of failing at
+        # workspace creation.  Geometry an entry omits comes from the table,
+        # as in the shim's merge.
+        table_geometry = {k: knobs[k] for k in GEOMETRY_KNOBS}
+        if is_valid({**table_geometry, **cached}, fp8_scale_mode=fp8_scale_mode):
+            return cached, "cache"
+        warnings.warn(
+            f"[moe_ep-knob-cache] ignoring cached knobs {cached} for "
+            f"fp8_scale_mode={fp8_scale_mode!r}: the current kernel rejects "
+            "them; using the built-in heuristic.",
+            stacklevel=2,
+        )
+    return knobs, "heuristic"
 
 
 __all__ = [
