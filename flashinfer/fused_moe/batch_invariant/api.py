@@ -17,7 +17,18 @@ import math
 import operator
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -241,27 +252,58 @@ def kept_weights(view: Any, key: Any) -> Tuple[Any, Any]:
     return None, (token, tensors, state, state(tensors))
 
 
+def _tensors_in(obj: Any) -> Iterator[torch.Tensor]:
+    """The tensors of ``obj``: itself, or those of a (nested) tuple or list."""
+    if isinstance(obj, torch.Tensor):
+        yield obj
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            yield from _tensors_in(item)
+
+
+def _storages(tensors: Iterable[torch.Tensor]) -> frozenset:
+    """The storages of ``tensors``, by address: two tensors alias one memory when they share one."""
+    return frozenset(t.untyped_storage().data_ptr() for t in tensors)
+
+
+#: In a kept weights object's operands: this set is built at every launch (one of its tensors is a copy).
+_PER_LAUNCH: tuple = ("per launch",)
+
+
 def keep_weights(view: Any, ticket: Any, key: Any, w: Any) -> None:
     """Keep ``w``, built and checked from ``view`` after ``ticket`` was taken, for the next :func:`kept_weights` under
     ``key``. A view that changed in between has another token and a tensor changed in between another state, so what is
-    kept here is never handed out for either."""
+    kept here is never handed out for either. Kept only when every tensor of ``w`` aliases a tensor of the view: a copy
+    would not follow a write to the view's tensor that leaves its version and pointer as they were (a write under
+    ``torch.inference_mode()``, through ``.data`` or through another alias of the memory)."""
     if ticket is not None:
         token, tensors, state, checked = ticket
+        own = _storages(tensors)
+        if not _storages(_tensors_in(list(vars(w).values()))) <= own:
+            return
         # the runner's own object, never a caller's: what the launch derives from it may stay with it
         w.__dict__["_ops"] = {}
+        w.__dict__["_own"] = own
         view._kept = (token, key, w, tensors, state, checked)
 
 
 def launch_operands(w: Any, build: Callable[..., tuple], *args: Any) -> tuple:
     """``build(w, *args)``: what a fused launch derives from the weights alone (the kernel views of the weight tensors, the
     chain objects), built once per ``args`` for a weights object a view keeps (:func:`keep_weights`: read, checked and
-    dropped with the view) and at every call for any other (a caller's object may change between calls)."""
+    dropped with the view) and at every call for any other (a caller's object may change between calls). Only operands
+    that alias the weights' memory stay: a set with a tensor that is a copy (the flattened bytes of a scale buffer that
+    is not contiguous) is built at every launch, as for a caller's object, so it follows every write to the weights and a
+    graph captured after an eager call records the copy."""
     kept = w.__dict__.get("_ops")
     if kept is None:
         return build(w, *args)
     ops = kept.get(args)
     if ops is None:
-        ops = kept[args] = build(w, *args)
+        ops = build(w, *args)
+        aliases = _storages(_tensors_in(ops)) <= w.__dict__["_own"]
+        kept[args] = ops if aliases else _PER_LAUNCH
+    elif ops is _PER_LAUNCH:
+        ops = build(w, *args)
     return ops
 
 
