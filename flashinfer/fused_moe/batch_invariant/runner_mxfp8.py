@@ -216,16 +216,20 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
         return dict(align=_names.GROUP_ALIGN)
 
     # ---- the weight view -------------------------------------------------------------------------------------------
-    def _weights_from_view(self, view):
+    def _read_weights(self, view):
         """The view as the kernels consume it; a view without this pair's tag is refused by name (``from_view``). The
         checks are the part's instruction class's, so what a view keeps is kept under that class."""
         in_fmt = self._in_fmt or "mxfp8"
         w, ticket = _names.kept_weights(view, in_fmt)
-        if w is None:
-            w = _names.MoEWeightsMXFP8.from_view(view)
+        if w is not None:
+            return w, None
+        w = _names.MoEWeightsMXFP8.from_view(view)
+
+        def pending() -> None:
             _names.check_weights(w, in_fmt)
             _names.keep_weights(view, ticket, in_fmt, w)
-        return w
+
+        return w, pending
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1, w.w1_sf, w.w2, w.w2_sf]

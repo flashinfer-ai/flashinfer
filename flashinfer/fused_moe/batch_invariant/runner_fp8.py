@@ -101,13 +101,17 @@ class BatchInvariantFp8PerTensorRunner(BatchInvariantMoeRunnerBase):
             )
 
     # ---- the weight view -------------------------------------------------------------------------------------------
-    def _weights_from_view(self, view):
+    def _read_weights(self, view):
         w, ticket = _names.kept_weights(view, CLASS)
-        if w is None:
-            w = _names.MoEWeightsE4M3.from_view(view)
+        if w is not None:
+            return w, None
+        w = _names.MoEWeightsE4M3.from_view(view)
+
+        def pending() -> None:
             _names.check_weights(w)
             _names.keep_weights(view, ticket, CLASS, w)
-        return w
+
+        return w, pending
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1q, w.w2q, w.s_w1, w.s_w2, w.s_x, w.s_inter, w.m_inter]

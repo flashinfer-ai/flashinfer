@@ -181,10 +181,10 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
     def _act_tensors_of(
         self, act: MoEActivationPack, weights: MoEWeightPack
-    ) -> Tuple[List[torch.Tensor], Any]:
+    ) -> Tuple[List[torch.Tensor], Any, Any]:
         # the class is the prepared weights' block size: the activation scales are checked against it
-        w = self._weights_from_view(weights.get_view(self.backend_key))
-        return self._act_tensors(act, w.block), w
+        w, pending = self._read_weights(weights.get_view(self.backend_key))
+        return self._act_tensors(act, w.block), w, pending
 
     def _act_tensors(
         self, act: MoEActivationPack, block: int = QBLOCK
@@ -246,13 +246,17 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         return [x, sx]
 
     # ---- the weight view -------------------------------------------------------------------------------------------
-    def _weights_from_view(self, view):
+    def _read_weights(self, view):
         w, ticket = _names.kept_weights(view, CLASS)
-        if w is None:
-            w = _names.MoEWeightsE4M3BS.from_view(view)
+        if w is not None:
+            return w, None
+        w = _names.MoEWeightsE4M3BS.from_view(view)
+
+        def pending() -> None:
             _names.check_weights(w)
             _names.keep_weights(view, ticket, CLASS, w)
-        return w
+
+        return w, pending
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1, w.w1_sf, w.w2, w.w2_sf]

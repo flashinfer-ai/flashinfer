@@ -28,7 +28,7 @@ the fused op.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -434,15 +434,30 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         return s
 
     # ---- the weight view (format hooks) -------------------------------------------------------------------------------
-    def _weights_from_view(self, view):
-        """The weight view as the kernels consume it (``MoEWeights`` / ``MoEWeightsE4M3``), its tensors checked against
-        the bodies' operand rules: the pack is the call's one validation, of the weights too. A view that keeps what was
-        built from it (``api._WeightView``) is read and checked once, until it or one of its tensors changes."""
+    def _read_weights(self, view) -> Tuple[Any, Optional[Callable[[], None]]]:
+        """``(w, pending)``: the weight view as the kernels consume it (``MoEWeights`` / ``MoEWeightsE4M3``). A view that
+        keeps what was built from it (``api._WeightView``) hands that object out, read and checked before (``pending``
+        None), until it or one of its tensors changes. Otherwise ``w`` is read from the view and ``pending()`` checks its
+        tensors against the bodies' operand rules and keeps it: the pack calls it after its own comparison of the weights
+        with the configuration, whose refusal is the typed one (a view for another shape or activation is unsupported, not
+        malformed), and before anything is launched."""
         w, ticket = _api.kept_weights(view, self.CLASS)
-        if w is None:
-            w = _api.MoEWeights.from_view(view)
+        if w is not None:
+            return w, None
+        w = _api.MoEWeights.from_view(view)
+
+        def pending() -> None:
             _api.check_weights(w)
             _api.keep_weights(view, ticket, self.CLASS, w)
+
+        return w, pending
+
+    def _weights_from_view(self, view):
+        """The weight view as the kernels consume it, its tensors checked against the bodies' operand rules (the pack's
+        own path is :meth:`_read_weights`, which leaves the check until after the pack's typed refusals)."""
+        w, pending = self._read_weights(view)
+        if pending is not None:
+            pending()
         return w
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
@@ -482,10 +497,11 @@ class BatchInvariantMoeRunnerBase(MoERunner):
 
     def _act_tensors_of(
         self, act: MoEActivationPack, weights: MoEWeightPack
-    ) -> Tuple[List[torch.Tensor], Any]:
+    ) -> Tuple[List[torch.Tensor], Any, Optional[Callable[[], None]]]:
         """The pack's activation tensors for this weight pack, and the weights when the class read the view for them (else
-        ``None``: the pack reads it); a class whose activation layout follows the prepared weights overrides this."""
-        return self._act_tensors(act), None
+        ``None``: the pack reads it) with their pending check (:meth:`_read_weights`); a class whose activation layout
+        follows the prepared weights overrides this."""
+        return self._act_tensors(act), None, None
 
     def _plan_form(self, T: int, H: int) -> dict:
         """The fused route + plan launch's form at this token count (``route_plan``'s ``align`` / ``dual`` / ``pad_align``):
@@ -506,13 +522,13 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         cfg = self.config
         cls = self.CLASS
         plan: List[torch.Tensor] = []
-        xs, w = self._act_tensors_of(act, weights)
+        xs, w, pending = self._act_tensors_of(act, weights)
         x = xs[0]
         T = x.shape[0]
         k, E = cfg.routing.top_k, cfg.routing.num_experts
         e_off, e_local = self._local_experts()
         if w is None:
-            w = self._weights_from_view(weights.get_view(self.backend_key))
+            w, pending = self._read_weights(weights.get_view(self.backend_key))
         if (
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
@@ -540,6 +556,9 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 "a weight view prepared with this layer's activation "
                 "(prepare_weights(..., activation=config.activation))",
             )
+        if pending is not None:
+            # a view read at this call: its tensors against the bodies' operand rules, after the typed refusals above
+            pending()
         mode = act.routing_input_mode
         weights_dtype = torch.float32  # the class's weights from logits are fp32
         w_round = False
