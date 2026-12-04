@@ -77,6 +77,42 @@ _NVFP4_SCALE_GRANULARITY_M = 1
 _NVFP4_SCALE_GRANULARITY_K = 16
 _TMA_CACHE_HINT_EVICT_FIRST = 0x12F0000000000000
 _TMA_CACHE_HINT_EVICT_LAST = 0x14F0000000000000
+_SCHED_BROADCAST_BANK_SIZE = 8
+_SCHED_BROADCAST_BANKS = 2
+_SCHED_BROADCAST_SLOTS = _SCHED_BROADCAST_BANK_SIZE * _SCHED_BROADCAST_BANKS
+
+
+@dsl_user_op
+def _mbarrier_wait_acquire_cluster(
+    mbar_ptr: cute.Pointer,
+    phase: Int32,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+) -> None:
+    """Wait on an mbarrier with ``.acquire.cluster`` PTX semantics.
+
+    Matches cluster-scoped ``mbarrier.arrive`` and ``st.async`` ``complete_tx``
+    releases across CTAs (``cute.arch.mbarrier_wait`` omits ``.scope`` and
+    defaults to ``.acquire.cta`` in PTX).
+    """
+    llvm.inline_asm(
+        None,
+        [
+            mbar_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 "
+        "P1, [$0], $1, 10000000;\n\t"
+        "@P1 bra.uni DONE;\n\tbra.uni LAB_WAIT;\n\tDONE:\n\t}",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.jit
@@ -1461,11 +1497,15 @@ class Sm100W4A16GroupedGemmKernel:
                 cutlass.Int64, self.num_tile_info_stage
             ]
             sched_mbar_ptr: cute.struct.MemRange[
-                cutlass.Int64, 2 if use_cluster_sched_broadcast else 0
+                cutlass.Int64,
+                (_SCHED_BROADCAST_SLOTS + _SCHED_BROADCAST_BANKS)
+                if use_cluster_sched_broadcast
+                else 0,
             ]
             sched_broadcast: cute.struct.Align[
                 cute.struct.MemRange[
-                    cutlass.Int32, 4 if use_cluster_sched_broadcast else 0
+                    cutlass.Int32,
+                    _SCHED_BROADCAST_SLOTS if use_cluster_sched_broadcast else 0,
                 ],
                 16,
             ]
@@ -1659,20 +1699,27 @@ class Sm100W4A16GroupedGemmKernel:
             ),
             defer_sync=True,
         )
-        sched_cluster_pipeline = None
+        sched_full_mbar_base = None
+        sched_empty_mbar_base = None
         if cutlass.const_expr(
             self.use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
         ):
-            sched_cluster_pipeline = pipeline.PipelineAsync.create(
-                barrier_storage=storage.sched_mbar_ptr.data_ptr(),
-                num_stages=1,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(
-                    pipeline.Agent.Thread,
-                    32 * cute.size(self.cluster_shape_mn),
-                ),
-                defer_sync=True,
-            )
+            # Two ping-pong banks of 8 broadcast slots: CTA 0 keeps its claimed
+            # tile offset in registers and broadcasts only to remote peer CTAs,
+            # while each peer issues one cluster-scoped empty arrival per bank
+            # (amortizing Blackwell SM100+ release.cluster memory barriers).
+            sched_full_mbar_base = storage.sched_mbar_ptr.data_ptr()
+            sched_empty_mbar_base = sched_full_mbar_base + _SCHED_BROADCAST_SLOTS
+            if warp_idx == 0:
+                with cute.arch.elect_one():
+                    for _slot in cutlass.range_constexpr(_SCHED_BROADCAST_SLOTS):
+                        cute.arch.mbarrier_init(sched_full_mbar_base + _slot, 1)
+                    for _bank in cutlass.range_constexpr(_SCHED_BROADCAST_BANKS):
+                        cute.arch.mbarrier_init(
+                            sched_empty_mbar_base + _bank,
+                            cute.size(self.cluster_shape_mn) - 1,
+                        )
+            cute.arch.mbarrier_init_fence()
 
         # Tensor memory dealloc barrier init
         tmem = utils.TmemAllocator(
@@ -1921,14 +1968,12 @@ class Sm100W4A16GroupedGemmKernel:
                     cluster_size = cute.size(self.cluster_shape_mn)
                     lane_idx = tidx & 31
                     linear_idx = cutlass.Int32(bidz)
-                    sched_prod_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, 1
-                    )
-                    sched_cons_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Consumer, 1
-                    )
+                    sched_claim_idx = cutlass.Int32(0)
                     sched_broadcast_view = (
-                        cute.make_tensor(sched_broadcast_ptr, cute.make_layout((1,)))
+                        cute.make_tensor(
+                            sched_broadcast_ptr,
+                            cute.make_layout((_SCHED_BROADCAST_SLOTS,)),
+                        )
                         if cutlass.const_expr(cluster_size > 1)
                         else None
                     )
@@ -1978,14 +2023,29 @@ class Sm100W4A16GroupedGemmKernel:
                                     next_off = cute.arch.shuffle_sync(next_off, 0)
                                     linear_idx = num_active_clusters + next_off
                                 else:
+                                    slot = sched_claim_idx & cutlass.Int32(
+                                        _SCHED_BROADCAST_SLOTS - 1
+                                    )
+                                    bank = (
+                                        sched_claim_idx >> cutlass.Int32(3)
+                                    ) & cutlass.Int32(1)
+                                    in_bank = sched_claim_idx & cutlass.Int32(
+                                        _SCHED_BROADCAST_BANK_SIZE - 1
+                                    )
+                                    full_mbar = sched_full_mbar_base + slot
+                                    next_off = cutlass.Int32(0)
                                     if is_first_cta_in_cluster:
-                                        sched_cluster_pipeline.producer_acquire(
-                                            sched_prod_state
-                                        )
-                                        full_mbar = sched_cluster_pipeline.sync_object_full.get_barrier(
-                                            sched_prod_state.index
-                                        )
-                                        next_off = cutlass.Int32(0)
+                                        if sched_claim_idx >= cutlass.Int32(
+                                            _SCHED_BROADCAST_SLOTS
+                                        ) and in_bank == cutlass.Int32(0):
+                                            empty_phase = (
+                                                (sched_claim_idx >> cutlass.Int32(4))
+                                                ^ cutlass.Int32(1)
+                                            ) & cutlass.Int32(1)
+                                            _mbarrier_wait_acquire_cluster(
+                                                sched_empty_mbar_base + bank,
+                                                empty_phase,
+                                            )
                                         if lane_idx == 0:
                                             next_off = cute.arch.atomic_add(
                                                 sched_counter.iterator,
@@ -1994,9 +2054,11 @@ class Sm100W4A16GroupedGemmKernel:
                                                 scope="gpu",
                                             )
                                         next_off = cute.arch.shuffle_sync(next_off, 0)
-                                        if lane_idx < cutlass.Int32(cluster_size):
+                                        if lane_idx > cutlass.Int32(
+                                            0
+                                        ) and lane_idx < cutlass.Int32(cluster_size):
                                             cute.arch.store_async_dsmem(
-                                                sched_broadcast_ptr,
+                                                sched_broadcast_ptr + slot,
                                                 next_off,
                                                 full_mbar,
                                                 lane_idx,
@@ -2008,16 +2070,29 @@ class Sm100W4A16GroupedGemmKernel:
                                                 relaxed=True,
                                                 scope=_nvvm.MemScopeKind.CLUSTER,
                                             )
-                                    sched_prod_state.advance()
-                                    sched_cluster_pipeline.consumer_wait(
-                                        sched_cons_state
-                                    )
-                                    next_off = sched_broadcast_view[0]
-                                    cute.arch.fence_acq_rel_cta()
-                                    sched_cluster_pipeline.sync_object_empty.arrive(
-                                        sched_cons_state.index, cutlass.Int32(0)
-                                    )
-                                    sched_cons_state.advance()
+                                    else:
+                                        full_phase = (
+                                            sched_claim_idx >> cutlass.Int32(4)
+                                        ) & cutlass.Int32(1)
+                                        _mbarrier_wait_acquire_cluster(
+                                            full_mbar,
+                                            full_phase,
+                                        )
+                                        if lane_idx == 0:
+                                            next_off = sched_broadcast_view[slot]
+                                            if in_bank == cutlass.Int32(
+                                                _SCHED_BROADCAST_BANK_SIZE - 1
+                                            ):
+                                                # Cluster-scoped release orders all
+                                                # 8 slot reads in this bank before
+                                                # CTA 0 can reuse the bank.
+                                                cute.arch.mbarrier_arrive(
+                                                    sched_empty_mbar_base + bank,
+                                                    cutlass.Int32(0),
+                                                    scope=_nvvm.MemScopeKind.CLUSTER,
+                                                )
+                                        next_off = cute.arch.shuffle_sync(next_off, 0)
+                                    sched_claim_idx = sched_claim_idx + cutlass.Int32(1)
                                     linear_idx = num_active_clusters + next_off
                             else:
                                 linear_idx = total_units
@@ -2031,7 +2106,49 @@ class Sm100W4A16GroupedGemmKernel:
                     # exit barrier overlaps with the final wave's epilogue.
                     if is_multi_wave and is_first_cta_in_cluster:
                         if cutlass.const_expr(cluster_size > 1):
-                            sched_cluster_pipeline.producer_tail(sched_prod_state)
+                            # Drain any completed bank whose remote peer
+                            # empty-barrier arrival has not yet been awaited so
+                            # CTA 0 does not exit while a remote arrive is in flight.
+                            if sched_claim_idx >= cutlass.Int32(
+                                _SCHED_BROADCAST_BANK_SIZE
+                            ) and (
+                                (
+                                    sched_claim_idx
+                                    - cutlass.Int32(_SCHED_BROADCAST_BANK_SIZE)
+                                )
+                                & cutlass.Int32(_SCHED_BROADCAST_SLOTS - 1)
+                            ) <= cutlass.Int32(_SCHED_BROADCAST_BANK_SIZE):
+                                _mbarrier_wait_acquire_cluster(
+                                    sched_empty_mbar_base,
+                                    (
+                                        (
+                                            sched_claim_idx
+                                            - cutlass.Int32(_SCHED_BROADCAST_BANK_SIZE)
+                                        )
+                                        >> cutlass.Int32(4)
+                                    )
+                                    & cutlass.Int32(1),
+                                )
+                            if sched_claim_idx >= cutlass.Int32(
+                                _SCHED_BROADCAST_SLOTS
+                            ) and (
+                                (
+                                    sched_claim_idx
+                                    - cutlass.Int32(_SCHED_BROADCAST_SLOTS)
+                                )
+                                & cutlass.Int32(_SCHED_BROADCAST_SLOTS - 1)
+                            ) <= cutlass.Int32(_SCHED_BROADCAST_BANK_SIZE):
+                                _mbarrier_wait_acquire_cluster(
+                                    sched_empty_mbar_base + 1,
+                                    (
+                                        (
+                                            sched_claim_idx
+                                            - cutlass.Int32(_SCHED_BROADCAST_SLOTS)
+                                        )
+                                        >> cutlass.Int32(4)
+                                    )
+                                    & cutlass.Int32(1),
+                                )
                         if lane_idx == 0:
                             done_ptr = sched_counter.iterator + 1
                             old_done = cute.arch.atomic_add(
@@ -3409,11 +3526,18 @@ class Sm100W4A16GroupedGemmKernel:
             ),
             smem_buffer_align_bytes,
         )
+        sched_broadcast_bytes = (
+            (_SCHED_BROADCAST_SLOTS + _SCHED_BROADCAST_BANKS) * 8
+            + _SCHED_BROADCAST_SLOTS * 4
+            if use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
+            else 0
+        )
         carveout_smem_bytes = (
             bytes_per_pipeline_stage * accumulator_stage_count
             + c_bytes
             + finalize_metadata_bytes
             + tile_info_bytes
+            + sched_broadcast_bytes
         )
 
         # Compute transform stages if A is in TMEM
