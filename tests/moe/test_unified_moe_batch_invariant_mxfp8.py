@@ -4495,3 +4495,47 @@ def test_the_memo_of_picks_is_bounded():
     assert len(r._picks) > 0
     for T in range(1, 1025, 97):
         assert (r._ranked(T, H), r._plan_in_kernel(T, H), r._pick(T)) == seen[T]
+
+
+def test_a_ranking_computed_across_a_clear_of_the_rankings_is_not_kept(monkeypatch):
+    """A ranking read before another thread cleared the rankings (``clear_rank_cache()``; that thread's own call then
+    takes the runner's memo at the new generation) is returned but not kept: the generation is read before the rankings
+    and the result is stored only when it is unchanged, in a memo that belongs to one generation."""
+    from flashinfer.fused_moe.batch_invariant import runner_mxfp8 as M
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    r = _runner(k=8, E=64, I=256)
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._in_fmt = "mxfp8_k64"
+    r._hidden = 1024
+    H, T = 1024, 7
+    calls = []
+
+    def then_cleared(orig):
+        def ranked(*args, **kw):
+            out = orig(*args, **kw)
+            calls.append(1)
+            if len(calls) == 1:
+                rank.cache_clear()  # another thread clears the rankings ...
+                r._memo()  # ... and takes the memo for its own call
+            return out
+
+        return ranked
+
+    for name in ("ranked_mx",):
+        monkeypatch.setattr(M._names, name, then_cleared(getattr(M._names, name)))
+    g = pick_generation()
+    first = r._ranked(T, H)
+    n = len(calls)
+    assert (
+        pick_generation() == g + 1 and not r._picks
+    )  # nothing derived from the cleared rankings is kept
+    assert r._ranked(T, H) == first and len(calls) == 2 * n and r._picks
+    assert r._ranked(T, H) == first and len(calls) == 2 * n
+    # the decode rule and the pick derived from the kept ranking are kept with it
+    assert r._plan_in_kernel(T, H) in (True, False) and r._pick(T) == (
+        first[0][0],
+        first[1][0],
+    )
+    assert len(calls) == 2 * n

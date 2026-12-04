@@ -133,9 +133,14 @@ def pick_generation() -> int:
 PICKS_MAX = 256
 
 
-def keep_pick(memo: Dict[tuple, tuple], key: tuple, value: tuple) -> tuple:
+def keep_pick(
+    memo: Dict[tuple, tuple], key: tuple, value: tuple, gen: Optional[int] = None
+) -> tuple:
     """``value`` kept under ``key`` in a runner's memo of picks (and returned); the memo starts over at ``PICKS_MAX``
-    entries."""
+    entries. ``gen``: the pick generation read before a value derived from the rankings was computed -- when the rankings
+    were cleared since (another thread's ``clear_rank_cache()``), the value came from the old ones and is not kept."""
+    if gen is not None and gen != _PICK_GENERATION[0]:
+        return value
     if len(memo) >= PICKS_MAX:
         memo.clear()
     memo[key] = value
@@ -678,10 +683,11 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         return [_tactic(c1, c2) for c1 in r1 for c2 in r2]
 
     def _memo(self) -> Dict[tuple, tuple]:
-        """The runner's memoised picks, emptied when the rankings were cleared since they were taken."""
+        """The runner's memoised picks: a new memo when the rankings were cleared since the last one was taken (not the
+        old one emptied: a pick another thread is still computing from the cleared rankings lands in the memo it took)."""
         gen = pick_generation()
         if self._picks_gen != gen:
-            self._picks.clear()
+            self._picks = {}
             self._picks_gen = gen
         return self._picks
 
@@ -692,8 +698,9 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         key = (T, self._hidden)
         p = memo.get(key)
         if p is None:
+            gen = pick_generation()  # before the rankings are read
             r1, r2 = self._ranked(T)
-            p = keep_pick(memo, key, (r1[0], r2[0]))
+            p = keep_pick(memo, key, (r1[0], r2[0]), gen)
         return p
 
     def _cache_key_extras(self) -> tuple:
