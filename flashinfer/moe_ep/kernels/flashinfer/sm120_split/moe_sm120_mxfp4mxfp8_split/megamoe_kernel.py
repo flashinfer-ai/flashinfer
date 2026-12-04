@@ -631,7 +631,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         self.k2_staged_store = (
             split_role == "k2"
             and (self.mainloop_opt & 32) != 0
-            and tuple(mma_tiler_mnk[:2]) == (64, 128)
+            and mma_tiler_mnk[0] == 64 and mma_tiler_mnk[1] in (16, 32, 64, 128)
             and not self.ibgda_k2_direct_staging
             and fc2_output_dtype is cutlass.BFloat16
         )

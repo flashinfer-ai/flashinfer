@@ -1,14 +1,52 @@
 # SM120 W4A8 Split Kernel Drop
 
 This directory contains the SM120 MXFP4/MXFP8 split implementation at commit
-`51c5e066` (on top of the previous drop `3b377cd`).
+`f6d20ba9` (on top of the previous drop `51c5e066` + `7ecf9b9f` + `e300da3d`).
 
 The raw package is named `moe_sm120_mxfp4mxfp8_split`; its weight/activation
 contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
 The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
-## Changes since the previous drop
+## Changes since `51c5e066` (`f6d20ba9`)
+
+`KERNEL_CACHE_ABI=53` (51: flagged dispatch records, 52: decode K2 staged
+stores, 53: fixed-overhead dispatch/combine optimizations). All decode
+heuristic/table changes were dual-route (`balanced` + `power_law`) ABBA-gated
+on 110-SM RTX PRO 5000 (`ep8_2numa`).
+
+- **Flagged dispatch records (`XnumaLayout.rflags`, `select_xnuma_record_flags`)**:
+  Epoch-tagged 8-byte record words eliminate the dispatch-record commit
+  round-trip for EP8 `T in [128, 192]` (chunked) and EP16 `T in [64, 128]`.
+- **Decode `p2p_split` mainloop_opt (`DECODE_MAINLOOP_OPT=64`, `DECODE_MAINLOOP_OPT_STAGED=96`)**:
+  Enables grouped K1 publish (bit 64) for `p2p_split` EP8 decode `T in [64, 128)`
+  and adds SMEM-staged K2 output stores (bit 32 -> 96) for `T in [128, 256]`.
+- **Adaptive `t=0` FC1 weight L2 prefetch (`xnuma_t0_pf`)**:
+  Co-schedules `prefetch.global.L2` of local FC1 weights with the non-chunked
+  decode `xnuma` sender (`4 <= T <= 64`, 48 MB default, 96 MB when `T >= 64`
+  with `evict_first`; off for `T <= 2`). Wired per-layer via
+  `NativeGreenContextGraph.capture(..., xnuma_t0_pf=...)`.
+- **P0+P1 fixed-overhead elimination (`f6d20ba9`)**:
+  - Fused `bump` into `scatter` epilogue (`MEGAMOE_XNUMA_FUSE_BUMP=1`; shared
+    workspace `_xnuma_epoch` starts at `1`).
+  - Warp-specialized `sender_kernel` (warp 0 posts input regions via
+    `gin.put_nbi_thread0` concurrently with warps 1..3 building the SMEM record).
+  - Decoupled same-NUMA and cross-NUMA K1 dispatch barriers (`same_numa_gsync`,
+    `xwait_done`) and CTA0-only K1/K2-finalizer cross-NUMA checks.
+  - Fused forwarder final-batch commit (`FWD_FUSED_COMMIT`), empty-expert
+    pre-masking (`FWD_SKIP_EMPTY`), and tiny-decode early forwarder (`T <= 4`
+    and `T >= 32` with `k2_sms >= 46`).
+- **Dual-route ABBA tuned DSv4.1-Flash EP8 decode anchors (`tuned_table.json`)**:
+  - `T=1`: `40/70` SMs; `T=4`: `64/46` SMs; `T=32`: `56/54` SMs;
+    `T=64`: `fc1_utility_postprocess=on` + `evict_first`;
+    `T=128`: `k2_ready_queue_bundle=2` + `evict_first`.
+- **FlashInfer shim updates (`split_cutedsl/runtime.py`)**:
+  - Wires `select_xnuma_early_forwarder(..., tokens_per_rank=bucket)`,
+    `select_xnuma_record_flags`, uniform workspace `fsplit` (`1` when
+    `max(buckets) <= 4`, else `2`), `xnuma_t0_pf` per-layer prefetch, and
+    initial `_xnuma_epoch = 1` when `MEGAMOE_XNUMA_FUSE_BUMP != "0"`.
+
+## Previous drop (`51c5e066`)
 
 `KERNEL_CACHE_ABI=50` (46: K2 proxy fence, 48: grouped K1 publish and reset
 barrier elision, 49: chunked cross-NUMA dispatch, 50: rank-local combine at

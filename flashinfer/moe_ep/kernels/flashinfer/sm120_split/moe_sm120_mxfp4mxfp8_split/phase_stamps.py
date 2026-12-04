@@ -22,12 +22,21 @@ SLOTS = (
     ("t0", "max"),            # caller stream, right after the start event
     ("sender_in", "min"),
     ("sender_out", "max"),
+    ("sender_pf_out", "max"),
     ("sender_rec_out", "max"),  # chunked xnuma dispatch: last record put issued
+    ("sender_rec_built", "max"),  # xnuma: last record built (before its put)
+    ("sender_rec_put", "min"),    # xnuma: first record put issue starts
+    ("sender_chunk_put", "max"),  # chunked xnuma dispatch: last chunk put issued
+    ("sender_arr_first", "min"),  # diag (MEGAMOE_XNUMA_DIAG_ARRIVAL): record CTA sees a source's dsig
+    ("sender_arr_last", "max"),
     ("k1_entry", "min"),
     ("k1_entry_last", "max"),
     ("k1_bar0", "max"),       # CTA 0 dispatch warps: after the reset barrier
     ("k1_push", "max"),       # CTA 0: after pushing its input rows (push dispatch)
     ("k1_prep", "max"),       # CTA 0: after dispatch_prep
+    ("k1_xwait_in", "max"),   # CTA 0: starts waiting for the cross-NUMA commits
+    ("x_arrive_first", "min"),  # CTA 0: first cross source's dispatch commit observed
+    ("x_arrive_last", "max"),   # CTA 0: last cross source's dispatch commit observed
     ("k1_xwait", "max"),      # CTA 0: after the cross-NUMA commits arrived
     ("k1_dbar", "max"),       # CTA 0: after dispatch_barrier (counts known)
     ("k1_first_tile", "min"),
@@ -59,7 +68,7 @@ SLOTS = (
     ("pull_xwait_ns", "add"),     # chunked xnuma dispatch: wait for a cross row's chunk
 )
 SLOT = {name: i for i, (name, _) in enumerate(SLOTS)}
-N_SLOTS = 40
+N_SLOTS = 48
 _INT64_MAX = (1 << 63) - 1
 
 _buffers = {}

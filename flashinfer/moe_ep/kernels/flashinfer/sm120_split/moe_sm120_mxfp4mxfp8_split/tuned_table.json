@@ -815,6 +815,56 @@
    },
    "entries": [
     {
+     "tokens": 1,
+     "knobs": {
+      "backend": "p2p_split",
+      "dispatch_chunk_tokens": 32,
+      "fc1_utility_postprocess": "on",
+      "k1_ctas_per_sm": 2,
+      "k1_n": 16,
+      "k1_stages": 3,
+      "k2_launch_factor": 2,
+      "k2_n": 32,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "k2_warps": 8,
+      "weight_eviction_policy": "evict_first",
+      "weight_prefetch_ahead": 0,
+      "sms": [
+       40,
+       0,
+       0,
+       70
+      ]
+     },
+     "note": "DSv4.1-Flash EP8 T=1/2 small-T SM split (40/70): eliminates K1 cold-L2 contention and K2 tail stall on 110-SM RTX PRO 5000 (dual-route x dual-seed ABBA vs 64/46)."
+    },
+    {
+     "tokens": 4,
+     "knobs": {
+      "backend": "p2p_split",
+      "dispatch_chunk_tokens": 32,
+      "fc1_utility_postprocess": "on",
+      "k1_ctas_per_sm": 2,
+      "k1_n": 16,
+      "k1_stages": 3,
+      "k2_launch_factor": 2,
+      "k2_n": 32,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "k2_warps": 8,
+      "weight_eviction_policy": "evict_first",
+      "weight_prefetch_ahead": 0,
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ]
+     },
+     "note": "DSv4.1-Flash EP8 T=4..8 anchor (64/46): separates log-nearest lookup from tokens=1 (40/70)."
+    },
+    {
      "tokens": 16,
      "knobs": {
       "backend": "p2p_split",
@@ -899,58 +949,30 @@
       "k2_tail_reclaim": "on",
       "k2_warps": 8,
       "sms": [
-       80,
+       56,
        0,
        0,
-       30
+       54
       ],
       "weight_eviction_policy": "default",
       "weight_prefetch_ahead": 4
      },
-     "p50_us": 867.0,
-     "default_us": 1131.3,
-     "confirm": {
-      "best_us": 885.2,
-      "default_us": 1158.9,
-      "seed": 6197,
-      "incumbent_us": 891.3,
-      "routes": {
-       "balanced": {
-        "best_us": 917.5,
-        "default_us": 1183.7,
-        "incumbent_us": 923.6
-       },
-       "power_law": {
-        "best_us": 854.0,
-        "default_us": 1134.6,
-        "incumbent_us": 860.2
-       }
-      }
-     },
+     "p50_us": 910.8,
+     "default_us": 1191.4,
      "gate": {
       "seeds": "9341,6197",
       "blocks": 1,
       "routes": {
        "balanced": {
-        "new_us": 917.0,
-        "incumbent_us": 923.6,
-        "default_us": 1183.5
+        "new_us": 910.8,
+        "default_us": 1191.4,
+        "incumbent_us": 918.0
        },
        "power_law": {
-        "new_us": 836.6,
-        "incumbent_us": 842.2,
-        "default_us": 1106.9
+        "new_us": 827.4,
+        "default_us": 1108.5,
+        "incumbent_us": 837.8
        }
-      }
-     },
-     "routes": {
-      "balanced": {
-       "best_us": 917.5,
-       "default_us": 1185.8
-      },
-      "power_law": {
-       "best_us": 819.2,
-       "default_us": 1079.3
       }
      }
     },
@@ -958,31 +980,42 @@
      "tokens": 64,
      "knobs": {
       "backend": "p2p_split",
-      "k1_n": 16,
-      "k2_n": 32,
-      "k2_warps": 8,
-      "k1_ctas_per_sm": 2,
-      "k2_launch_factor": 2,
-      "k1_stages": 3,
-      "weight_prefetch_ahead": 4,
-      "fc1_utility_postprocess": "off",
-      "weight_eviction_policy": "default",
-      "k2_tail_reclaim": "on",
       "dispatch_chunk_tokens": 32,
+      "fc1_utility_postprocess": "on",
+      "k1_ctas_per_sm": 2,
+      "k1_n": 16,
+      "k1_stages": 3,
+      "k2_launch_factor": 2,
+      "k2_n": 32,
       "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "k2_warps": 8,
       "sms": [
        80,
        0,
        0,
        30
-      ]
+      ],
+      "weight_eviction_policy": "evict_first",
+      "weight_prefetch_ahead": 4
      },
-     "p50_us": 985.1,
-     "default_us": 1258.5,
-     "confirm": {
-      "best_us": 990.2,
-      "default_us": 1255.9,
-      "seed": 6197
+     "p50_us": 950.3,
+     "default_us": 1264.6,
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 950.3,
+        "default_us": 1264.6,
+        "incumbent_us": 950.8
+       },
+       "power_law": {
+        "new_us": 1077.2,
+        "default_us": 1468.4,
+        "incumbent_us": 1092.6
+       }
+      }
      }
     },
     {
@@ -992,53 +1025,33 @@
       "fc1_utility_postprocess": "on",
       "k1_ctas_per_sm": 2,
       "k2_tail_reclaim": "on",
-      "weight_eviction_policy": "default",
-      "weight_prefetch_ahead": 4
+      "weight_eviction_policy": "evict_first",
+      "weight_prefetch_ahead": 4,
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
+      "k2_launch_factor": 2,
+      "k2_ready_queue_bundle": 2
      },
-     "p50_us": 1237.5,
-     "default_us": 1668.3,
-     "confirm": {
-      "best_us": 1261.1,
-      "default_us": 1704.4,
-      "seed": 6197,
-      "incumbent_us": 1310.5,
-      "routes": {
-       "balanced": {
-        "best_us": 1084.9,
-        "default_us": 1394.7,
-        "incumbent_us": 1093.6
-       },
-       "power_law": {
-        "best_us": 1465.9,
-        "default_us": 2082.8,
-        "incumbent_us": 1570.3
-       }
-      }
-     },
+     "p50_us": 1031.8,
+     "default_us": 1333.6,
      "gate": {
       "seeds": "9341,6197",
       "blocks": 1,
       "routes": {
        "balanced": {
-        "new_us": 1091.8,
-        "default_us": 1392.3,
-        "incumbent_us": 1094.7
+        "new_us": 1031.8,
+        "default_us": 1333.6,
+        "incumbent_us": 1044.3
        },
        "power_law": {
-        "new_us": 1432.1,
-        "default_us": 2041.9,
-        "incumbent_us": 1530.5
+        "new_us": 1307.9,
+        "default_us": 1959.1,
+        "incumbent_us": 1313.9
        }
-      }
-     },
-     "routes": {
-      "balanced": {
-       "best_us": 1095.7,
-       "default_us": 1390.6
-      },
-      "power_law": {
-       "best_us": 1397.7,
-       "default_us": 2001.4
       }
      }
     },
@@ -2001,10 +2014,10 @@
       "k2_launch_factor": 2,
       "k2_tail_reclaim": "on",
       "sms": [
-       80,
+       64,
        0,
        0,
-       30
+       46
       ],
       "weight_prefetch_ahead": 4,
       "k1_t0_prefetch": 64

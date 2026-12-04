@@ -301,6 +301,7 @@ class NativeGreenContextGraph:
     _closed: bool = False
     # p2p_split cross-NUMA transport (transport.xnuma.XnumaTransport) or None.
     _xnuma: Optional[Any] = None
+    _xnuma_t0_pf: Optional[tuple[int, int]] = None
 
     @staticmethod
     def _library_kernels(compiled_kernels: tuple[Any, ...]) -> dict[int, Any]:
@@ -394,6 +395,7 @@ class NativeGreenContextGraph:
         device: Optional[int] = None,
         xnuma: Optional[Any] = None,
         early_forwarder: bool = False,
+        xnuma_t0_pf: Optional[tuple[int, int]] = None,
     ) -> "NativeGreenContextGraph":
         """Capture on ordinary streams, then rebind K1/K2 graph nodes."""
         from cuda.bindings import driver as cuda
@@ -675,6 +677,7 @@ class NativeGreenContextGraph:
             _post_graph_k3=launch_k3 if not streaming_k3 else None,
             _binding_receipts=tuple(binding_receipts),
             _xnuma=xnuma,
+            _xnuma_t0_pf=xnuma_t0_pf,
         )
 
     def launch(self, caller_stream: torch.cuda.Stream) -> None:
@@ -686,7 +689,7 @@ class NativeGreenContextGraph:
             if self._xnuma is not None:
                 # Epoch bump + sender precede the child graph in capture order;
                 # the capture info below then includes them as dependencies.
-                self._xnuma.before_compute(caller_stream)
+                self._xnuma.before_compute(caller_stream, t0_pf=self._xnuma_t0_pf)
             (
                 capture_status,
                 _capture_id,
@@ -735,7 +738,7 @@ class NativeGreenContextGraph:
         self._launch_ready.record(caller_stream)
         self.root_stream.wait_event(self._launch_ready)
         if self._xnuma is not None:
-            self._xnuma.before_compute(self.root_stream)
+            self._xnuma.before_compute(self.root_stream, t0_pf=self._xnuma_t0_pf)
         _check_cuda(
             cuda.cuGraphLaunch(
                 self._graph_exec,

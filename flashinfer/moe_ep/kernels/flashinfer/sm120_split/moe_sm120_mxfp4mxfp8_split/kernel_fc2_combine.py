@@ -966,9 +966,10 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                 iket.range_push('tma_token_fc2')
                 # FC1 ready block holding this K2 token tile. Multiply before
                 # dividing: with a K2 token tile narrower than the K1 ready
-                # tile (N32 under N64) the constant ratio truncated to 0 and
-                # every tile of an expert waited on the bundle counters of the
-                # expert's first ready block (FlashInfer adaptation, VENDOR.md).
+                # tile (e.g. N32 under N64) the constant ratio truncated to 0
+                # and every tile of an expert waited only on the counters of
+                # the expert's first ready block, so a later tile could read
+                # FC1 output that K1 had not written yet.
                 counter_slot = (
                     work_tile_info.cumulative_token_block_count
                     + (

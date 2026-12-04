@@ -121,9 +121,9 @@ off. `MEGAMOE_XNUMA_FSPLIT=1|2|4` (diagnostic) sets the forwarder CTAs per
 cross source; 2 (default) measured best at EP16.
 Chunked dispatch ("scheme A"; `XnumaLayout.chunks` = G, `--xnuma_chunks` /
 `MEGAMOE_XNUMA_CHUNKS=G` with 0 = off, default
-`heuristic.select_xnuma_chunks`: EP8 from 128 tokens per rank with G = 8,
-EP16 from 16 with G = 4; it replaces pack) splits the sender into one record
-CTA and G chunk CTAs per cross owner. The record CTA puts the record, a
+`heuristic.select_xnuma_chunks`: EP8 from 128 to 256 tokens per rank with
+G = 8, EP16 from 16 with G = 4; it replaces pack) splits the sender into one
+record CTA and G chunk CTAs per cross owner. The record CTA puts the record, a
 `map[token] -> packed row | chunk << 24`, the rows per chunk and one aux row
 (scales | top-k weights) per routed row with its own commit (`dsig`), so K1's
 dispatch barrier waits only for the records. Each chunk CTA stages the rows
@@ -135,9 +135,46 @@ is expert-major, reads the map from the inbox and waits (once per warp and
 chunk) for the chunk of each cross row, so same-NUMA rows and early chunks
 are pulled while later chunks are in flight. Phase stamps `sender_rec_out`,
 `k1_xchunk_last` and the per-row `pull_xwait_ns` show the record put and the
-chunk waits. Below 128 tokens per rank at EP8 the cross dispatch is not on
+chunk waits; `sender_rec_built` / `sender_rec_put` / `sender_chunk_put` the
+sender steps, and `k1_xwait_in` / `x_arrive_first` / `x_arrive_last` when K1
+CTA 0 starts waiting and sees the first / last cross record commit.
+`MEGAMOE_XNUMA_DIAG_ARRIVAL=1` (diagnostic, with stamps) makes each record
+CTA also wait for its peer's record (`sender_arr_first` / `sender_arr_last`),
+so arrivals are observed before K1 starts (it delays K1).
+Below 128 tokens per rank at EP8 the cross dispatch is not on
 the critical path (the commits land within a few us of the dispatch barrier)
 and the chunked sender measured 0.3-1.5 % slower, so it stays off there.
+Above 256 tokens per rank at EP8 (`heuristic.XNUMA_CHUNKS_MAX_TOKENS`) the
+span dispatch is kept: the chunked sender puts each cross owner only its
+routed rows, so skewed routes (power-law hot experts, or DSv4.1 top-6
+balanced routes that leave two owners without rows) offer the hot owners'
+NICs up to 2 x a line rate, while the span dispatch puts the same span to
+every cross owner (one line rate per receiving NIC). On the RoCE fabric the
+switch then ECN-marks and DCQCN cuts the senders' QP rates, which recover
+slowly: single EP8 calls stalled for 10-100 ms from 512 tokens per rank
+(K1 spinning on the chunk / record commits). 128 and 256 tokens per rank
+did not stall and keep their 2-6 % chunk gain; from 512 the span dispatch
+gives up 1.5-4 % on random routes.
+Flagged records (`XnumaLayout.rflags`; `MEGAMOE_XNUMA_RECORD_FLAGS=0|1`,
+default `heuristic.select_xnuma_record_flags`: on with the chunked dispatch
+at EP8 128..192 and EP16 64..128 tokens per rank) send the record with a
+plain put and no commit: the strong
+commit signal is an RDMA atomic executed after the write and cost ~8 us
+one way. Every 8-byte word is `epoch_lo32 << 32 | payload` (the NIC places
+an aligned 8-byte word atomically, but the words of one put land in any
+order); the record is `offs[E + 1] | lists[R] (entry | expert << 24) |
+map[T] | rows per chunk | aux rows`, compact, so it is smaller than the
+unflagged E x T record. K1 CTA 0 polls offs and lists, installs them and
+writes the plain counts + lists into the inbox for the forwarder; the pull
+polls the map and aux words it reads. Every 2^31 calls the sender rewrites
+its whole flagged region, so the 32-bit tag cannot alias. DSv4.1 EP8 T128:
+the NUMA0 owners' dispatch barrier moves from ~77 to ~54 us after t0; EP8
+T128 -2.6 % (DSv4.1) / -2.0 % (GLM-5.3) geomean over balanced and power-law
+routes, T256 -0.5 / -0.0 % (off). With the span dispatch (no chunks, not
+pack) the record is only `offs[E + 1] | lists[R]` (the pull reads scales and
+weights from the span) and the span put carries the dispatch commit, which
+K1 CTA 0 waits for next to the record words; it measured -0.1..-0.4 % at
+EP8 T16 / T64 and is opt-in only.
 From 512 tokens per rank the forwarder and the scatter keep four BF16
 rows in flight per 128-thread CTA (all loads before the stores;
 `MEGAMOE_XNUMA_COPY_ROWS` overrides): one 10 KB row at a time left both

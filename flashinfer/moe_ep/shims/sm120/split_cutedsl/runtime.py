@@ -241,11 +241,32 @@ def select_xnuma_options(
     return chunks, bool(owner_combine)
 
 
-def select_xnuma_early_forwarder(kernel_config: Any) -> bool:
+def select_xnuma_record_flags(
+    config: Any,
+    bucket: int,
+    chunks: int,
+) -> bool:
+    """``p2p_split`` flagged dispatch records (``XnumaLayout.rflags``):
+    follows vendored ``heuristic.select_xnuma_record_flags`` by default.
+    ``MEGAMOE_XNUMA_RECORD_FLAGS=0|1`` overrides."""
+
+    override = _env_switch("MEGAMOE_XNUMA_RECORD_FLAGS")
+    if override is not None:
+        return bool(override)
+    from moe_sm120_mxfp4mxfp8_split.heuristic import (
+        select_xnuma_record_flags as select,
+    )
+
+    return bool(select(bucket, config.world_size, chunks))
+
+
+def select_xnuma_early_forwarder(
+    kernel_config: Any,
+    tokens_per_rank: Optional[int] = None,
+) -> bool:
     """``p2p_split`` forwarder placement: forked at graph start on K2's Green
-    Context (vendored ``heuristic.select_xnuma_early_forwarder``: K2 tail
-    reclaim with an N128 tile) instead of after K1.
-    ``MEGAMOE_XNUMA_FWD_CTX=k2|after_k1`` overrides (diagnostic)."""
+    Context (vendored ``heuristic.select_xnuma_early_forwarder``) instead of
+    after K1. ``MEGAMOE_XNUMA_FWD_CTX=k2|after_k1`` overrides (diagnostic)."""
 
     env = os.environ.get("MEGAMOE_XNUMA_FWD_CTX", "").strip()
     if env:
@@ -256,7 +277,7 @@ def select_xnuma_early_forwarder(kernel_config: Any) -> bool:
         select_xnuma_early_forwarder as select,
     )
 
-    return bool(select(kernel_config))
+    return bool(select(kernel_config, tokens_per_rank=tokens_per_rank))
 
 
 def select_graph_compile_bucket(
@@ -414,6 +435,7 @@ class MegaMoESm120W4A8Workspace:
     _xnuma_region: Any = None
     _xnuma_epoch: Any = None
     _xnuma_options: dict[int, tuple[int, bool]] = field(default_factory=dict)
+    _xnuma_rflags: dict[int, bool] = field(default_factory=dict)
     _capture_streams: Any = None
     _storages: dict[int, _ExecutionStorage] = field(default_factory=dict)
     _execution_plans: dict[int, tuple[Any, Any]] = field(default_factory=dict)
@@ -771,7 +793,7 @@ class MegaMoESm120W4A8Frontend:
         self.workspace._execution_plans[bucket] = plan
         return plan
 
-    def _create_xnuma(self, bundle, combine_output: torch.Tensor):
+    def _create_xnuma(self, spec, bundle, combine_output: torch.Tensor):
         """Cross-NUMA transport of this bucket (shared by its layers)."""
 
         from moe_sm120_mxfp4mxfp8_split.transport.xnuma import XnumaTransport
@@ -780,6 +802,7 @@ class MegaMoESm120W4A8Frontend:
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
         chunks, owner_combine = workspace._xnuma_options.get(bucket, (0, False))
+        rflags = workspace._xnuma_rflags.get(bucket, False)
         layout = XnumaLayout(
             world=cfg.world_size,
             n_cross=region.n_cross,
@@ -787,8 +810,10 @@ class MegaMoESm120W4A8Frontend:
             tokens_per_rank=bucket,
             topk=cfg.num_topk,
             hidden=cfg.hidden,
+            fsplit=region.fsplit,
             chunks=chunks,
             ocomb=owner_combine,
+            rflags=rflags,
         )
         inputs = (
             workspace.x[:bucket],
@@ -799,6 +824,7 @@ class MegaMoESm120W4A8Frontend:
         view = SimpleNamespace(
             rank=cfg.rank,
             _kernel_k2=bundle.k2,
+            kernel_config=spec.kernel,
             my_activation=inputs[0],
             my_activation_sf=inputs[1],
             my_topk_idx=inputs[2],
@@ -851,7 +877,9 @@ class MegaMoESm120W4A8Frontend:
                 self.workspace._symmetric_buffers[self.compile_bucket] = symmetric
             combine_output, shared_workspace, rank_combine_ready = symmetric
             xnuma = (
-                self._create_xnuma(bundle, combine_output) if self._p2p_split else None
+                self._create_xnuma(spec, bundle, combine_output)
+                if self._p2p_split
+                else None
             )
             epilogue_args = tuple(
                 torch.ones(
@@ -1116,7 +1144,10 @@ class MegaMoESm120W4A8Frontend:
         # start and bound to K2's Green Context beside the K2 workers.
         early_forwarder = (
             xnuma.compiled_forwarder
-            if xnuma is not None and select_xnuma_early_forwarder(spec.kernel)
+            if xnuma is not None
+            and select_xnuma_early_forwarder(
+                spec.kernel, tokens_per_rank=self.compile_bucket
+            )
             else None
         )
         graph = NativeGreenContextGraph.capture(
@@ -1178,6 +1209,14 @@ class MegaMoESm120W4A8Frontend:
             k2_grid_blocks=k2_launch_clusters,
             xnuma=xnuma,
             early_forwarder=early_forwarder is not None,
+            xnuma_t0_pf=(
+                (
+                    int(inputs.fc1_weight.data_ptr()),
+                    int(inputs.fc1_weight.numel() * inputs.fc1_weight.element_size()),
+                )
+                if xnuma is not None
+                else None
+            ),
         )
         graph_captured = time.monotonic()
         if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
@@ -1192,6 +1231,8 @@ class MegaMoESm120W4A8Frontend:
                 + (
                     f"xnuma_chunks={xnuma.layout.chunks} "
                     f"owner_combine={xnuma.layout.ocomb} "
+                    f"rflags={xnuma.layout.rflags} "
+                    f"fsplit={xnuma.layout.fsplit} "
                     f"early_forwarder={early_forwarder is not None} "
                     if xnuma is not None
                     else ""
@@ -1438,9 +1479,24 @@ def allocate_workspace(
                 raise RuntimeError(
                     f"p2p_split buckets select different chunk counts {chunk_counts}"
                 )
+            workspace._xnuma_rflags = {
+                bucket: select_xnuma_record_flags(config, bucket, chunks)
+                for bucket, (chunks, _) in workspace._xnuma_options.items()
+            }
+            if chunk_counts and any(
+                rf and not workspace._xnuma_options[bucket][0]
+                for bucket, rf in workspace._xnuma_rflags.items()
+            ):
+                raise ValueError(
+                    "p2p_split cannot mix span rflags and chunked buckets on one workspace"
+                )
+            fsplit_env = os.environ.get("MEGAMOE_XNUMA_FSPLIT", "").strip()
+            fsplit = int(fsplit_env) if fsplit_env else (1 if max(buckets) <= 4 else 2)
             # One control-region placement for every bucket: commit words are
-            # cumulative signal-adds keyed by address. It carries the chunk
-            # and owner-combine regions if any bucket uses them.
+            # cumulative signal-adds keyed by address (done[j] expects a uniform
+            # fsplit across every bucket sharing this epoch). It carries the
+            # chunk, owner-combine, and flagged-record regions if any bucket
+            # uses them.
             workspace._xnuma_region = XnumaLayout(
                 world=config.world_size,
                 n_cross=shadow.num_cross,
@@ -1448,11 +1504,19 @@ def allocate_workspace(
                 tokens_per_rank=max(buckets),
                 topk=config.num_topk,
                 hidden=config.hidden,
+                fsplit=fsplit,
                 chunks=max(chunk_counts, default=0),
                 ocomb=any(oc for _, oc in workspace._xnuma_options.values()),
+                rflags=any(workspace._xnuma_rflags.values()),
             )
             reserved_bytes = workspace._xnuma_region.reserved_bytes
-            workspace._xnuma_epoch = torch.zeros((1,), dtype=torch.int64, device="cuda")
+            # When MEGAMOE_XNUMA_FUSE_BUMP is enabled (default), before_compute
+            # skips the standalone bump kernel and scatter increments epoch at
+            # call end, so the shared epoch starts at 1 instead of 0.
+            init_epoch = 1 if os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1") != "0" else 0
+            workspace._xnuma_epoch = torch.full(
+                (1,), init_epoch, dtype=torch.int64, device="cuda"
+            )
         session = create_session(
             rank=config.rank,
             world_size=config.world_size,
@@ -1562,6 +1626,7 @@ __all__ = [
     "select_graph_compile_bucket",
     "select_xnuma_early_forwarder",
     "select_xnuma_options",
+    "select_xnuma_record_flags",
     "set_compile_tokens_per_rank",
     "workspace_compile_buckets",
 ]

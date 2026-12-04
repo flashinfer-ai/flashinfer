@@ -30,6 +30,9 @@ rank's segment 0 (symmetric), right after the P2P arena allocations:
   rscr  [n_cross][4][16] i32        (rlc/ocomb) scatter CTA scratch (per-warp, per-fsplit counts)
   oslot [n_cross][fsplit][ceil(T/fsplit)][topk] i32  (ocomb) forwarder: expert of each local route (-1 none)
   ostate [n_cross][fsplit][ceil(T/fsplit)] i32       (ocomb) forwarder: token partial sent
+  frx   [n_cross][fwords] u64    (rflags) flagged records received from each cross source
+  ftx   [n_cross][fwords] u64    (rflags) flagged records this rank builds for each cross owner
+  fsx   [n_cross][128] i32       (rflags, span) sender scratch: per-expert list offsets, R at [126]
 
 record = i32 counts[experts] + i32 lists[experts][tokens_per_rank], where a list
 entry is ``token * topk + slot``. Chunked dispatch (``chunks`` > 0) appends to
@@ -37,7 +40,24 @@ each record (inbox/txrec stride ``record_stride``) ``map[tokens]`` i32
 (``packed_row | chunk << 24`` for a token routed to the owner), the rows per
 chunk (i32 [chunks]) and one aux row
 per packed row (``sf_row_bytes`` scales | ``topk`` f32 weights). slot = 16 B header (int64 entry) + one BF16
-hidden row. Each rank sends one record and one input span per cross owner and
+hidden row.
+
+Flagged records (``rflags``; chunked or span dispatch, not pack): the record
+put carries no commit signal. Every 8-byte word of it is ``tag << 32 | payload`` with
+``tag`` = the low 32 bits of the call epoch, so the owner sees each word
+arrive on its own (the NIC writes an aligned 8-byte word atomically, but the
+words of one put land in no particular order). Words, in put order:
+``offs[E + 1]`` (exclusive prefix of the per-expert route counts; offs[E] =
+R), ``lists[R]`` (``token * topk + slot | local_expert << 24``, expert-major),
+``map[T]``, ``rows per chunk[chunks]`` and the aux rows (``aux_row_bytes / 4``
+words per packed row), i.e. map at word E + 1 + R. K1 CTA 0 waits for offs
+and lists and writes the plain record (counts + lists) into ``inbox`` for
+the forwarder; the pull checks the map / aux words it reads. Span dispatch
+(``chunks`` = 0): the record is only ``offs[E + 1] | lists[R]`` (the pull
+reads scales and weights from the span) and the span put itself carries the
+dispatch commit (``dsig``), which K1 CTA 0 waits for next to the record words.
+
+Each rank sends one record and one input span per cross owner and
 receives at most ``tokens_per_rank * topk`` rows back per cross owner.
 """
 
@@ -83,6 +103,9 @@ class XnumaLayout:
     # Forwarder-side owner combine (p2p_split, K2 unchanged): the forwarder
     # sums each token's route rows of a cross source into one BF16 partial.
     ocomb: bool = False
+    # Flagged records (chunked or span, not pack): the record put has no commit signal,
+    # every 8 B word carries the epoch (see the module docstring).
+    rflags: bool = False
 
     def __post_init__(self):
         if self.fsplit not in (1, 2, 4):
@@ -102,6 +125,11 @@ class XnumaLayout:
                 raise ValueError("xnuma chunked dispatch tracks landed chunks in a 64-bit mask (n_cross * chunks <= 64)")
             if self.tokens_per_rank >= 1 << 24:
                 raise ValueError("xnuma chunked map packs the row index in 24 bits")
+        if self.rflags:
+            if self.pack:
+                raise ValueError("xnuma flagged records do not support the packed dispatch")
+            if self.tokens_per_rank * self.topk >= 1 << 24:
+                raise ValueError("xnuma flagged record entries pack token * topk + slot in 24 bits")
 
     @property
     def record_i32(self) -> int:
@@ -127,6 +155,25 @@ class XnumaLayout:
         if not self.chunks:
             return self.record_bytes
         return _up(self.record_bytes + self.map_bytes + self.tokens_per_rank * self.aux_row_bytes, 256)
+
+    @property
+    def fmax_routes(self) -> int:
+        """Most routes one source can send one owner."""
+        return self.tokens_per_rank * min(self.topk, self.experts_per_rank)
+
+    @property
+    def fwords(self) -> int:
+        """Flagged record capacity in 8 B words: offs | lists, plus map | chunk
+        rows | aux rows with the chunked dispatch."""
+        T = self.tokens_per_rank
+        if not self.chunks:
+            return self.experts_per_rank + 1 + self.fmax_routes
+        return (self.experts_per_rank + 1 + self.fmax_routes + T + self.chunks
+                + T * (self.aux_row_bytes // 4))
+
+    @property
+    def fstride(self) -> int:
+        return _up(self.fwords * 8, 4096)
 
     @property
     def sender_ctas(self) -> int:
@@ -214,6 +261,13 @@ class XnumaLayout:
         o["oslot"] = o["rscr"] + sc * _up(self.n_cross * 4 * 16 * 4, 256)
         o["ostate"] = o["oslot"] + oc * _up(self.n_cross * self.fsplit * self.ocomb_tokens * self.topk * 4, 256)
         o["end"] = o["ostate"] + oc * _up(self.n_cross * self.fsplit * self.ocomb_tokens * 4, 256)
+        if self.rflags:
+            o["frx"] = _up(o["end"], 4096)
+            o["ftx"] = o["frx"] + self.n_cross * self.fstride
+            o["end"] = o["ftx"] + self.n_cross * self.fstride
+            if not self.chunks:
+                o["fsx"] = _up(o["end"], 256)
+                o["end"] = o["fsx"] + _up(self.n_cross * CSCR_SMALL * 4, 256)
         return o
 
     @property

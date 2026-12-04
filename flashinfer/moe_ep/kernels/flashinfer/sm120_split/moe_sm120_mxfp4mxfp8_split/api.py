@@ -59,7 +59,13 @@ from .jit_config import Sm120JitConfig
 # ABI50: rank-local combine at EP > top-k (owner partial at the token's first
 # top-k slot routed to that owner), p2p_split K2-side RLC return queue and
 # forwarder-side owner combine (XnumaLayout.rlc / ocomb).
-KERNEL_CACHE_ABI = 50
+# ABI51: p2p_split flagged records (XnumaLayout.rflags: record put without
+# commit, epoch-tagged 8 B words polled by K1 CTA 0 and the pull).
+# ABI52: flagged records on the span dispatch too (span put carries the
+# dispatch commit, compact offs | lists record without one).
+# ABI53: decode K2 staged 16-byte stores (mainloop_opt bit 32 for N in 16/32/64)
+# and p2p_split EP8 decode mainloop_opt defaults (bit 64 T64, bit 96 T128-256).
+KERNEL_CACHE_ABI = 53
 
 
 @dataclass(frozen=True)

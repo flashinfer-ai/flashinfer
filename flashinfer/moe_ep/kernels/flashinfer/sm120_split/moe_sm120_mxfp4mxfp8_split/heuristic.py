@@ -192,6 +192,14 @@ DECODE_MAINLOOP_OPT = 64
 RESET_BARRIER_ELISION_MAX_K1_CTAS = 128
 DECODE_MAINLOOP_OPT_MAX_TOKENS = 128
 DECODE_MAINLOOP_OPT_MAX_EP = 4
+# p2p_split (ep_numa_split) decode defaults (EP <= 8, no N128 tile):
+#   T=64:       bit 64 (grouped K1 publish + hot_weight_normal_eviction)
+#   T=128..256: bit 96 (64 | 32: adds K2 staged 16-byte coalesced row stores)
+DECODE_MAINLOOP_OPT_STAGED = DECODE_MAINLOOP_OPT | 32
+DECODE_MAINLOOP_OPT_SPLIT_MAX_EP = 8
+DECODE_MAINLOOP_OPT_SPLIT_MIN_TOKENS = 64
+DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS = 256
+DECODE_STAGED_STORE_SPLIT_MIN_TOKENS = 128
 
 # t=0 FC1 weight prefetch (``MegaMoEKernelConfig.k1_t0_prefetch``), in K tiles
 # of the K1 MMA tile; values above the K extent prefetch the whole tile. The
@@ -303,6 +311,30 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
     if upper is not None and int(tokens_per_rank) > upper:
         return 0
     return min(entry[1], max_chunks(n_cross, experts_per_rank))
+
+
+# Flagged p2p_split records (``XnumaLayout.rflags``): the record put carries
+# no commit signal; every 8 B word holds the epoch (low 32 bits) next to 4 B
+# of payload and the owner polls the words it reads. Saves the strong
+# signal's extra one-way latency (~8 us at EP8) on the K1 dispatch barrier's
+# critical path. Default on with the chunked dispatch inside these measured
+# (min, max) tokens-per-rank windows (EP sizes not listed: off). EP8 ABBA vs
+# e300da3d (order new inc def def inc new, seeds 9341 / 6197, balanced +
+# power-law, geomean over routes): T128 DSv4.1 -2.61 % (balanced -3.65,
+# power-law -1.55), GLM-5.3 -1.96 % (-2.94 / -0.98); T256 DSv4.1 -0.53 %
+# but GLM-5.3 -0.01 % (balanced +0.73 %), so T256 stays off. EP16 (chunks =
+# 4, on / off ABBA, seed 9341): T64 DSv4.1 -2.3 % / GLM-5.3 -3.7 %, T128
+# balanced -0.4 / -2.5 %, power-law -1.2 / -2.1 %; T16 +0.4 / -0.9 % (off).
+# The span dispatch variant (record flagged, commit moved to the span put;
+# EP8 T < 128 and T > 256) measured -0.1..-0.4 % geomean at EP8 T16 / T64
+# (no route past -0.7 %) and stays opt-in (MEGAMOE_XNUMA_RECORD_FLAGS=1).
+XNUMA_RECORD_FLAGS_TOKENS = {8: (128, 192), 16: (64, 128)}
+
+
+def select_xnuma_record_flags(tokens_per_rank: int, expert_parallel_size: int, chunks: int) -> bool:
+    """Default for flagged records: chunked dispatch inside the measured windows."""
+    win = XNUMA_RECORD_FLAGS_TOKENS.get(int(expert_parallel_size))
+    return bool(chunks) and win is not None and win[0] <= int(tokens_per_rank) <= win[1]
 
 
 @dataclass(frozen=True)
@@ -1562,28 +1594,55 @@ def select_mainloop_opt(expert_parallel_size: int, config: "MegaMoEKernelConfig"
             and config.k1_ready_queue
             and 128 not in (config.k1_tile[1], config.k2_tile[1])):
         return DECODE_MAINLOOP_OPT
+    if (p2p_direct
+            and ep_numa_split
+            and tokens_per_rank is not None
+            and expert_parallel_size <= DECODE_MAINLOOP_OPT_SPLIT_MAX_EP
+            and config.k1_ready_queue
+            and config.k2_warps != 12
+            and 128 not in (config.k1_tile[1], config.k2_tile[1])):
+        if DECODE_STAGED_STORE_SPLIT_MIN_TOKENS <= tokens_per_rank <= DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS:
+            return DECODE_MAINLOOP_OPT_STAGED
+        if DECODE_MAINLOOP_OPT_SPLIT_MIN_TOKENS <= tokens_per_rank < DECODE_STAGED_STORE_SPLIT_MIN_TOKENS:
+            return DECODE_MAINLOOP_OPT
     return 0
 
 
-def select_xnuma_early_forwarder(config: "MegaMoEKernelConfig") -> bool:
+XNUMA_EARLY_FORWARDER_SMALL_DECODE_MAX_TOKENS = 4
+XNUMA_EARLY_FORWARDER_DECODE_MIN_TOKENS = 32
+XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS = 46
+
+
+def select_xnuma_early_forwarder(
+    config: "MegaMoEKernelConfig",
+    tokens_per_rank: Optional[int] = None,
+) -> bool:
     """p2p_split: fork the cross-NUMA forwarder at graph start on K2's Green
     Context (co-resident with the K2 workers) instead of after K1 retired.
 
-    The forwarder returns each owner's finished experts to the cross-NUMA
-    sources over GIN (~44 GB/s per GPU on the 2 x 4 RTX Pro 5000 host). Forked
-    after K1, all of it (one BF16 hidden row per cross route: 63 MB per owner
-    for DSv4.1 EP8 T2048) is issued after K1 and lands ~1 ms after K2. Early,
-    it overlaps K1.
-    Only with K2 tail reclaim: the regular K2 workers end with their own grid
-    tail, and a co-resident forwarder then serializes K2 (measured 2 x slower
-    cross dispatch and returns after K2 exit). Only for N128 (prefill) tiles:
-    at decode sizes the polling CTAs on K2's SMs cost more than they save.
+    Enabled with K2 tail reclaim for N128 (prefill) tiles, for small decode
+    (<= 4 tokens/rank, paired with fsplit=1 -> 4 forwarder CTAs) when K2 has
+    k2_sms >= 46, and for larger decode (>= 32 tokens/rank) when K2 has enough
+    capacity (k2_sms >= 46 and k2_launch_factor >= 2) to absorb the co-resident
+    forwarder CTAs without leaving a K2 drain tail.
     """
-    return (
+    if not (
         config.comm_backend == "p2p_direct"
         and config.kernel_comm_backend == "p2p_direct"
         and bool(config.k2_tail_reclaim)
-        and 128 in (config.k1_tile[1], config.k2_tile[1])
+    ):
+        return False
+    if 128 in (config.k1_tile[1], config.k2_tile[1]):
+        return True
+    if (
+        tokens_per_rank is not None
+        and tokens_per_rank <= XNUMA_EARLY_FORWARDER_SMALL_DECODE_MAX_TOKENS
+    ):
+        return config.k2_sms >= XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS
+    return (
+        config.k2_sms >= XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS
+        and config.k2_launch_factor >= 2
+        and (tokens_per_rank is None or tokens_per_rank >= XNUMA_EARLY_FORWARDER_DECODE_MIN_TOKENS)
     )
 
 
@@ -1601,6 +1660,7 @@ __all__ = [
     "select_xnuma_owner_combine",
     "select_xnuma_pack",
     "XNUMA_CHUNKS",
+    "XNUMA_CHUNKS_MAX_TOKENS",
     "select_xnuma_chunks",
     "MegaMoEHeuristicInput",
     "MegaMoEHeuristicOverrides",

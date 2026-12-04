@@ -580,7 +580,7 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
-    assert KERNEL_CACHE_ABI == 50
+    assert KERNEL_CACHE_ABI == 53
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
@@ -635,8 +635,18 @@ def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(
     )
 
     monkeypatch.delenv("MEGAMOE_XNUMA_FWD_CTX", raising=False)
-    decode = _spec(DSV41, 16, ep=8, same=7, cross=0, split=True).kernel
-    assert not select_xnuma_early_forwarder(decode)
+    decode_t1 = _spec(DSV41, 1, ep=8, same=7, cross=0, split=True).kernel
+    decode_t16 = _spec(DSV41, 16, ep=8, same=7, cross=0, split=True).kernel
+    decode_t32 = _spec(DSV41, 32, ep=8, same=7, cross=0, split=True).kernel
+    # Decode early forwarder turns on for tiny T <= 4 and T >= 32 (k2_sms >= 46),
+    # and stays off at T = 16 or when K2 has too few SMs.
+    assert select_xnuma_early_forwarder(decode_t1, tokens_per_rank=1)
+    assert select_xnuma_early_forwarder(decode_t1, tokens_per_rank=4)
+    assert not select_xnuma_early_forwarder(decode_t16, tokens_per_rank=16)
+    assert select_xnuma_early_forwarder(decode_t32, tokens_per_rank=32)
+    assert not select_xnuma_early_forwarder(
+        dataclasses.replace(decode_t32, k2_sms=30), tokens_per_rank=32
+    )
     # The DSv4.1 EP8 T2048 anchor runs N128 tiles with K2 tail reclaim.
     prefill = _spec(DSV41, 2048, ep=8, same=7, cross=0, split=True).kernel
     assert prefill.k2_tail_reclaim and prefill.k2_tile[1] == 128
@@ -645,27 +655,51 @@ def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(
         dataclasses.replace(prefill, k2_tail_reclaim=False)
     )
     monkeypatch.setenv("MEGAMOE_XNUMA_FWD_CTX", "k2")
-    assert select_xnuma_early_forwarder(decode)
+    assert select_xnuma_early_forwarder(decode_t16, tokens_per_rank=16)
     monkeypatch.setenv("MEGAMOE_XNUMA_FWD_CTX", "after_k1")
     assert not select_xnuma_early_forwarder(prefill)
+
+
+def test_p2p_split_record_flags_follow_vendored_defaults(monkeypatch) -> None:
+    from flashinfer.moe_ep.shims.sm120.split_cutedsl.runtime import (
+        select_xnuma_record_flags,
+    )
+
+    monkeypatch.delenv("MEGAMOE_XNUMA_RECORD_FLAGS", raising=False)
+    cfg = _config(DSV41, rank=0, world_size=8)
+    assert not select_xnuma_record_flags(cfg, 64, chunks=0)
+    assert select_xnuma_record_flags(cfg, 128, chunks=8)
+    assert not select_xnuma_record_flags(cfg, 128, chunks=0)
+    assert not select_xnuma_record_flags(cfg, 256, chunks=8)
+    monkeypatch.setenv("MEGAMOE_XNUMA_RECORD_FLAGS", "0")
+    assert not select_xnuma_record_flags(cfg, 128, chunks=8)
+    monkeypatch.setenv("MEGAMOE_XNUMA_RECORD_FLAGS", "1")
+    assert select_xnuma_record_flags(cfg, 64, chunks=0)
 
 
 @pytest.mark.parametrize("model", (DSV41, GLM53), ids=("dsv41", "glm53"))
 def test_mainloop_options_follow_the_vendored_defaults(model) -> None:
     """mainloop_opt 61 for N128 (prefill) kernels on EP4 p2p_direct and EP8
-    p2p_split; the grouped K1 publish (64) for EP4 p2p_direct decode only."""
+    p2p_split; grouped K1 publish (64) for EP4 p2p_direct decode (<= 128) and
+    EP8 p2p_split decode [64, 128); grouped K1 publish + staged K2 stores (96)
+    for EP8 p2p_split decode [128, 256]."""
     from moe_sm120_mxfp4mxfp8_split.heuristic import (
         DECODE_MAINLOOP_OPT,
+        DECODE_MAINLOOP_OPT_STAGED,
         PREFILL_MAINLOOP_OPT,
     )
 
-    for tokens in (16, 128, 2048):
+    for tokens in (16, 64, 128, 2048):
         for ep, same, split in ((4, 3, False), (8, 7, True)):
             spec = _spec(model, tokens, ep=ep, same=same, cross=0, split=split)
             n128 = 128 in (spec.kernel.k1_tile[1], spec.kernel.k2_tile[1])
             if n128 and spec.kernel.k1_ctas_per_sm == 1:
                 expected = PREFILL_MAINLOOP_OPT
             elif not split and not n128 and tokens <= 128:
+                expected = DECODE_MAINLOOP_OPT
+            elif split and not n128 and 128 <= tokens <= 256:
+                expected = DECODE_MAINLOOP_OPT_STAGED
+            elif split and not n128 and 64 <= tokens < 128:
                 expected = DECODE_MAINLOOP_OPT
             else:
                 expected = 0

@@ -76,6 +76,7 @@ from typing import Tuple
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils
 import torch
 from cuda.bindings import driver as cuda
 from cutlass.cutlass_dsl import Int32, Int64
@@ -118,6 +119,18 @@ class XnumaK1Config:
     # non-empty chunk before the dispatch barrier (the old serialization with
     # the chunked format).
     chunk_wait_all: bool = False
+    # Flagged records (``XnumaLayout.rflags``): source j's record arrives as
+    # epoch-tagged 8 B words at ``frx_addr + j * fstride`` without a commit;
+    # CTA 0 polls offs + lists and writes the plain record (counts + lists)
+    # into the inbox. Chunked: the pull polls the map / aux words it reads.
+    # Span: CTA 0 also waits for the span's commit (dsig); the pull reads the
+    # span as before.
+    rflags: bool = False
+    frx_addr: int = 0
+    fstride: int = 0
+    aux_words: int = 0
+    xwait_done_addr: int = 0
+    same_numa_gsync_addr: int = 0
 
 
 @dataclass(frozen=True)
@@ -135,7 +148,12 @@ class XnumaK2RlcConfig:
 COPY_ROWS_PREFILL = 4
 COPY_ROWS_MIN_TOKENS = 512
 
-_TABLE_FIELDS = 8  # per cross peer j: peer, send_span_dst, inbox_dst, dsig_dst, shadow_comb, ret_dst, done_dst, csig_dst
+_TABLE_FIELDS = 9  # per cross peer j: peer, send_span_dst, inbox_dst, dsig_dst, shadow_comb, ret_dst, done_dst, csig_dst, frx_dst
+
+# Flagged records: every 2**REFRESH_LOG2 calls the sender rewrites its whole
+# flagged region (unused words with the previous epoch's tag), so no receive
+# word is ever 2**32 calls old and a 32-bit tag cannot alias.
+FLAG_REFRESH_LOG2 = 31
 
 
 class XnumaTransport:
@@ -148,7 +166,7 @@ class XnumaTransport:
           sharing one workspace pass the same, largest region so every signal
           word and commit-source word keeps a fixed address. It must carry the
           call layout's optional regions (same ``chunks`` if chunked, ``ocomb``
-          / ``rlc`` if used).
+          / ``rlc`` / ``rflags`` if used).
         * ``epoch``: shared device epoch (default: a private one). GIN commits
           are signal-adds keyed by source word, so transports sharing a region
           must also share the epoch.
@@ -166,8 +184,10 @@ class XnumaTransport:
                 region.tokens_per_rank < layout.tokens_per_rank):
             raise ValueError("xnuma region layout does not cover the call layout")
         if (layout.chunks and region.chunks != layout.chunks) or (layout.ocomb and not region.ocomb) or (
-                layout.rlc and not region.rlc):
-            raise ValueError("xnuma region layout lacks the call layout's chunk / combine regions")
+                layout.rlc and not region.rlc) or (layout.rflags and not region.rflags):
+            raise ValueError("xnuma region layout lacks the call layout's chunk / combine / rflags regions")
+        if layout.rflags and not layout.chunks and "fsx" not in region.offsets:
+            raise ValueError("xnuma region layout lacks the span rflags scratch region (fsx)")
         if layout.pack:
             raise ValueError("xnuma packed dispatch (XnumaLayout.pack) is not supported in FlashInfer")
         self.region = region
@@ -229,6 +249,7 @@ class XnumaTransport:
             sf = tester.my_activation_sf
             sf_off = self.sf_addr - span_lo
             if not (int(tester.my_activation.data_ptr()) == span_lo
+                    and tester.my_activation.element_size() == 1
                     and sf.shape[-1] * sf.element_size() == layout.sf_row_bytes
                     and (layout.hidden // 8) % SENDER_THREADS == 0
                     and sf_off % 16 == 0 and sf_off >= layout.tokens_per_rank * layout.hidden
@@ -248,13 +269,24 @@ class XnumaTransport:
                 self.addr["ret"] + mine_on_peer * region.fsplit * stride,  # source's return region for me
                 self.addr["done"] + mine_on_peer * 8,
                 self.addr["csig"] + mine_on_peer * region.chunks * 8 if region.chunks else 0,
+                self.addr["frx"] + mine_on_peer * region.fstride if region.rflags else 0,
             ])
         self.table = torch.tensor([v for row in rows for v in row], dtype=torch.int64, device="cuda")
-        self.epoch = torch.zeros((1,), dtype=torch.int64, device="cuda") if epoch is None else epoch
+        self._fuse_bump = os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1") != "0"
+        self.epoch = (
+            torch.full((1,), 1 if self._fuse_bump else 0, dtype=torch.int64, device="cuda")
+            if epoch is None
+            else epoch
+        )
+        self.scatter_done_cnt = torch.zeros((1,), dtype=torch.int32, device="cuda")
+        self.xwait_done = torch.zeros((1,), dtype=torch.int64, device="cuda")
+        self.same_numa_gsync = torch.zeros((1,), dtype=torch.int32, device="cuda")
         self.forward_stream = torch.cuda.Stream()
         # Rank-local combine: device address of K1's per-(source, token) route
         # counts (shared workspace, allocated after this transport compiles).
         self.rlc_counts = torch.zeros((1,), dtype=torch.int64, device="cuda")
+        # t=0 FC1 weight L2 prefetch descriptor: [fc1_w_addr, fc1_w_nbytes].
+        self.t0_pf_info = torch.zeros((2,), dtype=torch.int64, device="cuda")
         self._compile()
 
     # -- configs for the K1/K2 hooks ------------------------------------------
@@ -268,7 +300,11 @@ class XnumaTransport:
             chunks=L.chunks, record_stride=self.region.record_stride,
             csig_addr=self.addr.get("csig", 0), map_off=L.record_bytes, aux_off=L.record_bytes + L.map_bytes,
             aux_row_bytes=L.aux_row_bytes,
-            chunk_wait_all=os.environ.get("MEGAMOE_XNUMA_CHUNK_WAIT_ALL", "0") == "1",
+            chunk_wait_all=os.environ.get("MEGAMOE_XNUMA_CHUNK_WAIT_ALL", "0") == "1" and not L.rflags,
+            rflags=L.rflags, frx_addr=self.addr.get("frx", 0), fstride=self.region.fstride if L.rflags else 0,
+            aux_words=L.aux_row_bytes // 4,
+            xwait_done_addr=int(self.xwait_done.data_ptr()),
+            same_numa_gsync_addr=int(self.same_numa_gsync.data_ptr()),
         )
 
     def set_rlc_counts(self, addr: int) -> None:
@@ -277,6 +313,12 @@ class XnumaTransport:
         The K2 finalizer resets only same-NUMA sources' counts; ``bump``
         resets the cross-NUMA sources' ones before the next K1."""
         self.rlc_counts.fill_(int(addr))
+
+    def set_t0_prefetch_weight(self, addr: int, nbytes: int) -> None:
+        """Set the local FC1 weight base address and byte length for t=0
+        L2 prefetching co-scheduled with the xnuma sender kernel."""
+        self.t0_pf_info[0] = int(addr)
+        self.t0_pf_info[1] = int(nbytes)
 
     def k2_rlc_config(self):
         """K2 return-queue constants for rank-local combine (None if off)."""
@@ -321,6 +363,36 @@ class XnumaTransport:
         # QUIET_EVERY calls and send the record with its commit in one put.
         QUIET_EVERY = max(1, int(os.environ.get("MEGAMOE_XNUMA_QUIET_EVERY", "32")))
         FUSED_COMMIT = os.environ.get("MEGAMOE_XNUMA_FUSED_COMMIT", "1") != "0"
+        WARP_SPEC_SENDER = (
+            os.environ.get("MEGAMOE_XNUMA_WARP_SPEC_SENDER", "1") != "0"
+            and not L.rflags
+            and L.chunks == 0
+            and E <= 128
+        )
+        SMEM_RECORD = WARP_SPEC_SENDER
+        FWD_FUSED_COMMIT = os.environ.get("MEGAMOE_XNUMA_FWD_FUSED_COMMIT", "1") != "0"
+        FWD_SKIP_EMPTY = os.environ.get("MEGAMOE_XNUMA_FWD_SKIP_EMPTY", "1") != "0"
+        # Co-schedule t=0 FC1 weight prefetch.global.L2 with non-chunked decode
+        # sender (L.chunks == 0 and 4 <= T <= 64) to warm L2 before K1 starts.
+        # Disabled for T <= 2 (few active experts) and chunked/prefill sizes.
+        FUSE_BUMP = bool(self._fuse_bump)
+        SCATTER_DONE = int(self.scatter_done_cnt.data_ptr())
+        _t0_pf_env = os.environ.get("MEGAMOE_XNUMA_T0_PF_MB")
+        if _t0_pf_env is not None:
+            _t0_pf_mb = float(_t0_pf_env)
+        elif L.chunks == 0 and 4 <= L.tokens_per_rank <= 64:
+            _l2_mb = float(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size) / (1024.0 * 1024.0)
+            _evict = getattr(getattr(self.tester, "kernel_config", None), "weight_eviction_policy", "default")
+            if L.tokens_per_rank >= 64 and _evict == "evict_first":
+                _t0_pf_mb = min(96.0, _l2_mb) if _l2_mb > 0 else 48.0
+            else:
+                _t0_pf_mb = min(48.0, 0.5 * _l2_mb) if _l2_mb > 0 else 48.0
+        else:
+            _t0_pf_mb = 0.0
+        T0_PF_BYTES = (int(_t0_pf_mb * 1024 * 1024) // 128) * 128
+        T0_PF_CTAS = max(1, int(os.environ.get("MEGAMOE_XNUMA_T0_PF_CTAS", "48")))
+        T0_PF_INFO = int(self.t0_pf_info.data_ptr())
+        from ..sm120_ptx_helpers import prefetch_global_l2 as _pf_l2
         TOPK_ADDR = int(self.tester.my_topk_idx.data_ptr())
         from .. import phase_stamps as _ps
         from ..split_timestamp import read_globaltimer as _gt
@@ -461,8 +533,13 @@ class XnumaTransport:
             return hit
 
         @cute.jit
-        def build_record(j, tid, owner):
-            """O(routes) record build into txrec[j]; ends with a sys fence and a CTA barrier."""
+        def build_record(j, tid, owner, epoch, smem_scr=None):
+            """O(routes) record build into txrec[j]; ends with a sys fence and a CTA barrier.
+
+            Flagged records (RF): txrec gets only the counts (the scatter's);
+            ftx[j] gets offs[E + 1] and the expert-major lists[R] as tagged
+            words (entry | local expert << 24), and fsc[j][CSMALL - 2] = R
+            (fsc = cscr with the chunked dispatch, fsx with the span)."""
             rec_addr = Int64(A["txrec"]) + Int64(j) * Int64(REC_S)
             rec = cute.make_tensor(ptr(Int32, rec_addr, 4), cute.make_layout(REC_I32))
             topk = cute.make_tensor(ptr(Int64, Int64(TOPK_ADDR), 8), cute.make_layout(T * TOPK))
@@ -470,10 +547,16 @@ class XnumaTransport:
             # [t*CH, (t+1)*CH): per-thread counts per expert, an exclusive scan
             # over threads per expert, then in-order writes, so every expert
             # list is ascending in token*topk+slot (same as a serial build).
-            scr = cute.make_tensor(ptr(Int32, Int64(A["sscr"]) + Int64(j) * Int64(E * 128 * 4), 4),
-                                   cute.make_layout(E * 128))
+            # When SMEM_RECORD is enabled, use bank-conflict-free (E, 129) SMEM
+            # scratch instead of GMEM A["sscr"].
+            SCR_STRIDE = 129 if cutlass.const_expr(smem_scr is not None) else 128
+            if cutlass.const_expr(smem_scr is not None):
+                scr = smem_scr
+            else:
+                scr = cute.make_tensor(ptr(Int32, Int64(A["sscr"]) + Int64(j) * Int64(E * 128 * 4), 4),
+                                       cute.make_layout(E * 128))
             for e in cutlass.range_constexpr(E):
-                scr[Int32(e * 128) + tid] = Int32(0)
+                scr[Int32(e * SCR_STRIDE) + tid] = Int32(0)
             lo = tid * Int32(CH)
             hi = lo + Int32(CH)
             if hi > Int32(T * TOPK):
@@ -483,13 +566,13 @@ class XnumaTransport:
                 ex = topk[i]
                 if ex >= Int64(0):
                     if Int32(ex // Int64(E)) == owner:
-                        slot_i = Int32(ex % Int64(E)) * Int32(128) + tid
+                        slot_i = Int32(ex % Int64(E)) * Int32(SCR_STRIDE) + tid
                         scr[slot_i] = scr[slot_i] + Int32(1)
                 i = i + Int32(1)
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
             if tid < Int32(E):
                 running = Int32(0)
-                base = tid * Int32(128)
+                base = tid * Int32(SCR_STRIDE)
                 t = Int32(0)
                 while t < Int32(128):
                     v = scr[base + t]
@@ -498,19 +581,104 @@ class XnumaTransport:
                     t = t + Int32(1)
                 rec[tid] = running
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
+            if cutlass.const_expr(RF):
+                tagw = (epoch & Int64(0xFFFFFFFF)) << Int64(32)
+                fw = cute.make_tensor(ptr(Int64, Int64(A["ftx"]) + Int64(j) * Int64(FSTR), 8), cute.make_layout(FWORDS))
+                fsc = cute.make_tensor(ptr(Int32, Int64(FSC_BASE) + Int64(j) * Int64(FSC_STRIDE), 4),
+                                       cute.make_layout(CSMALL))
+                if tid <= Int32(E):
+                    off = Int32(0)
+                    for e in cutlass.range_constexpr(E):
+                        if Int32(e) < tid:
+                            off = off + rec[Int32(e)]
+                    fw[tid] = tagw | Int64(off)
+                    if tid < Int32(E):
+                        fsc[tid] = off
+                    else:
+                        fsc[Int32(CSMALL - 2)] = off
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                i = lo
+                while i < hi:
+                    ex = topk[i]
+                    if ex >= Int64(0):
+                        if Int32(ex // Int64(E)) == owner:
+                            le = Int32(ex % Int64(E))
+                            slot_i = le * Int32(SCR_STRIDE) + tid
+                            pos = scr[slot_i]
+                            fw[Int32(E + 1) + fsc[le] + pos] = tagw | Int64(i | (le << Int32(24)))
+                            scr[slot_i] = pos + Int32(1)
+                    i = i + Int32(1)
+            else:
+                i = lo
+                while i < hi:
+                    ex = topk[i]
+                    if ex >= Int64(0):
+                        if Int32(ex // Int64(E)) == owner:
+                            le = Int32(ex % Int64(E))
+                            slot_i = le * Int32(SCR_STRIDE) + tid
+                            pos = scr[slot_i]
+                            rec[Int32(E) + le * Int32(T) + pos] = i
+                            scr[slot_i] = pos + Int32(1)
+                    i = i + Int32(1)
+            cute.arch.fence_acq_rel_sys()
+            cute.arch.barrier(barrier_id=0, number_of_threads=128)
+            return rec_addr
+
+        CH96 = (T * TOPK + 95) // 96
+
+        @cute.jit
+        def build_record_96(j, rtid, owner, epoch, smem_scr=None):
+            """96-thread (warps 1..3) build_record running concurrently with
+            warp 0 posting SPAN over IBGDA. Uses NamedBarrier 1 (96 threads)."""
+            rec_addr = Int64(A["txrec"]) + Int64(j) * Int64(REC_S)
+            rec = cute.make_tensor(ptr(Int32, rec_addr, 4), cute.make_layout(REC_I32))
+            topk = cute.make_tensor(ptr(Int64, Int64(TOPK_ADDR), 8), cute.make_layout(T * TOPK))
+            SCR_STRIDE = 97 if cutlass.const_expr(smem_scr is not None) else 128
+            if cutlass.const_expr(smem_scr is not None):
+                scr = smem_scr
+            else:
+                scr = cute.make_tensor(
+                    ptr(Int32, Int64(A["sscr"]) + Int64(j) * Int64(E * 128 * 4), 4),
+                    cute.make_layout(E * 128),
+                )
+            for e in cutlass.range_constexpr(E):
+                scr[Int32(e * SCR_STRIDE) + rtid] = Int32(0)
+            lo = rtid * Int32(CH96)
+            hi = lo + Int32(CH96)
+            if hi > Int32(T * TOPK):
+                hi = Int32(T * TOPK)
+            i = lo
+            while i < hi:
+                ex = topk[i]
+                if ex >= Int64(0):
+                    if Int32(ex // Int64(E)) == owner:
+                        slot_i = Int32(ex % Int64(E)) * Int32(SCR_STRIDE) + rtid
+                        scr[slot_i] = scr[slot_i] + Int32(1)
+                i = i + Int32(1)
+            cute.arch.barrier(barrier_id=1, number_of_threads=96)
+            if rtid < Int32(E):
+                running = Int32(0)
+                base = rtid * Int32(SCR_STRIDE)
+                t = Int32(0)
+                while t < Int32(96):
+                    v = scr[base + t]
+                    scr[base + t] = running
+                    running = running + v
+                    t = t + Int32(1)
+                rec[rtid] = running
+            cute.arch.barrier(barrier_id=1, number_of_threads=96)
             i = lo
             while i < hi:
                 ex = topk[i]
                 if ex >= Int64(0):
                     if Int32(ex // Int64(E)) == owner:
                         le = Int32(ex % Int64(E))
-                        slot_i = le * Int32(128) + tid
+                        slot_i = le * Int32(SCR_STRIDE) + rtid
                         pos = scr[slot_i]
                         rec[Int32(E) + le * Int32(T) + pos] = i
                         scr[slot_i] = pos + Int32(1)
                 i = i + Int32(1)
             cute.arch.fence_acq_rel_sys()
-            cute.arch.barrier(barrier_id=0, number_of_threads=128)
             return rec_addr
 
         # Chunked dispatch constants (layout.chunks, scheme A).
@@ -523,6 +691,32 @@ class XnumaTransport:
         # Chunk CTAs wait up to this long for their owner's record put
         # (MEGAMOE_XNUMA_RECORD_FIRST_US, 0 = no ordering).
         RECORD_FIRST_NS = int(float(os.environ.get("MEGAMOE_XNUMA_RECORD_FIRST_US", "30")) * 1000)
+        # Flagged records (layout.rflags): word = tag << 32 | payload.
+        RF = bool(L.rflags)
+        FSTR = RG.fstride if RF else 0
+        FWORDS = RG.fwords if RF else 0
+        # MEGAMOE_XNUMA_FLAG_REFRESH_LOG2 (diagnostic, tests the refresh path).
+        REFRESH_MASK = (1 << int(os.environ.get("MEGAMOE_XNUMA_FLAG_REFRESH_LOG2", str(FLAG_REFRESH_LOG2)))) - 1
+        DIAG_ARRIVAL = _ps.ENABLED and os.environ.get("MEGAMOE_XNUMA_DIAG_ARRIVAL", "0") == "1"
+        # build_record's flagged scratch (per-expert list offsets, R at CSMALL - 2).
+        if RF and G == 0:
+            FSC_BASE, FSC_STRIDE = A["fsx"], CSMALL * 4
+        else:
+            FSC_BASE, FSC_STRIDE = A.get("cscr", 0), CSCR_B
+
+        @cute.jit
+        def flag_refresh(j, tid, epoch):
+            """Flagged records: every 2**REFRESH_LOG2 calls each word of ftx[j]
+            gets a tag of this epoch or the previous one before a full put."""
+            if (epoch & Int64(REFRESH_MASK)) == Int64(0):
+                fwr = cute.make_tensor(ptr(Int64, Int64(A["ftx"]) + Int64(j) * Int64(FSTR), 8),
+                                       cute.make_layout(FWORDS))
+                stale = ((epoch - Int64(1)) & Int64(0xFFFFFFFF)) << Int64(32)
+                x = tid
+                while x < Int32(FWORDS):
+                    fwr[x] = stale
+                    x = x + Int32(128)
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
 
         @cute.jit
         def chunk_of(t, owner):
@@ -547,12 +741,22 @@ class XnumaTransport:
             """Record CTA of owner j: the record, then map[token] (packed row |
             chunk << 24; rows ordered by chunk, then token) and the aux rows
             (scales | weights) by packed row, all put with one commit (dsig)."""
-            rec_addr = build_record(j, tid, owner)
+            if cutlass.const_expr(RF):
+                flag_refresh(j, tid, epoch)
+            rec_addr = build_record(j, tid, owner, epoch)
             mp = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B), 4), cute.make_layout(T))
             aux = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B + MAPB), 4), cute.make_layout(T * AUX4))
             sc = cute.make_tensor(ptr(Int32, Int64(A["cscr"]) + Int64(j) * Int64(CSCR_B), 4), cute.make_layout(CSMALL))
             sfs = cute.make_tensor(ptr(Int32, Int64(SF_SRC), 4), cute.make_layout(T * SF4))
             ws = cute.make_tensor(ptr(Int32, Int64(W_SRC), 4), cute.make_layout(T * TOPK))
+            # Flagged records: map at word MW = E + 1 + R, then the rows per
+            # chunk and the aux rows, all tagged.
+            ftx = Int64(A["ftx"] if RF else 0) + Int64(j) * Int64(FSTR)
+            fw = cute.make_tensor(ptr(Int64, ftx, 8), cute.make_layout(max(1, FWORDS)))
+            tagw = (epoch & Int64(0xFFFFFFFF)) << Int64(32)
+            MW = Int32(0)
+            if cutlass.const_expr(RF):
+                MW = Int32(E + 1) + sc[Int32(CSMALL - 2)]
             lane = tid % Int32(32)
             warp = tid // Int32(32)
             below_mask = (Int32(1) << lane) - Int32(1)
@@ -588,7 +792,10 @@ class XnumaTransport:
                 run = Int32(0)
                 for g in cutlass.range_constexpr(G):
                     v = sc[Int32(64 + g)]
-                    cnt[Int32(g)] = v
+                    if cutlass.const_expr(RF):
+                        fw[MW + Int32(T + g)] = tagw | Int64(v)
+                    else:
+                        cnt[Int32(g)] = v
                     sc[Int32(64 + g)] = run
                     run = run + v
                 sc[Int32(CSMALL - 1)] = run
@@ -614,11 +821,19 @@ class XnumaTransport:
                         if Int32(w) < warp:
                             woff = woff + sc[Int32(w * G) + c]
                     p = sc[Int32(64) + c] + sc[Int32(96) + c] + woff + Int32(cute.arch.popc(mymask & below_mask))
-                    mp[t] = p | (c << Int32(24))
-                    for k in cutlass.range_constexpr(SF4):
-                        aux[p * Int32(AUX4) + Int32(k)] = sfs[t * Int32(SF4) + Int32(k)]
-                    for k in cutlass.range_constexpr(TOPK):
-                        aux[p * Int32(AUX4) + Int32(SF4 + k)] = ws[t * Int32(TOPK) + Int32(k)]
+                    if cutlass.const_expr(RF):
+                        fw[MW + t] = tagw | Int64(p | (c << Int32(24)))
+                        abase = MW + Int32(T + G) + p * Int32(AUX4)
+                        for k in cutlass.range_constexpr(SF4):
+                            fw[abase + Int32(k)] = tagw | (Int64(sfs[t * Int32(SF4) + Int32(k)]) & Int64(0xFFFFFFFF))
+                        for k in cutlass.range_constexpr(TOPK):
+                            fw[abase + Int32(SF4 + k)] = tagw | (Int64(ws[t * Int32(TOPK) + Int32(k)]) & Int64(0xFFFFFFFF))
+                    else:
+                        mp[t] = p | (c << Int32(24))
+                        for k in cutlass.range_constexpr(SF4):
+                            aux[p * Int32(AUX4) + Int32(k)] = sfs[t * Int32(SF4) + Int32(k)]
+                        for k in cutlass.range_constexpr(TOPK):
+                            aux[p * Int32(AUX4) + Int32(SF4 + k)] = ws[t * Int32(TOPK) + Int32(k)]
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 if tid < Int32(G):
                     acc = sc[Int32(96) + tid]
@@ -628,22 +843,53 @@ class XnumaTransport:
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 r = r + Int32(1)
             n = sc[Int32(CSMALL - 1)]
-            word = Int64(A["txd"]) + Int64(j) * Int64(8)
-            if tid == Int32(0):
-                cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
-            cute.arch.fence_acq_rel_sys()
-            cute.arch.barrier(barrier_id=0, number_of_threads=128)
-            nbytes = Int32(REC_B + MAPB) + n * Int32(AUXB)
-            gin.put_commit_nbi_block(
-                tx, u8(tbl(j, 2), nbytes), u8(rec_addr, nbytes),
-                cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
-                cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
-                owner,
-            )
+            pstamp(tid, "sender_rec_built")
+            if cutlass.const_expr(RF):
+                # No commit: every word carries the epoch.
+                cute.arch.fence_acq_rel_sys()
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                fbytes = (MW + Int32(T + G) + n * Int32(AUX4)) * Int32(8)
+                if (epoch & Int64(REFRESH_MASK)) == Int64(0):
+                    fbytes = Int32(FWORDS * 8)
+                pstamp(tid, "sender_rec_put")
+                gin.put_nbi_block(tx, u8(tbl(j, 8), fbytes), u8(ftx, fbytes), owner)
+            else:
+                word = Int64(A["txd"]) + Int64(j) * Int64(8)
+                if tid == Int32(0):
+                    cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
+                cute.arch.fence_acq_rel_sys()
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                nbytes = Int32(REC_B + MAPB) + n * Int32(AUXB)
+                pstamp(tid, "sender_rec_put")
+                gin.put_commit_nbi_block(
+                    tx, u8(tbl(j, 2), nbytes), u8(rec_addr, nbytes),
+                    cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
+                    cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                    owner,
+                )
             # Let this owner's chunk CTAs queue their puts behind the record.
             if tid == Int32(0):
                 cute.arch.store(ptr(Int64, Int64(A["rflag"]) + Int64(j) * Int64(8), 8), epoch,
                                 sem="release", scope="gpu")
+            if cutlass.const_expr(DIAG_ARRIVAL):
+                # Diagnostic: observe the arrival of cross source j's record
+                # from inside the sender (delays K1, which follows the sender).
+                if tid == Int32(0):
+                    if cutlass.const_expr(RF):
+                        # Flagged: offs[E] (R) of source j's record.
+                        sg = ptr(Int64, Int64(A["frx"]) + Int64(j) * Int64(FSTR) + Int64(E * 8), 8)
+                        want = epoch & Int64(0xFFFFFFFF)
+                        v = cute.arch.load(sg, Int64, sem="relaxed", scope="sys")
+                        while (v >> Int64(32)) & Int64(0xFFFFFFFF) != want:
+                            v = cute.arch.load(sg, Int64, sem="relaxed", scope="sys")
+                    else:
+                        sg = ptr(Int64, Int64(A["dsig"]) + Int64(j) * Int64(8), 8)
+                        v = cute.arch.load(sg, Int64, sem="acquire", scope="sys")
+                        while v < epoch:
+                            v = cute.arch.load(sg, Int64, sem="acquire", scope="sys")
+                    t_arr = _gt()
+                    _ps.stamp("sender_arr_first", t_arr)
+                    _ps.stamp("sender_arr_last", t_arr)
 
         @cute.jit
         def chunk_send(b, j, cc, tid, owner, epoch):
@@ -736,87 +982,168 @@ class XnumaTransport:
                     cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
                     owner,
                 )
+                pstamp(tid, "sender_chunk_put")
+
+        @cute.jit
+        def t0_prefetch_fc1(pf_bid, tid, pf_base: Int64, pf_bytes: Int64):
+            base = pf_base
+            total_b = pf_bytes
+            if base == Int64(0):
+                base = cute.arch.load(ptr(Int64, Int64(T0_PF_INFO), 8), Int64, sem="relaxed", scope="gpu")
+                total_b = cute.arch.load(ptr(Int64, Int64(T0_PF_INFO) + Int64(8), 8), Int64, sem="relaxed", scope="gpu")
+            if base != Int64(0):
+                lim = Int64(T0_PF_BYTES)
+                if total_b < lim:
+                    lim = total_b
+                stride = Int64(T0_PF_CTAS) * Int64(128 * 128)
+                off = (Int64(pf_bid) * Int64(128) + Int64(tid)) * Int64(128)
+                while off < lim:
+                    _pf_l2(base + off)
+                    off = off + stride
 
         @cute.kernel
-        def sender_chunked_kernel():
+        def sender_chunked_kernel(pf_base: Int64, pf_bytes: Int64):
             b, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
             b = Int32(b)
-            pstamp(tid, "sender_in")
-            epoch = cute.arch.load(ptr(Int64, Int64(EPOCH), 8), Int64, sem="acquire", scope="gpu")
-            if cutlass.const_expr(QUIET_EVERY == 1):
-                gin.quiet(tx)
+            if cutlass.const_expr(T0_PF_BYTES > 0) and b >= Int32(N * (1 + G)):
+                t0_prefetch_fc1(b - Int32(N * (1 + G)), tid, pf_base, pf_bytes)
+                pstamp(tid, "sender_pf_out")
             else:
-                if epoch % Int64(QUIET_EVERY) == Int64(0):
+                pstamp(tid, "sender_in")
+                epoch = cute.arch.load(ptr(Int64, Int64(EPOCH), 8), Int64, sem="acquire", scope="gpu")
+                if cutlass.const_expr(QUIET_EVERY == 1):
                     gin.quiet(tx)
-            if b < Int32(N):
-                record_send_chunked(b, tid, Int32(tbl(b, 0)), epoch)
-                pstamp(tid, "sender_rec_out")
-            else:
-                j = (b - Int32(N)) // Int32(G)
-                cc = (b - Int32(N)) - j * Int32(G)
-                chunk_send(b, j, cc, tid, Int32(tbl(j, 0)), epoch)
-            pstamp(tid, "sender_out")
+                else:
+                    if epoch % Int64(QUIET_EVERY) == Int64(0):
+                        gin.quiet(tx)
+                if b < Int32(N):
+                    record_send_chunked(b, tid, Int32(tbl(b, 0)), epoch)
+                    pstamp(tid, "sender_rec_out")
+                else:
+                    j = (b - Int32(N)) // Int32(G)
+                    cc = (b - Int32(N)) - j * Int32(G)
+                    chunk_send(b, j, cc, tid, Int32(tbl(j, 0)), epoch)
+                pstamp(tid, "sender_out")
 
         @cute.kernel
-        def sender_kernel():
+        def sender_kernel(pf_base: Int64, pf_bytes: Int64):
+            smem_scr = None
+            if cutlass.const_expr(SMEM_RECORD):
+                _smem = cutlass.utils.SmemAllocator()
+                smem_scr = _smem.allocate_array(Int32, E * 129)
             j, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
             j = Int32(j)
-            owner = Int32(tbl(j, 0))
-            pstamp(tid, "sender_in")
-            epoch = cute.arch.load(ptr(Int64, Int64(EPOCH), 8), Int64, sem="acquire", scope="gpu")
-            # Retire earlier calls' puts from this CTA's GIN slot (deferred
-            # flush: by the time a call returns, every owner consumed them, so
-            # only completion entries remain; QUIET_EVERY calls share one flush).
-            if cutlass.const_expr(QUIET_EVERY == 1):
-                gin.quiet(tx)
+            if cutlass.const_expr(T0_PF_BYTES > 0) and j >= Int32(N):
+                t0_prefetch_fc1(j - Int32(N), tid, pf_base, pf_bytes)
+                pstamp(tid, "sender_pf_out")
             else:
-                if epoch % Int64(QUIET_EVERY) == Int64(0):
+                owner = Int32(tbl(j, 0))
+                pstamp(tid, "sender_in")
+                epoch = cute.arch.load(ptr(Int64, Int64(EPOCH), 8), Int64, sem="acquire", scope="gpu")
+                # Retire earlier calls' puts from this CTA's GIN slot (deferred
+                # flush: by the time a call returns, every owner consumed them, so
+                # only completion entries remain; QUIET_EVERY calls share one flush).
+                if cutlass.const_expr(QUIET_EVERY == 1):
                     gin.quiet(tx)
-            # Data first; the record build overlaps the transfer.
-            for r in cutlass.range_constexpr(len(REGIONS)):
-                gin.put_nbi_block(tx, u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
-                                  u8(Int64(REGIONS[r][0]), REGIONS[r][2]), owner)
-            rec_addr = build_record(j, tid, owner)
-            word = Int64(A["txd"]) + Int64(j) * Int64(8)
-            if cutlass.const_expr(FUSED_COMMIT):
-                # One put carries the record and the commit: NCCL delivers the
-                # strong VA signal-add after the payload.
-                if tid == Int32(0):
-                    cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
-                cute.arch.fence_acq_rel_sys()
-                cute.arch.barrier(barrier_id=0, number_of_threads=128)
-                gin.put_commit_nbi_block(
-                    tx, u8(tbl(j, 2), REC_B), u8(rec_addr, REC_B),
-                    cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
-                    cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
-                    owner,
-                )
-            else:
-                gin.put_nbi_block(tx, u8(tbl(j, 2), REC_B), u8(rec_addr, REC_B), owner)
-                gin.fence()
-                if tid == Int32(0):
-                    cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
-                cute.arch.fence_acq_rel_sys()
-                cute.arch.barrier(barrier_id=0, number_of_threads=128)
-                gin.commit_nbi_block(
-                    tx,
-                    cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
-                    cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
-                    owner,
-                )
-            pstamp(tid, "sender_out")
+                else:
+                    if epoch % Int64(QUIET_EVERY) == Int64(0):
+                        gin.quiet(tx)
+                word = Int64(A["txd"]) + Int64(j) * Int64(8)
+                if cutlass.const_expr(RF):
+                    # Flagged record: the last input region put carries the dispatch
+                    # commit (dsig), the record follows as tagged words without one.
+                    if tid == Int32(0):
+                        cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
+                    cute.arch.fence_acq_rel_sys()
+                    cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                    for r in cutlass.range_constexpr(len(REGIONS) - 1):
+                        gin.put_nbi_block(
+                            tx, u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
+                            u8(Int64(REGIONS[r][0]), REGIONS[r][2]), owner,
+                        )
+                    gin.put_commit_nbi_block(
+                        tx, u8(tbl(j, 1) + Int64(REGIONS[len(REGIONS) - 1][1]), REGIONS[len(REGIONS) - 1][2]),
+                        u8(Int64(REGIONS[len(REGIONS) - 1][0]), REGIONS[len(REGIONS) - 1][2]),
+                        cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
+                        cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                        owner,
+                    )
+                    flag_refresh(j, tid, epoch)
+                else:
+                    if cutlass.const_expr(WARP_SPEC_SENDER):
+                        # Warp 0 posts input regions over IBGDA while warps 1..3 build_record concurrently!
+                        if tid < Int32(32):
+                            for r in cutlass.range_constexpr(len(REGIONS)):
+                                gin.put_nbi_thread0(
+                                    tx, u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
+                                    u8(Int64(REGIONS[r][0]), REGIONS[r][2]), owner,
+                                )
+                        else:
+                            build_record_96(j, tid - Int32(32), owner, epoch, smem_scr=smem_scr)
+                        cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                        rec_addr = Int64(A["txrec"]) + Int64(j) * Int64(REC_S)
+                    else:
+                        # Data first; the record build overlaps the transfer.
+                        for r in cutlass.range_constexpr(len(REGIONS)):
+                            gin.put_nbi_block(
+                                tx, u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
+                                u8(Int64(REGIONS[r][0]), REGIONS[r][2]), owner,
+                            )
+                if cutlass.const_expr(not WARP_SPEC_SENDER):
+                    rec_addr = build_record(j, tid, owner, epoch, smem_scr=smem_scr)
+                pstamp(tid, "sender_rec_built")
+                if cutlass.const_expr(RF):
+                    fsc = cute.make_tensor(ptr(Int32, Int64(FSC_BASE) + Int64(j) * Int64(FSC_STRIDE), 4),
+                                           cute.make_layout(CSMALL))
+                    fbytes = (Int32(E + 1) + fsc[Int32(CSMALL - 2)]) * Int32(8)
+                    if (epoch & Int64(REFRESH_MASK)) == Int64(0):
+                        fbytes = Int32(FWORDS * 8)
+                    pstamp(tid, "sender_rec_put")
+                    ftx = Int64(A["ftx"]) + Int64(j) * Int64(FSTR)
+                    gin.put_nbi_block(tx, u8(tbl(j, 8), fbytes), u8(ftx, fbytes), owner)
+                elif cutlass.const_expr(FUSED_COMMIT):
+                    # One put carries the record and the commit: NCCL delivers the
+                    # strong VA signal-add after the payload.
+                    if tid == Int32(0):
+                        cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
+                    cute.arch.fence_acq_rel_sys()
+                    cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                    pstamp(tid, "sender_rec_put")
+                    gin.put_commit_nbi_block(
+                        tx, u8(tbl(j, 2), REC_B), u8(rec_addr, REC_B),
+                        cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
+                        cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                        owner,
+                    )
+                else:
+                    gin.put_nbi_block(tx, u8(tbl(j, 2), REC_B), u8(rec_addr, REC_B), owner)
+                    gin.fence()
+                    if tid == Int32(0):
+                        cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
+                    cute.arch.fence_acq_rel_sys()
+                    cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                    gin.commit_nbi_block(
+                        tx,
+                        cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
+                        cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                        owner,
+                    )
+                pstamp(tid, "sender_out")
 
         @cute.jit
-        def sender(stream: cuda.CUstream):
+        def sender(stream: cuda.CUstream, pf_base: Int64, pf_bytes: Int64):
+            pf_g = T0_PF_CTAS if T0_PF_BYTES > 0 else 0
             if cutlass.const_expr(G > 0):
-                sender_chunked_kernel().launch(grid=[N * (1 + G), 1, 1], block=[128, 1, 1], stream=stream)
+                sender_chunked_kernel(pf_base, pf_bytes).launch(grid=[N * (1 + G) + pf_g, 1, 1], block=[128, 1, 1], stream=stream)
             else:
-                sender_kernel().launch(grid=[N, 1, 1], block=[128, 1, 1], stream=stream)
+                sender_kernel(pf_base, pf_bytes).launch(grid=[N + pf_g, 1, 1], block=[128, 1, 1], stream=stream)
 
         @cute.kernel
         def forwarder_kernel():
+            _smem_fwd = cutlass.utils.SmemAllocator()
+            s_scr = _smem_fwd.allocate_array(Int32, E + 2) if cutlass.const_expr(FWD_SKIP_EMPTY) else None
             b, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
             b = Int32(b)
@@ -833,7 +1160,10 @@ class XnumaTransport:
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
             rec = cute.make_tensor(ptr(Int32, Int64(A["inbox"]) + Int64(j) * Int64(REC_S), 4), cute.make_layout(REC_I32))
             tot = cute.make_tensor(ptr(Int32, Int64(A["k2tot"]), 4), cute.make_layout(E))
-            scr = cute.make_tensor(ptr(Int32, Int64(A["fscr"]) + Int64(b) * Int64(L.scratch_bytes), 4), cute.make_layout(E + 2))
+            if cutlass.const_expr(FWD_SKIP_EMPTY):
+                scr = s_scr
+            else:
+                scr = cute.make_tensor(ptr(Int32, Int64(A["fscr"]) + Int64(b) * Int64(L.scratch_bytes), 4), cute.make_layout(E + 2))
             shadow_comb = tbl(j, 4)
             stage = Int64(A["stage"]) + Int64(b) * Int64(STRIDE)
             ret_base = tbl(j, 5) + Int64(h) * Int64(STRIDE)
@@ -841,8 +1171,16 @@ class XnumaTransport:
             for hh in cutlass.range_constexpr(1, FS):
                 if h == Int32(hh):
                     sent = Int64(half_masks[hh])
+            if cutlass.const_expr(FWD_SKIP_EMPTY):
+                if tid == Int32(0):
+                    for e in cutlass.range_constexpr(E):
+                        if (sent >> Int64(e)) & Int64(1) == Int64(0):
+                            if rec[e] == Int32(0):
+                                sent = sent | Int64(1 << e)
             go = Int32(1)
             wpos = Int32(0)
+            committed = Int32(0)
+            word = Int64(A["txf"]) + Int64(b) * Int64(8)
             while go == Int32(1):
                 if tid == Int32(0):
                     nnew = Int32(0)
@@ -890,28 +1228,48 @@ class XnumaTransport:
                                     nb = Int32(RB_COPY)
                                 wpos = wpos + nb
                                 pos = pos + nb
+                    if cutlass.const_expr(FWD_FUSED_COMMIT):
+                        if done_all == Int32(1):
+                            if wpos > w0:
+                                if tid == Int32(0):
+                                    cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=0, number_of_threads=128)
                     if wpos > w0:
                         pstamp(tid, "fwd_first_put")
                         pstamp(tid, "fwd_last_put")
                         nbytes = Int64(wpos - w0) * Int64(SLOT)
-                        gin.put_nbi_block(fw, u8(ret_base + Int64(w0) * Int64(SLOT), nbytes),
-                                          u8(stage + Int64(w0) * Int64(SLOT), nbytes), source)
+                        if cutlass.const_expr(FWD_FUSED_COMMIT):
+                            if done_all == Int32(1):
+                                gin.put_commit_nbi_block(
+                                    fw,
+                                    u8(ret_base + Int64(w0) * Int64(SLOT), nbytes),
+                                    u8(stage + Int64(w0) * Int64(SLOT), nbytes),
+                                    cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
+                                    cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                                    source,
+                                )
+                                committed = Int32(1)
+                            else:
+                                gin.put_nbi_block(fw, u8(ret_base + Int64(w0) * Int64(SLOT), nbytes),
+                                                  u8(stage + Int64(w0) * Int64(SLOT), nbytes), source)
+                        else:
+                            gin.put_nbi_block(fw, u8(ret_base + Int64(w0) * Int64(SLOT), nbytes),
+                                              u8(stage + Int64(w0) * Int64(SLOT), nbytes), source)
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 go = Int32(1) - done_all
-            gin.fence()
-            word = Int64(A["txf"]) + Int64(b) * Int64(8)
-            if tid == Int32(0):
-                cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
-            cute.arch.fence_acq_rel_sys()
-            cute.arch.barrier(barrier_id=0, number_of_threads=128)
-            gin.commit_nbi_block(
-                fw,
-                cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
-                cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
-                source,
-            )
+            if committed == Int32(0):
+                gin.fence()
+                if tid == Int32(0):
+                    cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
+                cute.arch.fence_acq_rel_sys()
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                gin.commit_nbi_block(
+                    fw,
+                    cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
+                    cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                    source,
+                )
             pstamp(tid, "fwd_out")
 
         @cute.kernel
@@ -1117,6 +1475,8 @@ class XnumaTransport:
             press = [cute.make_rmem_tensor((TOPK,), Int32) for _ in range(OC_PAIR)]
             done = Int64(0)
             wpos = Int32(0)
+            committed = Int32(0)
+            word = Int64(A["txf"]) + Int64(b) * Int64(8)
             while wpos < total:
                 if tid == Int32(0):
                     for e in cutlass.range_constexpr(E):
@@ -1194,27 +1554,46 @@ class XnumaTransport:
                     reduce_rows(dsts, srcs, press, tid)
                     k = k + Int32(OC_PAIR)
                 if n > Int32(0):  # CTA-uniform
+                    if cutlass.const_expr(FWD_FUSED_COMMIT):
+                        if wpos + n == total:
+                            if tid == Int32(0):
+                                cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=0, number_of_threads=128)
                     pstamp(tid, "fwd_first_put")
                     pstamp(tid, "fwd_last_put")
                     nbytes = Int64(n) * Int64(SLOT)
-                    gin.put_nbi_block(fw, u8(ret_base + Int64(wpos) * Int64(SLOT), nbytes),
-                                      u8(stage + Int64(wpos) * Int64(SLOT), nbytes), source)
+                    if cutlass.const_expr(FWD_FUSED_COMMIT):
+                        if wpos + n == total:
+                            gin.put_commit_nbi_block(
+                                fw,
+                                u8(ret_base + Int64(wpos) * Int64(SLOT), nbytes),
+                                u8(stage + Int64(wpos) * Int64(SLOT), nbytes),
+                                cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
+                                cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                                source,
+                            )
+                            committed = Int32(1)
+                        else:
+                            gin.put_nbi_block(fw, u8(ret_base + Int64(wpos) * Int64(SLOT), nbytes),
+                                              u8(stage + Int64(wpos) * Int64(SLOT), nbytes), source)
+                    else:
+                        gin.put_nbi_block(fw, u8(ret_base + Int64(wpos) * Int64(SLOT), nbytes),
+                                          u8(stage + Int64(wpos) * Int64(SLOT), nbytes), source)
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 wpos = wpos + n
-            gin.fence()
-            word = Int64(A["txf"]) + Int64(b) * Int64(8)
-            if tid == Int32(0):
-                cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
-            cute.arch.fence_acq_rel_sys()
-            cute.arch.barrier(barrier_id=0, number_of_threads=128)
-            gin.commit_nbi_block(
-                fw,
-                cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
-                cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
-                source,
-            )
+            if committed == Int32(0):
+                gin.fence()
+                if tid == Int32(0):
+                    cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
+                cute.arch.fence_acq_rel_sys()
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                gin.commit_nbi_block(
+                    fw,
+                    cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
+                    cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                    source,
+                )
             pstamp(tid, "fwd_out")
 
         @cute.jit
@@ -1316,6 +1695,41 @@ class XnumaTransport:
                     k = k + Int32(4 * RB_COPY)
             cute.arch.fence_acq_rel_gpu()
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
+            if cutlass.const_expr(FUSE_BUMP):
+                is_last = Int32(0)
+                if tid == Int32(0):
+                    old_d = cute.arch.atomic_add(
+                        ptr(Int32, Int64(SCATTER_DONE), 4), Int32(1), sem="acq_rel", scope="gpu"
+                    )
+                    if old_d == Int32(N * 4 - 1):
+                        cute.arch.store(ptr(Int32, Int64(SCATTER_DONE), 4), Int32(0), sem="relaxed", scope="gpu")
+                        is_last = Int32(1)
+                if tid < Int32(32):
+                    is_last = cute.arch.shuffle_sync(is_last, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31)
+                    if is_last != Int32(0):
+                        cnt = cute.make_tensor(ptr(Int32, Int64(A["k2cnt"]), 4), cute.make_layout(E))
+                        ee = tid
+                        while ee < Int32(E):
+                            cnt[ee] = Int32(0)
+                            ee = ee + Int32(32)
+                        if cutlass.const_expr(RLC):
+                            qn = cute.make_tensor(ptr(Int32, Int64(A["rlcn"]), 4), cute.make_layout(WORLD))
+                            ee = tid
+                            while ee < Int32(WORLD):
+                                qn[ee] = Int32(0)
+                                ee = ee + Int32(32)
+                            counts_base = cute.arch.load(ptr(Int64, Int64(RLC_COUNTS), 8), Int64, sem="relaxed", scope="gpu")
+                            for jj in cutlass.range_constexpr(N):
+                                cc = cute.make_tensor(ptr(Int32, counts_base + Int64(self.cross[jj] * T * 4), 4),
+                                                      cute.make_layout(T))
+                                ee = tid
+                                while ee < Int32(T):
+                                    cc[ee] = Int32(0)
+                                    ee = ee + Int32(32)
+                        cute.arch.sync_warp()
+                        cute.arch.fence_acq_rel_gpu()
+                        if tid == Int32(0):
+                            cute.arch.store(ptr(Int64, Int64(EPOCH), 8), epoch + Int64(1), sem="release", scope="gpu")
             pstamp(tid, "scatter_out")
 
         @cute.jit
@@ -1325,7 +1739,7 @@ class XnumaTransport:
         stream0 = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         link = f"--link-libraries={gin.link_libraries()}"
         self._bump = cute.compile(bump, stream0)
-        self._sender = cute.compile(sender, stream0, options=link)
+        self._sender = cute.compile(sender, stream0, Int64(0), Int64(0), options=link)
         self._forwarder = cute.compile(forwarder, stream0, options=link)
         self._scatter = cute.compile(scatter, stream0, options=link)
         nccl_session.preload_kernels((self._bump, self._sender, self._forwarder, self._scatter))
@@ -1392,13 +1806,15 @@ class XnumaTransport:
     def _raw(stream):
         return cuda.CUstream(stream.cuda_stream)
 
-    def before_compute(self, stream: torch.cuda.Stream) -> None:
+    def before_compute(self, stream: torch.cuda.Stream, t0_pf: tuple[int, int] | None = None) -> None:
         """Epoch bump, then the sender, both in ``stream`` order *before* the
         compute graph: K1 spins until every cross source's record arrived,
         and persistent K1/K2 CTAs could otherwise occupy every SM before an
         unordered sender is scheduled (observed as a deadlock)."""
-        self._bump(self._raw(stream))
-        self._sender(self._raw(stream))
+        if not self._fuse_bump:
+            self._bump(self._raw(stream))
+        pf_base, pf_bytes = t0_pf if t0_pf is not None else (0, 0)
+        self._sender(self._raw(stream), Int64(pf_base), Int64(pf_bytes))
 
     def launch_forwarder_from(self, ready: torch.cuda.Event) -> torch.cuda.Event:
         """Early forwarder: fork it from ``ready`` (graph start) instead of after
@@ -1425,8 +1841,7 @@ class XnumaTransport:
         return done
 
     def before_k3(self, stream: torch.cuda.Stream) -> None:
-        """Scatter the returned rows into combine_output (the sender, whose
-        record the scatter reads, already ran in stream order)."""
+        """Scatter the returned rows into combine_output."""
         self._scatter(self._raw(stream))
 
 

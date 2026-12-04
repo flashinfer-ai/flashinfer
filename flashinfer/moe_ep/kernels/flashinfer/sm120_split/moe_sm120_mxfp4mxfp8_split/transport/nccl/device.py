@@ -119,6 +119,16 @@ def put_nbi_block(obj, dst, src, peer):
 
 
 @cute.jit
+def put_nbi_thread0(obj, dst, src, peer):
+    """GIN-only non-blocking put issued by thread 0 with NO CTA barrier so
+    other warps can run independent work (e.g. build_record) concurrently."""
+    nbytes = Int64(cute.size(src)) * Int64(src.element_type.width // 8)
+    if cute.arch.thread_idx()[0] == Int32(0):
+        _put(Int64(obj.gin_state_ptr), _context(obj), _slot(obj), peer, dst.iterator.toint(),
+             src.iterator.toint(), nbytes, Int32(0), Int32(0))
+
+
+@cute.jit
 def commit_block(obj, dst, src, peer):
     put(obj, dst, src, peer, blocking=True, signal_record=True)
 
@@ -165,6 +175,6 @@ def wait_owner_signal(obj, ptr, epoch):
 
 __all__ = [
     "bind", "commit_block", "commit_nbi_block", "fence", "link_libraries", "put_block", "put_commit_nbi_block",
-    "put_nbi_block",
+    "put_nbi_block", "put_nbi_thread0",
     "quiet", "read_signal32", "required_gin_contexts", "wait_owner_signal", "wait_signal32",
 ]

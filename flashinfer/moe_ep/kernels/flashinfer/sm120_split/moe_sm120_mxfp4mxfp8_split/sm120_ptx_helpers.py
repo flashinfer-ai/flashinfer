@@ -93,6 +93,43 @@ def ldg_acquire_gpu_b32_raw(addr: Int64, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def ld_relaxed_sys_b64_raw(addr: Int64, *, loc=None, ip=None) -> Int64:
+    """``ld.relaxed.sys.global.b64``: one coherent 8-byte load (an L2 read,
+    never a stale L1 line); polls NIC-written flagged words."""
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.sys.global.b64 $0, [$1];",
+            "=l,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b32_as_f32(value: Int32, *, loc=None, ip=None) -> Float32:
+    """Reinterpret 32 bits as an f32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [value.ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def atomic_cas_gpu_i32_raw(
     addr: Int64,
     compare: Int32,
