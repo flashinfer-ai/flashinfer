@@ -33,11 +33,8 @@ from .config import LAZY_REBASE_MARGIN_LOG2, NEG_INF_SCORE
 from .ptx_intrinsics import (
     ballot_sync_i32,
     bf16x2_fma8_accum,
-    fence_and_atomic_add_s32,
-    ld_global_v4_b32,
     ld_shared_v4_b32,
     sf4_to_bf16x2_pairs,
-    st_global_relaxed_s32,
     st_global_v4_b32_cs,
     st_shared_f32,
     st_shared_v4_b32,
@@ -223,205 +220,6 @@ def scale_pack8_f32_to_bf16x2(
     )
 
 
-@cute.jit
-def fused_split_kv_reduce_1pass(
-    warp_idx: Int32,
-    lane: Int32,
-    cur_route: Int32,
-    cur_hk: Int32,
-    cur_q_off: Int32,
-    active_splits: Int32,
-    runtime_q_cap_rows: Int32,
-    o_ptr: cute.Pointer,
-    partial_o_ptr: cute.Pointer,
-    partial_stats_ptr: cute.Pointer,
-    *,
-    heads_q_per_kv: cutlass.Constexpr[int],
-    num_kv_heads: cutlass.Constexpr[int],
-    splits_kv: cutlass.Constexpr[int],
-) -> None:
-    """1-pass warp-parallel L2 split-KV reduction (1 warp per Q head!)."""
-    logical_kv_idx = Int64(cur_route) * Int64(num_kv_heads) + Int64(cur_hk)
-    slot_base = logical_kv_idx * Int64(splits_kv)
-    split_row_stride = Int64(runtime_q_cap_rows)
-    split_byte_stride = split_row_stride * Int64(512)
-    col_byte_off = Int64(lane * 16)
-    r_idx = warp_idx
-
-    lse_lane = Float32(-Float32.inf)
-    if lane < active_splits:
-        p_row_l = (slot_base + Int64(lane)) * split_row_stride + Int64(r_idx)
-        lse_p = cutlass.inttoptr(
-            partial_stats_ptr.toint() + p_row_l * Int64(4),
-            mem_space=1,
-            dtype=Float32,
-        )
-        lse_lane = lse_p.load(alignment=4)
-
-    m_max = lse_lane
-    for bi in cutlass.range_constexpr(5):
-        if cutlass.const_expr((16 >> bi) < splits_kv):
-            peer = Float32(
-                prims.shfl_sync(
-                    thread_mask=0xFFFFFFFF,
-                    val=m_max,
-                    offset=(16 >> bi),
-                    mask_and_clamp=0x1F,
-                    kind=prims.Shfl.BFLY,
-                )
-            )
-            m_max = cute.math.max(m_max, peer, ftz=True)
-
-    w_lane = Float32(0.0)
-    if (lane < active_splits) & (lse_lane > Float32(-1.0e30)):
-        w_lane = cute.math.exp2(lse_lane - m_max, fastmath=True)
-
-    w_sum = w_lane
-    for bi in cutlass.range_constexpr(5):
-        if cutlass.const_expr((16 >> bi) < splits_kv):
-            peer_w = Float32(
-                prims.shfl_sync(
-                    thread_mask=0xFFFFFFFF,
-                    val=w_sum,
-                    offset=(16 >> bi),
-                    mask_and_clamp=0x1F,
-                    kind=prims.Shfl.BFLY,
-                )
-            )
-            w_sum = w_sum + peer_w
-
-    inv_sum = cute.math.rcp(
-        cute.math.max(w_sum, Float32(1.0e-12), ftz=True), approx=True
-    )
-    norm_w_lane = w_lane * inv_sum
-
-    a0 = Float32(0.0)
-    a1 = Float32(0.0)
-    a2 = Float32(0.0)
-    a3 = Float32(0.0)
-    a4 = Float32(0.0)
-    a5 = Float32(0.0)
-    a6 = Float32(0.0)
-    a7 = Float32(0.0)
-
-    slot0_addr64 = (
-        partial_o_ptr.toint()
-        + Int64(r_idx) * Int64(512)
-        + col_byte_off
-        + slot_base * split_byte_stride
-    )
-
-    n_full4 = active_splits >> Int32(2)
-    for g4 in cutlass.range(n_full4, unroll=1):
-        sp0 = g4 << Int32(2)
-        w0 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, sp0 + Int32(0), 0x1F, prims.Shfl.IDX
-            )
-        )
-        w1 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, sp0 + Int32(1), 0x1F, prims.Shfl.IDX
-            )
-        )
-        w2 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, sp0 + Int32(2), 0x1F, prims.Shfl.IDX
-            )
-        )
-        w3 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, sp0 + Int32(3), 0x1F, prims.Shfl.IDX
-            )
-        )
-        b0 = slot0_addr64 + Int64(sp0) * split_byte_stride
-        q00, q01, q02, q03 = ld_global_v4_b32(b0)
-        q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
-        q20, q21, q22, q23 = ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
-        q30, q31, q32, q33 = ld_global_v4_b32(b0 + split_byte_stride * Int64(3))
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q20, q21, q22, q23, w2, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q30, q31, q32, q33, w3, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-
-    rem_start = n_full4 << Int32(2)
-    rem = active_splits - rem_start
-    if rem == Int32(1):
-        w0 = Float32(
-            prims.shfl_sync(0xFFFFFFFF, norm_w_lane, rem_start, 0x1F, prims.Shfl.IDX)
-        )
-        q00, q01, q02, q03 = ld_global_v4_b32(
-            slot0_addr64 + Int64(rem_start) * split_byte_stride
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-    elif rem == Int32(2):
-        w0 = Float32(
-            prims.shfl_sync(0xFFFFFFFF, norm_w_lane, rem_start, 0x1F, prims.Shfl.IDX)
-        )
-        w1 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, rem_start + Int32(1), 0x1F, prims.Shfl.IDX
-            )
-        )
-        b0 = slot0_addr64 + Int64(rem_start) * split_byte_stride
-        q00, q01, q02, q03 = ld_global_v4_b32(b0)
-        q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-    elif rem == Int32(3):
-        w0 = Float32(
-            prims.shfl_sync(0xFFFFFFFF, norm_w_lane, rem_start, 0x1F, prims.Shfl.IDX)
-        )
-        w1 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, rem_start + Int32(1), 0x1F, prims.Shfl.IDX
-            )
-        )
-        w2 = Float32(
-            prims.shfl_sync(
-                0xFFFFFFFF, norm_w_lane, rem_start + Int32(2), 0x1F, prims.Shfl.IDX
-            )
-        )
-        b0 = slot0_addr64 + Int64(rem_start) * split_byte_stride
-        q00, q01, q02, q03 = ld_global_v4_b32(b0)
-        q10, q11, q12, q13 = ld_global_v4_b32(b0 + split_byte_stride)
-        q20, q21, q22, q23 = ld_global_v4_b32(b0 + split_byte_stride * Int64(2))
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q00, q01, q02, q03, w0, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q10, q11, q12, q13, w1, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-        a0, a1, a2, a3, a4, a5, a6, a7 = bf16x2_fma8_accum(
-            q20, q21, q22, q23, w2, a0, a1, a2, a3, a4, a5, a6, a7
-        )
-
-    o0, o1, o2, o3 = scale_pack8_f32_to_bf16x2(
-        a0, a1, a2, a3, a4, a5, a6, a7, Float32(1.0)
-    )
-    phys_row = (
-        cur_q_off * Int32(num_kv_heads * heads_q_per_kv)
-        + cur_hk * Int32(heads_q_per_kv)
-        + r_idx
-    )
-    dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + col_byte_off
-    st_global_v4_b32_cs(dst64, o0, o1, o2, o3)
-
-
 @cute.kernel
 def q_token_kv_block_nvfp4_simt_g1_kernel(
     q_ptr: cute.Pointer,
@@ -430,9 +228,6 @@ def q_token_kv_block_nvfp4_simt_g1_kernel(
     k_sf_ptr: cute.Pointer,
     v_sf_ptr: cute.Pointer,
     o_ptr: cute.Pointer,
-    partial_o_ptr: cute.Pointer,
-    partial_stats_ptr: cute.Pointer,
-    split_kv_counter_ptr: cute.Pointer,
     g_cu_seqlens_q: cute.Pointer,
     g_q1_block_ids: cute.Pointer,
     q1_block_ids_stride: Int64,
@@ -449,20 +244,14 @@ def q_token_kv_block_nvfp4_simt_g1_kernel(
     heads_q_per_kv: cutlass.Constexpr[int],
     num_kv_heads: cutlass.Constexpr[int],
     interleaved_kv: cutlass.Constexpr[bool],
-    use_split_kv: cutlass.Constexpr[bool],
-    splits_kv: cutlass.Constexpr[int],
     storage_page_size: cutlass.Constexpr[int] = 128,
     is_nhd_kv: cutlass.Constexpr[bool] = False,
     is_fixed_q1: cutlass.Constexpr[bool] = False,
 ) -> None:
     """1-warp-per-head zero-TMEM zero-SMEM direct-Q1 NVFP4 kernel."""
-    smem_flag = cutlass.Array(Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
-
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = cute.arch.lane_idx()
-    bid_x, bid_y, bid_z = cute.arch.block_idx()
-
-    split_idx = Int32(bid_x) if use_split_kv else Int32(0)
+    _, bid_y, bid_z = cute.arch.block_idx()
     cur_hk = Int32(bid_y)
     cur_route = Int32(bid_z)
 
@@ -476,27 +265,9 @@ def q_token_kv_block_nvfp4_simt_g1_kernel(
     tail = visible & Int32(3)
     total_blks = complete + cutlass.select_(tail > Int32(0), Int32(1), Int32(0))
 
-    if cutlass.const_expr(use_split_kv):
-        blks_per_split = cute.math.max(
-            (total_blks + Int32(splits_kv - 1)) // Int32(splits_kv),
-            Int32(1),
-        )
-        blk_begin = split_idx * blks_per_split
-        blk_end = cute.math.min(blk_begin + blks_per_split, total_blks)
-        active_splits = cute.math.min(
-            Int32(splits_kv),
-            (total_blks + blks_per_split - Int32(1)) // blks_per_split,
-        )
-    else:
-        blk_begin = Int32(0)
-        blk_end = total_blks
-        active_splits = Int32(1)
-
-    do_work = cutlass.Boolean(True)
-    if cutlass.const_expr(use_split_kv):
-        do_work = (blk_begin < blk_end) | (total_blks == Int32(0))
-
-    if do_work:
+    blk_begin = Int32(0)
+    blk_end = total_blks
+    if cutlass.Boolean(True):
         # 1 warp = 1 Q head! Load 8 BF16 dims (4 BF16x2 Int32s) into registers!
         head_id = cur_hk * Int32(heads_q_per_kv) + warp_idx
         phys_row = q_row * Int32(num_kv_heads * heads_q_per_kv) + head_id
@@ -793,59 +564,8 @@ def q_token_kv_block_nvfp4_simt_g1_kernel(
             o0, o1, o2, o3, o4, o5, o6, o7, norm_sc
         )
 
-        if cutlass.const_expr(use_split_kv):
-            if active_splits > Int32(1):
-                logical_kv_idx = Int64(cur_route) * Int64(num_kv_heads) + Int64(cur_hk)
-                partial_row = (
-                    logical_kv_idx * Int64(splits_kv) + Int64(split_idx)
-                ) * Int64(runtime_q_cap_rows) + Int64(warp_idx)
-                dst64 = (
-                    partial_o_ptr.toint() + partial_row * Int64(512) + Int64(lane * 16)
-                )
-                st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
-                if lane == Int32(0):
-                    lse_val = Float32(-Float32.inf)
-                    if l_val > Float32(0.0):
-                        lse_val = m_val + cute.math.log2(l_val, fastmath=True)
-                    stats_p = cutlass.inttoptr(
-                        partial_stats_ptr.toint() + partial_row * Int64(4),
-                        mem_space=1,
-                        dtype=Float32,
-                    )
-                    stats_p.store(lse_val, alignment=4)
-                prims.barrier_cta_sync(0)
-                if (warp_idx == Int32(0)) & (lane == Int32(0)):
-                    cnt_addr64 = split_kv_counter_ptr.toint() + logical_kv_idx * Int64(
-                        4
-                    )
-                    prev = fence_and_atomic_add_s32(cnt_addr64)
-                    is_last = prev == (active_splits - Int32(1))
-                    smem_flag[Int32(0)] = cutlass.select_(is_last, Int32(1), Int32(0))
-                    if is_last:
-                        st_global_relaxed_s32(cnt_addr64, Int32(0))
-                prims.barrier_cta_sync(0)
-                if Int32(smem_flag[Int32(0)]) != Int32(0):
-                    fused_split_kv_reduce_1pass(
-                        warp_idx,
-                        lane,
-                        cur_route,
-                        cur_hk,
-                        q_row,
-                        active_splits,
-                        runtime_q_cap_rows,
-                        o_ptr,
-                        partial_o_ptr,
-                        partial_stats_ptr,
-                        heads_q_per_kv=heads_q_per_kv,
-                        num_kv_heads=num_kv_heads,
-                        splits_kv=splits_kv,
-                    )
-            else:
-                dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + Int64(lane * 16)
-                st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
-        else:
-            dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + Int64(lane * 16)
-            st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
+        dst64 = o_ptr.toint() + Int64(phys_row) * Int64(512) + Int64(lane * 16)
+        st_global_v4_b32_cs(dst64, p0, p1, p2, p3)
 
 
 @cute.jit
@@ -858,9 +578,6 @@ def launch_nvfp4_g1_fast(
     out: cute.Tensor,
     seq_lens_kv: cute.Tensor,
     cu_seqlens_q: cute.Tensor,
-    partial_o: cute.Tensor,
-    partial_stats: cute.Tensor,
-    split_kv_counter: cute.Tensor,
     softmax_scale: Float32,
     output_scale: Float32,
     direct_q1_inputs: tuple,
@@ -877,7 +594,7 @@ def launch_nvfp4_g1_fast(
     q1_model_len = Int32(direct_q1_inputs[4])
 
     softmax_scale_log2 = Float32(softmax_scale * math.log2(math.e))
-    grid_x = Int32(prims_cfg.splits_kv) if prims_cfg.use_split_kv else Int32(1)
+    grid_x = Int32(1)
     grid = (grid_x, Int32(prims_cfg.num_kv_heads), num_routes)
     block_threads = prims_cfg.heads_q_per_kv * 32
 
@@ -888,9 +605,6 @@ def launch_nvfp4_g1_fast(
         k_sf_cache.iterator,
         v_sf_cache.iterator,
         out.iterator,
-        partial_o.iterator,
-        partial_stats.iterator,
-        split_kv_counter.iterator,
         cu_seqlens_q.iterator,
         q1_block_ids.iterator,
         Int64(q1_block_ids.stride[0]),
@@ -907,8 +621,6 @@ def launch_nvfp4_g1_fast(
         prims_cfg.heads_q_per_kv,
         prims_cfg.num_kv_heads,
         prims_cfg.interleaved_kv,
-        prims_cfg.use_split_kv,
-        prims_cfg.splits_kv,
         prims_cfg.storage_page_size,
         prims_cfg.is_nhd_kv,
         prims_cfg.is_fixed_q1,

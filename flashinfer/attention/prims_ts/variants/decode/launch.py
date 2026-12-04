@@ -286,6 +286,22 @@ def decode_policy_from_config(
     )
 
 
+# Minimum split-slot floor reserved for on-GPU 1-wave adaptive water-filling
+# on BF16-Q / NVFP4-KV QToken routes (covers one full SM wave on B200/GB300).
+NVFP4_PRIMS_WF_SLOT_FLOOR = 152
+
+
+def uses_nvfp4_prims_scratch(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
+    """Return whether ``cfg`` may execute the direct BF16-Q / NVFP4-KV prims backend."""
+    return (
+        cfg.use_q_token_kv_block_sparse_route
+        and cfg.uses_keeps_transformed_kv
+        and cfg.use_bf16_q
+        and cfg.tile_size_q in (64, 128)
+        and head_dim == 256
+    )
+
+
 def decode_scratch_shapes(
     cfg: "FmhaDecodeConfig",
     *,
@@ -299,15 +315,9 @@ def decode_scratch_shapes(
     """Return split-workspace shapes for a static config and batch extent."""
 
     if not cfg.use_split_kv:
-        if (
-            cfg.use_persistent_scheduler
-            and cfg.use_q_token_kv_block_sparse_route
-            and cfg.uses_keeps_transformed_kv
-            and cfg.tile_size_q in (64, 128)
-            and head_dim == 256
-        ):
+        if cfg.use_persistent_scheduler and uses_nvfp4_prims_scratch(cfg, head_dim):
             # 64 tail routes x 2 splits x 128 rows x 256 BF16 (~8 MiB) for
-            # in-kernel Persistent Tail-64 2-Split wave balancing!
+            # in-kernel persistent Tail-64 2-Split wave balancing.
             return (
                 (64, 1, 2, 128, 256),
                 (64, 1, 2, 128),
@@ -348,28 +358,26 @@ def decode_scratch_shapes(
             num_slots = batch_size * num_kv_heads * int(requested_splits)
             if (
                 isinstance(batch_size, int)
-                and cfg.use_q_token_kv_block_sparse_route
-                and cfg.uses_keeps_transformed_kv
-                and head_dim == 256
+                and uses_nvfp4_prims_scratch(cfg, head_dim)
                 and not cfg.use_persistent_scheduler
                 and batch_size * num_kv_heads <= 64
             ):
-                num_slots = max(num_slots, 152)
+                num_slots = max(num_slots, NVFP4_PRIMS_WF_SLOT_FLOOR)
         partial_o_shape = (num_slots, head_ratio * seq_len_q, head_dim)
     else:
         splits_dim = int(cfg.max_splits_kv)
         batch_dim = batch_size
         if (
             isinstance(batch_size, int)
-            and cfg.use_q_token_kv_block_sparse_route
-            and cfg.uses_keeps_transformed_kv
-            and head_dim == 256
+            and uses_nvfp4_prims_scratch(cfg, head_dim)
             and not cfg.use_persistent_scheduler
             and batch_size * num_kv_heads <= 64
-            and batch_size * num_kv_heads * splits_dim < 152
+            and batch_size * num_kv_heads * splits_dim < NVFP4_PRIMS_WF_SLOT_FLOOR
         ):
             denom = num_kv_heads * splits_dim
-            batch_dim = max(batch_size, (152 + denom - 1) // denom)
+            batch_dim = max(
+                batch_size, (NVFP4_PRIMS_WF_SLOT_FLOOR + denom - 1) // denom
+            )
         partial_o_shape = (
             batch_dim,
             num_kv_heads,

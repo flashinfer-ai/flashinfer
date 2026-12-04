@@ -114,6 +114,52 @@ class DecodePlanState:
     fixed_q_offsets: Optional[torch.Tensor] = None
 
 
+def detect_kv_cache_layout(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_sf_cache: torch.Tensor,
+    v_sf_cache: torch.Tensor,
+    *,
+    num_kv_heads: int,
+    storage_page_size: int,
+    uses_scale_tensors: bool,
+) -> Literal["HND", "NHD", "OTHER"]:
+    """Classify compact HND vs transposed compact NHD K/V cache strides."""
+    if (
+        k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+        and (
+            not uses_scale_tensors
+            or (k_sf_cache.is_contiguous() and v_sf_cache.is_contiguous())
+        )
+    ):
+        return "HND"
+
+    def is_compact_nhd(t: torch.Tensor) -> bool:
+        row_width = t.shape[-1]
+        return (
+            t.stride(-1) == 1
+            and t.stride(1) == row_width
+            and t.stride(2) == num_kv_heads * row_width
+            and (
+                t.shape[0] <= 1
+                or t.stride(0) == storage_page_size * num_kv_heads * row_width
+            )
+        )
+
+    if (
+        num_kv_heads > 1
+        and is_compact_nhd(k_cache)
+        and is_compact_nhd(v_cache)
+        and (
+            not uses_scale_tensors
+            or (is_compact_nhd(k_sf_cache) and is_compact_nhd(v_sf_cache))
+        )
+    ):
+        return "NHD"
+    return "OTHER"
+
+
 def prepare_batch_decode_plan(
     query: torch.Tensor,
     kv_cache: PagedKVCache,
@@ -315,7 +361,7 @@ def prepare_batch_decode_plan(
         work_items = batch_size * num_kv_heads * split_fanout
         sm_count = get_device_sm_count(torch.device("cuda", device_index))
         if spec.config.use_persistent_scheduler:
-            enable = balanced_scheduler or (
+            enable: bool = bool(balanced_scheduler) or (
                 work_items > sm_count
                 and max_kv_len > tile
                 and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
@@ -477,57 +523,21 @@ def prepare_batch_decode_plan(
         lse_mode=lse_mode,
         scale_types=scale_types(softmax_scale, output_scale),
         kv_cache_layout=(
-            "HND"
-            if (
-                k_cache.is_contiguous()
-                and v_cache.is_contiguous()
-                and (
-                    not spec.config.uses_nvfp4_scale_tensors
-                    or (k_sf_cache.is_contiguous() and v_sf_cache.is_contiguous())
-                )
+            detect_kv_cache_layout(
+                k_cache,
+                v_cache,
+                k_sf_cache,
+                v_sf_cache,
+                num_kv_heads=num_kv_heads,
+                storage_page_size=storage_page_size,
+                uses_scale_tensors=spec.config.uses_nvfp4_scale_tensors,
             )
-            else "NHD"
             if (
-                num_kv_heads > 1
-                and k_cache.stride(-1) == 1
-                and v_cache.stride(-1) == 1
-                and k_cache.stride(1) == k_cache.shape[-1]
-                and v_cache.stride(1) == v_cache.shape[-1]
-                and k_cache.stride(2) == num_kv_heads * k_cache.shape[-1]
-                and v_cache.stride(2) == num_kv_heads * v_cache.shape[-1]
-                and (
-                    k_cache.shape[0] <= 1
-                    or k_cache.stride(0)
-                    == storage_page_size * num_kv_heads * k_cache.shape[-1]
-                )
-                and (
-                    v_cache.shape[0] <= 1
-                    or v_cache.stride(0)
-                    == storage_page_size * num_kv_heads * v_cache.shape[-1]
-                )
-                and (
-                    not spec.config.uses_nvfp4_scale_tensors
-                    or (
-                        k_sf_cache.stride(-1) == 1
-                        and v_sf_cache.stride(-1) == 1
-                        and k_sf_cache.stride(1) == k_sf_cache.shape[-1]
-                        and v_sf_cache.stride(1) == v_sf_cache.shape[-1]
-                        and k_sf_cache.stride(2) == num_kv_heads * k_sf_cache.shape[-1]
-                        and v_sf_cache.stride(2) == num_kv_heads * v_sf_cache.shape[-1]
-                        and (
-                            k_sf_cache.shape[0] <= 1
-                            or k_sf_cache.stride(0)
-                            == storage_page_size * num_kv_heads * k_sf_cache.shape[-1]
-                        )
-                        and (
-                            v_sf_cache.shape[0] <= 1
-                            or v_sf_cache.stride(0)
-                            == storage_page_size * num_kv_heads * v_sf_cache.shape[-1]
-                        )
-                    )
-                )
+                use_q_token_kv_block_sparse_route
+                and spec.config.uses_keeps_transformed_kv
+                and query.dtype == torch.bfloat16
             )
-            else "OTHER"
+            else "HND"
         ),
     )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)

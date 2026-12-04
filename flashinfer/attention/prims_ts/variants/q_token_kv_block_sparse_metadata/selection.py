@@ -186,6 +186,83 @@ def prefers_nvfp4_keeps(q_dtype_key: str, group_size: int, heads_q_per_kv: int) 
     return q_dtype_key == "bfloat16"
 
 
+def cap_nvfp4_prims_cluster_splits(
+    logical_routes: int,
+    multi_processor_count: int,
+    *,
+    group_size: int,
+    split_kv: bool,
+    work_tokens: int,
+    maximum: int,
+) -> tuple[int, int | None]:
+    """Cap NVFP4 BF16-Q split fanout to 1-wave hardware cluster occupancy.
+
+    Returns ``(updated_maximum, forced_splits)``. When ``forced_splits`` is
+    not None, the caller returns that split count directly (multi-wave
+    Cluster-2 DSMEM for large grouped routes or 1-wave L2 fused S=9 when
+    16 routes would otherwise overflow the 15-cluster hardware cap at S=8).
+    """
+    # 1-wave hardware cluster capacities on 152-SM Blackwell (scaled conservatively
+    # by multi_processor_count on smaller SM counts such as 148-SM B200):
+    # S=8 -> 15 clusters, S=6 -> 23, S=5 -> 28, S=4 -> 36, S=3 -> 46, S=2 -> 76.
+    scale = min(1.0, multi_processor_count / 152.0)
+    cap_16 = max(1, int(4 * scale))
+    cap_8 = max(1, int(15 * scale))
+    cap_6 = max(1, int(23 * scale))
+    cap_5 = max(1, int(28 * scale))
+    cap_4 = max(1, int(36 * scale))
+    cap_3 = max(1, int(46 * scale))
+    cap_2 = max(1, int(76 * scale))
+
+    if group_size == 1:
+        if not split_kv:
+            return maximum, None
+        if logical_routes <= cap_16:
+            return min(maximum, 16), None
+        if logical_routes <= cap_8:
+            return min(maximum, 8), None
+        if (
+            logical_routes == cap_8 + 1
+            and maximum >= 9
+            and multi_processor_count >= logical_routes * 9
+        ):
+            # 16 routes x 9 splits = 144 CTAs (1-wave L2 fused; avoids 16-cluster S=8 overflow).
+            return maximum, 9
+        if logical_routes <= cap_6:
+            return min(maximum, 6), None
+        if logical_routes <= cap_5:
+            return min(maximum, 5), None
+        if logical_routes <= cap_4:
+            return min(maximum, 4), None
+        if logical_routes <= cap_3:
+            return min(maximum, 3), None
+        if logical_routes <= cap_2:
+            return min(maximum, 2), None
+        return 1, None
+
+    if logical_routes <= cap_8:
+        return min(maximum, 8), None
+    if logical_routes <= cap_6:
+        return min(maximum, 6), None
+    if logical_routes <= cap_5:
+        return min(maximum, 5), None
+    if logical_routes <= cap_4:
+        return min(maximum, 4), None
+    if logical_routes <= cap_3:
+        return min(maximum, 3), None
+    if logical_routes <= cap_2:
+        return min(maximum, 2), None
+    if (
+        split_kv
+        and group_size >= 8
+        and work_tokens > 4096
+        and (cap_2 < logical_routes <= 128)
+    ):
+        # Multi-wave Cluster-2 DSMEM eliminates wave-quantization stragglers.
+        return maximum, 2
+    return maximum, None
+
+
 def select_sparse_launch(
     *,
     group_size: int,
@@ -251,32 +328,17 @@ def select_sparse_launch(
     def fanout(instances: int) -> int:
         maximum = MAX_SPLITS_KV
         minimum_iterations = MIN_LOOP_ITERS_PER_SPLIT
-        if nvfp4_kv and group_size >= 2:
-            # Cap grouped NVFP4 splits to exact 1-wave hardware cluster capacity on GB300
-            # (S=8: 15 clusters, S=6: 23, S=5: 28, S=4: 36, S=3: 46, S=2: 76) so every
-            # split-KV launch runs Cluster-DSMEM reduction in 1 single wave!
-            logical_routes = num_routes * num_kv_heads
-            if logical_routes <= 15:
-                maximum = min(maximum, 8)
-            elif logical_routes <= 23:
-                maximum = min(maximum, 6)
-            elif logical_routes <= 28:
-                maximum = min(maximum, 5)
-            elif logical_routes <= 36:
-                maximum = min(maximum, 4)
-            elif logical_routes <= 46:
-                maximum = min(maximum, 3)
-            elif logical_routes <= 76:
-                maximum = min(maximum, 2)
-            elif (
-                split_kv
-                and group_size >= 8
-                and work_tokens > 4096
-                and (77 <= logical_routes <= 128)
-            ):
-                # Multi-wave Cluster-2 DSMEM split-KV eliminates 84.2% wave quantization
-                # and straggler-route tails on M=1024 (W=128) & M=4096 (W=512) with 0 GMEM reduce!
-                return 2
+        if nvfp4_kv and q_dtype_key == "bfloat16" and group_size >= 2:
+            maximum, forced = cap_nvfp4_prims_cluster_splits(
+                num_routes * num_kv_heads,
+                multi_processor_count,
+                group_size=group_size,
+                split_kv=split_kv,
+                work_tokens=work_tokens,
+                maximum=maximum,
+            )
+            if forced is not None:
+                return forced
         if group_size == 1:
             # Staged FP8 Keeps has one KV tile per iteration, whereas Swaps
             # has two. Preserve a two-tile work floor for FP8 in either recipe:
@@ -290,34 +352,17 @@ def select_sparse_launch(
             maximum = min(
                 maximum, max(1, work_tokens // (TILE_SIZE_KV * minimum_tiles))
             )
-            if nvfp4_kv and split_kv:
-                logical_routes = num_routes * num_kv_heads
-                if logical_routes <= 4:
-                    # 1-wave non-portable Cluster-16 DSMEM (<= 4 clusters fits GB300!)
-                    maximum = min(maximum, 16)
-                elif logical_routes <= 15:
-                    # 1-wave Cluster-8 DSMEM (5..15 clusters fits GB300 15-cluster cap!)
-                    maximum = min(maximum, 8)
-                elif (
-                    logical_routes == 16
-                    and maximum >= 9
-                    and multi_processor_count >= 16 * 9
-                ):
-                    # 16 routes x 9 splits = 144 CTAs (1-wave L2 fused; avoids 16-cluster S=8 overflow!)
-                    return 9
-                elif logical_routes <= 23:
-                    # Full GB300 1-wave cluster-cap ladder for B>=1 G=1 decode/MTP!
-                    maximum = min(maximum, 6)
-                elif logical_routes <= 28:
-                    maximum = min(maximum, 5)
-                elif logical_routes <= 36:
-                    maximum = min(maximum, 4)
-                elif logical_routes <= 46:
-                    maximum = min(maximum, 3)
-                elif logical_routes <= 76:
-                    maximum = min(maximum, 2)
-                else:
-                    maximum = 1
+            if nvfp4_kv and q_dtype_key == "bfloat16" and split_kv:
+                maximum, forced = cap_nvfp4_prims_cluster_splits(
+                    num_routes * num_kv_heads,
+                    multi_processor_count,
+                    group_size=1,
+                    split_kv=True,
+                    work_tokens=work_tokens,
+                    maximum=maximum,
+                )
+                if forced is not None:
+                    return forced
         return select_splits_kv(
             seq_len_kv=work_tokens,
             batch_size=num_routes,

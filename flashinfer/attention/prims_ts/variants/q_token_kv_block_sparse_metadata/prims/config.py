@@ -162,8 +162,9 @@ class Nvfp4PrimsConfig:
     # Optional layout, storage-page, and wave-balancing specializations
     # ------------------------------------------------------------------
 
-    # Reserved flag for 4-D SW128 separate-payload TMA staging (default False: 2-D gather4).
-    sep_sw128_4d: bool = False
+    # Streaming multiprocessor count of the target GPU (used for wave-aware Tail-64
+    # and 1-wave adaptive water-filling budgets).
+    sm_count: int = 152
     # Physical KV storage page size in tokens; any positive multiple of kv_block_size = 4
     # (power-of-two pages 16/32/64/128 use bitshifts; hybrid pages such as 1088/3744 use
     # compile-time constant integer division lowered to reciprocal multiply).
@@ -250,7 +251,6 @@ class Nvfp4PrimsConfig:
         return (
             (not self.interleaved_kv)
             and (not self.is_nhd_kv)
-            and (not self.sep_sw128_4d)
             and (not self.use_persistent)
             and (self.use_split_kv or not self.is_direct_q1)
         )
@@ -400,8 +400,15 @@ def supports_nvfp4_prims(
 
 def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
     """Build an ``Nvfp4PrimsConfig`` from a validated ``DecodeCompileSpec`` and ``FmhaDecodeConfig``."""
+    import torch
+
     dq1 = compile_spec.direct_q1_spec
     heads_q_per_kv = compile_spec.num_qo_heads // compile_spec.num_kv_heads
+    sm_count = int(
+        torch.cuda.get_device_properties(
+            compile_spec.device_index
+        ).multi_processor_count
+    )
     return Nvfp4PrimsConfig(
         tile_q=int(cfg.tile_size_q),
         heads_q_per_kv=int(heads_q_per_kv),
@@ -422,7 +429,7 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
         flat_locator_heads=(
             int(cfg.flat_native_kv_num_heads) if cfg.use_flat_native_kv_tma else 1
         ),
-        sep_sw128_4d=False,
+        sm_count=sm_count,
         storage_page_size=int(cfg.effective_storage_tokens_per_page),
         is_nhd_kv=(
             compile_spec.kv_cache_layout == "NHD" and int(compile_spec.num_kv_heads) > 1

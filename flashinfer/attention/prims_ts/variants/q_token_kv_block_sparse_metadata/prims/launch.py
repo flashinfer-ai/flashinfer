@@ -22,7 +22,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.cuda as cuda
 from cuda.bindings import driver as cuda_drv
-from cutlass import Float32, Int32, Int64, Uint8
+from cutlass import Float32, Int32, Int64
 
 from ....device.tensor_map import (
     create_tensor_map_tiled,
@@ -71,9 +71,6 @@ def launch_nvfp4_prims(
                 out,
                 seq_lens_kv,
                 cu_seqlens_q,
-                partial_o,
-                partial_stats,
-                split_kv_counter,
                 softmax_scale,
                 output_scale,
                 direct_q1_inputs,
@@ -296,44 +293,6 @@ def launch_nvfp4_prims_tcgen05(
         )
         tma_desc_k_sf = tma_desc_k
         tma_desc_v_sf = tma_desc_v
-    elif cutlass.const_expr(prims_cfg.sep_sw128_4d):
-        # 4D SW128 payload (16-B stride units: 8, 1024, 1024*h_k) + 2D gather4 scales
-        tma_desc_k = create_tensor_map_tiled(
-            global_address=k_cache.iterator.toint(),
-            dtype=Uint8,
-            global_dims=[Int32(128), Int32(128), h_k, Int32(num_physical_kv_pages)],
-            global_strides=[Int64(8), Int64(1024), Int64(1024) * Int64(h_k)],
-            box_dims=[128, 4, 1, 1],
-            swizzle=cuda.TensorMapSwizzle.s128b,
-            l2_promotion=kv_l2_promo,
-        )
-        tma_desc_v = create_tensor_map_tiled(
-            global_address=v_cache.iterator.toint(),
-            dtype=Uint8,
-            global_dims=[Int32(128), Int32(128), h_k, Int32(num_physical_kv_pages)],
-            global_strides=[Int64(8), Int64(1024), Int64(1024) * Int64(h_k)],
-            box_dims=[128, 4, 1, 1],
-            swizzle=cuda.TensorMapSwizzle.s128b,
-            l2_promotion=kv_l2_promo,
-        )
-        tma_desc_k_sf = create_tensor_map_tiled(
-            global_address=k_sf_cache.iterator.toint(),
-            dtype=Int32,
-            global_dims=[16, frag_rows],
-            global_strides=[4],
-            box_dims=[16, 1],
-            swizzle=cuda.TensorMapSwizzle.none,
-            l2_promotion=kv_l2_promo,
-        )
-        tma_desc_v_sf = create_tensor_map_tiled(
-            global_address=v_sf_cache.iterator.toint(),
-            dtype=Int32,
-            global_dims=[16, frag_rows],
-            global_strides=[4],
-            box_dims=[16, 1],
-            swizzle=cuda.TensorMapSwizzle.none,
-            l2_promotion=kv_l2_promo,
-        )
     else:
         # 2D gather4 for BOTH payload (512 B = 128 Int32) and scales (64 B = 16 Int32)!
         tma_desc_k = create_tensor_map_tiled(
@@ -412,12 +371,12 @@ def launch_nvfp4_prims_tcgen05(
         from dataclasses import replace
 
         total_logical = num_routes * h_k
-        tail_rem = total_logical % Int32(152)
+        tail_rem = total_logical % Int32(prims_cfg.sm_count)
         if (
             (total_logical >= Int32(400))
             & (runtime_max_kv_len > Int32(4096))
             & (tail_rem > Int32(0))
-            & (tail_rem <= Int32(88))
+            & (tail_rem <= Int32(prims_cfg.sm_count - 64))
         ):
             tail_n = Int32(64)
             tail_unsplit_n = total_logical - tail_n
@@ -515,7 +474,7 @@ def launch_nvfp4_prims_tcgen05(
         if cutlass.const_expr(prims_cfg.interleaved_kv) and (
             (num_routes * h_k == Int32(64)) & (runtime_max_kv_len > Int32(2048))
         ):
-            wf_budget = Int32(152) // h_k
+            wf_budget = Int32(prims_cfg.sm_count) // h_k
             wf_cfg = replace(prims_cfg, enable_adaptive_wf=True)
             q_token_kv_block_nvfp4_tcgen05_kernel(
                 tma_desc_q,

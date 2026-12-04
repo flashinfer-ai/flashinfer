@@ -74,123 +74,114 @@ def transform_half_tile(
             sf_word = ld_shared_b32(
                 sf_stage_addr + (token << Int32(4)) + (slab << Int32(2))
             )
-        if cutlass.const_expr(cfg.sep_sw128_4d):
-            c0_addr = row_addr + ((((slab << Int32(1)) + Int32(0)) ^ swz) << Int32(4))
-            c1_addr = row_addr + ((((slab << Int32(1)) + Int32(1)) ^ swz) << Int32(4))
-            w0, w1, w2, w3 = ld_shared_v4_b32(c0_addr)
-            w4, w5, w6, w7 = ld_shared_v4_b32(c1_addr)
-            sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_word)
-            dequant_chunk16_and_store_sw128(w0, w1, w2, w3, sf0, sf1, dst_row, swz, 0)
-            dequant_chunk16_and_store_sw128(w4, w5, w6, w7, sf2, sf3, dst_row, swz, 4)
-        else:
-            # Conflict-minimized gather4 transform with hoisted payload loads
-            flip = slab_in_half ^ (token & Int32(1))
-            p_base = row_addr + (slab << Int32(5))
-            c0_off = flip << Int32(4)
-            c1_off = (flip ^ Int32(1)) << Int32(4)
-            w0, w1, w2, w3 = ld_shared_v4_b32(p_base + c0_off)
-            w4, w5, w6, w7 = ld_shared_v4_b32(p_base + c1_off)
-            sf_sel = Int32(0x3210) ^ (flip * Int32(0x2222))
-            sf_ord = cute.arch.inline_ptx(
-                "prmt.b32 {$w0}, {$r0}, {$r0}, {$r1};",
-                write_only_types=[Int32],
-                read_only_args=[sf_word, sf_sel],
-            )
-            sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_ord)
-            seg0_base = flip << Int32(2)
-            seg1_base = (flip ^ Int32(1)) << Int32(2)
-            s0 = ((seg0_base + Int32(0)) ^ swz) << Int32(4)
-            s1 = ((seg0_base + Int32(1)) ^ swz) << Int32(4)
-            s2 = ((seg0_base + Int32(2)) ^ swz) << Int32(4)
-            s3 = ((seg0_base + Int32(3)) ^ swz) << Int32(4)
-            cute.arch.inline_ptx(
-                """{
-                    .reg .b8 b0, b1, b2, b3;
-                    .reg .b32 o0, o1, o2, o3;
-                    mov.b32 {b0, b1, b2, b3}, {$r0};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
-                    mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
-                    st.shared.v4.b32 [{$r6}], {o0, o1, o2, o3};
-                    mov.b32 {b0, b1, b2, b3}, {$r1};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
-                    mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
-                    st.shared.v4.b32 [{$r7}], {o0, o1, o2, o3};
-                    mov.b32 {b0, b1, b2, b3}, {$r2};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
-                    mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
-                    st.shared.v4.b32 [{$r8}], {o0, o1, o2, o3};
-                    mov.b32 {b0, b1, b2, b3}, {$r3};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
-                    mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
-                    st.shared.v4.b32 [{$r9}], {o0, o1, o2, o3};
-                }""",
-                read_only_args=[
-                    w0,
-                    w1,
-                    w2,
-                    w3,
-                    sf0,
-                    sf1,
-                    dst_row + s0,
-                    dst_row + s1,
-                    dst_row + s2,
-                    dst_row + s3,
-                ],
-            )
-            t0 = ((seg1_base + Int32(0)) ^ swz) << Int32(4)
-            t1 = ((seg1_base + Int32(1)) ^ swz) << Int32(4)
-            t2 = ((seg1_base + Int32(2)) ^ swz) << Int32(4)
-            t3 = ((seg1_base + Int32(3)) ^ swz) << Int32(4)
-            cute.arch.inline_ptx(
-                """{
-                    .reg .b8 b0, b1, b2, b3;
-                    .reg .b32 o0, o1, o2, o3;
-                    mov.b32 {b0, b1, b2, b3}, {$r0};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
-                    mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
-                    st.shared.v4.b32 [{$r6}], {o0, o1, o2, o3};
-                    mov.b32 {b0, b1, b2, b3}, {$r1};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
-                    mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
-                    st.shared.v4.b32 [{$r7}], {o0, o1, o2, o3};
-                    mov.b32 {b0, b1, b2, b3}, {$r2};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
-                    mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
-                    st.shared.v4.b32 [{$r8}], {o0, o1, o2, o3};
-                    mov.b32 {b0, b1, b2, b3}, {$r3};
-                    cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
-                    cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
-                    mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
-                    mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
-                    st.shared.v4.b32 [{$r9}], {o0, o1, o2, o3};
-                }""",
-                read_only_args=[
-                    w4,
-                    w5,
-                    w6,
-                    w7,
-                    sf2,
-                    sf3,
-                    dst_row + t0,
-                    dst_row + t1,
-                    dst_row + t2,
-                    dst_row + t3,
-                ],
-            )
+        # Conflict-minimized gather4 transform with hoisted payload loads
+        flip = slab_in_half ^ (token & Int32(1))
+        p_base = row_addr + (slab << Int32(5))
+        c0_off = flip << Int32(4)
+        c1_off = (flip ^ Int32(1)) << Int32(4)
+        w0, w1, w2, w3 = ld_shared_v4_b32(p_base + c0_off)
+        w4, w5, w6, w7 = ld_shared_v4_b32(p_base + c1_off)
+        sf_sel = Int32(0x3210) ^ (flip * Int32(0x2222))
+        sf_ord = cute.arch.inline_ptx(
+            "prmt.b32 {$w0}, {$r0}, {$r0}, {$r1};",
+            write_only_types=[Int32],
+            read_only_args=[sf_word, sf_sel],
+        )
+        sf0, sf1, sf2, sf3 = sf4_to_bf16x2_pairs(sf_ord)
+        seg0_base = flip << Int32(2)
+        seg1_base = (flip ^ Int32(1)) << Int32(2)
+        s0 = ((seg0_base + Int32(0)) ^ swz) << Int32(4)
+        s1 = ((seg0_base + Int32(1)) ^ swz) << Int32(4)
+        s2 = ((seg0_base + Int32(2)) ^ swz) << Int32(4)
+        s3 = ((seg0_base + Int32(3)) ^ swz) << Int32(4)
+        cute.arch.inline_ptx(
+            """{
+                .reg .b8 b0, b1, b2, b3;
+                .reg .b32 o0, o1, o2, o3;
+                mov.b32 {b0, b1, b2, b3}, {$r0};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
+                mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
+                st.shared.v4.b32 [{$r6}], {o0, o1, o2, o3};
+                mov.b32 {b0, b1, b2, b3}, {$r1};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
+                mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
+                st.shared.v4.b32 [{$r7}], {o0, o1, o2, o3};
+                mov.b32 {b0, b1, b2, b3}, {$r2};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
+                mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
+                st.shared.v4.b32 [{$r8}], {o0, o1, o2, o3};
+                mov.b32 {b0, b1, b2, b3}, {$r3};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
+                mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
+                st.shared.v4.b32 [{$r9}], {o0, o1, o2, o3};
+            }""",
+            read_only_args=[
+                w0,
+                w1,
+                w2,
+                w3,
+                sf0,
+                sf1,
+                dst_row + s0,
+                dst_row + s1,
+                dst_row + s2,
+                dst_row + s3,
+            ],
+        )
+        t0 = ((seg1_base + Int32(0)) ^ swz) << Int32(4)
+        t1 = ((seg1_base + Int32(1)) ^ swz) << Int32(4)
+        t2 = ((seg1_base + Int32(2)) ^ swz) << Int32(4)
+        t3 = ((seg1_base + Int32(3)) ^ swz) << Int32(4)
+        cute.arch.inline_ptx(
+            """{
+                .reg .b8 b0, b1, b2, b3;
+                .reg .b32 o0, o1, o2, o3;
+                mov.b32 {b0, b1, b2, b3}, {$r0};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
+                mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
+                st.shared.v4.b32 [{$r6}], {o0, o1, o2, o3};
+                mov.b32 {b0, b1, b2, b3}, {$r1};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r4}; mul.rn.bf16x2 o1, o1, {$r4};
+                mul.rn.bf16x2 o2, o2, {$r4}; mul.rn.bf16x2 o3, o3, {$r4};
+                st.shared.v4.b32 [{$r7}], {o0, o1, o2, o3};
+                mov.b32 {b0, b1, b2, b3}, {$r2};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
+                mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
+                st.shared.v4.b32 [{$r8}], {o0, o1, o2, o3};
+                mov.b32 {b0, b1, b2, b3}, {$r3};
+                cvt.rn.bf16x2.e2m1x2 o0, b0; cvt.rn.bf16x2.e2m1x2 o1, b1;
+                cvt.rn.bf16x2.e2m1x2 o2, b2; cvt.rn.bf16x2.e2m1x2 o3, b3;
+                mul.rn.bf16x2 o0, o0, {$r5}; mul.rn.bf16x2 o1, o1, {$r5};
+                mul.rn.bf16x2 o2, o2, {$r5}; mul.rn.bf16x2 o3, o3, {$r5};
+                st.shared.v4.b32 [{$r9}], {o0, o1, o2, o3};
+            }""",
+            read_only_args=[
+                w4,
+                w5,
+                w6,
+                w7,
+                sf2,
+                sf3,
+                dst_row + t0,
+                dst_row + t1,
+                dst_row + t2,
+                dst_row + t3,
+            ],
+        )
 
 
 @cute.jit

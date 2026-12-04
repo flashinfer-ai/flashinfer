@@ -56,6 +56,7 @@ from .config import (
     Nvfp4PrimsConfig,
 )
 from .kv_loader import (
+    compute_cta_kv_tile_range,
     decode_tail_split_idx,
     issue_raw_kv_half,
     issue_raw_sep_scales_full,
@@ -381,7 +382,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
     #   WG0 (warps 0..3):  240 regs  — Softmax + Inline scale_o + Epilogue
     #   WG1 (warps 4..7):   96 regs  — TransformKv (slab_in_half = 0)
     #   WG2 (warps 8..11):  96 regs  — TransformKv (slab_in_half = 1)
-    #   WG3 (warps 12..15): 80 regs  — MMA (12), Loader (13), Idle (14), CLC (15)
+    #   WG3 (warps 12..15): 80 regs  — MMA (12), Loaders (13..14), Scale/CLC (15)
     #   Total RF: 240*128 + 96*256 + 80*128 = 65,536 / 65,536 (100% packed!)
     # =====================================================================
 
@@ -446,76 +447,11 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
         epilogue_lse = Float32(-Float32.inf)
 
         while cur_valid:
-            total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
-            if cutlass.const_expr(cfg.use_adaptive_wf):
-                tile_begin = Int32(0)
-                n_tiles = Int32(0)
-                active_splits = Int32(1)
-                if cur_tail_slot > Int32(0):
-                    base_t = total_kv_tiles // cur_tail_slot
-                    rem_t = total_kv_tiles - base_t * cur_tail_slot
-                    tile_begin = init_split_idx * base_t + cute.math.min(
-                        init_split_idx, rem_t
-                    )
-                    n_tiles = base_t + cutlass.select_(
-                        init_split_idx < rem_t, Int32(1), Int32(0)
-                    )
-                    active_splits = cur_tail_slot
-            elif cutlass.const_expr(
-                cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))
-            ):
-                s_shift = (
-                    1
-                    if cfg.splits_kv == 2
-                    else (2 if cfg.splits_kv == 4 else (3 if cfg.splits_kv == 8 else 4))
+            total_kv_tiles, tile_begin, n_tiles, active_splits = (
+                compute_cta_kv_tile_range(
+                    cur_seq_kv, init_split_idx, cur_tail_slot, cur_split_id, cfg=cfg
                 )
-                s_mask = cfg.splits_kv - 1
-                tile_begin = init_split_idx
-                n_tiles = cutlass.select_(
-                    init_split_idx < total_kv_tiles, Int32(1), Int32(0)
-                )
-                active_splits = cute.math.max(total_kv_tiles, Int32(1))
-                if total_kv_tiles >= Int32(cfg.splits_kv):
-                    base_t = total_kv_tiles >> Int32(s_shift)
-                    rem_t = total_kv_tiles & Int32(s_mask)
-                    first_big = Int32(cfg.splits_kv) - rem_t
-                    extra_before = cute.math.max(init_split_idx - first_big, Int32(0))
-                    tile_begin = init_split_idx * base_t + extra_before
-                    n_tiles = base_t + cutlass.select_(
-                        init_split_idx >= first_big, Int32(1), Int32(0)
-                    )
-                    active_splits = Int32(cfg.splits_kv)
-            elif cutlass.const_expr(cfg.use_split_kv):
-                local_kv_tiles = cute.math.max(
-                    (total_kv_tiles + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv),
-                    Int32(1),
-                )
-                tile_begin = init_split_idx * local_kv_tiles
-                tile_end = cute.math.min(tile_begin + local_kv_tiles, total_kv_tiles)
-                n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
-                active_splits = cute.math.min(
-                    Int32(cfg.splits_kv),
-                    (total_kv_tiles + local_kv_tiles - Int32(1)) // local_kv_tiles,
-                )
-            elif cutlass.const_expr(cfg.use_tail_split):
-                tile_begin = Int32(0)
-                n_tiles = total_kv_tiles
-                if cur_tail_slot >= Int32(0):
-                    if total_kv_tiles >= Int32(2):
-                        half_t = (total_kv_tiles + Int32(1)) >> Int32(1)
-                        if cur_split_id == Int32(0):
-                            n_tiles = half_t
-                        else:
-                            tile_begin = half_t
-                            n_tiles = total_kv_tiles - half_t
-                    else:
-                        n_tiles = cutlass.select_(
-                            cur_split_id == Int32(0), total_kv_tiles, Int32(0)
-                        )
-            else:
-                tile_begin = Int32(0)
-                n_tiles = total_kv_tiles
-
+            )
             if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                 if cutlass.const_expr(cfg.is_direct_q1):
                     # On G=1, only warp 0 holds valid Q heads (rows 0..15); warps 1..3
@@ -2206,7 +2142,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
             cfg=cfg,
         )
         t_warp = warp_idx - Int32(4)  # 0..7
-        if cutlass.const_expr(not cfg.interleaved_kv and not cfg.sep_sw128_4d):
+        if cutlass.const_expr(not cfg.interleaved_kv):
             # sep gather4 0-way SMEM bank-conflict mapping: 16 tokens x 2 slabs per warp
             slab_in_half = lane & Int32(1)
             token = (t_warp << Int32(4)) + (lane >> Int32(1))
@@ -2231,60 +2167,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
         xf_base_addr = smem_base_addr + Int32(cfg.smem_xf_offset)
 
         while cur_valid:
-            total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
-            if cutlass.const_expr(cfg.use_adaptive_wf):
-                n_tiles = Int32(0)
-                if cur_tail_slot > Int32(0):
-                    base_t = total_kv_tiles // cur_tail_slot
-                    rem_t = total_kv_tiles - base_t * cur_tail_slot
-                    n_tiles = base_t + cutlass.select_(
-                        init_split_idx < rem_t, Int32(1), Int32(0)
-                    )
-            elif cutlass.const_expr(
-                cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))
-            ):
-                s_shift = (
-                    1
-                    if cfg.splits_kv == 2
-                    else (2 if cfg.splits_kv == 4 else (3 if cfg.splits_kv == 8 else 4))
-                )
-                s_mask = cfg.splits_kv - 1
-                tile_begin = init_split_idx
-                n_tiles = cutlass.select_(
-                    init_split_idx < total_kv_tiles, Int32(1), Int32(0)
-                )
-                if total_kv_tiles >= Int32(cfg.splits_kv):
-                    base_t = total_kv_tiles >> Int32(s_shift)
-                    rem_t = total_kv_tiles & Int32(s_mask)
-                    first_big = Int32(cfg.splits_kv) - rem_t
-                    extra_before = cute.math.max(init_split_idx - first_big, Int32(0))
-                    tile_begin = init_split_idx * base_t + extra_before
-                    n_tiles = base_t + cutlass.select_(
-                        init_split_idx >= first_big, Int32(1), Int32(0)
-                    )
-            elif cutlass.const_expr(cfg.use_split_kv):
-                local_kv_tiles = cute.math.max(
-                    (total_kv_tiles + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv),
-                    Int32(1),
-                )
-                tile_begin = init_split_idx * local_kv_tiles
-                tile_end = cute.math.min(tile_begin + local_kv_tiles, total_kv_tiles)
-                n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
-            elif cutlass.const_expr(cfg.use_tail_split):
-                n_tiles = total_kv_tiles
-                if cur_tail_slot >= Int32(0):
-                    if total_kv_tiles >= Int32(2):
-                        half_t = (total_kv_tiles + Int32(1)) >> Int32(1)
-                        n_tiles = cutlass.select_(
-                            cur_split_id == Int32(0), half_t, total_kv_tiles - half_t
-                        )
-                    else:
-                        n_tiles = cutlass.select_(
-                            cur_split_id == Int32(0), total_kv_tiles, Int32(0)
-                        )
-            else:
-                n_tiles = total_kv_tiles
-
+            _, _, n_tiles, _ = compute_cta_kv_tile_range(
+                cur_seq_kv, init_split_idx, cur_tail_slot, cur_split_id, cfg=cfg
+            )
             if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                 # Order matches Loader & MMA: K(0), [K(t+1), V(t)] for t=0..n_tiles-2, V(n_tiles-1)
                 if cutlass.const_expr(cfg.interleaved_kv):
@@ -2597,7 +2482,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
 
     else:
         # -----------------------------------------------------------------
-        # WG3 (warps 12..15): MMA (12), Loader (13), Idle (14), CLC (15) (80 regs)
+        # WG3 (warps 12..15): MMA (12), Loaders (13..14), Scale/CLC (15) (80 regs)
         # -----------------------------------------------------------------
         cute.arch.setmaxregister_decrease(80)
         lane = cute.arch.lane_idx()
@@ -2677,71 +2562,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
             cur_valid = cutlass.Boolean(True)
 
             while cur_valid:
-                total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
-                if cutlass.const_expr(cfg.use_adaptive_wf):
-                    n_tiles = Int32(0)
-                    if cur_tail_slot > Int32(0):
-                        base_t = total_kv_tiles // cur_tail_slot
-                        rem_t = total_kv_tiles - base_t * cur_tail_slot
-                        n_tiles = base_t + cutlass.select_(
-                            init_split_idx < rem_t, Int32(1), Int32(0)
-                        )
-                elif cutlass.const_expr(
-                    cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))
-                ):
-                    s_shift = (
-                        1
-                        if cfg.splits_kv == 2
-                        else (
-                            2
-                            if cfg.splits_kv == 4
-                            else (3 if cfg.splits_kv == 8 else 4)
-                        )
-                    )
-                    s_mask = cfg.splits_kv - 1
-                    tile_begin = init_split_idx
-                    n_tiles = cutlass.select_(
-                        init_split_idx < total_kv_tiles, Int32(1), Int32(0)
-                    )
-                    if total_kv_tiles >= Int32(cfg.splits_kv):
-                        base_t = total_kv_tiles >> Int32(s_shift)
-                        rem_t = total_kv_tiles & Int32(s_mask)
-                        first_big = Int32(cfg.splits_kv) - rem_t
-                        extra_before = cute.math.max(
-                            init_split_idx - first_big, Int32(0)
-                        )
-                        tile_begin = init_split_idx * base_t + extra_before
-                        n_tiles = base_t + cutlass.select_(
-                            init_split_idx >= first_big, Int32(1), Int32(0)
-                        )
-                elif cutlass.const_expr(cfg.use_split_kv):
-                    local_kv_tiles = cute.math.max(
-                        (total_kv_tiles + Int32(cfg.splits_kv - 1))
-                        // Int32(cfg.splits_kv),
-                        Int32(1),
-                    )
-                    tile_begin = init_split_idx * local_kv_tiles
-                    tile_end = cute.math.min(
-                        tile_begin + local_kv_tiles, total_kv_tiles
-                    )
-                    n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
-                elif cutlass.const_expr(cfg.use_tail_split):
-                    n_tiles = total_kv_tiles
-                    if cur_tail_slot >= Int32(0):
-                        if total_kv_tiles >= Int32(2):
-                            half_t = (total_kv_tiles + Int32(1)) >> Int32(1)
-                            n_tiles = cutlass.select_(
-                                cur_split_id == Int32(0),
-                                half_t,
-                                total_kv_tiles - half_t,
-                            )
-                        else:
-                            n_tiles = cutlass.select_(
-                                cur_split_id == Int32(0), total_kv_tiles, Int32(0)
-                            )
-                else:
-                    n_tiles = total_kv_tiles
-
+                _, _, n_tiles, _ = compute_cta_kv_tile_range(
+                    cur_seq_kv, init_split_idx, cur_tail_slot, cur_split_id, cfg=cfg
+                )
                 if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                     # Wait Q tile
                     mbar_wait(
@@ -3291,77 +3114,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
             )
 
             while cur_valid:
-                total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
-                if cutlass.const_expr(cfg.use_adaptive_wf):
-                    tile_begin = Int32(0)
-                    n_tiles = Int32(0)
-                    if cur_q1_req > Int32(0):
-                        base_t = total_kv_tiles // cur_q1_req
-                        rem_t = total_kv_tiles - base_t * cur_q1_req
-                        tile_begin = init_split_idx * base_t + cute.math.min(
-                            init_split_idx, rem_t
-                        )
-                        n_tiles = base_t + cutlass.select_(
-                            init_split_idx < rem_t, Int32(1), Int32(0)
-                        )
-                elif cutlass.const_expr(
-                    cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))
-                ):
-                    s_shift = (
-                        1
-                        if cfg.splits_kv == 2
-                        else (
-                            2
-                            if cfg.splits_kv == 4
-                            else (3 if cfg.splits_kv == 8 else 4)
-                        )
-                    )
-                    s_mask = cfg.splits_kv - 1
-                    tile_begin = init_split_idx
-                    n_tiles = cutlass.select_(
-                        init_split_idx < total_kv_tiles, Int32(1), Int32(0)
-                    )
-                    if total_kv_tiles >= Int32(cfg.splits_kv):
-                        base_t = total_kv_tiles >> Int32(s_shift)
-                        rem_t = total_kv_tiles & Int32(s_mask)
-                        first_big = Int32(cfg.splits_kv) - rem_t
-                        extra_before = cute.math.max(
-                            init_split_idx - first_big, Int32(0)
-                        )
-                        tile_begin = init_split_idx * base_t + extra_before
-                        n_tiles = base_t + cutlass.select_(
-                            init_split_idx >= first_big, Int32(1), Int32(0)
-                        )
-                elif cutlass.const_expr(cfg.use_split_kv):
-                    local_kv_tiles = cute.math.max(
-                        (total_kv_tiles + Int32(cfg.splits_kv - 1))
-                        // Int32(cfg.splits_kv),
-                        Int32(1),
-                    )
-                    tile_begin = init_split_idx * local_kv_tiles
-                    tile_end = cute.math.min(
-                        tile_begin + local_kv_tiles, total_kv_tiles
-                    )
-                    n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
-                elif cutlass.const_expr(cfg.use_tail_split):
-                    tile_begin = Int32(0)
-                    n_tiles = total_kv_tiles
-                    if cur_q1_req >= Int32(0):
-                        if total_kv_tiles >= Int32(2):
-                            half_t = (total_kv_tiles + Int32(1)) >> Int32(1)
-                            if cur_q1_vis == Int32(0):
-                                n_tiles = half_t
-                            else:
-                                tile_begin = half_t
-                                n_tiles = total_kv_tiles - half_t
-                        else:
-                            n_tiles = cutlass.select_(
-                                cur_q1_vis == Int32(0), total_kv_tiles, Int32(0)
-                            )
-                else:
-                    tile_begin = Int32(0)
-                    n_tiles = total_kv_tiles
-
+                _, tile_begin, n_tiles, _ = compute_cta_kv_tile_range(
+                    cur_seq_kv, init_split_idx, cur_q1_req, cur_q1_vis, cfg=cfg
+                )
                 if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                     num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
                     # Trigger CLC lookahead 2 tiles before end of route (keeps perfect load balance!).
@@ -3755,78 +3510,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                 )
 
                 while cur_valid:
-                    total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
-                    if cutlass.const_expr(cfg.use_adaptive_wf):
-                        tile_begin = Int32(0)
-                        n_tiles = Int32(0)
-                        if cur_q1_req > Int32(0):
-                            base_t = total_kv_tiles // cur_q1_req
-                            rem_t = total_kv_tiles - base_t * cur_q1_req
-                            tile_begin = init_split_idx * base_t + cute.math.min(
-                                init_split_idx, rem_t
-                            )
-                            n_tiles = base_t + cutlass.select_(
-                                init_split_idx < rem_t, Int32(1), Int32(0)
-                            )
-                    elif cutlass.const_expr(
-                        cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))
-                    ):
-                        s_shift = (
-                            1
-                            if cfg.splits_kv == 2
-                            else (
-                                2
-                                if cfg.splits_kv == 4
-                                else (3 if cfg.splits_kv == 8 else 4)
-                            )
-                        )
-                        s_mask = cfg.splits_kv - 1
-                        tile_begin = init_split_idx
-                        n_tiles = cutlass.select_(
-                            init_split_idx < total_kv_tiles, Int32(1), Int32(0)
-                        )
-                        if total_kv_tiles >= Int32(cfg.splits_kv):
-                            base_t = total_kv_tiles >> Int32(s_shift)
-                            rem_t = total_kv_tiles & Int32(s_mask)
-                            first_big = Int32(cfg.splits_kv) - rem_t
-                            extra_before = cute.math.max(
-                                init_split_idx - first_big, Int32(0)
-                            )
-                            tile_begin = init_split_idx * base_t + extra_before
-                            n_tiles = base_t + cutlass.select_(
-                                init_split_idx >= first_big, Int32(1), Int32(0)
-                            )
-                    elif cutlass.const_expr(cfg.use_split_kv):
-                        local_kv_tiles = cute.math.max(
-                            (total_kv_tiles + Int32(cfg.splits_kv - 1))
-                            // Int32(cfg.splits_kv),
-                            Int32(1),
-                        )
-                        tile_begin = init_split_idx * local_kv_tiles
-                        tile_end = cute.math.min(
-                            tile_begin + local_kv_tiles, total_kv_tiles
-                        )
-                        n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
-                    elif cutlass.const_expr(cfg.use_tail_split):
-                        tile_begin = Int32(0)
-                        n_tiles = total_kv_tiles
-                        if cur_q1_req >= Int32(0):
-                            if total_kv_tiles >= Int32(2):
-                                half_t = (total_kv_tiles + Int32(1)) >> Int32(1)
-                                if cur_q1_vis == Int32(0):
-                                    n_tiles = half_t
-                                else:
-                                    tile_begin = half_t
-                                    n_tiles = total_kv_tiles - half_t
-                            else:
-                                n_tiles = cutlass.select_(
-                                    cur_q1_vis == Int32(0), total_kv_tiles, Int32(0)
-                                )
-                    else:
-                        tile_begin = Int32(0)
-                        n_tiles = total_kv_tiles
-
-                    clc_issued = cutlass.Boolean(False)
+                    _, tile_begin, n_tiles, _ = compute_cta_kv_tile_range(
+                        cur_seq_kv, init_split_idx, cur_q1_req, cur_q1_vis, cfg=cfg
+                    )
                     if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                         num_valid_pages = (cur_seq_kv + Int32(3)) >> Int32(2)
                         clc_trigger_t = cute.math.max(n_tiles - Int32(3), Int32(0))

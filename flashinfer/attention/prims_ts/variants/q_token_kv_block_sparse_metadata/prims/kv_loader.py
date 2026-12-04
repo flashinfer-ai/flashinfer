@@ -226,10 +226,6 @@ def load_tile_fragment_locators(
                         out_loc = phys * Int32(cfg.storage_page_size) + (
                             sub << Int32(2)
                         )
-                    elif cutlass.const_expr(
-                        cfg.sep_sw128_4d and not cfg.interleaved_kv
-                    ):
-                        out_loc = phys * Int32(cfg.subpages_per_page) + sub
                     else:
                         out_loc = (phys * Int32(cfg.num_kv_heads) + h_k_idx) * Int32(
                             cfg.subpages_per_page
@@ -267,8 +263,6 @@ def load_tile_fragment_locators(
         return loc
 
     # Separate scales (sep): metadata always emits encoded page * subpages + subpage.
-    if cutlass.const_expr(cfg.sep_sw128_4d):
-        return loc
     if cutlass.const_expr(cfg.num_kv_heads == 1):
         return loc
     out_loc = Int32(-1)
@@ -305,7 +299,6 @@ def issue_raw_kv_half(
     Lanes 0..15 hold the 16 fragments owned by this loader warp.
     - rows: 4 gather4 TMAs per warp (lanes 0, 4, 8, 12) = 9,216 B.
     - sep gather4: 4 payload gather4s + 4 scale gather4s per warp = 9,216 B.
-    - sep_sw128_4d: 16 4D SW128 payload TMAs + 4 scale gather4s per warp = 9,216 B.
     """
     frag_idx = (ld_rank << Int32(4)) + (lane & Int32(15))
     in_half = lane < Int32(16)
@@ -373,40 +366,6 @@ def issue_raw_kv_half(
             r1,
             r2,
             r3,
-            is_leader4,
-        )
-    elif cutlass.const_expr(cfg.sep_sw128_4d):
-        phys = loc >> Int32(cfg.subpage_shift)
-        sub = loc & Int32(cfg.subpage_mask)
-        tok_off = sub << Int32(2)
-        cute.arch.inline_ptx(
-            "cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-            "[{$r0}], [{$r1}, {{$r3}, {$r4}, {$r5}, {$r6}}], [{$r2}];",
-            read_only_args=[
-                raw_stage_addr + frag_idx * Int32(512),
-                tma_desc_kv.toint(Int64),
-                mbar_addr,
-                Int32(0),
-                tok_off,
-                h_k_idx,
-                phys,
-            ],
-            predicate=in_half,
-        )
-        sf_row = (
-            (phys * Int32(cfg.num_kv_heads) + h_k_idx) << Int32(cfg.subpage_shift)
-        ) | sub
-        s1 = cute.arch.shuffle_sync(sf_row, (lane + Int32(1)) & Int32(31))
-        s2 = cute.arch.shuffle_sync(sf_row, (lane + Int32(2)) & Int32(31))
-        s3 = cute.arch.shuffle_sync(sf_row, (lane + Int32(3)) & Int32(31))
-        gather4_lane(
-            raw_stage_addr + Int32(16384) + frag_idx * Int32(64),
-            tma_desc_sf,
-            mbar_addr,
-            sf_row,
-            s1,
-            s2,
-            s3,
             is_leader4,
         )
     else:
@@ -537,3 +496,80 @@ def load_membership_keep_word(
 # ---------------------------------------------------------------------------
 # Main Prims QToken-KvBlock-Sparse NVFP4 Attention Kernel
 # ---------------------------------------------------------------------------
+
+
+@cute.jit
+def compute_cta_kv_tile_range(
+    cur_seq_kv: Int32,
+    init_split_idx: Int32,
+    slot_or_req: Int32,
+    split_or_vis: Int32,
+    *,
+    cfg: cutlass.Constexpr[Nvfp4PrimsConfig],
+):
+    """Compute ``(total_kv_tiles, tile_begin, n_tiles, active_splits)`` for this CTA.
+
+    Handles all five KV-partitioning modes uniformly across WG0, WG1-2, MMA,
+    and loader warps: adaptive water-filling, power-of-two balanced split-KV,
+    general split-KV, persistent Tail-64 2-Split, and unsplit routes.
+    """
+    total_kv_tiles = (cur_seq_kv + Int32(127)) >> Int32(7)
+    tile_begin = Int32(0)
+    n_tiles = total_kv_tiles
+    active_splits = Int32(1)
+    if cutlass.const_expr(cfg.use_adaptive_wf):
+        n_tiles = Int32(0)
+        if slot_or_req > Int32(0):
+            base_t = total_kv_tiles // slot_or_req
+            rem_t = total_kv_tiles - base_t * slot_or_req
+            tile_begin = init_split_idx * base_t + cute.math.min(init_split_idx, rem_t)
+            n_tiles = base_t + cutlass.select_(
+                init_split_idx < rem_t, Int32(1), Int32(0)
+            )
+            active_splits = slot_or_req
+    elif cutlass.const_expr(cfg.use_split_kv and (cfg.splits_kv in (2, 4, 8, 16))):
+        s_shift = (
+            1
+            if cfg.splits_kv == 2
+            else (2 if cfg.splits_kv == 4 else (3 if cfg.splits_kv == 8 else 4))
+        )
+        s_mask = cfg.splits_kv - 1
+        tile_begin = init_split_idx
+        n_tiles = cutlass.select_(init_split_idx < total_kv_tiles, Int32(1), Int32(0))
+        active_splits = cute.math.max(total_kv_tiles, Int32(1))
+        if total_kv_tiles >= Int32(cfg.splits_kv):
+            base_t = total_kv_tiles >> Int32(s_shift)
+            rem_t = total_kv_tiles & Int32(s_mask)
+            first_big = Int32(cfg.splits_kv) - rem_t
+            extra_before = cute.math.max(init_split_idx - first_big, Int32(0))
+            tile_begin = init_split_idx * base_t + extra_before
+            n_tiles = base_t + cutlass.select_(
+                init_split_idx >= first_big, Int32(1), Int32(0)
+            )
+            active_splits = Int32(cfg.splits_kv)
+    elif cutlass.const_expr(cfg.use_split_kv):
+        local_kv_tiles = cute.math.max(
+            (total_kv_tiles + Int32(cfg.splits_kv - 1)) // Int32(cfg.splits_kv),
+            Int32(1),
+        )
+        tile_begin = init_split_idx * local_kv_tiles
+        tile_end = cute.math.min(tile_begin + local_kv_tiles, total_kv_tiles)
+        n_tiles = cute.math.max(tile_end - tile_begin, Int32(0))
+        active_splits = cute.math.min(
+            Int32(cfg.splits_kv),
+            (total_kv_tiles + local_kv_tiles - Int32(1)) // local_kv_tiles,
+        )
+    elif cutlass.const_expr(cfg.use_tail_split):
+        if slot_or_req >= Int32(0):
+            if total_kv_tiles >= Int32(2):
+                half_t = (total_kv_tiles + Int32(1)) >> Int32(1)
+                if split_or_vis == Int32(0):
+                    n_tiles = half_t
+                else:
+                    tile_begin = half_t
+                    n_tiles = total_kv_tiles - half_t
+            else:
+                n_tiles = cutlass.select_(
+                    split_or_vis == Int32(0), total_kv_tiles, Int32(0)
+                )
+    return total_kv_tiles, tile_begin, n_tiles, active_splits
