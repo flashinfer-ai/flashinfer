@@ -147,6 +147,51 @@ cudaDataType_t get_cuda_data_type() {
 
 static constexpr int kMaxFp8Algorithms = 100;
 static constexpr size_t kAlgoBytes = sizeof(cublasLtMatmulAlgo_t);
+static constexpr int kAlgoIdentityFields = 10;
+
+// The raw descriptor is an execution handle, not a portable cross-rank identity.
+// This order is part of the private Python/C++ contract. The last field reserves
+// the workspace bound supplied when the candidates were enumerated.
+static constexpr std::array<cublasLtMatmulAlgoConfigAttributes_t, 9> kAlgoIdentityAttrs = {
+    CUBLASLT_ALGO_CONFIG_ID,
+    CUBLASLT_ALGO_CONFIG_TILE_ID,
+    CUBLASLT_ALGO_CONFIG_STAGES_ID,
+    CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+    CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+    CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+    CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION,
+    CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID,
+    CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID,
+};
+
+inline bool get_algo_identity(const void* algo_desc, size_t workspace_size, int64_t* identity) {
+  cublasLtMatmulAlgo_t algo;
+  std::memcpy(&algo, algo_desc, kAlgoBytes);
+  for (size_t j = 0; j < kAlgoIdentityAttrs.size(); ++j) {
+    uint32_t value = 0;
+    size_t written = 0;
+    if (kAlgoIdentityAttrs[j] == CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID ||
+        kAlgoIdentityAttrs[j] == CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID) {
+      // Some algorithms do not expose these fields. Preserve their unavailability
+      // instead of comparing an uninitialized value; duplicate identities are rejected.
+      cublasStatus_t status = cublasLtMatmulAlgoConfigGetAttribute(&algo, kAlgoIdentityAttrs[j],
+                                                                   &value, sizeof(value), &written);
+      identity[j] = (status == CUBLAS_STATUS_SUCCESS && written == sizeof(value))
+                        ? static_cast<int64_t>(value)
+                        : -1;
+    } else if (cublasLtMatmulAlgoConfigGetAttribute(&algo, kAlgoIdentityAttrs[j], &value,
+                                                    sizeof(value),
+                                                    &written) != CUBLAS_STATUS_SUCCESS ||
+               written != sizeof(value)) {
+      identity[0] = -1 - static_cast<int64_t>(j);
+      return false;
+    } else {
+      identity[j] = value;
+    }
+  }
+  identity[kAlgoIdentityAttrs.size()] = static_cast<int64_t>(workspace_size);
+  return true;
+}
 
 // Leading key field that keeps the problems of different GEMM entry points apart.
 static constexpr int64_t kFp8ProblemTag = 1;
@@ -315,7 +360,8 @@ struct Fp8GemmDescriptors {
 template <typename AT, typename BT, typename DT>
 int get_fp8_algorithms(int batch_size, int m, int n, int k, const float* A_scale,
                        const float* B_scale, const DT* bias, size_t workspace_size_in_bytes,
-                       cublasLtHandle_t lt_handle, void* algo_buf, int max_algos) {
+                       cublasLtHandle_t lt_handle, void* algo_buf, int max_algos,
+                       int64_t* identities) {
   Fp8GemmDescriptors<AT, BT, DT> desc(batch_size, m, n, k, A_scale, B_scale, bias);
 
   CuBlasLtMatmulPreference preference;
@@ -333,6 +379,10 @@ int get_fp8_algorithms(int batch_size, int m, int n, int k, const float* A_scale
   auto* out = static_cast<uint8_t*>(algo_buf);
   for (int i = 0; i < returned_count; ++i) {
     std::memcpy(out + i * kAlgoBytes, &results[i].algo, kAlgoBytes);
+    if (!get_algo_identity(out + i * kAlgoBytes, workspace_size_in_bytes,
+                           identities + i * kAlgoIdentityFields)) {
+      return identities[i * kAlgoIdentityFields] - 1000;
+    }
   }
   return returned_count;
 }

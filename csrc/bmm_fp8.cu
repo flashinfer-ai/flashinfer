@@ -107,11 +107,12 @@ void bmm_fp8(TensorView A, TensorView B, TensorView D, TensorView A_scale, Tenso
   });
 }
 
-// Serialize the heuristic algorithms for the problem with A's batch and K, B's N, but
-// algo_m rows, into a CPU uint8 tensor. Returns the number of algorithms written.
+// Serialize the heuristic algorithms and their canonical configurations for the problem
+// with A's batch and K, B's N, but algo_m rows. Returns the number of algorithms written.
 int64_t bmm_fp8_get_algos(TensorView A, TensorView B, TensorView D, TensorView A_scale,
                           TensorView B_scale, TensorView workspace_buffer, TensorView algo_buffer,
-                          int64_t algo_m, ffi::Optional<TensorView> bias) {
+                          TensorView identity_buffer, int64_t algo_m,
+                          ffi::Optional<TensorView> bias) {
   CHECK_CUDA(A);
   CHECK_CUDA(B);
   CHECK_CUDA(D);
@@ -120,11 +121,23 @@ int64_t bmm_fp8_get_algos(TensorView A, TensorView B, TensorView D, TensorView A
   CHECK_DIM(3, D);
   CHECK_CPU(algo_buffer);
   CHECK_CONTIGUOUS(algo_buffer);
+  CHECK_CPU(identity_buffer);
+  CHECK_CONTIGUOUS(identity_buffer);
+  TVM_FFI_ICHECK_EQ(identity_buffer.dtype().code, kDLInt);
+  TVM_FFI_ICHECK_EQ(identity_buffer.dtype().bits, 64);
+  TVM_FFI_ICHECK_EQ(algo_buffer.dtype().code, kDLUInt);
+  TVM_FFI_ICHECK_EQ(algo_buffer.dtype().bits, 8);
   TVM_FFI_ICHECK(A.size(0) == B.size(0) && A.size(0) == D.size(0)) << "Batch sizes must match";
   TVM_FFI_ICHECK(A.size(2) == B.size(1)) << "Incompatible matrix sizes";
   TVM_FFI_ICHECK(A.size(1) == D.size(1) && B.size(2) == D.size(2))
       << "Result tensor has incorrect shape";
   TVM_FFI_ICHECK_GT(algo_m, 0) << "algo_m must be positive";
+  const int max_algos = static_cast<int>(algo_buffer.numel() * get_element_size(algo_buffer) /
+                                         flashinfer::bmm_fp8::kAlgoBytes);
+  TVM_FFI_ICHECK_GT(max_algos, 0) << "algo_buffer must hold at least one descriptor";
+  TVM_FFI_ICHECK_GE(identity_buffer.numel(),
+                    static_cast<int64_t>(max_algos) * flashinfer::bmm_fp8::kAlgoIdentityFields)
+      << "identity_buffer must hold max_algos * kAlgoIdentityFields elements";
 
   int64_t result = 0;
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP8(B.dtype(), b_type, [&] {
@@ -138,18 +151,34 @@ int64_t bmm_fp8_get_algos(TensorView A, TensorView B, TensorView D, TensorView A
         ffi::CUDADeviceGuard device_guard(A.device().device_id);
         auto lt_handle = get_cublaslt_handle(A.device().device_id);
 
-        int max_algos = static_cast<int>(algo_buffer.numel() * get_element_size(algo_buffer) /
-                                         flashinfer::bmm_fp8::kAlgoBytes);
         result = flashinfer::bmm_fp8::get_fp8_algorithms<b_type, a_type, d_type>(
             batch_size, n, m, k, static_cast<float*>(B_scale.data_ptr()),
             static_cast<float*>(A_scale.data_ptr()), get_bias_ptr<d_type>(bias, D),
             workspace_buffer.numel() * get_element_size(workspace_buffer), lt_handle,
-            algo_buffer.data_ptr(), max_algos);
+            algo_buffer.data_ptr(), max_algos, static_cast<int64_t*>(identity_buffer.data_ptr()));
         return true;
       });
     });
   });
   return static_cast<int64_t>(result);
+}
+
+// Read the canonical configuration of one persisted descriptor. No GPU work is launched.
+int64_t bmm_fp8_get_algo_identity(TensorView algo_buffer, TensorView identity_buffer,
+                                  int64_t workspace_size_in_bytes) {
+  CHECK_CPU(algo_buffer);
+  CHECK_CONTIGUOUS(algo_buffer);
+  CHECK_CPU(identity_buffer);
+  CHECK_CONTIGUOUS(identity_buffer);
+  TVM_FFI_ICHECK_EQ(algo_buffer.numel() * get_element_size(algo_buffer),
+                    static_cast<int64_t>(flashinfer::bmm_fp8::kAlgoBytes));
+  TVM_FFI_ICHECK_EQ(identity_buffer.numel() * get_element_size(identity_buffer),
+                    flashinfer::bmm_fp8::kAlgoIdentityFields * sizeof(int64_t));
+  auto* identity = static_cast<int64_t*>(identity_buffer.data_ptr());
+  return flashinfer::bmm_fp8::get_algo_identity(algo_buffer.data_ptr(), workspace_size_in_bytes,
+                                                identity)
+             ? 0
+             : identity[0] - 1000;
 }
 
 // Run the BMM with algo_desc, a CPU uint8 tensor of kAlgoBytes holding a serialized
