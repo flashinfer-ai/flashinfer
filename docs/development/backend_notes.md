@@ -253,37 +253,76 @@ non-empty inputs and synchronizes with the CPU. Validate new routing data before
 capture. The default checks metadata only; `skip_check=True` bypasses both
 metadata and routing-value checks, even when `validate_indices=True`.
 
-## SM120 specialized SSD prefill recovery
+## SM120 specialized SSD prefill: precision and allocation
 
-The specialized single-sequence SSD backend keeps its existing geometry and
-runtime sequence-length contract. It checks precision before accepting output,
-including carried-state cancellation across internal windows. Rejected halves
-use certified recovery or the ordered FP64 recurrence; the final output remains
-BF16. The raw-reference and packed-reference tests use a 2% peak-normalized
-bound for each half, without adding an absolute-error floor.
+`SSDCombined(backend="specialized")` (and `backend="auto"` on SM120) serves
+`chunk_size=128`, `headdim=64`, `dstate=128`, `ngroups=8`, 64 or 128 heads,
+BF16 input and output, `dt_softplus=True`, no `z`, batch dimension 1. The
+native module has two entries and neither takes a workspace: `run` (one
+sequence, zero initial state, no final state, BF16 `dt_bias`, contiguous
+operands) and `run_seq` (everything else below). The Python wrapper picks the
+entry per call.
 
-The framework path obtains temporary storage from the caller's Torch allocator
-on the submitting stream. The owning FFI tensor remains live through all
-submissions; the allocator supplies eager and captured-graph lifetime. A custom
-factory must preserve the current context, stream, and active capture identity.
-These producer guarantees apply to framework tensors, not arbitrary forged
-DLPack descriptors. The strict caller-workspace entry retains its original
-1032 bytes per head, placement, backing-range, alignment and alias checks.
+Served call forms:
 
-Parallel tile recovery requests a suffix of at most 64 MiB when its layout
-fits. It retains whole-history state, adds the actual tile-join mismatch to
-the conservative error bound, and recomputes any uncertified half from the
-original operands. More than four routed halves use the original recovery;
-sequence lengths whose layout does not fit also use that recovery. Failure to
-allocate the optional suffix can use the original small workspace before any
-kernel submission. Conversion errors, unrelated failures, and failure of the
-small allocation propagate.
+- one sequence, or several packed sequences through `cu_seqlens` (int32
+  offsets on the device, read at execution time, so a captured graph follows
+  the offsets present at replay; an empty sequence keeps its state);
+- dense per-sequence `initial_states` `[num_seqs, nheads, 64, 128]`
+  (constructor `has_initial_states=True`) and `return_final_states=True`,
+  which returns a new tensor of that shape; state dtype BF16 or FP32;
+- BF16 or FP32 `dt_bias`;
+- `x`, `dt`, `B`, `C` contiguous, or token-strided views whose trailing
+  dimensions are contiguous (last-axis slices of one `[1, seqlen, width]`
+  projection or activation). The kernel reads such views in place. For `x`,
+  `B` and `C` the token stride and the first element must be 16-byte aligned.
 
-Storage is per invocation, with no global workspace pool. Each simultaneously
-retained graph or in-flight call can retain its own suffix; the per-call limit
-does not bound aggregate graph memory or establish serving KV-cache headroom.
-The first accepted primary submission binds the native module to its CUDA
-device and context, including when a later repair submission fails.
+Raising `NotImplementedError` with a reason: caller-owned `final_states`,
+state slots and flags, `null_slot_id`, the `seq_idx` / `chunk_indices` /
+`chunk_offsets` triple, `seq_chunk_cumsum`, checkpoints, batch > 1, FP16
+state, `z`, `dt_softplus=False`, a non-default `dt_limit`.
+
+Precision. The SSM state is accumulated in FP32 registers and the products
+are BF16 `mma.sync` with FP32 accumulation, the precision class of the
+reference chunk scan (`tests/mamba/triton_reference/ssd_combined.py`). There
+is no certificate, no FP64 path and no repair pass. Three things go beyond
+single BF16 operands: the state a later 64-row window reads is passed as two
+BF16 planes (rounded value and rounding residual); the 128-head kernel also
+carries its scores as two planes; and a head with a step above 4096 or a
+chunk whose cumulative log-decay exceeds 65536 in magnitude (128 heads: also
+a window whose score error bound is too large) is recomputed in FP32 inside
+the same launch, in the block's shared memory. `dt = softplus(dt + dt_bias)`
+is `log(exp(z) + 1)` in FP32 with `z` itself above 20, as in the reference,
+in the 64-head kernel, and `log1p(exp(z))` in the 128-head kernel, whose
+residual plane uses the low bits. The tests hold the backend to the
+reference's error on every tested input class, not to FP64.
+
+Allocation. A call is one kernel launch on the caller's current stream. The
+kernel uses its own shared memory (about 99 KiB per block) and no device
+allocation; the module keeps no pool and no per-call or per-graph state.
+What a call allocates is the wrapper's, through the Torch allocator:
+
+| Tensor | When | Bytes |
+|---|---|---|
+| output `[1, seqlen, nheads, 64]` BF16 | `out` not passed | `seqlen * nheads * 128` |
+| final states `[num_seqs, nheads, 64, 128]` | `return_final_states=True` | `num_seqs * nheads * 16384` (BF16) or `* 32768` (FP32) |
+| contiguous copy of `x`, `dt`, `B` or `C` | only for a view the kernel cannot read in place (a transposed layout, an element-strided last axis, an unaligned token stride) | the tensor's size; counted in `strided_input_copies` |
+
+Under CUDA-graph capture these allocations happen once, at capture, and the
+captured graph keeps them for its lifetime and rewrites them on every replay;
+replays allocate nothing. A captured call that passes `out` and contiguous or
+in-place views retains only its final-state tensor, if it asks for one. Size
+a retained graph as the sum of the rows above over its captured calls.
+
+First use. The module JIT-builds for `sm_120a` (CUDA 13.3 or newer toolkit)
+and the first call of each native entry (plain, sequence/state, and
+sequence/state with strided views) sets up its launch state, so that call
+must not run under capture: an unwarmed entry is refused with
+`capture_unwarmed`. `flashinfer.mamba.specialized_ssd_prefill_warmup(nheads,
+device)` runs all three. The first successful submission binds the module to
+its CUDA device; other devices are refused in that process. The 128-head
+kernel is a cooperative launch of 136 blocks at one block per SM and needs
+that many SMs.
 
 ## SM90 FP4 MegaMoE
 
