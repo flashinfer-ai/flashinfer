@@ -1359,11 +1359,20 @@ class TokenInPullTokenBackPush:
             and (self.sf_uint32_per_token == 0 or (self.sf_uint32_per_token * 4) % 16 == 0)
         ):
             _env_d = _os.environ.get("FLASHINFER_MOE_EP_GIN_PULL_DEPTH", "")
-            _d = (
-                int(_env_d)
-                if _env_d
-                else (4 if (self.hidden_bytes <= 4096 and self.max_tokens_per_rank >= 512) else 1)
-            )
+            if _env_d:
+                _d = int(_env_d)
+            elif (
+                self.max_tokens_per_rank >= 2048
+                and self.hidden_bytes * 8 <= 24 * 1024
+            ):
+                _d = 8
+            elif (
+                self.hidden_bytes <= 4096
+                and self.max_tokens_per_rank >= 128
+            ):
+                _d = 4
+            else:
+                _d = 1
             if _d > 1:
                 if _d not in (2, 4, 8):
                     raise ValueError(f"gin_pull_depth must be 1, 2, 4, or 8; got {_d}")
@@ -3529,40 +3538,46 @@ class TokenInPullTokenBackPush:
                     token_idx_in_rank = Int32(0)
 
                     decided = Int32(0)
-                    for _round in cutlass.range_constexpr(0, self.world_size + 1, 1):
-                        if decided == Int32(0):
-                            active = remaining_lane > Int32(0)
-                            mask = cute.arch.vote_ballot_sync(active)
-                            num_active_ranks = Int32(cute.arch.popc(Int32(mask)))
-                            v_for_min = Int32(0x7FFFFFFF)
-                            if active:
-                                v_for_min = remaining_lane
-                            length = Int32(
-                                cute.arch.warp_redux_sync(v_for_min, "min")
-                            )
+                    while decided == Int32(0):
+                        active = remaining_lane > Int32(0)
+                        mask = cute.arch.vote_ballot_sync(active)
+                        num_active_ranks = Int32(cute.arch.popc(Int32(mask)))
+                        v_for_min = Int32(0x7FFFFFFF)
+                        if active:
+                            v_for_min = remaining_lane
+                        length = Int32(
+                            cute.arch.warp_redux_sync(v_for_min, "min")
+                        )
 
-                            if num_active_ranks > Int32(0):
-                                num_round_tokens = length * num_active_ranks
-                                if slot_idx < num_round_tokens:
-                                    slot_idx_in_round = slot_idx % num_active_ranks
-                                    current_rank_in_expert_idx = fns_b32(
-                                        Int32(mask),
-                                        Int32(0),
-                                        slot_idx_in_round + Int32(1),
+                        if num_active_ranks > Int32(0):
+                            num_round_tokens = length * num_active_ranks
+                            if slot_idx < num_round_tokens:
+                                slot_idx_in_round = Int32(0)
+                                if num_active_ranks == Int32(8):
+                                    slot_idx_in_round = slot_idx & Int32(7)
+                                    token_idx_in_rank = offset + (
+                                        slot_idx >> Int32(3)
                                     )
+                                else:
+                                    slot_idx_in_round = slot_idx % num_active_ranks
                                     token_idx_in_rank = offset + (
                                         slot_idx // num_active_ranks
                                     )
-                                    decided = Int32(1)
-                                else:
-                                    slot_idx = slot_idx - num_round_tokens
-                                    offset = offset + length
-                                    if remaining_lane > length:
-                                        remaining_lane = remaining_lane - length
-                                    else:
-                                        remaining_lane = Int32(0)
-                            else:
+                                current_rank_in_expert_idx = fns_b32(
+                                    Int32(mask),
+                                    Int32(0),
+                                    slot_idx_in_round + Int32(1),
+                                )
                                 decided = Int32(1)
+                            else:
+                                slot_idx = slot_idx - num_round_tokens
+                                offset = offset + length
+                                if remaining_lane > length:
+                                    remaining_lane = remaining_lane - length
+                                else:
+                                    remaining_lane = Int32(0)
+                        else:
+                            decided = Int32(1)
 
                     if _iket_pull_emit:
                         _iket.range_pop()  # Pull.ChooseToken
@@ -3830,48 +3845,66 @@ class TokenInPullTokenBackPush:
                             _iket.range_pop()
                         issued = issued + Int32(1)
                         if issued - consumed == Int32(ring_depth):
-                            r_slot = consumed % Int32(ring_depth)
-                            r_phase = (consumed // Int32(ring_depth)) & Int32(1)
-                            if r_slot == Int32(0):
-                                r_phase = r_phase ^ slot0_phase_xor
-                            r_pool_idx = cute.arch.shuffle_sync(q_pool_idx, r_slot)
-                            r_sf_axis = cute.arch.shuffle_sync(q_sf_axis, r_slot)
-                            r_task_idx = cute.arch.shuffle_sync(q_task_idx, r_slot)
-                            r_weight = cute.arch.shuffle_sync(q_weight, r_slot)
-                            r_ptr = pull_buffer_ptr + r_slot * Int32(slot_bytes)
                             if _iket_pull_emit:
                                 _iket.range_push("Pull.TMA_Store")
-                            with cute.arch.elect_one():
-                                cute.arch.mbarrier_wait(pull_mbar_ptr + r_slot, r_phase)
-                                tma_store_1d(
-                                    fc1_input_token_buffer.iterator
-                                    + Int64(r_pool_idx) * Int64(self.hidden_bytes),
-                                    r_ptr,
-                                    Int32(self.hidden_bytes),
-                                )
-                                if cutlass.const_expr(sf_tma):
-                                    tma_store_1d(
-                                        fc1_input_sf_buffer.iterator
-                                        + Int64(r_sf_axis) * Int64(self.sf_uint32_per_token),
-                                        r_ptr + Int32(self.hidden_bytes),
-                                        Int32(sf_bytes),
+                            sf_passes_b: cutlass.Constexpr[int] = (
+                                self.sf_uint32_per_token + 31
+                            ) // 32
+                            for st in cutlass.range_constexpr(ring_depth):
+                                cur_c = consumed + Int32(st)
+                                r_slot = cur_c % Int32(ring_depth)
+                                r_phase = (cur_c // Int32(ring_depth)) & Int32(1)
+                                if r_slot == Int32(0):
+                                    r_phase = r_phase ^ slot0_phase_xor
+                                r_pool_idx = cute.arch.shuffle_sync(q_pool_idx, r_slot)
+                                r_sf_axis = cute.arch.shuffle_sync(q_sf_axis, r_slot)
+                                r_weight = cute.arch.shuffle_sync(q_weight, r_slot)
+                                r_ptr = pull_buffer_ptr + r_slot * Int32(slot_bytes)
+                                with cute.arch.elect_one():
+                                    cute.arch.mbarrier_wait(
+                                        pull_mbar_ptr + r_slot, r_phase
                                     )
+                                cute.arch.sync_warp()
+                                if cutlass.const_expr(sf_tma):
+                                    sf_smem = cute.make_tensor(
+                                        cute.recast_ptr(
+                                            r_ptr + Int32(self.hidden_bytes),
+                                            dtype=Int32,
+                                        ),
+                                        cute.make_layout((self.sf_uint32_per_token,)),
+                                    )
+                                    for i in cutlass.range_constexpr(0, sf_passes_b, 1):
+                                        j = Int32(i * self.warp_threads) + lane_idx
+                                        if j < Int32(self.sf_uint32_per_token):
+                                            fc1_input_sf_buffer[
+                                                r_sf_axis
+                                                * Int32(self.sf_uint32_per_token)
+                                                + j
+                                            ] = sf_smem[j]
+                                if lane_idx == Int32(0):
+                                    fc1_input_topk_weights_buffer[r_pool_idx] = r_weight
+                                with cute.arch.elect_one():
+                                    tma_store_1d(
+                                        fc1_input_token_buffer.iterator
+                                        + Int64(r_pool_idx) * Int64(self.hidden_bytes),
+                                        r_ptr,
+                                        Int32(self.hidden_bytes),
+                                    )
+                            with cute.arch.elect_one():
                                 cute.arch.cp_async_bulk_commit_group()
                                 cute.arch.cp_async_bulk_wait_group(0)
-                            if lane_idx == Int32(0):
-                                fc1_input_topk_weights_buffer[r_pool_idx] = r_weight
                             cute.arch.sync_warp()
                             if _iket_pull_emit:
                                 _iket.range_pop()
                                 _iket.range_push("Pull.Arrival_Atomic")
-                            r_tile_addr = (fc1_ready_counter.iterator + r_task_idx).toint()
-                            flag_tracker = flag_tracker.accumulate(
-                                Int32(0), self._flag_batch, r_tile_addr,
-                            )
+                            if lane_idx < Int32(ring_depth):
+                                red_add_release_gpu_s32(
+                                    fc1_ready_counter.iterator + q_task_idx, Int32(1)
+                                )
                             cute.arch.sync_warp()
                             if _iket_pull_emit:
                                 _iket.range_pop()
-                            consumed = consumed + Int32(1)
+                            consumed = consumed + Int32(ring_depth)
 
                     pass_tok = pass_tok + Int32(num_global_warps)
                 else:
@@ -3879,42 +3912,64 @@ class TokenInPullTokenBackPush:
                         _iket.range_pop()  # Pull.ChooseToken
 
             if cutlass.const_expr(ring_depth > 1):
-                while consumed < issued:
-                    r_slot = consumed % Int32(ring_depth)
-                    r_phase = (consumed // Int32(ring_depth)) & Int32(1)
-                    if r_slot == Int32(0):
-                        r_phase = r_phase ^ slot0_phase_xor
-                    r_pool_idx = cute.arch.shuffle_sync(q_pool_idx, r_slot)
-                    r_sf_axis = cute.arch.shuffle_sync(q_sf_axis, r_slot)
-                    r_task_idx = cute.arch.shuffle_sync(q_task_idx, r_slot)
-                    r_weight = cute.arch.shuffle_sync(q_weight, r_slot)
-                    r_ptr = pull_buffer_ptr + r_slot * Int32(slot_bytes)
+                rem_cnt = issued - consumed
+                if rem_cnt > Int32(0):
+                    sf_passes_t: cutlass.Constexpr[int] = (
+                        self.sf_uint32_per_token + 31
+                    ) // 32
+                    for st in cutlass.range_constexpr(ring_depth):
+                        if Int32(st) < rem_cnt:
+                            cur_c = consumed + Int32(st)
+                            r_slot = cur_c % Int32(ring_depth)
+                            r_phase = (cur_c // Int32(ring_depth)) & Int32(1)
+                            if r_slot == Int32(0):
+                                r_phase = r_phase ^ slot0_phase_xor
+                            r_pool_idx = cute.arch.shuffle_sync(q_pool_idx, r_slot)
+                            r_sf_axis = cute.arch.shuffle_sync(q_sf_axis, r_slot)
+                            r_weight = cute.arch.shuffle_sync(q_weight, r_slot)
+                            r_ptr = pull_buffer_ptr + r_slot * Int32(slot_bytes)
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_wait(
+                                    pull_mbar_ptr + r_slot, r_phase
+                                )
+                            cute.arch.sync_warp()
+                            if cutlass.const_expr(sf_tma):
+                                sf_smem = cute.make_tensor(
+                                    cute.recast_ptr(
+                                        r_ptr + Int32(self.hidden_bytes),
+                                        dtype=Int32,
+                                    ),
+                                    cute.make_layout((self.sf_uint32_per_token,)),
+                                )
+                                for i in cutlass.range_constexpr(0, sf_passes_t, 1):
+                                    j = Int32(i * self.warp_threads) + lane_idx
+                                    if j < Int32(self.sf_uint32_per_token):
+                                        fc1_input_sf_buffer[
+                                            r_sf_axis
+                                            * Int32(self.sf_uint32_per_token)
+                                            + j
+                                        ] = sf_smem[j]
+                            if lane_idx == Int32(0):
+                                fc1_input_topk_weights_buffer[r_pool_idx] = r_weight
+                            with cute.arch.elect_one():
+                                tma_store_1d(
+                                    fc1_input_token_buffer.iterator
+                                    + Int64(r_pool_idx) * Int64(self.hidden_bytes),
+                                    r_ptr,
+                                    Int32(self.hidden_bytes),
+                                )
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_wait(pull_mbar_ptr + r_slot, r_phase)
-                        tma_store_1d(
-                            fc1_input_token_buffer.iterator
-                            + Int64(r_pool_idx) * Int64(self.hidden_bytes),
-                            r_ptr,
-                            Int32(self.hidden_bytes),
-                        )
-                        if cutlass.const_expr(sf_tma):
-                            tma_store_1d(
-                                fc1_input_sf_buffer.iterator
-                                + Int64(r_sf_axis) * Int64(self.sf_uint32_per_token),
-                                r_ptr + Int32(self.hidden_bytes),
-                                Int32(sf_bytes),
-                            )
                         cute.arch.cp_async_bulk_commit_group()
                         cute.arch.cp_async_bulk_wait_group(0)
-                    if lane_idx == Int32(0):
-                        fc1_input_topk_weights_buffer[r_pool_idx] = r_weight
                     cute.arch.sync_warp()
-                    r_tile_addr = (fc1_ready_counter.iterator + r_task_idx).toint()
-                    flag_tracker = flag_tracker.accumulate(
-                        Int32(0), self._flag_batch, r_tile_addr,
-                    )
+                    lane_slot = (consumed + lane_idx) % Int32(ring_depth)
+                    lane_task = cute.arch.shuffle_sync(q_task_idx, lane_slot)
+                    if lane_idx < rem_cnt:
+                        red_add_release_gpu_s32(
+                            fc1_ready_counter.iterator + lane_task, Int32(1)
+                        )
                     cute.arch.sync_warp()
-                    consumed = consumed + Int32(1)
+                    consumed = issued
 
             flag_tracker.fire()
             cute.arch.sync_warp()

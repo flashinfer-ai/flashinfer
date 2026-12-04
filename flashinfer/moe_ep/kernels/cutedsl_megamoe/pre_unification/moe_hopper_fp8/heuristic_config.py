@@ -775,7 +775,19 @@ def select_heuristic_config(
         if internode_workload is not None:
             mu = internode_workload.mean_tokens_per_expert
             if mu >= 32:
-                config = _EP16_BW_LARGE
+                if internode_workload.hidden < 4096:
+                    # Narrow internode blockwise rows (e.g. H=2560/I=640) match
+                    # the EP8 workload policy: native N256 without a 2-CTA token
+                    # cluster avoids cluster sync overhead and keeps 64-row
+                    # ready/segment granularity.
+                    config = _config(
+                        swap_ab=False,
+                        pingpong=False,
+                        tile=(64, 256, 128),
+                        cga=(1, 1, 1),
+                    )
+                else:
+                    config = _EP16_BW_LARGE
             elif mu > 12:
                 config = HEURISTIC_CONFIGS["blockwise"][64]
             elif mu > 4:

@@ -236,10 +236,25 @@ class TestEightRankOverrides:
             ).config
             assert not cfg.swap_ab
             assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
-            assert tuple(cfg.cluster_shape_mnk) == (2, 1, 1)
-            assert cfg.tail_split_pairs is True
+            assert tuple(cfg.cluster_shape_mnk) == (1, 1, 1)
+            assert cfg.tail_split_pairs is False
             assert cfg.group_hint is None
             assert cfg.token_back_mode == "epi_warps"
+
+        cfg_wide = select_heuristic_config(
+            "blockwise",
+            1024,
+            hidden=4096,
+            intermediate=2048,
+            world_size=16,
+            num_total_experts=512,
+            num_topk=10,
+            ranks_per_node=8,
+        ).config
+        assert not cfg_wide.swap_ab
+        assert tuple(cfg_wide.mma_tiler_mnk) == (64, 256, 128)
+        assert tuple(cfg_wide.cluster_shape_mnk) == (2, 1, 1)
+        assert cfg_wide.token_back_mode == "epi_warps"
 
 
 class TestIsValid:
