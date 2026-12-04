@@ -204,7 +204,12 @@ def safe_gate_log2_increment_prehalved(
     if cutlass.const_expr(SAFE_GATE):
         half_scale = cutlass.Float32(GATE_SCALE_LOG2 * 0.5)
         tanh_value = cute.math.tanh(half_scaled_gate, approx=True)
-        return tanh_value * half_scale + half_scale
+        return cute.math.fma(
+            tanh_value,
+            half_scale,
+            half_scale,
+            rounding=cute.math.RoundingMode.NEAREST_EVEN,
+        )
     return half_scaled_gate
 
 
