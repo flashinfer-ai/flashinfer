@@ -28,6 +28,14 @@ FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 BLOCK_SIZE = 16
 
 
+@pytest.fixture(autouse=True)
+def restore_default_device():
+    """Restore torch's default device, which tests here set and other test files inherit."""
+    previous = torch.get_default_device()
+    yield
+    torch.set_default_device(previous)
+
+
 def _is_cute_dsl_available() -> bool:
     try:
         from flashinfer.cute_dsl import is_cute_dsl_available

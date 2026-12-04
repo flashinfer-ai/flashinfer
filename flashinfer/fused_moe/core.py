@@ -3995,15 +3995,18 @@ def _build_trtllm_moe_namespace(module):
         )
         tuner = AutoTuner.get()
         # Outside tuning mode choose_one is the call's own cache lookup; it never profiles.
-        if not tuner.is_tuning_mode:
-            _, tactic = tuner.choose_one(
-                "flashinfer::trtllm_fp4_block_scale_moe",
-                [moe_runner],
-                tuning_config,
-                moe_inputs.to_list(),
-            )
-            if tactic != -1:
-                return int(tactic[0])
+        # Held across both so another thread cannot enter autotune() in between (RLock).
+        tactic: Any = -1
+        with tuner._lock:
+            if not tuner.is_tuning_mode:
+                _, tactic = tuner.choose_one(
+                    "flashinfer::trtllm_fp4_block_scale_moe",
+                    [moe_runner],
+                    tuning_config,
+                    moe_inputs.to_list(),
+                )
+        if tactic != -1:
+            return int(tactic[0])
         # The launch's tile fallback loads cubins in the device's context.
         with torch.cuda.device(topk_ids.device):
             tile_n = int(
@@ -8162,6 +8165,8 @@ def trtllm_fp4_block_scale_routed_moe(
         allocates its own buffers. Not supported with ``gemm1_lora_delta``,
         fused shared experts or ``workspace_buffer`` (``ValueError``). Below SM100,
         where no kernel populates it, passing it raises ``NotImplementedError``.
+        With ``do_finalize=False`` the returned routing outputs share the slot's storage:
+        consume them before the slot is repopulated, or copy them to keep them.
         Default ``None`` (route inside the call).
     localized_weights : Optional[List[Dict[str, torch.Tensor]]]
         Per-locality-domain weight shards for uGPU localization; see

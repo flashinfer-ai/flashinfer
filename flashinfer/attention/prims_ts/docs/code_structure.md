@@ -145,7 +145,7 @@ flowchart TB
 | `schedule.py` | Schedule steps: page-offset produce/release, token-throttle head/tail | decode, MLA decode |
 | `softmax.py` | Row-max sentinel and the unsigned atomic-max encoding | decode, MLA decode |
 | `stage.py` | `WorkStage`, the schedule-section tag | context, decode, MLA decode |
-| `task.py` | CuTe DSL 4.7/4.8 task-API compatibility | decode, MLA decode |
+| `task.py` | CuTe DSL 4.7/4.8 and tree-walking (4.9) task-API compatibility | context, decode, MLA decode |
 | `tcgen05.py` | tcgen05 compatibility helpers | context, decode, MLA decode, Sage |
 | `tensor_map.py` | Ragged tensor-map helpers | context, decode, MLA decode |
 

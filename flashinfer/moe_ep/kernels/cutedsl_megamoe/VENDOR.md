@@ -132,10 +132,12 @@ refreshes.
 
 Hopper retains FlashInfer's hybrid FP4 path, grouped and deduplicated return,
 batched and rotated pulls, segmented readiness and SM90 reduction routines.
-Its FP8 FC2 activation scale block is configurable: provider classes default
-to 128 channels and the FlashInfer adapter explicitly requests its existing
-64-channel contract. Input and weight scale blocks remain 128. The scale choice
-also selects the matching reference and heuristic table.
+Its FC2 activation (h) scale block is configurable, 64 or 128 channels. FP8
+blockwise uses 128, which the FlashInfer FP8 adapter requests explicitly. The
+hybrid FP4 kernels default to 64; the FlashInfer NVFP4 / MXFP4 / INT4 adapters
+choose per shape (`fc2_act_scale_k`: 128 for 384 experts / top-6, else 64).
+Input and weight scale blocks remain 128. The scale choice also selects the
+matching reference and heuristic table.
 
 The hybrid FP4 stage-release fences in
 `pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py` are an

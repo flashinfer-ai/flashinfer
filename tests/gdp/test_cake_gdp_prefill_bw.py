@@ -288,7 +288,8 @@ def test_the_chosen_plan_and_the_plan_of_record_agree(H, lengths, monkeypatch):
     out, state = _call(inputs, "cake")
     ref_out, ref_state = _call(inputs, "cudnn")
 
-    def record_launch(cu, *, state_dtype="f32", pool=False, **kw):
+    def record_launch(cu, *, state_dtype="f32", pool=False, hybrid=False, **kw):
+        # the plan of record of the whole batch (no hybrid launch)
         offsets = cu.tolist() if isinstance(cu, torch.Tensor) else list(cu)
         plan = loader.prefill_v6_record_plan(offsets, **kw)
         return loader.v6_launch_of_plan(

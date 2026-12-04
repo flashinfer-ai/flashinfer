@@ -56,6 +56,14 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
     _workspace_mismatch = "Standard configuration differs across EP ranks"
     quant_kind: str | None = None
 
+    @classmethod
+    def create(cls, config):
+        if config.kernel_variant == "auto":
+            from .variant_selection import BlackwellVariantBackend
+
+            return BlackwellVariantBackend(config, cls)
+        return cls(config)
+
     def __init__(self, config):
         """Validate selector constraints and initialize output capabilities."""
         super().__init__(config)
@@ -70,8 +78,12 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         if config.kernel_variant == "genphase":
             self._init_genphase_config()
         self._standard_profiles: dict[tuple, Sm100BlockScaledMoeConfig] = {}
-        if config.knobs not in (None, "auto") and not isinstance(config.knobs, dict):
-            raise MoEEpConfigError("knobs must be a dictionary, 'auto', or None.")
+        if config.knobs not in (None, "cache", "auto") and not isinstance(
+            config.knobs, dict
+        ):
+            raise MoEEpConfigError(
+                "knobs must be a dictionary, 'cache', 'auto', or None."
+            )
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
         if config.kernel_variant == "inference" and any(
             getattr(config, name, None) is not None
@@ -79,7 +91,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         ):
             raise MoEEpConfigError("Use knobs for standard inference geometry.")
 
-    def coordinate_workspace_replacement(self, workspace):
+    def coordinate_workspace_replacement(
+        self, workspace, *, num_tokens=None, output_mode=None
+    ):
         from .automatic import coordinate_workspace_replacement
 
         return coordinate_workspace_replacement(self, workspace)
@@ -90,7 +104,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return get_tuned_knobs(workspace)
 
     def live_token_buckets(self, fleet_params):
-        if self._config.knobs is not None or not torch.cuda.is_available():
+        if self._config.knobs != "cache" or not torch.cuda.is_available():
             return []
         if self._config.kernel_variant == "genphase":
             if self._genphase_constraints():
@@ -141,6 +155,12 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
     def _kind(self):
         return self.quant_kind or self._config.kind
+
+    def ep_tuning_contract(self, fleet_params):
+        contract = super().ep_tuning_contract(fleet_params)
+        if self._config.knobs == "auto" and self._config.enable_in_kernel_fc2_reduce:
+            contract["revision"] = "blackwell-complete-ep-ikr-v2"
+        return contract
 
     def runtime_requirements(self, bootstrap):
         require = (
@@ -237,7 +257,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             self._check_genphase_selection(config)
             return config
         config = self._standard_base_config(fleet)
-        if self._config.knobs is not None or not torch.cuda.is_available():
+        if self._config.knobs != "cache" or not torch.cuda.is_available():
             return config
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
             knob_cache,
@@ -251,6 +271,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 config,
                 live_tokens=fleet.tuning_live_tokens,
                 constraints=self._standard_cache_constraints(config, fleet),
+                allow_replay_fallback=True,
             )
             self._standard_profiles[key] = (
                 dataclasses.replace(config, **knobs) if knobs is not None else config
@@ -812,6 +833,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             else:
                 target.copy_(value)
 
+        if self._config.knobs == "auto" and not self.supports_unfinalized_output:
+            workspace._tuning_inputs = (t, quantize_input)
+
     def validate_capture_ready(self, workspace, transformed_weights):
         """Require the workspace and any terminal reducer to be warmed up."""
         if workspace._compiled is None:
@@ -844,11 +868,15 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
+        n = workspace.staged_tokens()
+        if n is None:
+            raise ValueError("compute() requires stage_inputs() first")
         if not getattr(workspace.config, "use_custom_finalize", False):
             view = sm100_block_scaled_mega_moe(
                 output,
                 *transformed_weights,
                 workspace,
+                num_tokens=n,
                 fast_math=self._config.fast_math,
             )
             return output if output is not None else view
@@ -856,9 +884,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             get_cake_megamoe_topk_reduce_module,
         )
 
-        n = workspace.staged_tokens()
-        if n is None:
-            raise ValueError("compute() requires stage_inputs() first")
         partials = workspace.custom_finalize_workspace()
         thunk = sm100_block_scaled_mega_launch_thunk(*transformed_weights, workspace)
         reducer = get_cake_megamoe_topk_reduce_module(workspace.device)
@@ -877,7 +902,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             reducer.run(partials, workspace.output_activation, n, stream)
         if output is None:
             return workspace.output_activation[:n]
-        output.copy_(workspace.output_activation[:n])
+        output[:n].copy_(workspace.output_activation[:n])
         return output
 
     def compute_unfinalized(self, workspace, transformed_weights):
