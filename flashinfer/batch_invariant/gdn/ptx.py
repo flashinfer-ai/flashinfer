@@ -165,6 +165,11 @@ def cp_async_wait_all():
     _asm("cp.async.wait_all;", "", "", [])
 
 
+def cp_async_wait_all_but_last():
+    """Waits for every committed ``cp.async`` group except the most recent one."""
+    _asm("cp.async.wait_group 1;", "", "", [])
+
+
 # ---- tensor core
 def ldsm_x4(a):
     return _asm(

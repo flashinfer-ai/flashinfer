@@ -12,6 +12,7 @@ reorder. The one operation that is a library routine rather than an instruction 
 
 from __future__ import annotations
 
+import contextlib
 import functools
 
 import cutlass
@@ -135,9 +136,10 @@ def _at_addr(tile, v16, lane):
     )
 
 
-def _stage_token(stage, row, warp, lane, tid, addr):
-    """The inputs of token ``row`` to the CTA's staging rows by ``cp.async``: no register holds them, so nothing waits
-    for them before the next row reads them from shared memory. ``addr = (q, k, v, gl, gb, HQ, HV, h, kh)``."""
+def _stage_token(stage, row, warp, lane, tid, addr, on):
+    """The inputs of token ``row`` to the CTA's staging rows by ``cp.async``, as a group of their own (empty when
+    ``on`` is 0): no register holds them, so nothing waits for them before the next row reads them from shared memory.
+    ``addr = (q, k, v, gl, gb, HQ, HV, h, kh)``."""
     q_a, k_a, v_a, gl_a, gb_a, HQ, HV, h, kh = addr
     col = Int64((lane & 15) * 16)
     src = _sel(
@@ -146,10 +148,10 @@ def _stage_token(stage, row, warp, lane, tid, addr):
         _sel(warp == 1, q_a, k_a) + ((row * Int64(HQ) + Int64(kh)) * (D * 2) + col),
     )
     slot = _sel(warp < 2, warp, Int32(2))
-    ptx.cp_async16_if(_i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src)
+    ptx.cp_async16_if(on & _i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src)
     gate = (row * Int64(HV) + Int64(h)) * 4
-    ptx.cp_async4_if(_i(tid == 96), stage + 3 * D * 2, gl_a + gate)
-    ptx.cp_async4_if(_i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate)
+    ptx.cp_async4_if(on & _i(tid == 96), stage + 3 * D * 2, gl_a + gate)
+    ptx.cp_async4_if(on & _i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate)
     ptx.cp_async_commit()
 
 
@@ -318,8 +320,15 @@ def _step_kernel(
         lj = Float32(0.0)
         bj = Float32(0.0)
         if cutlass.const_expr(SPAN):
+            # this row's inputs were staged a row ago (just here, for the first row)
             if it == 0:
-                _stage_token(stage, bt, warp, lane, tid, addr)
+                _stage_token(stage, bt, warp, lane, tid, addr, Int32(1))
+            ptx.cp_async_wait_all()
+            raw = ptx.lds_v4(
+                stage + _sel(warp < 2, warp, Int32(2)) * (D * 2) + (lane & 15) * 16
+            )
+            graw = ptx.lds_f32(stage + 3 * D * 2)
+            braw = ptx.lds_f32(stage + 3 * D * 2 + 4)
         if fresh != 0:
             if stale == 0:
                 for i in cutlass.range_constexpr(D * 16 // NTHR):
@@ -364,13 +373,9 @@ def _step_kernel(
                 lj = ptx.ldg_f32(Lpool + Int64(tid) * 4)
                 bj = ptx.ldg_f32(Bpool + Int64(tid) * 4)
         if cutlass.const_expr(SPAN):
-            # this row's inputs were staged a row ago (or just above, for the first row)
-            ptx.cp_async_wait_all()
-            raw = ptx.lds_v4(
-                stage + _sel(warp < 2, warp, Int32(2)) * (D * 2) + (lane & 15) * 16
-            )
-            graw = ptx.lds_f32(stage + 3 * D * 2)
-            braw = ptx.lds_f32(stage + 3 * D * 2 + 4)
+            # the next row's inputs, the most recent group: the waits inside this row leave it in flight
+            more = _i(it + 1 < ntok)
+            _stage_token(stage, bt + Int64(more), warp, lane, tid, addr, more)
         else:
             if warp < 3:
                 ta = _sel(
@@ -433,11 +438,11 @@ def _step_kernel(
             ptx.sts_f32(bsm + p * 4, braw)
             ptx.stg_f32(Lpool + Int64(p) * 4, lp)
             ptx.stg_f32(Bpool + Int64(p) * 4, braw)
-        ptx.cp_async_wait_all()
-        cute.arch.sync_threads()
         if cutlass.const_expr(SPAN):
-            if it + 1 < ntok:
-                _stage_token(stage, bt + 1, warp, lane, tid, addr)
+            ptx.cp_async_wait_all_but_last()
+        else:
+            ptx.cp_async_wait_all()
+        cute.arch.sync_threads()
 
         # ---- gate scan (warp 0), then GEMMs 1-4
         if warp == 0:
@@ -538,7 +543,10 @@ def _step_kernel(
                 ABs + (D + vv) * 4,
                 F.mul(F.mul(ptx.lds_f32(ABs + (D + vv) * 4), prodp), scale),
             )
-        ptx.cp_async_wait_all()
+        if cutlass.const_expr(SPAN):
+            ptx.cp_async_wait_all_but_last()
+        else:
+            ptx.cp_async_wait_all()
         cute.arch.sync_threads()
 
         # ---- row p of the blocked unit-lower-triangular inverse (warp 0): 8x8, then 16 / 32 / 64
@@ -1148,28 +1156,33 @@ def _first_launches(device: torch.device, key: tuple) -> None:
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
             return
+        # without room for the dummy tensors the kernels launch first at their first call instead
+        with contextlib.suppress(torch.cuda.OutOfMemoryError):
+            _launch_on_no_slot(device, key)
 
-        def z(*shape, dtype=torch.bfloat16):
-            return torch.zeros(shape, dtype=dtype, device=device)
 
-        f32, i32 = torch.float32, torch.int32
-        row, gate, zero = z(1, 1, D), z(1, 1, dtype=f32), z(1, dtype=i32)
-        none = torch.full((1,), -1, dtype=i32, device=device)
-        state, cnt = z(1, 1, D, D, dtype=f32), z(1, 1, dtype=i32)
-        ring = z(1, 1, CH, dtype=f32)
-        side = (z(1, 1, D, D), cnt, ring, ring, z(1, CH, 1, D), z(1, 1, CH, CH), z(1, 1, CH, CH), z(1, 1, CH, D),
-                z(1, 1, CH, D), 1.0)  # fmt: skip
-        _compiled("step", key)(
-            row, row, row, gate, gate, none, none, none, none, z(1, 1, D), state, *side
-        )
-        _compiled("span", key)(
-            row, row, row, gate, gate, none, zero, zero, zero, z(0, 1, D), state, *side
-        )
-        hist = z(CH, 1, D)
-        _compiled("stash", key)(
-            row, row, gate, gate, none, zero, zero, state, cnt, hist, hist,
-            z(CH, 1, dtype=f32), z(CH, 1, dtype=f32),
-        )  # fmt: skip
+def _launch_on_no_slot(device: torch.device, key: tuple) -> None:
+    def z(*shape, dtype=torch.bfloat16):
+        return torch.zeros(shape, dtype=dtype, device=device)
+
+    f32, i32 = torch.float32, torch.int32
+    row, gate, zero = z(1, 1, D), z(1, 1, dtype=f32), z(1, dtype=i32)
+    none = torch.full((1,), -1, dtype=i32, device=device)
+    state, cnt = z(1, 1, D, D, dtype=f32), z(1, 1, dtype=i32)
+    ring = z(1, 1, CH, dtype=f32)
+    side = (z(1, 1, D, D), cnt, ring, ring, z(1, CH, 1, D), z(1, 1, CH, CH), z(1, 1, CH, CH), z(1, 1, CH, D),
+            z(1, 1, CH, D), 1.0)  # fmt: skip
+    _compiled("step", key)(
+        row, row, row, gate, gate, none, none, none, none, z(1, 1, D), state, *side
+    )
+    _compiled("span", key)(
+        row, row, row, gate, gate, none, zero, zero, zero, z(0, 1, D), state, *side
+    )
+    hist = z(CH, 1, D)
+    _compiled("stash", key)(
+        row, row, gate, gate, none, zero, zero, state, cnt, hist, hist,
+        z(CH, 1, dtype=f32), z(CH, 1, dtype=f32),
+    )  # fmt: skip
 
 
 def _call(fn, device: torch.device, *args) -> None:
@@ -1188,9 +1201,9 @@ def _refuse(what: str):
 
 
 def _check_rows(k, v, g, beta) -> tuple:
-    T, HQ, HV = k.shape[0], k.shape[1], v.shape[1]
     if k.ndim != 3 or v.ndim != 3 or k.shape[2] != D or v.shape[2] != D:
         _refuse("head dim must be 128")
+    T, HQ, HV = k.shape[0], k.shape[1], v.shape[1]
     if HQ <= 0 or HV <= 0 or HV % HQ:
         _refuse("the v-head count must be a multiple of the q-head count")
     if v.shape[0] != T or g.shape != (T, HV) or beta.shape != (T, HV):
@@ -1201,8 +1214,10 @@ def _check_rows(k, v, g, beta) -> tuple:
     return T, HQ, HV
 
 
-def _check_step(q, k, v, g, beta, out, state, side, span: bool) -> None:
+def _check_step(q, k, v, g, beta, out, state, side, span: bool, scale) -> None:
     """The sizes the kernel indexes by: what the nvcc binding checked before launching."""
+    if not isinstance(scale, (int, float)):
+        raise TypeError("scale must be a Python number")
     T, _, HV = _check_rows(k, v, g, beta)
     if q.shape != k.shape or not q.is_contiguous():
         _refuse("q and k take the same contiguous shape")
@@ -1215,7 +1230,8 @@ def _check_step(q, k, v, g, beta, out, state, side, span: bool) -> None:
     state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows = side
     cap = cnt.shape[0]
     if (
-        state.shape[0] > cap
+        cnt.ndim != 2
+        or state.shape[0] > cap
         or cnt.shape != (cap, HV)
         or state_bf16.shape != (cap, HV, D, D)
         or ring_l.shape != (cap, HV, CH)
@@ -1227,15 +1243,21 @@ def _check_step(q, k, v, g, beta, out, state, side, span: bool) -> None:
         or nv_rows.shape != (cap, HV, CH, D)
     ):
         _refuse("the side buffers do not hold the pool's slots")
-    for t in (q, out, state, cnt):
-        if t.device != k.device:
-            _refuse("every tensor must be on the inputs' device")
+    for t in (q, out, state, *side):
+        if t.device != k.device or not t.is_contiguous():
+            _refuse("every tensor must be contiguous and on the inputs' device")
 
 
 class StepModule:
     """The class's three launches. ``step`` / ``span`` / ``stash`` launch as they are: :class:`.pool.GdnPool` calls
-    them with its own side buffers and tensors the public entry has checked. The entries under the nvcc module's names
+    them with side buffers it sized for the pool's storage (``get_pool`` drops state kept for a storage that moved or
+    grew) and tensors the public entry has checked. The entries under the nvcc module's names
     check what that module's binding checked before launching."""
+
+    @staticmethod
+    def load(device: torch.device) -> None:
+        """The three kernels of ``device``, loaded and launched once."""
+        _kernel("step", device)
 
     @staticmethod
     def step(q, k, v, g, beta, slots, out, state, *side_and_scale) -> None:
@@ -1262,7 +1284,7 @@ class StepModule:
         _check_step(
             q, k, v, g, beta, out, state,
             (state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows),
-            False,
+            False, scale,
         )  # fmt: skip
         StepModule.step(
             q, k, v, g, beta, slots, out, state, state_bf16, cnt, ring_l, ring_b, kn,
@@ -1282,7 +1304,7 @@ class StepModule:
         _check_step(
             q, k, v, g, beta, out, state,
             (state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows),
-            True,
+            True, scale,
         )  # fmt: skip
         StepModule.span(
             q, k, v, g, beta, slots, starts, ends, prefix, out, state, state_bf16, cnt,
@@ -1307,6 +1329,10 @@ class StepModule:
     ) -> None:
         """The raw rows ``[starts[i], ends[i])`` of a prefill's open tails are kept next to ``slots[i]``."""
         _, HQ, HV = _check_rows(k, v, g, beta)
+        if state.ndim != 4 or cnt.ndim != 2:
+            _refuse(
+                "the pool is [slots, v heads, 128, 128] and the counts [slots, v heads]"
+            )
         rows = cnt.shape[0] * CH
         if starts.numel() != slots.numel() or ends.numel() != slots.numel():
             _refuse("starts and ends take one entry per slot")
@@ -1320,6 +1346,9 @@ class StepModule:
             or hist_beta.shape != (rows, HV)
         ):
             _refuse("the kept rows do not hold the pool's slots")
+        for t in (state, cnt, hist_k, hist_v, hist_g, hist_beta):
+            if t.device != k.device or not t.is_contiguous():
+                _refuse("every tensor must be contiguous and on the inputs' device")
         StepModule.stash(
             k, v, g, beta, slots, starts, ends, state, cnt, hist_k, hist_v, hist_g,
             hist_beta,

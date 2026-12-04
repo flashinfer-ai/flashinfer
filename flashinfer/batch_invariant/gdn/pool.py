@@ -100,6 +100,11 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
     pool's offset, released when that storage is freed, so any view of a long-lived buffer keeps its state)."""
     key = pool_key(pool)
     gp = _POOLS.get(key)
+    if gp is not None and (
+        gp.storage() is not pool.untyped_storage() or int(pool.shape[0]) > gp.slots
+    ):
+        # registered for a storage whose memory has since moved, been released or grown past the slots held
+        gp = None
     if gp is None:
         if capturing(pool.device):
             raise RuntimeError(
@@ -110,9 +115,15 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
         slot_bytes = 4 * int(pool.shape[1]) * HEAD_DIM * HEAD_DIM
         capacity = (storage.nbytes() - 4 * pool.storage_offset()) // slot_bytes
         gp = GdnPool(max(capacity, int(pool.shape[0])), pool, num_q_heads)
+        gp.storage = weakref.ref(storage)
         _POOLS[key] = gp
-        weakref.finalize(storage, _POOLS.pop, key, None)
+        weakref.finalize(storage, _release, key, weakref.ref(gp))
     return gp
+
+
+def _release(key, gp_ref) -> None:
+    if _POOLS.get(key) is gp_ref():
+        _POOLS.pop(key, None)
 
 
 def _raise_if_misaligned(e: Exception) -> None:
@@ -262,6 +273,8 @@ class GdnPool:
         self.pending: Dict[int, int] = {}
         self._hist: Optional[Tuple[torch.Tensor, ...]] = None
         self._no_out = torch.empty((0, HV, HEAD_DIM), dtype=_IO, device=dev)
+        # a pool is never created inside a graph capture: the kernels' first launches happen here
+        _module().load(dev)
 
     def _side(self):
         return (
