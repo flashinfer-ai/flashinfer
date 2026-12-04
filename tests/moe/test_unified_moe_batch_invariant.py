@@ -4043,3 +4043,55 @@ def test_tuned_head_counts_the_placements_of_one_grouped_object_once():
         assert S.tuned_head([gm, g2, g3], limit) == [gm]
         assert S.tuned_head([gm, gg, g2], limit) == [gm, gg]
         assert S.tuned_head([], limit) == []
+
+
+@needs_device
+def test_grouped_entries_fetch_the_compiled_object_once(monkeypatch):
+    """``grouped_gemm`` and ``grouped_gemm_gather`` ask for the compiled object once per call: a call with rows gets it
+    from the launch (its handle, once kept, asks no more), an empty call asks for it itself, since an empty call still
+    compiles the object."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    bodies = api._k.bodies
+    calls = []
+    for name in ("get_compiled_grouped", "get_compiled_swapped"):
+        orig = getattr(bodies, name)
+
+        def counted(*args, _orig=orig, _name=name, **kw):
+            calls.append(_name)
+            return _orig(*args, **kw)
+
+        monkeypatch.setattr(bodies, name, counted)
+    g = torch.Generator().manual_seed(23)
+    E, N, K = 4, 128, 256
+    counts = [3, 0, 9, 4]
+    Tk = sum(counts)
+    cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
+    w = torch.randn(E, N, K, generator=g).to(torch.bfloat16).cuda()
+    a = torch.randn(Tk, K, generator=g).to(torch.bfloat16).cuda()
+    perm = torch.randperm(Tk, generator=g).to(torch.int32).cuda()
+    dense = Knobs((64, 64), (1, 1), False, True, "m", 1)
+    narrow = next(c for c in swapped_knobs() if c.swap_ab)
+    empty = torch.zeros(E, dtype=torch.int32, device="cuda")
+    for entry, cfg, args, none in (
+        (api.grouped_gemm, dense, (a, w, cnt), (a[:0], w, empty)),
+        (
+            api.grouped_gemm_gather,
+            narrow,
+            (a, perm, 1, w, cnt),
+            (a, perm[:0], 1, w, empty),
+        ),
+    ):
+        api.clear_kernel_cache()
+        calls.clear()
+        ref = entry(*args, cfg, "plain", Tk=Tk)
+        assert len(calls) == 1, (entry.__name__, calls)  # the launch's own fetch
+        again = entry(*args, cfg, "plain", Tk=Tk)
+        assert len(calls) == 1, (entry.__name__, calls)  # the kept handle: no fetch
+        assert torch.equal(bits(ref), bits(again))
+        api.clear_kernel_cache()
+        calls.clear()
+        out = entry(*none, cfg, "plain", Tk=0)
+        assert out.shape[0] == 0 and len(calls) == 1, (entry.__name__, calls)

@@ -700,9 +700,9 @@ def grouped_gemm(
     out = _grouped_out(
         "grouped_gemm", out, Tk, n_out, _DTYPE_OF[chain.out_fmt], a.device
     )
-    _body_kernel(
-        config, chain
-    )  # the compiled object before the empty launch returns (the public entry's contract)
+    if Tk == 0:
+        # an empty call still compiles the object (the public entry's contract); a call with rows gets it from the launch
+        _body_kernel(config, chain)
     _grouped_launch(a, w.permute(1, 2, 0), out, counts, config, chain, Tk, E, N, grid)
     return out
 
@@ -789,7 +789,9 @@ def grouped_gemm_gather(
         raise ValueError(
             "grouped_gemm_gather: out must be a 16-byte-aligned row-major [Tk, n_out] of the chain's dtype"
         )
-    _gather_kernel(config, chain)  # the compiled object before the empty launch returns
+    if Tk == 0:
+        # an empty call still compiles the object; a call with rows gets it from the launch
+        _gather_kernel(config, chain)
     _gather_launch(
         x, src, k_div, w.permute(1, 2, 0), out, counts, config, chain, Tk, E, N, grid
     )
