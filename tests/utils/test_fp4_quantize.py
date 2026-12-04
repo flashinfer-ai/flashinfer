@@ -926,6 +926,14 @@ def _te_ref_scale_bytes_for_layout(
 
 
 @pytest.fixture(autouse=True)
+def restore_default_device():
+    """Restore torch's default device, which tests here set and other test files inherit."""
+    previous = torch.get_default_device()
+    yield
+    torch.set_default_device(previous)
+
+
+@pytest.fixture(autouse=True)
 def set_nvfp4_quant_env():
     """Set NVFP4 quantization env vars for one test."""
     env_names = NVFP4_QUANT_ENV_VARS + ("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",)

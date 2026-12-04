@@ -49,6 +49,7 @@ def _run_correctness_worker(
         init_method=distributed_init_method,
         rank=rank,
         world_size=world_size,
+        device_id=device,
     )
     group = dist.group.WORLD
 

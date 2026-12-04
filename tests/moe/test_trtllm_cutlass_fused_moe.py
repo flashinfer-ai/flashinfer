@@ -3045,17 +3045,21 @@ def test_moe_w4a8(
     reason="NVFP4 is only supported on SM100+",
 )
 @_CUTLASS_MOE_ARCH_SKIP
-def test_moe_nvfp4_unswizzled_input_sf():
+@pytest.mark.parametrize("hidden_size", [128, 96, 160])
+def test_moe_nvfp4_unswizzled_input_sf(hidden_size):
     """Test cutlass_fused_moe with swizzled_input_sf=False (linear layout input_sf).
 
     In FP4 allgather/alltoall scenarios, the input scaling factors received after
     communication are in linear layout (not swizzled). This test verifies that
     passing swizzled_input_sf=False produces the same output as first swizzling
     the input_sf and passing swizzled_input_sf=True.
+
+    hidden_size 96 and 160 are not multiples of 64: the kernel pads its own
+    scale-factor block to 64 columns, while a linear input row keeps
+    hidden_size / 16 scale factors.
     """
     torch.manual_seed(42)
     batch_size = 32
-    hidden_size = 128
     intermediate_size = 128
     num_experts = 4
     top_k = 2
@@ -3162,6 +3166,63 @@ def test_moe_nvfp4_unswizzled_input_sf():
     )
 
     torch.testing.assert_close(output_swizzled, output_linear, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] not in [10],
+    reason="MXFP8xMXFP8 is only supported on SM100 for now",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("hidden_size", [128, 64, 192])
+def test_moe_mxfp8_mxfp8_unswizzled_input_sf(hidden_size):
+    """MXFP8xMXFP8 with linear input_sf must match the swizzled input_sf result.
+
+    hidden_size 64 and 192 are not multiples of 128: the kernel pads its own
+    scale-factor block to 128 columns, while a linear input row keeps
+    hidden_size / 32 scale factors.
+    """
+    torch.manual_seed(42)
+    otype = torch.bfloat16
+    e, m, n, k, top_k = 4, 32, 128, hidden_size, 2
+
+    x = torch.randn(m, k, dtype=otype).cuda()
+    w1 = torch.randn((e, 2 * n, k), device="cuda", dtype=otype) / 10
+    w2 = torch.randn((e, k, n), device="cuda", dtype=otype) / 10
+    mxfp8_w1, mxfp8_w1_scale = quant_mxfp8_batches(w1, e)
+    mxfp8_w2, mxfp8_w2_scale = quant_mxfp8_batches(w2, e)
+
+    router_logits = torch.randn(m, e, dtype=otype).cuda()
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+
+    fake_input_scale = torch.ones(e, device=x.device, dtype=torch.float32)
+    quant_scales = [
+        pack_mxfp8_scales_u8_to_int32_batches(mxfp8_w1_scale, 2 * n, k),
+        fake_input_scale,
+        pack_mxfp8_scales_u8_to_int32_batches(mxfp8_w2_scale, k, n),
+        fake_input_scale,
+    ]
+
+    outputs = {}
+    hidden_states = {}
+    for swizzled in (True, False):
+        hidden_states[swizzled], input_sf = mxfp8_quantize(x, swizzled, 32)
+        outputs[swizzled] = torch.zeros_like(x)
+        fused_moe.cutlass_fused_moe(
+            hidden_states[swizzled],
+            selected_experts.to(torch.int),
+            routing_weights,
+            mxfp8_w1.contiguous(),
+            mxfp8_w2.contiguous(),
+            otype,
+            quant_scales=quant_scales,
+            input_sf=input_sf,
+            swizzled_input_sf=swizzled,
+            use_mxfp8_act_scaling=True,
+            output=outputs[swizzled],
+        )
+
+    assert torch.equal(hidden_states[True], hidden_states[False])
+    torch.testing.assert_close(outputs[True], outputs[False], rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])

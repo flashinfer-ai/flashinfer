@@ -22,8 +22,10 @@
 // and tie breaks, so both give the same plan bit for bit (tests/cpu/gdp checks it on random
 // batches). Every constant comes from the caller (the Python constants of the split rules and of
 // the chooser), so the rules keep one text.  No device code, no CUDA call: a pure host function of
-// its arguments.
+// its arguments.  ``v6_hybrid_pair`` binds the two launches of a HYBRID ROWS call into one host
+// call (the programs' own ffi entries, called in order with the call's arguments).
 
+#include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/string.h>
@@ -243,7 +245,8 @@ Vec<Decision> Decisions(const Params& P, const Batch& bt, i64 chunks) {
 struct CutShape {
   Vec<Row> rows;
   Vec<i64> ks, kinds;
-  Vec<i64> costs[2];  // calibrated / record row costs, filled on first use
+  Vec<i64> costs[2];                // calibrated / record row costs, filled on first use
+  std::array<i64, 2> nosat{-1, 0};  // (total, largest) row cost when no cut saturates, on first use
 };
 
 CutShape MakeCutShape(const Params& P, i64 chunks, Decision d, i64 H, i64 n) {
@@ -297,12 +300,16 @@ CutShape MakeCutShape(const Params& P, i64 chunks, Decision d, i64 H, i64 n) {
 struct Model {
   const Params& P;
   const Batch& bt;
-  Map<std::pair<i64, Decision>, CutShape> shapes;
+  Map<std::pair<i64, Decision>, CutShape> own;
+  // the cut shapes in use: ``own``, or those of another batch of the same heads and n (a shape
+  // reads nothing else of the batch; std::map keeps its elements in place)
+  Map<std::pair<i64, Decision>, CutShape>* shapes = &own;
 
   const CutShape& Shape(i64 chunks, Decision d) {
     auto key = std::make_pair(chunks, d);
-    auto it = shapes.find(key);
-    if (it == shapes.end()) it = shapes.emplace(key, MakeCutShape(P, chunks, d, bt.H, bt.n)).first;
+    auto it = shapes->find(key);
+    if (it == shapes->end())
+      it = shapes->emplace(key, MakeCutShape(P, chunks, d, bt.H, bt.n)).first;
     return it->second;
   }
   // ``_v6_cut_costs``: calibrated (or, ``record``, the record) costs of the rows of a cut
@@ -506,7 +513,7 @@ struct SplitCand {
   Vec<i64> longs;
   // placement cost -> [(sequences, calibrated cost)], iterated by placement cost descending
   Map<i64, Vec<std::pair<Vec<i64>, i64>>, std::greater<i64>> shorts;
-  i64 items = 0, grid = 1, bound = 0;
+  i64 items = 0, grid = 1, bound = 0, total = 0, top = 0;
 };
 
 // ``_V6Block``
@@ -515,7 +522,7 @@ struct BlockCand {
   bool balanced;
   Vec<i64> order;
   Vec<std::pair<i64, i64>> runs;  // (rows, cost) in row order
-  i64 items = 0, grid = 1, bound = 0;
+  i64 items = 0, grid = 1, bound = 0, total = 0, top = 0;
   bool ok = true;
   // balanced placement
   Vec<i64> cap, assign;
@@ -554,6 +561,50 @@ struct Chooser {
 
   Chooser(const Params& p, const Batch& b) : P(p), bt(b), model{p, b, {}} {}
 
+  // The summed and the largest cost of the rows of a sequence cut by ``d`` under the warm-up need
+  // "no cut saturates" of ``ScenarioTime``: a row of a (sequence, head) of two scenario rows or
+  // more costs its scan (``item``), the cut-0 one the whole sequence; any other row its fixed cost
+  // (``SplitRowCost``).
+  std::array<i64, 2> NoSatStats(i64 chunks, Decision d) {
+    CutShape& cs = const_cast<CutShape&>(model.Shape(chunks, d));
+    if (cs.nosat[0] >= 0) return cs.nosat;
+    auto scen = [&](const Row& r) {
+      return r[3] != 0 && r[2] < chunks && !(r[2] == 0 && r[3] >= chunks);
+    };
+    Vec<i64> per(bt.H, 0);
+    for (const Row& r : cs.rows)
+      if (scen(r)) ++per[r[1]];
+    i64 sum = 0, top = 0;
+    for (const Row& r : cs.rows) {
+      // a cut sequence has more than one token (the ``tokens`` of SplitRowCost only tells a 1-token
+      // row)
+      i64 e = scen(r) && per[r[1]] >= 2 ? (r[2] ? P[kItem] : chunks * P[kChunk] + P[kItem])
+                                        : SplitRowCost(P, r, chunks, 2, bt.n);
+      sum += e;
+      top = std::max(top, e);
+    }
+    cs.nosat = {sum, top};
+    return cs.nosat;
+  }
+
+  // A lower bound of ``ScenarioTime(-1)`` of the plan ``Build(c)``: its rows' costs when no cut
+  // saturates, spread over its grid, or its largest row.
+  i64 NoSatBound(const SplitCand& c) {
+    i64 total = 0, top = 0;
+    for (i64 q : c.longs) {
+      i64 chunks = bt.chunks[q];
+      auto st = NoSatStats(chunks, c.dec.at(chunks));
+      total += st[0];
+      top = std::max(top, st[1]);
+    }
+    for (const auto& [pc, groups] : c.shorts)
+      for (const auto& g : groups) {
+        total += bt.H * static_cast<i64>(g.first.size()) * g.second;
+        top = std::max(top, g.second);
+      }
+    return P[kFixed] + std::max(top, CeilDiv(total, c.grid));
+  }
+
   SplitCand MakeSplit(i64 name, const Map<i64, Decision>& dec, bool record) {
     SplitCand c;
     c.name = name;
@@ -583,6 +634,8 @@ struct Chooser {
     c.items = rows;
     c.grid = std::max<i64>(1, std::min(bt.sm, rows));
     c.bound = P[kFixed] + std::max(top, CeilDiv(total, c.grid));
+    c.total = total;
+    c.top = top;
     return c;
   }
 
@@ -722,6 +775,8 @@ struct Chooser {
     c.items = static_cast<i64>(c.order.size()) * bt.H;
     c.grid = std::max<i64>(1, std::min(bt.sm, c.items));
     c.bound = P[kBlockFixed] + std::max(top, CeilDiv(total, c.grid));
+    c.total = total;
+    c.top = top;
     if (balanced) {
       i64 least = 0, big = 0;
       bool first = true;
@@ -821,18 +876,20 @@ struct Chooser {
     return plan;
   }
 
-  // ``_v6_scenario_time`` over a plan prepared once: per row of a cut (sequence, head) its cut, the
-  // next cut of that (sequence, head) (else the chunk count) and the range of its ascending cuts in
-  // ``cuts``; any other row its fixed cost.
+  // ``_v6_scenario_time`` over a plan prepared once: per CTA the cost of its rows that no warm-up
+  // need changes (a row of no cut sequence-head, or alone in its sequence-head), and its other
+  // rows: per row of a cut (sequence, head) its cut, the next cut of that (sequence, head) (else
+  // the chunk count) and the range of its ascending cuts in ``cuts``.
   struct RowInfo {
-    i64 fixed, cut, next, chunks;
-    i64 lo, hi;  // its (sequence, head)'s cuts: cuts[lo, hi); lo < 0: the fixed cost
+    i64 cut, next, chunks;
+    i64 lo, hi;  // its (sequence, head)'s cuts: cuts[lo, hi); lo < 0: a row of a fixed cost
   };
   struct Prepared {
     bool split = false;
     i64 grid = 1, block_time = 0;
-    const Vec<i64>* offsets = nullptr;
-    Vec<RowInfo> rows;
+    Vec<i64> fixed;     // per CTA: the summed cost of its fixed rows
+    Vec<i64> start;     // per CTA: its other rows, ``rows[start[b], start[b + 1])``
+    Vec<RowInfo> rows;  // the rows of cut (sequence, head)s, CTA by CTA in table order
     Vec<i64> cuts;
   };
 
@@ -847,18 +904,21 @@ struct Chooser {
       out->block_time = P[kBlockFixed] + *std::max_element(loads.begin(), loads.end());
       return;
     }
-    out->offsets = &plan.offsets;
     size_t R = plan.rows.size();
-    out->rows.assign(R, RowInfo{0, 0, 0, 0, -1, -1});
+    Vec<RowInfo>& info = info_;
+    info.assign(R, RowInfo{0, 0, 0, -1, -1});
     out->cuts.clear();
+    out->cuts.reserve(R);
     // the rows of every (sequence, head) that are neither a state copy nor a pad, ordered by
-    // (sequence, head, cut)
+    // (sequence, head, cut); a row of an uncut sequence (cut 0, its span the whole sequence) is the
+    // only row of its (sequence, head), so it keeps its fixed cost unsorted
     Vec<std::array<i64, 3>>& keyed = keyed_;
     keyed.clear();
     keyed.reserve(R);
     for (size_t i = 0; i < R; ++i) {
       const Row& r = plan.rows[i];
-      if (r[3] != 0 && r[2] < bt.chunks[r[0]])
+      i64 chunks = bt.chunks[r[0]];
+      if (r[3] != 0 && r[2] < chunks && !(r[2] == 0 && r[3] >= chunks))
         keyed.push_back({r[0] * bt.H + r[1], r[2], static_cast<i64>(i)});
     }
     // ordered by (sequence * H + head, cut, row): a counting sort by (sequence, head) then an
@@ -895,14 +955,28 @@ struct Chooser {
       }
       i64 chunks = bt.chunks[plan.rows[keyed[a][2]][0]];
       for (size_t k = a; k < b; ++k)
-        out->rows[keyed[k][2]] =
-            RowInfo{0, keyed[k][1], k + 1 < b ? keyed[k + 1][1] : chunks, chunks, lo, hi};
+        info[keyed[k][2]] =
+            RowInfo{keyed[k][1], k + 1 < b ? keyed[k + 1][1] : chunks, chunks, lo, hi};
     }
-    for (size_t i = 0; i < R; ++i)
-      if (out->rows[i].lo < 0) {
+    // per CTA: the fixed rows' summed cost and the other rows
+    i64 G = plan.grid;
+    const Vec<i64>& off = plan.offsets;
+    out->fixed.assign(G, 0);
+    out->start.assign(G + 1, 0);
+    out->rows.clear();
+    out->rows.reserve(keyed.size());
+    for (i64 b = 0; b < G; ++b) {
+      out->start[b] = static_cast<i64>(out->rows.size());
+      for (i64 i = off[b]; i < off[b + 1]; ++i) {
+        if (info[i].lo >= 0) {
+          out->rows.push_back(info[i]);
+          continue;
+        }
         const Row& r = plan.rows[i];
-        out->rows[i].fixed = SplitRowCost(P, r, bt.chunks[r[0]], bt.lens[r[0]], bt.n);
+        out->fixed[b] += SplitRowCost(P, r, bt.chunks[r[0]], bt.lens[r[0]], bt.n);
       }
+    }
+    out->start[G] = static_cast<i64>(out->rows.size());
   }
 
   i64 ScenarioTime(const Prepared& pl, i64 W) {
@@ -910,16 +984,11 @@ struct Chooser {
     bool live = W >= 0 && W <= P[kWarmupCap];
     i64 warm = live ? std::max(P[kWarmup], W * P[kChunk]) : 0;
     i64 top = 0;
-    const Vec<i64>& off = *pl.offsets;
     const i64* cuts = pl.cuts.data();
     for (i64 b = 0; b < pl.grid; ++b) {
-      i64 load = 0;
-      for (i64 i = off[b]; i < off[b + 1]; ++i) {
+      i64 load = pl.fixed[b];
+      for (i64 i = pl.start[b]; i < pl.start[b + 1]; ++i) {
         const RowInfo& r = pl.rows[i];
-        if (r.lo < 0) {
-          load += r.fixed;
-          continue;
-        }
         if (r.cut && !(live && r.cut >= W)) {
           load += P[kItem];  // an unsaturated cut: its scan
           continue;
@@ -941,45 +1010,86 @@ struct Chooser {
   }
 
   // ``ref`` prepared once (with its cuts in ``ref_needs``); its scenario times memoized by W in
-  // ``ref_times``
+  // ``ref_times``.  The scenario "no cut saturates", the one a cut candidate most often loses, is
+  // checked first (every scenario must hold, so the order leaves the verdict unchanged).
   bool Robust(const Plan& cand, const Prepared& ref, const Vec<i64>& ref_needs,
               Vec<std::pair<i64, i64>>* ref_times) {
+    cand_needs_.clear();
+    Prepare(cand, &cand_, &cand_needs_);
     Vec<i64> needs(ref_needs);
-    Prepare(cand, &cand_, &needs);
+    needs.insert(needs.end(), cand_needs_.begin(), cand_needs_.end());
     std::sort(needs.begin(), needs.end());
     needs.erase(std::unique(needs.begin(), needs.end()), needs.end());
-    needs.push_back(-1);  // no cut saturates
-    for (i64 W : needs) {
-      i64 theirs = -1;
-      for (const auto& [w, t] : *ref_times)
-        if (w == W) theirs = t;
-      if (theirs < 0) {
-        theirs = ScenarioTime(ref, W);
-        ref_times->push_back({W, theirs});
-      }
-      if (100 * ScenarioTime(cand_, W) > (100 + P[kRobust]) * theirs) return false;
-    }
+    needs.insert(needs.begin(), -1);  // no cut saturates
+    for (i64 W : needs)
+      if (100 * ScenarioTime(cand_, W) > (100 + P[kRobust]) * RefTime(ref, W, ref_times))
+        return false;
     return true;
   }
+  // ``ScenarioTime(ref, W)`` memoized by W in ``times``
+  i64 RefTime(const Prepared& ref, i64 W, Vec<std::pair<i64, i64>>* times) {
+    for (const auto& [w, t] : *times)
+      if (w == W) return t;
+    i64 t = ScenarioTime(ref, W);
+    times->push_back({W, t});
+    return t;
+  }
   Prepared cand_;
+  Vec<i64> cand_needs_;
+  Vec<RowInfo> info_;
   Vec<std::array<i64, 3>> keyed_, sorted_;
   Vec<i64> packed_;
 };
 
-// The candidate names in V6_PLAN_CANDIDATES order: the split specs, then main, block, blockbal.
+// The candidate names in V6_PLAN_CANDIDATES order: the split specs, then main, block, blockbal;
+// ``cost`` is the pick's modeled time (``cost()`` of the Python candidate).
 struct Choice {
   Plan plan;
   i64 name;
+  i64 cost;
 };
 
-Choice Choose(const Params& P, const Batch& bt) {
-  Chooser ch(P, bt);
+// ``_v6_candidates``: the distinct candidates of a batch in V6_PLAN_CANDIDATES order and, per name,
+// the candidate of its plan (``alias``; -1 when the name does not apply).
+struct Cands {
+  struct Cand {
+    int kind;  // 0 split, 1 block
+    size_t at;
+  };
+  Vec<SplitCand> splits;
+  Vec<BlockCand> blocks;
+  Vec<Cand> cands;
+  Vec<i64> alias;  // name -> index in ``cands``
+  size_t ref_at = 0;
+  i64 bound(const Cand& c) const { return c.kind == 0 ? splits[c.at].bound : blocks[c.at].bound; }
+  i64 name(const Cand& c) const { return c.kind == 0 ? splits[c.at].name : blocks[c.at].name; }
+  i64 cost(Chooser& ch, const Cand& c) {
+    return c.kind == 0 ? ch.Cost(splits[c.at]) : ch.Cost(blocks[c.at]);
+  }
+  Plan build(Chooser& ch, const Cand& c) {
+    return c.kind == 0 ? ch.Build(splits[c.at]) : ch.Build(blocks[c.at]);
+  }
+};
+
+// ``memo``: the decisions per chunk count of batches of the same heads, n and SM count (Decisions
+// reads nothing else of the batch), shared by the whole batch and the other sequences of a hybrid.
+Cands MakeCands(const Params& P, const Batch& bt, Chooser& ch,
+                Map<i64, Vec<Decision>>* memo = nullptr) {
+  Cands cs;
   i64 S = P.num_specs();
   i64 kMain = S, kBlock = S + 1, kBlockBal = S + 2;
+  cs.alias.assign(S + 3, -1);
   Vec<Vec<Decision>> per;
-  for (i64 c : bt.distinct) per.push_back(Decisions(P, bt, c));
+  for (i64 c : bt.distinct) {
+    if (memo == nullptr) {
+      per.push_back(Decisions(P, bt, c));
+      continue;
+    }
+    auto it = memo->find(c);
+    if (it == memo->end()) it = memo->emplace(c, Decisions(P, bt, c)).first;
+    per.push_back(it->second);
+  }
   // distinct split candidates, first name wins
-  Vec<SplitCand> splits;
   Vec<Vec<Decision>> keys;
   i64 f48 = -1;  // the split spec of the record decisions (floor 48 with V8-BAL)
   for (i64 s = 0; s < S; ++s)
@@ -996,52 +1106,59 @@ Choice Choose(const Params& P, const Batch& bt) {
     Map<i64, Decision> dec;
     for (size_t i = 0; i < bt.distinct.size(); ++i) dec[bt.distinct[i]] = key[i];
     if (s == f48) record = dec;
-    if (seen != keys.end()) continue;
+    if (seen != keys.end()) {
+      cs.alias[s] = seen - keys.begin();
+      continue;
+    }
+    cs.alias[s] = keys.size();
     keys.push_back(key);
-    splits.push_back(ch.MakeSplit(s, dec, false));
+    cs.splits.push_back(ch.MakeSplit(s, dec, false));
   }
   bool record_split = bt.empty;
   for (const auto& [c, d] : record) record_split = record_split || d.p != 1;
   // candidates in order: splits, main (split of record) or none, block, blockbal
-  struct Cand {
-    int kind;  // 0 split, 1 block
-    size_t at;
-  };
-  Vec<Cand> cands;
-  for (size_t i = 0; i < splits.size(); ++i) cands.push_back({0, i});
+  for (size_t i = 0; i < cs.splits.size(); ++i) cs.cands.push_back({0, i});
   if (record_split) {
-    splits.push_back(ch.MakeSplit(kMain, record, true));
-    cands.push_back({0, splits.size() - 1});
+    cs.splits.push_back(ch.MakeSplit(kMain, record, true));
+    cs.alias[kMain] = cs.cands.size();
+    cs.cands.push_back({0, cs.splits.size() - 1});
   }
-  Vec<BlockCand> blocks;
   if (!bt.empty) {
-    blocks.push_back(ch.MakeBlock(kBlock, false));
+    cs.blocks.push_back(ch.MakeBlock(kBlock, false));
     BlockCand bal = ch.MakeBlock(kBlockBal, true);
-    bal.order = blocks[0].order;
-    bal.runs = blocks[0].runs;
-    if (bal.ok) blocks.push_back(bal);
-    for (size_t i = 0; i < blocks.size(); ++i) cands.push_back({1, i});
+    bal.order = cs.blocks[0].order;
+    bal.runs = cs.blocks[0].runs;
+    if (bal.ok) cs.blocks.push_back(bal);
+    i64 block_at = cs.cands.size();
+    for (size_t i = 0; i < cs.blocks.size(); ++i) cs.cands.push_back({1, i});
+    cs.alias[kBlock] = block_at;
+    cs.alias[kBlockBal] = bal.ok ? block_at + 1 : block_at;
+    if (!record_split) cs.alias[kMain] = block_at;
   }
   // the plan of record: main, else the block candidate
-  size_t ref_at = 0;
-  for (size_t i = 0; i < cands.size(); ++i) {
-    bool is_ref = record_split ? (cands[i].kind == 0 && splits[cands[i].at].name == kMain)
-                               : (cands[i].kind == 1 && blocks[cands[i].at].name == kBlock);
-    if (is_ref) ref_at = i;
-  }
-  auto bound = [&](const Cand& c) { return c.kind == 0 ? splits[c.at].bound : blocks[c.at].bound; };
-  auto cost = [&](const Cand& c) {
-    return c.kind == 0 ? ch.Cost(splits[c.at]) : ch.Cost(blocks[c.at]);
-  };
-  auto build = [&](const Cand& c) {
-    return c.kind == 0 ? ch.Build(splits[c.at]) : ch.Build(blocks[c.at]);
-  };
-  auto name = [&](const Cand& c) { return c.kind == 0 ? splits[c.at].name : blocks[c.at].name; };
-  i64 limit = (100 - P[kMargin]) * cost(cands[ref_at]);
+  cs.ref_at = cs.alias[kMain];
+  return cs;
+}
+
+// The pick of ``ChooseIn`` as the robustness rule prepared it, when it did (a hybrid reads it
+// again): ``prep`` with its own cuts ``needs`` and its scenario times memoized by W.
+struct PickPrep {
+  bool have = false;
+  Chooser::Prepared prep;
+  Vec<i64> needs;
+  Vec<std::pair<i64, i64>> times;
+};
+
+Choice ChooseIn(Chooser& ch, Cands& cs, PickPrep* keep = nullptr) {
+  const Params& P = ch.P;
+  const auto& cands = cs.cands;
+  size_t ref_at = cs.ref_at;
+  i64 ref_cost = cs.cost(ch, cands[ref_at]);
+  i64 limit = (100 - P[kMargin]) * ref_cost;
   Vec<std::pair<i64, size_t>> fast;
   for (size_t i = 0; i < cands.size(); ++i) {
-    if (i == ref_at || 100 * bound(cands[i]) >= limit) continue;
-    i64 c = cost(cands[i]);
+    if (i == ref_at || 100 * cs.bound(cands[i]) >= limit) continue;
+    i64 c = cs.cost(ch, cands[i]);
     if (100 * c < limit) fast.push_back({c, i});
   }
   std::sort(fast.begin(), fast.end());
@@ -1051,16 +1168,37 @@ Choice Choose(const Params& P, const Batch& bt) {
   Vec<i64> ref_needs;
   Vec<std::pair<i64, i64>> ref_times;
   for (const auto& [c, i] : fast) {
-    Plan plan = build(cands[i]);
     if (!have_ref) {
-      ref_plan = build(cands[ref_at]);
+      ref_plan = cs.build(ch, cands[ref_at]);
       ch.Prepare(ref_plan, &ref_prep, &ref_needs);
       have_ref = true;
     }
-    if (ch.Robust(plan, ref_prep, ref_needs, &ref_times)) return {std::move(plan), name(cands[i])};
+    Plan plan = cs.build(ch, cands[i]);
+    if (ch.Robust(plan, ref_prep, ref_needs, &ref_times)) {
+      if (keep != nullptr) {
+        keep->have = true;
+        keep->prep = std::move(ch.cand_);
+        keep->needs = std::move(ch.cand_needs_);
+        keep->times.clear();
+      }
+      return {std::move(plan), cs.name(cands[i]), c};
+    }
   }
-  if (!have_ref) ref_plan = build(cands[ref_at]);
-  return {std::move(ref_plan), name(cands[ref_at])};
+  if (!have_ref) {
+    ref_plan = cs.build(ch, cands[ref_at]);
+  } else if (keep != nullptr) {
+    keep->have = true;
+    keep->prep = std::move(ref_prep);
+    keep->needs = std::move(ref_needs);
+    keep->times = std::move(ref_times);
+  }
+  return {std::move(ref_plan), cs.name(cands[ref_at]), ref_cost};
+}
+
+Choice Choose(const Params& P, const Batch& bt) {
+  Chooser ch(P, bt);
+  Cands cs = MakeCands(P, bt, ch);
+  return ChooseIn(ch, cs);
 }
 
 Vec<i64> ReadInts(const tvm::ffi::Bytes& b, int64_t width, const char* what) {
@@ -1080,29 +1218,22 @@ Vec<i64> ReadInts(const tvm::ffi::Bytes& b, int64_t width, const char* what) {
   return out;
 }
 
-// The launch of one batch: ``offsets`` the ``N + 1`` host offsets (``width``-byte integers),
-// ``params`` the int64 parameter words, ``flags`` bit 0/1: the split build reads CTA offsets / the
-// planned offsets (csr / plan_guard), bit 2/3 the same for the block build.  Returns int32 words:
-// ``(candidate, split, grid, rows, words)``, then the
-// ``words`` int32 words of the program's ``items`` formal (``v6_item_words``).
-tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_heads,
-                         int64_t num_householder, int64_t sm_count, int64_t total_tokens,
-                         tvm::ffi::Bytes params, int64_t flags) {
-  tls_arena.Reset();
+Params ReadParams(const tvm::ffi::Bytes& params) {
   Params P{ReadInts(params, 8, "params")};
   TVM_FFI_ICHECK(static_cast<i64>(P.w.size()) >= kSpecs &&
                  P.w.size() == static_cast<size_t>(kSpecs + 2 * P[kNumSpecs]))
       << "cake_gdp_v6_plan: " << P.w.size() << " parameter words do not match the layout";
-  Vec<i64> cu = ReadInts(offsets, width, "offsets");
-  TVM_FFI_ICHECK(cu.size() >= 2) << "cake_gdp_v6_plan: at least two offsets";
-  TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0)
-      << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
+  return P;
+}
+
+// ``_V6Batch``: the clamped lengths, the sequences of each length and their chunk counts.
+Batch MakeBatch(const Vec<i64>& cu, i64 H, i64 n, i64 sm, i64 total) {
   Batch bt;
-  bt.H = num_heads;
-  bt.n = num_householder;
-  bt.sm = sm_count;
-  bt.total = total_tokens;
-  i64 N = cu.size() - 1, total = total_tokens;
+  bt.H = H;
+  bt.n = n;
+  bt.sm = sm;
+  bt.total = total;
+  i64 N = cu.size() - 1;
   i64 start = std::min(std::max<i64>(cu[0], 0), total);
   for (i64 q = 0; q < N; ++q) {
     i64 raw = cu[q + 1];
@@ -1121,15 +1252,20 @@ tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_hea
   bt.distinct.erase(std::unique(bt.distinct.begin(), bt.distinct.end()), bt.distinct.end());
   for (i64 len : bt.lens) bt.chunks.push_back(bt.chunk_of[len]);
   bt.empty = bt.by_len.count(0) > 0;
-  Choice choice = Choose(P, bt);
+  return bt;
+}
+
+// The header words 0-4 of ``choice`` (candidate, split, grid, rows, words) into ``words`` and its
+// item words (``v6_item_words``: the rows, the csr offsets, the planned offsets ``cu``) after them.
+void AppendItems(const Choice& choice, const Vec<i64>& cu, i64 sm_count, int64_t flags,
+                 Vec<int32_t>& words) {
   const Plan& plan = choice.plan;
   TVM_FFI_ICHECK(plan.grid >= 1 && plan.grid <= sm_count)
       << "cake_gdp_v6_plan: grid " << plan.grid << " outside 1.." << sm_count;
   bool csr = flags & (plan.split ? 1 : 4), guard = flags & (plan.split ? 2 : 8);
-  Vec<int32_t> words;
-  words.reserve(5 + 4 * std::max<size_t>(plan.rows.size(), 1) + (csr ? plan.offsets.size() : 0) +
+  size_t head = words.size();
+  words.reserve(head + 4 * std::max<size_t>(plan.rows.size(), 1) + (csr ? plan.offsets.size() : 0) +
                 (guard ? cu.size() + 1 : 0));
-  words.resize(5);
   if (plan.rows.empty()) words.insert(words.end(), 4, 0);
   for (const Row& r : plan.rows)
     for (i64 v : r) words.push_back(static_cast<int32_t>(v));
@@ -1139,18 +1275,279 @@ tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_hea
     for (i64 o : plan.offsets) words.push_back(static_cast<int32_t>(o));
   }
   if (guard) {
-    words.push_back(static_cast<int32_t>(N));
+    words.push_back(static_cast<int32_t>(cu.size() - 1));
     for (i64 c : cu) words.push_back(static_cast<int32_t>(c));
   }
   words[0] = static_cast<int32_t>(choice.name);
   words[1] = plan.split ? 1 : 0;
   words[2] = static_cast<int32_t>(plan.grid);
   words[3] = static_cast<int32_t>(plan.rows.size());
-  words[4] = static_cast<int32_t>(words.size() - 5);
+  words[4] = static_cast<int32_t>(words.size() - head);
+}
+
+tvm::ffi::Bytes Words(const Vec<int32_t>& words) {
   return tvm::ffi::Bytes(reinterpret_cast<const char*>(words.data()),
                          words.size() * sizeof(int32_t));
+}
+
+// The launch of one batch: ``offsets`` the ``N + 1`` host offsets (``width``-byte integers),
+// ``params`` the int64 parameter words, ``flags`` bit 0/1: the split build reads CTA offsets / the
+// planned offsets (csr / plan_guard), bit 2/3 the same for the block build.  Returns int32 words:
+// ``(candidate, split, grid, rows, words)``, then the
+// ``words`` int32 words of the program's ``items`` formal (``v6_item_words``).
+tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_heads,
+                         int64_t num_householder, int64_t sm_count, int64_t total_tokens,
+                         tvm::ffi::Bytes params, int64_t flags) {
+  tls_arena.Reset();
+  Params P = ReadParams(params);
+  Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  TVM_FFI_ICHECK(cu.size() >= 2) << "cake_gdp_v6_plan: at least two offsets";
+  TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0)
+      << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
+  Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total_tokens);
+  Choice choice = Choose(P, bt);
+  Vec<int32_t> words(5);
+  AppendItems(choice, cu, sm_count, flags, words);
+  return Words(words);
+}
+
+// The whole batch's pick as the hybrid's robustness rule reads it: prepared once (``wch``), its
+// warm-up needs and its scenario times per need (memo), for every candidate of the other sequences.
+struct HybridRef {
+  Chooser& wch;
+  Chooser::Prepared prep;
+  Vec<i64> needs;
+  Vec<std::pair<i64, i64>> times;
+  // ``pick``: the whole batch's pick as ``ChooseIn`` prepared it, else prepared here
+  HybridRef(Chooser& ch, const Plan& ref, PickPrep* pick) : wch(ch) {
+    if (pick != nullptr && pick->have) {
+      prep = std::move(pick->prep);
+      needs = std::move(pick->needs);
+      times = std::move(pick->times);
+      return;
+    }
+    wch.Prepare(ref, &prep, &needs);
+  }
+  i64 Time(i64 W) { return wch.RefTime(prep, W, &times); }
+};
+
+// ``_v6_hybrid_robust``: whether ``plan`` (of the other sequences, prepared by ``kch``) plus the
+// prefill-rows launch's ``decode`` takes ``permille`` per mille less than the whole batch's pick
+// (``ref``) under every warm-up need of the robustness rule (``-1``: no cut saturates).
+bool HybridRobust(Chooser& kch, const Plan& plan, HybridRef& ref, i64 decode, i64 permille) {
+  Chooser::Prepared mine;
+  Vec<i64> needs(ref.needs);
+  kch.Prepare(plan, &mine, &needs);
+  std::sort(needs.begin(), needs.end());
+  needs.erase(std::unique(needs.begin(), needs.end()), needs.end());
+  needs.insert(needs.begin(), -1);  // the scenario a cut plan most often loses first
+  for (i64 W : needs)
+    if (1000 * (kch.ScenarioTime(mine, W) + decode) > (1000 - permille) * ref.Time(W)) return false;
+  return true;
+}
+
+// A lower bound of the modeled time of every candidate of the other sequences of a hybrid, from the
+// whole batch's candidates ``cs`` (the same decisions per chunk count): each candidate's rows,
+// total and largest row less the ``ones`` one-token sequences' rows (``H`` each), whose largest row
+// only bounds the rest when it is above a one-token row's cost.  0 (no bound) when a one-token
+// sequence's chunk count is cut by some candidate.
+i64 HybridRestBound(const Params& P, const Batch& bt, const Cands& cs, i64 ones) {
+  i64 rows = ones * bt.H, least = -1;
+  auto at = bt.chunk_of.find(1);
+  if (at == bt.chunk_of.end()) return 0;
+  auto rest = [&](i64 fixed, i64 items, i64 total, i64 top, i64 per) {
+    i64 r = items - rows, t = total - rows * per;
+    i64 g = std::max<i64>(1, std::min(bt.sm, r));
+    return fixed + std::max(top > per ? top : 0, CeilDiv(std::max<i64>(t, 0), g));
+  };
+  for (const auto& c : cs.cands) {
+    i64 b;
+    if (c.kind == 0) {
+      const SplitCand& sc = cs.splits[c.at];
+      auto d = sc.dec.find(at->second);
+      if (d == sc.dec.end() || d->second.p != 1) return 0;
+      b = rest(P[kFixed], sc.items, sc.total, sc.top, P[kDecode]);
+    } else {
+      const BlockCand& bc = cs.blocks[c.at];
+      b = rest(P[kBlockFixed], bc.items, bc.total, bc.top, BlockRowCost(P, 1, bt.n));
+    }
+    least = least < 0 ? b : std::min(least, b);
+  }
+  return std::max<i64>(least, 0);
+}
+
+// The HYBRID ROWS rule of the registry (``_v6_hybrid_reference``): the launch of ``V6Launch`` and
+// the one-token rows the prefill-rows program runs.  ``hybrid`` holds the int64 words ``fixed``,
+// ``row_head_milli``, the margin (percent), the scenario margin (per mille), ``host``,
+// ``row_heads`` and ``share`` (per mille) (``_v6_hybrid_params``).  Returns int32 words:
+// ``(candidate, split, grid, rows, words, ones)``, the ``words`` item words of the prefill launch
+// (none when ``grid`` is 0), then the ``ones`` sequences and their tokens; ``ones`` 0 is the
+// whole-batch launch, candidate -1 a hybrid without a prefill launch.  The words after the header
+// are the call's item table: the prefill launch reads its words, the prefill-rows launch the rows
+// after them.
+tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_heads,
+                               int64_t num_householder, int64_t sm_count, int64_t total_tokens,
+                               tvm::ffi::Bytes params, int64_t flags, tvm::ffi::Bytes hybrid) {
+  tls_arena.Reset();
+  Params P = ReadParams(params);
+  Vec<i64> h = ReadInts(hybrid, 8, "hybrid");
+  TVM_FFI_ICHECK(h.size() == 7) << "cake_gdp_v6_plan: " << h.size() << " hybrid words, not 7";
+  Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  TVM_FFI_ICHECK(cu.size() >= 2) << "cake_gdp_v6_plan: at least two offsets";
+  TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0)
+      << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
+  i64 N = cu.size() - 1, total = total_tokens;
+  Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total);
+  Vec<i64> ones, keep;
+  for (i64 s = 0; s < N; ++s) {
+    if (0 <= cu[s] && cu[s + 1] == cu[s] + 1 && cu[s + 1] <= total)
+      ones.push_back(s);
+    else
+      keep.push_back(s);
+  }
+  Vec<int32_t> words(6);
+  if (ones.empty() || (!keep.empty() && static_cast<i64>(ones.size()) * num_heads < h[5])) {
+    // no one-token sequence, or too few one-token row-heads for a search: the whole batch's pick,
+    // as ``V6Launch`` makes it
+    AppendItems(Choose(P, bt), cu, sm_count, flags, words);
+    return Words(words);
+  }
+  Chooser wch(P, bt);
+  Map<i64, Vec<Decision>> memo;
+  Cands wcs = MakeCands(P, bt, wch, &memo);
+  PickPrep pick;
+  Choice whole = ChooseIn(wch, wcs, &pick);
+  i64 decode = h[0] + static_cast<i64>(ones.size()) * num_heads * h[1] / 1000;
+  // the most the other sequences' launch may take: the margin, and with a prefill launch the
+  // hybrid's host time, below the pick
+  i64 most = FloorDiv((100 - h[2]) * whole.cost, 100) - decode;
+  if (!keep.empty()) most = std::min(most, whole.cost - decode - h[4]);
+  bool take = false, have_alone = false;
+  Choice alone{};
+  // a prefill-rows launch below its share of the pick, or no candidate of the other sequences can
+  // pass the cost check: no hybrid search
+  bool none = !keep.empty() && ((h[6] > 0 && 1000 * decode < h[6] * whole.cost) ||
+                                HybridRestBound(P, bt, wcs, static_cast<i64>(ones.size())) > most);
+  if (most >= 0 && !none) {
+    if (keep.empty()) {
+      take = true;
+    } else {
+      Vec<i64> sub{0};
+      for (i64 s : keep) sub.push_back(sub.back() + bt.lens[s]);
+      Batch kb = MakeBatch(sub, num_heads, num_householder, sm_count, sub.back());
+      Chooser kch(P, kb);
+      kch.model.shapes = wch.model.shapes;  // the whole batch's cut shapes (same heads and n)
+      Cands cs = MakeCands(P, kb, kch, &memo);
+      Vec<std::pair<i64, size_t>> fast;
+      for (size_t i = 0; i < cs.cands.size(); ++i) {
+        if (cs.bound(cs.cands[i]) > most) continue;
+        i64 c = cs.cost(kch, cs.cands[i]);
+        if (c <= most) fast.push_back({c, i});
+      }
+      std::sort(fast.begin(), fast.end());
+      if (!fast.empty()) {
+        HybridRef ref(wch, whole.plan, &pick);
+        for (const auto& [c, i] : fast) {
+          // rows that, when no cut saturates, already fail the scenario margin: no plan to build
+          if (cs.cands[i].kind == 0 && 1000 * (kch.NoSatBound(cs.splits[cs.cands[i].at]) + decode) >
+                                           (1000 - h[3]) * ref.Time(-1))
+            continue;
+          Plan plan = cs.build(kch, cs.cands[i]);
+          if (HybridRobust(kch, plan, ref, decode, h[3])) {
+            alone = {std::move(plan), cs.name(cs.cands[i]), c};
+            take = have_alone = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (take) {
+    if (have_alone) {
+      for (Row& r : alone.plan.rows) r[0] = keep[r[0]];
+      AppendItems(alone, cu, sm_count, flags, words);
+    } else {
+      words[0] = -1;  // no prefill launch: split 0, grid 0, no rows, no words
+    }
+    words[5] = static_cast<int32_t>(ones.size());
+    for (i64 s : ones) words.push_back(static_cast<int32_t>(s));
+    for (i64 s : ones) words.push_back(static_cast<int32_t>(cu[s]));
+    return Words(words);
+  }
+  AppendItems(whole, cu, sm_count, flags, words);
+  return Words(words);
+}
+
+// One launch of a hybrid pair: ``fn`` called with the arguments ``codes`` name (``codes[0]`` the
+// argument holding the int32 item table; then per formal ``k >= 0``: argument ``k``; ``-1`` /
+// ``-2``: the ``row_seq`` / ``row_tok`` table, ``rows`` words of the item table from word ``at`` /
+// ``at + rows``).
+void LaunchOne(const tvm::ffi::Function& fn, const std::vector<int32_t>& codes,
+               const tvm::ffi::PackedArgs& args, int64_t at, int64_t* rows) {
+  constexpr size_t kMaxArgs = 64;
+  TVM_FFI_ICHECK(codes.size() >= 1 && codes.size() - 1 <= kMaxArgs)
+      << "cake_gdp hybrid pair: " << codes.size() << " argument codes";
+  tvm::ffi::AnyView argv[kMaxArgs];
+  DLTensor views[2];
+  int32_t n = static_cast<int32_t>(codes.size() - 1);
+  for (int32_t i = 0; i < n; ++i) {
+    int32_t c = codes[i + 1];
+    if (c >= 0) {
+      TVM_FFI_ICHECK(c < args.size())
+          << "cake_gdp hybrid pair: argument " << c << " of " << args.size();
+      argv[i] = args[c];
+      continue;
+    }
+    TVM_FFI_ICHECK(c == -1 || c == -2) << "cake_gdp hybrid pair: argument code " << c;
+    tvm::ffi::TensorView items = args[codes[0]].cast<tvm::ffi::TensorView>();
+    TVM_FFI_ICHECK(items.ndim() == 1 && items.dtype().code == kDLInt && items.dtype().bits == 32 &&
+                   items.dtype().lanes == 1 && items.IsContiguous())
+        << "cake_gdp hybrid pair: the item table is a contiguous int32 vector";
+    TVM_FFI_ICHECK(at >= 0 && *rows > 0 && at + 2 * *rows <= items.size(0))
+        << "cake_gdp hybrid pair: rows " << at << " + 2 x " << *rows
+        << " outside the item table of " << items.size(0) << " words";
+    DLTensor& v = views[c == -1 ? 0 : 1];
+    v = DLTensor{};
+    v.data = items.data_ptr();
+    v.device = items.device();
+    v.ndim = 1;
+    v.dtype = items.dtype();
+    v.shape = rows;
+    v.strides = nullptr;
+    v.byte_offset = items.byte_offset() + 4 * static_cast<uint64_t>(at + (c == -1 ? 0 : *rows));
+    argv[i] = tvm::ffi::AnyView(&v);
+  }
+  tvm::ffi::Any ret;
+  fn.CallPacked(argv, n, &ret);
+}
+
+std::vector<int32_t> Codes(const tvm::ffi::Bytes& b) {
+  TVM_FFI_ICHECK(b.size() % 4 == 0) << "cake_gdp hybrid pair: " << b.size() << " code bytes";
+  std::vector<int32_t> out(b.size() / 4);
+  if (!out.empty()) std::memcpy(out.data(), b.data(), b.size());
+  return out;
+}
+
+// The launcher of a HYBRID ROWS call (``_v6_hybrid_pair`` in cake_jit.py): a function of
+// ``(rows_at, num_rows, *arguments)`` that calls ``first`` (the prefill-rows program's entry) and
+// then, when ``second_map`` is not empty, ``second`` (the prefill program's entry), each with the
+// arguments its codes name (``LaunchOne``), on the stream each entry reads (the caller's).
+tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_map,
+                                tvm::ffi::Function second, tvm::ffi::Bytes second_map) {
+  std::vector<int32_t> m1 = Codes(first_map), m2 = Codes(second_map);
+  TVM_FFI_ICHECK(!m1.empty()) << "cake_gdp hybrid pair: the prefill-rows launch has no codes";
+  return tvm::ffi::Function::FromPacked([first, m1, second, m2](tvm::ffi::PackedArgs args,
+                                                                tvm::ffi::Any* rv) {
+    TVM_FFI_ICHECK(args.size() >= 3) << "cake_gdp hybrid pair: rows_at, num_rows and the arguments";
+    (void)rv;
+    int64_t at = args[0].cast<int64_t>(), rows = args[1].cast<int64_t>();
+    LaunchOne(first, m1, args, at, &rows);
+    if (!m2.empty()) LaunchOne(second, m2, args, at, &rows);
+  });
 }
 
 }  // namespace
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_launch, V6Launch);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_launch, V6HybridLaunch);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
