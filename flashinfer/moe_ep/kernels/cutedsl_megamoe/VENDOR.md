@@ -93,7 +93,8 @@ the patch adds `sf_pusher_cta_count` to the positive-value checks in
 
 Then apply the FlashInfer EPLB staging patch from the source export records.
 The `pre_unification/comm/inputs_process.py` launcher and its NVFP4 and MXFP8
-kernels accept a replica-table tuple for the routing repacker.
+kernels forward the replica-table tuple to the FlashInfer EPLB shim's routing
+repacker. The base repacker expects a padding tensor.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
