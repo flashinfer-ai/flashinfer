@@ -4927,3 +4927,45 @@ def test_a_mutable_item_of_the_weight_view_changed_in_place_is_seen():
         layer(pack, W)
     params.pop()
     assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_a_weight_view_for_another_shape_is_unsupported_not_malformed():
+    """A weight view whose tensors do not fit the layer's configuration (another expert count, hidden or intermediate
+    size, a scale block outside the class's sizes) is refused as unsupported: the typed error, raised by the comparison
+    of the weights with the configuration before the tensors' own operand rules are checked. Through the layer and the
+    runner, for a plain mapping and for a view that keeps its weights."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=137)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(*_xq(x), logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    cases = (
+        ("w1", lambda t: t[:-1]),  # one expert fewer than the second weight
+        (
+            "w2_sf",
+            lambda t: t.transpose(-1, -2),
+        ),  # scales tiling the weight at another block
+    )
+    for name, change in cases:
+        changed = dict(view)
+        changed[name] = change(view[name])
+        other = MoEWeightPack({})
+        other.prepare_for(runner.backend_key, changed)
+        for call in (
+            lambda: layer(pack, other),
+            lambda: runner.pack_inputs(pack, other),
+        ):
+            with pytest.raises(BatchInvariantUnsupportedError):
+                call()
+        saved = view[name]
+        view[name] = change(saved)
+        with pytest.raises(BatchInvariantUnsupportedError):
+            layer(pack, W)
+        view[name] = saved
+        assert torch.equal(bits(layer(pack, W)), ref), name

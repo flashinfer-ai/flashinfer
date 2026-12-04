@@ -622,11 +622,18 @@ def check_weights(w: MoEWeightsE4M3BS, name: str = "fused_moe_fp8bs") -> None:
     (a contiguous, 16-byte-aligned fp32 ``[E, N / block, K / block]`` tiling the weight at the view's block). Checked where a
     view enters a call -- the runner's pack, the public fused entry -- since the bodies run on validated operands."""
     block = w.block
-    shapes = []
-    for what, t, sf in (("w1", w.w1, w.w1_sf), ("w2", w.w2, w.w2_sf)):
-        E, N, K = _check_weight_tensor(
+    weights = (("w1", w.w1, w.w1_sf), ("w2", w.w2, w.w2_sf))
+    shapes = [
+        _check_weight_tensor(
             name, what, t, torch.float8_e4m3fn, "e4m3", ALIGN_E4M3, BLOCK_K, ALIGN_E4M3
         )
+        for what, t, _ in weights
+    ]
+    _check_weight_pair(name, shapes[0], shapes[1], w.gated)
+    for (what, t, sf), (E, N, K) in zip(weights, shapes, strict=True):
+        if sf.dim() == 3 and sf.shape[1] and N % sf.shape[1] == 0:
+            # scales tiling the weight at a block outside the class's sizes: unsupported, as the grouped entry refuses it
+            MoEWeightsE4M3BS.block_of(t, sf)
         want = (E, N // block, K // block)
         if (
             N % block
@@ -640,8 +647,6 @@ def check_weights(w: MoEWeightsE4M3BS, name: str = "fused_moe_fp8bs") -> None:
                 f"{name}: the weight view's {what}_sf must be a contiguous, 16-byte-aligned fp32 {want} (one scale per "
                 f"{block} x {block} block of {what}), got {tuple(sf.shape)} of {sf.dtype}"
             )
-        shapes.append((E, N, K))
-    _check_weight_pair(name, shapes[0], shapes[1], w.gated)
 
 
 def scale_mn_view(
