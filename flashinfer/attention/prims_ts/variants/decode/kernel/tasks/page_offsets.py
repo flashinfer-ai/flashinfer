@@ -19,6 +19,7 @@ from cutlass.experimental.task_scheduling.resources import MemoryResource, WorkQ
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop
 from cutlass.experimental.task_scheduling.task import Task
 from ..config import FmhaDecodeConfig
+from .....device.task import runtime_domain_end
 from .common import (
     DecodeGenTask,
     TaskKwarg,
@@ -70,7 +71,7 @@ def create_page_offsets_task(
                 membership_lifetime.commit()
             # Preserve the runtime domain contract even though this fast path
             # needs no per-iteration page-window work.
-            with domain_loop(0, domain, 1, unroll=1):
+            with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
                 pass
             return
         # Page offsets are staged by a separate producer so the load warp can
@@ -88,7 +89,7 @@ def create_page_offsets_task(
             loop_labels = ("load_v0", "load_k0", "load_v1", "load_k1")
         else:
             loop_labels = ("load_k0", "load_v0", "load_k1", "load_v1")
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             for label in loop_labels:
                 produce_staged_page_offsets(
                     smem_page_offsets, label, WorkStage.Loop, cfg
@@ -164,14 +165,14 @@ def create_page_offsets_task_one_inst_qkv(
                 membership_lifetime.commit()
             # Keep the task domain identical to the ordinary cadence even
             # though the held stage needs no per-iteration producer work.
-            with domain_loop(0, domain, 1, unroll=1):
+            with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
                 pass
             return
 
         page_offsets_produce(smem_page_offsets, "load_k0", WorkStage.Head)
         if membership_lifetime is not None:
             membership_lifetime.commit()
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             for label in ("load_k0", "load_v0"):
                 page_offsets_produce(smem_page_offsets, label, WorkStage.Loop)
         page_offsets_produce(smem_page_offsets, "load_v0", WorkStage.Tail)
@@ -244,7 +245,7 @@ def create_page_offsets_task_split_kv(
             page_offsets_produce(smem_page_offsets_k, "load_k1", WorkStage.Head)
 
         # LOOP: mirror LoadTask's cross-resource consumption order exactly.
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             if not cfg.uses_dual_kv_transform:
                 page_offsets_produce(smem_page_offsets_v, "load_v0", WorkStage.Loop)
             page_offsets_produce(smem_page_offsets_k, "load_k0", WorkStage.Loop)

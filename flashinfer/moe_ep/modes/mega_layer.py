@@ -449,11 +449,10 @@ class MoEEpMegaLayer(nn.Module):
     ) -> None:
         """Run one full eager forward so ``forward`` becomes graph-capturable.
 
-        Forces every lazy host-side step — workspace allocation (symmetric
-        heap), ``cute.compile``, the ``knobs="auto"`` autotune sweep, and one
-        real kernel launch (module load) — then synchronizes the device.
-        Rubin automatic tuning requires an enabled tuning context and can replace
-        a captured default workspace for later selection while retaining its
+        Completes lazy allocation, compilation, automatic cache selection and
+        any search enabled by the current v2 context, then executes a forward
+        and synchronizes the device. Later automatic selection can replace
+        a captured default workspace while retaining its
         old storage until layer destruction. Explicit handles remain fixed
         after capture; create another handle when they need further tuning.
 
@@ -623,6 +622,7 @@ class MoEEpMegaLayer(nn.Module):
         workspace: MoEEpMegaWorkspace | None = None,
         compile_tokens_per_rank: int | None = None,
         eplb_routing: EplbRouting | None = None,
+        output_mode: str | None = None,
     ) -> tuple[FleetParams, Any, MegaKernelBackend, bool, Any]:
         if (
             compile_tokens_per_rank is not None
@@ -680,7 +680,7 @@ class MoEEpMegaLayer(nn.Module):
             backend_workspace = self._ensure_workspace()
             validation_key = id(backend_workspace)
         if workspace is None and kernel.coordinate_workspace_replacement(
-            backend_workspace
+            backend_workspace, num_tokens=t.num_tokens, output_mode=output_mode
         ):
             replacement = kernel.prepare_workspace(self._bootstrap, fleet_params)
             if self._default_workspace_handle is None:
@@ -830,7 +830,12 @@ class MoEEpMegaLayer(nn.Module):
             kernel,
             quantize_input,
             transformed_weights,
-        ) = self._prepare_inputs(t, workspace=workspace, eplb_routing=eplb_routing)
+        ) = self._prepare_inputs(
+            t,
+            workspace=workspace,
+            eplb_routing=eplb_routing,
+            output_mode="view" if return_workspace_view else "copy",
+        )
         output = t.output
         if output is None and not return_workspace_view:
             # Owned-output allocation must stay ahead of the staging round

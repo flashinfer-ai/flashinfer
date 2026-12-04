@@ -35,6 +35,7 @@ from .geometry import (
     default_kv_ring_stages,
     default_umma_fp8_k64,
     default_uses_ldtm_stat,
+    is_sm107_fp8_mla_context,
     make_context_kernel,
     make_context_value_fake,
     resolve_context_scheduler,
@@ -272,6 +273,16 @@ def get_compiled_context(
     input_pv_dtype = dtype_map[pv_dtype_key]
     out_dtype = dtype_map[out_dtype_key]
     has_variable_window = mask_type == "variable_window"
+    fp8_mla = is_sm107_fp8_mla_context(
+        device_index,
+        qk_e4m3=qk_dtype_key == "float8_e4m3fn",
+        v_e4m3=pv_dtype_key == "float8_e4m3fn",
+        out_bits=out_dtype.width,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        mask_type=mask_type,
+        causal_single_kv_tile=causal_single_kv_tile,
+    )
     with torch.cuda.device(device_index):
         max_active_clusters = get_max_active_clusters(1)
     fmha = make_context_kernel(
@@ -293,11 +304,25 @@ def get_compiled_context(
         uses_ldtm_stat=default_uses_ldtm_stat(
             device_index, input_qk_dtype.width, input_pv_dtype.width
         ),
-        fp8_psmem_early_token=default_fp8_psmem_early_token(device_index),
-        kv_ring_stages=default_kv_ring_stages(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+        fp8_psmem_early_token=default_fp8_psmem_early_token(
+            device_index, fp8_mla=fp8_mla
         ),
-        umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
+        kv_ring_stages=default_kv_ring_stages(
+            device_index,
+            input_qk_dtype.width,
+            input_pv_dtype.width,
+            fp8_mla=fp8_mla,
+            causal=mask_type == "causal",
+        ),
+        umma_fp8_k64=default_umma_fp8_k64(
+            device_index, input_qk_dtype.width, fp8_mla=fp8_mla
+        ),
+        # The SM107 E4M3 192/128 route: P in SMEM, K=64 QK UMMA, LDTM.STAT
+        # scores kept scalar and softmax retired through the interleaved cadence.
+        d192_p_in_smem=fp8_mla,
+        umma_fp8_k64_qk=fp8_mla,
+        ldtm_stat_scalar_chunks=fp8_mla,
+        p_smem_fp8_cadence=fp8_mla,
         vc_attention=("means" if compile_spec.vc.demean else "outliers")
         if vc_attention
         else None,
