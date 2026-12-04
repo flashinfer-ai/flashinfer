@@ -9,6 +9,17 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+# Reserve static TLS for PyTorch's OpenMP runtime before pytest plugins load.
+# Exporting also protects the separate collection and test-worker processes.
+if [ "$(uname -m)" = "aarch64" ]; then
+  _torch_libgomp=$(python -c \
+    'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib/libgomp.so.1")')
+  if [ -f "${_torch_libgomp}" ]; then
+    export LD_PRELOAD="${_torch_libgomp}${LD_PRELOAD:+:${LD_PRELOAD}}"
+  fi
+  unset _torch_libgomp
+fi
+
 # Pin the preinstalled CUDA torch for every job-time pip install (same guard as
 # test_utils.sh; idempotent — whichever is sourced first wins). Branch
 # requirement synchronization below uses --no-deps to preserve the image's
