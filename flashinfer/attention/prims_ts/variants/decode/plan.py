@@ -526,6 +526,9 @@ def prepare_batch_decode_plan(
         flat_nvfp4_scale_num_heads=flat_nvfp4_scale_num_heads,
         lse_mode=lse_mode,
         scale_types=scale_types(softmax_scale, output_scale),
+        q_token_sparse_block_size=(
+            direct_q1_sparse_block_size if use_q_token_kv_block_sparse_route else 4
+        ),
         kv_cache_layout=(
             detect_kv_cache_layout(
                 k_cache,

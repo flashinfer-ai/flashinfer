@@ -120,11 +120,15 @@ def st_global_v8_b32_cs(
     w6: Int32,
     w7: Int32,
 ) -> None:
-    """Write 32 bytes (``32-byte st.global.v8.b32``) to global memory with ``L1::no_allocate`` cache hint."""
-    cute.arch.inline_ptx(
-        "st.global.L1::no_allocate.v8.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}, {$r5}, {$r6}, {$r7}, {$r8}};",
-        read_only_args=[addr64, w0, w1, w2, w3, w4, w5, w6, w7],
-    )
+    """Write 32 bytes to global memory, falling back to two 16-byte stores if not 32-byte aligned."""
+    if (addr64 & Int64(31)) == Int64(0):
+        cute.arch.inline_ptx(
+            "st.global.L1::no_allocate.v8.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}, {$r5}, {$r6}, {$r7}, {$r8}};",
+            read_only_args=[addr64, w0, w1, w2, w3, w4, w5, w6, w7],
+        )
+    else:
+        st_global_v4_b32_cs(addr64, w0, w1, w2, w3)
+        st_global_v4_b32_cs(addr64 + Int64(16), w4, w5, w6, w7)
 
 
 @cute.jit
@@ -139,7 +143,12 @@ def ld_global_v4_b32(addr64: Int64):
 
 @cute.jit
 def fence_and_atomic_add_s32(addr64: Int64) -> Int32:
-    """Release all CTA global stores to L2/GPU scope, then atomically add 1."""
+    """Release prior stores by the calling lane to GPU scope and atomically increment counter.
+
+    Callers must establish ordering from all other CTA writer lanes to the
+    publishing lane (for example via ``barrier_cta_sync``) before calling
+    this helper, as the fence orders only writes already visible to this lane.
+    """
     return cute.arch.inline_ptx(
         "fence.acq_rel.gpu;\natom.acq_rel.gpu.global.add.s32 {$w0}, [{$r0}], 1;",
         write_only_types=[Int32],
@@ -995,11 +1004,20 @@ def store_dequant_pair_sw128(
 
 
 @cute.jit
-def cp_async_cg_16(dst_smem: Int32, src_gmem: Int64, src_size: Int32) -> None:
-    """Issue an asynchronous 16-byte L1-bypassing global-to-shared copy (zero-filled when ``src_size == 0``)."""
+def cp_async_cg_16(dst_smem: Int32, src_gmem: Int64) -> None:
+    """Issue an asynchronous 16-byte L1-bypassing global-to-shared copy."""
     cute.arch.inline_ptx(
-        "cp.async.cg.shared.global [{$r0}], [{$r1}], 16, {$r2};",
-        read_only_args=[dst_smem, src_gmem, src_size],
+        "cp.async.cg.shared.global [{$r0}], [{$r1}], 16;",
+        read_only_args=[dst_smem, src_gmem],
+    )
+
+
+@cute.jit
+def cp_async_cg_16_zero(dst_smem: Int32, src_gmem: Int64) -> None:
+    """Issue a 16-byte zero-filling ``cp.async.cg`` with ``src-size = 0 < 16`` (CUDA 13.2+ compliant)."""
+    cute.arch.inline_ptx(
+        "cp.async.cg.shared.global [{$r0}], [{$r1}], 16, 0;",
+        read_only_args=[dst_smem, src_gmem],
     )
 
 

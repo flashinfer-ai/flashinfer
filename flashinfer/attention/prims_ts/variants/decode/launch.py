@@ -176,6 +176,7 @@ class DecodeCompileSpec:
     runtime_kv_lengths: bool = False
     scale_types: tuple[bool, bool] = (False, False)
     kv_cache_layout: Literal["HND", "NHD", "OTHER"] = "HND"
+    q_token_sparse_block_size: int = 4
 
 
 def bind_decode_workspace(
@@ -1094,6 +1095,7 @@ def make_decode_compile_spec(
     kv_prefix_mode: Literal["dynamic", "planned_full"] = "dynamic",
     kv_lengths_mode: Literal["dynamic", "planned_uniform_max"] = "dynamic",
     kv_cache_layout: Literal["HND", "NHD", "OTHER"] = "HND",
+    q_token_sparse_block_size: int = 4,
 ) -> DecodeCompileSpec:
     """Freeze the resolved topology for the flattened-Q ABI.
 
@@ -1168,6 +1170,7 @@ def make_decode_compile_spec(
         runtime_kv_lengths=runtime_kv_lengths,
         scale_types=scale_types,
         kv_cache_layout=kv_cache_layout,
+        q_token_sparse_block_size=q_token_sparse_block_size,
     )
 
 
@@ -1691,6 +1694,7 @@ def resolve_decode_launch_spec(
     ):
         # Collapse all split-KV fanouts S in {2..32} into one compiled cubin
         # per tile regime via runtime requested_splits and dynamic cluster launch.
+        requested_splits = min(requested_splits, 32)
         cfg = replace(
             cfg,
             splits_kv=32,

@@ -75,10 +75,16 @@ NVFP4 K/V comes as `[pages, Hkv, page_size, D/2]` with
 FP8 MMA on K/V rounded to E4M3. A transform task converts NVFP4 into TMEM
 (Swaps) or into SMEM K/V tiles (Keeps). The policy takes Keeps for BF16 Q,
 for G > 8 or more than 32 rows per KV head, and for FP8 Q with G >= 5 or more
-than 16 rows. For BF16 Q with D256 NVFP4 K/V (`kv_block_size = 4`,
-`page_size % 4 == 0`, compact HND or NHD), [`decode/launch.py`](../decode/launch.py)
-dispatches directly to the dedicated 16-warp `tcgen05` kernel
-in [`prims/`](prims/README.md) with in-kernel Cluster-DSMEM split-KV reduction.
+than 16 rows. Calls that satisfy the full eligibility rules in
+[`supports_nvfp4_prims`](prims/config.py) (including BF16 Q, D256 NVFP4 K/V,
+`kv_block_size = 4`, `page_size % 4 == 0`, compact HND or NHD, and
+`count_current_block_in_topk = True` for direct G1) dispatch from
+[`decode/launch.py`](../decode/launch.py) to the dedicated 16-warp `tcgen05`
+kernel in [`prims/`](prims/README.md); ineligible calls fall back to the
+`TaskManager` decode kernel. For split-KV launches, the launcher selects
+in-kernel Cluster-DSMEM (`S = 2..8`, and `S = 16` for direct G1), adaptive
+water-filling, or ordinary 1-pass L2 reduction (for eligible `S > 8` up to
+`32`); non-split launches write outputs directly without a reducer.
 
 ## Lifecycle and ownership
 

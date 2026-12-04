@@ -66,9 +66,7 @@ from .kv_loader import (
     resolve_init_work,
 )
 from .ptx_intrinsics import (
-    atomic_add_relaxed_s32,
     ballot_sync_i32,
-    ld_global_acquire_s32,
     blend4_bf16x2,
     ctz_i32,
     exp2_pack16_bf16,
@@ -1694,21 +1692,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                             dtype=Float32,
                                         )
                                         stats_p.store(lse_val, alignment=4)
-                                if cutlass.const_expr(cfg.use_adaptive_wf):
-                                    prims.barrier_cta_sync(2, thread_count=128)
-                                    if wg_tid == Int32(0):
-                                        cnt_addr64 = (
-                                            split_kv_counter_ptr.toint()
-                                            + logical_kv_idx * Int64(4)
-                                        )
-                                        _ = fence_and_atomic_add_s32(cnt_addr64)
-                                        while (
-                                            ld_global_acquire_s32(cnt_addr64)
-                                            < active_splits
-                                        ):
-                                            pass
-                                        work_ring[Int32(0)] = Int32(1)
-                                elif cutlass.const_expr(cfg.use_fused_split_reduce):
+                                if cutlass.const_expr(cfg.use_fused_split_reduce):
+                                    # Lock-free last-CTA-reduces completion (no co-residency spin-wait,
+                                    # safe under MPS and green-context SM partitioning).
                                     prims.barrier_cta_sync(2, thread_count=128)
                                     if wg_tid == Int32(0):
                                         cnt_addr64 = (
@@ -2102,20 +2088,6 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                         init_split_idx,
                         cfg=cfg,
                     )
-                    if cutlass.const_expr(cfg.use_adaptive_wf):
-                        prims.barrier_cta_sync(1, thread_count=512)
-                        if wg_tid == Int32(0):
-                            lkv = Int64(cur_route) * Int64(cfg.num_kv_heads) + Int64(
-                                cur_hk
-                            )
-                            c_a = split_kv_counter_ptr.toint() + lkv * Int64(4)
-                            e_a = split_kv_counter_ptr.toint() + (
-                                Int64(64) + lkv
-                            ) * Int64(4)
-                            p2 = atomic_add_relaxed_s32(e_a)
-                            if p2 == (active_splits - Int32(1)):
-                                st_global_relaxed_s32(c_a, Int32(0))
-                                st_global_relaxed_s32(e_a, Int32(0))
             elif cutlass.const_expr(cfg.use_pdl and cfg.use_split_kv):
                 prims.barrier_cta_sync(2, thread_count=128)
                 prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
@@ -2469,8 +2441,6 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                     init_split_idx,
                     cfg=cfg,
                 )
-                if cutlass.const_expr(cfg.use_adaptive_wf):
-                    prims.barrier_cta_sync(1, thread_count=512)
         else:
             prims.barrier_cta_arrive(1, thread_count=512)
 
@@ -3488,6 +3458,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
         else:
             # ==================== WARP 15: 3RD SEP SCALE LOADER (+ CLC IF PERSISTENT) ====================
             if cutlass.const_expr(cfg.use_3warp_sep_loader):
+                # Mutually exclusive with cfg.use_persistent (see config.py).
                 raw_slot = Int32(0)
                 raw_empty_phase = Int32(1)
                 raw_base_addr = smem_base_addr + Int32(cfg.smem_raw_offset)
@@ -3709,25 +3680,6 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             prev_loc = next_loc
                             next_loc = lookahead_loc
 
-                            if cutlass.const_expr(cfg.use_persistent):
-                                if (n_tiles > Int32(2)) & (t == clc_trigger_t):
-                                    mbar_wait(
-                                        mbar_arr.subview(
-                                            MB_WORK_EMPTY + w_slot
-                                        ).data_ptr(),
-                                        w_empty_phase,
-                                    )
-                                    if prims.elect_sync():
-                                        prims.mbarrier_arrive_expect_tx(
-                                            clc_mbar_ptr, Int32(16)
-                                        )
-                                        cute.arch.issue_clc_query(
-                                            clc_mbar_cute_ptr,
-                                            clc_resp_ptr,
-                                            multicast=False,
-                                        )
-                                    clc_issued = cutlass.Boolean(True)
-
                         # TAIL: V_sf(n_tiles - 1)
                         mbar_wait(
                             mbar_arr.subview(MB_RAW_EMPTY + raw_slot).data_ptr(),
@@ -3880,8 +3832,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                         w_slot = w_slot ^ Int32(1)
                         if w_slot == Int32(0):
                             w_empty_phase = w_empty_phase ^ Int32(1)
-                    else:
-                        cur_valid = cutlass.Boolean(False)
+                    cur_valid = cutlass.Boolean(False)
             elif cutlass.const_expr(cfg.use_persistent):
                 w_slot = Int32(0)
                 w_empty_phase = Int32(1)  # producer empty starts at 1
@@ -4050,8 +4001,6 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                     init_split_idx,
                     cfg=cfg,
                 )
-                if cutlass.const_expr(cfg.use_adaptive_wf):
-                    prims.barrier_cta_sync(1, thread_count=512)
         else:
             prims.barrier_cta_arrive(1, thread_count=512)
 

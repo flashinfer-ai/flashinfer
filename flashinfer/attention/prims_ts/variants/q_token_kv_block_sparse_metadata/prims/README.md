@@ -8,6 +8,9 @@ dispatched from [`variants/decode/launch.py`](../../decode/launch.py) whenever
 
 ## Eligibility
 
+Summary of [`supports_nvfp4_prims`](config.py) (all constraints in that check
+must hold; otherwise dispatch falls back to the `TaskManager` decode kernel):
+
 - **Dtypes and geometry:** BF16 Q, NVFP4 (`float4_e2m1fn`) K/V (interleaved
   `rows` or separate `sep`), BF16 O, `head_dim = 256`, `kv_block_size = 4`,
   any `storage_page_size` that is a positive multiple of 4 (`16`, `32`, `64`,
@@ -15,7 +18,9 @@ dispatched from [`variants/decode/launch.py`](../../decode/launch.py) whenever
 - **Layouts:** compact `HND` (2-D TMA `gather4`) or compact `NHD` (3-D TMA
   payload with async `cp.async.cg` / `mbarrier.arrive.noinc` scale staging for `sep`).
 - **Queries:** packed variable-length `qo_indptr` for any `group_size` (`G >= 1`,
-  `B >= 1`), or fixed-shape `G = 1` (`fixed_query_len = 1`).
+  `B >= 1`), or fixed-shape `G = 1` (`fixed_query_len = 1`). Direct `G = 1`
+  dispatch (both packed and `fixed_query_len = 1`) requires
+  `count_current_block_in_topk = True`.
 - **Unsupported options fall back to the `TaskManager` decode kernel:** FP8 Q,
   BF16/FP8 K/V, non-256 head dims, `kv_block_size != 4`, non-compact exotic
   K/V strides, attention sinks, sliding-window causal masks, LSE output, and
@@ -38,10 +43,16 @@ four warp groups with zero local spills:
 
 ### Execution modes
 
-- **Cooperative Cluster-DSMEM split-KV (`split_kv_reduce.py`):** post-mainloop,
-  all 16 warps cooperatively reduce partials in dead `sXF` SMEM across
-  dynamic `cluster=(runtime_splits, 1, 1)` (`S = 2..8, 16`) from one compiled cubin
-  per tile regime, eliminating both per-`S` recompilation and standalone `reduction.py` launches.
+- **Split-KV reduction (`split_kv_reduce.py`):** all split-KV launches up to
+  `S <= 32` reduce in-kernel without `reduction.py`:
+  - **Cooperative Cluster-DSMEM:** post-mainloop, all 16 warps reduce partials
+    in dead `sXF` SMEM across dynamic `cluster=(runtime_splits, 1, 1)` for
+    `S = 2..8` (and `S = 16` for direct `G = 1` only) from one compiled cubin
+    per tile regime.
+  - **Ordinary 1-pass L2 reduction:** used for `S > 8` up to `32` (such as
+    `S = 9` direct `G = 1` or grouped splits up to `32` that do not qualify for
+    adaptive water-filling), where the final arriving CTA reduces partials across
+    all 16 warps without spin-waiting.
 - **Persistent CLC + Tail-64 2-Split (`nvfp4_tcgen05_kernel.py`, `launch.py`):**
   wave-aware tail splitting splits the final 64 longest-first routes into two
   halves with a lock-free WG0 L2 blend when `W >= 400` and `0 < W % 152 <= 88`.

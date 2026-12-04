@@ -334,13 +334,15 @@ __device__ __forceinline__ void WriteLongestFirstRouteOrder(
   // Hoist first-route seq_lens load BEFORE clearing bins & barrier so L2 fetch overlaps!
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  int cached_bin0 = (static_cast<int>(threadIdx.x) < routes) ? bin(static_cast<int>(threadIdx.x)) : -1;
+  int cached_bin0 =
+      (static_cast<int>(threadIdx.x) < routes) ? bin(static_cast<int>(threadIdx.x)) : -1;
   for (int b = threadIdx.x; b < kBins; b += blockDim.x) bins[b] = 0;
   if (keep_index_order) {
     for (int w = threadIdx.x; w < (routes + 31) / 32; w += blockDim.x) tail_mask[w] = 0;
   }
   __syncthreads();
-  // Single-pass histogram + in-bin rank assignment when routes <= blockDim.x (zero 2nd atomic pass!)
+  // Single-pass histogram + in-bin rank assignment when routes <= blockDim.x (zero 2nd atomic
+  // pass!)
   int local_rank0 = 0;
   if (routes <= static_cast<int>(blockDim.x)) {
     if (static_cast<int>(threadIdx.x) < routes) {
@@ -407,8 +409,7 @@ __device__ __forceinline__ void WriteLongestFirstRouteOrder(
       if (lane == leader) {
         base_slot = atomicAdd(bins + b, __popc(match));
       }
-      const int slot =
-          __shfl_sync(active, base_slot, leader) + __popc(match & ((1u << lane) - 1u));
+      const int slot = __shfl_sync(active, base_slot, leader) + __popc(match & ((1u << lane) - 1u));
       if (slot >= tail_start) {
         params.route_order[slot] = r;
         if (keep_index_order) atomicOr(tail_mask + (r >> 5), 1u << (r & 31));
@@ -739,6 +740,9 @@ __global__ __launch_bounds__(
     shared.route = {0, -1, 0, 0, -1, -1};
     shared.union_pages = 0;
   }
+  if (gridDim.x <= 64u) {
+    ReleasePdlDependents(params);
+  }
   // Launch dependent attention prologue early ONLY when idle SMs exist (gridDim.x <= 64)!
   if (gridDim.x <= 64u) {
     ReleasePdlDependents(params);
@@ -948,7 +952,8 @@ __host__ __device__ constexpr int QTokenKvBlockSparseMapStride(int words_per_thr
 
 template <int GroupSize, bool HasMembershipHi = (GroupSize > 8)>
 __host__ __device__ constexpr size_t QTokenKvBlockSparseBitmapFixedSmemBytes() {
-  return (sizeof(QTokenKvBlockSparseBitmapSharedStorage<GroupSize, HasMembershipHi>) + 15) / 16 * 16;
+  return (sizeof(QTokenKvBlockSparseBitmapSharedStorage<GroupSize, HasMembershipHi>) + 15) / 16 *
+         16;
 }
 
 // Entry-map prefix limit of a launch: fixed for G <= 8 (byte map), chosen by
@@ -1015,8 +1020,8 @@ __host__ __device__ constexpr size_t QTokenKvBlockSparseBitmapSmemBytes(int32_t 
   const size_t fixed_bytes =
       pack16_entry_only ? QTokenKvBlockSparseBitmapFixedSmemBytes<GroupSize, false>()
                         : QTokenKvBlockSparseBitmapFixedSmemBytes<GroupSize, (GroupSize > 8)>();
-  return fixed_bytes + (map_bytes + 15) / 16 * 16 +
-         (summary_bytes + 15) / 16 * 16 + (word_rank_bytes + 15) / 16 * 16;
+  return fixed_bytes + (map_bytes + 15) / 16 * 16 + (summary_bytes + 15) / 16 * 16 +
+         (word_rank_bytes + 15) / 16 * 16;
 }
 
 // Map-kernel footprint for a model prefix: with the word-rank array unless it
@@ -1097,8 +1102,7 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
   constexpr int kPlanes = (GroupSize + 7) / 8;
   static_assert(kBlockThreads * 32 * 128 <= (1 << 24),
                 "bit-map prefixes up to the shared-memory limit keep the block in 24 bits");
-  constexpr bool kPack16InCompact =
-      (GroupSize > 8 && GroupSize <= 16 && MapMode == kMapEntryOnly);
+  constexpr bool kPack16InCompact = (GroupSize > 8 && GroupSize <= 16 && MapMode == kMapEntryOnly);
   constexpr bool kHasMembershipHi = (GroupSize > 8 && !kPack16InCompact);
   static_assert(!kPack16InCompact || kQTokenKvBlockSparseWideEntryMapMaxBlocks <= 65536,
                 "16-bit logical block packing requires entry-map bound <= 65536");
@@ -1116,7 +1120,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
       "per-query lanes cover every candidate");
   const uint32_t warp_query = kWarpQuery ? threadIdx.x / kLanesPerQuery : 0u;
   const uint32_t lane_in_query = kWarpQuery ? threadIdx.x - warp_query * kLanesPerQuery : 0u;
-  constexpr int kVecItems = (kWarpQuery && ((kItemsPerThread - 1) % 4 == 0)) ? (kItemsPerThread - 1) : 0;
+  constexpr int kVecItems =
+      (kWarpQuery && ((kItemsPerThread - 1) % 4 == 0)) ? (kItemsPerThread - 1) : 0;
   auto candidate = [&](int item, uint32_t& query, uint32_t& query_item) {
     if constexpr (kWarpQuery) {
       query = warp_query;
@@ -1166,8 +1171,7 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
   // When model_block_bound <= 2 * block_topk (e.g. P=0 prefill up to 4K tokens),
   // resolve the route FIRST so dense-causal routes (last_complete <= block_topk)
   // skip loading block_indices, clearing SMEM, scattering, and scanning completely!
-  const bool defer_prefetch =
-      PackedQuery && (params.model_block_bound <= params.block_topk * 2);
+  const bool defer_prefetch = PackedQuery && (params.model_block_bound <= params.block_topk * 2);
 
   if constexpr (kHasMembershipHi && MapMode != kMapEntryOnly) {
     if (!defer_prefetch) {
@@ -1200,8 +1204,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
       uint32_t query_item;
       candidate(item, query, query_item);
       const int64_t row = static_cast<int64_t>(group) * GroupSize + query;
-      if (query < static_cast<uint32_t>(GroupSize) &&
-          query_item < prefetch_col_bound && row < params.rows) {
+      if (query < static_cast<uint32_t>(GroupSize) && query_item < prefetch_col_bound &&
+          row < params.rows) {
         const int64_t position = fixed_query_len > 0
                                      ? group_first_position + query
                                      : QueryPosition(params, static_cast<int32_t>(row));
@@ -1226,15 +1230,15 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
         if constexpr (kVecItems > 0) {
           if (warp_query < query_count) {
             const int32_t row = first_row + static_cast<int32_t>(warp_query);
-            const int32_t* row_ptr =
-                params.block_indices +
-                static_cast<int64_t>(row) * params.block_indices_row_stride +
-                static_cast<int64_t>(head) * params.block_indices_head_stride;
+            const int32_t* row_ptr = params.block_indices +
+                                     static_cast<int64_t>(row) * params.block_indices_row_stride +
+                                     static_cast<int64_t>(head) * params.block_indices_head_stride;
             const bool can_vec4 = (params.block_indices_column_stride == 1) &&
                                   ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
 #pragma unroll
             for (int v = 0; v < kVecItems / 4; ++v) {
-              const uint32_t base_qi = (static_cast<uint32_t>(v) * kLanesPerQuery + lane_in_query) << 2;
+              const uint32_t base_qi = (static_cast<uint32_t>(v) * kLanesPerQuery + lane_in_query)
+                                       << 2;
               if (can_vec4 && (base_qi + 3u) < prefetch_col_bound) {
                 const int4 vals = *reinterpret_cast<const int4*>(row_ptr + base_qi);
                 prefetched_blocks[v * 4 + 0] = vals.x;
@@ -1252,7 +1256,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
                 }
               }
             }
-            const uint32_t tail_qi = static_cast<uint32_t>(kVecItems * kLanesPerQuery) + lane_in_query;
+            const uint32_t tail_qi =
+                static_cast<uint32_t>(kVecItems * kLanesPerQuery) + lane_in_query;
             if (tail_qi < prefetch_col_bound) {
               prefetched_blocks[kVecItems] =
                   row_ptr[static_cast<int64_t>(tail_qi) * params.block_indices_column_stride];
@@ -1267,10 +1272,11 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
             if (query < query_count && query_item < prefetch_col_bound) {
               const int32_t row = first_row + static_cast<int32_t>(query);
               prefetched_blocks[item] =
-                  params.block_indices[static_cast<int64_t>(row) * params.block_indices_row_stride +
-                                       static_cast<int64_t>(head) * params.block_indices_head_stride +
-                                       static_cast<int64_t>(query_item) *
-                                           params.block_indices_column_stride];
+                  params
+                      .block_indices[static_cast<int64_t>(row) * params.block_indices_row_stride +
+                                     static_cast<int64_t>(head) * params.block_indices_head_stride +
+                                     static_cast<int64_t>(query_item) *
+                                         params.block_indices_column_stride];
             }
           }
         }
@@ -1301,10 +1307,9 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
   // with exact analytical membership bitmasks — skip ALL bitmap scatter/scan!
   const int64_t last_complete_blocks =
       shared.route.valid ? SelectedBlockBound(params, shared.route.last_position + 1) : 0;
-  const bool is_dense_causal =
-      shared.route.valid && active_logical_capacity > 0u &&
-      last_complete_blocks <= params.block_topk &&
-      static_cast<int64_t>(active_logical_capacity) == causal_block_bound;
+  const bool is_dense_causal = shared.route.valid && active_logical_capacity > 0u &&
+                               last_complete_blocks <= params.block_topk &&
+                               static_cast<int64_t>(active_logical_capacity) == causal_block_bound;
 
   int union_pages = 0;
   if (is_dense_causal) {
@@ -1424,9 +1429,10 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
           uint32_t query_item;
           candidate(item, _q_unused, query_item);
           const int32_t selected = prefetched_blocks[item];
-          int32_t block = query_item < selected_count && static_cast<uint32_t>(selected) < block_bound
-                              ? selected
-                              : -1;
+          int32_t block =
+              query_item < selected_count && static_cast<uint32_t>(selected) < block_bound
+                  ? selected
+                  : -1;
           if (query_item == topk) {
             block = tail_block;
           }
@@ -1436,8 +1442,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
           if (block >= 0) {
             const uint32_t b = static_cast<uint32_t>(block);
             if constexpr (kByteMap) {
-              atomicOr(&block_map[b >> kEntryShift],
-                       (uint32_t{1} << warp_query) << ((b & kEntryMask) * kEntryBits));
+              atomicOr(&block_map[b >> kEntryShift], (uint32_t{1} << warp_query)
+                                                         << ((b & kEntryMask) * kEntryBits));
             } else {
               atomicOr(&block_map[b >> 5], uint32_t{1} << (b & 31u));
             }
@@ -1491,8 +1497,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
           const uint32_t block = static_cast<uint32_t>(logical_block);
           prefetched_blocks[item] = static_cast<int32_t>(block);
           if (use_entry_map) {
-            atomicOr(&block_map[block >> kEntryShift],
-                     (uint32_t{1} << query) << ((block & kEntryMask) * kEntryBits));
+            atomicOr(&block_map[block >> kEntryShift], (uint32_t{1} << query)
+                                                           << ((block & kEntryMask) * kEntryBits));
           } else {
             atomicOr(&block_map[block >> 5], uint32_t{1} << (block & 31u));
           }
@@ -1632,7 +1638,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
                 marks &= (uint32_t{1} << (offset & 31)) - 1u;
               }
               while (marks != 0u) {
-                rank += __popc(block_map[owner_storage + k * 32 + __ffs(static_cast<int>(marks)) - 1]);
+                rank +=
+                    __popc(block_map[owner_storage + k * 32 + __ffs(static_cast<int>(marks)) - 1]);
                 marks &= marks - 1u;
               }
             }
@@ -1671,7 +1678,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
     }
   }
 
-  // Direct inline QueryMajor emission: skip SMEM round-trip & StoreQueryMajorMemberships completely!
+  // Direct inline QueryMajor emission: skip SMEM round-trip & StoreQueryMajorMemberships
+  // completely!
   uint32_t* query_words =
       reinterpret_cast<uint32_t*>(params.q_token_kv_block_sparse_page_memberships) +
       static_cast<int64_t>(blockIdx.x) * params.membership_words;
@@ -1686,9 +1694,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
   const bool subpages_pow2 = (subpages_d & (subpages_d - 1u)) == 0u;
   const int subpages_shift = __ffs(static_cast<int>(subpages_d)) - 1;
   const uint32_t subpages_mask = subpages_d - 1u;
-  const int32_t* bt_row =
-      params.block_table +
-      static_cast<int64_t>(shared.route.request) * params.block_table_request_stride;
+  const int32_t* bt_row = params.block_table + static_cast<int64_t>(shared.route.request) *
+                                                   params.block_table_request_stride;
   const bool bt_unit_stride = (params.block_table_page_stride == 1);
   const int64_t route_last_pos = shared.route.last_position;
   const int64_t route_first_pos = shared.route.first_position;
@@ -1729,9 +1736,9 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
         if (first_token <= route_last_pos &&
             storage_page < static_cast<uint32_t>(params.page_table_width)) {
           physical_pages[j] =
-              bt_unit_stride ? bt_row[storage_page]
-                             : bt_row[static_cast<int64_t>(storage_page) *
-                                      params.block_table_page_stride];
+              bt_unit_stride
+                  ? bt_row[storage_page]
+                  : bt_row[static_cast<int64_t>(storage_page) * params.block_table_page_stride];
         }
         const int64_t first_visible_query = first_token - route_first_pos;
         if (first_visible_query > 0) {
@@ -1755,7 +1762,8 @@ __global__ void __launch_bounds__(QTokenKvBlockSparseBitmapThreads<GroupSize>(),
         // Warp-uniform tile check: all 32 lanes hold consecutive ranks [tile*32 .. tile*32+31]!
         const int tile = (rank_base + j * kBlockThreads + static_cast<int>(threadIdx.x)) >> 5;
         if ((tile << 5) < union_fragments) {
-          const uint32_t member = (rank < union_fragments && mapped) ? (memberships[j] & 0xFFu) : 0u;
+          const uint32_t member =
+              (rank < union_fragments && mapped) ? (memberships[j] & 0xFFu) : 0u;
           uint32_t own_word = 0u;
 #pragma unroll
           for (int q = 0; q < GroupSize; ++q) {

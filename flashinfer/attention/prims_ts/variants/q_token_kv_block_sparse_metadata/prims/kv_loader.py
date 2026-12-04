@@ -21,7 +21,12 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
 from .config import Nvfp4PrimsConfig
-from .ptx_intrinsics import cp_async_cg_16, cp_async_mbarrier_arrive, gather4_lane
+from .ptx_intrinsics import (
+    cp_async_cg_16,
+    cp_async_cg_16_zero,
+    cp_async_mbarrier_arrive,
+    gather4_lane,
+)
 
 
 @cute.jit
@@ -74,8 +79,8 @@ def decode_tail_split_idx(
         rpos = logical_id
         hk = Int32(0)
     else:
-        rpos = logical_id >> Int32(1)
-        hk = logical_id & Int32(1)
+        rpos = logical_id // Int32(cfg.num_kv_heads)
+        hk = logical_id - rpos * Int32(cfg.num_kv_heads)
     if cutlass.const_expr(cfg.use_route_order):
         route = Int32(g_seqlens_kv[num_routes + rpos])
     else:
@@ -345,14 +350,17 @@ def issue_raw_kv_half(
                 + (f_tok_base << Int32(4))
             )
             sf_valid = loc_l >= Int32(0)
-            sf_sz = cutlass.select_(sf_valid, Int32(16), Int32(0))
             sf_step = Int64(cfg.num_kv_heads * 16)
             sf_tok0 = cutlass.select_(sf_valid, loc_l + f_tok_base, Int32(0))
             sf_a0 = sf_ptr.toint() + (
                 Int64(sf_tok0) * Int64(cfg.num_kv_heads) + Int64(h_k_idx)
             ) * Int64(16)
-            cp_async_cg_16(sf_dst0, sf_a0, sf_sz)
-            cp_async_cg_16(sf_dst0 + Int32(16), sf_a0 + sf_step, sf_sz)
+            if sf_valid:
+                cp_async_cg_16(sf_dst0, sf_a0)
+                cp_async_cg_16(sf_dst0 + Int32(16), sf_a0 + sf_step)
+            else:
+                cp_async_cg_16_zero(sf_dst0, sf_a0)
+                cp_async_cg_16_zero(sf_dst0 + Int32(16), sf_a0)
             cp_async_mbarrier_arrive(sf_mbar_addr)
     elif cutlass.const_expr(cfg.interleaved_kv):
         r1 = cute.arch.shuffle_sync(loc, (lane + Int32(1)) & Int32(31))

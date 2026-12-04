@@ -67,27 +67,10 @@ def fused_split_kv_reduce_16w(
     base_slot_lse64 = partial_stats_ptr.toint() + (
         slot_base + Int64(lane)
     ) * split_row_stride * Int64(4)
-    # Cooperative multi-CTA row striping for Adaptive WF-152:
-    # Each of the active_splits CTAs reduces only ~tile_q/active_splits rows (1-2 passes instead of 4-8!)
-    n_passes = (
-        1
-        if cfg.is_direct_q1
-        else (
-            4
-            if (cfg.use_adaptive_wf and cfg.tile_q == 128)
-            else (
-                2 if (cfg.use_adaptive_wf and cfg.tile_q == 64) else (cfg.tile_q // 16)
-            )
-        )
-    )
+    n_passes = 1 if cfg.is_direct_q1 else (cfg.tile_q // 16)
 
     for pass_i in cutlass.range_constexpr(n_passes):
-        if cutlass.const_expr(cfg.use_adaptive_wf):
-            r_idx = (Int32(pass_i) * active_splits + split_idx_in) * Int32(
-                16
-            ) + warp_idx
-        else:
-            r_idx = Int32(pass_i * 16) + warp_idx
+        r_idx = Int32(pass_i * 16) + warp_idx
         if r_idx < total_valid_rows:
             # Pass 1: parallel LSE load across lanes 0..active_splits-1 (1 L2 trip!)
             lse_lane = Float32(-Float32.inf)

@@ -354,6 +354,7 @@ def supports_nvfp4_prims(
         and compile_spec.out_dtype_key == "bfloat16"
         and compile_spec.head_dim == 256
         and compile_spec.page_size == 4
+        and compile_spec.q_token_sparse_block_size == 4
         and cfg.effective_storage_tokens_per_page >= 4
         and cfg.effective_storage_tokens_per_page % 4 == 0
         and cfg.tile_size_q in (64, 128)
@@ -369,7 +370,9 @@ def supports_nvfp4_prims(
     ):
         return False
     if cfg.use_split_kv and (
-        not cfg.use_separate_reduction_kernel or cfg.use_persistent_scheduler
+        not cfg.use_separate_reduction_kernel
+        or cfg.use_persistent_scheduler
+        or cfg.splits_kv > 32
     ):
         return False
     dq1 = compile_spec.direct_q1_spec
