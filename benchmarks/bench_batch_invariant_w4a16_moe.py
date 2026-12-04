@@ -5,12 +5,16 @@ I 3072, top-16, SiTU 4 / 25).
 
 Each forward is captured in a CUDA graph and timed by ``bench_gpu_time(enable_cupti=True, use_cuda_graph=True,
 cold_l2_cache=True)``: the L2 is flushed before each replay, a replay's time is the CUPTI span from its first kernel's start
-to its last kernel's end, and the figure is the median over the replays. Every record is compiled before the capture.
+to its last kernel's end. Both backends are compiled and run once before any timing, then timed in ABBA blocks (bf16,
+w4a16, w4a16, bf16; ``--repeat`` replays each), so a clock or temperature drift during a shape lands on both backends; the
+figure is the median of a backend's replays over its two blocks. ``--raw`` writes every replay with its block position.
 
     python benchmarks/bench_batch_invariant_w4a16_moe.py --experts 112 56 --tokens 1 4 16 64 256 1024 2048 4096
 """
 
 import argparse
+import contextlib
+import json
 import statistics
 
 import torch
@@ -23,7 +27,10 @@ from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
 from flashinfer.testing import bench_gpu_time
 
 
-def bench(E, H, I, k, tokens, repeat):
+ABBA = ("bf16", "w4a16", "w4a16", "bf16")
+
+
+def bench(E, H, I, k, tokens, repeat, raw=None):
     g = torch.Generator().manual_seed(0)
     # random codes with scales around 2^0: every code and the scales' common range, no overflow
     w = MoEWeightsW4A16.from_quantized(
@@ -45,13 +52,13 @@ def bench(E, H, I, k, tokens, repeat):
         sc = torch.rand(T, k, generator=g).cuda()
         sc = (sc / sc.sum(-1, keepdim=True)).float()
         x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-        ms = {}
-        for name, op, weights in (
-            ("bf16", fused_moe, wb),
-            ("w4a16", fused_moe_w4a16, w),
-        ):
+        backends = {"bf16": (fused_moe, wb), "w4a16": (fused_moe_w4a16, w)}
+        for op, weights in backends.values():  # compile and warm both before any timing
             op(x, ids, sc, weights)
-            torch.cuda.synchronize()
+        torch.cuda.synchronize()
+        samples = {name: [] for name in backends}
+        for pos, name in enumerate(ABBA):
+            op, weights = backends[name]
             times = bench_gpu_time(
                 lambda op=op, weights=weights: op(x, ids, sc, weights),
                 enable_cupti=True,
@@ -60,7 +67,11 @@ def bench(E, H, I, k, tokens, repeat):
                 repeat_iters=repeat,
                 dry_run_iters=3,
             )
-            ms[name] = statistics.median(times)
+            samples[name] += times
+            if raw is not None:
+                rec = dict(experts=E, tokens=T, block=pos, backend=name, ms=times)
+                raw.write(json.dumps(rec) + "\n")
+        ms = {name: statistics.median(t) for name, t in samples.items()}
         print(
             f"{E:>7} {T:>6} {ms['bf16']:>12.4f} {ms['w4a16']:>12.4f} "
             f"{ms['bf16'] / ms['w4a16']:>8.3f}",
@@ -77,14 +88,20 @@ def main():
     p.add_argument("--hidden", type=int, default=3584)
     p.add_argument("--intermediate", type=int, default=3072)
     p.add_argument("--top-k", type=int, default=16)
-    p.add_argument("--repeat", type=int, default=30)
+    p.add_argument("--repeat", type=int, default=30, help="replays per ABBA block")
+    p.add_argument("--raw", help="write every replay's time (JSON lines) to this file")
     a = p.parse_args()
+    if not all(1 <= a.top_k <= E for E in a.experts):
+        p.error(
+            f"--top-k {a.top_k} must be in [1, E] for every --experts value {a.experts}"
+        )
     print(torch.cuda.get_device_name())
     print(
         f"{'experts':>7} {'tokens':>6} {'bf16 bi ms':>12} {'w4a16 bi ms':>12} {'speedup':>8}"
     )
-    for E in a.experts:
-        bench(E, a.hidden, a.intermediate, a.top_k, a.tokens, a.repeat)
+    with open(a.raw, "w") if a.raw else contextlib.nullcontext() as raw:
+        for E in a.experts:
+            bench(E, a.hidden, a.intermediate, a.top_k, a.tokens, a.repeat, raw)
 
 
 if __name__ == "__main__":

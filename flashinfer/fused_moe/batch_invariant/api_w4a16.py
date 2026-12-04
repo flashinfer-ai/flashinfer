@@ -48,6 +48,21 @@ __all__ = [
 
 # ----------------------------------------------------------------------------- weights
 
+#: The base-address alignment of the kernel's operands (rows, packed codes, scale words): compiled with
+#: ``assumed_align=16`` for their TMA descriptors.
+BASE_ALIGN = 16
+
+
+def _check_base(op: str, **operands: torch.Tensor) -> None:
+    """Refuse an operand whose first byte is not ``BASE_ALIGN``-aligned (a view at an offset into its storage passes the
+    shape and stride checks, and ``contiguous()`` returns it as is)."""
+    for name, t in operands.items():
+        if t.data_ptr() % BASE_ALIGN:
+            raise ValueError(
+                f"{op}: {name} must start at a {BASE_ALIGN}-byte-aligned address (a TMA operand of the kernel); its "
+                f"data_ptr() is {t.data_ptr() % BASE_ALIGN} bytes past one, pass a fresh tensor (e.g. .clone())"
+            )
+
 
 @dataclass
 class MoEWeightsW4A16:
@@ -87,7 +102,9 @@ class MoEWeightsW4A16:
     ) -> "MoEWeightsW4A16":
         """An MXFP4 checkpoint's experts, taken as given: ``w1 [E, N1, H / 2]`` uint8 (FlashInfer's canonical row order: up
         rows, then gate rows, for a gated chain), ``w1_scale [E, N1, H / 32]`` uint8 UE8M0 (row-major), ``w2 [E, H, I / 2]``,
-        ``w2_scale [E, H, I / 32]``. No arithmetic: the gate / up rows of both tensors are interleaved (a row permutation)."""
+        ``w2_scale [E, H, I / 32]``. No arithmetic: the gate / up rows of both tensors are interleaved (a row permutation).
+        The codes the result holds as given (``w2``, and ``w1`` unless a gated ``w1`` is interleaved here) must start at a
+        16-byte-aligned address (``ValueError`` otherwise); the scales are copied into the kernel's layout."""
         act = act if act is not None else ("silu" if gated else "relu2")
         if act not in (S.ACTS if gated else S.UNGATED_ACTS):
             raise ValueError(f"no {'gated' if gated else 'ungated'} chain {act!r}")
@@ -130,12 +147,16 @@ class MoEWeightsW4A16:
             raise ValueError(
                 f"H ({H}) and I ({I}) must be multiples of {K_ALIGN} (whole 128-element decode stages)"
             )
+        w2 = w2.contiguous()
+        _check_base("MoEWeightsW4A16.from_quantized", w2=w2)
         if gated and not interleaved:
             w1, w1_scale = interleave_fc1(w1), interleave_fc1(w1_scale)
+        w1 = w1.contiguous()
+        _check_base("MoEWeightsW4A16.from_quantized", w1=w1)
         return MoEWeightsW4A16(
-            w1.contiguous(),
+            w1,
             scales_ktile_major(w1_scale.contiguous()),
-            w2.contiguous(),
+            w2,
             scales_ktile_major(w2_scale.contiguous()),
             gated,
             act,
@@ -261,8 +282,8 @@ def _swapped_default(T: int, k: int, E: int) -> Knobs:
 
 def w4a16_record(config: Knobs) -> Knobs:
     """The W4A16 record the op runs for a given record (a placement): a W4A16 record as given; a bf16 swapped record keeps
-    its token tile and raster at the 128-row weight tile; a bf16 grouped record (tokens on the M side) takes the widest
-    default token tile within its M tile."""
+    its token tile and raster at the 128-row weight tile (so does a W4A16-shaped record with a ``k_block``: the stage is the
+    body's); a bf16 grouped record (tokens on the M side) takes the widest default token tile within its M tile."""
     from .blocks.swap_w4a16 import W4A16_DEFAULT_TILES, is_w4a16_record, w4a16_knobs
 
     if is_w4a16_record(config):
@@ -344,6 +365,7 @@ def grouped_gemm_w4a16(
             f"grouped_gemm_w4a16: sft must be the contiguous int32 k-tile-major scales [E, K / {K_ALIGN}, N] = "
             f"{(E, K // K_ALIGN, N)} (scales_ktile_major)"
         )
+    _check_base("grouped_gemm_w4a16", a=a, w4=w4, sft=sft)
     config = w4a16_record(config)
     if isinstance(chain, str):
         chain = GroupedChain.legacy(chain, _OUT[out_dtype])

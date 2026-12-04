@@ -72,12 +72,14 @@ def decode_mxfp4(w4: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
 def scales_ktile_major(sf: torch.Tensor) -> torch.Tensor:
     """The decoding swapped body's scale layout: ``sf [E, N, K / 32]`` uint8 -> ``[E, K / 128, N]`` int32, word ``(e, t,
     n)`` = row ``n``'s four scale bytes of the k-tile ``t`` (little-endian: byte ``j`` the block ``4 t + j``), so one TMA box
-    of 128 rows x one k-tile is 512 contiguous bytes. A copy of the scales (1/16 of the codes' bytes), no arithmetic."""
+    of 128 rows x one k-tile is 512 contiguous bytes. A copy of the scales (1/16 of the codes' bytes), no arithmetic: always
+    a fresh tensor, also at one k-tile (``K = 128``), where the permutation keeps ``sf``'s layout and ``contiguous()`` would
+    return ``sf`` itself, so the int32 view never meets an odd storage offset and the kernel's operand is allocator-aligned."""
     E, N, KS = sf.shape
     return (
         sf.view(E, N, KS // 4, 4)
         .permute(0, 2, 1, 3)
-        .contiguous()
+        .clone(memory_format=torch.contiguous_format)
         .view(torch.int32)
         .view(E, KS // 4, N)
     )

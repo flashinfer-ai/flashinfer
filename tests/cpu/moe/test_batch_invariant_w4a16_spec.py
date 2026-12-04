@@ -59,6 +59,50 @@ def test_scale_layout_is_a_copy():
     assert torch.equal(b[1, 2, 7], sf[1, 7, 8:12])
 
 
+def test_scale_layout_copies_an_odd_offset_view():
+    """At one k-tile (K = 128) the k-tile-major permutation keeps the layout, so a contiguous view at an odd storage
+    offset would reach the int32 view unchanged (and raise); the scales are copied instead, into a fresh aligned tensor."""
+    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import (
+        scales_ktile_major,
+        scales_row_major,
+    )
+
+    sf = (torch.arange(513) % 256).to(torch.uint8)[1:].view(1, 128, 4)
+    assert sf.is_contiguous() and sf.storage_offset() == 1
+    st = scales_ktile_major(sf)
+    assert st.storage_offset() == 0 and st.data_ptr() % 16 == 0
+    assert st.untyped_storage().data_ptr() != sf.untyped_storage().data_ptr()
+    assert torch.equal(scales_row_major(st), sf)
+
+
+def test_from_quantized_refuses_a_weight_at_an_unaligned_base():
+    """The codes ``from_quantized`` holds as given (``w2``, and ``w1`` unless a gated ``w1`` is interleaved there) are TMA
+    operands of the kernel and must start 16-byte aligned: a contiguous view one byte into its storage passes the shape
+    and stride checks and is refused. An interleaved ``w1`` and the scales are fresh copies, so their offsets do not
+    matter."""
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
+
+    def odd(t):  # the same bytes, one byte into a fresh storage
+        v = torch.empty(t.numel() + 1, dtype=t.dtype)[1:].view(t.shape)
+        return v.copy_(t)
+
+    E, H, I = 1, 128, 128
+    g = torch.Generator().manual_seed(0)
+    w1 = torch.randint(0, 256, (E, 2 * I, H // 2), generator=g, dtype=torch.uint8)
+    s1 = torch.randint(118, 130, (E, 2 * I, H // 32), generator=g, dtype=torch.uint8)
+    w2 = torch.randint(0, 256, (E, H, I // 2), generator=g, dtype=torch.uint8)
+    s2 = torch.randint(118, 130, (E, H, I // 32), generator=g, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="w2 must start at a 16-byte-aligned"):
+        MoEWeightsW4A16.from_quantized(w1, s1, odd(w2), s2)
+    with pytest.raises(ValueError, match="w1 must start at a 16-byte-aligned"):
+        MoEWeightsW4A16.from_quantized(odd(w1), s1, w2, s2, interleaved=True)
+    w = MoEWeightsW4A16.from_quantized(odd(w1), odd(s1), w2, odd(s2))
+    ref = MoEWeightsW4A16.from_quantized(w1, s1, w2, s2)
+    for name in ("w1i", "s1t", "w2", "s2t"):
+        assert getattr(w, name).data_ptr() % 16 == 0, name
+        assert torch.equal(getattr(w, name), getattr(ref, name)), name
+
+
 def test_receipt_names_the_bf16_class_and_the_decode():
     """``fingerprint("fused_moe_w4a16", ...)``: the bf16 classes' dimensions under their bounds plus the 128-element decode
     stage of H and I; distinct from the bf16 class's receipt (another input: the stored MXFP4 weights), no architecture
@@ -127,3 +171,27 @@ def test_record_space_is_the_shipped_token_tiles():
             w4a16_knobs(tn)
         with pytest.raises(ValueError, match="token tiles"):
             w4a16_record(k)
+
+
+def test_a_k_block_is_not_part_of_a_w4a16_record():
+    """The W4A16 stage is the body's (the ``k256`` flag the kernel name carries), so a W4A16-shaped record with a
+    ``k_block`` is not a W4A16 record: the op runs it as the record without one (a placement), and the compiled-kernel
+    lookup refuses it before the cache (whose kernel name omits ``k_block``)."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import w4a16_record
+    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
+        W4A16_TOKEN_TILES,
+        get_compiled_swapped_w4a16,
+        is_w4a16_record,
+        w4a16_knobs,
+    )
+
+    for tn in W4A16_TOKEN_TILES:
+        for raster in ("m", "n"):
+            rec = w4a16_knobs(tn, raster=raster)
+            kb = dataclasses.replace(rec, k_block=256)
+            assert is_w4a16_record(rec) and not is_w4a16_record(kb)
+            assert w4a16_record(kb) == rec
+            with pytest.raises(ValueError, match="not a W4A16 record"):
+                get_compiled_swapped_w4a16(kb, "plain")

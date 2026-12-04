@@ -111,6 +111,33 @@ def test_from_quantized_takes_the_checkpoint_bytes_as_given():
         MoEWeightsW4A16.from_quantized(w1, s1[:, :, :4], w2, s2)
     with pytest.raises(TypeError):
         MoEWeightsW4A16.from_quantized(w1.view(torch.int8), s1, w2, s2)
+    w2_odd = torch.empty(w2.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
+    with pytest.raises(ValueError, match="w2 must start at a 16-byte-aligned"):
+        MoEWeightsW4A16.from_quantized(w1, s1, w2_odd.view(w2.shape).copy_(w2), s2)
+
+
+def test_scales_at_an_odd_offset_give_the_bf16_bits():
+    """I = 128 is one k-tile of GEMM2, where the k-tile-major permutation keeps the layout: FC2 scales at an odd storage
+    offset are copied into the kernel's layout (never reinterpreted in place), and the op is the bf16 op bit for bit."""
+    from flashinfer.fused_moe.batch_invariant.api import fused_moe
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
+        MoEWeightsW4A16,
+        fused_moe_w4a16,
+    )
+
+    g = torch.Generator().manual_seed(3)
+    E, H, I, k, T = 4, 256, 128, 2, 24
+    w1, s1 = _mx(E, 2 * I, H, g)
+    w2, s2 = _mx(E, H, I, g)
+    s2_odd = torch.empty(s2.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
+    s2_odd = s2_odd.view(s2.shape).copy_(s2)
+    assert s2_odd.is_contiguous() and s2_odd.storage_offset() == 1
+    w = MoEWeightsW4A16.from_quantized(w1, s1, w2, s2_odd)
+    assert w.s2t.data_ptr() % 16 == 0 and torch.equal(w.s2, s2)
+    ids, sc = _routing(T, k, E, g)
+    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
+    got = fused_moe_w4a16(x, ids, sc, w)
+    assert torch.equal(bits(got), bits(fused_moe(x, ids, sc, w.dequantize())))
 
 
 def test_prepare_is_the_mxfp4_quant_class_then_from_quantized():
@@ -911,6 +938,7 @@ def test_unsupported_shapes_and_flags_are_refused():
     from flashinfer.fused_moe.api import QuantFormat
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
     from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import w4a16_knobs
+    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import scales_ktile_major
     from flashinfer.gemm.batch_invariant.generator import Knobs
 
     errs = NoEligibleBackend
@@ -945,3 +973,13 @@ def test_unsupported_shapes_and_flags_are_refused():
         grouped_gemm_w4a16(a, w4, sf[:, :, :4].contiguous(), cnt, w4a16_knobs(8))
     with pytest.raises(TypeError):
         grouped_gemm_w4a16(a, w4.view(torch.int8), sf, cnt, w4a16_knobs(8))
+    # operands one byte (codes) / one word (scale words) past a 16-byte boundary: refused before the kernel
+    w4_odd = torch.empty(w4.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
+    with pytest.raises(ValueError, match="w4 must start at a 16-byte-aligned"):
+        grouped_gemm_w4a16(a, w4_odd.view(w4.shape).copy_(w4), sf, cnt, w4a16_knobs(8))
+    sft = scales_ktile_major(sf)
+    sft_odd = torch.empty(sft.numel() + 1, dtype=torch.int32, device="cuda")[1:]
+    with pytest.raises(ValueError, match="sft must start at a 16-byte-aligned"):
+        grouped_gemm_w4a16(
+            a, w4, None, cnt, w4a16_knobs(8), sft=sft_odd.view(sft.shape).copy_(sft)
+        )

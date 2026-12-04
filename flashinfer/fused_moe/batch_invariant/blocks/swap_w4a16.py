@@ -132,7 +132,8 @@ def w4a16_knobs(token_tile: int, raster: str = "m") -> Knobs:
 
 def is_w4a16_record(knobs: Knobs) -> bool:
     """A record the W4A16 swapped body takes: the bf16 swapped record's form at the 128-row weight tile and one of
-    ``W4A16_TOKEN_TILES``."""
+    ``W4A16_TOKEN_TILES``, at the format's default stage (``k_block`` 0: the k-step is the ``k256`` flag, which the kernel
+    name carries, so a ``k_block`` would compile differently under the same name)."""
     return (
         knobs.swap_ab
         and knobs.tile_m == W4A16_WEIGHT_TILE
@@ -144,6 +145,7 @@ def is_w4a16_record(knobs: Knobs) -> bool:
         and not knobs.cta_chunks
         and not knobs.gather_a
         and knobs.use_tma_store
+        and knobs.k_block == 0
     )
 
 
