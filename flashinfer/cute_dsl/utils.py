@@ -198,25 +198,26 @@ def current_cuda_stream():
     """
     global _current_cuda_stream_disabled
     fn = _current_cuda_stream_disabled
-    if fn is None:
-        import cuda.bindings.driver as cuda
+    if fn is not None:
+        return fn()
 
-        cu_stream_cls = cuda.CUstream
-        _ensure_user_env()
-        get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
-        get_device = getattr(torch._C, "_cuda_getDevice", None)
+    from cuda.bindings.driver import CUstream
 
-        if get_raw_stream is not None and get_device is not None:
+    _ensure_user_env()
+    get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    get_device = getattr(torch._C, "_cuda_getDevice", None)
 
-            def _impl():
-                return cu_stream_cls(get_raw_stream(get_device()))
-        else:
+    if get_raw_stream is not None and get_device is not None:
 
-            def _impl():
-                return cu_stream_cls(torch.cuda.current_stream().cuda_stream)
+        def _impl():
+            return CUstream(get_raw_stream(get_device()))
+    else:
 
-        fn = torch._dynamo.disable(_impl)
-        _current_cuda_stream_disabled = fn
+        def _impl():
+            return CUstream(torch.cuda.current_stream().cuda_stream)
+
+    fn = torch._dynamo.disable(_impl)
+    _current_cuda_stream_disabled = fn
     return fn()
 
 
