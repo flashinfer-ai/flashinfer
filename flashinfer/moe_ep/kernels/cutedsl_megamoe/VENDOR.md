@@ -91,6 +91,10 @@ the GenPhase patch path. In
 the patch adds `sf_pusher_cta_count` to the positive-value checks in
 `GenphaseTokenComm` and removes an obsolete profiling-note reference.
 
+Then apply the FlashInfer EPLB staging patch from the source export records.
+The `pre_unification/comm/inputs_process.py` launcher and its NVFP4 and MXFP8
+kernels accept a replica-table tuple for the routing repacker.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel
@@ -121,12 +125,29 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
+The reference-op helper kernels in
+`pre_unification/moe_nvfp4_swapab/cute_ref_ops.py` launch on the caller's current
+CUDA stream, passed as a launch argument. Preserve this across future snapshot
+refreshes.
+
 Hopper retains FlashInfer's hybrid FP4 path, grouped and deduplicated return,
 batched and rotated pulls, segmented readiness and SM90 reduction routines.
-Its FP8 FC2 activation scale block is configurable: provider classes default
-to 128 channels and the FlashInfer adapter explicitly requests its existing
-64-channel contract. Input and weight scale blocks remain 128. The scale choice
-also selects the matching reference and heuristic table.
+Its FC2 activation (h) scale block is configurable, 64 or 128 channels. FP8
+blockwise uses 128, which the FlashInfer FP8 adapter requests explicitly. The
+hybrid FP4 kernels default to 64; the FlashInfer NVFP4 / MXFP4 / INT4 adapters
+choose per shape (`fc2_act_scale_k`: 128 for 384 experts / top-6, else 64).
+Input and weight scale blocks remain 128. The scale choice also selects the
+matching reference and heuristic table.
+
+The hybrid FP4 stage-release fences in
+`pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py` are an
+in-tree change made after the export (manifest hash updated); preserve them
+across future snapshot refreshes.
+
+The hybrid FP4 FC2 row-store changes in
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8}.py`
+are further in-tree changes made after the export (manifest hashes updated);
+preserve them across future snapshot refreshes.
 
 ## FlashInfer selectors
 
@@ -162,3 +183,33 @@ Tuning controls and measurements remain specific to each adapter:
 Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
+
+## Clamped squared ReLU
+
+`activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
+tanh and nongated FC1 weights. It supports MXFP8 E4M3 GenPhase with BF16 combine,
+one epilogue warpgroup, an intermediate width divisible by 128, and
+`die_aware="off"`. Shared experts, dedup, and batch invariance are not supported
+for this activation.
+
+Canonical FC1 weights have shape `[E, I, H]`, without gate/up interleaving;
+FC2 remains `[E, H, I]`. Prequantized weights retain their payload bytes.
+Low-level preprocessing helpers require `gated=False`.
+
+On a vendor refresh, after release preparation, reapply the Rubin activation
+changes from [FlashInfer #9729](https://github.com/flashinfer-ai/flashinfer/pull/9729)
+to `sources/kernel_src/rubin/inference/mega/`:
+
+- `block_scaled_swap_ab_fc12_epilogue.py`: preserve the nongated FC1 layout,
+  hardware-tanh activation, and E4M3 in-thread quantization guard.
+- `block_scaled_swap_ab_fc12_mainloop_gen_specialized.py`: preserve the
+  activation-dependent FC1 staging and shared-memory budget.
+- `block_scaled_swap_ab_mega_moe_kernel.py`: retain the unsupported-activation
+  guard for the standard variant.
+- `block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py`: preserve activation
+  validation, nongated intermediate geometry, and distinct compiled identity.
+
+Update these files' SHA-256 entries in `export_manifest.json` after reapplying
+the changes; it records the final vendored bytes. Run
+`tests/moe_ep/test_provider_package.py` and the affected SM107 activation and
+EP4 graph-replay tests before accepting the refresh.
