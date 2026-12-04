@@ -58,7 +58,9 @@ O_NV = O_KQ + 2 * CH * 4
 O_MISC = O_NV + D * 4
 SMEM_BYTES = 56640
 # the span form keeps the VKS, NV, X and M tiles next to the state and K tiles
-SPAN_SMEM_BYTES = SMEM_BYTES + 2 * CH * SD * 2 + CH * XS * 2 + CH * SC * 2
+SPAN_TILES_BYTES = SMEM_BYTES + 2 * CH * SD * 2 + CH * XS * 2 + CH * SC * 2
+# and one staged token: the k, q and v rows and the two gates of the row after the one being computed
+SPAN_SMEM_BYTES = SPAN_TILES_BYTES + 3 * D * 2 + 16
 #: count cell values: bit 8 asks for a refresh of the bf16 state copy, negative marks unbuilt rows
 STALE = 256
 PENDING = -1
@@ -131,6 +133,24 @@ def _at_addr(tile, v16, lane):
         + ((lane & 7) + 8 * (lane >> 4)) * (SD * 2)
         + (v16 + 8 * ((lane >> 3) & 1)) * 2
     )
+
+
+def _stage_token(stage, row, warp, lane, tid, addr):
+    """The inputs of token ``row`` to the CTA's staging rows by ``cp.async``: no register holds them, so nothing waits
+    for them before the next row reads them from shared memory. ``addr = (q, k, v, gl, gb, HQ, HV, h, kh)``."""
+    q_a, k_a, v_a, gl_a, gb_a, HQ, HV, h, kh = addr
+    col = Int64((lane & 15) * 16)
+    src = _sel(
+        warp == 2,
+        v_a + ((row * Int64(HV) + Int64(h)) * (D * 2) + col),
+        _sel(warp == 1, q_a, k_a) + ((row * Int64(HQ) + Int64(kh)) * (D * 2) + col),
+    )
+    slot = _sel(warp < 2, warp, Int32(2))
+    ptx.cp_async16_if(_i(warp < 3), stage + slot * (D * 2) + (lane & 15) * 16, src)
+    gate = (row * Int64(HV) + Int64(h)) * 4
+    ptx.cp_async4_if(_i(tid == 96), stage + 3 * D * 2, gl_a + gate)
+    ptx.cp_async4_if(_i(tid == 96), stage + 3 * D * 2 + 4, gb_a + gate)
+    ptx.cp_async_commit()
 
 
 def _pair(lo, hi):
@@ -246,6 +266,8 @@ def _step_kernel(
     KQs = sb + O_KQ
     nvs = sb + O_NV
     misc = sb + O_MISC
+    stage = sb + SPAN_TILES_BYTES
+    addr = (q_a, k_a, v_a, gl_a, gb_a, HQ, HV, h, kh)
     if cutlass.const_expr(SPAN):
         Vs = sb + SMEM_BYTES
         Ns = Vs + CH * SD * 2
@@ -295,6 +317,9 @@ def _step_kernel(
         # ---- loads, all issued before the first dependent use
         lj = Float32(0.0)
         bj = Float32(0.0)
+        if cutlass.const_expr(SPAN):
+            if it == 0:
+                _stage_token(stage, bt, warp, lane, tid, addr)
         if fresh != 0:
             if stale == 0:
                 for i in cutlass.range_constexpr(D * 16 // NTHR):
@@ -338,7 +363,15 @@ def _step_kernel(
             if tid < p:
                 lj = ptx.ldg_f32(Lpool + Int64(tid) * 4)
                 bj = ptx.ldg_f32(Bpool + Int64(tid) * 4)
-        if it == 0:
+        if cutlass.const_expr(SPAN):
+            # this row's inputs were staged a row ago (or just above, for the first row)
+            ptx.cp_async_wait_all()
+            raw = ptx.lds_v4(
+                stage + _sel(warp < 2, warp, Int32(2)) * (D * 2) + (lane & 15) * 16
+            )
+            graw = ptx.lds_f32(stage + 3 * D * 2)
+            braw = ptx.lds_f32(stage + 3 * D * 2 + 4)
+        else:
             if warp < 3:
                 ta = _sel(
                     warp == 2,
@@ -354,27 +387,9 @@ def _step_kernel(
             if tid == 96:
                 graw_n = ptx.ldg_f32(gl_a + (bt * Int64(HV) + Int64(h)) * 4)
                 braw_n = ptx.ldg_f32(gb_a + (bt * Int64(HV) + Int64(h)) * 4)
-        raw = (rn0, rn1, rn2, rn3)
-        graw = graw_n
-        braw = braw_n
-        if cutlass.const_expr(SPAN):
-            if it + 1 < ntok:
-                bn = bt + 1
-                if warp < 3:
-                    ta = _sel(
-                        warp == 2,
-                        v_a + ((bn * Int64(HV) + Int64(h)) * (D * 2) + tcol),
-                        _sel(warp == 0, k_a, q_a)
-                        + ((bn * Int64(HQ) + Int64(kh)) * (D * 2) + tcol),
-                    )
-                    r_ = ptx.ldg_v4(ta)
-                    rn0 = r_[0]
-                    rn1 = r_[1]
-                    rn2 = r_[2]
-                    rn3 = r_[3]
-                if tid == 96:
-                    graw_n = ptx.ldg_f32(gl_a + (bn * Int64(HV) + Int64(h)) * 4)
-                    braw_n = ptx.ldg_f32(gb_a + (bn * Int64(HV) + Int64(h)) * 4)
+            raw = (rn0, rn1, rn2, rn3)
+            graw = graw_n
+            braw = braw_n
         if fresh != 0 and stale != 0:
             # the bf16 copy is rebuilt from the fp32 state, four loads issued per round
             for r in cutlass.range_constexpr(4):
@@ -420,6 +435,9 @@ def _step_kernel(
             ptx.stg_f32(Bpool + Int64(p) * 4, braw)
         ptx.cp_async_wait_all()
         cute.arch.sync_threads()
+        if cutlass.const_expr(SPAN):
+            if it + 1 < ntok:
+                _stage_token(stage, bt + 1, warp, lane, tid, addr)
 
         # ---- gate scan (warp 0), then GEMMs 1-4
         if warp == 0:

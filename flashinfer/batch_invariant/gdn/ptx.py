@@ -138,6 +138,25 @@ def cp_async16(s, g):
     _asm("cp.async.cg.shared.global [$0], [$1], 16;", "", "rl", [s, g])
 
 
+def cp_async16_if(flag, s, g):
+    """``cp_async16`` when ``flag`` (an ``Int32``) is nonzero, without a branch."""
+    _asm(
+        "{ .reg .pred _p; setp.ne.s32 _p, $2, 0; @_p cp.async.cg.shared.global [$0], [$1], 16; }",
+        "",
+        "rlr",
+        [s, g, flag],
+    )
+
+
+def cp_async4_if(flag, s, g):
+    _asm(
+        "{ .reg .pred _p; setp.ne.s32 _p, $2, 0; @_p cp.async.ca.shared.global [$0], [$1], 4; }",
+        "",
+        "rlr",
+        [s, g, flag],
+    )
+
+
 def cp_async_commit():
     _asm("cp.async.commit_group;", "", "", [])
 
