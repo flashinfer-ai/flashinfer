@@ -4290,9 +4290,23 @@ class BatchPrefillWithPagedKVCacheWrapper:
             whatever the batch, its neighbours, the configuration, the SM count, and whether it runs as prefill or decode) and
             requires ``backend="auto"``. The mask mode is a class dimension: ``causal=True`` runs the causal class (bottom-right
             aligned, optional ``window_left``), ``causal=False`` the non-causal class (every token sees its request's whole key
-            range; no window). ``plan()`` defaults to ``causal=False``: a plan that omits ``causal`` runs the non-causal
-            class, and ``causal=True`` must be passed to select the causal class (``flashinfer.batch_invariant.fingerprint``
-            takes the same ``causal`` for these wrappers and has no default). ``custom_mask`` / ``packed_custom_mask`` on
+            range; no window). ``plan()`` defaults to ``causal=False``: a plan that omits ``causal`` runs the non-causal class, and
+            ``causal=True`` must be passed to select the causal class (``flashinfer.batch_invariant.fingerprint`` takes the same
+            ``causal`` for these wrappers and has no default). Both mask modes are available for every KV cache format below (the
+            non-causal class of a format has its own fingerprint). The KV cache is bf16 (the class ``attention.bf16``), fp8
+            (``kv_data_type`` ``torch.float8_e4m3fn`` / ``torch.float8_e5m2`` at ``plan()``: the classes ``attention.e4m3kv`` /
+            ``attention.e5m2kv``, with the per-tensor ``k_scale`` / ``v_scale`` of ``run()`` as the only scales; the fp8 values are
+            widened exactly, the key scale enters the softmax constant and the value scale multiplies once before the output
+            rounding) or packed NVFP4 (``kv_data_type=torch.uint8``: the class ``attention.nvfp4kv``, the ``kv_cache_sf`` e4m3 block
+            scales of ``run()`` plus the same per-tensor scales; each value times its block scale is an exact bf16 leaf; the K block
+            scales are linear and the V block scales are linear unless ``plan(v_sf_swizzled=True)`` states TRT-LLM's 4-token
+            interleaved layout -- the layout is not detectable, so a cache written for ``trtllm-gen`` must be planned with it). An
+            fp8 cache planned with ``use_token_head_sf=True`` runs the classes ``attention.e4m3kv_th`` / ``attention.e5m2kv_th``:
+            ``run(kv_cache_sf=(k_sf, v_sf))`` brings one ``float32`` scale per (token, KV head) (the cache's shape minus the head
+            dim; any strides); the fp8 values are widened exactly and each scale enters once per key: key ``j``'s score is
+            multiplied by ``k_sf_j`` before the softmax and its softmax weight by ``v_sf_j`` before the bf16 rounding that forms the
+            P operand of the PV product (the normaliser sums the unscaled weights).
+            ``custom_mask`` / ``packed_custom_mask`` on
             :meth:`plan` run the explicit-key-set class (a token's bits depend on its own mask row alone) with the regular
             semantics: the mask replaces the position-derived keys (``causal`` is not read with one, here or by
             ``fingerprint(..., custom_mask=True)``), ``window_left`` is ANDed in, a row without a visible key outputs zeros
@@ -4306,13 +4320,24 @@ class BatchPrefillWithPagedKVCacheWrapper:
             64-byte-aligned address, in the class's layout: ``16 * ceil(kv_len / 128)`` bytes per query row, each
             request's rows rounded up to a multiple of 64 bytes; ``mask_indptr_buf`` is not written), nothing is read
             back, and a replay has the bits of an eager masked call (the tree-verify step of speculative decoding;
-            ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS``). Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
-            with ``causal=False`` and no mask, logits soft cap, RoPE, non-unit scales) raise
-            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. ``return_lse=True`` returns
-            the class's LSE member (fp32; the output bits are the same with and without it). ``run(..., sinks=)`` with an
-            fp32 ``[num_qo_heads]`` tensor runs the class's sink member (one virtual key per head in the softmax
+            ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS``).
+            A custom mask is a bf16-KV class: with an fp8 or NVFP4 cache (with or without ``use_token_head_sf``) a
+            plan with a mask raises, eagerly and under ``use_cuda_graph=True``.
+            Inputs outside the classes (q / o dtypes other
+            than bf16, non-unit scales of an unscaled operand, head dims other than 64 / 128 / 256, a window with ``causal=False`` and no mask,
+            logits soft cap, RoPE) raise
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. Unit scales: ``q_scale`` (and
+            the output scale) of ``None`` or exactly ``1.0`` is the unscaled bf16 operand of every class and is accepted, as are
+            ``k_scale`` / ``v_scale`` of ``None`` or ``1.0`` with a bf16 KV cache or a ``use_token_head_sf`` plan; any other value
+            raises. A scale is a number or a one-element floating-point tensor; a device tensor is read back once per tensor version
+            (not per call) and must have been passed to a call before a CUDA-graph capture of ``run()``.
+            ``return_lse=True`` returns the class's LSE member (fp32; the output bits are the same with and without it).
+            ``run(..., sinks=)`` with an fp32 ``[num_qo_heads]`` tensor runs the class's sink member (one virtual key per head in the softmax
             denominator, merged once after the row's last chunk; the LSE includes it). Both members exist in both mask
-            modes, with their own receipts per mode. CUDA graphs: capture
+            modes and for every KV cache format, with their own receipts per mode and format: the LSE of a low-bit class is
+            that of its scaled scores (the key scale is part of the softmax constant, or of each key's score with
+            ``use_token_head_sf``) and no value scale enters it; the sink has no value, so the value scale multiplies the
+            output alone. CUDA graphs: capture
             ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture --
             unless the wrapper is built with ``use_cuda_graph=True``, which has the contract of the other backends: the
             ``qo_indptr_buf`` and ``paged_kv_*_buf`` tensors are given (int32, on the device), the number of requests is
@@ -4330,10 +4355,18 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
             Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
             nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` of ``None`` or exactly
-            ``1.0``, ``seq_lens`` / ``seq_lens_q`` / ``block_tables`` that restate the CSR metadata,
+            ``1.0`` (``k_scale`` / ``v_scale`` are operands of the per-tensor low-bit KV classes), ``seq_lens`` / ``seq_lens_q`` / ``block_tables`` that restate the CSR metadata,
             ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
             and ``disable_split_kv`` (either value: the plan is the default plan). None of them
             changes an output bit.
+
+            Low-bit KV caches under ``use_cuda_graph=True``: every class above runs under graphs with this contract and
+            the bits of an eager call of the class on the same batch. The KV cache dtype, ``use_token_head_sf`` and
+            ``v_sf_swizzled`` are frozen at the first plan. The ``kv_cache_sf`` scale tensors of the capture are read in
+            place by every replay. The per-tensor ``k_scale`` / ``v_scale`` are constants of the captured launch: they
+            are frozen at the first ``run()`` (a later ``run()`` with another value raises
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; a cache with other per-tensor scales
+            needs another wrapper), and a device-tensor scale must have been passed to a call before the capture.
 
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
@@ -4447,12 +4480,24 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._int_workspace_buffer = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (issue #6533)
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=self._int_workspace_buffer.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
         self._use_cuda_graph = use_cuda_graph
         if use_cuda_graph:
             if not torch.is_tensor(qo_indptr_buf):
@@ -4547,6 +4592,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
     def is_cuda_graph_enabled(self) -> bool:
         return self._use_cuda_graph
 
+    def __del__(self) -> None:
+        try:
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                for ev in self._pin_memory_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
+
     def reset_workspace_buffer(
         self, float_workspace_buffer: torch.Tensor, int_workspace_buffer: torch.Tensor
     ) -> None:
@@ -4579,12 +4633,25 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._cudnn_prepared = None
         self._cudnn_prepared_cache.clear()
         self._int_workspace_buffer = int_workspace_buffer
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        # Wait for in-flight copies from the old pinned buffers. A wrapper made
+        # without __init__ has no events yet.
+        for ev in getattr(self, "_pin_memory_copy_events", ()):
+            if not ev.query():
+                ev.synchronize()
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=self._int_workspace_buffer.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        # The events from __init__ stay valid: the device does not change here.
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
 
     def _determine_auto_backend(
         self,
@@ -4800,6 +4867,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 causal=causal,
                 masked=custom_mask is not None or packed_custom_mask is not None,
                 packed=packed_custom_mask is not None,
+                kv_data_type=kv_data_type,
             ), 0
         if self._backend == "cute-dsl-prims":
             qo_indptr_host = qo_indptr.to("cpu")
@@ -5109,6 +5177,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         uniform_q_len: Optional[int] = None,
         use_token_head_sf: bool = False,
         *,
+        v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
     ) -> None:
         r"""Plan batch prefill/append attention on Paged KV-Cache for given problem specification.
@@ -5290,6 +5359,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
             minus head_dim) is passed via ``kv_cache_sf`` at :meth:`run` time. When
             enabled, the query must be fp16/bf16 and the backend is forced to ``fa2``.
             Defaults to ``False``.
+        v_sf_swizzled : bool
+            Keyword-only, read under ``batch_invariant=True`` with a packed NVFP4 KV cache (``kv_data_type=torch.uint8``): the
+            layout of the V block scales that :meth:`run` receives in ``kv_cache_sf``. ``False`` (default): linear, what
+            :func:`flashinfer.page.nvfp4_quantize_append_paged_kv_cache` writes. ``True``: TRT-LLM's 4-token interleaved
+            layout (what the ``trtllm-gen`` backend reads, and what serving engines write for it); ``page_size`` must then be
+            a multiple of four. The K block scales are linear in both. The layout cannot be detected from the tensors, so
+            the caller must state it: scales read in the other layout give wrong outputs with no error. Without
+            ``batch_invariant=True`` the layout is fixed by the backend and ``True`` raises ``ValueError``.
         has_sinks : Optional[bool]
             Keyword-only, for ``batch_invariant=True``, where a run with attention sinks and
             a run without are different members of the class (different bits and receipts).
@@ -5312,12 +5389,24 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         The :meth:`plan` method cannot be used in Cuda Graph or in ``torch.compile``.
         """
+        if v_sf_swizzled and self._batch_invariant is None:
+            raise ValueError(
+                "v_sf_swizzled is an option of batch_invariant=True; the regular backends fix the layout of the NVFP4 V "
+                "block scales (fa2: linear, trtllm-gen: the 4-token interleaved layout)"
+            )
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
         _check_workspace_buffer_alignment(
             self._int_workspace_buffer, "int_workspace_buffer"
         )
+        if self._batch_invariant is not None:
+            # a dtype argument that names no torch dtype raises the mode's typed error
+            self._batch_invariant.check_dtype_args(
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
+                o_data_type=o_data_type,
+            )
         q_data_type = canonicalize_torch_dtype(q_data_type)
         if kv_data_type is None:
             kv_data_type = q_data_type
@@ -5484,6 +5573,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 rope_scale=rope_scale,
                 rope_theta=rope_theta,
                 has_sinks=has_sinks,
+                v_sf_swizzled=v_sf_swizzled,
             )
             self._qo_indptr_last = self._batch_invariant._total_q
             self._causal = causal
@@ -6168,10 +6258,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 kv_lens_arr_host = kv_lens_arr_host.to(
                     paged_kv_indptr.dtype
                 ).contiguous()
+            buf_idx = self._pin_buffer_idx % 2
+            ev = self._pin_memory_copy_events[buf_idx]
+            if not ev.query():
+                ev.synchronize()
+            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+            self._pin_memory_int_workspace_buffer = pin_buf
             args = [
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
-                self._pin_memory_int_workspace_buffer,
+                pin_buf,
                 qo_indptr_host,
                 paged_kv_indptr_host,
                 kv_lens_arr_host,
@@ -6213,6 +6309,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     # A later builder may fail and discard this staged pinned
                     # buffer while the planner's H2D copy is still in flight.
                     torch.cuda.current_stream(self.device).synchronize()
+            self._pin_memory_copy_events[buf_idx].record(
+                torch.cuda.current_stream(self.device)
+            )
+            self._pin_buffer_idx += 1
             if getattr(self, "_verify_fa2_capture", False) and (
                 accepted._cached_module is not self._cached_module
                 or list(accepted._plan_info) != list(self._plan_info)
@@ -7705,28 +7805,51 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             whatever the batch, its neighbours, the configuration, the SM count, and whether it runs as prefill or decode) and
             requires ``backend="auto"``. The mask mode is a class dimension: ``causal=True`` runs the causal class (bottom-right
             aligned, optional ``window_left``), ``causal=False`` the non-causal class (every token sees its request's whole key
-            range; no window). ``plan()`` defaults to ``causal=False``: a plan that omits ``causal`` runs the non-causal
-            class, and ``causal=True`` must be passed to select the causal class (``flashinfer.batch_invariant.fingerprint``
-            takes the same ``causal`` for these wrappers and has no default). ``custom_mask`` / ``packed_custom_mask`` on
+            range; no window). ``plan()`` defaults to ``causal=False``: a plan that omits ``causal`` runs the non-causal class, and
+            ``causal=True`` must be passed to select the causal class (``flashinfer.batch_invariant.fingerprint`` takes the same
+            ``causal`` for these wrappers and has no default). Both mask modes are available for every KV cache format below (the
+            non-causal class of a format has its own fingerprint). The KV cache is bf16 (the class ``attention.bf16``), fp8
+            (``kv_data_type`` ``torch.float8_e4m3fn`` / ``torch.float8_e5m2`` at ``plan()``: the classes ``attention.e4m3kv`` /
+            ``attention.e5m2kv``, with the per-tensor ``k_scale`` / ``v_scale`` of ``run()`` as the only scales; the fp8 values are
+            widened exactly, the key scale enters the softmax constant and the value scale multiplies once before the output
+            rounding) or packed NVFP4 (``kv_data_type=torch.uint8``: the class ``attention.nvfp4kv``, the ``kv_cache_sf`` e4m3 block
+            scales of ``run()`` plus the same per-tensor scales; each value times its block scale is an exact bf16 leaf; the K and V
+            block scales of the ragged pool are linear -- TRT-LLM's 4-token interleaved V layout is a layout of the pages of a paged
+            cache, stated on the paged wrappers with ``plan(v_sf_swizzled=True)``). An fp8 cache planned with
+            ``use_token_head_sf=True`` runs the classes ``attention.e4m3kv_th`` / ``attention.e5m2kv_th``: ``run(kv_cache_sf=(k_sf,
+            v_sf))`` brings one ``float32`` scale per (token, KV head) (the cache's shape minus the head dim; any strides); the fp8
+            values are widened exactly and each scale enters once per key: key ``j``'s score is multiplied by ``k_sf_j`` before the
+            softmax and its softmax weight by ``v_sf_j`` before the bf16 rounding that forms the P operand of the PV product (the
+            normaliser sums the unscaled weights).
+            ``custom_mask`` / ``packed_custom_mask`` on
             :meth:`plan` run the explicit-key-set class (a token's bits depend on its own mask row alone) with the regular
             semantics: the mask replaces the position-derived keys (``causal`` is not read with one, here or by
             ``fingerprint(..., custom_mask=True)``), ``window_left`` is ANDed in, a row without a visible key outputs zeros
             (and an LSE of ``-inf``); ``packed_custom_mask`` is the ``segment_packbits(..., bitorder="little")`` layout
             (every request's bits from a byte boundary). A plan with a mask returns the LSE member like the others and
-            refuses sinks. Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
-            with ``causal=False`` and no mask, logits soft cap, RoPE, non-unit scales) raise
-            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. ``return_lse=True`` returns
-            the class's LSE member (fp32; the output bits are the same with and without it). Attention sinks set on the
-            wrapper (``_sinks``, an fp32 ``[num_qo_heads]`` tensor) run the class's sink member (one virtual key per head
-            in the softmax denominator, merged once after the row's last chunk; the LSE includes it). Both members exist
-            in both mask modes, with their own receipts per mode. CUDA graphs: capture
+            refuses sinks.
+            A custom mask is a bf16-KV class: with an fp8 or NVFP4 cache (with or without ``use_token_head_sf``) a
+            plan with a mask raises, eagerly and under ``use_cuda_graph=True``.
+            Inputs outside the classes (q / o dtypes other than bf16, non-unit scales of an
+            unscaled operand, head dims other than 64 / 128 / 256, a window with ``causal=False`` and no mask, logits soft cap, RoPE) raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. Unit
+            scales: ``q_scale`` (and the output scale) of ``None`` or exactly ``1.0`` is the unscaled bf16 operand of every class
+            and is accepted, as are ``k_scale`` / ``v_scale`` of ``None`` or ``1.0`` with a bf16 KV cache or a ``use_token_head_sf``
+            plan; any other value raises. A scale is a number or a one-element floating-point tensor; a device tensor is read back
+            once per tensor version (not per call) and must have been passed to a call before a CUDA-graph capture of ``run()``.
+            ``return_lse=True`` returns the class's LSE member (fp32; the output bits are the same with and without it).
+            Attention sinks set on the wrapper (``_sinks``, an fp32 ``[num_qo_heads]`` tensor) run the class's sink member (one virtual key per head in the softmax
+            denominator, merged once after the row's last chunk; the LSE includes it). Both members exist in both mask
+            modes and for every KV cache format, with their own receipts per mode and format: the LSE of a low-bit class is
+            that of its scaled scores (the key scale is part of the softmax constant, or of each key's score with
+            ``use_token_head_sf``) and no value scale enters it; the sink has no value, so the value scale multiplies the
+            output alone. CUDA graphs: capture
             ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture
             (``use_cuda_graph=True`` raises). ``plan()`` runs a host-side planner whose cost grows with the number of requests
             (of the order of 10 us per request).
 
             Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
             nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` / ``o_scale`` of ``None`` or exactly
-            ``1.0``, ``seq_lens`` / ``seq_lens_q`` that restate ``kv_indptr`` / ``qo_indptr``,
+            ``1.0`` (``k_scale`` / ``v_scale`` are operands of the per-tensor low-bit KV classes), ``seq_lens`` / ``seq_lens_q`` that restate ``kv_indptr`` / ``qo_indptr``,
             ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
             and ``disable_split_kv`` (either value: the plan is the default plan). None of them
             changes an output bit.
@@ -7831,12 +7954,24 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._int_workspace_buffer = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
-        )
+        # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (issue #6533)
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=torch.uint8,
+                pin_memory=True,
+                device="cpu",
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
         self._use_cuda_graph = use_cuda_graph
         # Set once an explicit-CUTLASS plan exists: `fmha_varlen_plan` allocates
         # fresh work-index buffers per call, so in CUDA-graph mode the first
@@ -7903,6 +8038,15 @@ class BatchPrefillWithRaggedKVCacheWrapper:
     def is_cuda_graph_enabled(self) -> bool:
         return self._use_cuda_graph
 
+    def __del__(self) -> None:
+        try:
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                for ev in self._pin_memory_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
+
     def reset_workspace_buffer(
         self, float_workspace_buffer: torch.Tensor, int_workspace_buffer
     ) -> None:
@@ -7924,12 +8068,25 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._cudnn_prepared = None
         self._cudnn_prepared_cache.clear()
         self._int_workspace_buffer = int_workspace_buffer
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        # Wait for in-flight copies from the old pinned buffers. A wrapper made
+        # without __init__ has no events yet.
+        for ev in getattr(self, "_pin_memory_copy_events", ()):
+            if not ev.query():
+                ev.synchronize()
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=self._int_workspace_buffer.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        # The events from __init__ stay valid: the device does not change here.
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
 
     @flashinfer_api
     def plan(
@@ -8167,6 +8324,13 @@ class BatchPrefillWithRaggedKVCacheWrapper:
 
         The :meth:`plan` method cannot be used in Cuda Graph or in ``torch.compile``.
         """
+        if self._batch_invariant is not None:
+            # a dtype argument that names no torch dtype raises the mode's typed error
+            self._batch_invariant.check_dtype_args(
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
+                o_data_type=o_data_type,
+            )
         q_data_type = canonicalize_torch_dtype(q_data_type)
         if kv_data_type is None:
             kv_data_type = q_data_type
@@ -9026,10 +9190,17 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             "cutile",
         ):
             assert self._cached_module is not None, "cached module is not initialized"
+            buf_idx = self._pin_buffer_idx % 2
+            ev = self._pin_memory_copy_events[buf_idx]
+            if not ev.query():
+                ev.synchronize()
+            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+            self._pin_memory_int_workspace_buffer = pin_buf
+
             args = [
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
-                self._pin_memory_int_workspace_buffer,
+                pin_buf,
                 qo_indptr_host,
                 kv_indptr_host,
                 kv_len_arr,
@@ -9068,6 +9239,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._plan_info = self._cached_module.plan(
                 *args,
             )
+            self._pin_memory_copy_events[buf_idx].record(
+                torch.cuda.current_stream(self.device)
+            )
+            self._pin_buffer_idx += 1
 
         _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
 
@@ -10413,6 +10588,9 @@ def trtllm_ragged_attention_deepseek(
         contains non-``None`` tensors.
     backend : str
         Attention backend to use. "trtllm-gen" (default) or "cute-dsl".
+        (The agent-generated specialized kernel is exposed through the
+        generic :func:`ragged_attention_deepseek` front, not through this
+        vendor-named entry.)
     q_seq_lens_cpu : Optional[torch.Tensor]
         Optional trusted CPU mirror of the per-row query lengths. When provided
         together with ``kv_seq_lens_cpu``, the Python wrapper can detect empty
@@ -10961,6 +11139,159 @@ def trtllm_ragged_attention_deepseek(
         return out, lse
     else:
         return out
+
+
+# Backends of the generalized ragged DeepSeek-attention front. Every name
+# is a real implementation ("trtllm" = the trtllm-gen cubin path behind
+# trtllm_ragged_attention_deepseek, "cute-dsl" = its CuTe-DSL path,
+# "specialized" = the agent-generated SM103 CUDA kernel, linked directly);
+# "auto" only SELECTS among the named backends and carries no behavior of
+# its own.
+RAGGED_DEEPSEEK_BACKENDS = ("auto", "specialized", "trtllm", "cute-dsl")
+
+# Defaults of trtllm_ragged_attention_deepseek's optional parameters, for the
+# front's keyword fast path (kept in sync with the entry's signature; the
+# positional slow path binds the real signature).
+_RAGGED_DEEPSEEK_DEFAULTS = dict(
+    attention_sinks=None,
+    skip_softmax_threshold_scale_factor=None,
+    out=None,
+    lse=None,
+    sage_attn_sfs=(None, None, None, None),
+    num_elts_per_sage_attn_blk=(0, 0, 0, 0),
+    q_seq_lens_cpu=None,
+    kv_seq_lens_cpu=None,
+    use_fp16_softmax=None,
+    uses_spcompress=None,
+)
+
+
+@functools.cache
+def _ragged_deepseek_param_info():
+    """Stock-signature metadata for the generic front: (all parameter
+    names, required parameter names, positional index of ``backend``)."""
+    import inspect
+
+    params = inspect.signature(trtllm_ragged_attention_deepseek).parameters
+    names = frozenset(params)
+    required = frozenset(
+        n for n, p in params.items() if p.default is inspect.Parameter.empty
+    )
+    return names, required, list(params).index("backend")
+
+
+def ragged_attention_deepseek(*args, backend: str = "auto", **kwargs):
+    """Generalized ragged (varlen, non-paged) DeepSeek MLA prefill attention.
+
+    Vendor-neutral front for the ragged DeepSeek-attention contract.
+    Parameters are those of :func:`trtllm_ragged_attention_deepseek`
+    (unchanged, including ``return_lse=True`` returning the base-2
+    log-sum-exp with the bmm1 scale folded in), except ``backend``, which
+    names a real implementation from ``RAGGED_DEEPSEEK_BACKENDS``:
+
+    - ``"specialized"``: the agent-generated SM103 CUDA kernel, called
+      directly at this front (not through the trtllm-named entry). Raises
+      a ``ValueError`` listing ``fallback_reasons`` for calls outside its
+      strict allowlist — an explicitly selected backend is never silently
+      swapped.
+    - ``"trtllm"`` / ``"cute-dsl"``: the corresponding paths of the
+      trtllm-named entry.
+    - ``"auto"`` (default): selection only, no behavior of its own —
+      routes to ``"specialized"`` when its allowlist serves the call,
+      otherwise to ``"trtllm"``.
+
+    ``"specialized"`` needs every tensor operand (query, key, value, out,
+    lse, workspace_buffer, seq_lens and both cumulative-length tensors) on
+    the query tensor's CUDA device and raises a ``ValueError`` naming the
+    operands that are not. ``"auto"`` never sends such a call to the
+    specialized kernel; it stays on ``"trtllm"``, unchanged.
+    """
+    if backend not in RAGGED_DEEPSEEK_BACKENDS:
+        raise ValueError(
+            f"backend must be one of {RAGGED_DEEPSEEK_BACKENDS}, got {backend!r}"
+        )
+    param_names, required, backend_pos = _ragged_deepseek_param_info()
+    if len(args) > backend_pos:
+        # The stock signature's positional backend slot would be silently
+        # overridden by this front's own (keyword-only) ``backend`` and then
+        # passed twice on the fallback call.
+        raise TypeError(
+            "ragged_attention_deepseek() takes backend by keyword only; "
+            "do not pass it (or later parameters) positionally"
+        )
+    if backend in ("auto", "specialized"):
+        from .mla_ragged_prefill_dsr1_cuda import (
+            maybe_dispatch_specialized as _mds,
+        )
+
+        if args:
+            # positional usage: full signature bind (slow path)
+            import inspect as _inspect
+
+            bound = _inspect.signature(trtllm_ragged_attention_deepseek).bind(
+                *args, **kwargs
+            )
+            bound.apply_defaults()
+            a = dict(bound.arguments)
+        else:
+            # keyword usage (the serving call form): defaults + kwargs,
+            # no inspect machinery on the hot path.  Reject calls the stock
+            # entry would reject, so dispatch never changes error behavior.
+            unknown = kwargs.keys() - param_names
+            if unknown:
+                raise TypeError(
+                    "ragged_attention_deepseek() got unexpected keyword "
+                    f"argument(s): {sorted(unknown)}"
+                )
+            missing = required - kwargs.keys()
+            if missing:
+                raise TypeError(
+                    "ragged_attention_deepseek() missing required "
+                    f"argument(s): {sorted(missing)}"
+                )
+            a = dict(_RAGGED_DEEPSEEK_DEFAULTS)
+            a.update(kwargs)
+        served = _mds(
+            backend=backend,
+            query=a["query"],
+            key=a["key"],
+            value=a["value"],
+            workspace_buffer=a["workspace_buffer"],
+            seq_lens=a["seq_lens"],
+            max_q_len=a["max_q_len"],
+            max_kv_len=a["max_kv_len"],
+            cum_seq_lens_q=a["cum_seq_lens_q"],
+            cum_seq_lens_kv=a["cum_seq_lens_kv"],
+            batch_size=a["batch_size"],
+            out=a["out"],
+            extras=dict(
+                is_causal=a["is_causal"],
+                return_lse=a["return_lse"],
+                enable_pdl=a["enable_pdl"],
+                lse=a["lse"],
+                window_left=a["window_left"],
+                attention_sinks=a["attention_sinks"],
+                skip_softmax_threshold_scale_factor=a[
+                    "skip_softmax_threshold_scale_factor"
+                ],
+                sage_attn_sfs=a["sage_attn_sfs"],
+                num_elts_per_sage_attn_blk=a["num_elts_per_sage_attn_blk"],
+                use_fp16_softmax=a["use_fp16_softmax"],
+                uses_spcompress=a["uses_spcompress"],
+                q_seq_lens_cpu=a["q_seq_lens_cpu"],
+                kv_seq_lens_cpu=a["kv_seq_lens_cpu"],
+                skip_all_rows_active_check=a.get("skip_all_rows_active_check", True),
+                bmm1_scale=a["bmm1_scale"],
+                bmm2_scale=a["bmm2_scale"],
+                o_sf_scale=a["o_sf_scale"],
+            ),
+        )
+        if served is not None:
+            return served
+        # backend == "auto": the specialized allowlist cannot serve; route
+        # to the named "trtllm" backend (explicit "specialized" raised).
+    kwargs["backend"] = "cute-dsl" if backend == "cute-dsl" else "trtllm-gen"
+    return trtllm_ragged_attention_deepseek(*args, **kwargs)
 
 
 def _validate_trtllm_variable_window_bounds(

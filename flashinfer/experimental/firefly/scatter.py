@@ -91,36 +91,6 @@ def zero_row(
     )
 
 
-@cute.jit
-def route_info(
-    w_ptr: cute.Pointer,
-    rtok_ptr: cute.Pointer,
-    rwt_ptr: cute.Pointer,
-    token,
-    slot: cutlass.Constexpr,
-    row,
-    T: cutlass.Constexpr,
-):
-    """The fused finalize's per-row route: the row's token (Int32 [rows]) and routing weight (FP32 [rows])."""
-    wv = cute.arch.load(
-        cute.make_ptr(
-            Float32,
-            w_ptr.toint() + (Int64(token) * T + slot) * 4,
-            GMEM,
-            assumed_align=4,
-        ),
-        Float32,
-    )
-    cute.arch.store(
-        cute.make_ptr(Int32, rtok_ptr.toint() + Int64(row) * 4, GMEM, assumed_align=4),
-        Int32(token),
-    )
-    cute.arch.store(
-        cute.make_ptr(Float32, rwt_ptr.toint() + Int64(row) * 4, GMEM, assumed_align=4),
-        wv,
-    )
-
-
 def load_row(
     q_in,
     sf_in,
@@ -560,23 +530,16 @@ def _chunk_store(
     sw,
     gs,
     row,
-    slot: cutlass.Constexpr,
     token,
     tp,
     qb,
     sb,
     gb,
-    w_ptr,
-    rtok_ptr,
-    rwt_ptr,
     K: cutlass.Constexpr,
-    T: cutlass.Constexpr,
-    fused: cutlass.Constexpr,
     row_scale: cutlass.Constexpr = True,
 ):
-    """ScatterChunks: the token's copies (thread tp of 64) into its routed row ``row`` of slot ``slot``: the row's
-    token (the gate/up gathers the FP4 rows itself, ``GroupedGemm(x_gather)``), block scales and row scale (only with
-    ``row_scale``)."""
+    """ScatterChunks: the token's copies (thread tp of 64) into its routed row ``row``: the row's token (the gate/up
+    gathers the FP4 rows itself, ``GroupedGemm(x_gather)``), block scales and row scale (only with ``row_scale``)."""
     NS = K // 64
     if tp == 0:
         cute.arch.store(
@@ -589,9 +552,6 @@ def _chunk_store(
             cute.arch.store(
                 cute.make_ptr(Float32, gb + Int64(row) * 4, GMEM, assumed_align=4), gs
             )
-    if cutlass.const_expr(fused):
-        if tp == 1:
-            route_info(w_ptr, rtok_ptr, rwt_ptr, token, slot, row, T)
 
 
 class ScatterChunks:
@@ -626,7 +586,11 @@ class ScatterChunks:
         base=0,
         row_scales=True,
         pairs=False,
+        totals_first=False,
     ):
+        # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
+        # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
+        self.totals_first = totals_first
         # pairs (the fused down GEMM as CTA pairs, GroupedGemm(pair_table)): also the pair tiles: each expert's 128-row
         # blocks two by two (the last one alone at an odd count); pairs[0] the pair tiles' count, pairs[1 + q] pair
         # tile q's first row block
@@ -667,7 +631,10 @@ class ScatterChunks:
         self.threads = 64 * self.tpc
         # fused (the fused finalize): store each row's token and routing weight (w_ptr [tokens, topk] -> rtok_ptr,
         # rwt_ptr) for the token-major down GEMM's adds; the output (y_ptr, unused here) is zeroed by the gate/up
-        # (GroupedGemm zero_rows), off this kernel's serial pass
+        # (GroupedGemm zero_rows), off this kernel's serial pass. Thread tp < topk of a token's warp pair loads the
+        # weight of slot tp with the kernel's first global loads and stores row tp's token and weight at the end: one
+        # thread loading and storing them slot by slot after the placement serialized topk load latencies (fused long
+        # batches 0.5-1.7% slower; at topk 22 the kernel took 28-35% longer)
         self.fused = fused
         # warp_rank (see the class docstring): the per-warp route counts per expert of the chunk's warps but the last
         # (whose counts no route reads) in shared memory; else the chunk's ids
@@ -816,9 +783,25 @@ class ScatterChunks:
             rows=False,
             row_scale=self.row_scales,
         )
+        wv = Float32(0.0)
+        if cutlass.const_expr(self.fused):
+            if tp < T:
+                wv = cute.arch.load(
+                    cute.make_ptr(
+                        Float32,
+                        w_ptr.toint()
+                        + (Int64(cutlass.min(token, tokens - 1)) * T + tp) * 4,
+                        GMEM,
+                        assumed_align=4,
+                    ),
+                    Float32,
+                )
         e = cutlass.min(t, E - 1)
         tot = partial[nch * E + e]
         off = partial[c * E + e]
+        if cutlass.const_expr(self.totals_first):
+            tot = partial[e]
+            off = partial[(c + 1) * E + e]
         my_route = first + t
         my_id = ids[cutlass.min(my_route, routes - 1)]
         my_id = Int32(cutlass.select_(my_route < routes, my_id, Int32(E)))
@@ -1025,25 +1008,30 @@ class ScatterChunks:
             qb = q_ptr.toint()
             sb = sf_ptr.toint()
             gb = gs_ptr.toint()
-            fused, rsc = self.fused, self.row_scales
+            rsc = self.row_scales
+            if cutlass.const_expr(self.fused):
+                if tp < T:
+                    roww = rows_s[p * T + tp]
+                    if roww >= 0:
+                        cute.arch.store(
+                            cute.make_ptr(
+                                Int32,
+                                rtok_ptr.toint() + Int64(roww) * 4,
+                                GMEM,
+                                assumed_align=4,
+                            ),
+                            Int32(token),
+                        )
+                        cute.arch.store(
+                            cute.make_ptr(
+                                Float32,
+                                rwt_ptr.toint() + Int64(roww) * 4,
+                                GMEM,
+                                assumed_align=4,
+                            ),
+                            wv,
+                        )
             for slot in cutlass.range_constexpr(T):
                 row = rows_s[p * T + slot]
                 if row >= 0:  # a skipped route has no row
-                    _chunk_store(
-                        sw,
-                        gs,
-                        row,
-                        slot,
-                        token,
-                        tp,
-                        qb,
-                        sb,
-                        gb,
-                        w_ptr,
-                        rtok_ptr,
-                        rwt_ptr,
-                        K,
-                        T,
-                        fused,
-                        rsc,
-                    )
+                    _chunk_store(sw, gs, row, token, tp, qb, sb, gb, K, rsc)

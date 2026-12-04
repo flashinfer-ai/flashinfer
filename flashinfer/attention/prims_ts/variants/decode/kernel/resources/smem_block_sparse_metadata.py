@@ -48,6 +48,7 @@ from ....block_sparse.prepared import (
 )
 from .....device.placeholders import placeholder_smem_array
 from .....device.stage import WorkStage
+from .....device.task import consumer_work_stage
 from ..config import FmhaDecodeConfig
 from ..device.common import (
     SOFTMAX_ROUTE_IS_PROXY_FLAG,
@@ -728,7 +729,7 @@ class SmemBlockSparseSoftmaxMetadataResource(DecodeGenResourceBase):
     def consumer_stage_base(self) -> Int32:
         """Return the consumer stage selected by the latest wait."""
 
-        return self.consumer_work_stage * Int32(self.staging_layout.stage_stride_words)
+        return consumer_work_stage(self) * Int32(self.staging_layout.stage_stride_words)
 
     @cute.jit
     def create_initial_task_locals(
