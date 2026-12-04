@@ -1044,6 +1044,7 @@ def _stash_kernel(
     ptx.exit_if(_i(slot < 0) | _i(slot >= Int32(state.shape[0])))
     start = ptx.ld_global_s32(starts.iterator.toint() + Int64(i) * 4)
     n = ptx.ld_global_s32(ends.iterator.toint() + Int64(i) * 4) - start
+    ptx.exit_if(_i(start < 0) | _i(n < 0) | _i(start + n > Int32(k.shape[0])))
     if j == 0:
         mark = _sel(n > 0, Int32(PENDING), Int32(STALE))
         for h in cutlass.range(tid, HV, NTHR):
