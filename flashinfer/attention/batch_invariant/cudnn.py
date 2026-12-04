@@ -33,6 +33,8 @@ from . import engine, neutral
 CLASS = "attention.cudnn"
 ARCHS = ((9, 0), (10, 0), (10, 3))
 _LOG2E = 1.4426950408889634
+# the class's head dims; per-architecture limits (e.g. D256 prefill on SM100) are the graph's to decline
+_HEAD_DIMS = (64, 128, 256)
 
 
 def _f32(x: float) -> float:
@@ -172,8 +174,47 @@ class CudnnBatchInvariantAttention:
         for name, value in dtypes.items():
             self._dtype(value, name)
 
-    def workspace_bytes(self, *args, **kwargs) -> int:
-        """cuDNN sizes its workspace per graph at the first ``run()``; a smaller float workspace is supplemented internally."""
+    def workspace_bytes(
+        self,
+        qo_indptr,
+        kv_indptr,
+        kv_last_page_len,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        window_left=-1,
+        q_len_per_req=1,
+        *,
+        causal=True,
+        masked=False,
+        packed=False,
+        kv_data_type=None,
+    ) -> int:
+        """Refuses what ``plan()`` refuses. cuDNN sizes its workspace per graph at the first ``run()``; a smaller float
+        workspace is supplemented internally, so the size is 0."""
+        self.plan(
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            kv_indices=None,
+            kv_last_page_len=kv_last_page_len,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            head_dim_vo=None,
+            page_size=page_size,
+            causal=causal,
+            window_left=window_left,
+            logits_soft_cap=None,
+            pos_encoding_mode=None,
+            q_data_type=kv_data_type,
+            kv_data_type=kv_data_type,
+            o_data_type=None,
+            sm_scale=None,
+            q_len_per_req=q_len_per_req,
+            custom_mask=True if masked else None,
+            sizing=True,
+        )
         return 0
 
     @staticmethod
@@ -220,8 +261,10 @@ class CudnnBatchInvariantAttention:
         block_tables=None,
         v_sf_swizzled=False,
         has_sinks=None,
+        sizing=False,
         **_ignored,
     ) -> None:
+        """``sizing``: validate the batch as ``plan()`` would, without page indices, and keep the current plan."""
         D = int(head_dim_qk)
         if head_dim_vo is not None and int(head_dim_vo) != D:
             raise unsupported(
@@ -229,8 +272,10 @@ class CudnnBatchInvariantAttention:
                 f"head_dim_vo {head_dim_vo} with head_dim_qk {D}",
                 "equal query and value head dims",
             )
+        if D not in _HEAD_DIMS:
+            raise unsupported(CLASS, f"head_dim {D}", "head dims 64, 128 or 256")
         Hq, Hkv = int(num_qo_heads), int(num_kv_heads)
-        if Hkv <= 0 or Hq % Hkv:
+        if Hkv <= 0 or Hq <= 0 or Hq % Hkv:
             raise unsupported(
                 CLASS,
                 f"{Hq} query heads over {Hkv} KV heads",
@@ -298,13 +343,14 @@ class CudnnBatchInvariantAttention:
                 "the whole key range under the non-causal class",
             )
         scale = 1.0 / math.sqrt(D) if sm_scale is None else float(sm_scale)
-        if not (scale > 0 and math.isfinite(scale)):
+        if not (_f32(scale) > 0 and math.isfinite(_f32(_f32(scale) * _LOG2E))):
             raise unsupported(
                 CLASS, f"sm_scale {sm_scale}", "a positive finite sm_scale"
             )
 
         kv_host = kv_indptr.to("cpu").to(torch.int64)
         B = kv_host.numel() - 1
+        max_page = -1
         if self.kind == "decode":
             if q_len_per_req < 1:
                 raise unsupported(
@@ -336,14 +382,14 @@ class CudnnBatchInvariantAttention:
                 )
             kv_lens = spans.clone()
         else:
-            if kv_indices is None or kv_last_page_len is None:
+            if (kv_indices is None and not sizing) or kv_last_page_len is None:
                 raise unsupported(
                     CLASS,
                     "a paged plan without kv_indices / kv_last_page_len",
                     "the paged KV CSR triple",
                 )
             if (
-                block_tables is not None
+                block_tables is not None and not sizing
             ):  # serving engines restate the CSR triple; accepted when it agrees
                 neutral.check_block_table_shape(CLASS, block_tables, spans)
                 count = int(
@@ -362,6 +408,21 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
+            if not sizing:
+                if int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1]):
+                    raise unsupported(
+                        CLASS,
+                        f"kv_indptr up to {int(kv_host[-1])} over {kv_indices.numel()} page indices",
+                        "kv_indptr within kv_indices",
+                    )
+                used = kv_indices[: int(kv_host[-1])].to("cpu", torch.int64)
+                if used.numel() and int(used.min()) < 0:
+                    raise unsupported(
+                        CLASS,
+                        "a negative page index in kv_indices",
+                        "page indices >= 0",
+                    )
+                max_page = int(used.max()) if used.numel() else -1
         q_lens = qo_host[1:] - qo_host[:-1]
         if bool((q_lens < 0).any()) or bool((spans < 0).any()):
             raise unsupported(
@@ -400,6 +461,8 @@ class CudnnBatchInvariantAttention:
             neutral.check_lengths(
                 CLASS, "seq_lens_q", seq_lens_q, q_lens.tolist(), "qo_indptr"
             )
+        if sizing:
+            return
 
         # Capacities are powers of two so that a serving loop reuses a handful of cuDNN graphs; padded slots have no rows.
         # The class's bits do not depend on them.
@@ -482,6 +545,8 @@ class CudnnBatchInvariantAttention:
             "dev": on_dev,
             "null_rows": null_rows,
             "total_q": int(qo_host[-1]),
+            "max_page": max_page,
+            "kv_total": int(kv_host[-1]),
         }
         self._total_q = int(qo_host[-1])
 
@@ -501,7 +566,8 @@ class CudnnBatchInvariantAttention:
         p = self._planned
         if p is None:
             raise RuntimeError("plan() must be called before forward()")
-        if sm_scale is not None and _f32(sm_scale) != _f32(p["scale"]):
+        given = 1.0 / math.sqrt(p["D"]) if sm_scale is None else sm_scale
+        if _f32(given) != _f32(p["scale"]):
             raise unsupported(
                 CLASS,
                 f"sm_scale {sm_scale} at forward() after planning {p['scale']}",
@@ -609,6 +675,7 @@ class CudnnBatchInvariantAttention:
                     f"sinks {err}",
                     f"a contiguous fp32 ({Hq},) tensor on {q.device}",
                 )
+        self._check_kv(p, k, v)
         if out is None:
             out = torch.empty(T, Hq, D, dtype=dt, device=q.device)
         elif (
@@ -649,6 +716,15 @@ class CudnnBatchInvariantAttention:
                     f"an LSE buffer {err}",
                     f"a contiguous fp32 {shape} buffer disjoint from the operands",
                 )
+        if sinks is not None and engine._overlaps_any(
+            sinks,
+            (out, self.workspace) + ((lse,) if return_lse and lse is not None else ()),
+        ):
+            raise unsupported(
+                CLASS,
+                "sinks that share bytes with the output, the LSE buffer or the workspace",
+                "sinks disjoint from every buffer the run writes",
+            )
         out3 = out.view(T, Hq, D)
         stats = (
             torch.empty(T, Hq, dtype=torch.float32, device=q.device)
@@ -677,6 +753,32 @@ class CudnnBatchInvariantAttention:
             lse.copy_(result.view(lse.shape))
             result = lse
         return out, result
+
+    def _check_kv(self, p, k: torch.Tensor, v: torch.Tensor) -> None:
+        """The caches' shapes against the plan; page indices past the pool are refused (the pool size is a run input)."""
+        Hkv, D = p["Hkv"], p["D"]
+        for x in (k, v):
+            if self.kind == "ragged":
+                ok = (
+                    x.dim() == 3
+                    and x.shape[1:] == (Hkv, D)
+                    and x.shape[0] >= p["kv_total"]
+                )
+                want = f"({p['kv_total']}+, {Hkv}, {D}) ragged K / V"
+            else:
+                heads, page = (2, 1) if self.kv_layout == "NHD" else (1, 2)
+                ok = (
+                    x.dim() == 4
+                    and x.shape[heads] == Hkv
+                    and x.shape[page] == p["page"]
+                    and x.shape[3] == D
+                    and x.shape[0] > p["max_page"]
+                )
+                want = f"a {self.kv_layout} page pool of page size {p['page']}, {Hkv} heads, D {D} and more than {p['max_page']} pages"
+            if not ok or x.device != self.device:
+                raise unsupported(
+                    CLASS, f"a K / V cache {tuple(x.shape)} on {x.device}", want
+                )
 
     # ------------------------------------------------------------------ the cuDNN graph
     def _kv_view(self, x: torch.Tensor):
