@@ -99,6 +99,23 @@ def sm100_d256_prefill() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def sm100_fp8_kv() -> bool:
+    """Whether the installed cuDNN-FE serves an fp8 KV cache under the note on SM100 / SM103: its batch-invariant row
+    admits fp8 K/V. A feature probe, not a version floor, so it holds whichever release first carries the member."""
+    if _cudnn() is None:
+        return False
+    try:
+        from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 -- an FE without the module has no fp8-KV member
+        return False
+    return any(
+        e.name == "sdpa_fwd_sm100_bi"
+        and getattr(e.capabilities, "mixed_fp8_kv_d_shapes", None)
+        for e in ENGINE_SPECS
+    )
+
+
 def fingerprint(
     head_dim: int,
     causal: Optional[bool] = None,
@@ -488,6 +505,16 @@ class CudnnBatchInvariantAttention:
                 CLASS,
                 f"head_dim {D} with an fp8 KV cache",
                 "head dims 64 or 128 with an fp8 KV cache",
+            )
+        if (
+            kv_dt in _FP8_KV
+            and compute_capability(self.device)[0] == 10
+            and not sm100_fp8_kv()
+        ):
+            raise unsupported(
+                CLASS,
+                f"an fp8 KV cache with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "nvidia-cudnn-frontend with fp8-KV batch-invariant SDPA",
             )
         if custom_mask is not None or packed_custom_mask is not None:
             raise unsupported(

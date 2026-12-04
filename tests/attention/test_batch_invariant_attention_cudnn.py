@@ -279,6 +279,8 @@ def test_fp8_kv_phases_agree_and_match_reference(d, kv_dtype, dtype):
     the dequantized cache. ``k_scale`` enters the score scale; ``v_scale`` multiplies the output and not the LSE."""
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("cuDNN's class takes an fp8 KV cache on SM100 / SM103")
+    if not cudnn_class.sm100_fp8_kv():
+        pytest.skip("this cuDNN-FE has no fp8-KV batch-invariant SDPA")
     reqs = _problem(d, dtype, kv_dtype=kv_dtype)
     sc = dict(k_scale=0.75, v_scale=1.25)
     full = _full(LENGTHS)
@@ -736,6 +738,30 @@ def test_outside_the_class_raises(case):
         else:
             kw["logits_soft_cap"] = 30.0
         w.plan(qo, kv, torch.tensor([0], **i32), torch.tensor([4], **i32), **kw)
+
+
+def test_fp8_kv_on_an_older_frontend_raises(monkeypatch):
+    """A cuDNN-FE without the fp8-KV member refuses an fp8 cache at plan time, naming what to install."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the fp8-KV member is SM100 / SM103 only")
+    monkeypatch.setattr(cudnn_class, "sm100_fp8_kv", lambda: False)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="cudnn", batch_invariant=True
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="fp8"):
+        w.plan(
+            torch.tensor([0, 4], **i32),
+            torch.tensor([0, 1], **i32),
+            torch.tensor([0], **i32),
+            torch.tensor([4], **i32),
+            head_dim_qk=128,
+            page_size=16,
+            num_qo_heads=H_Q,
+            num_kv_heads=H_KV,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.float8_e4m3fn,
+        )
 
 
 @pytest.mark.parametrize("alias", ["q", "cache", "lse_on_out"])
