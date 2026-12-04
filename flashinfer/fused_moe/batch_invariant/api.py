@@ -13,6 +13,8 @@ proofs are the ``MoE`` Lean module of the mode).
 
 from __future__ import annotations
 
+import copy
+import enum
 import math
 import operator
 from collections import OrderedDict
@@ -200,22 +202,64 @@ def _inference_tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
     )
 
 
+_IMMUTABLE = (
+    type(None),
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    enum.Enum,
+    torch.dtype,
+    torch.device,
+)
+
+
+def _immutable(value: Any) -> bool:
+    """Whether a non-tensor item of a view cannot change in place: a scalar, a string, or a tuple / frozenset of such."""
+    if isinstance(value, _IMMUTABLE):
+        return True
+    if isinstance(value, (tuple, frozenset)):
+        return all(map(_immutable, value))
+    return False
+
+
+def _mutable_items(view: Any) -> tuple:
+    """``(item, copy)`` of every non-tensor item of ``view`` that can change in place (a list of activation parameters):
+    what was kept from the view is good only while each still equals the copy taken with it. The prepared views hold
+    none."""
+    return tuple(
+        (v, copy.deepcopy(v))
+        for v in view.values()
+        if not isinstance(v, torch.Tensor) and not _immutable(v)
+    )
+
+
+def _unchanged(items: tuple) -> bool:
+    try:
+        return all(bool(v == snap) for v, snap in items)
+    except Exception:  # noqa: BLE001 -- an item that cannot be compared is not known to be unchanged
+        return False
+
+
 def kept_weights(view: Any, key: Any) -> Tuple[Any, Any]:
     """``(w, ticket)``: the weights object kept for ``view`` under ``key`` (what the runner's checks depend on besides the
-    view), or ``None`` when nothing is kept, the view changed since, or one of its tensors was changed in place -- then
-    with the ticket for :func:`keep_weights`: the view's token, its tensors and their state (and how it is taken), taken
-    before the view is read and checked. A plain mapping keeps nothing (no ticket)."""
+    view), or ``None`` when nothing is kept, the view changed since, one of its tensors was changed in place or one of
+    its other items no longer equals what it was (a list changed in place) -- then with the ticket for
+    :func:`keep_weights`: the view's token, its tensors and their state (and how it is taken) and its mutable items,
+    taken before the view is read and checked. A plain mapping keeps nothing (no ticket)."""
     if type(view) is not _WeightView:
         return None, None
     token, kept = view._token, view._kept
     if kept is not None and kept[0] is token and kept[1] == key:
-        if kept[4](kept[3]) == kept[5]:
+        if kept[4](kept[3]) == kept[5] and (not kept[6] or _unchanged(kept[6])):
             return kept[2], None
     tensors = tuple(v for v in view.values() if isinstance(v, torch.Tensor))
     state = (
         _inference_tensor_state if any(map(_IS_INFERENCE, tensors)) else _tensor_state
     )
-    return None, (token, tensors, state, state(tensors))
+    return None, (token, tensors, state, state(tensors), _mutable_items(view))
 
 
 def _tensors_in(obj: Any) -> Iterator[torch.Tensor]:
@@ -243,14 +287,14 @@ def keep_weights(view: Any, ticket: Any, key: Any, w: Any) -> None:
     would not follow a write to the view's tensor that leaves its version and pointer as they were (a write under
     ``torch.inference_mode()``, through ``.data`` or through another alias of the memory)."""
     if ticket is not None:
-        token, tensors, state, checked = ticket
+        token, tensors, state, checked, mutable = ticket
         own = _storages(tensors)
         if not _storages(_tensors_in(list(vars(w).values()))) <= own:
             return
         # the runner's own object, never a caller's: what the launch derives from it may stay with it
         w.__dict__["_ops"] = {}
         w.__dict__["_own"] = own
-        view._kept = (token, key, w, tensors, state, checked)
+        view._kept = (token, key, w, tensors, state, checked, mutable)
 
 
 def launch_operands(w: Any, build: Callable[..., tuple], *args: Any) -> tuple:

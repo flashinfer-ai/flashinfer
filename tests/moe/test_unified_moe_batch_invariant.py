@@ -4251,3 +4251,70 @@ def test_kept_launch_operands_alias_the_weights_and_copies_are_made_per_launch()
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(bits(replayed), want)
+
+
+@needs_device
+def test_a_mutable_item_of_the_weight_view_changed_in_place_is_seen():
+    """A non-tensor item of the view that can change in place (the activation's parameters given as a list) is compared
+    by value with what it was when the weights were kept: a change made in place, which moves neither the view's token nor
+    any tensor, has the view read and checked again, as every call does for a plain mapping. The prepared view's items
+    are immutable, so its kept weights compare nothing per call."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=131)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    assert view._kept[6] == ()
+    params = list(view["params"])
+    view["params"] = params  # the same parameters as a list
+    assert torch.equal(bits(layer(pack, W)), ref)
+    kept = view._kept[2]
+    assert view._kept[6] and view._kept[6][0][0] is params
+    assert torch.equal(bits(layer(pack, W)), ref) and view._kept[2] is kept
+    params.append(2.0)  # in place: other parameters than the layer's activation
+    with pytest.raises(BatchInvariantUnsupportedError):
+        layer(pack, W)
+    params.pop()
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+def test_kept_weights_follow_a_mutable_item_by_value():
+    """``api.kept_weights``: an item that cannot change in place (a scalar, a string, a tuple of such) is not looked at
+    again; a list, a dict or a tuple holding one is copied with the kept weights and compared with that copy at every
+    call, and an item that cannot be compared is never trusted."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+
+    def keep(view):
+        w, ticket = api.kept_weights(view, "class")
+        if w is None:
+            api.keep_weights(
+                view, ticket, "class", api.MoEWeights(view["w1i"], view["w2"])
+            )
+        return api.kept_weights(view, "class")[0] is not None
+
+    view = api.MoEWeights(w1, w2).view()
+    assert keep(view) and view._kept[6] == ()
+    for item, change in (
+        ([4.0], lambda v: v.__setitem__(0, 8.0)),
+        ({"limit": 4.0}, lambda v: v.update(limit=8.0)),
+        ((1.0, [2.0]), lambda v: v[1].append(3.0)),
+        ({1.0, 2.0}, lambda v: v.add(3.0)),
+    ):
+        view = api.MoEWeights(w1, w2).view()
+        view["params"] = item
+        assert keep(view) and keep(view) and len(view._kept[6]) == 1
+        change(item)
+        assert api.kept_weights(view, "class")[0] is None
+        assert keep(view)  # kept again with the item as it now stands
+    view = api.MoEWeights(w1, w2).view()
+    view["params"] = object()  # no equality of its own: a copy never equals it
+    assert not keep(view)
+    assert api._immutable((1, "a", (2.0, None))) and not api._immutable((1, [2]))
