@@ -639,7 +639,8 @@ def test_decode_bucket_binds_the_callers_buffers(monkeypatch):
     LSE through shape overrides, with the bits each request has alone and no staging."""
     if torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("SM90's member keeps a fixed graph geometry")
-    monkeypatch.setattr(cudnn_class, "split_runtime_batch", lambda: True)
+    monkeypatch.setattr(cudnn_class, "_SPLIT_RUNTIME_BATCH_REFUSED", False)
+    monkeypatch.setattr(cudnn_class, "_split_runtime_batch_release", lambda: True)
     d, dtype = 128, torch.bfloat16
     cache, perm, q = _graph_pool(d, dtype, 8)
     lens = [700, 33, 4096, 129, 2048, 5, 300, 1500]
@@ -651,14 +652,13 @@ def test_decode_bucket_binds_the_callers_buffers(monkeypatch):
     ref_o, ref_lse = padded.run(q, cache, return_lse=True)
     for b in (5, 7):
         padded.plan(*_graph_tables(lens[:b], perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
-        try:
-            out, lse = padded.run(q[:b].contiguous(), cache, return_lse=True)
-        except ValueError as e:
-            if "split launch" in str(e):
-                pytest.skip("cuDNN-FE without a split launch below the declared batch")
-            raise
+        out, lse = padded.run(q[:b].contiguous(), cache, return_lse=True)
         assert torch.equal(out.view(torch.int16), ref_o[:b].view(torch.int16)), b
         assert torch.equal(lse.view(torch.int32), ref_lse[:b].view(torch.int32)), b
+    if cudnn_class._SPLIT_RUNTIME_BATCH_REFUSED:
+        # a cuDNN-FE without the smaller split batch: the refused call reran through staging
+        assert padded._batch_invariant._staging
+        pytest.skip("cuDNN-FE without a split launch below the declared batch")
     assert len(padded._batch_invariant._graphs) == 1
     assert not padded._batch_invariant._staging
 

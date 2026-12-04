@@ -103,10 +103,18 @@ def sm100_d256_prefill() -> bool:
 _SPLIT_RUNTIME_BATCH_FE: Optional[tuple] = (1, 35)
 
 
-@functools.lru_cache(maxsize=1)
+# set when cuDNN-FE refuses a split launch below its declared batch (a development build at the floor without #3206)
+_SPLIT_RUNTIME_BATCH_REFUSED = False
+
+
 def split_runtime_batch() -> bool:
     """Whether the installed cuDNN-FE runs a dense split-KV plan at a batch below the declared one (with shape overrides),
     so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206)."""
+    return not _SPLIT_RUNTIME_BATCH_REFUSED and _split_runtime_batch_release()
+
+
+@functools.lru_cache(maxsize=1)
+def _split_runtime_batch_release() -> bool:
     cudnn = _cudnn()
     if cudnn is None or _SPLIT_RUNTIME_BATCH_FE is None:
         return False
@@ -1252,6 +1260,7 @@ class CudnnBatchInvariantAttention:
     def _execute(self, p, q, k, v, out, stats, sinks, k_scale=1.0) -> None:
         from ...cudnn.utils import get_cudnn_attention_handle
 
+        args = (q, k, v, out, stats, sinks, k_scale)
         cudnn = _cudnn()
         handle = get_cudnn_attention_handle(cudnn, device=q.device)
         kd, ks = self._kv_view(k)
@@ -1366,7 +1375,16 @@ class CudnnBatchInvariantAttention:
             vp[nodes["stats"]] = stats
         if sinks is not None:
             vp[nodes["sink"]] = sinks.view(1, -1, 1, 1)
-        g.execute(vp, self._workspace(ws_bytes), handle=handle, **(overrides or {}))
+        try:
+            g.execute(vp, self._workspace(ws_bytes), handle=handle, **(overrides or {}))
+        except (ValueError, RuntimeError) as e:
+            # refused at bind time, before any launch: this plan and later ones stage the padded batch (the same bits)
+            if overrides is None or "split launch" not in str(e):
+                raise
+            global _SPLIT_RUNTIME_BATCH_REFUSED
+            _SPLIT_RUNTIME_BATCH_REFUSED = True
+            p["override"] = False
+            return self._execute(p, *args)
         if staged is not None:
             rows = staged[0].shape[0]
             staged[0].copy_(
