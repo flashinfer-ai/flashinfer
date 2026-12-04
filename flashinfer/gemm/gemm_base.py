@@ -4053,11 +4053,11 @@ def _fp4_unit_alpha(device: torch.device) -> torch.Tensor:
 def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
     """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
 
-    Called with the backends auto falls back to on SM12x when it does not offer
-    CUTLASS alone. That happens when CUTLASS cannot run the call, or when the
-    scales are not laid out as documented. Nothing is logged unless a backend
-    other than CUTLASS remains. The once-per-process log then stays for a later
-    call that does fall back.
+    Called on SM12x with the flag set when auto is not narrowed to CUTLASS,
+    because CUTLASS cannot run the call or the scales are not laid out as
+    documented. ``candidates`` is the list auto returns, the same as without
+    the flag. Nothing is logged when it is CUTLASS alone, so the
+    once-per-process log is not spent on such a call.
     """
     global _FP4_FLAG_NO_EFFECT_LOGGED
     if all(c == "cutlass" for c in candidates):
@@ -11521,8 +11521,8 @@ def _heuristic_func_mm_fp4(
     - On SM12x (SM120, SM121) with FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, use
       cutlass alone if "cutlass" is in suitable_backends. The scales must also be
       laid out as documented (_fp4_scales_in_documented_order). Otherwise the
-      other rules apply. If a backend remains, a warning is logged once per
-      process.
+      other rules apply. If a backend other than cutlass alone remains, a
+      warning is logged once per process.
       batch_invariant=True and a per-token alpha (next paragraph) are checked
       before this rule and still decide those calls.
 
@@ -11574,12 +11574,13 @@ def _heuristic_func_mm_fp4(
     # control the summation order of b12x or cuDNN, so on SM12x auto offers
     # CUTLASS alone. When "cutlass" is not among the suitable
     # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
-    # chooses as it does without the flag. If that leaves a backend to run, it
-    # logs once that the flag did not narrow auto. The same holds for scale tensors
-    # not laid out as mm_fp4 documents them. The SM12x CUTLASS kernel reads
-    # their bytes in that order and returns wrong values for a strided slice
-    # or another storage order, while cuDNN raises for these (RTX 5090). So
-    # the flag must not send them to CUTLASS alone.
+    # chooses as it does without the flag. If that leaves a backend other than
+    # CUTLASS alone, it logs once that the flag did not narrow auto. The same
+    # holds for scale tensors not laid out as mm_fp4 documents them. The SM12x
+    # CUTLASS kernel reads their bytes in that order and returns wrong values
+    # for a strided slice or another storage order. cuDNN raises for a column
+    # step or another storage order and returns the same wrong values for a
+    # row slice (RTX 5090). So the flag must not send them to CUTLASS alone.
     flag_without_cutlass = False
     if major == 12 and _fp4_gemm_stream_k_flag_set():
         if "cutlass" in suitable_backends and _fp4_scales_in_documented_order(

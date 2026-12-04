@@ -91,8 +91,10 @@ def test_flag_set_with_undocumented_scale_layout_keeps_auto_unchanged(
 ):
     # The SM12x CUTLASS kernel reads the scale bytes in the documented order.
     # A strided slice, or the same values stored column-major, gives wrong
-    # values there, while cuDNN raises for them (RTX 5090). With the flag, auto
-    # must then keep the candidates it has without the flag, not CUTLASS alone.
+    # values there. cuDNN raises for the column step and the column-major copy
+    # and returns the same wrong values for the row slice (RTX 5090). With the
+    # flag, auto must then keep the candidates it has without the flag, not
+    # CUTLASS alone.
     wide = torch.empty(256, 16, dtype=torch.uint8)
     if view == "row slice":
         scale = wide[::2, :8]
@@ -117,7 +119,7 @@ def test_cutlass_requirement_rejects_misaligned_scales_on_sm12x(
     monkeypatch, cc, which, offset
 ):
     # On the RTX 5090 the SM12x CUTLASS kernel raised an illegal-instruction
-    # CUDA error for a contiguous a_descale or b_descale offset by 1, 4 or 8
+    # CUDA error for a contiguous a_descale or b_descale offset by 1 or 8
     # bytes. So _cutlass_gemm_fp4_requirement must reject it, which removes
     # CUTLASS from auto's candidates with or without the flag.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
