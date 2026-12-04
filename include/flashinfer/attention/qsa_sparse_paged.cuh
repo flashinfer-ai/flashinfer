@@ -245,8 +245,24 @@ __device__ __forceinline__ Nvfp4Sources gather_nvfp4(int64_t data_offset, int64_
 __device__ __forceinline__ void pred_load_128b_evict_first(void* smem, const void* gmem,
                                                            bool pred) {
   const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if __CUDACC_VER_MAJOR__ < 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ < 4)
+  // ptxas before CUDA 13.4 miscompiles cp.async with a cache policy on SM12x (illegal
+  // instruction at runtime), so these builds drop the hint.
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(gmem),
+               "r"(pred ? 16 : 0));
+#else
+  // The policy encoding is architecture-specific: create it rather than reuse the SM80-SM90
+  // constant below.
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst),
+               "l"(gmem), "r"(pred ? 16 : 0), "l"(policy));
+#endif
+#else
   asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst),
                "l"(gmem), "r"(pred ? 16 : 0), "l"(0x12F0000000000000ull));
+#endif
 }
 
 __device__ __forceinline__ void copy_nvfp4(uint8_t* rows, const uint8_t* data, const uint8_t* sf,
