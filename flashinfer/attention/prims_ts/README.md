@@ -25,7 +25,11 @@ graphs, global scales, LSE and sinks, split-KV, the compile cache) are in the
 ## Feature map
 
 Block-sparse FMHA and QToken-KV-block sparse attention are front ends over the
-paged decode kernel: they prepare routes or metadata and then launch it.
+paged decode kernel: they prepare routes or metadata and then launch it. For
+eligible BF16-Q / NVFP4-KV QToken routes (`D = 256`, `kv_block_size = 4`),
+[`decode/launch.py`](variants/decode/launch.py) dispatches directly to the
+dedicated CuTe-DSL primitives kernel package in
+[`variants/q_token_kv_block_sparse_metadata/prims/`](variants/q_token_kv_block_sparse_metadata/prims/README.md).
 
 ```mermaid
 flowchart LR
@@ -45,6 +49,7 @@ flowchart LR
   subgraph KER["Kernels"]
     CK["Context kernel"]
     DK["Decode kernel"]
+    QP["QToken NVFP4 prims"]
     RD["Split-KV reducers"]
     MK["MLA 1CTA / 2CTA kernels"]
   end
@@ -57,6 +62,7 @@ flowchart LR
   D --> DK
   BS --> RP --> DK
   QT --> QM --> DK
+  QT --> QM --> QP
   DK --> RD
   M --> MK
 ```

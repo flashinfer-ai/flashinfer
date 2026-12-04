@@ -305,22 +305,25 @@ def prepare_batch_decode_plan(
         and packed_query
         and seq_len_q > 1
         and not direct_q1_inputs
-        and spec.config.use_persistent_scheduler
+        and (spec.config.use_persistent_scheduler or spec.config.use_split_kv)
         and spec.config.shares_sparse_pattern
     ):
-        # Longest-first CLC dispatch pays when work spans more than one wave of
-        # SMs (within one wave every route starts at once) and routes can read
-        # more than one KV128 tile (one-tile routes leave nothing to balance).
-        # The order costs about 1-2 us, which routes of up to four tiles repay
-        # only over three or more waves. True forces it.
+        # Longest-first dispatch pays for multi-wave persistent CLC AND multi-wave
+        # split-KV (e.g. M=1024 S=2 = 256 CTAs / 1.68 waves on 152 SMs at P>=32K).
         tile = sparse_selection.TILE_SIZE_KV
-        work_items = batch_size * num_kv_heads
+        split_fanout = int(spec.config.splits_kv) if spec.config.use_split_kv else 1
+        work_items = batch_size * num_kv_heads * split_fanout
         sm_count = get_device_sm_count(torch.device("cuda", device_index))
-        enable = balanced_scheduler or (
-            work_items > sm_count
-            and max_kv_len > tile
-            and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
-        )
+        if spec.config.use_persistent_scheduler:
+            enable = balanced_scheduler or (
+                work_items > sm_count
+                and max_kv_len > tile
+                and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
+            )
+        else:
+            enable = bool(balanced_scheduler) or (
+                work_items > sm_count and max_kv_len > 2048
+            )
         if enable:
             spec = replace(spec, config=replace(spec.config, balanced_scheduler=True))
     nvfp4_keeps = spec.config.uses_keeps_transformed_kv
@@ -473,6 +476,59 @@ def prepare_batch_decode_plan(
         flat_nvfp4_scale_num_heads=flat_nvfp4_scale_num_heads,
         lse_mode=lse_mode,
         scale_types=scale_types(softmax_scale, output_scale),
+        kv_cache_layout=(
+            "HND"
+            if (
+                k_cache.is_contiguous()
+                and v_cache.is_contiguous()
+                and (
+                    not spec.config.uses_nvfp4_scale_tensors
+                    or (k_sf_cache.is_contiguous() and v_sf_cache.is_contiguous())
+                )
+            )
+            else "NHD"
+            if (
+                num_kv_heads > 1
+                and k_cache.stride(-1) == 1
+                and v_cache.stride(-1) == 1
+                and k_cache.stride(1) == k_cache.shape[-1]
+                and v_cache.stride(1) == v_cache.shape[-1]
+                and k_cache.stride(2) == num_kv_heads * k_cache.shape[-1]
+                and v_cache.stride(2) == num_kv_heads * v_cache.shape[-1]
+                and (
+                    k_cache.shape[0] <= 1
+                    or k_cache.stride(0)
+                    == storage_page_size * num_kv_heads * k_cache.shape[-1]
+                )
+                and (
+                    v_cache.shape[0] <= 1
+                    or v_cache.stride(0)
+                    == storage_page_size * num_kv_heads * v_cache.shape[-1]
+                )
+                and (
+                    not spec.config.uses_nvfp4_scale_tensors
+                    or (
+                        k_sf_cache.stride(-1) == 1
+                        and v_sf_cache.stride(-1) == 1
+                        and k_sf_cache.stride(1) == k_sf_cache.shape[-1]
+                        and v_sf_cache.stride(1) == v_sf_cache.shape[-1]
+                        and k_sf_cache.stride(2) == num_kv_heads * k_sf_cache.shape[-1]
+                        and v_sf_cache.stride(2) == num_kv_heads * v_sf_cache.shape[-1]
+                        and (
+                            k_sf_cache.shape[0] <= 1
+                            or k_sf_cache.stride(0)
+                            == storage_page_size * num_kv_heads * k_sf_cache.shape[-1]
+                        )
+                        and (
+                            v_sf_cache.shape[0] <= 1
+                            or v_sf_cache.stride(0)
+                            == storage_page_size * num_kv_heads * v_sf_cache.shape[-1]
+                        )
+                    )
+                )
+            )
+            else "OTHER"
+        ),
     )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)
     workspace = bind_decode_workspace(workspace_buffer, layout)
@@ -481,7 +537,7 @@ def prepare_batch_decode_plan(
     # once, rather than on every prepared-plan run.  The standalone reducer
     # does not read this counter, but the same initialization is harmless and
     # keeps one replay contract for every split policy.
-    if layout.uses_split_kv:
+    if layout.uses_split_kv or workspace.split_kv_counter.numel() >= 64:
         workspace.split_kv_counter.zero_()
     from . import PrimsTSBatchDecodePlan
 

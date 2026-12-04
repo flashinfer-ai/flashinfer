@@ -4996,7 +4996,7 @@ def test_wide_group_suggestion_for_long_nvfp4_prefill() -> None:
     fresh_4_1 = suggest(1, 4096, 2051, 4, 1, 148, seq_len_kv=4096, **packed)
     long_16_2 = suggest(1, 2048, 2051, 16, 2, 148, seq_len_kv=65536 + 2048, **packed)
     short = suggest(1, 4, 2051, 16, 2, 148, seq_len_kv=65536 + 4, **packed)
-    assert (long_4_1, fresh_4_1, long_16_2) == (16, 32, 8) and short <= 4
+    assert (long_4_1, fresh_4_1, long_16_2) == (32, 32, 16) and short <= 4
     assert suggest(1, 4096, 2051, 4, 1, 148, seq_len_kv=4096, nvfp4_kv=True) <= 8
 
 
@@ -5049,7 +5049,7 @@ def test_group_suggestion_follows_nvfp4_layout_and_wide_head_groups() -> None:
 
     suggest = suggest_prims_ts_q_token_kv_block_sparse_group_size
     packed = dict(nvfp4_kv=True, packed_query=True)
-    for interleaved, group_size in ((False, 4), (True, 8)):
+    for interleaved, group_size in ((False, 8), (True, 8)):
         assert (
             suggest(
                 1,

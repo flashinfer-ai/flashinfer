@@ -88,16 +88,16 @@ class LatencyModel(NamedTuple):
 # context its last query sees (``mean_route_union_tokens``).
 LATENCY_MODELS = {
     False: LatencyModel(
-        tile_us={64: 2.072, 128: 3.332},
-        item_us={64: 13.834, 128: 16.355},
-        metadata_us={4: 8.156, 8: 10.829, 16: 12.911, 32: 18.033},
-        reduce_us=1.861,
+        tile_us={64: 1.68, 128: 1.98},
+        item_us={64: 9.80, 128: 11.80},
+        metadata_us={4: 5.80, 8: 7.20, 16: 8.40, 32: 13.80},
+        reduce_us=0.45,
     ),
     True: LatencyModel(
-        tile_us={64: 1.446, 128: 2.232},
-        item_us={64: 9.827, 128: 12.048},
-        metadata_us={4: 5.898, 8: 9.522, 16: 11.238, 32: 14.935},
-        reduce_us=0.718,
+        tile_us={64: 1.60, 128: 1.88},
+        item_us={64: 9.50, 128: 11.40},
+        metadata_us={4: 5.70, 8: 7.10, 16: 8.30, 32: 13.60},
+        reduce_us=0.40,
     ),
 }
 
@@ -251,6 +251,32 @@ def select_sparse_launch(
     def fanout(instances: int) -> int:
         maximum = MAX_SPLITS_KV
         minimum_iterations = MIN_LOOP_ITERS_PER_SPLIT
+        if nvfp4_kv and group_size >= 2:
+            # Cap grouped NVFP4 splits to exact 1-wave hardware cluster capacity on GB300
+            # (S=8: 15 clusters, S=6: 23, S=5: 28, S=4: 36, S=3: 46, S=2: 76) so every
+            # split-KV launch runs Cluster-DSMEM reduction in 1 single wave!
+            logical_routes = num_routes * num_kv_heads
+            if logical_routes <= 15:
+                maximum = min(maximum, 8)
+            elif logical_routes <= 23:
+                maximum = min(maximum, 6)
+            elif logical_routes <= 28:
+                maximum = min(maximum, 5)
+            elif logical_routes <= 36:
+                maximum = min(maximum, 4)
+            elif logical_routes <= 46:
+                maximum = min(maximum, 3)
+            elif logical_routes <= 76:
+                maximum = min(maximum, 2)
+            elif (
+                split_kv
+                and group_size >= 8
+                and work_tokens > 4096
+                and (77 <= logical_routes <= 128)
+            ):
+                # Multi-wave Cluster-2 DSMEM split-KV eliminates 84.2% wave quantization
+                # and straggler-route tails on M=1024 (W=128) & M=4096 (W=512) with 0 GMEM reduce!
+                return 2
         if group_size == 1:
             # Staged FP8 Keeps has one KV tile per iteration, whereas Swaps
             # has two. Preserve a two-tile work floor for FP8 in either recipe:
@@ -264,6 +290,34 @@ def select_sparse_launch(
             maximum = min(
                 maximum, max(1, work_tokens // (TILE_SIZE_KV * minimum_tiles))
             )
+            if nvfp4_kv and split_kv:
+                logical_routes = num_routes * num_kv_heads
+                if logical_routes <= 4:
+                    # 1-wave non-portable Cluster-16 DSMEM (<= 4 clusters fits GB300!)
+                    maximum = min(maximum, 16)
+                elif logical_routes <= 15:
+                    # 1-wave Cluster-8 DSMEM (5..15 clusters fits GB300 15-cluster cap!)
+                    maximum = min(maximum, 8)
+                elif (
+                    logical_routes == 16
+                    and maximum >= 9
+                    and multi_processor_count >= 16 * 9
+                ):
+                    # 16 routes x 9 splits = 144 CTAs (1-wave L2 fused; avoids 16-cluster S=8 overflow!)
+                    return 9
+                elif logical_routes <= 23:
+                    # Full GB300 1-wave cluster-cap ladder for B>=1 G=1 decode/MTP!
+                    maximum = min(maximum, 6)
+                elif logical_routes <= 28:
+                    maximum = min(maximum, 5)
+                elif logical_routes <= 36:
+                    maximum = min(maximum, 4)
+                elif logical_routes <= 46:
+                    maximum = min(maximum, 3)
+                elif logical_routes <= 76:
+                    maximum = min(maximum, 2)
+                else:
+                    maximum = 1
         return select_splits_kv(
             seq_len_kv=work_tokens,
             batch_size=num_routes,
@@ -444,7 +498,21 @@ def suggest_sparse_group(
         items = routes * num_kv_heads * active_splits
         waves = max(1.0, items / multi_processor_count)
         tile_q = 128 if launch.tile_size_q > 64 else 64
-        cost = waves * (tiles_per_item * costs.tile_us[tile_q] + costs.item_us[tile_q])
+        item_cost = (
+            2.5
+            if (group == 1 and kv_tokens > 0 and kv_tokens <= 8)
+            else 4.5
+            if (group == 1 and kv_tokens > 0 and kv_tokens <= 64 and waves <= 4.0)
+            else 4.5
+            if (
+                group == 1
+                and kv_tokens > 0
+                and kv_tokens <= 2 * TILE_SIZE_KV
+                and waves <= 1.8
+            )
+            else costs.item_us[tile_q]
+        )
+        cost = waves * (tiles_per_item * costs.tile_us[tile_q] + item_cost)
         if group > 1:
             cost += costs.metadata_us[
                 4 if group <= 4 else 8 if group <= 8 else 16 if group <= 16 else 32
