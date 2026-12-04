@@ -1510,6 +1510,13 @@ def _missing_store_paths(
     return missing
 
 
+def _decode_route(record: dict) -> bool:
+    """Whether a record is a decode route's program: role ``decode`` but not a prefill-rows program (the lanerow
+    ``prefill_rows`` build, which only the Blackwell prefill's HYBRID ROWS launch selects;
+    tests/gdp/test_cake_gdp_prefill_hybrid.py)."""
+    return record["role"] == "decode" and not record["build"].get("prefill_rows")
+
+
 def _program_cases() -> list:
     """One (n, T, B, H) selecting each exported program of the local architecture, from the registry alone; an
     FP16-pool program is selected and launched over an FP16 pool, in the first launch class that selects it (round
@@ -1526,7 +1533,7 @@ def _program_cases() -> list:
     )
     cases = []
     for name, record in sorted(loader.MODULES.items()):
-        if arch not in record["arches"] or record["role"] != "decode":
+        if arch not in record["arches"] or not _decode_route(record):
             continue  # the prefill records: tests/gdp/test_cake_gdp_prefill.py
         build = record["build"]
         dtype = _POOL_DTYPES[build.get("state_dtype", "f32")]
@@ -2093,7 +2100,7 @@ def _fp16_partners() -> tuple[dict, dict, dict, dict]:
     program's twin key there, and a route has at most one row-split program per token count."""
     fp32_on: dict = {}
     for name, record in loader.MODULES.items():
-        if record["role"] == "decode" and "state_dtype" not in record["build"]:
+        if _decode_route(record) and "state_dtype" not in record["build"]:
             for arch in record["arches"]:
                 key = (arch, _twin_key(record))
                 assert key not in fp32_on, (key, fp32_on.get(key), name)
@@ -2103,7 +2110,7 @@ def _fp16_partners() -> tuple[dict, dict, dict, dict]:
     row_splits: dict = {}
     twin_of: dict = {}
     for name, record in loader.MODULES.items():
-        if record["role"] != "decode" or "state_dtype" not in record["build"]:
+        if not _decode_route(record) or "state_dtype" not in record["build"]:
             continue
         for arch in record["arches"]:
             if _is_row_split(record):
@@ -2204,7 +2211,7 @@ def test_fp16_records_are_twins_of_the_fp32_records() -> None:
     admits the call, else the plain twin."""
     twins, siblings, row_splits, twin_of = _fp16_partners()
     for name, record in loader.MODULES.items():
-        if record["role"] != "decode":
+        if not _decode_route(record):
             continue
         rule = record["select_rule"]
         cells = _cells(rule)
@@ -2494,7 +2501,7 @@ def test_round_split_siblings_take_the_stochastic_calls_of_their_cells() -> None
     for name, record in sorted(loader.MODULES.items()):
         build = record["build"]
         flags = [flag for flag in ROUND_SPLIT_FLAGS if build.get(flag)]
-        if record["role"] != "decode" or not flags:
+        if not _decode_route(record) or not flags:
             continue
         flags_seen.update(flags)
         n, l2 = build["num_householder"], build.get("use_qk_l2norm", True)
@@ -2758,7 +2765,7 @@ def _row_split_edge_cases() -> list:
     cases = []
     for name, record in sorted(loader.MODULES.items()):
         if (
-            record["role"] != "decode"
+            not _decode_route(record)
             or arch not in record["arches"]
             or not _is_row_split(record)
         ):
@@ -2887,10 +2894,11 @@ def test_fp16_row_split_band_edges(
 
 
 def test_every_record_binds_the_logical_vocabulary() -> None:
-    """Every decode record maps its buffers onto ``LOGICAL_TENSORS`` and its scalars onto ``LOGICAL_SCALARS``."""
+    """Every decode route's record maps its buffers onto ``LOGICAL_TENSORS`` and its scalars onto
+    ``LOGICAL_SCALARS`` (a prefill-rows record binds the prefill's names: tests/cpu/gdp)."""
     assert set(loader.LOGICAL_TENSORS).isdisjoint(loader.LOGICAL_SCALARS)
     for name, record in loader.MODULES.items():
-        if record["role"] != "decode":
+        if not _decode_route(record):
             continue
         for kind, key in record["arg_plan"]:
             if kind == "buffer":
@@ -3261,8 +3269,8 @@ def test_route_tables_are_consistent() -> None:
     for arch, routes in loader.ROUTES.items():
         assert arch in loader.ARCHES
         for key, names in routes.items():
-            if key == loader.PREFILL_ROUTE:
-                continue  # the prefill route: tests/gdp/test_cake_gdp_prefill.py
+            if key in (loader.PREFILL_ROUTE, loader.PREFILL_ROWS_ROUTE):
+                continue  # the prefill routes: tests/gdp/test_cake_gdp_prefill.py, tests/cpu/gdp
             assert re.fullmatch(r"decode_nh[1-4](?:_raw)?", key), key
             n = int(key[len("decode_nh")])
             for name in names:
@@ -3521,7 +3529,7 @@ def test_alignment_constants_match_the_kernel_sources() -> None:
     assert len(f16_kernels) == sum(
         1
         for record in loader.MODULES.values()
-        if record["role"] == "decode" and record["build"].get("state_dtype") == "f16"
+        if _decode_route(record) and record["build"].get("state_dtype") == "f16"
     )
     for kernel in f16_kernels:
         text = kernel.read_text()

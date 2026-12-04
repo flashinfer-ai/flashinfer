@@ -139,6 +139,7 @@ exclude = [
 "flashinfer" = [
   "fp8bs_gemm_decodem_sm90_dispatch.json",
   "_build_meta.py",
+  "sparse_mla_sm90_dispatch.json",
   "ptgq_fp8_g128_sm90_dispatch.json",
   # Dispatch allowlist of the SM103 specialized sparse-MLA decode kernel,
   # read at runtime next to its module.
@@ -342,6 +343,10 @@ extend-exclude = [
   # cuDNN Frontend sources vendored byte-faithfully for the Qwen 3.5 gated attention block (re-vendored as a clean
   # drop; the digests in its VENDOR_MANIFEST.json cover the files as written). The adapter beside it stays linted.
   "flashinfer/experimental/qwen_3_5_block/_cudnn_frost/",
+  # Agent-generated QSA sparse-paged-attention Triton kernel kept faithful to
+  # the validated artifact (dispatch-only integration edits); the backend
+  # wrapper in flashinfer/sparse.py and its tests stay linted.
+  "flashinfer/triton/kernels/qsa_sparse_attention.py",
 ]
 force-exclude = true
 

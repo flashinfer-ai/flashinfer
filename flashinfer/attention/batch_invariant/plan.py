@@ -89,7 +89,9 @@ RANGE_ROW_TOKENS = (
 # first key any row of the unit's row block sees, a lower bound of every row's visible keys (0: none known). The row body zeroes the
 # V rows below it (``blocks.mma.zero_v_outside``), as it zeroes those before the window start under the causal mode, which it
 # computes from the position (``blocks.mma.first_key``). key_ranges: the smallest of the first row's window start and the block's
-# range starts; key_set: the smallest first visible key of the block's tokens (``build_plan``'s ``key_first``; 0 without it)
+# range starts; key_set: the smallest first visible key of the block's tokens (``build_plan``'s ``key_first``; ``kv_len`` for a block
+# without a visible key, so that all its V rows are zeroed and a paired partner keeps its own bound; 0 without the summary; under
+# a fixed launch written on the device by ``engine.plan_attention`` over ``build_array_plan``'s 0)
 MASK_SUFFIX = {
     MASK_CAUSAL: "",
     MASK_NON_CAUSAL: "_nc",
@@ -908,7 +910,7 @@ class ArrayPlan:
             table[:, F_KVPTR0] = kv_indptr[req] if vis_rows is None else vis_rows[req]
             table[:, F_NPAGES] = (
                 kv_indptr[req + 1] - kv_indptr[req] if vis_rows is None else 0
-            )  # F_KEY_LO under the key_set mode: build_array_plan's 0
+            )  # F_KEY_LO under the key_set mode: build_array_plan's 0 (engine.plan_attention writes it on the device)
             return table
 
         desc = rewrite(self.desc_array)
@@ -1237,7 +1239,8 @@ def build_array_plan(
     desc[:, F_GROUP] = np.where(split_u, grp_t[tile], -1)
     # field 14: the request's page-table offset, or under the key_set mode the row of its row-visibility block (F_VIS); field 15:
     # the request's page count, or under the key_set mode the first visible key of the row block (F_KEY_LO), 0 here: this
-    # planner reads no summary of the sets (a fixed launch packs them on the device and reads nothing back)
+    # planner reads no summary of the sets (a fixed launch packs them on the device and reads nothing back; engine.plan_attention
+    # computes the field there from the packed bytes and writes it over this 0 after the table's copy)
     desc[:, F_KVPTR0] = (kv_indptr if vis_rows is None else vis_rows)[b_t[tile]]
     desc[:, F_NPAGES] = (
         kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]] if vis_rows is None else 0
