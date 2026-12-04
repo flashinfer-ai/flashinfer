@@ -52,6 +52,8 @@ prims_ts/
         ├── launch.py      ┘ all four (context adds geometry.py, MLA decode
         │                    sparse_plan.py); a module that does one of these
         │                    jobs uses that name
+        ├── prims/         (q_token_kv_block_sparse_metadata only) direct
+        │                  CuTe DSL + primitives NVFP4 attention kernels
         └── kernel/
             ├── device/    CuTe DSL helpers of this feature's kernel: layouts,
             │              indexing, intrinsics (MLA decode: shared by the
@@ -79,6 +81,7 @@ only packages.
 | A CuTe DSL helper that a second feature needs | `device/` (see [shared device code](#shared-device-code)) |
 | A CuTe DSL helper that only one feature's kernel needs (not a resource or task role) | `variants/<feature>/kernel/device/`; a helper that only one MLA kernel variant needs stays in that variant's folder |
 | A kernel resource or task role | `variants/<feature>/kernel/resources/<name>.py` or `variants/<feature>/kernel/tasks/<role>.py` |
+| A direct CuTe DSL primitives kernel for QToken NVFP4 | `variants/q_token_kv_block_sparse_metadata/prims/` (with its own `README.md` and `__init__.py`) |
 | A new feature | A new `variants/<feature>/` folder with `__init__.py` and `README.md`, plus `kernel/` if it has its own kernel |
 | A rule that spans features | `docs/` |
 
@@ -87,7 +90,7 @@ implementation only. Public definitions stay where they are.
 
 ## Dependencies
 
-- **CuTe DSL boundary.** Only `kernel/` and `device/` import `cutlass` at
+- **CuTe DSL boundary.** Only `kernel/`, `prims/` (under `q_token_kv_block_sparse_metadata`), and `device/` import `cutlass` at
   module level. Host modules that build kernels import them inside the
   function that needs them, so `import flashinfer.attention.prims_ts` works
   without the CuTe DSL. This holds for every feature, including Sage and
@@ -100,7 +103,7 @@ implementation only. Public definitions stay where they are.
 flowchart LR
   BS[block_sparse] -->|route prepare + decode launch| DK[decode/kernel]
   QT[q_token_kv_block_sparse_metadata] -->|metadata + decode launch| DK
-  D[decode] -.->|group-size helpers delegate| QT
+  D[decode] -.->|group-size helpers + NVFP4 prims dispatch| QT
   DK -->|route layout types| BS
   DK --> SG[sage]
   BS --> SG

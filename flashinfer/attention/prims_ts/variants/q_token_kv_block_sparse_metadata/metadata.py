@@ -895,7 +895,7 @@ def get_workspace_layout(
         if packed_query
         and group_size > 1
         and spec.config.shares_sparse_pattern
-        and spec.config.use_persistent_scheduler
+        and (spec.config.use_persistent_scheduler or spec.config.use_split_kv)
         else 0
     )
     attention_workspace_byte_offset = align_up_workspace(

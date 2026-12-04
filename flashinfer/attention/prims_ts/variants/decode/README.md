@@ -172,6 +172,7 @@ flowchart TD
   TASKS --> DEV["kernel/device/"]
   RES --> DEV
   LAUNCH --> RED["kernel/reduction.py"]
+  LAUNCH --> QPRIMS["../q_token_kv_block_sparse_metadata/prims/"]
   BS["../block_sparse/compile.py"] --> KER
   QT["../q_token_kv_block_sparse_metadata/"] --> PLAN
 ```
@@ -181,7 +182,7 @@ flowchart TD
 | [`__init__.py`](__init__.py) | Public wrapper, one-shot, workspace-size and prepared-plan APIs; QToken group helpers |
 | [`validation.py`](validation.py) | Argument checks: head dims, dtypes, Q modes, bounds |
 | [`plan.py`](plan.py) | `PrimsTSBatchDecodePlan` and wrapper plan state |
-| [`launch.py`](launch.py) | Launch specs, compilation, workspace layout, runtime launch |
+| [`launch.py`](launch.py) | Launch specs, compilation, workspace layout, runtime launch (dispatches eligible QToken BF16-Q NVFP4 routes to [`../q_token_kv_block_sparse_metadata/prims/`](../q_token_kv_block_sparse_metadata/prims/README.md)) |
 | [`kernel/selection.py`](kernel/selection.py) | Automatic tile, split-KV and launch-mode selection |
 | [`kernel/config.py`](kernel/config.py) | `FmhaDecodeConfig` and profile validation |
 | [`kernel/warp_roles.py`](kernel/warp_roles.py) | Warp placement and padding per task |

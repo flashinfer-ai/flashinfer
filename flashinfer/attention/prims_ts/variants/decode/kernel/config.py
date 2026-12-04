@@ -3201,7 +3201,7 @@ class FmhaDecodeConfig:
         return (
             self.balanced_scheduler
             and self.use_q_token_kv_block_sparse_route
-            and self.use_persistent_scheduler
+            and (self.use_persistent_scheduler or self.use_split_kv)
             and self.shares_sparse_pattern
             and not self.fixed_seqlen
         )

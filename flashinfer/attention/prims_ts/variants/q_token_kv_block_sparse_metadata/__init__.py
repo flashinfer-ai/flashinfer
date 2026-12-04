@@ -866,6 +866,10 @@ def prepare_q_token_kv_block_sparse_attention(
             raise ValueError(
                 "packed QToken-KvBlock-Sparse-Attention query must have shape [total_q,Hq,D]"
             )
+        if not query.is_contiguous():
+            raise ValueError(
+                "packed QToken-KvBlock-Sparse-Attention query must be contiguous"
+            )
         num_query_tokens = int(query.shape[0])
         validate_qo_indptr_tensor(
             qo_indptr,

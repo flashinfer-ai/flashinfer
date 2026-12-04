@@ -175,6 +175,8 @@ class DecodeCompileSpec:
     direct_q1_spec: Optional[DirectQ1CompileSpec] = None
     runtime_kv_lengths: bool = False
     scale_types: tuple[bool, bool] = (False, False)
+    kv_cache_layout: Literal["HND", "NHD", "OTHER"] = "HND"
+    q_token_sparse_block_size: int = 4
 
 
 def bind_decode_workspace(
@@ -285,6 +287,22 @@ def decode_policy_from_config(
     )
 
 
+# Minimum split-slot floor reserved for on-GPU 1-wave adaptive water-filling
+# on BF16-Q / NVFP4-KV QToken routes (covers one full SM wave on B200/GB300).
+NVFP4_PRIMS_WF_SLOT_FLOOR = 152
+
+
+def uses_nvfp4_prims_scratch(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
+    """Return whether ``cfg`` may execute the direct BF16-Q / NVFP4-KV prims backend."""
+    return (
+        cfg.use_q_token_kv_block_sparse_route
+        and cfg.uses_keeps_transformed_kv
+        and cfg.use_bf16_q
+        and cfg.tile_size_q in (64, 128)
+        and head_dim == 256
+    )
+
+
 def decode_scratch_shapes(
     cfg: "FmhaDecodeConfig",
     *,
@@ -298,6 +316,14 @@ def decode_scratch_shapes(
     """Return split-workspace shapes for a static config and batch extent."""
 
     if not cfg.use_split_kv:
+        if cfg.use_persistent_scheduler and uses_nvfp4_prims_scratch(cfg, head_dim):
+            # 64 tail routes x 2 splits x 128 rows x 256 BF16 (~8 MiB) for
+            # in-kernel persistent Tail-64 2-Split wave balancing.
+            return (
+                (64, 1, 2, 128, 256),
+                (64, 1, 2, 128),
+                (64, 1, 1),
+            )
         return (
             (1, 1, 1, 1, 1),
             (1, 1, 1, 1, 2),
@@ -331,12 +357,32 @@ def decode_scratch_shapes(
             num_slots = cute.sym_int()
         else:
             num_slots = batch_size * num_kv_heads * int(requested_splits)
+            if (
+                isinstance(batch_size, int)
+                and uses_nvfp4_prims_scratch(cfg, head_dim)
+                and not cfg.use_persistent_scheduler
+                and batch_size * num_kv_heads <= 64
+            ):
+                num_slots = max(num_slots, NVFP4_PRIMS_WF_SLOT_FLOOR)
         partial_o_shape = (num_slots, head_ratio * seq_len_q, head_dim)
     else:
+        splits_dim = int(cfg.max_splits_kv)
+        batch_dim = batch_size
+        if (
+            isinstance(batch_size, int)
+            and uses_nvfp4_prims_scratch(cfg, head_dim)
+            and not cfg.use_persistent_scheduler
+            and batch_size * num_kv_heads <= 64
+            and batch_size * num_kv_heads * splits_dim < NVFP4_PRIMS_WF_SLOT_FLOOR
+        ):
+            denom = num_kv_heads * splits_dim
+            batch_dim = max(
+                batch_size, (NVFP4_PRIMS_WF_SLOT_FLOOR + denom - 1) // denom
+            )
         partial_o_shape = (
-            batch_size,
+            batch_dim,
             num_kv_heads,
-            int(cfg.max_splits_kv),
+            splits_dim,
             head_ratio * seq_len_q,
             head_dim,
         )
@@ -345,7 +391,10 @@ def decode_scratch_shapes(
         if cfg.use_separate_reduction_kernel
         else partial_o_shape[:-1] + (2,)
     )
-    counter_shape = (batch_size, num_kv_heads, num_q_groups)
+    counter_batch = (
+        partial_o_shape[0] if not cfg.uses_compact_split_grid else batch_size
+    )
+    counter_shape = (counter_batch, num_kv_heads, num_q_groups)
     return partial_o_shape, partial_stats_shape, counter_shape
 
 
@@ -383,6 +432,11 @@ def get_compiled_decode(
 
     from .kernel.config import FmhaDecodeConfig
     from .kernel.kernel import launch_decode_kernel
+    from ..q_token_kv_block_sparse_metadata.prims import (
+        launch_nvfp4_prims,
+        make_nvfp4_prims_config,
+        supports_nvfp4_prims,
+    )
     from .kernel.device.direct_sparse_metadata import DirectSparseMetadataView
     from .kernel.device.q_rows import UniformQueryOffsets
 
@@ -394,6 +448,8 @@ def get_compiled_decode(
     v_dtype = cutlass_dtype(v_dtype_key)
     out_dtype = cutlass_dtype(out_dtype_key)
     cfg = FmhaDecodeConfig(**dict(compile_spec.config_items))
+    use_nvfp4_prims = supports_nvfp4_prims(compile_spec, cfg)
+    prims_cfg = make_nvfp4_prims_config(compile_spec, cfg) if use_nvfp4_prims else None
     k_storage_dtype = cutlass.Uint8 if k_dtype == cutlass.Float4E2M1FN else k_dtype
     v_storage_dtype = cutlass.Uint8 if v_dtype == cutlass.Float4E2M1FN else v_dtype
     storage_page_size = int(cfg.effective_storage_tokens_per_page)
@@ -504,6 +560,37 @@ def get_compiled_decode(
                 fragment_size=static_cfg.num_tokens_per_page,
                 lengths=False,
             )
+
+        if cutlass.const_expr(use_nvfp4_prims):
+            launch_nvfp4_prims(
+                q,
+                k_cache,
+                v_cache,
+                k_sf_cache,
+                v_sf_cache,
+                out,
+                seq_lens_kv,
+                cu_seqlens_q,
+                block_table,
+                q_token_kv_block_sparse_page_memberships,
+                partial_o,
+                partial_stats,
+                split_kv_counter,
+                num_physical_kv_pages,
+                softmax_scale,
+                output_scale,
+                direct_q1_inputs,
+                stream,
+                prims_cfg,
+                requested_splits
+                if static_cfg.runtime_split_kv
+                else Int32(static_cfg.splits_kv),
+                Int32(partial_o.shape[-2])
+                if static_cfg.use_split_kv
+                else max_q_len * Int32(static_num_qo_heads // static_num_kv_heads),
+                runtime_max_kv_len,
+            )
+            return
 
         launch_decode_kernel(
             (
@@ -750,7 +837,13 @@ def get_compiled_decode(
         head_dim=head_dim,
         seq_len_q=seq_len_q,
     )
-    partial_o_fake = fake_compact(partial_dtype, partial_o_shape, 16)
+    partial_o_fake = fake_compact(
+        out_dtype
+        if partial_o_shape != (1, 1, 1, 1, 1) and not cfg.use_split_kv
+        else partial_dtype,
+        partial_o_shape,
+        16,
+    )
     partial_stats_fake = fake_compact(Float32, partial_stats_shape, 16)
     counter_fake = fake_compact(Int32, counter_shape, 4)
     attention_sinks_fake = fake_compact(
@@ -857,7 +950,9 @@ def get_compiled_decode(
             ),
         )
         compiled_reducer = None
-        if cfg.use_separate_reduction_kernel:
+        if cfg.use_separate_reduction_kernel and not (
+            use_nvfp4_prims and prims_cfg.use_fused_split_reduce
+        ):
             assert reduction_tensor_adapter is not None
             reducer_spec = decode_reducer_compile_spec(compile_spec)
             reducer_cfg = FmhaDecodeConfig(**dict(reducer_spec.config_items))
@@ -999,6 +1094,8 @@ def make_decode_compile_spec(
     packed_query: Optional[bool] = None,
     kv_prefix_mode: Literal["dynamic", "planned_full"] = "dynamic",
     kv_lengths_mode: Literal["dynamic", "planned_uniform_max"] = "dynamic",
+    kv_cache_layout: Literal["HND", "NHD", "OTHER"] = "HND",
+    q_token_sparse_block_size: int = 4,
 ) -> DecodeCompileSpec:
     """Freeze the resolved topology for the flattened-Q ABI.
 
@@ -1072,6 +1169,8 @@ def make_decode_compile_spec(
         direct_q1_spec=direct_q1_spec,
         runtime_kv_lengths=runtime_kv_lengths,
         scale_types=scale_types,
+        kv_cache_layout=kv_cache_layout,
+        q_token_sparse_block_size=q_token_sparse_block_size,
     )
 
 
@@ -1584,7 +1683,25 @@ def resolve_decode_launch_spec(
                 )
 
     requested_splits = int(cfg.splits_kv)
-    if cfg.use_split_kv and not use_q_token_kv_block_sparse_route:
+    if (
+        cfg.use_split_kv
+        and use_q_token_kv_block_sparse_route
+        and uses_nvfp4_prims_scratch(cfg, head_dim)
+        and page_size == 4
+        and (storage_page_size or page_size) % 4 == 0
+        and not cfg.use_persistent_scheduler
+        and not cfg.use_cluster_smem_reduction
+    ):
+        # Collapse all split-KV fanouts S in {2..32} into one compiled cubin
+        # per tile regime via runtime requested_splits and dynamic cluster launch.
+        requested_splits = min(requested_splits, 32)
+        cfg = replace(
+            cfg,
+            splits_kv=32,
+            max_splits_kv=32,
+            runtime_split_kv=True,
+        )
+    elif cfg.use_split_kv and not use_q_token_kv_block_sparse_route:
         sm_count = get_device_sm_count(torch.device("cuda", device_index))
         requested_splits = min(requested_splits, sm_count)
         # GMEM capacity is a device bound, independent of the runtime fanout.

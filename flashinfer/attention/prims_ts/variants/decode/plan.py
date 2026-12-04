@@ -114,6 +114,52 @@ class DecodePlanState:
     fixed_q_offsets: Optional[torch.Tensor] = None
 
 
+def detect_kv_cache_layout(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_sf_cache: torch.Tensor,
+    v_sf_cache: torch.Tensor,
+    *,
+    num_kv_heads: int,
+    storage_page_size: int,
+    uses_scale_tensors: bool,
+) -> Literal["HND", "NHD", "OTHER"]:
+    """Classify compact HND vs transposed compact NHD K/V cache strides."""
+    if (
+        k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+        and (
+            not uses_scale_tensors
+            or (k_sf_cache.is_contiguous() and v_sf_cache.is_contiguous())
+        )
+    ):
+        return "HND"
+
+    def is_compact_nhd(t: torch.Tensor) -> bool:
+        row_width = t.shape[-1]
+        return (
+            t.stride(-1) == 1
+            and t.stride(1) == row_width
+            and t.stride(2) == num_kv_heads * row_width
+            and (
+                t.shape[0] <= 1
+                or t.stride(0) == storage_page_size * num_kv_heads * row_width
+            )
+        )
+
+    if (
+        num_kv_heads > 1
+        and is_compact_nhd(k_cache)
+        and is_compact_nhd(v_cache)
+        and (
+            not uses_scale_tensors
+            or (is_compact_nhd(k_sf_cache) and is_compact_nhd(v_sf_cache))
+        )
+    ):
+        return "NHD"
+    return "OTHER"
+
+
 def prepare_batch_decode_plan(
     query: torch.Tensor,
     kv_cache: PagedKVCache,
@@ -305,22 +351,29 @@ def prepare_batch_decode_plan(
         and packed_query
         and seq_len_q > 1
         and not direct_q1_inputs
-        and spec.config.use_persistent_scheduler
+        and (spec.config.use_persistent_scheduler or spec.config.use_split_kv)
         and spec.config.shares_sparse_pattern
     ):
-        # Longest-first CLC dispatch pays when work spans more than one wave of
-        # SMs (within one wave every route starts at once) and routes can read
-        # more than one KV128 tile (one-tile routes leave nothing to balance).
-        # The order costs about 1-2 us, which routes of up to four tiles repay
-        # only over three or more waves. True forces it.
+        # Longest-first dispatch pays for multi-wave persistent CLC AND multi-wave
+        # split-KV (e.g. M=1024 S=2 = 256 CTAs / 1.68 waves on 152 SMs at P>=32K).
         tile = sparse_selection.TILE_SIZE_KV
-        work_items = batch_size * num_kv_heads
-        sm_count = get_device_sm_count(torch.device("cuda", device_index))
-        enable = balanced_scheduler or (
-            work_items > sm_count
-            and max_kv_len > tile
-            and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
+        split_fanout = (
+            int(spec.requested_splits or spec.config.splits_kv)
+            if spec.config.use_split_kv
+            else 1
         )
+        work_items = batch_size * num_kv_heads * split_fanout
+        sm_count = get_device_sm_count(torch.device("cuda", device_index))
+        if spec.config.use_persistent_scheduler:
+            enable: bool = bool(balanced_scheduler) or (
+                work_items > sm_count
+                and max_kv_len > tile
+                and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
+            )
+        else:
+            enable = bool(balanced_scheduler) or (
+                work_items > sm_count and max_kv_len > 2048
+            )
         if enable:
             spec = replace(spec, config=replace(spec.config, balanced_scheduler=True))
     nvfp4_keeps = spec.config.uses_keeps_transformed_kv
@@ -473,6 +526,26 @@ def prepare_batch_decode_plan(
         flat_nvfp4_scale_num_heads=flat_nvfp4_scale_num_heads,
         lse_mode=lse_mode,
         scale_types=scale_types(softmax_scale, output_scale),
+        q_token_sparse_block_size=(
+            direct_q1_sparse_block_size if use_q_token_kv_block_sparse_route else 4
+        ),
+        kv_cache_layout=(
+            detect_kv_cache_layout(
+                k_cache,
+                v_cache,
+                k_sf_cache,
+                v_sf_cache,
+                num_kv_heads=num_kv_heads,
+                storage_page_size=storage_page_size,
+                uses_scale_tensors=spec.config.uses_nvfp4_scale_tensors,
+            )
+            if (
+                use_q_token_kv_block_sparse_route
+                and spec.config.uses_keeps_transformed_kv
+                and query.dtype == torch.bfloat16
+            )
+            else "HND"
+        ),
     )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)
     workspace = bind_decode_workspace(workspace_buffer, layout)
@@ -481,7 +554,7 @@ def prepare_batch_decode_plan(
     # once, rather than on every prepared-plan run.  The standalone reducer
     # does not read this counter, but the same initialization is harmless and
     # keeps one replay contract for every split policy.
-    if layout.uses_split_kv:
+    if layout.uses_split_kv or workspace.split_kv_counter.numel() >= 64:
         workspace.split_kv_counter.zero_()
     from . import PrimsTSBatchDecodePlan
 
