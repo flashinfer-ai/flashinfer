@@ -689,6 +689,114 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("enable_bias", [False, True])
+@pytest.mark.parametrize(
+    "m, n, tactic",
+    [
+        (1, 6016, None),
+        (8, 6016, None),
+        (32, 6016, None),
+        # One eighth of N=6016: only the 16-wide output tile divides it.
+        (8, 752, None),
+        (16, 752, None),
+        # The (output_tile, token_tile, k_tile, stages, b_loader_warps) tactics
+        # a caller pins for an N=6016, K=7168 projection.
+        (8, 6016, (32, 8, 256, 11, 2)),
+        (16, 6016, (32, 16, 256, 9, 2)),
+        (32, 6016, (32, 32, 256, 6, 2)),
+    ],
+)
+def test_warp_splitk_fp32_output(m, n, tactic, enable_bias):
+    """FP32 output matches an FP32 reference, and rounds to the BF16 output bit for bit."""
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
+    if tactic is not None and is_sm120a_supported(torch.device("cuda")):
+        pytest.skip("The pinned tactics need more SMEM than SM120 has per CTA.")
+
+    from flashinfer.cute_dsl.utils import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        default_tactic,
+        run_warp_splitk_dense,
+    )
+
+    k = 7168
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / k**0.5
+    bias = (
+        torch.randn((n,), device="cuda", dtype=torch.bfloat16) if enable_bias else None
+    )
+    tactic = default_tactic(m, n, k) if tactic is None else WarpSplitKTactic(*tactic)
+
+    out_bf16 = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out_fp32 = torch.empty((m, n), device="cuda", dtype=torch.float32)
+    run_warp_splitk_dense(a, b.T, out_bf16, True, tactic, bias)
+    run_warp_splitk_dense(a, b.T, out_fp32, True, tactic, bias)
+
+    reference = F.linear(a.float(), b.float(), None if bias is None else bias.float())
+    torch.testing.assert_close(out_fp32, reference, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out_fp32.to(torch.bfloat16), out_bf16, rtol=0, atol=0)
+
+
+def test_warp_splitk_output_dtype_rejects():
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
+
+    from flashinfer.cute_dsl.utils import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as warp
+
+    m, n, k = 8, 768, 7168
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+    tactic = warp.default_tactic(m, n, k)
+
+    with pytest.raises(ValueError, match="bfloat16 or float32"):
+        out = torch.empty((m, n), device="cuda", dtype=torch.float16)
+        warp.run_warp_splitk_dense(a, b.T, out, True, tactic)
+    with pytest.raises(ValueError, match="peer-store"):
+        out = torch.empty((m, n), device="cuda", dtype=torch.float32)
+        warp.run_warp_splitk_dense_peer_store(
+            a, b.T, out, tactic, epoch_ptr=0, slot_bytes=0, rank=0, world_size=1
+        )
+
+    # mm_bf16 keeps FP32 output off this runner; it is a direct-call feature.
+    runner = gemm_base._cute_dsl_warp_splitk_bf16_gemm_runner(
+        get_compute_capability(torch.device("cuda"))
+    )
+    out = torch.empty((m, n), device="cuda", dtype=torch.float32)
+    assert not runner.supports_inputs([a, b.T, None, True, out])
+
+
+def test_warp_splitk_disk_kernel_name_output_dtype():
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as warp
+
+    tactic = warp.WarpSplitKTactic(32, 8, 256, 11, 2)
+    args = (torch.bfloat16, 7168, tactic, True, False)
+    bf16_name = warp._disk_kernel_name(*args)
+    assert bf16_name == warp._disk_kernel_name(*args, torch.bfloat16)
+    assert "_out" not in bf16_name
+    assert warp._disk_kernel_name(*args, torch.float32) == bf16_name + "_outfloat32"
+
+
 @pytest.mark.parametrize("pdl", [False, True])
 def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
     """backend="cute-dsl" serves M <= 32 only, except on SM107, where a
