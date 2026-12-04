@@ -433,7 +433,6 @@ class ExactPool:
         slot_ids: torch.Tensor,
         accepted: Optional[torch.Tensor],
         tokens: int = 0,
-        checked: bool = True,
     ) -> None:
         """Settle each slot's pending verify with ``accepted[i]`` of its rows kept (``None``: all of them) and, for
         ``tokens > 0``, record what a span of that many rows will overwrite. One launch, nothing read back; a no-op
@@ -443,16 +442,21 @@ class ExactPool:
             if torch.cuda.is_current_stream_capturing():
                 self.verify_record()
             return
-        if checked:
-            self._check_ints(pool, slot_ids, *(() if accepted is None else (accepted,)))
-            self._check_pool(pool)
+        # the kernel reads the vectors by element: any contiguous shape of one entry per sequence
+        slot_ids, accepted = (
+            t.view(-1) if t is not None and t.ndim != 1 and t.is_contiguous() else t
+            for t in (slot_ids, accepted)
+        )
+        self._check_ints(pool, slot_ids, *(() if accepted is None else (accepted,)))
+        self._check_pool(pool)
         if (
-            not slot_ids.numel()
+            not self.slots * self.H
+            or not slot_ids.numel()
             or not 0 <= int(tokens) <= min(CHUNK, rec.cap)
             or (accepted is not None and accepted.numel() != slot_ids.numel())
         ):
             raise _refuse(
-                "a settlement without slots, with other counts than slots or with more rows than a chunk"
+                "a settlement on a pool without slots, without slot ids, with other counts than slot ids or with more rows than a chunk"
             )
         rec.settle(
             slot_ids,
@@ -534,7 +538,10 @@ class ExactPool:
                 raise _refuse("spans that leave the packed rows")
             if (q.data_ptr() | k.data_ptr() | v.data_ptr() | g.data_ptr()) % 16:
                 raise RuntimeError(_MISALIGNED)
-        self.settle(pool, slot_ids, accepted, tokens, checked=not checked)
+        if slot_ids.ndim != 1:
+            # the span takes a vector: refused before the settlement changes the slot
+            raise _refuse("slot ids that are not a vector")
+        self.settle(pool, slot_ids, accepted, tokens)
         self.span(
             pool,
             slot_ids,
