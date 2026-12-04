@@ -271,6 +271,8 @@ def load_sf_tma(
                 pred=tBpSFB,
             )
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         sf_stage += 1
         if sf_stage == sf_stages:
             sf_stage = i32(0)
@@ -552,6 +554,8 @@ def load_sf_swap(
                 pred=tBpSFB,
             )
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         sf_stage += 1
         if sf_stage == sf_stages:
             sf_stage = i32(0)

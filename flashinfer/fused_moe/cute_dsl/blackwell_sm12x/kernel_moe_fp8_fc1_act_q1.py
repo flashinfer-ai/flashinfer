@@ -250,6 +250,8 @@ def load_ab_gather(
             )
         cute.arch.sync_warp()
         cute.arch.cp_async_mbarrier_arrive_noinc(ab_full + stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         stage += 1
         if stage == stages:
             stage = cutlass.Int32(0)
@@ -331,6 +333,8 @@ def load_sf_gather(
             )
         cute.arch.sync_warp()
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         stage += 1
         if stage == stages:
             stage = cutlass.Int32(0)
@@ -507,6 +511,8 @@ def load_sf_tma(
             )
         cute.arch.sync_warp()
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         sf_stage += 1
         if sf_stage == sf_stages:
             sf_stage = i32(0)
@@ -789,6 +795,8 @@ def load_sf_swap(
             )
         cute.arch.sync_warp()
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         sf_stage += 1
         if sf_stage == sf_stages:
             sf_stage = i32(0)

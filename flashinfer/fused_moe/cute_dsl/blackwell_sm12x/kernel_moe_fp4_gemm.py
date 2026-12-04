@@ -397,6 +397,8 @@ def mma(
             cute.copy(s2r_sfa, tAsSFA[None, None, k], tCrSFA_v[None, None, k])
             cute.copy(s2r_sfb, tBsSFB[None, None, k], tCrSFB_v[None, None, k])
         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(a_empty + stage)
         cute.arch.mbarrier_arrive(b_empty + stage)
         stage += 1

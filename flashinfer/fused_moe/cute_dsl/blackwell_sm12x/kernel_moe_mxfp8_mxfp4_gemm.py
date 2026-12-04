@@ -430,6 +430,8 @@ def mma(
                     [tCrB[None, None, k_block], tCrSFB_frg[None, None, k_block, kb]],
                     acc,
                 )
+            # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+            cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.mbarrier_arrive(a_empty + stage_idx)
             cute.arch.mbarrier_arrive(b_empty + stage_idx)
             if cutlass.const_expr(stage_idx == ab_stages - 1):
