@@ -7,6 +7,7 @@ a chunked prefill, a decode step and a multi-token decode step of one token are 
 must carry the same output and LSE bytes in every wrapper and batch composition, and stay close to an fp32 reference. The
 bits are cuDNN's class, not FlashInfer's ``attention.bf16``; they are compared only with themselves."""
 
+import functools
 import math
 
 import pytest
@@ -391,8 +392,10 @@ def _capture(run):
 
 @pytest.mark.parametrize("q_len", [1, 4])
 def test_cuda_graph_decode_wrapper_follows_replans(q_len):
-    """use_cuda_graph=True decode: one capture, then replans (plan and fast_decode_plan) with other KV lengths, a padded
-    slot among them; each replay has the bits of an eager wrapper on that batch, padded rows zeros / LSE -inf."""
+    """use_cuda_graph=True decode in the serving engines' step loop: one capture, then a replan before every replay --
+    plan(), fast_decode_plan, and the begin_forward partial of fast_decode_plan with non_blocking=True -- with other KV
+    lengths (a padded slot, and a step that restates the previous batch, among them). Each replay has the bits of an eager
+    wrapper on that batch; padded rows are zeros with an LSE of -inf."""
     d, dtype, B = 128, torch.bfloat16, 3
     cache, perm, q = _graph_pool(d, dtype, B * q_len)
     i32 = dict(dtype=torch.int32, device="cuda")
@@ -413,14 +416,19 @@ def test_cuda_graph_decode_wrapper_follows_replans(q_len):
     steps = (
         ([300, 40, 129], "plan"),
         ([3000, 1500, 700], "fast"),
-        ([513, 0, 64], "plan"),
+        ([3000, 1500, 700], "partial"),
+        ([513, 0, 64], "partial"),
         ([4100, 2049, 8], "fast"),
         ([8, 4, 77], "plan"),
+        ([9, 5, 78], "partial"),
     )
+    serving_begin_forward = functools.partial(flashinfer.decode.fast_decode_plan, w)
     for kv_lens, how in steps:
         args = (*_graph_tables(kv_lens, perm), H_Q, H_KV, d, _GRAPH_PAGE)
         if how == "plan":
             w.plan(*args, **opts)
+        elif how == "partial":
+            serving_begin_forward(*args, non_blocking=True, **opts)
         else:
             flashinfer.decode.fast_decode_plan(
                 w,
@@ -497,6 +505,84 @@ def test_cuda_graph_prefill_wrapper_follows_replans():
         assert torch.equal(out[:n].view(torch.int16), ref_out.view(torch.int16)), q_lens
         assert torch.equal(lse[:n].view(torch.int32), ref_lse.view(torch.int32)), q_lens
         assert bool((out[n:] == 3.0).all()) and bool((lse[n:] == 3.0).all()), q_lens
+
+
+def test_decode_batch_sizes_share_a_graph_per_power_of_two():
+    """Decode batch sizes 5..8 run one cuDNN graph (the batch padded to 8); each request keeps the bits it has alone."""
+    d, dtype = 128, torch.bfloat16
+    cache, perm, q = _graph_pool(d, dtype, 8)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="cudnn", batch_invariant=True
+    )
+    lens = [700, 33, 4096, 129, 2048, 5, 300, 1500]
+    opts = dict(data_type=dtype, q_data_type=dtype)
+    alone = []
+    for r in range(8):
+        one = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="cudnn", batch_invariant=True
+        )
+        indptr, idx, last = _graph_tables(lens, perm)
+        one.plan(
+            indptr[r : r + 2] - indptr[r],
+            idx[int(indptr[r]) :],
+            last[r : r + 1],
+            H_Q,
+            H_KV,
+            d,
+            _GRAPH_PAGE,
+            **opts,
+        )
+        alone.append(one.run(q[r : r + 1], cache))
+    for b in (5, 6, 7, 8):
+        w.plan(*_graph_tables(lens[:b], perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+        out = w.run(q[:b].contiguous(), cache)
+        for r in range(b):
+            assert torch.equal(
+                out[r].view(torch.int16), alone[r][0].view(torch.int16)
+            ), (b, r)
+    assert len(w._batch_invariant._graphs) == 1
+
+
+def test_fingerprint_names_the_class_the_wrappers_run():
+    """fingerprint() follows the wrappers' routing: backend="cudnn" (and "auto" where FlashInfer's class has no kernel)
+    names cuDNN's class, a stable receipt per head dim, mode, member, dtype and architecture."""
+    from flashinfer.batch_invariant import fingerprint
+
+    op = "BatchDecodeWithPagedKVCacheWrapper"
+    fp = fingerprint(op, head_dim=128, backend="cudnn")
+    assert fp.startswith("attn-cudnn-bf16-d128-sm") and fp == fingerprint(
+        op, head_dim=128, backend="cudnn"
+    )
+    for other in (
+        dict(head_dim=64),
+        dict(head_dim=128, causal=False),
+        dict(head_dim=128, sinks=True),
+        dict(head_dim=128, lse_base="ln"),
+        dict(head_dim=128, dtype=torch.float16),
+    ):
+        assert fingerprint(op, backend="cudnn", **other) != fp, other
+    # the three wrappers compute one class per mode
+    assert (
+        fingerprint(
+            "BatchPrefillWithPagedKVCacheWrapper",
+            head_dim=128,
+            causal=True,
+            backend="cudnn",
+        )
+        == fp
+    )
+    with pytest.raises(BatchInvariantUnsupportedError):
+        fingerprint(op, head_dim=128, backend="cudnn", kv_dtype=torch.float8_e4m3fn)
+    # with the device: the class backend="auto" runs there; without it, FlashInfer's class
+    here = fingerprint(op, head_dim=128, device=torch.device("cuda"))
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", batch_invariant=True
+    )
+    runs_cudnn = isinstance(
+        w._batch_invariant, cudnn_class.CudnnBatchInvariantAttention
+    )
+    assert (here == fp) == runs_cudnn
+    assert not fingerprint(op, head_dim=128).startswith("attn-cudnn-")
 
 
 def test_auto_routes_by_architecture():

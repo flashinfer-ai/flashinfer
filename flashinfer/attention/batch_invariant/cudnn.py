@@ -37,6 +37,7 @@ ARCHS = ((9, 0), (10, 0), (10, 3))
 _LOG2E = 1.4426950408889634
 # the class's head dims; per-architecture limits (e.g. D256 prefill on SM100) are the graph's to decline
 _HEAD_DIMS = (64, 128, 256)
+_PAD_DENSE_BATCH = True
 
 
 def _f32(x: float) -> float:
@@ -90,6 +91,89 @@ def sm100_d256_prefill() -> bool:
         )
     except ImportError:
         return False
+
+
+def fingerprint(
+    head_dim: int,
+    causal: Optional[bool] = None,
+    custom_mask: bool = False,
+    lse_base: Optional[str] = None,
+    sinks: bool = False,
+    kv_dtype=None,
+    use_token_head_sf: bool = False,
+    dtype=None,
+    device=None,
+) -> str:
+    """The receipt of cuDNN's class: ``attn-cudnn-<dtype>-d<D>[-nc][-sink][-lse-<base>]-sm<cc>-<digest>``. The digest covers
+    the class, its numerical note and engine family, the architecture, the head dim, the dtype, the mask mode, the members
+    and the cuDNN-FE version; the batch, the lengths, the page size, the KV layout and the plan cuDNN picks do not enter it
+    (they do not change the bits). ``causal=None`` is the causal class. ``dtype``: the Q / K / V / O dtype (bf16 by
+    default). ``device``: the device whose architecture is named (the current CUDA device by default)."""
+    import hashlib
+
+    from ...utils import canonicalize_torch_dtype
+
+    cudnn = _cudnn()
+    if cudnn is None:
+        raise unsupported(
+            CLASS,
+            "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
+            "nvidia-cudnn-frontend >= 1.35",
+        )
+    if custom_mask or use_token_head_sf:
+        raise unsupported(
+            CLASS,
+            "custom_mask / use_token_head_sf",
+            "the causal or the non-causal class of an unscaled KV cache",
+        )
+    dt = torch.bfloat16 if dtype is None else canonicalize_torch_dtype(dtype)
+    if dt not in _DTYPES:
+        raise unsupported(CLASS, f"dtype {dt}", "fp16 or bf16")
+    if kv_dtype is not None and canonicalize_torch_dtype(kv_dtype) != dt:
+        raise unsupported(
+            CLASS,
+            f"kv_dtype {kv_dtype} with dtype {dt}",
+            "one fp16 or bf16 dtype for Q, K / V and O",
+        )
+    if lse_base not in (None, "log2", "ln"):
+        raise ValueError(f"lse_base {lse_base!r}: 'log2' or 'ln'")
+    D = int(head_dim)
+    if D not in _HEAD_DIMS:
+        raise unsupported(CLASS, f"head_dim {D}", "head dims 64, 128 or 256")
+    if device is None:
+        if not torch.cuda.is_available():
+            raise unsupported(
+                CLASS, "no CUDA device to name the architecture of", "a CUDA device"
+            )
+        device = torch.device("cuda", torch.cuda.current_device())
+    major, minor = compute_capability(torch.device(device))
+    if (major, minor) not in ARCHS:
+        raise unsupported(
+            CLASS, f"compute capability {major}.{minor}", "SM90, SM100 or SM103"
+        )
+    name = "bf16" if dt == torch.bfloat16 else "fp16"
+    tag = (
+        f"d{D}"
+        + ("" if causal is None or causal else "-nc")
+        + ("-sink" if sinks else "")
+    )
+    tag += f"-lse-{lse_base}" if lse_base else ""
+    arch = f"sm{major}{minor}"
+    ident = "|".join(
+        (
+            CLASS,
+            "BATCH_INVARIANT",
+            "sdpa_fwd_*_bi",
+            arch,
+            name,
+            tag,
+            f"cudnn-frontend {cudnn.__version__}",
+        )
+    )
+    return (
+        f"attn-cudnn-{name}-{tag}-{arch}-"
+        + hashlib.sha256(ident.encode()).hexdigest()[:16]
+    )
 
 
 def _class_reasons(message: str) -> str:
@@ -165,6 +249,7 @@ class CudnnBatchInvariantAttention:
         self.workspace = float_workspace_buffer
         self._own_ws: Optional[torch.Tensor] = None
         self._graphs: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._staging: dict = {}
         self._total_q = 0
         self._planned = None
         # use_cuda_graph=True: the capacities of the caller's buffers, then (first plan) the fixed geometry and the device
@@ -576,7 +661,10 @@ class CudnnBatchInvariantAttention:
                 and int(kv_lens.min()) == int(kv_lens.max())
             )
         if dense:
-            Bc, Sq = B, int(q_lens[0])
+            # decode: the batch is padded to a power of two (slots without rows, keys or pages; run() stages q / out through
+            # padded buffers) so that a serving loop reuses one cuDNN graph per bucket instead of building one per batch size
+            Bc = _pow2(B) if self.kind == "decode" and _PAD_DENSE_BATCH else B
+            Sq = int(q_lens[0])
         else:
             Bc, Sq = _pow2(max(B, 1)), _pow2(max(int(q_lens.max()) if B else 1, 1))
         seq_q = torch.zeros(Bc, dtype=torch.int32)
@@ -1091,6 +1179,18 @@ class CudnnBatchInvariantAttention:
                 k.transpose(1, 2),
                 v.transpose(1, 2),
             )  # the pool as the graph declares it, [pages, Hkv, page, D]
+        staged = None
+        if p["dense"]:
+            # dense Q / O / Stats are (B, H, S, D) operands of the graph's batch; a batch padded to its power of two runs
+            # through staging buffers whose padded rows (no query rows, keys or pages) the class never reads into a token
+            Bc, Sq, Hq = p["Bc"], p["Sq"], p["Hq"]
+            if q.shape[0] != Bc * Sq:
+                staged = (out, stats)
+                q, out, stats = self._stage(q, stats is not None, Bc * Sq)
+            q = q.view(Bc, Sq, Hq, -1).transpose(1, 2)
+            out = out.view(Bc, Sq, Hq, -1).transpose(1, 2)
+            if stats is not None:
+                stats = stats.view(Bc, Sq, Hq, 1).transpose(1, 2)
         vp = {
             nodes["q"]: q,
             nodes["k"]: k,
@@ -1114,6 +1214,31 @@ class CudnnBatchInvariantAttention:
         if sinks is not None:
             vp[nodes["sink"]] = sinks.view(1, -1, 1, 1)
         g.execute(vp, self._workspace(ws_bytes), handle=handle)
+        if staged is not None:
+            rows = staged[0].shape[0]
+            staged[0].copy_(
+                out.transpose(1, 2).reshape(-1, *staged[0].shape[1:])[:rows]
+            )
+            if staged[1] is not None:
+                staged[1].copy_(
+                    stats.transpose(1, 2).reshape(-1, staged[1].shape[1])[:rows]
+                )
+
+    def _stage(self, q: torch.Tensor, with_stats: bool, rows: int):
+        """Padded copies of q (zero rows past the batch) and padded O / Stats outputs, kept per shape."""
+        key = (rows, *q.shape[1:], q.dtype, with_stats)
+        buf = self._staging.get(key)
+        if buf is None:
+            buf = (
+                torch.zeros(rows, *q.shape[1:], dtype=q.dtype, device=q.device),
+                torch.empty(rows, *q.shape[1:], dtype=q.dtype, device=q.device),
+                torch.empty(rows, q.shape[1], dtype=torch.float32, device=q.device)
+                if with_stats
+                else None,
+            )
+            self._staging[key] = buf
+        buf[0][: q.shape[0]].copy_(q)
+        return buf
 
     def _workspace(self, nbytes: int) -> torch.Tensor:
         if self.workspace.numel() * self.workspace.element_size() >= nbytes:
