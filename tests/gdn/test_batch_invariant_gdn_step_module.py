@@ -258,3 +258,83 @@ def test_launches_on_a_slot_that_does_not_exist_write_nothing(slot):
     for t, b in zip(wides, before, strict=True):
         assert torch.equal(t, b)
     assert torch.equal(_bi(pool, [1], _cut(x, 1, 2)), ref[1:2])
+
+
+def _guarded_pool_views(x, s0, ref):
+    pool = torch.zeros(2, HV, D, D, device="cuda")
+    pool[1] = s0
+    assert torch.equal(_bi(pool, [1], _cut(x, 0, 1)), ref[0:1])
+    gp = get_pool(pool, HQ)
+    rows = gp.slots * spec.CHUNK
+    wides, views = zip(
+        *(
+            _inside(t)
+            for t in (
+                pool,
+                *gp._side(),
+                torch.full((rows, HQ, D), 3.0, dtype=torch.bfloat16, device="cuda"),
+                torch.full((rows, HV, D), 3.0, dtype=torch.bfloat16, device="cuda"),
+                torch.full((rows, HV), 3.0, device="cuda"),
+                torch.full((rows, HV), 3.0, device="cuda"),
+            )
+        ),
+        strict=True,
+    )
+    return pool, wides, views[0], views[1:10], views[10:]
+
+
+INT_MIN = -(1 << 31)
+
+
+@pytest.mark.parametrize(
+    "start,end", [(0, 2), (-1, 1), (1, 0), (1, INT_MIN), ((1 << 31) - 1, -2)]
+)
+def test_span_and_stash_skip_a_row_range_outside_the_inputs(start, end):
+    """Rows ``[start, end)`` that are not rows of the inputs are neither read nor kept, also when ``end - start``
+    does not fit an int32."""
+    x, s0 = _inputs(3, 10)
+    ref = _reference(x, s0)
+    pool, wides, state, side, hist = _guarded_pool_views(x, s0, ref)
+    before = [t.clone() for t in wides]
+    mod = gdn_pool._module()
+    q, k, v, g, beta = _cut(x, 1, 2)
+    slot, st, en, one = _i32([1]), _i32([start]), _i32([end]), _i32([1])
+    out = torch.full_like(v, 7.0)
+    mod.span(q, k, v, g, beta, slot, st, en, one, out, state, *side, D**-0.5)
+    mod.stash(k, v, g, beta, slot, st, en, state, side[1], *hist)
+    torch.cuda.synchronize()
+    assert torch.equal(out, torch.full_like(v, 7.0))
+    for t, b in zip(wides, before, strict=True):
+        assert torch.equal(t, b)
+    assert torch.equal(_bi(pool, [1], _cut(x, 1, 2)), ref[1:2])
+
+
+@pytest.mark.parametrize("slot", [-1, 0])
+def test_a_pool_without_slots_gives_nan_rows(slot):
+    """A step or a span on empty pool and side buffers has no slot to read: NaN rows, no fault."""
+    x, _ = _inputs(1, 11)
+    q, k, v, g, beta = x
+    mod = gdn_pool._module()
+
+    def empty(*shape, dtype=torch.bfloat16):
+        return torch.zeros((0, *shape), dtype=dtype, device="cuda")
+
+    f32, ch = torch.float32, spec.CHUNK
+    state = empty(HV, D, D, dtype=f32)
+    side = (
+        empty(HV, D, D), empty(HV, dtype=torch.int32), empty(HV, ch, dtype=f32), empty(HV, ch, dtype=f32),
+        empty(ch, HV, D), empty(HV, ch, ch), empty(HV, ch, ch), empty(HV, ch, D), empty(HV, ch, D),
+    )  # fmt: skip
+    none, zero, one = _i32([slot]), _i32([0]), _i32([1])
+    out = torch.zeros_like(v)
+    mod.gdn_batch_invariant_decode_step(
+        q, k, v, g, beta, none, out, state, *side, D**-0.5
+    )
+    torch.cuda.synchronize()
+    assert torch.isnan(out.float()).all()
+    out.zero_()
+    mod.gdn_batch_invariant_decode_span(
+        q, k, v, g, beta, none, zero, one, zero, out, state, *side, D**-0.5
+    )
+    torch.cuda.synchronize()
+    assert torch.isnan(out.float()).all()

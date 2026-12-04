@@ -225,9 +225,10 @@ def _step_kernel(
     ntok = Int32(1)
     if cutlass.const_expr(SPAN):
         row0 = ptx.ld_global_s32(starts.iterator.toint() + Int64(b) * 4)
-        ntok = ptx.ld_global_s32(ends.iterator.toint() + Int64(b) * 4) - row0
+        row1 = ptx.ld_global_s32(ends.iterator.toint() + Int64(b) * 4)
+        ntok = row1 - row0
         e = ptx.ld_global_s32(prefix.iterator.toint() + Int64(b) * 4)
-        ptx.exit_if(_i(row0 < 0) | _i(ntok < 0) | _i(row0 + ntok > num_tokens))
+        ptx.exit_if(_i(row0 < 0) | _i(row1 < row0) | _i(row1 > num_tokens))
         # a launch without an output builds rows a prefill left unbuilt, and nothing else
         ptx.exit_if((1 - hout) & _i(c0 != PENDING))
         eneg = _i(e < 0)
@@ -1043,8 +1044,9 @@ def _stash_kernel(
     slot = ptx.ld_global_s32(idx.iterator.toint() + Int64(i) * 4)
     ptx.exit_if(_i(slot < 0) | _i(slot >= Int32(state.shape[0])))
     start = ptx.ld_global_s32(starts.iterator.toint() + Int64(i) * 4)
-    n = ptx.ld_global_s32(ends.iterator.toint() + Int64(i) * 4) - start
-    ptx.exit_if(_i(start < 0) | _i(n < 0) | _i(start + n > Int32(k.shape[0])))
+    end = ptx.ld_global_s32(ends.iterator.toint() + Int64(i) * 4)
+    n = end - start
+    ptx.exit_if(_i(start < 0) | _i(end < start) | _i(end > Int32(k.shape[0])))
     if j == 0:
         mark = _sel(n > 0, Int32(PENDING), Int32(STALE))
         for h in cutlass.range(tid, HV, NTHR):
