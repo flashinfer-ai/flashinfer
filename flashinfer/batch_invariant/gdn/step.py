@@ -464,15 +464,13 @@ def _step_kernel(
             csp = _sel(p < 32, c0p, c1p)
             ptx.st_shared_f32(cssm + lane * 4, g0)
             ptx.st_shared_f32(cssm + (lane + 32) * 4, g1)
-            ptx.st_shared_f32(
-                Tsm + lane * 4, _sel(lane <= p, F.ex2_approx(F.sub(csp, g0)), Z)
-            )
+            ptx.st_shared_f32(Tsm + lane * 4, _sel(lane <= p, F.ex2(F.sub(csp, g0)), Z))
             ptx.st_shared_f32(
                 Tsm + (lane + 32) * 4,
-                _sel(lane + 32 <= p, F.ex2_approx(F.sub(csp, g1)), Z),
+                _sel(lane + 32 <= p, F.ex2(F.sub(csp, g1)), Z),
             )
             if lane == 0:
-                ptx.st_shared_f32(misc, F.ex2_approx(csp))
+                ptx.st_shared_f32(misc, F.ex2(csp))
         Breg = _load_b(_sel((lane & 7) == 0, Ks + p * (SD * 2), Qs), lane)
         Areg = _load_a(Ss + warp * (16 * SD * 2), lane)
         if cutlass.const_expr(not SPAN):
@@ -844,14 +842,14 @@ def _step_kernel(
             if tid < CH:
                 ptx.st_shared_f32(
                     Tsm + tid * 4,
-                    F.ex2_approx(F.add(cs63, F.neg(ptx.ld_shared_f32(cssm + tid * 4)))),
+                    F.ex2(F.add(cs63, F.neg(ptx.ld_shared_f32(cssm + tid * 4)))),
                 )
             if warp == 1:
                 gg = F.lg2_approx(F.add(Float32(1.0), Float32(1e-10)))
                 gs0, gs1 = _gate_scan(gg, gg, lane)
                 if lane == 31:
-                    ptx.st_shared_f32(misc + 4, F.ex2_approx(gs1))
-                    ptx.st_shared_f32(misc + 8, F.ex2_approx(cs63))
+                    ptx.st_shared_f32(misc + 4, F.ex2(gs1))
+                    ptx.st_shared_f32(misc + 8, F.ex2(cs63))
             cute.arch.sync_threads()
             if cutlass.const_expr(SPAN):
                 blk_hi = Vs
@@ -1195,20 +1193,23 @@ def _kernel(kind: str, device: torch.device):
         # the first use of a device loads the three kernels and launches each once, as the one nvcc module did
         for other in ("step", "span", "stash"):
             _compiled(other, key)
-        _first_launches(device, key)
+        if not _first_launches(device, key):
+            # inside a graph capture: the next call outside one launches them
+            return _compiled(kind, key)
         _KEYS[device] = key
     return _compiled(kind, key)
 
 
-def _first_launches(device: torch.device, key: tuple) -> None:
+def _first_launches(device: torch.device, key: tuple) -> bool:
     """One launch of each kernel on a slot that does not exist (its CTAs end at once): a kernel's first launch waits
     for the work queued on its stream, so it happens here rather than at a later call. Not inside a graph capture."""
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
-            return
+            return False
         # without room for the dummy tensors the kernels launch first at their first call instead
         with contextlib.suppress(torch.cuda.OutOfMemoryError):
             _launch_on_no_slot(device, key)
+    return True
 
 
 def _launch_on_no_slot(device: torch.device, key: tuple) -> None:
@@ -1271,16 +1272,16 @@ def _check_step(q, k, v, g, beta, out, state, side, span: bool, scale) -> None:
     T, _, HV = _check_rows(k, v, g, beta)
     if q.shape != k.shape or not q.is_contiguous():
         _refuse("q and k take the same contiguous shape")
-    if out.shape != v.shape and not (span and out.shape[0] == 0):
+    if out.shape != v.shape and not (span and out.ndim == 3 and out.shape[0] == 0):
         _refuse("the output takes v's shape")
     if not out.is_contiguous() or not state.is_contiguous():
         _refuse("the output and the pool must be contiguous")
     if state.ndim != 4 or state.shape[1:] != (HV, D, D):
         _refuse("the pool is [slots, v heads, 128, 128]")
     state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows = side
-    cap = cnt.shape[0]
+    cap = cnt.shape[0] if cnt.ndim == 2 else -1
     if (
-        cnt.ndim != 2
+        cap < 0
         or state.shape[0] > cap
         or cnt.shape != (cap, HV)
         or state_bf16.shape != (cap, HV, D, D)
@@ -1329,7 +1330,7 @@ class StepModule:
         q, k, v, g, beta, slots, out, state, state_bf16, cnt, ring_l, ring_b, kn,
         m_rows, x_rows, vks_rows, nv_rows, scale,
     ) -> None:  # fmt: skip
-        if slots.numel() != q.shape[0]:
+        if q.ndim != 3 or slots.numel() != q.shape[0]:
             raise RuntimeError("a step takes one token per slot")
         _check_step(
             q, k, v, g, beta, out, state,

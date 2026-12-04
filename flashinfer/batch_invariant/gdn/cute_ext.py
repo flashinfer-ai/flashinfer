@@ -30,20 +30,14 @@ def _f32_asm(code: str, a, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def lg2_approx(a, *, loc=None, ip=None) -> Float32:
-    """PTX ``lg2.approx.f32`` (MUFU.LG2)."""
-    return _f32_asm("lg2.approx.f32 $0, $1;", a, loc, ip)
-
-
-@dsl_user_op
-def ex2_approx(a, *, loc=None, ip=None) -> Float32:
-    """PTX ``ex2.approx.f32`` (MUFU.EX2), without flush-to-zero."""
-    return _f32_asm("ex2.approx.f32 $0, $1;", a, loc, ip)
+    """PTX ``lg2.approx.ftz.f32`` (MUFU.LG2), the prefill's instruction."""
+    return _f32_asm("lg2.approx.ftz.f32 $0, $1;", a, loc, ip)
 
 
 @dsl_user_op
 def rsqrt_approx(a, *, loc=None, ip=None) -> Float32:
-    """PTX ``rsqrt.approx.f32`` (MUFU.RSQ)."""
-    return _f32_asm("rsqrt.approx.f32 $0, $1;", a, loc, ip)
+    """PTX ``rsqrt.approx.ftz.f32`` (MUFU.RSQ), the prefill's instruction."""
+    return _f32_asm("rsqrt.approx.ftz.f32 $0, $1;", a, loc, ip)
 
 
 @dsl_user_op
@@ -107,7 +101,6 @@ class GdnF32(CuteF32):
     sub = staticmethod(sub_rn)
     neg = staticmethod(neg_f32)
     lg2_approx = staticmethod(lg2_approx)
-    ex2_approx = staticmethod(ex2_approx)
     rsqrt_approx = staticmethod(rsqrt_approx)
     bf16x2 = staticmethod(cvt_bf16x2)
     widen_bits = staticmethod(bf16_bits_as_f32)

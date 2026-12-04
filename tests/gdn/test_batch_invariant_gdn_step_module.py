@@ -82,6 +82,8 @@ CASES = {
     "kn_too_small": lambda a: a.update(kn=a["kn"][:1]),
     "nv_rows_strided": lambda a: a.update(nv_rows=_strided(a["nv_rows"])),
     "cnt_strided": lambda a: a.update(cnt=_strided(a["cnt"])),
+    "cnt_0d": lambda a: a.update(cnt=torch.zeros((), dtype=torch.int32, device="cuda")),
+    "q_0d": lambda a: a.update(q=torch.zeros((), dtype=torch.bfloat16, device="cuda")),
     "pool_larger_than_side": lambda a: a.update(
         state=torch.zeros(a["cnt"].shape[0] + 2, HV, D, D, device="cuda")
     ),
@@ -359,3 +361,61 @@ def test_kernel_name_carries_kind_and_architecture_only(kind, monkeypatch):
     step._compiled.__wrapped__(kind, key)
     name = step.jit.sanitize_symbol_name(f"gdn_bi_{kind}_{key[1]}")
     assert seen == [(step.MODULE, name)]
+
+
+def test_decode_equals_prefill_when_a_decay_is_subnormal():
+    """Rows whose only term is a decay below 2^-126: the step and span kernels flush it to zero as the prefill does."""
+    (q, k, v, g, beta), s0 = _inputs(128, 12)
+    g = torch.full_like(g, -1.4405)
+    beta = beta.clone()
+    beta[:64] = 0
+    x = (q, k, v, g, beta)
+
+    def pool():
+        p = torch.zeros(2, HV, D, D, device="cuda")
+        p[0] = s0 * 40
+        return p
+
+    a, b, c = pool(), pool(), pool()
+    ref = flashinfer.chunk_gated_delta_rule(
+        q, k, v, g, beta, initial_state=a, state_indices=_i32([0]), cu_seqlens=_i32([0, 128]),
+        use_qk_l2norm_in_kernel=True, gate_domain="log", batch_invariant=True,
+    )  # fmt: skip
+    steps = torch.cat([_bi(b, [0], _cut(x, p, p + 1)) for p in range(128)])
+    spans = torch.cat(
+        [
+            flashinfer.chunk_gated_delta_rule(
+                *_cut(x, p, p + 8),
+                initial_state=c,
+                state_indices=_i32([0]),
+                cu_seqlens=_i32([0, 8]),
+                prefix_lens=_i32([p]),
+                use_qk_l2norm_in_kernel=True,
+                gate_domain="log",
+                batch_invariant=True,
+            )  # fmt: skip
+            for p in range(0, 128, 8)
+        ]
+    )
+    # the input reaches the regime: late rows of the first chunk are the flushed decay alone
+    assert (ref[60:64] == 0).all() and (ref[:40] != 0).any(dim=-1).all()
+    assert torch.equal(steps.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(spans.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(b, a) and torch.equal(c, a)
+
+
+def test_warm_up_launches_skipped_in_a_capture_run_at_the_next_call(monkeypatch):
+    """A first load inside a graph capture leaves the device unrecorded, so the launches happen once outside one."""
+    from flashinfer.batch_invariant.gdn import step
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    calls = []
+    monkeypatch.setattr(step, "_KEYS", {})
+    monkeypatch.setattr(step, "_launch_on_no_slot", lambda d, k: calls.append(d))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    step._kernel("step", device)
+    assert calls == [] and device not in step._KEYS
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    step._kernel("step", device)
+    step._kernel("span", device)
+    assert calls == [device] and device in step._KEYS
