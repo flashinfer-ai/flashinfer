@@ -59,6 +59,25 @@ def test_kernel_name_covers_every_config_value(monkeypatch):
     assert names[-1] == names[0]
 
 
+def test_key_files_include_shared_helpers(monkeypatch):
+    """Edits to the shared norm or CuTe helper sources invalidate every norm kernel."""
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+
+    seen = []
+    monkeypatch.setattr(
+        cute_dsl_core,
+        "build_and_load_cute_dsl_kernel",
+        lambda module, name, fn, extra_key_files: seen.append(extra_key_files),
+    )
+    norm_utils.build_and_load_norm_kernel(
+        "cute_rmsnorm", lambda: None, (__file__,), kind="rmsnorm"
+    )
+    (key_files,) = seen
+    assert __file__ in key_files
+    assert norm_utils.__file__ in key_files
+    assert cute_dsl_utils.__file__ in key_files
+
+
 def test_disabled_disk_cache_compiles_without_artifacts(monkeypatch, tmp_path):
     """FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 compiles but writes nothing."""
     _use_tmp_jit_dir(monkeypatch, tmp_path)

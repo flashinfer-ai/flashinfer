@@ -24,7 +24,6 @@ Includes:
 
 import functools
 import math
-import os
 
 import cutlass
 import cutlass.cute as cute
@@ -52,9 +51,9 @@ from ..utils import (
     build_and_load_norm_kernel,
 )
 
-_NORM_UTILS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "utils.py")
-# Sources whose edits invalidate this file's kernels in the CuTe-DSL disk cache.
-_KEY_FILES = (__file__, _NORM_UTILS_FILE)
+# This file's own sources for the CuTe-DSL disk cache key; the shared norm and
+# CuTe helpers are added by build_and_load_norm_kernel.
+_KEY_FILES = (__file__,)
 
 
 # =============================================================================
