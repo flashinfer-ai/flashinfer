@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import flashinfer
+from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 from flashinfer.batch_invariant.gdn import pool as gdn_pool
 from flashinfer.batch_invariant.gdn import spec
 from flashinfer.batch_invariant.gdn.pool import get_pool
@@ -152,6 +153,20 @@ def test_state_follows_the_pool_through_another_tensor_object():
     assert torch.equal(torch.cat(rows), ref)
 
 
+def test_a_longer_pool_on_memory_registered_through_a_shorter_import_is_refused():
+    """An import of two slots has a storage of two slots: the whole buffer on the same memory is refused, not run on
+    side buffers that do not hold its slots, and the open rows stay."""
+    x, s0 = _inputs(4, 21)
+    ref = _reference(x, s0)
+    whole = torch.zeros(6, HV, D, D, device="cuda")
+    whole[0] = s0
+    short = torch.from_dlpack(whole[:2])
+    assert torch.equal(_bi(short, [0], _cut(x, 0, 1)), ref[0:1])
+    with pytest.raises(BatchInvariantUnsupportedError):
+        _bi(whole, [0], _cut(x, 1, 2))
+    assert torch.equal(_bi(short, [0], _cut(x, 1, 2)), ref[1:2])
+
+
 def test_span_and_stash_entries_refuse_what_they_cannot_index():
     x, s0 = _inputs(4, 17)
     pool = torch.zeros(3, HV, D, D, device="cuda")
@@ -192,33 +207,54 @@ def test_span_and_stash_entries_refuse_what_they_cannot_index():
         assert torch.equal(t, b)
 
 
-def test_launches_on_a_slot_that_does_not_exist_write_nothing():
-    """What the module's first launches rely on: a launch whose slot is out of range leaves the pool, its side
-    buffers and the kept rows as they were (a step returns NaN rows)."""
+def _inside(t):
+    """A copy of ``t`` as the middle of a buffer with one slot's rows of margin on both sides."""
+    n = t.shape[0]
+    wide = torch.zeros((3 * n, *t.shape[1:]), dtype=t.dtype, device=t.device)
+    wide[n : 2 * n] = t
+    return wide, wide[n : 2 * n]
+
+
+@pytest.mark.parametrize("slot", [-1, 2, 1 << 30, -(1 << 30)])
+def test_launches_on_a_slot_that_does_not_exist_write_nothing(slot):
+    """What the module's first launches rely on: a launch whose slot is out of range writes nothing, neither in the
+    pool, its side buffers and the kept rows nor around them (a step returns NaN rows)."""
     x, s0 = _inputs(3, 9)
     ref = _reference(x, s0)
     pool = torch.zeros(2, HV, D, D, device="cuda")
     pool[1] = s0
     assert torch.equal(_bi(pool, [1], _cut(x, 0, 1)), ref[0:1])
     gp = get_pool(pool, HQ)
+    assert gp.slots == 2
     mod = gdn_pool._module()
-    side = gp._side()
     rows = gp.slots * spec.CHUNK
-    hist = (
-        torch.full((rows, HQ, D), 3.0, dtype=torch.bfloat16, device="cuda"),
-        torch.full((rows, HV, D), 3.0, dtype=torch.bfloat16, device="cuda"),
-        torch.full((rows, HV), 3.0, device="cuda"),
-        torch.full((rows, HV), 3.0, device="cuda"),
+    wides, views = zip(
+        *(
+            _inside(t)
+            for t in (
+                pool,
+                *gp._side(),
+                torch.full((rows, HQ, D), 3.0, dtype=torch.bfloat16, device="cuda"),
+                torch.full((rows, HV, D), 3.0, dtype=torch.bfloat16, device="cuda"),
+                torch.full((rows, HV), 3.0, device="cuda"),
+                torch.full((rows, HV), 3.0, device="cuda"),
+            )
+        ),
+        strict=True,
     )
-    before = [t.clone() for t in (pool, *side, *hist)]
+    state, side, hist = views[0], views[1:10], views[10:]
+    before = [t.clone() for t in wides]
     q, k, v, g, beta = _cut(x, 1, 2)
-    none, zero = _i32([-1]), _i32([0])
+    none, zero, one = _i32([slot]), _i32([0]), _i32([1])
     out = torch.zeros_like(v)
-    mod.step(q, k, v, g, beta, none, out, pool, *side, D**-0.5)
+    mod.step(q, k, v, g, beta, none, out, state, *side, D**-0.5)
     assert torch.isnan(out.float()).all()
-    mod.span(q, k, v, g, beta, none, zero, zero, zero, gp._no_out, pool, *side, D**-0.5)
-    mod.stash(k, v, g, beta, none, zero, zero, pool, gp.cnt, *hist)
+    no_out = gp._no_out
+    mod.span(q, k, v, g, beta, none, zero, zero, zero, no_out, state, *side, D**-0.5)
+    mod.span(q, k, v, g, beta, none, zero, one, zero, out, state, *side, D**-0.5)
+    mod.stash(k, v, g, beta, none, zero, zero, state, side[1], *hist)
+    mod.stash(k, v, g, beta, none, zero, one, state, side[1], *hist)
     torch.cuda.synchronize()
-    for t, b in zip((pool, *side, *hist), before, strict=True):
+    for t, b in zip(wides, before, strict=True):
         assert torch.equal(t, b)
     assert torch.equal(_bi(pool, [1], _cut(x, 1, 2)), ref[1:2])
