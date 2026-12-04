@@ -773,7 +773,7 @@ struct KernelParams {
                        "must have a page stride of", pageStrideOfTokens, "but got",
                        options.kStrideBatch);
       uint64_t const numRowsK =
-          options.mNumPagesInMemPool > 0
+          options.isMla() && options.mNumPagesInMemPool > 0
               ? static_cast<uint64_t>(options.mNumPagesInMemPool) * options.mNumTokensPerPage
               : static_cast<uint64_t>(INT_MAX);
       shapeK = std::vector<uint64_t>{static_cast<uint64_t>(options.mHeadDimQk), numRowsK};
