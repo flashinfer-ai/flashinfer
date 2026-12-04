@@ -48,6 +48,19 @@ def require_h100():
         pytest.skip("requires the qualified cuDNN paged runtime")
 
 
+def require_long_key_target():
+    if not torch.cuda.is_available():
+        pytest.skip("requires H100 or H200")
+    p = torch.cuda.get_device_properties(0)
+    if (
+        p.name not in ("NVIDIA H100 80GB HBM3", "NVIDIA H200")
+        or p.multi_processor_count != 132
+    ):
+        pytest.skip("requires the qualified H100 80GB HBM3 or H200 target")
+    if not fp._cudnn_supports_paged_auto():
+        pytest.skip("requires the qualified cuDNN paged runtime")
+
+
 @pytest.mark.parametrize("first", ["fa2", "fa3", "cudnn"])
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize("caller_table", [False, True])
@@ -562,16 +575,7 @@ def test_hopper_work_boundary_preserves_captures(
 @pytest.mark.parametrize("layout,page", [("HND", 16), ("NHD", 64)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_hopper_long_keys_route_to_cudnn_and_match_fa3(dtype, layout, page, nk):
-    if not torch.cuda.is_available():
-        pytest.skip("requires H100 or H200")
-    p = torch.cuda.get_device_properties(0)
-    if (
-        p.name not in ("NVIDIA H100 80GB HBM3", "NVIDIA H200")
-        or p.multi_processor_count != 132
-    ):
-        pytest.skip("requires the qualified H100 80GB HBM3 or H200 target")
-    if not fp._cudnn_supports_paged_auto():
-        pytest.skip("requires the qualified cuDNN paged runtime")
+    require_long_key_target()
     torch.manual_seed(0)
     qs, ks, hq, hk, d = [1024, 129], [nk, 4096], 16, 4, 256
     pages = [(n + page - 1) // page for n in ks]
@@ -611,3 +615,92 @@ def test_hopper_long_keys_route_to_cudnn_and_match_fa3(dtype, layout, page, nk):
         outs[backend] = w.run(q, (kv[:, 0], kv[:, 1]))
     tol = 0.002 if dtype == torch.float16 else 0.01
     torch.testing.assert_close(outs["auto"], outs["fa3"], atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hopper_long_key_capture_survives_replan_across_32k(dtype):
+    require_long_key_target()
+    torch.manual_seed(0)
+    layout, page, hq, hk, d = "NHD", 64, 16, 4, 256
+    qs, top = [1024, 129], 65536
+    capacity = (top + 4096) // page
+    qptr = torch.tensor([0, *accumulate(qs)], dtype=torch.int32)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(256 << 20, dtype=torch.uint8, device="cuda"),
+        layout,
+        backend="auto",
+        use_cuda_graph=True,
+        qo_indptr_buf=qptr.cuda(),
+        paged_kv_indptr_buf=torch.zeros(3, dtype=torch.int32, device="cuda"),
+        paged_kv_indices_buf=torch.zeros(capacity, dtype=torch.int32, device="cuda"),
+        paged_kv_last_page_len_buf=torch.zeros(2, dtype=torch.int32, device="cuda"),
+    )
+    reference = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(256 << 20, dtype=torch.uint8, device="cuda"), layout, backend="fa3"
+    )
+    q = torch.randn(sum(qs), hq, d, dtype=dtype, device="cuda")
+    # Twice the reserved pages, so each replan can address a different subset.
+    kv = cache_layout(
+        torch.randn(2 * capacity, 2, hk, page, d, dtype=dtype, device="cuda"), layout
+    )
+    out = torch.empty_like(q)
+    lse = torch.empty(sum(qs), hq, dtype=torch.float32, device="cuda")
+
+    def plan(wrapper, ks, indices):
+        pages = [(n + page - 1) // page for n in ks]
+        wrapper.plan(
+            qptr,
+            torch.tensor([0, *accumulate(pages)], dtype=torch.int32),
+            indices[: sum(pages)],
+            torch.tensor(
+                [n - (m - 1) * page for n, m in zip(ks, pages, strict=True)],
+                dtype=torch.int32,
+            ),
+            hq,
+            hk,
+            d,
+            page,
+            causal=True,
+            q_data_type=dtype,
+            seq_lens=torch.tensor(ks, dtype=torch.int32),
+            max_token_per_sequence=max(qs),
+            max_sequence_kv=max(ks),
+        )
+
+    def run():
+        return w.run(
+            q, (kv[:, 0], kv[:, 1]), out=out, lse=lse, return_lse=True, lse_base="ln"
+        )
+
+    def check(ks, indices):
+        plan(reference, ks, indices)
+        expected, expected_lse = reference.run(
+            q, (kv[:, 0], kv[:, 1]), return_lse=True, lse_base="ln"
+        )
+        tol = 0.002 if dtype == torch.float16 else 0.01
+        torch.testing.assert_close(out, expected, atol=tol, rtol=tol)
+        torch.testing.assert_close(lse, expected_lse, atol=0.002, rtol=0.002)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        indices = torch.randperm(2 * capacity, dtype=torch.int32, device="cuda")
+        plan(w, [top, 4096], indices)
+        assert w._backend == "cudnn"
+        for _ in range(3):
+            run()
+        check([top, 4096], indices)
+        # Hopper captures the exact declared bound; later plans stay within it.
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        for ks in ([20000, 4096], [top, 4096]):
+            indices = torch.randperm(2 * capacity, dtype=torch.int32, device="cuda")
+            plan(w, ks, indices)
+            assert w._backend == "cudnn"
+            out.fill_(float("nan"))
+            lse.fill_(float("nan"))
+            graph.replay()
+            check(ks, indices)
+        stream.synchronize()
+    graph.reset()
