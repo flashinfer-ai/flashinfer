@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import ctypes
 import importlib
 import json
 import os
@@ -865,6 +866,52 @@ def _capture_on_side_stream(body):
     return graph
 
 
+class _EdgeData(ctypes.Structure):
+    """``CUgraphEdgeData``."""
+
+    _fields_ = [
+        ("from_port", ctypes.c_ubyte),
+        ("to_port", ctypes.c_ubyte),
+        ("type", ctypes.c_ubyte),
+        ("reserved", ctypes.c_ubyte * 5),
+    ]
+
+
+def _graph_edge_data(graph, capacity=8):
+    """``(from_port, to_port, type)`` of every edge of ``graph``, or ``None``
+    where the driver library cannot be asked.
+
+    The driver's ``cuGraphGetEdges_v2`` is called directly. The Python
+    bindings cannot be used for this: their edge-data query is named
+    ``cuGraphGetEdges_v2`` in cuda-bindings 12.x and ``cuGraphGetEdges`` in
+    13.x (where the 12.x query without edge data is gone), and in both
+    12.9.4 and 13.0.3 the edge data they return is not what the driver
+    wrote."""
+    try:
+        library = ctypes.CDLL(
+            "nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1"
+        )
+        query = library.cuGraphGetEdges_v2
+    except (OSError, AttributeError):
+        return None
+    query.restype = ctypes.c_int
+    query.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(_EdgeData),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    sources = (ctypes.c_void_p * capacity)()
+    targets = (ctypes.c_void_p * capacity)()
+    data = (_EdgeData * capacity)()
+    count = ctypes.c_size_t(capacity)
+    status = query(int(graph), sources, targets, data, ctypes.byref(count))
+    assert status == 0, f"cuGraphGetEdges_v2 returned {status}"
+    assert count.value <= capacity
+    return [(e.from_port, e.to_port, e.type) for e in data[: count.value]]
+
+
 @pytest.mark.parametrize("backend", ["auto", "specialized"])
 @pytest.mark.parametrize(
     "enable_pdl,programmatic", [(None, True), (True, True), (False, False)]
@@ -873,10 +920,9 @@ def test_captured_launch_carries_the_pdl_attribute(backend, enable_pdl, programm
     """What a CUDA graph records for the launch itself. Two calls back to
     back give two kernel nodes and one edge: launched with programmatic
     stream serialization, the second node's dependency on the first is a
-    programmatic one, and the driver refuses to report such an edge through
-    the query that carries no edge data (CUDA_ERROR_LOSSY_QUERY); a plain
-    launch leaves a default edge, which that query returns. Fails if the
-    kernel is launched without ``use_pdl``."""
+    programmatic one, leaving the first node's programmatic port; a plain
+    launch leaves a default edge. Fails if the kernel is launched without
+    ``use_pdl``."""
     _sm90_or_skip(dsl=True)
     x, w = _case(tokens=4, hidden=2048)
     mid, out = torch.empty_like(x), torch.empty_like(x)
@@ -899,12 +945,35 @@ def test_captured_launch_carries_the_pdl_attribute(backend, enable_pdl, programm
             == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
             for node in nodes[:count]
         )
-        status, *edges = driver.cuGraphGetEdges(graph, 4)
-        if programmatic:
-            assert status == driver.CUresult.CUDA_ERROR_LOSSY_QUERY, status
+        edges = _graph_edge_data(graph)
+        if edges is not None:
+            dependency = driver.CUgraphDependencyType
+            expected = (
+                (
+                    driver.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+                    driver.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT,
+                    int(dependency.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC),
+                )
+                if programmatic
+                else (
+                    driver.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT,
+                    driver.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT,
+                    int(dependency.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT),
+                )
+            )
+            assert edges == [expected], edges
+        elif hasattr(driver, "cuGraphGetEdges_v2"):
+            # The driver library could not be queried directly. On bindings
+            # that keep the query without edge data apart from the one with
+            # it, the former refuses to report a non-default edge.
+            status = driver.cuGraphGetEdges(graph, 4)[0]
+            assert status == (
+                driver.CUresult.CUDA_ERROR_LOSSY_QUERY
+                if programmatic
+                else driver.CUresult.CUDA_SUCCESS
+            ), status
         else:
-            assert status == driver.CUresult.CUDA_SUCCESS, status
-            assert edges[-1] == 1
+            pytest.skip("no query on this setup tells the edge types apart")
     finally:
         checkCudaErrors(driver.cuGraphDestroy(graph))
 
