@@ -570,6 +570,9 @@ class GmemOResource(HighThroughputMlaResource):
                     qk_acc_regs[i] = scaled[0]
                     qk_acc_regs[i + 1] = scaled[1]
 
+        output_column = iter_n * tile_d + g_j
+        if cutlass.const_expr(cfg.split_dv):
+            output_column += cute.arch.block_idx()[2] * tile_d
         if cutlass.const_expr(cfg.stage_bf16_output):
             if cutlass.const_expr(self.cu_seqlens_q is not None):
                 staged_row = storage_flat_query_row
@@ -582,7 +585,7 @@ class GmemOResource(HighThroughputMlaResource):
             self.store_staged_bf16_slice(
                 qk_acc_regs,
                 staged_row,
-                iter_n * tile_d + g_j,
+                output_column,
                 row_in_tile < physical_tile_rows and query_is_valid,
                 local_tidx,
             )
@@ -658,7 +661,7 @@ class GmemOResource(HighThroughputMlaResource):
                         * Int64(D)
                         * Int64(S_q)
                     )
-                output_base = o_base_ptr + iter_n * tile_d + g_j
+                output_base = o_base_ptr + output_column
                 for load_idx in cutlass.range_constexpr(num_tmem_loads):
                     for j in cutlass.range_constexpr(2):
                         offset = (
@@ -710,16 +713,28 @@ class GmemOResource(HighThroughputMlaResource):
             lse_row_sum = row_sum
             if cutlass.const_expr(cfg.is_fp8_qkv()):
                 lse_row_sum = lse_row_sum * fp8_p_scale_rcp(cfg)
+            if cutlass.const_expr(cfg.split_dv and self.attention_sinks is not None):
+                # The full-D sink epilogue shares this rounded product between
+                # normalization and LSE. Preserve that rounding for each panel.
+                scaled_max = cute.math.mul(
+                    self.scale_softmax_log2,
+                    row_max,
+                    rounding=cute.math.RoundingMode.NEAREST_EVEN,
+                )
+            else:
+                scaled_max = self.scale_softmax_log2 * row_max
             lse = (
-                cute.math.log2(lse_row_sum, fastmath=True)
-                + self.scale_softmax_log2 * row_max
+                cute.math.log2(lse_row_sum, fastmath=True) + scaled_max
                 if row_has_values
                 else Float32(-Float32.inf)
             )
             if cutlass.const_expr(self.lse_in_natural_log):
                 lse *= Float32(LN_2)
             lse_tidx = local_tidx
-            if lse_tidx < tile_h:
+            owns_lse = (
+                not cutlass.const_expr(cfg.split_dv) or cute.arch.block_idx()[2] == 0
+            )
+            if lse_tidx < tile_h and owns_lse:
                 lse_row_in_tile = head_tile_idx * tile_h + lse_tidx
                 (
                     storage_flat_lse_row,

@@ -1755,6 +1755,9 @@ class SmemVResource(HighThroughputMlaResource):
             self.tma_desc_c_transpose, self.tma_desc_extra_v, first_raw[0] < 0
         )
         warp_dst = base + warp * Int32(4 * 128)
+        first_column = cta * 128
+        if cutlass.const_expr(cfg.split_dv):
+            first_column += cute.arch.block_idx()[2] * cfg.mma_pv_tiler[1]
         for owner in cutlass.range_constexpr(owners):
             raw = (
                 first_raw
@@ -1778,7 +1781,7 @@ class SmemVResource(HighThroughputMlaResource):
                     )
                 ),
                 v_map,
-                cta * 128,
+                first_column,
                 raw,
                 stage_info.barrier,
                 num_slices=cfg.iterations_pv_n,

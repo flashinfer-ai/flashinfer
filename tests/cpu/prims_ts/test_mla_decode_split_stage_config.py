@@ -47,6 +47,12 @@ def test_split_kv_stages(kwargs, stages):
     assert (cfg.load_k_stage, cfg.load_v_stage) == stages
 
 
+def test_dv_panel_reuse_waits_for_correction():
+    for split, panels in ((False, 2), (True, 1)):
+        cfg = make_config(split_dv=split)
+        assert cfg.iterations_pv_n == cfg.mma_o_stage == panels
+
+
 @pytest.mark.parametrize(
     "kwargs,match",
     [
@@ -97,6 +103,8 @@ def plan_rules(**kwargs):
         rows=384,
         packed_query=False,
         output_block_size=128,
+        heads=128,
+        sm_count=152,
     )
     return tune_dsv4_pro_2cta_schedule(profile, **{**base, **kwargs})
 

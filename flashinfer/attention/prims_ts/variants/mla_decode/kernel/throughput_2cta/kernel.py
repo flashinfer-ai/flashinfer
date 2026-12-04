@@ -288,6 +288,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         self.direct_sparse = False
         self.sparse_gather_warps = 1
         self.sparse_kv_stages = 0
+        self.sparse_split_dv = False
         self.sparse_k_stages = 0
         self.sparse_quantized_output_from_registers = False
         self.sparse_fold_output_norm = False
@@ -743,6 +744,10 @@ class MlaDecodeTs(Nvfp4KVConfig):
                 tile_sched_params, Int32(self.max_active_clusters)
             )
 
+        if cutlass.const_expr(cfg.split_dv):
+            # Each unsplit KV row has two independent D256 output owners.
+            grid = (grid[0], grid[1], 2)
+
         # Initialize workspace for split_kv > 1
         acc_o, acc_lse = self.initialize_workspace(
             Int32(physical_tile_rows),
@@ -1036,6 +1041,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             tuple(int(x > 0) for x in self.direct_sparse_capacities),
             self.sparse_gather_warps,
             self.sparse_kv_stages,
+            self.sparse_split_dv,
             self.sparse_k_stages,
             self.sparse_quantized_output_from_registers,
             self.sparse_fold_output_norm,
@@ -1173,6 +1179,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             sparse_gather_warps=self.sparse_gather_warps,
             sparse_kv_stages=self.sparse_kv_stages,
             sparse_k_stages=self.sparse_k_stages,
+            split_dv=self.sparse_split_dv,
             quantized_output_from_registers=self.sparse_quantized_output_from_registers,
             cache_uniform_sparse_pages=self.sparse_uniform_pages,
             balance_sparse_registers=self.sparse_balanced_registers,

@@ -125,3 +125,54 @@ def test_mid_list_decode_pick(device, capacity, rows, family, head_dim_ctas):
 )
 def test_mid_list_rule_scope(kwargs):
     assert not is_one_wave_2cta(select(12, 1152, B200, **kwargs))
+
+
+def test_b200_csa_q1_gather_issuers():
+    for rows in (1, 2, 3, 4, 8):
+        p = select(rows, 1152, B200)
+        assert p.family == "keep" and p.gather_issue_warps == 8
+    assert select(9, 1152, B200).gather_issue_warps == 1
+    assert select(2, 1152, B200, query_length=2).gather_issue_warps == 4
+    assert select(2, 256, B200).gather_issue_warps == 4
+    assert select(2, 1152, R100).gather_issue_warps == 4
+
+
+@pytest.mark.parametrize(
+    "rows,overrides,panels",
+    [
+        (16, {}, 2),
+        (37, {}, 2),
+        (19, {"capacity": 256}, 2),
+        (37, {"capacity": 256}, 2),
+        (38, {"capacity": 256}, 1),
+        (16, {"capacity": 384}, 1),
+        (38, {}, 1),
+        (16, {"fused_output_quant": True}, 1),
+        (16, {"packed_query": True}, 1),
+        (16, {"max_q_len": 4}, 1),
+        (16, {"compute_capability": (10, 3)}, 1),
+    ],
+)
+def test_b200_decode_dv_panels(rows, overrides, panels):
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
+        tune_dsv4_pro_2cta_schedule,
+    )
+
+    options = dict(
+        **B200,
+        fused_output_quant=False,
+        q_is_fp8=True,
+        native_kv=True,
+        rope_dim=0,
+        max_q_len=1,
+        capacity=1152,
+        rows=rows,
+        packed_query=False,
+        output_block_size=0,
+        heads=128,
+    )
+    options.update(overrides)
+    profile = tune_dsv4_pro_2cta_schedule(
+        select(rows, options["capacity"], B200), **options
+    )
+    assert profile.head_dim_ctas == panels

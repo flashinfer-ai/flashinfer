@@ -83,6 +83,7 @@ class MlaDecodeConfig(Nvfp4KVConfig):
     iterations_qk_rope: int = 1  # rope_dim / mma_qk_tiler_k = 64/64
     iterations_qk: int = 9  # latent + rope
     iterations_pv_k: int = 4  # mma_qk_tiler[1] / mma_pv_tiler[2] = 128/32
+    split_dv: bool = False
     iterations_pv_n: int = 2  # latent_dim / mma_pv_tiler[1] = 512/256
     # BF16 keeps the hardware-legal K64/PV-K32 transactions, but publishes two
     # consecutive transactions under one TMA/UMMA pipeline stage.  This
@@ -372,6 +373,7 @@ def make_mla_decode_config(
     sparse_gather_warps: int = 1,
     sparse_kv_stages: int = 0,
     sparse_k_stages: int = 0,
+    split_dv: bool = False,
     quantized_output_from_registers: bool = False,
     cache_uniform_sparse_pages: bool = False,
     balance_sparse_registers: bool = False,
@@ -476,7 +478,8 @@ def make_mla_decode_config(
         cfg.softmax_reg_num = 160
         cfg.correction_reg_num = 160
         cfg.other_reg_num = 32
-        cfg.mma_o_stage = 2
+        # Each PV panel owns one TMEM accumulator. Reuse waits for correction.
+        cfg.mma_o_stage = 1 if split_dv else 2
         cfg.epilogue_sync_bar_id = 4
         if page_size == 1:
             # Independent QK/PV streams retain two whole K/V tiles each. A
@@ -658,7 +661,8 @@ def make_mla_decode_config(
     cfg.iterations_qk_rope = 1 if cfg.rope_dim > 0 else 0
     cfg.iterations_qk = cfg.iterations_qk_latent + cfg.iterations_qk_rope
     cfg.iterations_pv_k = cfg.mma_qk_tiler[1] // cfg.mma_pv_tiler[2]
-    cfg.iterations_pv_n = cfg.latent_dim // cfg.mma_pv_tiler[1]
+    cfg.split_dv = split_dv
+    cfg.iterations_pv_n = 1 if split_dv else cfg.latent_dim // cfg.mma_pv_tiler[1]
     cfg.kv_subtiles_per_stage = 1 if qkv_dtype == "e4m3" else 2
     require_divisible(
         "iterations_qk_latent",

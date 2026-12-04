@@ -621,21 +621,34 @@ def tune_dsv4_pro_2cta_schedule(
     rows: int,
     packed_query: bool,
     output_block_size: int,
+    heads: int,
+    sm_count: int,
 ) -> SparseMlaProfile:
-    """SM103/SM107 stage, output-store and quantizer choices for native FP8 D512 2CTA sparse MLA.
+    """Select Dv panels, stages and output stores for native FP8 D512 2CTA sparse MLA.
 
     Measured with DSv4 Pro shapes (H128, D512, native FP8 Q/KV, skip-correction
-    threshold 8) on GB300 (SM103) and VR200 (SM107); other devices keep
+    threshold 8) on B200 (SM100), GB300 (SM103) and VR200 (SM107); other devices keep
     ``profile``. A fused quantized output arrives here with the staged output
     tile and K2V2.
     """
-    if not (
-        profile.family == "2cta"
-        and q_is_fp8
-        and native_kv
-        and not rope_dim
-        and compute_capability in ((10, 3), (10, 7))
-    ):
+    if not (profile.family == "2cta" and q_is_fp8 and native_kv and not rope_dim):
+        return profile
+    if compute_capability == (10, 0):
+        # B200 HCA/CSA decode: give each D256 panel a 2CTA cluster while both
+        # fit in one wave. Beyond it the second wave repeats the KV scan.
+        if (
+            heads == 128
+            and max_q_len == 1
+            and capacity in (256, 1152)
+            and 4 * rows <= sm_count
+            and profile.scheduler == "nonpersistent"
+            and profile.split_kv == 1
+            and not fused_output_quant
+            and not packed_query
+        ):
+            return replace(profile, head_dim_ctas=2)
+        return profile
+    if compute_capability not in ((10, 3), (10, 7)):
         return profile
     if fused_output_quant:
         # Plans of many rows with at most two KV tiles are bound by the per-row
@@ -814,6 +827,19 @@ def resolve_sparse_mla_profile(
             kv_cache_format,
             compute_capability,
         )
+        if (
+            compute_capability == (10, 0)
+            and kv_cache_format == "native"
+            and not rope_dim
+            and heads == 128
+            and query_length == 1
+            and capacity == 1152
+            and rows <= 8
+            and profile.family == "keep"
+        ):
+            # B200 CSA Q1: divide each M64 CTA's sparse gathers among eight
+            # issuer warps. The KV splits and Dv ownership stay the same.
+            profile = replace(profile, gather_issue_warps=8)
         if kv_cache_format != "native" and profile.family == "2cta":
             # The third V stage was measured only for native E4M3 pools;
             # converted pools keep their loader stages.

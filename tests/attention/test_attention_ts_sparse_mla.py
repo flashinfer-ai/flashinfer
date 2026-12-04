@@ -891,7 +891,9 @@ def test_rope_quant_plan_options():
         pytest.param(1, 3, 8, 8193, True, False, False, id="long-split-reduction"),
     ],
 )
-def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix):
+def test_native_graph(
+    dtype, batch, queries, heads, topk, extra, packed, prefix, late_max=False
+):
     # Scale throughput cases with hardware, without asserting exact
     # tiles, split counts, register budgets or private policy identities.
     sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -906,6 +908,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     a_storage[:, 32] = torch.nan
     b_storage[:, 16] = torch.nan
     a, b = a_storage[:, :32], b_storage[:, :16]
+    if late_max:
+        # The first extra KV tile raises every row max, forcing correction
+        # before either D256 panel can reuse its TMEM accumulator.
+        q[..., 0] = 16
+        b[..., 0] = 32
     ka, kb = (128, topk) if extra else (topk, 0)
     ai = (torch.arange(ka, device="cuda", dtype=torch.int32) % 128).repeat(rows, 1)
     bi = (
@@ -1103,6 +1110,13 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             **scales,
         )
         assert empty.numel() == empty_lse.numel() == 0
+
+
+@pytest.mark.parametrize("batch,topk", [(16, 1024), (24, 128)])
+def test_dv_panel_graph(batch, topk):
+    test_native_graph(
+        torch.float8_e4m3fn, batch, 1, 128, topk, True, False, False, late_max=True
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
