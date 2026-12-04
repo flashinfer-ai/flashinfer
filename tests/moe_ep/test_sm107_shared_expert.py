@@ -385,13 +385,18 @@ _FEATURE_CASES = [(*case, "swiglu") for case in _BASE_FEATURE_CASES] + [
 
 
 def _quantized_input(kind, x):
+    rows = x.shape[0]
+    if rows == 0:
+        x = x.new_zeros((1, x.shape[-1]))
     if kind == "nvfp4":
-        return pkg.quantize_nvfp4_block16(x)
-    if kind == "mxfp4":
-        return pkg.quantize_mxfp4_block32(x)
-    return pkg.quantize_mxfp8_block32(
-        x, torch.float8_e5m2 if kind == "mxfp8_e5m2" else torch.float8_e4m3fn
-    )
+        values, scales = pkg.quantize_nvfp4_block16(x)
+    elif kind == "mxfp4":
+        values, scales = pkg.quantize_mxfp4_block32(x)
+    else:
+        values, scales = pkg.quantize_mxfp8_block32(
+            x, torch.float8_e5m2 if kind == "mxfp8_e5m2" else torch.float8_e4m3fn
+        )
+    return values[:rows], scales[:rows]
 
 
 @pytest.mark.arch_rubin
@@ -418,6 +423,7 @@ def test_public_shared_and_dedup_graph(
     zero_rank=False,
     reuse_routed_shared_input=False,
     raw_scales=False,
+    schedule_policy=None,
 ):
     """Compare captured public forwards after route and shared-weight changes."""
     bootstrap = ep_runtime
@@ -454,6 +460,8 @@ def test_public_shared_and_dedup_graph(
         kwargs["knobs"] = "auto"
     if shared_settings and shared_settings.get("work_id_mode") == "atomic_counter":
         kwargs["work_id_mode"] = "atomic_counter"
+    if schedule_policy is not None:
+        kwargs.update(schedule_policy=schedule_policy, work_id_mode="atomic_counter")
     if native_defaults:
         kwargs = {"shared_expert": kwargs["shared_expert"]}
     if kind.startswith("mxfp8_"):
@@ -655,6 +663,35 @@ def test_public_shared_genphase_static_reduce_graph(ep_runtime, topk):
         "mxfp8_e4m3",
         "swiglu",
         geometry=(512, 256, 64, 32, topk, 128),
+    )
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_2
+@pytest.mark.parametrize(
+    "kind,lead,position,prequantized,zero_rank",
+    [
+        ("nvfp4", None, "early", False, False),
+        ("mxfp4_mxfp8", 1, "tail", True, True),
+    ],
+)
+def test_public_shared_genphase_decode(
+    ep_runtime, kind, lead, position, prequantized, zero_rank
+):
+    test_public_shared_and_dedup_graph(
+        ep_runtime,
+        kind,
+        "genphase",
+        True,
+        False,
+        prequantized,
+        prequantized,
+        "mxfp8_e4m3",
+        "swiglu",
+        geometry=(3072, 1024, 64, 128, 4, 256),
+        shared_settings=dict(l2_position=position, work_id_mode="atomic_counter"),
+        zero_rank=zero_rank,
+        schedule_policy=("decode", lead),
     )
 
 
