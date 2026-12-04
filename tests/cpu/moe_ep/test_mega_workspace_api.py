@@ -173,6 +173,50 @@ def test_live_profiles_preserve_capacity_and_handle_lifetime():
 
 
 @pytest.mark.cpu_only
+def test_group_release_forgets_each_members_backend_state():
+    from flashinfer.moe_ep.core.kernel.workspace_pool import acquire_workspace_group
+    from flashinfer.moe_ep.modes.mega_layer import _WorkspaceScratchGroup
+
+    layer, _, _ = _make_layer()
+    events = []
+    kernels = (mock.Mock(), mock.Mock())
+    members = tuple(mock.Mock() for _ in kernels)
+    for kernel, member in zip(kernels, members, strict=True):
+        kernel._forget_workspace_state.side_effect = (
+            lambda workspace, owner=kernel: events.append((owner, workspace))
+        )
+        member.destroy.side_effect = lambda workspace=member: events.append(workspace)
+    workspaces = acquire_workspace_group(
+        ("test_shared_scratch", id(layer)),
+        lambda: members,
+        signature=(),
+        world_size=1,
+        process_group=None,
+    )
+    group = _WorkspaceScratchGroup(workspaces, kernels)
+    first, last = (
+        layer._register_workspace(
+            layer._fleet_params, kernel, member, False, scratch_group=group
+        )
+        for kernel, member in zip(kernels, members, strict=True)
+    )
+    try:
+        first.destroy()
+        assert not events
+        last.destroy()
+        assert events == [
+            (kernels[1], members[1]),
+            members[1],
+            (kernels[0], members[0]),
+            members[0],
+        ]
+        for kernel, member in zip(kernels, members, strict=True):
+            kernel._forget_local_workspace_state.assert_called_once_with(member)
+    finally:
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "config_name",
     [

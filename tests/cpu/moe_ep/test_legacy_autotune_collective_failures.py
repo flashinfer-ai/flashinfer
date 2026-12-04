@@ -124,6 +124,36 @@ def _next_allocation_failure(rank, architecture):
     return dict(failure=f"{architecture}_local_allocation", error=error, retry=True)
 
 
+def _check_workspace_group_identity(rank):
+    from flashinfer.moe_ep.core.kernel.workspace_pool import (
+        acquire_workspace_group,
+        release_workspace,
+    )
+
+    def acquire(binding):
+        return acquire_workspace_group(
+            ("shared_scratch_test", rank, binding),
+            lambda: (object(), object()),
+            signature=("same plans",),
+            world_size=2,
+            process_group=None,
+        )
+
+    first, second = acquire("first"), acquire("second")
+    try:
+        assert first is not second
+        with pytest.raises(ValueError, match="allocation identity"):
+            acquire("first" if rank == 0 else "second")
+        again = acquire("first")
+        assert again is first
+        for _ in again:
+            assert not release_workspace(again)
+    finally:
+        for workspaces in (first, second):
+            assert not release_workspace(workspaces)
+            assert release_workspace(workspaces)
+
+
 def _rank_worker(rank, directory):
     import torch.distributed as dist
 
@@ -268,6 +298,7 @@ def _rank_worker(rank, directory):
             results.append(result)
         for architecture in ("sm100", "sm107"):
             results.append(_next_allocation_failure(rank, architecture))
+        _check_workspace_group_identity(rank)
         (directory / f"rank-{rank}.json").write_text(json.dumps(results, indent=2))
     finally:
         dist.destroy_process_group()

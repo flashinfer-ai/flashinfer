@@ -33,6 +33,12 @@ if TYPE_CHECKING:
     from ..tensors import EplbRouting, MoEEpTensors
 
 
+@dataclasses.dataclass(frozen=True)
+class _WorkspaceScratchGroup:
+    workspaces: tuple[Any, ...]
+    kernels: tuple[MegaKernelBackend, ...]
+
+
 class MoEEpMegaWorkspace:
     """Capacity-profile handle owned by one MegaMoE layer.
 
@@ -55,7 +61,7 @@ class MoEEpMegaWorkspace:
         backend_workspace: Any,
         *,
         kernel: MegaKernelBackend | None = None,
-        scratch_group: tuple[Any, ...] | None = None,
+        scratch_group: _WorkspaceScratchGroup | None = None,
     ) -> None:
         self._layer_ref = weakref.ref(layer)
         self._fleet_params = fleet_params
@@ -327,9 +333,12 @@ class MoEEpMegaLayer(nn.Module):
             workspaces = acquire_rubin_group(
                 self._kernel, self._bootstrap, prepare_plans
             )
+        scratch_group = _WorkspaceScratchGroup(
+            workspaces, tuple(kernel for _, kernel, _, _ in requests)
+        )
         return tuple(
             self._register_workspace(
-                fleet, kernel, workspace, is_default, scratch_group=workspaces
+                fleet, kernel, workspace, is_default, scratch_group=scratch_group
             )
             for (fleet, kernel, is_default, _), workspace in zip(
                 requests, workspaces, strict=True
@@ -434,7 +443,7 @@ class MoEEpMegaLayer(nn.Module):
         backend_workspace: Any,
         is_default: bool,
         *,
-        scratch_group: tuple[Any, ...] | None = None,
+        scratch_group: _WorkspaceScratchGroup | None = None,
     ) -> MoEEpMegaWorkspace:
         handle = MoEEpMegaWorkspace(
             self,
@@ -489,14 +498,19 @@ class MoEEpMegaLayer(nn.Module):
             )
         backend_workspace = workspace._backend_workspace
         if backend_workspace is not None:
-            if workspace._scratch_group is None:
+            scratch_group = workspace._scratch_group
+            if scratch_group is None:
                 workspace._kernel.destroy(backend_workspace)
             else:
                 from ..core.kernel.workspace_pool import release_workspace
 
                 workspace._kernel._forget_local_workspace_state(backend_workspace)
-                if release_workspace(workspace._scratch_group):
-                    for member in reversed(workspace._scratch_group):
+                if release_workspace(scratch_group.workspaces):
+                    members = zip(
+                        scratch_group.kernels, scratch_group.workspaces, strict=True
+                    )
+                    for kernel, member in reversed(tuple(members)):
+                        kernel._forget_workspace_state(member)
                         member.destroy()
                 workspace._scratch_group = None
             self._forward_signatures.pop(id(backend_workspace), None)
