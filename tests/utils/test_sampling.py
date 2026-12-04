@@ -4441,6 +4441,16 @@ def test_check_tensor_param_top_k(batch_size, vocab_size, k):
     assert samples.shape == normalized_prob.shape
 
 
+def _on_device(tensor, device):
+    """Return ``tensor`` on ``device``, where ``"pinned"`` means pinned host memory.
+
+    A pinned host tensor is refused like any other CPU tensor, as the seed, offset
+    and ``temperature`` checks refuse it, although the kernels could read it over UVA.
+    ``.cpu()`` comes first because an earlier test can leave CUDA as the default device.
+    """
+    return tensor.cpu().pin_memory() if device == "pinned" else tensor.to(device)
+
+
 def _per_row_threshold_calls(probs, top_k, top_p, min_p):
     """One call per entry point that takes a per-row top_k, top_p or min_p tensor."""
     s = flashinfer.sampling
@@ -4460,7 +4470,7 @@ def _per_row_threshold_calls(probs, top_k, top_p, min_p):
     }
 
 
-@pytest.mark.parametrize("other_device", ["cpu", "cuda:1"])
+@pytest.mark.parametrize("other_device", ["cpu", "pinned", "cuda:1"])
 @pytest.mark.parametrize("api", list(_per_row_threshold_calls(None, None, None, None)))
 def test_check_tensor_param_device(api, other_device):
     """A per-row threshold tensor that is not on the device of the input is refused.
@@ -4475,11 +4485,13 @@ def test_check_tensor_param_device(api, other_device):
     probs = pre_norm_prob / pre_norm_prob.sum(dim=-1, keepdim=True)
 
     def calls(device):
+        # An int32 top_k reaches the check as is; the wrappers cast other dtypes to a
+        # new tensor, and a cast copy of a pinned tensor is not pinned.
         return _per_row_threshold_calls(
             probs,
-            torch.full((batch_size,), 10, device=device),
-            torch.full((batch_size,), 0.9, device=device),
-            torch.full((batch_size,), 0.05, device=device),
+            _on_device(torch.full((batch_size,), 10, dtype=torch.int32), device),
+            _on_device(torch.full((batch_size,), 0.9), device),
+            _on_device(torch.full((batch_size,), 0.05), device),
         )
 
     with pytest.raises(ValueError, match="must be on the same device"):
@@ -4512,7 +4524,7 @@ def _indices_calls(probs, indices):
     }
 
 
-@pytest.mark.parametrize("other_device", ["cpu", "cuda:1"])
+@pytest.mark.parametrize("other_device", ["cpu", "pinned", "cuda:1"])
 @pytest.mark.parametrize("api", list(_indices_calls(None, None)))
 def test_sampling_indices_device(api, other_device):
     """An ``indices`` tensor that is not on the device of the input is refused.
@@ -4527,7 +4539,7 @@ def test_sampling_indices_device(api, other_device):
     probs = pre_norm_prob / pre_norm_prob.sum(dim=-1, keepdim=True)
 
     def call(device):
-        indices = torch.arange(batch_size, dtype=torch.int32, device=device)
+        indices = _on_device(torch.arange(batch_size, dtype=torch.int32), device)
         return _indices_calls(probs, indices)[api]()
 
     with pytest.raises(ValueError, match="indices must be on the same device"):
@@ -4539,7 +4551,7 @@ def test_sampling_indices_device(api, other_device):
     assert out.shape == (batch_size,)
 
 
-@pytest.mark.parametrize("other_device", ["cpu", "cuda:1"])
+@pytest.mark.parametrize("other_device", ["cpu", "pinned", "cuda:1"])
 @pytest.mark.parametrize(
     "counter",
     ["maybe_output_accepted_token_num", "maybe_output_emitted_draft_token_num"],
@@ -4565,7 +4577,9 @@ def test_chain_speculative_sampling_counter_device(counter, other_device):
     target_probs = pre_norm_target_prob / pre_norm_target_prob.sum(dim=-1, keepdim=True)
 
     def call(device):
-        counters = {counter: torch.zeros(batch_size, dtype=torch.int32, device=device)}
+        counters = {
+            counter: _on_device(torch.zeros(batch_size, dtype=torch.int32), device)
+        }
         return flashinfer.sampling.chain_speculative_sampling(
             draft_probs, draft_token_ids, target_probs, **counters
         )
