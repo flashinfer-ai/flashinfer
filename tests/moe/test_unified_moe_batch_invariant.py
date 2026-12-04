@@ -4095,3 +4095,52 @@ def test_grouped_entries_fetch_the_compiled_object_once(monkeypatch):
         calls.clear()
         out = entry(*none, cfg, "plain", Tk=0)
         assert out.shape[0] == 0 and len(calls) == 1, (entry.__name__, calls)
+
+
+def test_a_launch_handle_is_kept_only_at_the_devices_recorded_cluster_count(
+    monkeypatch,
+):
+    """``api.launch_handle`` keeps a handle once its cluster count is the device's answer: the count recorded for the
+    device (or the record's own grid). A count returned as the fallback while the occupancy query was still being retried
+    is not kept, also when another thread recorded the measured count in between: the next call builds the handle again."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    dev = torch.device("cuda", 0)
+    cfg = Knobs((128, 128), (1, 2), False, True, "m", 1)
+    size = cfg.cluster_m * cfg.cluster_n
+    saved = dict(api._CO_RESIDENT)
+    built = []
+
+    def build():
+        built.append(1)
+        return "kernel"
+
+    api.clear_kernel_cache()
+    try:
+        monkeypatch.setattr(api, "persistent_clusters", lambda d, c: 99)  # the fallback
+        api._CO_RESIDENT.pop((0, size), None)
+        h = api.launch_handle(dev, cfg, ("probe",), build)
+        assert h.clusters == 99 and not api._HANDLES  # nothing recorded yet
+        api._CO_RESIDENT[(0, size)] = (
+            53  # recorded by another thread after the fallback was returned
+        )
+        h = api.launch_handle(dev, cfg, ("probe",), build)
+        assert h.clusters == 99 and not api._HANDLES and len(built) == 2
+        monkeypatch.setattr(api, "persistent_clusters", lambda d, c: 53)
+        h = api.launch_handle(dev, cfg, ("probe",), build)
+        assert h.clusters == 53 and len(api._HANDLES) == 1
+        assert api.launch_handle(dev, cfg, ("probe",), build) is h and len(built) == 3
+        # a record that fixes its grid is kept at that grid
+        fixed = dataclasses.replace(cfg, grid_clusters=7)
+        monkeypatch.setattr(api, "persistent_clusters", lambda d, c: c.grid_clusters)
+        hf = api.launch_handle(dev, fixed, ("probe",), build)
+        assert (
+            hf.clusters == 7 and api.launch_handle(dev, fixed, ("probe",), build) is hf
+        )
+    finally:
+        api._CO_RESIDENT.clear()
+        api._CO_RESIDENT.update(saved)
+        api.clear_kernel_cache()

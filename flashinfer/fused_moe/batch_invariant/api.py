@@ -575,20 +575,21 @@ def launch_handle(
 ) -> LaunchHandle:
     """The launch handle of ``config`` on ``device`` for ``key`` (what else selects the compiled object): the kernel from
     ``build(*args)`` with the device's co-resident cluster count for the record, kept per (device index, record, key) once
-    the count is the device's answer (a device whose occupancy query is still being retried is asked again on the next call,
-    as ``persistent_clusters`` does)."""
+    the count is the device's answer: the record's own grid, or the count recorded for the device (a count returned while
+    the occupancy query is still being retried is a fallback, even when another thread records the answer meanwhile: the
+    handle is then built again on the next call, as ``persistent_clusters`` asks again)."""
     index = _device_key(device)
     k = (index, config, *key)
     h = _HANDLES.get(k)
     if h is None:
         from .blocks.compile import raster_arg
 
-        h = LaunchHandle(
-            build(*args), persistent_clusters(device, config), raster_arg(config)
-        )
+        clusters = persistent_clusters(device, config)
+        h = LaunchHandle(build(*args), clusters, raster_arg(config))
         if (
             config.grid_clusters
-            or (index, config.cluster_m * config.cluster_n) in _CO_RESIDENT
+            or _CO_RESIDENT.get((index, config.cluster_m * config.cluster_n))
+            == clusters
         ):
             _HANDLES[k] = h
     return h
