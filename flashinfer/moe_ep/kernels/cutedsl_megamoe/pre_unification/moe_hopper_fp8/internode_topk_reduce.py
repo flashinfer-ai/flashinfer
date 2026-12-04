@@ -28,7 +28,14 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Float32, Int32
+from cutlass.cutlass_dsl import Float32, Int32, Int64
+
+from ..comm.ptx_helpers import (
+    bf16x2_to_f32x2,
+    f32x2_to_bf16x2,
+    ldg_b128_pred,
+    stg_b128_v4_raw,
+)
 
 
 class InternodeTopkReduce:
@@ -128,68 +135,152 @@ class InternodeTopkReduce:
         hidden_tile_idx = worker_idx % hidden_tiles
 
         if token_idx < Int32(self.max_tokens_per_rank):
-            load_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128,
-            )
-            # Node of every top-k slot (-1 for padding slots).
-            slot_node = cute.make_rmem_tensor((num_topk,), cutlass.Int32)
-            for k in cutlass.range_constexpr(num_topk):
-                e = Int32(topk_idx[token_idx, k])
-                node = Int32(-1)
-                if e >= Int32(0):
-                    node = e // Int32(node_expert_count)
-                slot_node[k] = node
+            if cutlass.const_expr(num_topk <= 16 and num_nodes <= 16):
+                # Fast parallel-prefetch path: issue all hitting 16-byte local
+                # and remote partial loads upfront in one burst, then accumulate
+                # in exact I11 order (ascending k for local, then ascending node
+                # for remote) for bit-exact parity.
+                local_mask = Int32(0)
+                remote_mask = Int32(0)
+                for k in cutlass.range_constexpr(num_topk):
+                    e = Int32(topk_idx[token_idx, k])
+                    if e >= Int32(0):
+                        node = e // Int32(node_expert_count)
+                        if node == Int32(my_node):
+                            local_mask = local_mask | (Int32(1) << Int32(k))
+                        else:
+                            slot_r = node
+                            if node > Int32(my_node):
+                                slot_r = node - Int32(1)
+                            remote_mask = remote_mask | (Int32(1) << slot_r)
 
-            acc = cute.make_rmem_tensor((hpt,), cutlass.Float32)
-            for i in cutlass.range_constexpr(hpt):
-                acc[i] = Float32(0.0)
+                row_bytes: cutlass.Constexpr[int] = self.hidden * 2
+                col_bytes = Int64(hidden_tile_idx) * Int64(hpt * 2)
+                comb_tok_base = (
+                    combine.iterator.toint()
+                    + Int64(token_idx) * Int64(num_topk * row_bytes)
+                    + col_bytes
+                )
+                local_words = []
+                for k in cutlass.range_constexpr(num_topk):
+                    pred = (local_mask >> Int32(k)) & Int32(1)
+                    addr = comb_tok_base + Int64(k * row_bytes)
+                    local_words.append(ldg_b128_pred(addr, pred))
 
-            # Local cells, ascending k.
-            for k in cutlass.range_constexpr(num_topk):
-                if slot_node[k] == Int32(my_node):
-                    src = cute.zipped_divide(
-                        combine[token_idx, k, None], (hpt,),
-                    )[(None,), (hidden_tile_idx,)]
-                    term = cute.make_rmem_tensor((hpt,), cutlass.BFloat16)
-                    cute.copy(load_atom, self._aligned(src), term)
-                    for i in cutlass.range_constexpr(hpt):
-                        acc[i] = acc[i] + Float32(term[i])
-
-            # One partial per remote node, ascending node order.
-            for node in cutlass.range_constexpr(num_nodes):
-                if cutlass.const_expr(node != my_node):
-                    slot: cutlass.Constexpr[int] = node if node < my_node else node - 1
-                    hits = Int32(0)
-                    for k in cutlass.range_constexpr(num_topk):
-                        if slot_node[k] == Int32(node):
-                            hits = hits + Int32(1)
-                    if hits > Int32(0):
+                rem_base = remote_partial.iterator.toint() + col_bytes
+                t_max: cutlass.Constexpr[int] = self.max_tokens_per_rank
+                remote_words = []
+                for node in cutlass.range_constexpr(num_nodes):
+                    if cutlass.const_expr(node != my_node):
+                        slot: cutlass.Constexpr[int] = node if node < my_node else node - 1
+                        pred = (remote_mask >> Int32(slot)) & Int32(1)
                         ret_idx = token_idx
                         if cutlass.const_expr(self.node_dedup):
-                            if dd_mode[slot] >= Int32(0):
-                                ret_idx = dd_row[slot, token_idx]
+                            if pred != Int32(0):
+                                if dd_mode[slot] >= Int32(0):
+                                    ret_idx = dd_row[slot, token_idx]
                         ret_row = ret_idx
                         if cutlass.const_expr(self.ret_phases == 2):
                             ret_row = (ret_idx % Int32(2)) * Int32(
                                 self.phase_rows
                             ) + ret_idx // Int32(2)
+                        addr = (
+                            rem_base
+                            + (Int64(slot * t_max) + Int64(ret_row)) * Int64(row_bytes)
+                        )
+                        remote_words.append((slot, ldg_b128_pred(addr, pred)))
+
+                acc = [Float32(0.0) for _ in range(8)]
+                for k in cutlass.range_constexpr(num_topk):
+                    if ((local_mask >> Int32(k)) & Int32(1)) != Int32(0):
+                        w = local_words[k]
+                        for q in cutlass.range_constexpr(4):
+                            lo, hi = bf16x2_to_f32x2(w[q])
+                            acc[2 * q] = acc[2 * q] + lo
+                            acc[2 * q + 1] = acc[2 * q + 1] + hi
+
+                for slot, w in remote_words:
+                    if ((remote_mask >> Int32(slot)) & Int32(1)) != Int32(0):
+                        for q in cutlass.range_constexpr(4):
+                            lo, hi = bf16x2_to_f32x2(w[q])
+                            acc[2 * q] = acc[2 * q] + lo
+                            acc[2 * q + 1] = acc[2 * q + 1] + hi
+
+                out_addr = (
+                    reduced_output.iterator.toint()
+                    + Int64(token_idx) * Int64(reduced_output.stride[0]) * Int64(2)
+                    + col_bytes
+                )
+                stg_b128_v4_raw(
+                    out_addr,
+                    f32x2_to_bf16x2(acc[0], acc[1]),
+                    f32x2_to_bf16x2(acc[2], acc[3]),
+                    f32x2_to_bf16x2(acc[4], acc[5]),
+                    f32x2_to_bf16x2(acc[6], acc[7]),
+                )
+            else:
+                load_atom = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128,
+                )
+                # Node of every top-k slot (-1 for padding slots).
+                slot_node = cute.make_rmem_tensor((num_topk,), cutlass.Int32)
+                for k in cutlass.range_constexpr(num_topk):
+                    e = Int32(topk_idx[token_idx, k])
+                    node = Int32(-1)
+                    if e >= Int32(0):
+                        node = e // Int32(node_expert_count)
+                    slot_node[k] = node
+
+                acc = cute.make_rmem_tensor((hpt,), cutlass.Float32)
+                for i in cutlass.range_constexpr(hpt):
+                    acc[i] = Float32(0.0)
+
+                # Local cells, ascending k.
+                for k in cutlass.range_constexpr(num_topk):
+                    if slot_node[k] == Int32(my_node):
                         src = cute.zipped_divide(
-                            remote_partial[slot, ret_row, None], (hpt,),
+                            combine[token_idx, k, None], (hpt,),
                         )[(None,), (hidden_tile_idx,)]
                         term = cute.make_rmem_tensor((hpt,), cutlass.BFloat16)
                         cute.copy(load_atom, self._aligned(src), term)
                         for i in cutlass.range_constexpr(hpt):
                             acc[i] = acc[i] + Float32(term[i])
 
-            dst = cute.zipped_divide(
-                reduced_output[token_idx, None], (hpt,),
-            )[(None,), (hidden_tile_idx,)]
-            out = cute.make_rmem_tensor((hpt,), cutlass.BFloat16)
-            out.store(acc.load().to(cutlass.BFloat16))
-            cute.copy(
-                cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128,
-                ),
-                out,
-                self._aligned(dst),
-            )
+                # One partial per remote node, ascending node order.
+                for node in cutlass.range_constexpr(num_nodes):
+                    if cutlass.const_expr(node != my_node):
+                        slot: cutlass.Constexpr[int] = node if node < my_node else node - 1
+                        hits = Int32(0)
+                        for k in cutlass.range_constexpr(num_topk):
+                            if slot_node[k] == Int32(node):
+                                hits = hits + Int32(1)
+                        if hits > Int32(0):
+                            ret_idx = token_idx
+                            if cutlass.const_expr(self.node_dedup):
+                                if dd_mode[slot] >= Int32(0):
+                                    ret_idx = dd_row[slot, token_idx]
+                            ret_row = ret_idx
+                            if cutlass.const_expr(self.ret_phases == 2):
+                                ret_row = (ret_idx % Int32(2)) * Int32(
+                                    self.phase_rows
+                                ) + ret_idx // Int32(2)
+                            src = cute.zipped_divide(
+                                remote_partial[slot, ret_row, None], (hpt,),
+                            )[(None,), (hidden_tile_idx,)]
+                            term = cute.make_rmem_tensor((hpt,), cutlass.BFloat16)
+                            cute.copy(load_atom, self._aligned(src), term)
+                            for i in cutlass.range_constexpr(hpt):
+                                acc[i] = acc[i] + Float32(term[i])
+
+                dst = cute.zipped_divide(
+                    reduced_output[token_idx, None], (hpt,),
+                )[(None,), (hidden_tile_idx,)]
+                out = cute.make_rmem_tensor((hpt,), cutlass.BFloat16)
+                out.store(acc.load().to(cutlass.BFloat16))
+                cute.copy(
+                    cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128,
+                    ),
+                    out,
+                    self._aligned(dst),
+                )
