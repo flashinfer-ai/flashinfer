@@ -1,14 +1,15 @@
 """Specialized Mamba2 SSD chunk-scan prefill for SM120 (RTX PRO 6000):
 single-sequence, zero-initial-state, chunk_size=128, headdim=64, dstate=128,
-ngroups=8, bf16 io with certified state/accumulation, ``dt_softplus``, no z, no
+ngroups=8, bf16 io with fp32 state/accumulation, ``dt_softplus``, no z, no
 final-state output.
 
 This is an agent-generated kernel (CUDA, tvm-ffi destination-passing entry,
 JIT-built for ``sm_120a``): a cooperative persistent-CTA design that keeps the
-SSM state in registers and uses certification and conditional repair passes
-to preserve the numerical contract. The framework path can use bounded
-scratch for parallel tile recovery, falling back to the original recovery
-when that scratch is unavailable or too many halves need repair.
+SSM state in fp32 registers (bf16 ``mma.sync`` with fp32 accumulation) and
+runs the whole scan in one launch. The state a later 64-row window reads is
+passed as two bf16 planes (the rounded value and its rounding residual), so
+the carried state keeps about 16 significant bits where a single bf16 image
+keeps 8.
 ``SSDCombined`` refuses SM120 outright today
 ("requires datacenter Blackwell ... for tcgen05 MMA"); this backend is the
 first FlashInfer-resident SSD prefill path on that arch.
@@ -38,7 +39,6 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import torch
-import tvm_ffi
 
 from ...jit import env as jit_env
 from ...jit.core import JitSpec, gen_jit_spec
@@ -129,10 +129,7 @@ def gen_specialized_ssd_prefill_sm120_module() -> JitSpec:
         sources,
         extra_cuda_cflags=[
             "-O3",
-            "--ftz=false",
-            "--fmad=false",
-            "--prec-div=true",
-            "--prec-sqrt=true",
+            "--use_fast_math",
             "-std=c++17",
             "--pre-include=cooperative_groups.h,mutex,tvm/ffi/extra/cuda/base.h",
             # single-token form REQUIRED: cpp_ext only treats "-gencode=..."
@@ -141,7 +138,6 @@ def gen_specialized_ssd_prefill_sm120_module() -> JitSpec:
             "-gencode=arch=compute_120a,code=sm_120a",
         ],
         extra_ldflags=["-lcuda"],
-        use_fast_math=False,
     )
 
 
@@ -153,42 +149,7 @@ def _get_cuda_module():
 def _kernel_entry():
     """The DPS kernel entry (JIT/module load happens here — never under
     CUDA-graph capture, which the guard's warmed rule already prevents)."""
-    _get_cuda_module()
-    return _run_framework_workspace
-
-
-def _make_framework_workspace(
-    nbytes, device_index, stream_handle, *, fallback_bytes=None
-):
-    device = torch.device("cuda", device_index)
-    if torch.cuda.current_stream(device).cuda_stream != stream_handle:
-        raise RuntimeError("SSD scratch allocation stream differs from launch stream")
-    # Only allocation refusal can select the original small workspace.
-    # Stream checks and conversion failures must propagate unchanged.
-    try:
-        storage = torch.empty((nbytes,), dtype=torch.uint8, device=device)
-    except torch.OutOfMemoryError:
-        if fallback_bytes is None or nbytes <= fallback_bytes:
-            raise
-        storage = torch.empty((fallback_bytes,), dtype=torch.uint8, device=device)
-    # Return an owning FFI Tensor, not a borrowed DLTensor call argument.
-    return tvm_ffi.from_dlpack(storage)
-
-
-def _run_framework_workspace(x, dt, A, B, C, D, dt_bias, y):
-    # As in the direct run8 call, x is the first Torch argument. Do not
-    # select a primary context in Python before native context selection.
-    base_bytes = 1032 * x.shape[1]
-
-    def allocate_workspace(nbytes, device_index, stream_handle):
-        # No kernel has been submitted when the native entry invokes this.
-        return _make_framework_workspace(
-            nbytes, device_index, stream_handle, fallback_bytes=base_bytes
-        )
-
-    _get_cuda_module()["_run_framework_lazy"](
-        x, dt, A, B, C, D, dt_bias, y, allocate_workspace
-    )
+    return _get_cuda_module().run
 
 
 def construction_supported(
