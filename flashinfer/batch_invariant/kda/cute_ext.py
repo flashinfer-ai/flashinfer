@@ -100,13 +100,13 @@ def cvt_f32_f16(bits, *, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def sub_bf16x2(a, b, *, loc=None, ip=None) -> Int32:
-    """PTX ``sub.bf16x2``: two bf16 differences, each rounded to nearest even."""
+    """PTX ``sub.bf16x2``: the two bf16 differences of a word pair."""
     return _pair_asm("sub.bf16x2 $0, $1, $2;", a, b, Int32, loc, ip)
 
 
 @dsl_user_op
 def mul_bf16x2(a, b, *, loc=None, ip=None) -> Int32:
-    """PTX ``mul.bf16x2``: two bf16 products, each rounded to nearest even."""
+    """PTX ``mul.bf16x2``: the two bf16 products of a word pair."""
     return _pair_asm("mul.bf16x2 $0, $1, $2;", a, b, Int32, loc, ip)
 
 

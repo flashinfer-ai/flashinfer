@@ -16,8 +16,10 @@ import functools
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import Float32, Int32, Int64
 
+from ...gdn_kernels.device_target import gdn_device_target
 from . import ptx
 from .cute_ext import KdaF32 as F
 
@@ -1120,19 +1122,19 @@ def _step_args(span: bool):
     )
 
 
-def _compile_step(**compile_options):
+def _compile_step(arch: str, **compile_options):
     return cute.compile(
         _step_launch,
         *_step_args(False),
         Float32(1.0),
         Float32(1.0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi --opt-level 3",
+        options=f"--gpu-arch {arch} --enable-tvm-ffi --opt-level 3",
         **compile_options,
     )
 
 
-def _compile_span(**compile_options):
+def _compile_span(arch: str, **compile_options):
     i32 = cutlass.Int32
     return cute.compile(
         _span_launch,
@@ -1145,12 +1147,12 @@ def _compile_span(**compile_options):
         Int32(1),
         Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi --opt-level 3",
+        options=f"--gpu-arch {arch} --enable-tvm-ffi --opt-level 3",
         **compile_options,
     )
 
 
-def _compile_begin(**compile_options):
+def _compile_begin(arch: str, **compile_options):
     bf, f32, i32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
     return cute.compile(
         _begin_launch,
@@ -1160,27 +1162,27 @@ def _compile_begin(**compile_options):
         _fake(i32, 2, 4),
         _fake(f32, 3, 16),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi --opt-level 3",
+        options=f"--gpu-arch {arch} --enable-tvm-ffi --opt-level 3",
         **compile_options,
     )
 
 
-@functools.cache
-def step_fn():
-    from .. import jit
-
-    return jit.build_and_load(MODULE, "step", _compile_step)
+_COMPILE = {"step": _compile_step, "begin": _compile_begin, "span": _compile_span}
 
 
-@functools.cache
-def begin_fn():
-    from .. import jit
-
-    return jit.build_and_load(MODULE, "begin", _compile_begin)
+_KERNELS: dict = {}
 
 
-@functools.cache
-def span_fn():
-    from .. import jit
+def kernel(name: str, device: torch.device):
+    """The ``step``, ``begin`` or ``span`` kernel compiled for ``device``'s architecture."""
+    arch = gdn_device_target(device).arch
+    fn = _KERNELS.get((name, arch))
+    if fn is None:
+        from .. import jit
 
-    return jit.build_and_load(MODULE, "span", _compile_span)
+        with torch.cuda.device(device):
+            fn = jit.build_and_load(
+                MODULE, name, functools.partial(_COMPILE[name], arch)
+            )
+        fn = _KERNELS.setdefault((name, arch), fn)
+    return fn

@@ -172,6 +172,7 @@ class ExactPool:
         S, HV = int(pool.shape[0]), int(pool.shape[1])
         dev = pool.device
         self.slots, self.H, self.device = S, HV, dev
+        self._fns: dict = {}
 
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)
@@ -263,8 +264,6 @@ class ExactPool:
     ) -> torch.Tensor:
         """One token per active slot (``slot_ids`` int32 ``[B]``; token inputs ``[B, HV, 128]`` / ``[B, HV]`` bf16,
         contiguous); writes bf16 ``[B, HV, 128]`` into ``out`` and returns it. One launch."""
-        from .step_kernel import step_fn
-
         if checked:
             self._check_ints(pool, slot_ids)
             self._check(
@@ -278,7 +277,7 @@ class ExactPool:
             )
         if (q_t.data_ptr() | k_t.data_ptr()) % 16 or v_t.data_ptr() % 4:
             raise RuntimeError(_MISALIGNED)
-        step_fn()(
+        (self._fns.get("step") or self._kernel("step"))(
             q_t,
             k_t,
             v_t,
@@ -307,14 +306,20 @@ class ExactPool:
         """The pool states of ``slots`` (int32) are taken as chunk boundaries: open rows dropped, stamp and bf16 copy
         refreshed. One launch."""
         if slots.numel():
-            from .step_kernel import begin_fn
-
             self._check_ints(pool, slots)
             self._check_pool(pool)
-            begin_fn()(slots, pool, self.state_bf16, self.cnt, self.stamp)
+            (self._fns.get("begin") or self._kernel("begin"))(
+                slots, pool, self.state_bf16, self.cnt, self.stamp
+            )
             if self.record is not None:
                 # a slot taken as a boundary has no verify left to settle
                 self.record.meta.index_fill_(0, slots.long(), 0)
+
+    def _kernel(self, name: str):
+        from .step_kernel import kernel
+
+        fn = self._fns[name] = kernel(name, self.device)
+        return fn
 
     def counts(self, pool: torch.Tensor, slot_list: Sequence[int]) -> List[int]:
         """The open rows of each slot (one device read). A slot whose state the caller replaced is begun first, as
@@ -361,10 +366,9 @@ class ExactPool:
         """Sequence ``i`` appends packed rows ``[starts[i], starts[i] + lens[i])`` (int32, on the device; ``stride``
         rows from row ``i * stride`` when ``stride`` is given instead) to slot ``slot_ids[i]`` and writes their rows
         into ``out`` at the same positions. One launch: each block loops over its rows and commits every chunk it
-        completes. ``prefix_rows`` (fp32 ``[slots, HV, cap, 128]``) receives the decay prefix after each row."""
+        completes. ``prefix_rows`` (fp32 ``[slots, HV, cap, 128]``) receives the decay prefix after each row. A checked
+        ragged call reads ``starts`` and ``lens`` on the host."""
         q, k, v, g, beta = packed
-        from .step_kernel import span_fn
-
         if stride < 0 or (not stride and (starts is None or lens is None)):
             raise _refuse("a span without starts and lens or a positive stride")
         if checked:
@@ -374,6 +378,16 @@ class ExactPool:
             self._check(pool, q.shape[0], (q, k, v, g), beta, out, A_log, dt_bias)
             if stride and slot_ids.shape[0] * int(stride) > q.shape[0]:
                 raise _refuse("spans that leave the packed rows")
+            if not stride:
+                if torch.cuda.is_current_stream_capturing():
+                    raise unsupported(
+                        CLASS,
+                        "a checked ragged span inside a CUDA graph capture",
+                        "checked=False or a stride (the bounds are read on the host)",
+                    )
+                past = (starts < 0) | (starts.long() + lens > q.shape[0])
+                if bool(((lens > 0) & past).any()):
+                    raise _refuse("spans that leave the packed rows")
             if prefix_rows is not None and (
                 prefix_rows.ndim != 4
                 or tuple(prefix_rows.shape[:2]) != (self.slots, self.H)
@@ -389,7 +403,7 @@ class ExactPool:
             raise RuntimeError(_MISALIGNED)
         # with a stride the kernel ignores starts and lens, without prefix_rows the history: any tensor of the
         # type stands in for them
-        span_fn()(
+        (self._fns.get("span") or self._kernel("span"))(
             q,
             k,
             v,

@@ -16,10 +16,18 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 _TYPES = {"r": (T.i32, Int32), "f": (T.f32, Float32), "l": (T.i64, Int64)}
 
 
-def _asm(outs: str, ins, text: str, side: bool = False, loc=None, ip=None):
+def _asm(
+    outs: str,
+    ins,
+    text: str,
+    side: bool = False,
+    loc=None,
+    ip=None,
+    early: bool = False,
+):
     """``text`` with ``$i`` numbering the outputs (kinds in ``outs``) then the inputs (``(kind, value)``)."""
     vals = [_TYPES[k][1](v).ir_value(loc=loc, ip=ip) for k, v in ins]
-    cons = ",".join([f"={k}" for k in outs] + [k for k, _ in ins])
+    cons = ",".join([f"={'&' if early else ''}{k}" for k in outs] + [k for k, _ in ins])
     if not outs:
         llvm.inline_asm(
             None,
@@ -111,7 +119,15 @@ def _mem(
         ins.append(("r", pred))
         pre += f".reg .pred p; setp.ne.s32 p, ${i}, 0; {zero}"
         op = "@p " + op
-    return _asm(outs, ins, f"{{ {pre}{op} }}" if pre else op, True, loc, ip)
+    return _asm(
+        outs,
+        ins,
+        f"{{ {pre}{op} }}" if pre else op,
+        True,
+        loc,
+        ip,
+        pred is not None and bool(zero),
+    )
 
 
 def _load(space: str, n: int, kind: str, ty: str, addr, pred=None, loc=None, ip=None):
@@ -135,7 +151,7 @@ def _store(space: str, kind: str, ty: str, addr, vals, pred=None, loc=None, ip=N
 
 @dsl_user_op
 def ldg(addr, n=1, pred=None, *, loc=None, ip=None):
-    """``ld.global[.vN].u32``; registers a false ``pred`` leaves are zero."""
+    """``ld.global[.vN].u32``; under a false ``pred`` the result is zero, as for every load here."""
     return _load("global", n, "r", "u32", addr, pred, loc, ip)
 
 
