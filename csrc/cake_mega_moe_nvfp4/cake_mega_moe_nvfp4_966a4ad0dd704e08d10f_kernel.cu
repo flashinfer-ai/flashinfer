@@ -171,9 +171,9 @@ kernel_cake_mega_moe_nvfp4_966a4ad0dd704e08d10f(int* __restrict__ topk_indices, 
     const int world = mega_pg_world;
     const int rank = mega_pg_rank;
     const int local_experts = 48 / world;
-    int route_experts[8];
-    float route_scores[8];
-    int route_ranks[8];
+    alignas(8) int route_experts[8];
+    alignas(8) float route_scores[8];
+    alignas(8) int route_ranks[8];
     if (bid == 95) {
         if (tid == 0) {
             asm volatile("fence.acq_rel.sys;" ::: "memory");
@@ -304,7 +304,7 @@ kernel_cake_mega_moe_nvfp4_966a4ad0dd704e08d10f(int* __restrict__ topk_indices, 
             asm volatile("red.release.gpu.global.add.u32 [%0], %1;" :: "l"(reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(router_histogram_done))), "r"(static_cast<unsigned int>(1)) : "memory");
         }
         int carry = 0;
-        int quad[4];
+        alignas(8) int quad[4];
         int row_0 = tid;
         quad[0] = 0;
         quad[1] = 0;
@@ -441,7 +441,7 @@ kernel_cake_mega_moe_nvfp4_966a4ad0dd704e08d10f(int* __restrict__ topk_indices, 
             }
         }
         int carry_1 = 0;
-        int quad_1[4];
+        alignas(8) int quad_1[4];
         int row_1 = tid;
         quad_1[0] = 0;
         quad_1[1] = 0;
@@ -540,7 +540,7 @@ kernel_cake_mega_moe_nvfp4_966a4ad0dd704e08d10f(int* __restrict__ topk_indices, 
         }
         __syncthreads();
         int carry_0 = 0;
-        int quad_0[4];
+        alignas(8) int quad_0[4];
         int row_2 = tid;
         quad_0[0] = 0;
         quad_0[1] = 0;

@@ -171,9 +171,9 @@ kernel_cake_mega_moe_nvfp4_d3df11a30bbbc1fbe12d(int* __restrict__ topk_indices, 
     const int world = mega_pg_world;
     const int rank = mega_pg_rank;
     const int local_experts = 48 / world;
-    int route_experts[12];
-    float route_scores[12];
-    int route_ranks[12];
+    alignas(8) int route_experts[12];
+    alignas(8) float route_scores[12];
+    alignas(8) int route_ranks[12];
     if (bid == 11) {
         if (tid == 0) {
             asm volatile("fence.acq_rel.sys;" ::: "memory");
@@ -353,7 +353,7 @@ kernel_cake_mega_moe_nvfp4_d3df11a30bbbc1fbe12d(int* __restrict__ topk_indices, 
             }
         }
         int carry = 0;
-        int quad[4];
+        alignas(8) int quad[4];
         int row_0 = tid;
         quad[0] = 0;
         quad[1] = 0;
@@ -504,7 +504,7 @@ kernel_cake_mega_moe_nvfp4_d3df11a30bbbc1fbe12d(int* __restrict__ topk_indices, 
         }
         __syncthreads();
         int carry_1 = 0;
-        int quad_1[4];
+        alignas(8) int quad_1[4];
         int row_1 = tid;
         quad_1[0] = 0;
         quad_1[1] = 0;

@@ -48,6 +48,30 @@ void CheckAligned(const TensorView& t, const char* name, int64_t align) {
       << "(CK.ptr_param_abi(align=" << align << ")), but its data is at " << reinterpret_cast<void*>(address);
 }
 
+// The bytes a tensor's elements cover, [first, one past the last): along each axis its stride reaches (size - 1) *
+// stride elements from the data pointer, below it for a negative stride; an empty tensor covers none.
+std::pair<intptr_t, intptr_t> ByteSpan(const TensorView& t) {
+  const intptr_t base = reinterpret_cast<intptr_t>(DataPtr(t));
+  if (t.numel() == 0) return {base, base};
+  const intptr_t item = (static_cast<intptr_t>(t.dtype().bits) * t.dtype().lanes + 7) / 8;
+  intptr_t lo = 0, hi = 0;
+  for (int axis = 0; axis < t.ndim(); ++axis) {
+    const intptr_t reach = static_cast<intptr_t>(t.size(axis) - 1) * t.stride(axis);
+    (reach < 0 ? lo : hi) += reach;
+  }
+  return {base + lo * item, base + (hi + 1) * item};
+}
+
+// The checked `CK.disjoint(a, b)`: the two tensors share no byte.
+void CheckDisjoint(const TensorView& a, const char* a_name, const TensorView& b, const char* b_name, const char* atom) {
+  const auto [a_lo, a_hi] = ByteSpan(a);
+  const auto [b_lo, b_hi] = ByteSpan(b);
+  TVM_FFI_CHECK(a_hi <= b_lo || b_hi <= a_lo, ValueError)
+      << KERNEL_NAME << ": " << atom << ": '" << a_name << "' covers bytes ["
+      << reinterpret_cast<void*>(a_lo) << ", " << reinterpret_cast<void*>(a_hi) << ") and '" << b_name << "' ["
+      << reinterpret_cast<void*>(b_lo) << ", " << reinterpret_cast<void*>(b_hi) << "), which meet";
+}
+
 void CheckPeerTable(const TensorView& t, const char* name, int64_t capacity) {
   TVM_FFI_CHECK(t.device().device_type == kDLCPU, ValueError)
       << KERNEL_NAME << ": peer table '" << name << "' must be a CPU tensor";
@@ -177,6 +201,27 @@ void Run(TensorView a_topk_indices, TensorView a_topk_scores, TensorView a_sorte
   TVM_FFI_CHECK(DataPtr(a_fc1_topk_scores) == PeerAddress(a_fc1_topk_scores_peers, a_mega_pg_rank), ValueError)
       << KERNEL_NAME << ": 'fc1_topk_scores' is at " << DataPtr(a_fc1_topk_scores) << ", but 'fc1_topk_scores_peers'[" << a_mega_pg_rank << "] holds "
       << PeerAddress(a_fc1_topk_scores_peers, a_mega_pg_rank);
+  CheckDisjoint(a_sizes_by_rank, "sizes_by_rank", a_x_ready, "x_ready", "symmetric memories sizes_by_rank and x_ready are two allocations");
+  CheckDisjoint(a_sizes_by_rank, "sizes_by_rank", a_sizes, "sizes", "symmetric memories sizes_by_rank and sizes are two allocations");
+  CheckDisjoint(a_sizes_by_rank, "sizes_by_rank", a_sizes_ready, "sizes_ready", "symmetric memories sizes_by_rank and sizes_ready are two allocations");
+  CheckDisjoint(a_sizes_by_rank, "sizes_by_rank", a_metadata_ready, "metadata_ready", "symmetric memories sizes_by_rank and metadata_ready are two allocations");
+  CheckDisjoint(a_sizes_by_rank, "sizes_by_rank", a_token_src_metadata, "token_src_metadata", "symmetric memories sizes_by_rank and token_src_metadata are two allocations");
+  CheckDisjoint(a_sizes_by_rank, "sizes_by_rank", a_fc1_topk_scores, "fc1_topk_scores", "symmetric memories sizes_by_rank and fc1_topk_scores are two allocations");
+  CheckDisjoint(a_x_ready, "x_ready", a_sizes, "sizes", "symmetric memories x_ready and sizes are two allocations");
+  CheckDisjoint(a_x_ready, "x_ready", a_sizes_ready, "sizes_ready", "symmetric memories x_ready and sizes_ready are two allocations");
+  CheckDisjoint(a_x_ready, "x_ready", a_metadata_ready, "metadata_ready", "symmetric memories x_ready and metadata_ready are two allocations");
+  CheckDisjoint(a_x_ready, "x_ready", a_token_src_metadata, "token_src_metadata", "symmetric memories x_ready and token_src_metadata are two allocations");
+  CheckDisjoint(a_x_ready, "x_ready", a_fc1_topk_scores, "fc1_topk_scores", "symmetric memories x_ready and fc1_topk_scores are two allocations");
+  CheckDisjoint(a_sizes, "sizes", a_sizes_ready, "sizes_ready", "symmetric memories sizes and sizes_ready are two allocations");
+  CheckDisjoint(a_sizes, "sizes", a_metadata_ready, "metadata_ready", "symmetric memories sizes and metadata_ready are two allocations");
+  CheckDisjoint(a_sizes, "sizes", a_token_src_metadata, "token_src_metadata", "symmetric memories sizes and token_src_metadata are two allocations");
+  CheckDisjoint(a_sizes, "sizes", a_fc1_topk_scores, "fc1_topk_scores", "symmetric memories sizes and fc1_topk_scores are two allocations");
+  CheckDisjoint(a_sizes_ready, "sizes_ready", a_metadata_ready, "metadata_ready", "symmetric memories sizes_ready and metadata_ready are two allocations");
+  CheckDisjoint(a_sizes_ready, "sizes_ready", a_token_src_metadata, "token_src_metadata", "symmetric memories sizes_ready and token_src_metadata are two allocations");
+  CheckDisjoint(a_sizes_ready, "sizes_ready", a_fc1_topk_scores, "fc1_topk_scores", "symmetric memories sizes_ready and fc1_topk_scores are two allocations");
+  CheckDisjoint(a_metadata_ready, "metadata_ready", a_token_src_metadata, "token_src_metadata", "symmetric memories metadata_ready and token_src_metadata are two allocations");
+  CheckDisjoint(a_metadata_ready, "metadata_ready", a_fc1_topk_scores, "fc1_topk_scores", "symmetric memories metadata_ready and fc1_topk_scores are two allocations");
+  CheckDisjoint(a_token_src_metadata, "token_src_metadata", a_fc1_topk_scores, "fc1_topk_scores", "symmetric memories token_src_metadata and fc1_topk_scores are two allocations");
   TVM_FFI_CHECK(grid_x > 0 && grid_y > 0 && grid_z > 0, ValueError)
       << KERNEL_NAME << ": the grid (" << grid_x << ", " << grid_y << ", " << grid_z << ") must be positive";
   TVM_FFI_CHECK(grid_x <= 2147483647 && grid_y <= 65535 && grid_z <= 65535, ValueError)

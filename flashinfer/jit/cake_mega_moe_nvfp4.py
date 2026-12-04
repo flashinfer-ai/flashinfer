@@ -294,12 +294,12 @@ ROUTER_T8192 = cake_program.CakeProgram(
 )
 
 MEGA_ROUTE = cake_program.CakeProgram(
-    name="cake_mega_moe_nvfp4_065fb8eafe48d26728ac",
+    name="cake_mega_moe_nvfp4_0bfe911988e6f8874830",
     operator_dir="cake_mega_moe_nvfp4",
-    kernel="kernel_cake_mega_moe_nvfp4_065fb8eafe48d26728ac",
+    kernel="kernel_cake_mega_moe_nvfp4_0bfe911988e6f8874830",
     sources=(
-        "cake_mega_moe_nvfp4_065fb8eafe48d26728ac_kernel.cu",
-        "cake_mega_moe_nvfp4_065fb8eafe48d26728ac_binding.cu",
+        "cake_mega_moe_nvfp4_0bfe911988e6f8874830_kernel.cu",
+        "cake_mega_moe_nvfp4_0bfe911988e6f8874830_binding.cu",
     ),
     targets=("sm_107a",),
     compile_options=(("sm_107a", ("--fmad=true",)),),
@@ -408,19 +408,19 @@ MEGA_ROUTE = cake_program.CakeProgram(
     ),
     block=(384, 1, 1),
     cluster=(2, 1, 1),
-    dynamic_smem_bytes=332800,
+    dynamic_smem_bytes=330752,
     use_pdl=True,
     cooperative=False,
     needs_device_linking=False,
 )
 
 MEGA_RANK = cake_program.CakeProgram(
-    name="cake_mega_moe_nvfp4_f9dce8549629c72e1c33",
+    name="cake_mega_moe_nvfp4_cf1bbbc46b89942433a9",
     operator_dir="cake_mega_moe_nvfp4",
-    kernel="kernel_cake_mega_moe_nvfp4_f9dce8549629c72e1c33",
+    kernel="kernel_cake_mega_moe_nvfp4_cf1bbbc46b89942433a9",
     sources=(
-        "cake_mega_moe_nvfp4_f9dce8549629c72e1c33_kernel.cu",
-        "cake_mega_moe_nvfp4_f9dce8549629c72e1c33_binding.cu",
+        "cake_mega_moe_nvfp4_cf1bbbc46b89942433a9_kernel.cu",
+        "cake_mega_moe_nvfp4_cf1bbbc46b89942433a9_binding.cu",
     ),
     targets=("sm_107a",),
     compile_options=(("sm_107a", ("--fmad=true",)),),
