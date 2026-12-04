@@ -6,6 +6,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 import sysconfig
@@ -37,8 +38,6 @@ def parse_env_flags(env_var_name) -> List[str]:
     env_flags = os.environ.get(env_var_name)
     if env_flags:
         try:
-            import shlex
-
             return shlex.split(env_flags)
         except ValueError as e:
             logger.warning(
@@ -315,7 +314,7 @@ def get_system_includes(cuda_home: str) -> List:
     """Get list of system include directories."""
     system_includes = [
         sysconfig.get_path("include"),
-        "$cuda_home/include",
+        os.path.join(cuda_home, "include"),
         tvm_ffi.libinfo.find_include_path(),
         tvm_ffi.libinfo.find_dlpack_include_path(),
         jit_env.FLASHINFER_INCLUDE_DIR.resolve(),
@@ -326,7 +325,7 @@ def get_system_includes(cuda_home: str) -> List:
 
     if cuda_home == "/usr":
         # NOTE: this will resolve to /usr/include, which will mess up includes. See #1793
-        system_includes.remove("$cuda_home/include")
+        system_includes.remove(os.path.join(cuda_home, "include"))
 
     return system_includes
 
@@ -357,7 +356,7 @@ def build_common_cflags(
             if is_windows:
                 common_cflags.append(f'-I"{extra_dir.resolve()}"')
             else:
-                common_cflags.append(f"-I{extra_dir.resolve()}")
+                common_cflags.append(f"-I{_quote_posix(extra_dir.resolve())}")
     # Vendored CCCL headers use -I (not -isystem) so they take precedence
     # over the CTK-bundled copy. CCCL headers use #pragma system_header
     # internally to suppress warnings. See https://github.com/NVIDIA/cccl/issues/527
@@ -369,9 +368,9 @@ def build_common_cflags(
             common_cflags.append(f'-I"{str(sys_dir)}"')
     else:
         for cccl_dir in cccl_includes:
-            common_cflags.append(f"-I{cccl_dir}")
+            common_cflags.append(f"-I{_quote_posix(cccl_dir)}")
         for sys_dir in system_includes:
-            common_cflags.append(f"-isystem {sys_dir}")
+            common_cflags.append(f"-isystem {_quote_posix(sys_dir)}")
 
     return common_cflags
 
@@ -471,9 +470,14 @@ def build_cuda_cflags(
     return cuda_cflags
 
 
-def _ninja_windows_path(path) -> str:
+def _ninja_path(path) -> str:
     # In a ninja build line, ":" ends the outputs and a space separates paths.
-    return str(path).replace("$", "$$").replace(" ", "$ ").replace(":\\", "$:\\")
+    return str(path).replace("$", "$$").replace(" ", "$ ").replace(":", "$:")
+
+
+def _quote_posix(path) -> str:
+    # Ninja expands variables before the shell parses command arguments.
+    return shlex.quote(str(path)).replace("$", "$$")
 
 
 def generate_ninja_build_for_op(
@@ -522,8 +526,8 @@ def generate_ninja_build_for_op(
     else:
         ldflags = [
             "-shared",
-            "-L$cuda_home/lib64",
-            "-L$cuda_home/lib64/stubs",
+            f"-L{_quote_posix(Path(cuda_home) / 'lib64')}",
+            f"-L{_quote_posix(Path(cuda_home) / 'lib64/stubs')}",
             "-lcudart",
             "-lcuda",
         ]
@@ -542,9 +546,11 @@ def generate_ninja_build_for_op(
             ldflags += extra_ldflags
 
     cxx = os.environ.get("CXX", "c++")
-    nvcc = os.environ.get("FLASHINFER_NVCC", "$cuda_home/bin/nvcc")
+    nvcc = os.environ.get("FLASHINFER_NVCC", os.path.join(cuda_home, "bin/nvcc"))
     if is_windows:
         nvcc = f'"{nvcc}"'
+    else:
+        nvcc = _quote_posix(nvcc)
     # Compiler launchers (e.g., sccache, ccache) — empty string when unset
     cxx_launcher = os.environ.get("FLASHINFER_CXX_LAUNCHER", "")
     nvcc_launcher = os.environ.get("FLASHINFER_NVCC_LAUNCHER", "")
@@ -631,7 +637,7 @@ def generate_ninja_build_for_op(
         lines.extend(
             [
                 "rule embed_cubin",
-                f"  command = {sys.executable} -m tvm_ffi.utils.embed_cubin "
+                f"  command = {_quote_posix(sys.executable)} -m tvm_ffi.utils.embed_cubin "
                 "--output-obj $out --input-obj $in --cubin $cubin --name $cubin_name",
                 "",
             ]
@@ -659,13 +665,6 @@ def generate_ninja_build_for_op(
     # while still supporting subninja for parallel AOT builds
     output_dir = jit_env.FLASHINFER_JIT_DIR / name
 
-    def ninja_path(path) -> str:
-        # ninja reads "C:" as a variable reference; escape the drive colon on Windows.
-        text = str(path)
-        if not is_windows:
-            return text
-        return text.replace("$", "$$").replace(" ", "$ ").replace(":\\", "$:\\")
-
     objects = []
     for source in sources:
         is_cuda = source.suffix == ".cu"
@@ -678,9 +677,9 @@ def generate_ninja_build_for_op(
             # sources apart by a digest of the full source path; other objects keep their names.
             tag = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
             obj_name = f"{source.stem[:32]}_{tag}{object_suffix}"
-        obj = ninja_path((output_dir / obj_name).resolve())
+        obj = (output_dir / obj_name).resolve()
         objects.append(obj)
-        lines.append(f"build {obj}: {cmd} {ninja_path(source.resolve())}")
+        lines.append(f"build {_ninja_path(obj)}: {cmd} {_ninja_path(source.resolve())}")
         if source.resolve() in cuda_cflags_by_source:
             lines.append(
                 "  cuda_cflags = "
@@ -698,25 +697,24 @@ def generate_ninja_build_for_op(
                 raise ValueError(f"invalid embedded cubin identifier: {cubin_name!r}")
             resolved_cubin = Path(cubin_path).resolve(strict=True)
             if is_windows:
-                cubin_obj = _ninja_windows_path(
-                    (output_dir / f"embedded_cubin_{cubin_name}.o").resolve()
-                )
+                cubin_obj = (output_dir / f"embedded_cubin_{cubin_name}.o").resolve()
                 lines.extend(
                     [
-                        f"build {cubin_obj}: embed_cubin "
-                        f"{_ninja_windows_path(resolved_cubin)}",
+                        f"build {_ninja_path(cubin_obj)}: embed_cubin "
+                        f"{_ninja_path(resolved_cubin)}",
                         f"  cubin_name = {cubin_name}",
                     ]
                 )
                 objects.append(cubin_obj)
                 continue
-            embedded_obj = str(
-                (output_dir / f"embedded_{index}_{Path(current_obj).name}").resolve()
-            )
+            embedded_obj = (
+                output_dir / f"embedded_{index}_{current_obj.name}"
+            ).resolve()
             lines.extend(
                 [
-                    f"build {embedded_obj}: embed_cubin {current_obj} | {resolved_cubin}",
-                    f"  cubin = {resolved_cubin}",
+                    f"build {_ninja_path(embedded_obj)}: embed_cubin "
+                    f"{_ninja_path(current_obj)} | {_ninja_path(resolved_cubin)}",
+                    f"  cubin = {_quote_posix(resolved_cubin)}",
                     f"  cubin_name = {cubin_name}",
                 ]
             )
@@ -725,8 +723,10 @@ def generate_ninja_build_for_op(
 
     lines.append("")
     link_rule = "nvcc_link" if needs_device_linking else "link"
-    output_so = ninja_path((output_dir / jit_env.jit_library_name(name)).resolve())
-    lines.append(f"build {output_so}: {link_rule} " + " ".join(objects))
+    output_so = _ninja_path((output_dir / jit_env.jit_library_name(name)).resolve())
+    lines.append(
+        f"build {output_so}: {link_rule} " + " ".join(map(_ninja_path, objects))
+    )
     if needs_device_linking and is_windows:
         # nvcc takes a bare /LIBPATH: entry for an input file; -Xlinker
         # forwards it to link.exe. The override binds to this build
