@@ -4835,3 +4835,65 @@ def test_a_default_computed_across_a_clear_of_the_rankings_is_not_kept():
     assert pick_generation() == g + 1 and not r._picks
     assert r._default(7, 1024, 128) == first and len(calls) == 2 and len(r._picks) == 1
     assert r._default(7, 1024, 128) == first and len(calls) == 2
+
+
+@needs_device
+def test_kept_launch_operands_alias_the_weights_and_copies_are_made_per_launch():
+    """What a kept weights object keeps for the launches aliases the view's tensors (the kernel views of the weights,
+    their flat scale bytes): the prepared view's operands are all kept. A scale buffer that is not contiguous flattens
+    to a copy: that set of operands is built at every launch instead, so a write that moves neither the tensor's version
+    nor its pointer (here through ``.data``) is in the next call's output, as it is for a plain mapping."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=135)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(*_xq(x), logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    w = view._kept[2]
+    assert w._ops and all(ops is not api._PER_LAUNCH for ops in w._ops.values())
+    for ops in w._ops.values():
+        assert api._storages(api._tensors_in(ops)) <= w._own
+    scales = ()
+    if not scales:
+        return  # this class keeps no flattened scale bytes
+    for name in scales:
+        sf = view[name]
+        wide = torch.zeros(sf.shape[0], 2 * sf.shape[1], dtype=sf.dtype, device="cuda")
+        gapped = wide[
+            :, : sf.shape[1]
+        ]  # each expert's bytes with a gap after them: not contiguous
+        gapped.copy_(sf)
+        assert not gapped.is_contiguous()
+        view[name] = gapped
+    assert torch.equal(bits(layer(pack, W)), ref)
+    w = view._kept[2]
+    assert api._PER_LAUNCH in w._ops.values()
+    # a graph captured after the eager call records the launch's own copy: its replay follows the write too
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = layer(pack, W)
+    for name in scales:
+        view[name].data.copy_(
+            view[name].flip(0)
+        )  # the experts' scales exchanged: no version, no pointer moves
+    plain = MoEWeightPack({})
+    plain.prepare_for(
+        runner.backend_key,
+        {
+            n: (t.contiguous().clone() if isinstance(t, torch.Tensor) else t)
+            for n, t in view.items()
+        },
+    )
+    want = bits(_layer(k, E, I)(pack, plain))
+    got = bits(layer(pack, W))
+    assert (
+        view._kept[2] is w
+    )  # the view was not read again: the operands were built for this launch
+    assert torch.equal(got, want) and not torch.equal(got, ref)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(replayed), want)
