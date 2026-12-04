@@ -103,18 +103,15 @@ def sm100_d256_prefill() -> bool:
 _SPLIT_RUNTIME_BATCH_FE: Optional[tuple] = (1, 35)
 
 
-# set when cuDNN-FE refuses a split launch below its declared batch (a development build at the floor without #3206)
-_SPLIT_RUNTIME_BATCH_REFUSED = False
-
-
-def split_runtime_batch() -> bool:
-    """Whether the installed cuDNN-FE runs a dense split-KV plan at a batch below the declared one (with shape overrides),
-    so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206)."""
-    return not _SPLIT_RUNTIME_BATCH_REFUSED and _split_runtime_batch_release()
+# graph signatures whose split launch cuDNN-FE refused below the declared batch (a development build at the floor
+# without #3206, or a plan that runs exactly its declared batch); they stage the padded batch instead
+_SPLIT_REFUSED: set = set()
 
 
 @functools.lru_cache(maxsize=1)
-def _split_runtime_batch_release() -> bool:
+def split_runtime_batch() -> bool:
+    """Whether the installed cuDNN-FE runs a dense split-KV plan at a batch below the declared one (with shape overrides),
+    so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206)."""
     cudnn = _cudnn()
     if cudnn is None or _SPLIT_RUNTIME_BATCH_FE is None:
         return False
@@ -1272,7 +1269,7 @@ class CudnnBatchInvariantAttention:
                 f"sm_scale {p['scale']} with k_scale {k_scale}",
                 "a positive finite sm_scale * k_scale in binary32",
             )
-        key = (
+        base = (
             p["dt"],
             p["kv_dt"],
             scale,
@@ -1284,7 +1281,6 @@ class CudnnBatchInvariantAttention:
             p["window"],
             p["scale"],
             p["dense"],
-            p.get("override", False),
             p["Bc"],
             p["Sq"],
             p["Skv"],
@@ -1297,6 +1293,8 @@ class CudnnBatchInvariantAttention:
             stats is not None,
             sinks is not None,
         )
+        override = p.get("override", False) and base not in _SPLIT_REFUSED
+        key = (*base, override)
         entry = self._graphs.get(key)
         if entry is None and torch.cuda.is_current_stream_capturing():
             raise unsupported(
@@ -1308,7 +1306,7 @@ class CudnnBatchInvariantAttention:
             entry = self._build(
                 cudnn,
                 handle,
-                {**p, "scale": scale},
+                {**p, "scale": scale, "override": override},
                 q,
                 out,
                 kd,
@@ -1337,7 +1335,7 @@ class CudnnBatchInvariantAttention:
             # the caller's rows with shape overrides where cuDNN-FE runs a smaller batch, otherwise it runs through
             # staging buffers whose padded rows (no query rows, keys or pages) the class never reads into a token
             Bc, Sq, Hq = p["Bc"], p["Sq"], p["Hq"]
-            if q.shape[0] != Bc * Sq and not p.get("override", False):
+            if q.shape[0] != Bc * Sq and not override:
                 staged = (out, stats)
                 q, out, stats = self._stage(q, stats is not None, Bc * Sq)
             Br = q.shape[0] // Sq
@@ -1345,7 +1343,7 @@ class CudnnBatchInvariantAttention:
             out = out.view(Br, Sq, Hq, -1).transpose(1, 2)
             if stats is not None:
                 stats = stats.view(Br, Sq, Hq, 1).transpose(1, 2)
-            if p.get("override", False):
+            if override:
                 roles = [x for x in (q, out, stats) if x is not None]
                 names = ("q", "o", "stats")[: len(roles)]
                 overrides = dict(
@@ -1378,12 +1376,11 @@ class CudnnBatchInvariantAttention:
         try:
             g.execute(vp, self._workspace(ws_bytes), handle=handle, **(overrides or {}))
         except (ValueError, RuntimeError) as e:
-            # refused at bind time, before any launch: this plan and later ones stage the padded batch (the same bits)
+            # refused at bind time, before any launch: this graph stages the padded batch from now on (the same bits)
             if overrides is None or "split launch" not in str(e):
                 raise
-            global _SPLIT_RUNTIME_BATCH_REFUSED
-            _SPLIT_RUNTIME_BATCH_REFUSED = True
-            p["override"] = False
+            _SPLIT_REFUSED.add(base)
+            self._graphs.pop(key, None)
             return self._execute(p, *args)
         if staged is not None:
             rows = staged[0].shape[0]
