@@ -552,6 +552,9 @@ class GroupedGemm:
         act: SwiGLU of the gate/up rows interleaved per 8 (``weights.interleave_gate_up``; output N / 2 columns as
             NVFP4, see below), else BF16 [rows, N].
         launch_pdl: Prefetch weights before ``griddepcontrol.wait`` and trigger dependents.
+        trigger_early: Trigger the dependents at the kernel's start without a PDL wait of its own: the long batches'
+            gate/up (launched without PDL) before a down GEMM launched with PDL, which reads only weights and
+            ScatterChunks' row-block lists before its wait.
         evict_weights: Load an expert's weights with L2 EVICT_FIRST on its last row block (EVICT_NORMAL
             before, while other row blocks still reuse them), as FlashInfer's swap_ab MoE does.
         claim_tiles: Above 0, in a launch with at least this many tiles (``schedule.claim_tiles``), after its two
@@ -628,6 +631,7 @@ class GroupedGemm:
         *,
         launch_pdl=False,
         l2_tiles=0,
+        trigger_early=False,
         evict_weights=False,
         claim_tiles=0,
         wpair=False,
@@ -776,6 +780,7 @@ class GroupedGemm:
         # l2_tiles (PDL, weight-major): before its griddepcontrol.wait the load warp also L2-prefetches the weights
         # and weight scales of the CTA's tiles 1 .. l2_tiles (cp.async.bulk.prefetch.L2 holds the kernel's completion).
         self.l2_tiles = l2_tiles
+        self.trigger_early = trigger_early
         # The token-major SwiGLU computes x * sigmoid(x) as x * rcp.approx(1 + 2^(-x log2 e)) (the weight-major one:
         # div.full). The weight-major epilogues stage the tile's row scales: each lane loads 4 of them before the
         # accumulator wait, each warp puts them in its 4 * bm bytes of shared memory after it and reads them back as
@@ -1628,7 +1633,8 @@ class GroupedGemm:
                 else:
                     cute.arch.alloc_tmem(self.tmem_cols, holding)
             if cutlass.const_expr(
-                self.launch_pdl and self.act and not self.place_tiles
+                (self.launch_pdl and self.act and not self.place_tiles)
+                or self.trigger_early
             ):
                 # Dependents read only weights and routing before waiting.
                 cute.arch.griddepcontrol_launch_dependents()

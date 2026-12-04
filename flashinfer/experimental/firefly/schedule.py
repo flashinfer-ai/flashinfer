@@ -411,6 +411,10 @@ class Rules:
         """MMAs of K 128 (``GroupedGemm(k128)``): none."""
         return False
 
+    def long_pdl(self, h):
+        """The long batches' gate/up -> down boundary with PDL (``schedule_sm107.long_pdl``): no."""
+        return False
+
     def gate_up_w_l2_256(self, h, long, two):
         """The gate/up's weights with the 256 B L2 promotion (``GroupedGemm(w_l2_256)``): always."""
         return True

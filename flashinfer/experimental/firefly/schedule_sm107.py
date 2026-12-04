@@ -10,11 +10,12 @@ finalize's order of adds varies):
   at block_m 16 without weight pairs 8 stages of K 256 (``gate_up_k256``; gated shapes by die keep K 512), and with
   split copies of the weights on the
   dies' memory the weight-major GEMMs by die (``die_schedule``, ``locality``), at large H with the stages of sm_107a's
-  whole shared memory (``die_cta_smem``);
+  whole shared memory (``die_cta_smem``), the gate/up by die at block_m 32 (64 where its K-512 stages keep the
+  device's shared memory) up to H 4096 with K tiles of 256 in the device's shared memory (``die_gate_up_k256``);
 - long batches: MMAs of K 128 (``k128_mmas``), their own CTA-pair limits (``two_cta_gate_up``, ``down_pairs``), the
   token-major down pairs over two N tiles (``wide_down_pairs``), the 1-CTA gate/up's weights without the 256 B L2
   promotion (``gate_up_weight_l2_256``), the non-gated gate/up's worker-warp registers (``gate_up_worker_regs``),
-  and
+  the gate/up -> down boundary with PDL where the down is 1-CTA, at H above 1024 (``long_pdl``), and
   with split copies the token-major and CTA-pair GEMMs by die (``die_schedule``), the down 1-CTA after a 1-CTA
   gate/up at large H (``die_long_down``) and its 1-CTA stages at sm_107a's whole shared memory (``die_long_down_smem``);
 - the unit direct GEMMs keep only the batches whose CTAs fit them well (``direct_unit``).
@@ -57,6 +58,11 @@ DIE_SMEM_H_FUSED = 5120
 # at least DIE_GU_STAGES_H at any M
 DIE_GU_STAGES_M = 8
 DIE_GU_STAGES_H = 6144
+# the short batches' gate/up by die at block_m 32 / 64 with K tiles of 256 in the device's shared memory
+# (die_gate_up_k256): up to this H
+DIE_GU_K256_H = 4096
+# the long batches' 1-CTA down GEMMs with PDL after the gate/up (long_pdl): above this H
+LONG_PDL_H = 1024
 # with the split layout as the only copy (weights.localize_weights(localize="split")): the direct GEMMs' limit
 # (split_direct): gate/up CTAs per SM
 SPLIT_DIRECT_CTAS = 1.25
@@ -289,6 +295,18 @@ def gate_up_k256(bm, die=False, gated=True):
     return bm == 16 and not (die and gated)
 
 
+def long_pdl(h):
+    """The long batches' gate/up -> down boundary with PDL (``CuteMoE._long_down_pdl``: the 1-CTA down GEMMs, launched
+    with PDL after a gate/up that triggers at its start, ``GroupedGemm(trigger_early)``, and before its wait load the
+    weights of their first stages): at H above LONG_PDL_H. At the long-batch M where the down is 1-CTA, per-token and
+    per-tensor input, ordinary and split weights: fused 0.942-0.977x the time (Cohere North-Mini-Code 1.0),
+    0.954-0.989x (Qwen3.6-35B), 0.989-1.000x on the larger shapes; unfused 0.957-0.960x, 0.974-0.994x and
+    0.991-1.001x. At H = 1024 (Nemotron 3 Super, the one such shape measured) slower: unfused 2.6-3.7% at M = 3072,
+    fused per-tensor about 1% at M = 1024-2048. The CTA-pair downs launched early as well (their pair index from the
+    TPC) gained up to 2.2% more on the larger shapes, for about three times the code."""
+    return h > LONG_PDL_H
+
+
 def gate_up_worker_regs(long, gated):
     """The registers of the gate/up's worker warps (load, MMA, scale and gather warps; the epilogue warps get the rest
     of the register file, ``GroupedGemm(worker_regs)``): 48 for the long batches' token-major gate/up of non-gated
@@ -321,6 +339,24 @@ def die_gate_up_stages(m, h):
     more (level at H 2048); at M = 2-4 2-5% faster at H 7168 / 8192 (DeepSeek V3, Qwen3.8-2.4T) but up to 2% slower at
     H 4096 / 5120 (GLM-5.3-Flash, Muse-Spark, DeepSeek V4.1 Flash), hence DIE_GU_STAGES_H."""
     return m >= DIE_GU_STAGES_M or h >= DIE_GU_STAGES_H
+
+
+def die_gate_up_k256(bm, k512_smem, cta_smem, h):
+    """Short batches by die (``die_schedule``): whether the weight-major gate/up without weight pairs takes K tiles of
+    256 with the most stages of the device's shared memory (``cta_smem``) instead of its K tiles of 512 with the stages
+    of ``k512_smem`` (``die_cta_smem`` where ``die_gate_up_stages``, else ``cta_smem``): at H up to DIE_GU_K256_H, at
+    block_m 32, and at block_m 64 where ``k512_smem`` is not above ``cta_smem``. A CTA above the device's 227 KB runs in
+    sm_107a's oversized shared-memory mode, which leaves no L1 data cache: the gated shapes' block_m 32 gate/up has 6
+    stages of K 512 in 294-296 KB there, and 9 of K 256 in 222-226 KB here, 0.984-1.000x the time (GLM-5.3-Flash,
+    Muse-Spark); within 227 KB the finer stages keep more weights in flight (Nemotron 3 Ultra at block_m 32 / 64:
+    4 -> 8-9 / 3 -> 7 stages, 0.980-0.995x at M = 256-1025; GLM-5.3-Flash and Muse-Spark fused at block_m 32 / 64,
+    whose K-512 stages keep 227 KB: 0.979-0.996x). Both finalize settings, per-token and per-tensor input; the same
+    output bits. Above DIE_GU_K256_H the longer K loops want the weights in flight more than the L1: 1.6-2.4% slower
+    (DeepSeek V3, Qwen3.8-2.4T; 0.989-1.000x on a GPU whose dies differ in SM count), DeepSeek V4.1 Flash
+    0.996-1.006x. At block_m 64 with 327 KB (5 stages of K 512 in 282 KB) K 256 was 1.003-1.014x the time in 227 KB
+    (fewer weights in flight) and 1.003-1.008x in 327 KB; at block_m 16 neither was better everywhere (0.984-1.018x
+    in 227 KB, 0.999-1.019x in 327 KB)."""
+    return h <= DIE_GU_K256_H and (bm == 32 or (bm == 64 and k512_smem <= cta_smem))
 
 
 def weight_pair_down(m, i, die=False):
@@ -446,6 +482,7 @@ class Rules(schedule.Rules):
     weight_pair_gate_up = _late("weight_pair_gate_up")
     gate_up_k256 = _late("gate_up_k256")
     gate_up_worker_regs = _late("gate_up_worker_regs")
+    long_pdl = _late("long_pdl")
     weight_pair_down = _late("weight_pair_down")
     short_down_smem = _late("short_down_smem")
     wide_down_pairs = _late("wide_down_pairs")
@@ -453,6 +490,7 @@ class Rules(schedule.Rules):
     weight_pair_gate_up_k = _late("weight_pair_gate_up_k")
     weight_pair_down_k = _late("weight_pair_down_k")
     die_gate_up_stages = _late("die_gate_up_stages")
+    die_gate_up_k256 = _late("die_gate_up_k256")
     die_cta_smem = _late("die_cta_smem")
     die_long_down = _late("die_long_down")
     die_long_down_smem = _late("die_long_down_smem")
@@ -524,4 +562,7 @@ class DieRules(schedule.Rules):
     die_long_down_bn = None
 
     def die_gate_up_stages(self, m, h):
+        return False
+
+    def die_gate_up_k256(self, bm, k512_smem, cta_smem, h):
         return False
