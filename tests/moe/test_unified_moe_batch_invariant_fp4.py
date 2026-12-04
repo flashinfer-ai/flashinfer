@@ -6247,3 +6247,29 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(pair, monkeypatch):
             lambda *a, **kw: pytest.fail("the layer's plan is its own"),
         )
     assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_the_layer_follows_the_live_input_scatter_switch(monkeypatch):
+    """A bf16 NVFP4 input through the layer takes the spelling ``api_fp4.INPUT_SCATTER`` names at the call: the quantizer
+    storing into the grouped layout (one launch, the default) or the quantizer and the fp4 scatter, the same bits."""
+    from flashinfer.fused_moe.batch_invariant import api_fp4 as A
+
+    T, k, H, I, E = 133, 4, 512, 256, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=80)
+    layer = _layer(k, E, I, quant=_QUANT[NVFP4])
+    W, pack = _weights(w1, w2, quant=_QUANT[NVFP4]), _lp(NVFP4, x, logits)
+    one_launch = []
+    stored = A.quantize_scatter_rows
+    monkeypatch.setattr(
+        A,
+        "quantize_scatter_rows",
+        lambda *a, **kw: (one_launch.append(1), stored(*a, **kw))[1],
+    )
+    assert A.INPUT_SCATTER == "fused"
+    ref = bits(layer(pack, W))
+    assert len(one_launch) == 1
+    monkeypatch.setattr(A, "INPUT_SCATTER", "scatter")
+    assert torch.equal(bits(layer(pack, W)), ref) and len(one_launch) == 1
+    monkeypatch.setattr(A, "INPUT_SCATTER", "fused")
+    assert torch.equal(bits(layer(pack, W)), ref) and len(one_launch) == 2

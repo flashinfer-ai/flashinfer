@@ -69,6 +69,7 @@ from .runner import (
 
 
 def _load_names() -> Dict[str, Any]:
+    from . import api_fp4
     from .api import keep_weights, kept_weights, route, route_plan
     from .api_fp4 import (
         GROUP_ALIGN,
@@ -98,6 +99,7 @@ def _load_names() -> Dict[str, Any]:
     from .schedule_mxfp4w8a import packing_for, ranked_mx
 
     return dict(
+        api_fp4=api_fp4,
         route=route,
         route_plan=route_plan,
         GROUP_ALIGN=GROUP_ALIGN,
@@ -1018,7 +1020,9 @@ class BatchInvariantFp4Runner(MoERunner):
                 "128x4",
                 False,
             )
-            if not pair.scaled:
+            if not pair.scaled or _names.api_fp4.INPUT_SCATTER != "fused":
+                # the quantizer and the scatter: the MX pair's form, the NVFP4 pair's under the op's two-launch spelling
+                # (the switch is read on its module at the call)
                 x4, x_sf, x_pts = pair.quantize(x_rows, gsi)
         else:
             sf_src = "linear" if sf.ndim == 2 else "128x4"
