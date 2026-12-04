@@ -12,7 +12,7 @@ from flashinfer import (
     shuffle_matrix_a,
     shuffle_matrix_sf_a,
 )
-from flashinfer import utils
+from flashinfer import sm_budget, utils
 from flashinfer.autotuner import AutoTuner, TunableRunner
 from flashinfer.fp8_quantization import mxfp8_quantize
 from flashinfer.gemm import gemm_base, gemm_mm_mxfp8_cute_dsl
@@ -1238,3 +1238,51 @@ def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
     out = torch.empty(128, 128, dtype=torch.bfloat16)
     inputs = [a, b, None, None, torch.bfloat16, out, None]
     assert runner.get_valid_tactics(inputs, None) == []
+
+
+def test_sm_budget_nests_and_restores():
+    assert utils.get_sm_budget() is None
+    with sm_budget(100):
+        with sm_budget(120):
+            assert utils.get_sm_budget() == 100
+        with sm_budget(50):
+            assert utils.get_sm_budget() == 50
+            assert utils.sm_budget_cache_key() == (("num_sms", 50),)
+        assert utils.get_sm_budget() == 100
+    assert utils.get_sm_budget() is None
+    assert utils.sm_budget_cache_key() == ()
+    with pytest.raises(ValueError), sm_budget(0):
+        pass
+
+
+def test_mm_mxfp8_cute_dsl_sm_budget_shrinks_grid():
+    _skip_if_unsupported("cute-dsl")
+    m, n, k, budget = 4096, 3072, 3072, 8
+    a, b, a_scale, b_scale = _prepare_mxfp8_tensors(
+        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
+        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    caches = (
+        gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE,
+        gemm_base._CUTE_DSL_MM_MXFP8_SM107_KERNEL_CACHE,
+    )
+
+    def run():
+        AutoTuner.get().clear_cache()
+        return mm_mxfp8(a, b.T, a_scale, b_scale, backend="cute-dsl")
+
+    full = run()
+    with sm_budget(budget):
+        budgeted = run()
+    budget_entries = [
+        mac
+        for cache in caches
+        for key, (_, mac) in cache.items()
+        if len(key) == 3 and key[2] == budget
+    ]
+    assert budget_entries and all(mac <= budget for mac in budget_entries)
+    assert max(mac for cache in caches for _, mac in cache.values()) > budget
+    torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
