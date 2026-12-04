@@ -349,6 +349,156 @@ def test_cuda_graph_replay_matches_eager():
     assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
 
 
+_GRAPH_PAGE = 16
+_GRAPH_POOL = 640
+
+
+def _graph_pool(d, dtype, rows):
+    g = torch.Generator(device="cpu").manual_seed(23)
+    cache = (
+        torch.randn(_GRAPH_POOL, 2, _GRAPH_PAGE, H_KV, d, generator=g).to(dtype).cuda()
+    )
+    perm = torch.randperm(_GRAPH_POOL, generator=g).to(torch.int32).cuda()
+    q = torch.randn(rows, H_Q, d, generator=g).to(dtype).cuda()
+    return cache, perm, q
+
+
+def _graph_tables(kv_lens, perm):
+    i32 = dict(dtype=torch.int32, device="cuda")
+    pages = [-(-n // _GRAPH_PAGE) for n in kv_lens]
+    indptr = torch.tensor([0] + torch.tensor(pages).cumsum(0).tolist(), **i32)
+    last = torch.tensor(
+        [
+            n - (p - 1) * _GRAPH_PAGE if p else 0
+            for n, p in zip(kv_lens, pages, strict=True)
+        ],
+        **i32,
+    )
+    return indptr, perm[: int(indptr[-1])], last
+
+
+def _capture(run):
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        run()  # cuDNN builds its graph at the first run() of a geometry
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=s):
+            run()
+    torch.cuda.synchronize()
+    return graph
+
+
+@pytest.mark.parametrize("q_len", [1, 4])
+def test_cuda_graph_decode_wrapper_follows_replans(q_len):
+    """use_cuda_graph=True decode: one capture, then replans (plan and fast_decode_plan) with other KV lengths, a padded
+    slot among them; each replay has the bits of an eager wrapper on that batch, padded rows zeros / LSE -inf."""
+    d, dtype, B = 128, torch.bfloat16, 3
+    cache, perm, q = _graph_pool(d, dtype, B * q_len)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="cudnn",
+        batch_invariant=True,
+    )
+    opts = dict(data_type=dtype, q_data_type=dtype, q_len_per_req=q_len)
+    out = torch.empty_like(q)
+    lse = torch.empty(q.shape[0], H_Q, dtype=torch.float32, device="cuda")
+    graph = None
+    steps = (
+        ([300, 40, 129], "plan"),
+        ([3000, 1500, 700], "fast"),
+        ([513, 0, 64], "plan"),
+        ([4100, 2049, 8], "fast"),
+        ([8, 4, 77], "plan"),
+    )
+    for kv_lens, how in steps:
+        args = (*_graph_tables(kv_lens, perm), H_Q, H_KV, d, _GRAPH_PAGE)
+        if how == "plan":
+            w.plan(*args, **opts)
+        else:
+            flashinfer.decode.fast_decode_plan(
+                w,
+                *args,
+                fixed_split_size=-1,
+                disable_split_kv=False,
+                global_override_indptr_cpu=args[0].cpu(),
+                **opts,
+            )
+        if graph is None:
+            graph = _capture(lambda: w.run(q, cache, out=out, lse=lse, return_lse=True))
+        out.fill_(3.0)
+        lse.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="cudnn", batch_invariant=True
+        )
+        eager.plan(*args, **opts)
+        ref_out, ref_lse = eager.run(q, cache, return_lse=True)
+        assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16)), kv_lens
+        assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32)), kv_lens
+        for r, n in enumerate(kv_lens):
+            if n == 0:
+                rows = slice(r * q_len, (r + 1) * q_len)
+                assert not out[rows].any() and bool(torch.isneginf(lse[rows]).all())
+
+
+def test_cuda_graph_prefill_wrapper_follows_replans():
+    """use_cuda_graph=True paged prefill: fixed slots, a row capacity; every replan changes the query and KV lengths (a
+    slot without rows among them). Each replay has the bits of an eager wrapper on the plan's rows and writes no row
+    beyond them."""
+    d, dtype, B, cap = 128, torch.bfloat16, 3, 1024
+    cache, perm, q = _graph_pool(d, dtype, cap)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        max_total_num_rows=cap,
+        backend="cudnn",
+        batch_invariant=True,
+    )
+    out = torch.empty_like(q)
+    lse = torch.empty(cap, H_Q, dtype=torch.float32, device="cuda")
+    graph = None
+    steps = (
+        ([300, 40, 129], [300, 1000, 129]),
+        ([512, 0, 300], [3000, 64, 700]),
+        ([1, 1, 1], [8, 4, 77]),
+        ([100, 600, 7], [4096, 600, 2049]),
+    )
+    for q_lens, kv_lens in steps:
+        qo = torch.tensor([0] + torch.tensor(q_lens).cumsum(0).tolist(), **i32)
+        args = (qo, *_graph_tables(kv_lens, perm), H_Q, H_KV, d, _GRAPH_PAGE)
+        opts = dict(causal=True, q_data_type=dtype, kv_data_type=dtype)
+        w.plan(*args, **opts)
+        if graph is None:
+            graph = _capture(lambda: w.run(q, cache, out=out, lse=lse, return_lse=True))
+        out.fill_(3.0)
+        lse.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        n = sum(q_lens)
+        eager = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="cudnn", batch_invariant=True
+        )
+        eager.plan(*args, **opts)
+        ref_out, ref_lse = eager.run(q[:n].contiguous(), cache, return_lse=True)
+        assert torch.equal(out[:n].view(torch.int16), ref_out.view(torch.int16)), q_lens
+        assert torch.equal(lse[:n].view(torch.int32), ref_lse.view(torch.int32)), q_lens
+        assert bool((out[n:] == 3.0).all()) and bool((lse[n:] == 3.0).all()), q_lens
+
+
 def test_auto_routes_by_architecture():
     major, minor = torch.cuda.get_device_capability()
     w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
@@ -359,21 +509,20 @@ def test_auto_routes_by_architecture():
 
 
 @pytest.mark.parametrize(
-    "case", ["custom_mask", "fp8_kv", "soft_cap", "cuda_graph_wrapper"]
+    "case", ["custom_mask", "fp8_kv", "soft_cap", "cuda_graph_ragged"]
 )
 def test_outside_the_class_raises(case):
     d, dtype = 128, torch.bfloat16
     i32 = dict(dtype=torch.int32, device="cuda")
     qo, kv = torch.tensor([0, 4], **i32), torch.tensor([0, 1], **i32)
     with pytest.raises(BatchInvariantUnsupportedError):
-        if case == "cuda_graph_wrapper":
-            flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        if case == "cuda_graph_ragged":
+            flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
                 _ws(),
                 "NHD",
                 use_cuda_graph=True,
-                paged_kv_indptr_buffer=kv,
-                paged_kv_indices_buffer=kv[:1],
-                paged_kv_last_page_len_buffer=kv[1:],
+                qo_indptr_buf=qo[:2],
+                kv_indptr_buf=kv,
                 backend="cudnn",
                 batch_invariant=True,
             )
@@ -516,8 +665,13 @@ def test_head_dim_256(phase):
         alone = _run("decode", reqs, [(1, 63, 64)], d, dtype)
         _assert_same(rows, alone, "d256 decode isolated")
     else:
-        if torch.cuda.get_device_capability()[0] != 9:
-            pytest.skip("SM100 D256 prefill lands with cuDNN-FE #3034")
+        if (
+            torch.cuda.get_device_capability()[0] == 10
+            and not cudnn_class.sm100_d256_prefill()
+        ):
+            pytest.skip("SM100 D256 prefill needs nvidia-cudnn-frontend >= 1.36")
         rows = _run("prefill", reqs, _full((1100, 64)), d, dtype)
+        last = _run("decode", reqs, [(0, 1099, 1100), (1, 63, 64)], d, dtype)
+        _assert_same(last, rows, "d256 prefill vs decode")
     o_ref, _ = _reference(reqs, d, 0, 1099)
     torch.testing.assert_close(rows[(0, 1099)][0].float(), o_ref, atol=2e-2, rtol=2e-2)

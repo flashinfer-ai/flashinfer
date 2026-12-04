@@ -21,6 +21,8 @@ geometry has run eagerly (the first run of a geometry builds the cuDNN graph).""
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import math
 from collections import OrderedDict
 from typing import Optional
@@ -66,6 +68,30 @@ def available(device: torch.device) -> bool:
     return cudnn_frontend_frost_runtime_available()
 
 
+@functools.lru_cache(maxsize=1)
+def sm100_d256_prefill() -> bool:
+    """Whether the installed cuDNN-FE serves D256 prefill on SM100 / SM103 under the note: release 1.36 or later, or a
+    development build that carries the class's D256 lookahead kernel (cuDNN-FE #3034)."""
+    cudnn = _cudnn()
+    if cudnn is None:
+        return False
+    try:
+        major, minor = (int(x) for x in cudnn.__version__.split(".")[:2])
+    except ValueError:
+        major, minor = 0, 0
+    if (major, minor) >= (1, 36):
+        return True
+    try:
+        return (
+            importlib.util.find_spec(
+                "cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.batch_invariant"
+            )
+            is not None
+        )
+    except ImportError:
+        return False
+
+
 def _class_reasons(message: str) -> str:
     """The class's own engines' reasons from cuDNN's decline message (it lists every engine)."""
     reasons = []
@@ -102,11 +128,11 @@ class CudnnBatchInvariantAttention:
                 f"the {kind} wrapper",
                 "the paged decode, paged prefill and ragged prefill wrappers",
             )
-        if use_cuda_graph:
+        if use_cuda_graph and kind == "ragged":
             raise unsupported(
                 CLASS,
-                "use_cuda_graph=True",
-                "eager plan() / run(); capture run() after an eager run of the batch",
+                "use_cuda_graph=True with batch_invariant=True on the ragged prefill wrapper",
+                "the paged decode and prefill wrappers take use_cuda_graph=True",
             )
         if jit_args is not None:
             raise unsupported(CLASS, "jit_args", "no JIT customisation")
@@ -140,6 +166,12 @@ class CudnnBatchInvariantAttention:
         self._own_ws: Optional[torch.Tensor] = None
         self._graphs: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._total_q = 0
+        self._planned = None
+        # use_cuda_graph=True: the capacities of the caller's buffers, then (first plan) the fixed geometry and the device
+        # tables every later plan rewrites in place, so a captured run() follows the plan made before each replay
+        self.graph = bool(use_cuda_graph)
+        self._caps: Optional[dict] = None
+        self._fixed: Optional[dict] = None
 
     # ------------------------------------------------------------------ the wrappers' bookkeeping calls
     def reset_workspace(self, float_workspace_buffer: torch.Tensor) -> None:
@@ -149,12 +181,39 @@ class CudnnBatchInvariantAttention:
                 f"a float workspace buffer on {float_workspace_buffer.device}",
                 f"the wrapper's device {self.device}",
             )
+        if self.graph and self._fixed is not None:
+            raise unsupported(
+                CLASS,
+                "a new float workspace buffer after the first plan() of a use_cuda_graph=True wrapper",
+                "the workspace of the capture (the captured launch keeps its address)",
+            )
         self.workspace = float_workspace_buffer
 
     def bind_graph_buffers(
-        self, *args, **kwargs
-    ) -> None:  # use_cuda_graph=True is refused at construction
-        raise unsupported(CLASS, "use_cuda_graph=True", "eager plan() / run()")
+        self,
+        paged_kv_indptr_buffer: torch.Tensor,
+        paged_kv_indices_buffer: torch.Tensor,
+        paged_kv_last_page_len_buffer: torch.Tensor,
+        qo_indptr_buffer: Optional[torch.Tensor] = None,
+        max_total_num_rows: Optional[int] = None,
+        custom_mask_buffer: Optional[torch.Tensor] = None,
+        mask_indptr_buffer: Optional[torch.Tensor] = None,
+    ) -> None:
+        """``use_cuda_graph=True``: the wrapper's buffers fix the request slots and the page capacity (the width of the
+        page table the captured launch reads). The captured launch reads the delegate's own tables, which every
+        ``plan()`` rewrites in place; the caller's buffers are not read."""
+        assert self.graph
+        if custom_mask_buffer is not None:
+            raise unsupported(
+                CLASS,
+                "custom_mask_buf",
+                "the causal mask with an optional left window, or the non-causal class",
+            )
+        self._caps = {
+            "slots": int(paged_kv_indptr_buffer.numel()) - 1,
+            "pages": int(paged_kv_indices_buffer.numel()),
+            "rows": None if max_total_num_rows is None else int(max_total_num_rows),
+        }
 
     def refuse(self, **args) -> None:
         from .wrappers import BatchInvariantAttention
@@ -262,6 +321,7 @@ class CudnnBatchInvariantAttention:
         v_sf_swizzled=False,
         has_sinks=None,
         sizing=False,
+        kv_indptr_host=None,
         **_ignored,
     ) -> None:
         """``sizing``: validate the batch as ``plan()`` would, without page indices, and keep the current plan."""
@@ -274,6 +334,17 @@ class CudnnBatchInvariantAttention:
             )
         if D not in _HEAD_DIMS:
             raise unsupported(CLASS, f"head_dim {D}", "head dims 64, 128 or 256")
+        if (
+            D == 256
+            and self.kind != "decode"
+            and compute_capability(self.device)[0] == 10
+            and not sm100_d256_prefill()
+        ):
+            raise unsupported(
+                CLASS,
+                "D256 prefill on SM100 / SM103 with this cuDNN-FE",
+                "nvidia-cudnn-frontend >= 1.36",
+            )
         Hq, Hkv = int(num_qo_heads), int(num_kv_heads)
         if Hkv <= 0 or Hq <= 0 or Hq % Hkv:
             raise unsupported(
@@ -335,7 +406,9 @@ class CudnnBatchInvariantAttention:
                 f"window_left {window_left}",
                 "window_left >= 0, or -1 for no window",
             )
-        causal = True if causal is None else bool(causal)
+        if causal is None:  # fast_decode_plan keeps the mode of the wrapper's last plan
+            causal = True if self._planned is None else self._planned["causal"]
+        causal = bool(causal)
         if not causal and window_left >= 0:
             raise unsupported(
                 CLASS,
@@ -348,7 +421,9 @@ class CudnnBatchInvariantAttention:
                 CLASS, f"sm_scale {sm_scale}", "a positive finite sm_scale"
             )
 
-        kv_host = kv_indptr.to("cpu").to(torch.int64)
+        kv_host = (kv_indptr_host if kv_indptr_host is not None else kv_indptr).to(
+            "cpu", torch.int64
+        )
         B = kv_host.numel() - 1
         max_page = -1
         if self.kind == "decode":
@@ -408,7 +483,7 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
-            if not sizing:
+            if not sizing and not (self.graph and self._fixed is not None):
                 if int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1]):
                     raise unsupported(
                         CLASS,
@@ -464,6 +539,29 @@ class CudnnBatchInvariantAttention:
         if sizing:
             return
 
+        if self.graph:
+            self._plan_graph(
+                dict(
+                    dt=dt,
+                    D=D,
+                    Hq=Hq,
+                    Hkv=Hkv,
+                    page=page,
+                    causal=causal,
+                    window=window_left,
+                    scale=scale,
+                    has_sinks=has_sinks,
+                ),
+                B,
+                q_lens,
+                kv_lens,
+                kv_host,
+                qo_host,
+                null,
+                kv_indices,
+                max_page,
+            )
+            return
         # Capacities are powers of two so that a serving loop reuses a handful of cuDNN graphs; padded slots have no rows.
         # The class's bits do not depend on them.
         dev = self.device
@@ -547,8 +645,125 @@ class CudnnBatchInvariantAttention:
             "total_q": int(qo_host[-1]),
             "max_page": max_page,
             "kv_total": int(kv_host[-1]),
+            "graph": False,
         }
         self._total_q = int(qo_host[-1])
+
+    def _plan_graph(
+        self, fixed, B, q_lens, kv_lens, kv_host, qo_host, null, kv_indices, max_page
+    ) -> None:
+        """``plan()`` of a ``use_cuda_graph=True`` wrapper: the first plan fixes the geometry (decode: dense-Q over the
+        batch and ``q_len_per_req``; prefill: THD over the slots and the row capacity; both: a page table as wide as the
+        page-index buffer) and allocates the device tables; every plan rewrites them in place with stream-ordered
+        copies, so a captured ``run()`` computes the batch of the last plan before the replay."""
+        caps = self._caps
+        if caps is None:
+            raise unsupported(
+                CLASS,
+                "use_cuda_graph=True without the wrapper's page-table buffers",
+                "the paged_kv_*_buffer tensors of the wrapper",
+            )
+        dev = self.device
+        total = int(qo_host[-1])
+        if caps["slots"] != B:
+            raise unsupported(
+                CLASS,
+                f"a plan of {B} requests on a use_cuda_graph=True wrapper of {caps['slots']} slots",
+                "the wrapper's fixed batch size",
+            )
+        if int(kv_host[-1]) > caps["pages"]:
+            raise unsupported(
+                CLASS,
+                f"{int(kv_host[-1])} pages over a page-index buffer of {caps['pages']}",
+                "the capacity of paged_kv_indices_buffer",
+            )
+        if self.kind == "decode":
+            fixed["Sq"] = int(q_lens[0]) if B else 1
+        if self._fixed is None:
+            Pmax = max(caps["pages"], 1)
+            if self.kind == "decode":
+                Bc, Sq, rows, dense = B, fixed["Sq"], B * fixed["Sq"], True
+            else:
+                rows = caps["rows"] if caps["rows"] is not None else total
+                Bc, Sq, dense = B, _pow2(max(rows, 1)), False
+            i32 = dict(dtype=torch.int32, device=dev)
+            g = {
+                "seq_q": torch.zeros(Bc, 1, 1, 1, **i32),
+                "seq_kv": torch.zeros(Bc, 1, 1, 1, **i32),
+                "q_off": torch.zeros(Bc + 1, 1, 1, 1, dtype=torch.int64, device=dev),
+                "table": torch.zeros(Bc, 1, Pmax, 1, **i32),
+            }
+            self._fixed = dict(
+                fixed,
+                Bc=Bc,
+                Sq=Sq,
+                Skv=Pmax * fixed["page"],
+                dense=dense,
+                rows=rows,
+                Pmax=Pmax,
+                dev=g,
+                cols=torch.arange(Pmax, device=dev),
+                null_mask=torch.zeros(rows, dtype=torch.bool, device=dev),
+                row_valid=torch.zeros(rows, dtype=torch.bool, device=dev),
+                max_page=max_page,
+            )
+        f = self._fixed
+        for name in fixed:
+            if fixed[name] != f[name]:
+                raise unsupported(
+                    CLASS,
+                    f"{name} {fixed[name]} after a first plan with {f[name]} on a use_cuda_graph=True wrapper",
+                    "the geometry of the wrapper's first plan (the captured launch is that plan's)",
+                )
+        if total > f["rows"]:
+            raise unsupported(
+                CLASS,
+                f"{total} query rows over a capacity of {f['rows']}",
+                "max_total_num_rows (or the first plan's rows) of the use_cuda_graph=True wrapper",
+            )
+        g = f["dev"]
+        nb = dict(non_blocking=True)
+        g["seq_q"].view(-1).copy_(torch.where(null, 0, q_lens).to(torch.int32), **nb)
+        g["seq_kv"].view(-1).copy_(kv_lens.to(torch.int32), **nb)
+        g["q_off"].view(-1).copy_(qo_host, **nb)
+        spans = kv_host[1:] - kv_host[:-1]
+        n = int(kv_host[-1])
+        table = g["table"].view(B, f["Pmax"])
+        if n == 0 or B == 0:
+            table.zero_()
+        else:
+            start = kv_host[:-1].to(dev, **nb)
+            width = spans.to(dev, **nb)
+            src = (start[:, None] + f["cols"][None, :]).clamp_(0, n - 1)
+            idx = kv_indices.to(dev)[:n]
+            table.copy_(
+                torch.where(f["cols"][None, :] < width[:, None], idx[src], 0).to(
+                    torch.int32
+                )
+            )
+        rows_null = torch.zeros(f["rows"], dtype=torch.bool)
+        for i in torch.nonzero(null).flatten().tolist():
+            rows_null[int(qo_host[i]) : int(qo_host[i + 1])] = True
+        f["null_mask"].copy_(rows_null, **nb)
+        f["row_valid"].copy_(torch.arange(f["rows"]) < total, **nb)
+        self._planned = dict(
+            {k: f[k] for k in fixed},
+            Bc=f["Bc"],
+            Sq=f["Sq"],
+            dense=f["dense"],
+            Skv=f["Skv"],
+            dev=g,
+            null_rows=None,
+            total_q=total,
+            max_page=f["max_page"],
+            kv_total=n,
+            graph=True,
+            rows=f["rows"],
+            # decode: every captured launch masks the rows of padded slots, whichever plan precedes the replay
+            null_mask=f["null_mask"] if self.kind == "decode" else None,
+            row_valid=f["row_valid"],
+        )
+        self._total_q = total
 
     # ------------------------------------------------------------------ forward() overrides
     def validate_forward_options(
@@ -661,6 +876,10 @@ class CudnnBatchInvariantAttention:
         q = q.reshape(-1, Hq, D) if q.dim() != 3 else q
         if not q.is_contiguous():
             q = q.contiguous()  # the graph's Q layout is packed (T, H, D)
+        # a captured prefill run() is on the q / out of the capture: the plan's rows are their first qo_indptr[-1] rows
+        thd_graph = p["graph"] and not p["dense"]
+        if thd_graph and q.dim() == 3 and T <= q.shape[0] <= p["rows"]:
+            T = q.shape[0]
         if q.shape != (T, Hq, D) or q.dtype != dt or k.dtype != dt or v.dtype != dt:
             raise unsupported(
                 CLASS,
@@ -731,8 +950,21 @@ class CudnnBatchInvariantAttention:
             if return_lse
             else None
         )
+        if thd_graph and stats is not None:
+            stats.zero_()  # rows past the plan's stay zero in the transposed (HN) copy
         if T:
             self._execute(p, q, k, v, out3, stats, sinks)
+        mask = p.get("null_mask")
+        if mask is not None:
+            # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
+            out3.masked_fill_(mask[:, None, None], 0)
+            if stats is not None:
+                fill = (
+                    sinks.view(1, Hq)
+                    if sinks is not None
+                    else torch.full((1, Hq), float("-inf"), device=q.device)
+                )
+                stats = torch.where(mask[:, None], fill, stats)
         rows = p["null_rows"]
         if rows is not None:
             # a decode request without keys: zeros, and the LSE of the sink alone (natural log here) or -inf
@@ -750,7 +982,10 @@ class CudnnBatchInvariantAttention:
             stats.mul_(_LOG2E)
         result = stats if lse_layout == "NH" else stats.t().contiguous()
         if lse is not None:
-            lse.copy_(result.view(lse.shape))
+            if thd_graph and lse_layout == "NH":  # no row beyond the plan's is written
+                lse.copy_(torch.where(p["row_valid"][:T, None], result, lse))
+            else:
+                lse.copy_(result.view(lse.shape))
             result = lse
         return out, result
 
@@ -824,6 +1059,12 @@ class CudnnBatchInvariantAttention:
             sinks is not None,
         )
         entry = self._graphs.get(key)
+        if entry is None and torch.cuda.is_current_stream_capturing():
+            raise unsupported(
+                CLASS,
+                "a first run() of this geometry inside a CUDA-graph capture",
+                "an eager run() before the capture (cuDNN builds and compiles its graph there)",
+            )
         if entry is None:
             entry = self._build(
                 cudnn,
