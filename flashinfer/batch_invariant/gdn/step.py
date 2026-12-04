@@ -1180,7 +1180,9 @@ def _compiled(kind: str, target_key: tuple):
             )  # fmt: skip
 
     name = jit.sanitize_symbol_name(f"gdn_bi_{kind}_{target_arch(target_key)}")
-    return jit.build_and_load(MODULE, name, compile_fn)
+    # the module directory is named after the current device's architecture
+    with torch.cuda.device(device):
+        return jit.build_and_load(MODULE, name, compile_fn)
 
 
 _KEYS: dict = {}

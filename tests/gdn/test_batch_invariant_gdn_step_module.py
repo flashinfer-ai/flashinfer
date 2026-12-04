@@ -307,6 +307,11 @@ def test_span_and_stash_skip_a_row_range_outside_the_inputs(start, end):
     for t, b in zip(wides, before, strict=True):
         assert torch.equal(t, b)
     assert torch.equal(_bi(pool, [1], _cut(x, 1, 2)), ref[1:2])
+    # the same launch on the row the inputs do hold writes it
+    mod.span(q, k, v, g, beta, slot, _i32([0]), one, one, out, state, *side, D**-0.5)
+    torch.cuda.synchronize()
+    assert not torch.isnan(out.float()).any()
+    assert not (out == 7.0).all(dim=-1).any()
 
 
 @pytest.mark.parametrize("slot", [-1, 0])
@@ -338,3 +343,19 @@ def test_a_pool_without_slots_gives_nan_rows(slot):
     )
     torch.cuda.synchronize()
     assert torch.isnan(out.float()).all()
+
+
+@pytest.mark.parametrize("kind", ["step", "span", "stash"])
+def test_kernel_name_carries_kind_and_architecture_only(kind, monkeypatch):
+    """The cached object is per architecture: the device index of the compile key stays out of its name."""
+    from flashinfer.batch_invariant.gdn import step
+    from flashinfer.gdn_kernels.device_target import gdn_device_target
+
+    seen = []
+    monkeypatch.setattr(
+        step.jit, "build_and_load", lambda module, name, fn: seen.append((module, name))
+    )
+    key = gdn_device_target(torch.device("cuda", 0)).compile_key
+    step._compiled.__wrapped__(kind, key)
+    name = step.jit.sanitize_symbol_name(f"gdn_bi_{kind}_{key[1]}")
+    assert seen == [(step.MODULE, name)]
