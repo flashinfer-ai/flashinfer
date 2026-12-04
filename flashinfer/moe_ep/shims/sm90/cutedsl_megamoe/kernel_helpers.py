@@ -120,7 +120,11 @@ def _compute_megamoe_reference_fp8(*args, **kwargs):
         compute_megamoe_reference_fp8,
     )
 
-    kwargs.setdefault("fc2_activation_scale_k", 64)
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
+        _FP8_FC2_ACTIVATION_SCALE_K,
+    )
+
+    kwargs.setdefault("fc2_activation_scale_k", _FP8_FC2_ACTIVATION_SCALE_K)
     return compute_megamoe_reference_fp8(*args, **kwargs)
 
 

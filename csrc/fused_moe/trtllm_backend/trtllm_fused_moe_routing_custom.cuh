@@ -890,11 +890,12 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
     }
   }
 
-  // Trigger after the last global store of every thread, so the next GEMM does not take SMs
-  // while routing runs and reads complete routing outputs (see triggerDependentLaunchAfterWrites).
+  // Trigger the dependent kernel after writing the permutation indices.
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
 }
 
 template <typename T>
@@ -1217,10 +1218,9 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
     }
   }
 
-  // After the last global store of every thread of this CTA (see routingIndicesSmallBatchKernel).
-  // Every thread reaches this point, so the CTA barrier inside the trigger is safe.
+  // Trigger the dependent kernel after writing the permutation indices.
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
   // Do not exit while the other CTA may still read this CTA's token sets.
   __cluster_barrier_wait();
