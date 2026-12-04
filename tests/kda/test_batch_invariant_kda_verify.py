@@ -845,6 +845,21 @@ def test_direct_settlement_checks_its_arguments():
 
 
 @needs_device
+def test_settle_kernel_arch_names_agree_on_this_device():
+    """On the device the test runs on, the architecture the disk cache files a kernel under and the one the settle
+    kernel is compiled for are one name, and the kernel is kept under it."""
+    from flashinfer.batch_invariant.kda import settle_kernel
+    from flashinfer.gdn_kernels.device_target import gdn_device_target
+    from flashinfer.jit.cute_dsl_core import _get_compile_arch
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    arch = gdn_device_target(dev).arch
+    with torch.cuda.device(dev):
+        assert _get_compile_arch() == arch.replace("_", "")
+    assert settle_kernel.kernel(dev) is settle_kernel._KERNELS[arch]
+
+
+@needs_device
 @pytest.mark.parametrize("which", ["A_log", "dt_bias"])
 def test_strided_parameters_settle_and_run(which):
     """A parameter tensor that is not contiguous is copied before the settlement: the verify settles the pending
