@@ -184,6 +184,12 @@ def test_worker_plans_used_only_at_built_geometry(pool_on):
         runner.forward(inputs, tactic=tactic)
         assert _matches_reference(inputs[4], _reference(inputs)), tactic
 
+    # The in-process fallbacks above must not evict or replace the worker plan.
+    graph, inputs = graph_for(64)
+    assert gb._is_cudnn_single_plan_graph(graph)
+    runner.forward(inputs, tactic=tactic)
+    assert _matches_reference(inputs[4], _reference(inputs)), tactic
+
 
 def test_pool_plans_profile_without_mismatch(pool_on):
     pool = pool_on()
