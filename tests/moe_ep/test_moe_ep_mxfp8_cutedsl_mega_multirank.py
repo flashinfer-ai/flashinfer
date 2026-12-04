@@ -36,7 +36,7 @@ def _launcher_ranks() -> tuple[int, int]:
     return rank, world_size
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "variant,kind,tile_n,cluster_m,capacity,early",
@@ -633,7 +633,7 @@ def _run_mega_layer(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_mxfp8_cutedsl_mega_layer_matches_reference():
     """MoEEpMegaLayer (sm100_mxfp8_mxfp8_bf16_cutedsl) with on-the-fly bf16→MXFP8 staging."""
@@ -647,7 +647,7 @@ def test_moe_ep_mxfp8_cutedsl_mega_layer_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_mxfp8_cutedsl_mega_layer_prestaged_inputs_matches_reference():
     """MoEEpMegaLayer (sm100_mxfp8_mxfp8_bf16_cutedsl) with pre-staged MXFP8 activations."""
@@ -661,7 +661,7 @@ def test_moe_ep_mxfp8_cutedsl_mega_layer_prestaged_inputs_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce():
     """In-flight top-k combine (``in_kernel_fc2_reduce=True``) for MXFP8.
@@ -815,7 +815,7 @@ def _run_mega_layer_zero_token_ikr_regression(
         mega.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce_zero_token_regression():
     """Zero-token / in_kernel_fc2_reduce livelock regression guard (MXFP8).
@@ -836,7 +836,7 @@ def test_moe_ep_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce_zero_token_regress
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_mxfp8_cutedsl_mega_layer_large_tokens_matches_reference():
     """Large-token (>=2048) dispatch-warp token-back for MXFP8.
@@ -1010,7 +1010,7 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("in_kernel_fc2_reduce", [False, True])
 def test_moe_ep_mxfp8_cutedsl_mega_multirank_torch_oracle(in_kernel_fc2_reduce):
@@ -1092,7 +1092,7 @@ def test_mxfp8_cutedsl_mega_kernel_is_registered():
         )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_blackwell_genphase_auto_warmup_cache_and_graph(monkeypatch):
     """Real collective sweep, stable I/O, persisted selection and changing routes."""

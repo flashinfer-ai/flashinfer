@@ -143,7 +143,7 @@ def test_quantized_batch_invariant_across_k_stages(
     _run_k_tiles(kind, shape_kind, early, 0, 1, request.config.getoption("--full"))
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind,shape_kind", CASES)
 @pytest.mark.parametrize("early", (False, True))
 def test_quantized_batch_invariant_k_stages_expert_parallel(

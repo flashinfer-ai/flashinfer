@@ -11,7 +11,7 @@ for this dtype path is the single-GPU
 Launch (4 GPU, SM100+):
     torchrun --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_compute_correctness_nvfp4.py -v -s \\
-        -m "nvep and gpu_4"
+        -m "nvep and gpu_resources"
 """
 
 from __future__ import annotations
@@ -265,7 +265,7 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("compute_backends", ["trtllm", "cute_first", "trtllm_first"])
 def test_moe_ep_nvfp4_compute_matches_dense_reference(layout, compute_backends):
     import torch
