@@ -99,17 +99,22 @@ def sm100_d256_prefill() -> bool:
         return False
 
 
+# The first cuDNN-FE release whose dense split-KV launch runs a batch below the declared one (cuDNN-FE #3206)
+_SPLIT_RUNTIME_BATCH_FE: Optional[tuple] = (1, 35)
+
+
 @functools.lru_cache(maxsize=1)
 def split_runtime_batch() -> bool:
     """Whether the installed cuDNN-FE runs a dense split-KV plan at a batch below the declared one (with shape overrides),
-    so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206). A feature probe."""
-    if _cudnn() is None:
+    so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206)."""
+    cudnn = _cudnn()
+    if cudnn is None or _SPLIT_RUNTIME_BATCH_FE is None:
         return False
     try:
-        from cudnn.sdpa.fwd import prepared  # noqa: PLC0415
-    except Exception:  # noqa: BLE001 -- an FE without the module cannot run a smaller batch
+        version = tuple(int(x) for x in cudnn.__version__.split(".")[:2])
+    except ValueError:
         return False
-    return hasattr(prepared, "_split_partial")
+    return version >= _SPLIT_RUNTIME_BATCH_FE
 
 
 @functools.lru_cache(maxsize=1)

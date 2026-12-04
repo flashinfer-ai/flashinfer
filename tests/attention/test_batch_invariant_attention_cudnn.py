@@ -634,6 +634,35 @@ def test_decode_batch_sizes_share_a_graph_per_power_of_two():
     assert (not w._batch_invariant._staging) == binds
 
 
+def test_decode_bucket_binds_the_callers_buffers(monkeypatch):
+    """With a cuDNN-FE that runs a split launch below its declared batch, a padded decode bucket binds the caller's Q / O /
+    LSE through shape overrides, with the bits each request has alone and no staging."""
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("SM90's member keeps a fixed graph geometry")
+    monkeypatch.setattr(cudnn_class, "split_runtime_batch", lambda: True)
+    d, dtype = 128, torch.bfloat16
+    cache, perm, q = _graph_pool(d, dtype, 8)
+    lens = [700, 33, 4096, 129, 2048, 5, 300, 1500]
+    opts = dict(data_type=dtype, q_data_type=dtype)
+    padded = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="cudnn", batch_invariant=True
+    )
+    padded.plan(*_graph_tables(lens, perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    ref_o, ref_lse = padded.run(q, cache, return_lse=True)
+    for b in (5, 7):
+        padded.plan(*_graph_tables(lens[:b], perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+        try:
+            out, lse = padded.run(q[:b].contiguous(), cache, return_lse=True)
+        except ValueError as e:
+            if "split launch" in str(e):
+                pytest.skip("cuDNN-FE without a split launch below the declared batch")
+            raise
+        assert torch.equal(out.view(torch.int16), ref_o[:b].view(torch.int16)), b
+        assert torch.equal(lse.view(torch.int32), ref_lse[:b].view(torch.int32)), b
+    assert len(padded._batch_invariant._graphs) == 1
+    assert not padded._batch_invariant._staging
+
+
 def test_fingerprint_names_the_class_the_wrappers_run():
     """fingerprint() follows the wrappers' routing: backend="cudnn" (and "auto" where FlashInfer's class has no kernel)
     names cuDNN's class, a stable receipt per head dim, mode, member, dtype and architecture."""
