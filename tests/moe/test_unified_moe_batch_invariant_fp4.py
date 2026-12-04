@@ -351,16 +351,13 @@ def test_ranking_memo_is_forgotten_with_the_rankings():
 FORMER_HEAD = 6
 
 
-def test_fp4_pairs_take_the_shared_record_cap_and_keep_the_pick():
+def test_fp4_pairs_take_the_shared_record_cap_and_keep_the_pick(monkeypatch):
     """The fp4 runner hands the autotuner the backends' shared number of ranked records per GEMM (``schedule.TOP_K``, read
     through the runner's names: no second number, for either pair). The cap never moves the dispatcher's pick: over a spread
     of shapes, token counts and both parts, for both pairs and both GEMMs' chains (the NVFP4 pair's per-token and static
     intermediates), the first ranked record is the same at one record, at the shared cap and at the runner's former longer
     head, and every record of the capped list is a record of the longer one (so every tactic of the capped product is a
     tactic of the longer product)."""
-    import inspect
-    import re
-
     from flashinfer.fused_moe.batch_invariant import runner_fp4, schedule, schedule_fp4
     from flashinfer.fused_moe.batch_invariant.api_fp4 import MoEWeightsFp4
     from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
@@ -377,13 +374,13 @@ def test_fp4_pairs_take_the_shared_record_cap_and_keep_the_pick():
     assert per_gemm(_Runner(NVFP4)) == per_gemm(_Runner(MXFP4)) == schedule.TOP_K
     assert schedule.TOP_K == runner_fp4._names.TOP_K < FORMER_HEAD
     assert not hasattr(schedule_fp4, "TOP_K_FP4")
-    body = inspect.getsource(per_gemm).split('"""')[2]
-    # the cap is read from the shared constant: no integer literal of its own
-    assert "_names.TOP_K" in body and re.search(r"(?<!\w)\d", body) is None, body
-    assert re.search(
-        r"from \.schedule import [^\n]*\bTOP_K\b",
-        inspect.getsource(runner_fp4._load_names),
-    )
+    # the cap is the runtime binding of the shared constant: it follows the name the runner reads, for both pairs
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_fp4._names, "TOP_K", schedule.TOP_K + 2)
+        assert (
+            per_gemm(_Runner(NVFP4)) == per_gemm(_Runner(MXFP4)) == schedule.TOP_K + 2
+        )
+    assert per_gemm(_Runner(NVFP4)) == per_gemm(_Runner(MXFP4)) == schedule.TOP_K
 
     checked = 0
     for family, sms in (("sm_107", 212), ("sm_100", 148)):
