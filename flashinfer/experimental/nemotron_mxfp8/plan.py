@@ -91,6 +91,7 @@ def pack_weights(fc1, fc1_scale, fc2, fc2_scale):
     )
 
 
+@torch.inference_mode()
 def refit_weights(weights, fc1, fc1_scale, fc2, fc2_scale):
     """Pack the replacement before writing to the live buffers."""
     if (
