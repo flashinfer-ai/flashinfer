@@ -6178,3 +6178,72 @@ def test_a_tactic_outside_the_record_space_is_refused_once(pair, monkeypatch):
     with pytest.raises(ValueError, match="does not implement"):
         runner.forward(runner.pack_inputs(pack, W), tactic=outside)
     assert len(calls) == 2
+
+
+@needs_device
+@all_pairs
+def test_the_public_op_checks_a_callers_plan_on_the_host(pair, monkeypatch):
+    """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
+    ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the
+    plan of no slot over one expert and a plan of another length are refused) -- and a well-formed one gives the op's own
+    plan's bits; the layer's plan is the op's own and is not checked again."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant import api_fp4 as A
+    from flashinfer.fused_moe.batch_invariant import api_mxfp8 as P
+    from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import fused_moe_mxfp4w8a
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=3)
+    layer, W = _layer(k, E, I, quant=_QUANT[pair]), _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    ids, wts = api.route(logits, k)
+    w = _weights_of(W)
+    every = slice(None)
+    if pair.mixed:
+        xq, xsf = _act(pair, x)
+        call = lambda plan, rows=every, **form: fused_moe_mxfp4w8a(  # noqa: E731
+            (xq[rows], xsf[rows]),
+            ids[rows],
+            wts[rows],
+            w,
+            plan=plan,
+            path="dense",
+            **form,
+        )
+        forms = ({},)
+    else:
+        call = lambda plan, rows=every, **form: A.fused_moe_fp4(  # noqa: E731
+            x[rows], ids[rows], wts[rows], w, plan=plan, **form
+        )
+        forms = ({}, {"gather": False})
+    plan, empty, none = (
+        A.permute_plan_dual(*a) for a in ((ids, E), (ids[:0], E), (ids[:0], 1))
+    )
+    if pair.mixed:
+        empty = None  # the mixed op's empty batch returns the empty output before a plan is read
+    cases = tuple((form, plan, empty, none) for form in forms)
+    for form, plan, empty, none in cases:
+        ref = bits(call(None, **form))
+        assert torch.equal(bits(call(plan, **form)), ref), form
+        for at, t in enumerate(plan):
+            flat = t.reshape(-1)
+            strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
+            for bad in (t.long(), flat[:-1], strided):
+                with pytest.raises(ValueError, match="the plan's"):
+                    call(plan[:at] + (bad,) + plan[at + 1 :], **form)
+        with pytest.raises(ValueError, match="the plan's counts"):
+            call(none, **form)
+        with pytest.raises(ValueError, match="plan"):
+            call(plan[:-1], **form)
+        if empty is not None:
+            # an empty batch: its own empty plan gives the empty output, the empty plan of one expert is refused
+            with pytest.raises(ValueError, match="the plan's counts"):
+                call(none, rows=slice(0), **form)
+            assert call(empty, rows=slice(0), **form).shape == (0, H)
+    for mod in (A, P):
+        monkeypatch.setattr(
+            mod,
+            "check_plan",
+            lambda *a, **kw: pytest.fail("the layer's plan is its own"),
+        )
+    assert torch.equal(bits(layer(pack, W)), ref)

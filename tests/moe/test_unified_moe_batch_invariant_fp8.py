@@ -2632,3 +2632,52 @@ def test_a_tactic_outside_the_record_space_is_refused_once(monkeypatch):
     with pytest.raises(ValueError, match="does not implement"):
         runner.forward(runner.pack_inputs(pack, W), tactic=outside)
     assert len(calls) == 2
+
+
+@needs_device
+def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
+    """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
+    ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the
+    plan of no slot over one expert and a plan of another length are refused) -- and a well-formed one gives the op's own
+    plan's bits; the layer's plan is the op's own and is not checked again."""
+    from flashinfer.fused_moe.batch_invariant import api, api_fp8
+
+    T, k, H, I, E = 6, 4, 256, 128, 8
+    x, logits, w1, w2, m_x = _problem(T, k, H, I, E, seed=5)
+    layer, W = _layer(k, E, I), _weights(w1, w2, m_x)
+    xq = _xq(x, m_x)
+    pack = _logits_pack(xq, logits)
+    ids, wts = api.route(logits, k)
+    w = api_fp8.MoEWeightsE4M3.prepare(w1, w2, m_x, M_INTER)
+    every = slice(None)
+    call = lambda plan, rows=every: api_fp8.fused_moe_fp8(  # noqa: E731
+        xq[rows], ids[rows], wts[rows], w, plan=plan
+    )
+    cases = (
+        ({}, *(api.permute_plan(*a) for a in ((ids, E), (ids[:0], E), (ids[:0], 1)))),
+    )
+    for form, plan, empty, none in cases:
+        ref = bits(call(None, **form))
+        assert torch.equal(bits(call(plan, **form)), ref), form
+        for at, t in enumerate(plan):
+            flat = t.reshape(-1)
+            strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
+            for bad in (t.long(), flat[:-1], strided):
+                with pytest.raises(ValueError, match="the plan's"):
+                    call(plan[:at] + (bad,) + plan[at + 1 :], **form)
+        with pytest.raises(ValueError, match="the plan's counts"):
+            call(none, **form)
+        with pytest.raises(ValueError, match="plan"):
+            call(plan[:-1], **form)
+        if empty is not None:
+            # an empty batch: its own empty plan gives the empty output, the empty plan of one expert is refused
+            with pytest.raises(ValueError, match="the plan's counts"):
+                call(none, rows=slice(0), **form)
+            assert call(empty, rows=slice(0), **form).shape == (0, H)
+    for mod in (api_fp8,):
+        monkeypatch.setattr(
+            mod,
+            "check_plan",
+            lambda *a, **kw: pytest.fail("the layer's plan is its own"),
+        )
+    assert torch.equal(bits(layer(pack, W)), ref)

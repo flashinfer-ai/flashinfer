@@ -4969,3 +4969,49 @@ def test_a_weight_view_for_another_shape_is_unsupported_not_malformed():
             layer(pack, W)
         view[name] = saved
         assert torch.equal(bits(layer(pack, W)), ref), name
+
+
+@needs_device
+def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
+    """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
+    ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the
+    plan of no slot over one expert and a plan of another length are refused) -- and a well-formed one gives the op's own
+    plan's bits; the layer's plan is the op's own and is not checked again."""
+    from flashinfer.fused_moe.batch_invariant import api, api_fp8bs
+
+    T, k, H, I, E = 7, 4, 512, 256, 32
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=41)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    xq, sx = _xq(x)
+    pack = _logits_pack(xq, sx, logits)
+    ids, wts = api.route(logits, k)
+    w = api_fp8bs.MoEWeightsE4M3BS.from_view(W.get_view(layer.runners[0].backend_key))
+    call = lambda plan, rows=(xq, sx), **form: api_fp8bs.fused_moe_fp8bs(  # noqa: E731
+        *rows, ids, wts, w, plan=plan, **form
+    )
+    plan, none = api.permute_plan(ids, E), api.permute_plan(ids[:0], 1)
+    # the quantized pair in both forms of GEMM1, and the bf16 rows the class quantizes itself (an empty batch returns the
+    # empty output before a plan is read)
+    cases = tuple(
+        (form, plan, none) for form in ({}, {"gather": False}, {"rows": (x, None)})
+    )
+    for form, plan, none in cases:
+        ref = bits(call(None, **form))
+        assert torch.equal(bits(call(plan, **form)), ref), form
+        for at, t in enumerate(plan):
+            flat = t.reshape(-1)
+            strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
+            for bad in (t.long(), flat[:-1], strided):
+                with pytest.raises(ValueError, match="the plan's"):
+                    call(plan[:at] + (bad,) + plan[at + 1 :], **form)
+        with pytest.raises(ValueError, match="the plan's counts"):
+            call(none, **form)
+        with pytest.raises(ValueError, match="plan"):
+            call(plan[:-1], **form)
+    for mod in (api_fp8bs,):
+        monkeypatch.setattr(
+            mod,
+            "check_plan",
+            lambda *a, **kw: pytest.fail("the layer's plan is its own"),
+        )
+    assert torch.equal(bits(layer(pack, W)), ref)

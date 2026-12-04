@@ -42,6 +42,7 @@ from .api import (
     _grouped_out,
     _permute_plan_run,
     _WeightView,
+    check_plan,
     combine_rows,
     interleave_fc1,
     launch_handle,
@@ -890,6 +891,7 @@ def fused_moe_fp8bs(
     ``w_round``: the f32 weights enter the fold as their bf16 rounding, by the combine kernel (the pre-routed packed-word
     convention), as in the bf16 op."""
     check_weights(w)
+    given = plan
     if xq.dtype in _DTYPE_STR:
         # bf16 activations: the class quantizes them itself -- with the dense plan in one launch when the plan is this
         # call's (the pre-routed form), by the standalone quantizer when the plan is given (the routed form's route + plan)
@@ -934,6 +936,8 @@ def fused_moe_fp8bs(
     check_aligned(block, xq, sx_kt)
     if T == 0:
         return out  # the empty output: no record is consulted
+    if given is not None:
+        check_plan("fused_moe_fp8bs", given, T, k, E)
     if fuse_quant is None:
         fuse_quant = (
             _k.fused_quant_default(T, k, E, gated=w.gated) and block == QBLOCK
