@@ -33,6 +33,13 @@ from . import engine, neutral
 CLASS = "attention.cudnn"
 ARCHS = ((9, 0), (10, 0), (10, 3))
 _LOG2E = 1.4426950408889634
+
+
+def _f32(x: float) -> float:
+    """The scale the kernel applies: FlashInfer's wrappers pass ``sm_scale`` as fp32."""
+    return float(torch.tensor(float(x), dtype=torch.float32))
+
+
 _GRAPHS_KEPT = 32
 _DTYPES = (torch.float16, torch.bfloat16)
 
@@ -59,11 +66,11 @@ def available(device: torch.device) -> bool:
 
 def _class_reasons(message: str) -> str:
     """The class's own engines' reasons from cuDNN's decline message (it lists every engine)."""
-    reasons = [
-        part.strip(" ()")
-        for part in message.replace("(", "; ").split("; ")
-        if part.strip().startswith("sdpa_fwd_") and "_bi" in part.split(":")[0]
-    ]
+    reasons = []
+    for part in message.split("; "):
+        at = part.find("sdpa_fwd_")
+        if at >= 0 and "_bi" in part[at:].split(":")[0]:
+            reasons.append(part[at:].rstrip(")"))
     return "; ".join(reasons) or message
 
 
@@ -101,6 +108,12 @@ class CudnnBatchInvariantAttention:
             )
         if jit_args is not None:
             raise unsupported(CLASS, "jit_args", "no JIT customisation")
+        if kind == "ragged" and kv_layout == "HND":
+            raise unsupported(
+                CLASS,
+                'kv_layout "HND" on the ragged wrapper',
+                'token-major ragged K / V ("NHD")',
+            )
         if kv_layout not in ("NHD", "HND"):
             raise unsupported(CLASS, f"kv_layout {kv_layout!r}", '"NHD" or "HND"')
         self.device = float_workspace_buffer.device
@@ -484,7 +497,7 @@ class CudnnBatchInvariantAttention:
         p = self._planned
         if p is None:
             raise RuntimeError("plan() must be called before forward()")
-        if sm_scale is not None and float(sm_scale) != p["scale"]:
+        if sm_scale is not None and _f32(sm_scale) != _f32(p["scale"]):
             raise unsupported(
                 CLASS,
                 f"sm_scale {sm_scale} at forward() after planning {p['scale']}",
@@ -591,6 +604,43 @@ class CudnnBatchInvariantAttention:
                 )
         if out is None:
             out = torch.empty(T, Hq, D, dtype=dt, device=q.device)
+        elif (
+            out.numel() != T * Hq * D
+            or out.dtype != dt
+            or out.device != q.device
+            or not out.is_contiguous()
+        ):
+            raise unsupported(
+                CLASS,
+                f"out {tuple(out.shape)} {out.dtype} on {out.device}",
+                f"a contiguous {dt} ({T}, {Hq}, {D}) output on {q.device}",
+            )
+        elif engine._output_overlaps_kv(out, k, v) or engine._overlaps_any(
+            out, (q, self.workspace, *p["dev"].values())
+        ):
+            raise unsupported(
+                CLASS,
+                "an output that shares bytes with Q, the KV cache, the workspace or the page table",
+                "an output byte span disjoint from them (CTAs store rows while others still read them)",
+            )
+        if return_lse and lse is not None:
+            shape = (T, Hq) if lse_layout == "NH" else (Hq, T)
+            err = engine.check_lse_buffer(
+                lse,
+                q,
+                out,
+                k,
+                v,
+                shape,
+                storage=(self.workspace,),
+                tables=tuple(p["dev"].values()),
+            )
+            if err is not None:
+                raise unsupported(
+                    CLASS,
+                    f"an LSE buffer {err}",
+                    f"a contiguous fp32 {shape} buffer disjoint from the operands",
+                )
         out3 = out.view(T, Hq, D)
         stats = (
             torch.empty(T, Hq, dtype=torch.float32, device=q.device)

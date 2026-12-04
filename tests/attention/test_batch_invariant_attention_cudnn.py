@@ -397,6 +397,45 @@ def test_outside_the_class_raises(case):
         w.plan(qo, kv, torch.tensor([0], **i32), torch.tensor([4], **i32), **kw)
 
 
+@pytest.mark.parametrize("alias", ["q", "cache", "lse_on_out"])
+def test_aliased_outputs_raise(alias):
+    """An output or LSE buffer that shares bytes with an operand is refused; an sm_scale equal in fp32 is accepted."""
+    d, dtype = 128, torch.bfloat16
+    i32 = dict(dtype=torch.int32, device="cuda")
+    cache = torch.randn(2, 2, 16, H_KV, d, dtype=dtype, device="cuda")
+    q = torch.randn(1, H_Q, d, dtype=dtype, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="cudnn", batch_invariant=True
+    )
+    w.plan(
+        torch.tensor([0, 2], **i32),
+        torch.tensor([0, 1], **i32),
+        torch.tensor([7], **i32),
+        H_Q,
+        H_KV,
+        d,
+        16,
+        data_type=dtype,
+        q_data_type=dtype,
+        sm_scale=d**-0.5,
+    )
+    w.forward(q, cache, sm_scale=float(torch.tensor(d**-0.5, dtype=torch.float32)))
+    with pytest.raises(BatchInvariantUnsupportedError):
+        if alias == "q":
+            w.run(q, cache, out=q)
+        elif alias == "cache":
+            w.run(q, cache, out=cache.view(-1)[: q.numel()].view_as(q))
+        else:
+            out = torch.empty_like(q)
+            w.run(
+                q,
+                cache,
+                out=out,
+                lse=out.view(torch.float32).view(-1)[:H_Q].view(1, H_Q),
+                return_lse=True,
+            )
+
+
 def test_decode_request_without_pages():
     """A padded decode slot (no pages) outputs zeros and an LSE of -inf; its neighbours keep their bits."""
     d, dtype = 128, torch.bfloat16
