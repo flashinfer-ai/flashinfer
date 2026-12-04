@@ -47,7 +47,10 @@ def counter_ints(wide: bool = False) -> int:
     max_local = 2048 // max_world
     # kMaxTiles: the capacity's tokens per rank, top-8, 8 per tile
     max_tiles = max_local + max_world * MAX_TOKENS_PER_RANK
-    return 12 + max_local + max_tiles + 2 * max_world + 4 * max_world
+    gin_counts = 2 + 4  # dispatch, combine, the four GIN row chunks (kGinCounts)
+    return (
+        14 + max_local + max_tiles + gin_counts * max_world + 2 * gin_counts * max_world
+    )
 
 
 def _align(value: int, alignment: int) -> int:
@@ -103,6 +106,8 @@ def buffer_layout(
     inter_rows = rows + epr * 64
     row_bytes = pool_row_bytes(hidden, activation)
     gin_block = _align(capacity * topk * 4, 16) + capacity * row_bytes  # per GIN rank
+    # staged per GIN rank: that block, or a call's routed copies when they go in chunks
+    stage_block = max(gin_block, capacity * min(topk, epr) * row_bytes)
     sizes = (
         capacity * act_bytes(hidden, activation),
         capacity * act_scale_bytes(hidden, activation),
@@ -118,7 +123,7 @@ def buffer_layout(
         inter_rows * act_bytes(intermediate, activation),
         inter_rows * act_scale_bytes(intermediate, activation),
         counter_ints(wide) * 4,
-        ranks * gin_block if gin else 0,
+        ranks * stage_block if gin else 0,
         ranks * gin_block if gin else 0,
         ranks * capacity * topk * hidden * 2 if gin else 0,
         ranks * capacity * topk * hidden * 2 if gin else 0,

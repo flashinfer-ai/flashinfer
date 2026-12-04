@@ -40,16 +40,20 @@ enum Sm120Offset : int {
 };
 
 // Default work-item width from the routed rows each local expert averages, e = T * TOPK / EL:
-// 16 below e 16, else 32. An empirical default, not the optimum: forced 8 / 16 / 32 / 64 sweeps on
-// RTX 6000D (CX8 hosts, EP8 on one, EP16 across two), cold L2, balanced routing,
-// DeepSeek-V4.1-Flash and GLM-5.3-Flash, 1-1024 tokens per rank. 8 was never faster than 16, nor 64
-// than 32 (32 is 4-17% faster from 256 tokens per rank). Re-sweep (tokens_per_item) for the model,
+// 32 from e 16, else 16; beyond 8 ranks, for experts of H < 5120, 32 only above e 32 (their second
+// pass of the weights costs less than the wider item's longer FC2 tail over the NIC). The same for
+// W4A8 and W4A4. An empirical default, not the optimum: forced 16 / 32 / 64 sweeps on RTX 6000D
+// (CX8 hosts, EP8 on one, EP16 across two), cold L2, balanced routing, DeepSeek-V4-Flash,
+// DeepSeek-V4.1-Flash and GLM-5.3-Flash, 1-224 tokens per rank, every activation format. 8 was
+// never faster than 16, nor 64 than 32 by more than 2%. Re-sweep (tokens_per_item) for the model,
 // EP size, network and routing you deploy.
-constexpr int kTile32Rows = 16;  // routed rows per local expert from which items cover 32 tokens
+__host__ __device__ constexpr bool wide_items(int T, int TOPK, int EL, int W, int H) {
+  return W > 8 && H < 5120 ? T * TOPK > 32 * EL : T * TOPK >= 16 * EL;
+}
 
 // Every CTA of the grid must be resident at once (CTAs wait on each other's flags), so the grid is
 // the device's full occupancy and the launch is cooperative.
-template <int kTileN>
+template <int kTileN, bool kGate>
 static int sm120_grid_size(int dev) {
   static int grids[64] = {};
   TVM_FFI_ICHECK(dev >= 0 && dev < 64);
@@ -58,25 +62,34 @@ static int sm120_grid_size(int dev) {
   TVM_FFI_ICHECK_EQ(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev), cudaSuccess);
   TVM_FFI_ICHECK(coop) << "SM120 MegaMoE needs cooperative launch support";
   TVM_FFI_ICHECK_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), cudaSuccess);
-  TVM_FFI_ICHECK_EQ(cudaFuncSetAttribute(s::sm120_mega_moe_kernel<kTileN>,
+  TVM_FFI_ICHECK_EQ(cudaFuncSetAttribute(s::sm120_mega_moe_kernel<kTileN, kGate>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          s::tile_smem_bytes<kTileN>()),
                     cudaSuccess);
   TVM_FFI_ICHECK_EQ(
-      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, s::sm120_mega_moe_kernel<kTileN>,
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, s::sm120_mega_moe_kernel<kTileN, kGate>,
                                                     s::kWarps * 32, s::tile_smem_bytes<kTileN>()),
       cudaSuccess);
   return grids[dev] = occ * sms;
 }
 
-template <int kTileN>
+template <int kTileN, bool kGate = false>
 static void sm120_launch(s::Args& a, int dev, cudaStream_t stream) {
   void* params[] = {&a};
-  TVM_FFI_ICHECK_EQ(
-      cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(s::sm120_mega_moe_kernel<kTileN>),
-                                  dim3(sm120_grid_size<kTileN>(dev)), dim3(s::kWarps * 32), params,
-                                  s::tile_smem_bytes<kTileN>(), stream),
-      cudaSuccess);
+  TVM_FFI_ICHECK_EQ(cudaLaunchCooperativeKernel(
+                        reinterpret_cast<const void*>(s::sm120_mega_moe_kernel<kTileN, kGate>),
+                        dim3(sm120_grid_size<kTileN, kGate>(dev)), dim3(s::kWarps * 32), params,
+                        s::tile_smem_bytes<kTileN>(), stream),
+                    cudaSuccess);
+}
+
+// the build with GIN pairs also has the variant that gates FC1 items on their GIN row chunk
+template <int kTileN>
+static void sm120_launch_gated(s::Args& a, int dev, cudaStream_t stream, bool gate) {
+#if FLASHINFER_MEGAMOE_SM120_GIN
+  if (gate) return sm120_launch<kTileN, true>(a, dev, stream);
+#endif
+  sm120_launch<kTileN>(a, dev, stream);
 }
 
 void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm_buffer,
@@ -164,6 +177,7 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
     a.gin.comb_gin = reinterpret_cast<__nv_bfloat16*>(local + offsets[kOffCombGin]);
     a.gin.cidx = reinterpret_cast<int*>(local + offsets[kOffCidx]);
     a.gin.off_stage_route = offsets[kOffStageRoute];
+    a.gin.off_pool = offsets[kOffPool];
     a.gin.stage_route = reinterpret_cast<int*>(local + offsets[kOffStageRoute]);
 #else
     TVM_FFI_ICHECK(false) << "GIN pairs need the FLASHINFER_MEGAMOE_SM120_GIN module";
@@ -184,6 +198,8 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
   a.H = hidden, a.I = inter, a.EL = experts / world, a.W = world, a.TOPK = topk, a.TCAP = capacity;
   a.rank = static_cast<int>(rank_idx);
   a.swiglu_limit = static_cast<float>(activation_clamp);
+  a.chunk_rows = static_cast<int>((s::kChunkBytes + s::pool_row_bytes(hidden) - 1) /
+                                  s::pool_row_bytes(hidden));
 
   ffi::CUDADeviceGuard device_guard(y.device().device_id);
   const int dev = y.device().device_id;
@@ -191,24 +207,27 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
   // Work-item width (tokens_per_item: 8, 16, 24, 32 or 64; 0 = the default above). Items
   // wider than 8 stage their activations once per CTA and skip their empty groups of 8, so a wider
   // item cuts the weight passes of experts with many rows.
-  const int width = tokens_per_item                      ? static_cast<int>(tokens_per_item)
-                    : a.T * a.TOPK >= kTile32Rows * a.EL ? 32
-                                                         : 16;
+  const int width = tokens_per_item                                   ? static_cast<int>(tokens_per_item)
+                    : wide_items(a.T, a.TOPK, a.EL, world, hidden) ? 32
+                                                                   : 16;
+  // GIN row chunks gated per FC1 item when this rank's own routes reach the chunk threshold (its
+  // sources' likely do too); the 8- and 24-token builds keep the poller's wait for every chunk
+  const bool gate = a.gin.mask && s::chunked(a.T * a.TOPK, 1, a.chunk_rows);
   switch (width) {
     case 8:
       sm120_launch<8>(a, dev, stream);
       break;
     case 16:
-      sm120_launch<16>(a, dev, stream);
+      sm120_launch_gated<16>(a, dev, stream, gate);
       break;
     case 24:
       sm120_launch<24>(a, dev, stream);
       break;
     case 32:
-      sm120_launch<32>(a, dev, stream);
+      sm120_launch_gated<32>(a, dev, stream, gate);
       break;
     case 64:
-      sm120_launch<64>(a, dev, stream);
+      sm120_launch_gated<64>(a, dev, stream, gate);
       break;
     default:
       TVM_FFI_ICHECK(false) << "tokens_per_item must be 8, 16, 24, 32 or 64, got " << width;

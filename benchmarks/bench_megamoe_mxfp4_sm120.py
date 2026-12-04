@@ -8,7 +8,8 @@ then the timing events around `repeats` back-to-back calls; per round the time i
 median over rounds is reported. --cold-l2 writes 512 MB before every round (with --repeats 1), so the weights come from DRAM as
 in a decode step that walks every layer. Routing: random top-k (--routing random) or balanced (--routing balanced): top-k slot s of global token g goes to
 rank s * (EP / top-k) + g % (EP / top-k) when top-k divides EP, else rank (g * top-k + s) % EP, local expert
-(g + 7 s) % E_local, so every rank receives the same number of routes (± 1) and a token's copies go to different ranks.
+the destination rank's copies so far (over every rank's tokens, in (g, s) order) modulo E_local, so every
+expert receives the same number of routes (± 1) and a token's copies go to different ranks.
 --route-calls replays recorded routes instead: rank<r>.pt holds a list of (layer, rows of each rank, expert ids
 [rows, top-k]) per MoE call (e.g. a serving engine's decode steps), one timed call each; --rows n keeps each call's
 first n tokens per rank (the same routing at a smaller batch). Groups across hosts: run the command on every host with
@@ -55,14 +56,18 @@ def _routes(args, rank, m, experts, topk, generator):
         return r["ids"].cuda().long(), r["w"].cuda().float()
     epr = experts // args.ep
     if args.routing == "balanced":
-        g = rank * m + torch.arange(m, device="cuda")[:, None]
+        g = torch.arange(m * args.ep, device="cuda")[:, None]  # every rank's tokens
         s = torch.arange(topk, device="cuda")[None, :]
         if args.ep % topk == 0:  # copy s of token g: rank s * stride + g % stride
             stride = args.ep // topk
             dest = s * stride + g % stride
         else:
             dest = (g * topk + s) % args.ep
-        idx = dest * epr + (g + 7 * s) % epr
+        # the destination's local experts in turn, over the copies it receives in (g, s) order
+        flat = dest.reshape(-1)
+        seen = torch.nn.functional.one_hot(flat, args.ep).cumsum(0)
+        turn = seen.gather(1, flat[:, None]).reshape(dest.shape) - 1
+        idx = (dest * epr + turn % epr)[rank * m : (rank + 1) * m]
     else:
         idx = (
             torch.randn(m, experts, device="cuda", generator=generator)

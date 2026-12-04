@@ -696,6 +696,30 @@ def test_sm120_nosync_auto_transport():
     )
 
 
+@pytest.mark.parametrize("activation", ["mxfp8", "mxfp4"])
+def test_sm120_nosync_chunked_rows(activation):
+    """transport="auto" at DeepSeek-V4.1-Flash's shape: from ~86 tokens per rank (MXFP8 rows) a GIN
+    source's rows come in chunks of local experts, each FC1 item gated on its chunk; below, one
+    put with the slot table."""
+    if not _NIC:
+        pytest.skip("set FLASHINFER_TEST_MEGAMOE_SM120_NIC=1 on a GIN-capable host")
+    if not _sm120_gpus(8):
+        pytest.skip("requires 8 SM120 GPUs")
+    _run(
+        _args(
+            ep=8,
+            hidden=5120,
+            intermediate=2304,
+            experts=384,
+            topk=6,
+            tokens=[1, 64, 96, 160, 224],
+            transport="auto",
+            uneven=True,
+            activation=activation,
+        )
+    )
+
+
 @pytest.mark.parametrize("transport", ["p2p", "nic"])
 def test_sm120_nosync_wide_build(transport):
     """The build for groups of 9 to 32 ranks, on one host: same results as the default build."""
@@ -746,14 +770,18 @@ def test_sm120_nosync_multihost(routing, cake_transport):
     _worker(int(os.environ["RANK"]), args)
 
 
+@pytest.mark.parametrize("activation", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,topk",
     [(5120, 2304, 384, 6), (4096, 2048, 288, 8)],
     ids=["dsv41_flash", "glm53_flash"],
 )
-def test_sm120_nosync_multihost_model_shapes(hidden, intermediate, experts, topk):
+def test_sm120_nosync_multihost_model_shapes(
+    hidden, intermediate, experts, topk, activation
+):
     """DeepSeek-V4.1-Flash and GLM-5.3-Flash routed experts across hosts (EP16 / EP32), P2P
-    where NCCL maps the pair within a host and GIN across."""
+    where NCCL maps the pair within a host and GIN across (the rows of the larger calls in
+    chunks), W4A8 and W4A4."""
     if not _MULTIHOST or "LOCAL_RANK" not in os.environ:
         pytest.skip("run under torchrun with FLASHINFER_TEST_MEGAMOE_SM120_MULTIHOST=1")
     args = _args(
@@ -765,6 +793,7 @@ def test_sm120_nosync_multihost_model_shapes(hidden, intermediate, experts, topk
         tokens=[1, 16, 64, 128, 224],
         transport=None,
         cake_transport="lsa_where_reachable",
+        activation=activation,
         local_rank=int(os.environ["LOCAL_RANK"]),
     )
     _worker(int(os.environ["RANK"]), args)
