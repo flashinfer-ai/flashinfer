@@ -1,7 +1,7 @@
 """Bitwise conformance for the SM100/SM103/SM107 BF16 MegaMoE modes.
 
 The single-rank tests run with plain pytest. Multi-rank coverage is opt-in:
-    torchrun --nproc_per_node=2 -m pytest tests/moe_ep/test_bf16_megamoe_batch_invariant.py -m gpu_2
+    torchrun --nproc_per_node=2 -m pytest tests/moe_ep/test_bf16_megamoe_batch_invariant.py -m gpu_resources
 Use --full to exercise all three token-back carriers and additional capacities.
 """
 
@@ -617,7 +617,7 @@ def test_bf16_batch_invariant_public_layer_autotune_and_reload(monkeypatch):
         fixed.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("weight_before_fc2", (False, True))
 def test_bf16_batch_invariant_expert_parallel(weight_before_fc2, monkeypatch, request):
     world_size = int(os.environ.get("WORLD_SIZE", "1"))

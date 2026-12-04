@@ -121,7 +121,7 @@ Step by step (`_run_one_layout`):
 **Launch:**
 ```bash
 torchrun --nproc_per_node=8 -m pytest \
-  tests/moe_ep/test_moe_ep_compute_correctness.py -v -s -m "nvep and gpu_8"
+  tests/moe_ep/test_moe_ep_compute_correctness.py -v -s -m "nvep and gpu_resources"
 # or, no pytest:
 torchrun --nproc_per_node=8 tests/moe_ep/test_moe_ep_compute_correctness.py
 ```
