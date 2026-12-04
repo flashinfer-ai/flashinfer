@@ -1385,6 +1385,55 @@ def test_list_validation_during_capture_and_arrays_in_refused_slots():
         stable(rows, qk_rope_head_dim=False)
 
 
+@pytest.mark.parametrize(
+    "capture_plan_device", [True, False], ids=["plan-device", "caller-device"]
+)
+def test_list_validation_checks_capture_on_plan_device(
+    capture_plan_device, monkeypatch
+):
+    from flashinfer.batch_invariant import mla
+
+    device = torch.device("cuda:1")
+    if torch.cuda.device_count() < 2 or not bi.is_supported_device(
+        device, spec.MLA_ARCHS
+    ):
+        pytest.skip("needs two CUDA devices with sparse MLA supported on cuda:1")
+
+    with torch.cuda.device(device):
+        plan = mla.plan(
+            device, 8, q_dtype=torch.bfloat16, qk_rope_head_dim=0, softmax_scale=SCALE
+        )
+        query = torch.zeros((1, 8, 512), dtype=torch.bfloat16, device=device)
+        kv = torch.ones((1, 512), dtype=torch.bfloat16, device=device)
+        indices = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        lengths = torch.ones((1,), dtype=torch.int32, device=device)
+        out = torch.empty_like(query)
+        plan.run(query, kv, indices, lengths, out=out)
+
+    def fail_list_validation(*_):
+        raise AssertionError("list validation started during CUDA graph capture")
+
+    # Initialize the caller's CUDA context before switching to it during capture.
+    torch.cuda.synchronize(0)
+    with torch.cuda.device(device if capture_plan_device else 0):
+        marker = torch.zeros((), device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            marker.add_(1)
+            with torch.cuda.device(0), monkeypatch.context() as patch:
+                # Catch entry to list validation before it can issue CUDA work.
+                patch.setattr(torch.Tensor, "__lt__", fail_list_validation)
+                with pytest.raises(
+                    RuntimeError, match="list validation reads the list"
+                ):
+                    plan.run(query, kv, indices, lengths, out=out)
+
+        graph.replay()
+        assert marker.item() == 1
+
+
 @needs_device
 @pytest.mark.parametrize("cfg", [CONFIGS[1], CONFIGS[4]], ids=["e4m3", "bf16"])
 def test_an_unvalidated_live_count_above_the_width_stays_in_its_row(cfg):

@@ -179,6 +179,12 @@ rounded once at the store, to nearest even or, with ``rand_seed`` and
 is the twin of the FP32 pool record of the same split; the facade runs a dense
 16-bit call on the pool program with identity slots.  ``selected_v6_module``
 takes the state form (``state_dtype``, ``pool``) beside the plan.
+The ``prefill_rows`` route of SM100 / SM103 holds one program per state dtype
+of the lane-owns-rows decode body built with ``prefill_rows`` (``role``
+``"decode"``, select rule ``prefill_rows``): one CTA per planned (one-token
+sequence, head) of a prefill batch, on the prefill's operands and pool rules,
+with a row table naming each row's sequence and token.  The HYBRID ROWS rule
+below decides per batch whether a call runs its one-token sequences on it.
 Every grid is computed from host integers; no tensor is read on the host.
 
 The program name ``cake_gdp_<20 hex>`` is the first twenty hex digits of the
@@ -17350,6 +17356,442 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": True,
         },
     },
+    "cake_gdp_7b036db8b65d3cd63457": {
+        "arches": [
+            "sm_100a",
+            "sm_103a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "q",
+            ],
+            [
+                "buffer",
+                "k",
+            ],
+            [
+                "buffer",
+                "v",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "g",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "out",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "row_seq",
+            ],
+            [
+                "buffer",
+                "row_tok",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "parameter",
+                "heads",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "flags",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "lanerow",
+        "build": {
+            "max_t_steps": 8,
+            "num_householder": 3,
+            "prefill_rows": True,
+            "t_steps": 1,
+            "use_qk_l2norm": False,
+            "variant": "l8r4",
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "ctas_per_state": 1,
+            "kind": "state_heads",
+        },
+        "kernel": "cake_gdp_7b036db8b65d3cd63457",
+        "kernel_symbol": "kernel_cake_gdp_7b036db8b65d3cd63457",
+        "launch": {
+            "block": (
+                128,
+                1,
+                1,
+            ),
+            "cluster": (
+                1,
+                1,
+                1,
+            ),
+            "cooperative": False,
+            "dynamic_smem_bytes": 2944,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_7b036db8b65d3cd63457",
+        "logical": {
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "g": "g",
+            "heads": "heads",
+            "initial_state": "initial_state",
+            "k": "k",
+            "out": "out",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "q": "q",
+            "row_seq": "row_seq",
+            "row_tok": "row_tok",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "v": "v",
+        },
+        "role": "decode",
+        "select_rule": {
+            "kind": "prefill_rows",
+        },
+    },
+    "cake_gdp_ef1e8502389220ca8fe8": {
+        "arches": [
+            "sm_100a",
+            "sm_103a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "q",
+            ],
+            [
+                "buffer",
+                "k",
+            ],
+            [
+                "buffer",
+                "v",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "g",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "out",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "row_seq",
+            ],
+            [
+                "buffer",
+                "row_tok",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "heads",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "flags",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "lanerow",
+        "build": {
+            "max_t_steps": 8,
+            "num_householder": 3,
+            "prefill_rows": True,
+            "state_dtype": "bf16",
+            "t_steps": 1,
+            "use_qk_l2norm": False,
+            "variant": "l8r4",
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "ctas_per_state": 1,
+            "kind": "state_heads",
+        },
+        "kernel": "cake_gdp_ef1e8502389220ca8fe8",
+        "kernel_symbol": "kernel_cake_gdp_ef1e8502389220ca8fe8",
+        "launch": {
+            "block": (
+                128,
+                1,
+                1,
+            ),
+            "cluster": (
+                1,
+                1,
+                1,
+            ),
+            "cooperative": False,
+            "dynamic_smem_bytes": 2944,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_ef1e8502389220ca8fe8",
+        "logical": {
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "g": "g",
+            "heads": "heads",
+            "initial_state": "initial_state",
+            "k": "k",
+            "out": "out",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "philox_rounds": "philox_rounds",
+            "q": "q",
+            "rand_seed": "rand_seed",
+            "row_seq": "row_seq",
+            "row_tok": "row_tok",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "v": "v",
+        },
+        "role": "decode",
+        "select_rule": {
+            "kind": "prefill_rows",
+        },
+    },
+    "cake_gdp_a5fd7f38b71f80349267": {
+        "arches": [
+            "sm_100a",
+            "sm_103a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "q",
+            ],
+            [
+                "buffer",
+                "k",
+            ],
+            [
+                "buffer",
+                "v",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "g",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "out",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "row_seq",
+            ],
+            [
+                "buffer",
+                "row_tok",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "heads",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "flags",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "lanerow",
+        "build": {
+            "max_t_steps": 8,
+            "num_householder": 3,
+            "prefill_rows": True,
+            "state_dtype": "f16",
+            "t_steps": 1,
+            "use_qk_l2norm": False,
+            "variant": "l8r4",
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "ctas_per_state": 1,
+            "kind": "state_heads",
+        },
+        "kernel": "cake_gdp_a5fd7f38b71f80349267",
+        "kernel_symbol": "kernel_cake_gdp_a5fd7f38b71f80349267",
+        "launch": {
+            "block": (
+                128,
+                1,
+                1,
+            ),
+            "cluster": (
+                1,
+                1,
+                1,
+            ),
+            "cooperative": False,
+            "dynamic_smem_bytes": 2944,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_a5fd7f38b71f80349267",
+        "logical": {
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "g": "g",
+            "heads": "heads",
+            "initial_state": "initial_state",
+            "k": "k",
+            "out": "out",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "philox_rounds": "philox_rounds",
+            "q": "q",
+            "rand_seed": "rand_seed",
+            "row_seq": "row_seq",
+            "row_tok": "row_tok",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "v": "v",
+        },
+        "role": "decode",
+        "select_rule": {
+            "kind": "prefill_rows",
+        },
+    },
 }
 ROUTES: dict[str, dict[str, list[str]]] = {
     "sm_90a": {
@@ -17512,6 +17954,11 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_8475e181158798c9d4a5",
             "cake_gdp_2ad7254ca98acd1ccd56",
         ],
+        "prefill_rows": [
+            "cake_gdp_7b036db8b65d3cd63457",
+            "cake_gdp_ef1e8502389220ca8fe8",
+            "cake_gdp_a5fd7f38b71f80349267",
+        ],
     },
     "sm_103a": {
         "decode_nh1": [
@@ -17576,6 +18023,11 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_eceb677c467446a8ad81",
             "cake_gdp_93dcd8eaa220f747ea03",
             "cake_gdp_2b47d8157fe4461253ee",
+        ],
+        "prefill_rows": [
+            "cake_gdp_7b036db8b65d3cd63457",
+            "cake_gdp_ef1e8502389220ca8fe8",
+            "cake_gdp_a5fd7f38b71f80349267",
         ],
     },
     "sm_107a": {
@@ -20188,6 +20640,209 @@ def prefill_v6_candidate_plan(
 # ---- END PLAN CHOOSER ----
 
 
+# ---- HYBRID ROWS (sm_100a / sm_103a: one-token rows on the prefill-rows program) ----
+# A call whose state form has a prefill-rows program (route PREFILL_ROWS_ROUTE: the lane-owns-rows decode body built
+# with ``prefill_rows``, one CTA per planned (row, head) on the prefill's operands and pool rules) may leave its
+# one-token sequences to that program: the prefill launch then runs a plan of the other sequences alone, its rows
+# naming them by their index in the call, and the prefill-rows launch runs the one-token sequences before it on the
+# same stream.  A one-token sequence is ``s`` with ``0 <= cu[s]`` and ``cu[s + 1] = cu[s] + 1 <= total``.
+# The prefill launch of the hybrid is a candidate of the other sequences (``_v6_candidates`` of their batch).  Of
+# these, in order of modeled time (then candidate order), the first is taken whose modeled time plus the prefill-rows
+# launch's, ``fixed + rows x H x row_head_milli / 1000`` (V6_HYBRID_COSTS, hundredths of a microsecond, per arch), is
+# V6_HYBRID_MARGIN_PERCENT below the whole batch's pick, below it by at least the hybrid's own host time when it has a
+# prefill launch (``host``: the search of the other sequences' plan and the second launch an eager call adds, so an
+# uncached eager call is not slower end to end), and that the gates cannot make slower than the pick: under
+# every warm-up need W of the PLAN CHOOSER's robustness rule (the cuts of either plan up to V6_PLAN_WARMUP_CAP, then
+# "no cut saturates"), its time under W plus the prefill-rows launch's is ``robust`` per mille below the pick's under
+# W.  (A cut plan of the other sequences can beat the pick only while its cuts saturate; the scenarios drop a
+# hybrid that loses to the pick once the gates decay slowly.)  Without another sequence there is no prefill launch.
+# Whether a call may take the hybrid depends only on its options (the state form and n,
+# ``prefill_v6_launch(hybrid=...)``), never on the batch; the decision is a pure function of the same arguments as the
+# plan.  Both launches read one item table (the prefill launch's item words, then the prefill-rows launch's row
+# sequences and their tokens) and check the planned offsets on the device: the prefill item words carry the whole
+# batch's offsets (its plan guard), and a prefill row whose sequence is no longer one token at its token runs nothing
+# and writes the same NaN marker (the row of token 0, head 0, checks every row, so no fresh row overwrites it; the
+# prefill launch, last, writes it again when it runs).
+PREFILL_ROWS_ROUTE = "prefill_rows"
+PREFILL_ROWS_SELECT_KIND = "prefill_rows"
+# Calibrated on B200 (sm_100a) and GB300 (sm_103a) from the graph-replay time of the hybrid against the whole-batch
+# launch over the batches with one-token rows (fit about 4.4 us + 9.5 / 9.9 ns per row-head); every batch the rule
+# takes measured at least 3% faster.  ``host``: the uncached eager host time a hybrid with a prefill launch adds over
+# the whole-batch launch (B200 x86 / GB300 Grace hosts; back-to-back eager calls of fresh batches run at the host's
+# pace, where a hybrid whose modeled gain was below it measured slower).  ``robust``: the scenario margin, per mille: a hybrid's modeled time under
+# every warm-up need is this far below the pick's (the measured slow-gate ratio of the hybrids came within 2% of the
+# modeled no-saturation scenario on sm_100a, within 3.6% on sm_103a).  ``row_heads`` and ``share``: a hybrid with a
+# prefill launch is searched only for at least ``row_heads`` one-token row-heads (sequences x heads) whose prefill-rows
+# launch is modeled at least ``share`` per mille of the whole batch's pick (0: no such floor); below either the eager
+# host time of the search measured above what the hybrid gained (and a failed search slowed the whole-batch launch).
+V6_HYBRID_COSTS = {
+    "sm_100a": {
+        "fixed": 400,
+        "row_head_milli": 1200,
+        "host": 2000,
+        "robust": 10,
+        "row_heads": 2048,
+        "share": 125,
+    },
+    "sm_103a": {
+        "fixed": 400,
+        "row_head_milli": 990,
+        "host": 5000,
+        "robust": 30,
+        "row_heads": 2048,
+        "share": 125,
+    },
+}
+V6_HYBRID_MARGIN_PERCENT = 3
+V6_HYBRID = "hybrid"  # the candidate name of a hybrid launch without a prefill launch; else "hybrid/<candidate>"
+
+
+def prefill_rows_module(arch: str, state_dtype: str = "f32") -> str | None:
+    """The prefill-rows program of ``arch`` for a state of ``state_dtype`` (``"f32"``, ``"bf16"`` or ``"f16"``), or
+    None when the route ships none (a call of that form never takes the hybrid)."""
+
+    found = None
+    for name in ROUTES.get(arch, {}).get(PREFILL_ROWS_ROUTE, ()):
+        record = MODULES[name]
+        rule = record["select_rule"]
+        if not isinstance(rule, dict) or rule.get("kind") != PREFILL_ROWS_SELECT_KIND:
+            raise ValueError(f"not a Cake GDP prefill-rows selection rule: {rule!r}")
+        if str(record["build"].get("state_dtype", "f32")) != state_dtype:
+            continue
+        if found is not None:
+            raise ValueError(
+                f"two prefill-rows programs on {arch} for a {state_dtype!r} state"
+            )
+        found = name
+    return found
+
+
+def prefill_rows_householders(arch: str) -> set[int]:
+    """The ``num_householder`` values the prefill-rows programs of ``arch`` build for."""
+
+    return {
+        int(MODULES[name]["build"]["num_householder"])
+        for name in ROUTES.get(arch, {}).get(PREFILL_ROWS_ROUTE, ())
+    }
+
+
+def v6_one_token_rows(cu_seqlens: Sequence[int], total_tokens: int) -> tuple[int, ...]:
+    """The one-token sequences of a batch (see HYBRID ROWS), ascending."""
+
+    cu = [int(c) for c in cu_seqlens]
+    total = int(total_tokens)
+    return tuple(
+        s
+        for s in range(len(cu) - 1)
+        if cu[s] >= 0 and cu[s + 1] == cu[s] + 1 and cu[s + 1] <= total
+    )
+
+
+def v6_hybrid_cost(arch: str, rows: int, heads: int) -> int:
+    """The modeled time of the prefill-rows launch of ``rows`` one-token sequences of ``heads`` heads (hundredths of a
+    microsecond)."""
+
+    c = V6_HYBRID_COSTS[arch]
+    return c["fixed"] + int(rows) * int(heads) * c["row_head_milli"] // 1000
+
+
+def _v6_hybrid_robust(plan, kb, ref, bt, decode) -> bool:
+    """Whether ``plan`` (of the other sequences, batch ``kb``) plus the prefill-rows launch's ``decode`` takes
+    ``robust`` per mille (V6_HYBRID_COSTS) less than the whole batch's pick ``ref`` (batch ``bt``) under every warm-up
+    need of the robustness rule."""
+    robust = V6_HYBRID_COSTS[bt.arch]["robust"]
+    maps = (_v6_cut_map(plan, kb), _v6_cut_map(ref, bt))
+    needs = sorted(
+        {
+            cut
+            for m in maps
+            for cuts in m.values()
+            for cut in cuts
+            if 0 < cut <= V6_PLAN_WARMUP_CAP
+        }
+    )
+    return all(
+        1000 * (_v6_scenario_time(plan, kb, maps[0], W) + decode)
+        <= (1000 - robust) * _v6_scenario_time(ref, bt, maps[1], W)
+        for W in (*needs, None)
+    )
+
+
+def _v6_hybrid_pick(bt, whole, ones):
+    """``(candidate, the other sequences)`` of the hybrid of the HYBRID ROWS rule (candidate None: no prefill
+    launch), or None when the whole batch's pick ``whole`` runs."""
+    decode = v6_hybrid_cost(bt.arch, len(ones), bt.H)
+    limit = (100 - V6_HYBRID_MARGIN_PERCENT) * whole.cost()
+    one = set(ones)
+    keep = [s for s in range(len(bt.lens)) if s not in one]
+    if not keep:
+        return (None, keep) if limit // 100 >= decode else None
+    c = V6_HYBRID_COSTS[bt.arch]
+    share = c["share"] and 1000 * decode < c["share"] * whole.cost()
+    if len(ones) * bt.H < c["row_heads"] or share:
+        return None
+    # the most the other sequences' launch may take: the margin, and the hybrid's host time, below the pick
+    most = min(limit // 100 - decode, whole.cost() - decode - c["host"])
+    if most < 0:
+        return None
+    sub = [0]
+    for s in keep:
+        sub.append(sub[-1] + bt.lens[s])
+    kb = _V6Batch(tuple(sub), bt.H, bt.n, bt.sm, bt.arch, sub[-1])
+    fast = []
+    for at, cand in enumerate(_v6_candidates(kb)[0]):
+        if cand.bound() > most:
+            continue
+        cost = cand.cost()
+        if cost <= most:
+            fast.append((cost, at, cand))
+    ref = whole.plan()
+    for _cost, _at, cand in sorted(fast, key=lambda x: x[:2]):
+        if _v6_hybrid_robust(cand.plan(), kb, ref, bt, decode):
+            return cand, keep
+    return None
+
+
+def _v6_hybrid_reference(cu, H, n, sm_count, arch, total):
+    """``(candidate, plan or None, one-token rows)`` of the HYBRID ROWS rule, in Python: the whole batch's pick and
+    plan with no rows, or the hybrid (``plan`` the other sequences' plan, None without a prefill launch)."""
+    bt = _V6Batch(cu, H, n, sm_count, arch, total)
+    whole = _v6_choose(bt)
+    ones = v6_one_token_rows(cu, total)
+    pick = _v6_hybrid_pick(bt, whole, ones) if ones else None
+    if pick is not None:
+        alone, keep = pick
+        if alone is None:
+            return V6_HYBRID, None, ones
+        plan = alone.plan()
+        _v6_check_grid(plan.grid, sm_count)
+        rows = tuple((keep[seq], head, cut, span) for seq, head, cut, span in plan.rows)
+        return f"{V6_HYBRID}/{alone.name}", plan._replace(rows=rows), ones
+    plan = whole.plan()
+    _v6_check_grid(plan.grid, sm_count)
+    return whole.name, plan, ()
+
+
+def prefill_v6_hybrid_reference(
+    cu_seqlens: Sequence[int],
+    *,
+    num_heads: int,
+    num_householder: int,
+    sm_count: int,
+    arch: str,
+    total_tokens: int | None = None,
+) -> tuple[str, V6Plan | None, tuple[int, ...]]:
+    """The HYBRID ROWS choice computed in Python (uncached): ``(candidate, plan, one-token rows)``; no rows is the
+    whole-batch launch of ``plan``; rows with ``plan`` None is a hybrid without a prefill launch."""
+
+    return _v6_hybrid_reference(
+        *_v6_batch(cu_seqlens, num_heads, num_householder, sm_count, arch, total_tokens)
+    )
+
+
+# ---- END HYBRID ROWS ----
+
+
 # ---- NATIVE PLAN CHOOSER (the host time of an eager call) ----
 # ``csrc/cake_gdp_v6_plan.cpp`` is the PLAN CHOOSER in native code: a line-by-line port of the Python chooser above
 # (the reference, ``prefill_v6_plan_reference``) that takes every constant from this file (``_v6_native_params``)
@@ -20205,6 +20860,9 @@ V6_NATIVE_HEAD = (
     5  # header words of the native result: candidate, split, grid, rows, item words
 )
 _V6_NATIVE_HEADER = struct.Struct(f"<{V6_NATIVE_HEAD}i")
+# the native hybrid result: the header above, then the one-token rows (0: the whole-batch launch)
+V6_NATIVE_HYBRID_HEAD = V6_NATIVE_HEAD + 1
+_V6_NATIVE_HYBRID_HEADER = struct.Struct(f"<{V6_NATIVE_HYBRID_HEAD}i")
 _V6_NATIVE: list = []  # [module or None] once loaded
 
 
@@ -20245,7 +20903,10 @@ _V6_LAUNCHES = _V6Cache(V6_LAUNCH_CACHE_BYTES)
 
 class V6Launch(NamedTuple):
     """One launch of the Blackwell prefill body: the program ``name``, the chooser's candidate, the build (``split``),
-    the grid, the item-table row count and the int32 ``words`` of the ``items`` formal (``v6_item_words``)."""
+    the grid, the item-table row count and the int32 ``words`` of the ``items`` formal (``v6_item_words``).  A hybrid
+    launch (HYBRID ROWS) adds the prefill-rows program ``rows_name`` and its row count ``num_rows``: ``words`` holds
+    the call's one item table, the prefill launch's item words, then from word ``rows_at`` the ``row_seq`` table and
+    the ``row_tok`` table of the prefill-rows launch; its grid is 0 (no item words) when it runs no prefill launch."""
 
     name: str
     candidate: str
@@ -20253,6 +20914,9 @@ class V6Launch(NamedTuple):
     grid: int
     num_items: int
     words: bytes
+    rows_name: str | None = None
+    num_rows: int = 0
+    rows_at: int = 0
 
 
 def clear_plan_caches() -> None:
@@ -20351,8 +21015,9 @@ def _v6_native_params(arch: str, H: int) -> bytes:
 
 @functools.lru_cache(maxsize=64)
 def _v6_launch_builds(arch: str, state_dtype: str, pool: bool):
-    """``(split -> program, flags)`` of a state form: flags bit 0 / 1 = the split build reads CTA row offsets /
-    the planned offsets (``csr`` / ``plan_guard``), bits 2 / 3 the same for the block build."""
+    """``(split -> program, flags, rows)`` of a state form: flags bit 0 / 1 = the split build reads CTA row offsets /
+    the planned offsets (``csr`` / ``plan_guard``), bits 2 / 3 the same for the block build; ``rows`` the
+    prefill-rows program of the state dtype and the ``num_householder`` values it builds (HYBRID ROWS), or None."""
     builds = v6_route_builds(arch, state_dtype, pool)
     flags = 0
     for split, shift in ((True, 0), (False, 2)):
@@ -20361,7 +21026,9 @@ def _v6_launch_builds(arch: str, state_dtype: str, pool: bool):
             flags |= (
                 int(bool(build.get("csr"))) | 2 * int(bool(build.get("plan_guard")))
             ) << shift
-    return builds, flags
+    name = prefill_rows_module(arch, state_dtype)
+    rows = None if name is None else (name, frozenset(prefill_rows_householders(arch)))
+    return builds, flags, rows
 
 
 def _v6_words(flags: int, plan: V6Plan, cu: Sequence[int]) -> list[int]:
@@ -20388,7 +21055,7 @@ def v6_launch_of_plan(
     """The launch of a given ``plan`` (a candidate's, the plan of record) for the host offsets ``cu_seqlens``, on the
     program of a state form: what ``prefill_v6_launch`` returns for the chooser's plan."""
 
-    builds, flags = _v6_launch_builds(arch, state_dtype, bool(pool))
+    builds, flags, _rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     if plan.split not in builds:
         raise ValueError(
             f"no Blackwell prefill program on {arch} with split_items={plan.split} for that form"
@@ -20429,6 +21096,24 @@ def _v6_offset_bytes(cu_seqlens) -> tuple[bytes, int]:
     return array.array("q", cu_seqlens).tobytes(), 8
 
 
+_V6_HYBRID_WORDS = struct.Struct("<7q")
+
+
+def _v6_hybrid_params(arch: str) -> bytes:
+    """The int64 hybrid words of the native chooser (``fixed``, ``row_head_milli``, the margin, the scenario
+    margin, ``host``, ``row_heads``, ``share``), from HYBRID ROWS."""
+    c = V6_HYBRID_COSTS[arch]
+    return _V6_HYBRID_WORDS.pack(
+        c["fixed"],
+        c["row_head_milli"],
+        V6_HYBRID_MARGIN_PERCENT,
+        c["robust"],
+        c["host"],
+        c["row_heads"],
+        c["share"],
+    )
+
+
 def prefill_v6_launch(
     cu_seqlens,
     *,
@@ -20439,9 +21124,12 @@ def prefill_v6_launch(
     total_tokens: int | None = None,
     state_dtype: str = "f32",
     pool: bool = False,
+    hybrid: bool = False,
 ) -> V6Launch:
     """The launch of a call (see NATIVE PLAN CHOOSER): ``cu_seqlens`` the host offsets as a CPU int32 / int64 tensor
-    or a sequence of integers, the state form as in ``selected_v6_module``."""
+    or a sequence of integers, the state form as in ``selected_v6_module``.  ``hybrid``: the call may leave its
+    one-token sequences to the prefill-rows program of its state form (HYBRID ROWS) when the form has one for
+    ``num_householder``; the caller's options decide it, never the batch."""
 
     data, width = _v6_offset_bytes(cu_seqlens)
     key = (
@@ -20454,6 +21142,7 @@ def prefill_v6_launch(
         total_tokens,
         state_dtype,
         pool,
+        hybrid,
     )
     launch = _V6_LAUNCHES.get(key)  # a hit with the arguments as given
     if launch is not None:
@@ -20467,7 +21156,7 @@ def prefill_v6_launch(
         int(sm_count),
         int(total_tokens),
     )
-    key = (data, width, H, n, sm, arch, total, state_dtype, bool(pool))
+    key = (data, width, H, n, sm, arch, total, state_dtype, bool(pool), bool(hybrid))
     launch = _V6_LAUNCHES.lookup(key)
     if launch is not None:
         return launch
@@ -20475,9 +21164,51 @@ def prefill_v6_launch(
         raise ValueError(f"the Blackwell prefill plan covers {V6_ARCHES}, got {arch!r}")
     if sm <= 0:
         raise ValueError(f"sm_count must be positive, got {sm}")
-    builds, flags = _v6_launch_builds(arch, state_dtype, bool(pool))
+    builds, flags, rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     native = _v6_native_module()
-    if native is not None:
+    if hybrid and rows is not None and n in rows[1]:
+        # HYBRID ROWS may take the call; without one-token rows it returns the whole batch's launch
+        if native is not None:
+            out = native.v6_hybrid_launch(
+                data,
+                width,
+                H,
+                n,
+                sm,
+                total,
+                _v6_native_params(arch, H),
+                flags,
+                _v6_hybrid_params(arch),
+            )
+            cand, split, grid, count, nwords, ones = (
+                _V6_NATIVE_HYBRID_HEADER.unpack_from(out)
+            )
+            name = V6_PLAN_CANDIDATES[cand] if cand >= 0 else None
+            words = out[4 * V6_NATIVE_HYBRID_HEAD :]
+        else:
+            name, split, grid, count, nwords, ones, words = _v6_hybrid_words(
+                data, width, flags, H, n, sm, arch, total
+            )
+        split = bool(split)
+        if ones:
+            launch = _v6_hybrid_launch(
+                arch,
+                sm,
+                state_dtype,
+                builds,
+                rows[0],
+                name,
+                split,
+                grid,
+                count,
+                words,
+                ones,
+                nwords,
+            )
+            _V6_LAUNCHES.put(key, launch, len(words))
+            return launch
+        candidate = name
+    elif native is not None:
         out = native.v6_launch(
             data, width, H, n, sm, total, _v6_native_params(arch, H), flags
         )
@@ -20501,6 +21232,142 @@ def prefill_v6_launch(
     launch = V6Launch(builds[split], candidate, split, grid, count, words)
     _V6_LAUNCHES.put(key, launch, len(words))
     return launch
+
+
+def _v6_hybrid_words(data, width, flags, H, n, sm, arch, total):
+    """What the native ``v6_hybrid_launch`` returns, from the Python reference (``_v6_hybrid_reference``):
+    ``(candidate of the prefill launch or None, split, grid, rows, item words, one-token rows, item table)``."""
+    cu = array.array("q" if width == 8 else "i", data).tolist()
+    candidate, plan, picked = _v6_hybrid_reference(tuple(cu), H, n, sm, arch, total)
+    items = [] if plan is None else _v6_words(flags, plan, cu)
+    words = array.array("i", (*items, *picked, *(cu[s] for s in picked))).tobytes()
+    if plan is None:
+        return None, False, 0, 0, 0, len(picked), words
+    name = candidate.partition("/")[2] if picked else candidate
+    return name, plan.split, plan.grid, len(plan.rows), len(items), len(picked), words
+
+
+def _v6_hybrid_launch(
+    arch,
+    sm,
+    state_dtype,
+    builds,
+    rows_name,
+    name,
+    split,
+    grid,
+    count,
+    words,
+    ones,
+    nwords,
+):
+    """The HYBRID ROWS launch of a call the rule gives to the prefill-rows program ``rows_name``
+    (``prefill_v6_launch(hybrid=True)``): ``name`` the candidate of its prefill launch (None without one, grid 0),
+    ``words`` the call's item table: the prefill launch's ``nwords`` item words, then the tables of its ``ones``
+    one-token sequences."""
+    if grid:
+        _v6_check_grid(grid, sm)
+        if split not in builds:
+            raise ValueError(
+                f"no Blackwell prefill program on {arch} with split_items={split}, state_dtype={state_dtype!r}; the "
+                f"route ships the forms {sorted(v6_state_forms(arch))}"
+            )
+    return V6Launch(
+        builds[split] if grid else "",
+        V6_HYBRID if name is None else f"{V6_HYBRID}/{name}",
+        split,
+        grid,
+        count,
+        words,
+        rows_name,
+        ones,
+        nwords,
+    )
+
+
+# The launcher of a hybrid call (``run_hybrid``) per (prefill-rows program, prefill program or None, arch): the native
+# pair of the two programs' entries and the call's arguments the pair reads.  Like the loaded libraries, kept for the
+# process (a few programs).
+_V6_HYBRID_PAIRS: dict[tuple[str, str | None, str], tuple[Any, tuple[str, ...]]] = {}
+# the prefill-rows program's row tables (views of the item table)
+V6_ROW_SEQ, V6_ROW_TOK = "row_seq", "row_tok"
+
+
+def _v6_hybrid_pair(rows_name: str, prefill_name: str | None, arch: str):
+    """``(pair, names)``: the native launcher of the prefill-rows program, then the prefill program (when named), and
+    the logical names of the arguments it takes after ``rows_at`` and ``num_rows`` (a grid of the prefill-rows
+    launch is ``@rows_grid``, of the prefill launch ``@prefill_grid``, any other grid size 1 ``@one``; the
+    prefill-rows program's states are ``@rows_initial_state`` / ``@rows_output_state``)."""
+    key = (rows_name, prefill_name, arch)
+    found = _V6_HYBRID_PAIRS.get(key)
+    if found is not None:
+        return found
+    native = _v6_native_module()
+    if native is None:
+        raise RuntimeError(
+            "the hybrid launch needs the native Cake GDP prefill planner"
+        )
+    names: list[str] = ["items"]
+    maps: list[bytes | None] = []
+    for name, grid in ((rows_name, "@rows_grid"), (prefill_name, "@prefill_grid")):
+        if name is None:
+            maps.append(None)
+            continue
+        record = MODULES[name]
+        rule = record["grid_rule"]
+        if name == rows_name and not (
+            rule["kind"] == "state_heads"
+            and int(rule.get("heads_per_cta", 1)) == 1
+            and rule["ctas_per_state"] == 1
+        ):
+            raise ValueError(
+                f"the prefill-rows program {name} runs one CTA per (row, head), not {rule!r}"
+            )
+        codes = [
+            2
+        ]  # the argument holding the item table (``items``: position 2, after rows_at and num_rows)
+        for kind, param in record["arg_plan"]:
+            if kind == "grid":
+                logical = grid if param == "grid_x" else "@one"
+            else:
+                logical = record["logical"][param]
+                if name == rows_name and logical in (V6_ROW_SEQ, V6_ROW_TOK):
+                    codes.append(-1 if logical == V6_ROW_SEQ else -2)
+                    continue
+                if name == rows_name and logical in ("initial_state", "output_state"):
+                    logical = f"@rows_{logical}"
+            if logical not in names:
+                names.append(logical)
+            codes.append(2 + names.index(logical))
+        maps.append(array.array("i", codes).tobytes())
+    fn = getattr(load(rows_name, arch), MODULES[rows_name]["ffi_entry"])
+    # without a prefill program the pair runs the prefill-rows launch alone (an empty second map)
+    second = (
+        fn
+        if prefill_name is None
+        else getattr(load(prefill_name, arch), MODULES[prefill_name]["ffi_entry"])
+    )
+    pair = native.v6_hybrid_pair(fn, maps[0], second, maps[1] or b"")
+    found = _V6_HYBRID_PAIRS[key] = (pair, tuple(names))
+    return found
+
+
+def run_hybrid(
+    launch: V6Launch, values: dict[str, Any], *, heads: int, arch: str
+) -> None:
+    """The two launches of a hybrid call in one native call on the current torch stream: the prefill-rows program
+    over ``launch.num_rows`` one-token rows of ``heads`` heads (its row tables the words of ``values["items"]`` from
+    ``launch.rows_at``), then the prefill program ``launch.name`` when the launch has a grid.  ``values`` as for
+    ``run_module`` of either program, with ``@rows_initial_state`` / ``@rows_output_state`` the prefill-rows
+    program's states."""
+    pair, names = _v6_hybrid_pair(
+        launch.rows_name, launch.name if launch.grid else None, arch
+    )
+    values["@rows_grid"] = launch.num_rows * heads
+    values["@prefill_grid"] = launch.grid
+    values["@one"] = 1
+    with tvm_ffi.use_torch_stream():
+        pair(launch.rows_at, launch.num_rows, *[values[name] for name in names])
 
 
 # ---- END NATIVE PLAN CHOOSER ----
