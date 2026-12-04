@@ -159,13 +159,17 @@ class _WeightView(dict):
         self._retire()
 
     def __ior__(self, other: Any) -> "_WeightView":  # type: ignore[misc]
-        super().update(other)
-        self._retire()
+        try:
+            super().update(other)
+        finally:
+            self._retire()  # an update that raises part-way has already replaced items
         return self
 
     def update(self, *args: Any, **kwargs: Any) -> None:
-        super().update(*args, **kwargs)
-        self._retire()
+        try:
+            super().update(*args, **kwargs)
+        finally:
+            self._retire()  # an update that raises part-way has already replaced items
 
     def setdefault(self, key: Any, default: Any = None) -> Any:
         value = super().setdefault(key, default)

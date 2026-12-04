@@ -3996,3 +3996,26 @@ def test_the_launch_operands_are_built_once_for_a_kept_weights_object_only():
     again = api.MoEWeights.from_view(view)
     api.keep_weights(view, ticket, "class", again)
     assert api.launch_operands(again, build, "x")[1]._base is w2 and len(built) == 3
+
+
+def test_a_bulk_update_that_raises_part_way_retires_the_kept_weights():
+    """``update`` and ``|=`` of a weight view with a sequence whose later element is malformed raise after the earlier
+    items were replaced: what was kept from the view before is retired all the same, so the next call reads and checks
+    the mapping as it stands."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+    for bulk in (
+        lambda view, items: view.update(items),
+        lambda view, items: view.__ior__(items),
+    ):
+        view = api.MoEWeights(w1, w2).view()
+        _, ticket = api.kept_weights(view, "class")
+        api.keep_weights(view, ticket, "class", api.MoEWeights(w1, w2))
+        assert api.kept_weights(view, "class")[0] is not None
+        replacement = w2.clone()
+        with pytest.raises((ValueError, TypeError)):
+            bulk(view, [("w2", replacement), ("no value",)])
+        assert view["w2"] is replacement  # the first item went in before the error
+        assert api.kept_weights(view, "class")[0] is None
