@@ -71,9 +71,13 @@ for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
     while (do_reduce) {
       do_reduce = move_mask_and_load(load_stage_idx ^ 1);
       combine_load_barriers[load_stage_idx]->wait(combine_phase);
+      // `discard.global.L2 [ptr], 128` truncates `ptr` down to a 128-byte boundary;
+      // only discard when chunk size and row base (aligned in MegaMoEBuffers) are 128 B aligned.
+      if constexpr (kNumChunkBytes % 128u == 0u) {
 #pragma unroll
-      for (uint32_t off = lane_idx * 128u; off < kNumChunkBytes; off += 32u * 128u) {
-        ptx::discard_l2_128(stage_src_ptr[load_stage_idx] + off);
+        for (uint32_t off = lane_idx * 128u; off < kNumChunkBytes; off += 32u * 128u) {
+          ptx::discard_l2_128(stage_src_ptr[load_stage_idx] + off);
+        }
       }
 #pragma unroll
       for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {

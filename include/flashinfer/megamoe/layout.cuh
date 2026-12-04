@@ -142,8 +142,9 @@ struct Workspace {
     // Combine push source indices
     num_bytes += num_max_pool_tokens * sizeof(TokenSrcMetadata);
 
-    // Align to TMA descriptor requirements
-    num_bytes = math::align<uint64_t>(num_bytes, 16);
+    // Align to 128-byte cache-line boundary (also satisfies 16-byte TMA alignment
+    // and keeps downstream combine/remote regions 128-byte aligned for L2 discard).
+    num_bytes = math::align<uint64_t>(num_bytes, 128);
     return num_bytes;
   }
 
@@ -529,15 +530,17 @@ struct MegaMoEBuffers {
         l1_token_buffer(
             Data(hidden), 1, pool_tokens,
             reinterpret_cast<void*>(math::align<uint64_t>(
-                reinterpret_cast<uint64_t>(input_topk_weights_buffer.get_end_ptr()), 16))),
+                reinterpret_cast<uint64_t>(input_topk_weights_buffer.get_end_ptr()), 128))),
         l1_sf_buffer(Data(hidden / 32, false), 1, sf_pool_tokens, l1_token_buffer.get_end_ptr()),
         l1_topk_weights_buffer(Data(sizeof(float), false), 1, pool_tokens,
                                l1_sf_buffer.get_end_ptr()),
         l2_token_buffer(Data(intermediate), 1, pool_tokens, l1_topk_weights_buffer.get_end_ptr()),
         l2_sf_buffer(Data(intermediate / 16, false), 1, sf_pool_tokens,
                      l2_token_buffer.get_end_ptr()),
-        combine_token_buffer(Data(hidden * sizeof(uint16_t)), topk, capacity,
-                             l2_sf_buffer.get_end_ptr()),
+        combine_token_buffer(
+            Data(hidden * sizeof(uint16_t)), topk, capacity,
+            reinterpret_cast<void*>(math::align<uint64_t>(
+                reinterpret_cast<uint64_t>(l2_sf_buffer.get_end_ptr()), 128))),
         remote(combine_token_buffer.get_end_ptr(), num_remote_nodes,
                ranks / (num_remote_nodes + 1) * (experts / ranks), capacity, topk, hidden,
                reinterpret_cast<uint64_t>(l1_token_buffer.get_base_ptr()) -
