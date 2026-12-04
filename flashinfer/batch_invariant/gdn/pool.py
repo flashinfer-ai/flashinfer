@@ -121,7 +121,6 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
         slot_bytes = 4 * int(pool.shape[1]) * HEAD_DIM * HEAD_DIM
         capacity = (storage.nbytes() - 4 * pool.storage_offset()) // slot_bytes
         gp = GdnPool(max(capacity, int(pool.shape[0])), pool, num_q_heads)
-        gp.storage = weakref.ref(storage)
         _POOLS[key] = gp
         weakref.finalize(storage, _release, key, weakref.ref(gp))
     return gp
@@ -260,6 +259,7 @@ class GdnPool:
         S, HV, HQ = int(slots), int(pool.shape[1]), int(num_q_heads)
         dev = pool.device
         self.slots, self.HV, self.HQ, self.device = S, HV, HQ, dev
+        self.storage = weakref.ref(pool.untyped_storage())
 
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)

@@ -123,7 +123,7 @@ def _load_b(row, lane):
 def _mma128(A, B):
     d = (Float32(0.0),) * 4
     for ks in range(8):
-        d = ptx.mma16(d, *A[4 * ks : 4 * ks + 4], B[2 * ks], B[2 * ks + 1])
+        d = ptx.mma16(d, A[4 * ks : 4 * ks + 4], B[2 * ks], B[2 * ks + 1])
     return d
 
 
@@ -625,7 +625,7 @@ def _step_kernel(
                             )
                         )
                     dd = ptx.mma16(
-                        (Z, Z, Z, Z), a0, Int32(0), a2, Int32(0), bb[0], bb[1]
+                        (Z, Z, Z, Z), (a0, Int32(0), a2, Int32(0)), bb[0], bb[1]
                     )
                     dc.append(F.bf16x2(F.neg(dd[0]), F.neg(dd[1])))
                 a0 = _sel(g == 0, dc[0], Int32(0))
@@ -642,7 +642,7 @@ def _step_kernel(
                             )
                         )
                     ee = ptx.mma16(
-                        (Z, Z, Z, Z), a0, Int32(0), a2, Int32(0), bb[0], bb[1]
+                        (Z, Z, Z, Z), (a0, Int32(0), a2, Int32(0)), bb[0], bb[1]
                     )
                     if g == 0:
                         ptx.sts_u32(
@@ -680,10 +680,7 @@ def _step_kernel(
                             )
                         dd = ptx.mma16(
                             dd,
-                            aa[2 * s_],
-                            Int32(0),
-                            aa[2 * s_ + 1],
-                            Int32(0),
+                            (aa[2 * s_], Int32(0), aa[2 * s_ + 1], Int32(0)),
                             bb[0],
                             bb[1],
                         )
@@ -704,10 +701,7 @@ def _step_kernel(
                             )
                         ee = ptx.mma16(
                             ee,
-                            aa[2 * s_],
-                            Int32(0),
-                            aa[2 * s_ + 1],
-                            Int32(0),
+                            (aa[2 * s_], Int32(0), aa[2 * s_ + 1], Int32(0)),
                             bb[0],
                             bb[1],
                         )
@@ -750,7 +744,7 @@ def _step_kernel(
                 b1 = _sel(
                     g == 0, ptx.lds_u32(ainv + (16 * js + 8 + 2 * t4) * 2), Int32(0)
                 )
-                er = ptx.mma16((e0, e1, e2, e3), *ar, b0, b1)
+                er = ptx.mma16((e0, e1, e2, e3), ar, b0, b1)
                 e0 = er[0]
                 e1 = er[1]
                 e2 = er[2]
@@ -781,7 +775,7 @@ def _step_kernel(
                     b1 = _sel(
                         g == 0, ptx.lds_u32(wrow + (16 * js + 8 + 2 * t4) * 2), Int32(0)
                     )
-                    er = ptx.mma16((o0, o1, o2, o3), *ar, b0, b1)
+                    er = ptx.mma16((o0, o1, o2, o3), ar, b0, b1)
                     o0 = er[0]
                     o1 = er[1]
                     o2 = er[2]
@@ -875,7 +869,7 @@ def _step_kernel(
                 dd = (Z, Z, Z, Z)
                 for js in cutlass.range_constexpr(4):
                     dd = ptx.mma16(
-                        dd, *AV[4 * js : 4 * js + 4], bb[2 * js], bb[2 * js + 1]
+                        dd, AV[4 * js : 4 * js + 4], bb[2 * js], bb[2 * js + 1]
                     )
                 t0 = ptx.lds_f32(Tsm + (8 * nt + 2 * t4) * 4)
                 t1 = ptx.lds_f32(Tsm + (8 * nt + 2 * t4 + 1) * 4)
@@ -924,7 +918,7 @@ def _step_kernel(
                         bb += ptx.ldsm_x2t(pb + js * (16 * SD * 2))
                     for js in cutlass.range_constexpr(4):
                         dd = ptx.mma16(
-                            dd, *ADV[4 * js : 4 * js + 4], bb[2 * js], bb[2 * js + 1]
+                            dd, ADV[4 * js : 4 * js + 4], bb[2 * js], bb[2 * js + 1]
                         )
                     ptx.sts_v2f(
                         plo, F.add(F.mul(dd[0], c2), Z), F.add(F.mul(dd[1], c2), Z)

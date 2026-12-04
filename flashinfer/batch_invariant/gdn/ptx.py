@@ -195,14 +195,14 @@ def ldsm_x2t(a):
     )
 
 
-def mma16(d, a0, a1, a2, a3, b0, b1):
-    """``d += A B`` (m16n8k16, bf16 operands, fp32 accumulator); ``d`` is four ``Float32``."""
+def mma16(d, a, b0, b1):
+    """``d += A B`` (m16n8k16, bf16 operands, fp32 accumulator); ``d`` is four ``Float32``, ``a`` four registers."""
     return _asm(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0,$1,$2,$3}, {$8,$9,$10,$11}, {$12,$13},"
         " {$4,$5,$6,$7};",
         "ffff",
         "ffffrrrrrr",
-        [*d, a0, a1, a2, a3, b0, b1],
+        [*d, *a, b0, b1],
     )
 
 
