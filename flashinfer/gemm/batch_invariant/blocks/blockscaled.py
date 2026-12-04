@@ -60,6 +60,7 @@ from cutlass.utils.blackwell_helpers import get_smem_store_op, get_tmem_load_op
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
 from ....batch_invariant.fp_interface.cute import CuteF32
+from ....cute_dsl.utils import mbarrier_wait_acquire_cluster
 from ..generator import BREUSE_FMTS, Knobs, MainloopBlock
 from ..spec import SF_ATOM_KBLOCKS, SF_ATOM_ROWS, SF_VEC, EpilogueChain, sf_bytes  # noqa: F401  (sf_bytes re-exported)
 from .epilogue import apply_chain_pre_cvt, epilogue_loop
@@ -118,6 +119,9 @@ class BlockScaledPlan:
     SF_VEC = SF_VEC["mxfp8"]  # elements per block scale
     INST_K = 32  # the instruction's K
     TMEM_COLS = TMEM_COLS  # the TMEM budget planned against
+    #: the sm_100 instructions' shared-memory descriptors address the first 256 KB of the CTA's shared memory: every operand
+    #: ring a UMMA reads ends below it (the grouped bodies' plan rule; the sm_107 plan lifts it)
+    UMMA_SMEM_ADDR_MAX: Optional[int] = 1 << 18
     TMEM_ALLOC_ARCH = TMEM_ARCH  # the allocator's architecture: "sm_100" allows powers of two to 512, "sm_107" also the whole 576
     S2T_BROADCAST = False  # the smem -> TMEM scale-factor copy's source partition (see s2t_copy_and_partition)
     #: The smem container of each operand (None: the operand's own dtype, packed). The sm_100 / sm_103 ``kind::mxf8f6f4``
@@ -175,17 +179,27 @@ class BlockScaledPlan:
     def tmem_alloc_cols(self, need: int) -> int:
         return max(32, _pow2ceil(need))
 
-    def __init__(self, knobs: Knobs, c_dtype, c_layout, cta_chunks: bool = False):
+    def __init__(
+        self,
+        knobs: Knobs,
+        c_dtype,
+        c_layout,
+        cta_chunks: bool = False,
+        k_blocks: Optional[int] = None,
+    ):
         """``cta_chunks``: the in-CTA chunk fold (the CTA folds every chunk of its tile; the count is a runtime value of
         the kernel, the operands' batch extent) -- the TMEM holds the running sum next to the accumulator stages
-        (``sum_stage``)."""
+        (``sum_stage``). ``k_blocks``: the instruction K steps per smem stage (the lowering's inner radix; default the
+        format's one 128-byte atom of K) -- a placement of the same fold (the grouped swapped decode body stages two
+        atoms)."""
         assert knobs.well_formed(self.IN_FMT) and knobs.use_tma_store, knobs
         assert not cta_chunks or knobs.cta_chunks, knobs
         self.knobs = knobs
         self.cta_chunks = cta_chunks
         self.block = MainloopBlock(
-            self.IN_FMT, k_block_override=knobs.k_block
-        )  # the record's k-block (the lowering's inner radix); the block's overrides are named, never positional
+            self.IN_FMT, k_block_override=knobs.k_block, inner_steps=k_blocks
+        )  # the record's k-block (the lowering's inner radix) unless ``k_blocks`` names the steps per stage; the block's
+        # overrides are named, never positional
         self.a_dtype, self.b_dtype = self.A_DT, self.B_DT
         # the smem containers (the hooks above): the operand's own dtype unless the instruction reads an unpacked one
         self.a_smem_dtype = self.A_SMEM_DT or self.A_DT
@@ -377,6 +391,9 @@ class BlockScaledPlanSM107(BlockScaledPlan):
 
     IN_FMT = "mxfp8_k64"
     INST_K = 64
+    UMMA_SMEM_ADDR_MAX = (
+        None  # the sm_107 instructions address the part's whole shared memory
+    )
     TMEM_COLS = TMEM_COLS_SM107
     TMEM_ALLOC_ARCH = (
         "sm_107"  # the allocator accepts the non-power-of-two 576 on sm_107 only
@@ -1202,7 +1219,8 @@ def blockscaled_cluster_epilogue_loop(
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             mbar, (C - 1) * slot_elems * 4
                         )
-                cute.arch.mbarrier_wait(mbar, 0)
+                # the peers' st.async complete at cluster scope: a CTA-scope wait does not acquire their fragments
+                mbarrier_wait_acquire_cluster(mbar, Int32(0))
                 # the chunk fold, in chunk order from +0 (the fixup's fold): P_c from the mailbox slot of rank c, own
                 # registers at c = rank
                 for i in cutlass.range_constexpr(vpt):

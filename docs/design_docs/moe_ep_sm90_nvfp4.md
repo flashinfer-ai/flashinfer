@@ -36,6 +36,10 @@ reference in the end-to-end test use the promoted operands.
 
 `nvfp4_kperm=64` is the default. Preparation reorders weights inside each K64 block;
 input staging applies the corresponding permutation to natural-order inputs.
+Eligible BF16 inputs are quantized, permuted and staged with their routing by
+one fused kernel (shared with the SM90 MXFP4 backend, which keeps the natural
+order); other layouts, or `FLASHINFER_MEGA_FUSED_STAGE=0`, use Torch staging
+and write the same bytes.
 The prepared two-leg tuple carries a read-only `nvfp4_kperm` layout tag.
 Backend validation rejects a tag that differs from the config, and rejects
 untagged tuples. Keep the returned container intact with
