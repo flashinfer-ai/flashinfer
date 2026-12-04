@@ -377,6 +377,7 @@ class ColonelsRunner(MoERunner):
         )
 
     def get_valid_tactics(self, inputs, profile):
+        self._require_built()
         key = tuple(inputs[1].shape)
         if key not in self._valid:
             if torch.cuda.is_current_stream_capturing():
