@@ -1,41 +1,16 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Persistent knob cache: offline-tuned winners feeding a pure-lookup hot path.
+"""MegaMoE file compatibility for retained Blackwell tuning results.
 
-The online ``knobs="auto"`` sweep is unusable inside a serving engine (~24
-``cute.compile``\\ s + collective barriers at first compute — see
-the 2026-07-16 vLLM e2e runs).  This module makes tuning
-a write-once/offline step: winners land in a small JSON file keyed by
-(device, dtype, world_size, geometry, combine wire, token-bucket), and
-``get_symm_buffer_for_*`` resolves ``knobs=None`` through :func:`lookup_knobs`
-before falling back to the built-in :func:`.tuner.default_knobs` heuristic.
-Resolution is a dict lookup — no compiles, no collectives, no timing.
+Managed v2 records and this file use the same result payload. Automatic layers
+check managed results first; explicit ``knobs="cache"`` retains file lookup and
+heuristic fallback. ``knobs=None`` on the layer uses defaults without lookup.
 
-Populate the cache with the offline CLI (``python -m flashinfer.moe_ep.tune``)
-or implicitly by running ``knobs="auto"`` once outside the engine (autotune
-winners are recorded here by rank 0).
-
-File location: ``FLASHINFER_MOE_EP_KNOB_CACHE`` (a path, or ``0``/``off`` to
-disable the cache entirely), default
-``~/.cache/flashinfer/moe_ep_knob_cache.json``.  Format::
-
-    {"version": 2,
-     "entries": [{"device": "NVIDIA GB200", "dtype": "nvfp4",
-                  "world_size": 4, "hidden": 7168, "intermediate": 2048,
-                  "num_experts": 256, "topk": 8, "combine_dtype": "bf16",
-                  "apply_routing_weights_before_fc2": true,
-                  "max_tokens": 2048, "knobs": {...},
-                  "p50_us": 585.0, "source": "autotune",
-                  "tuned_at": "2026-07-16T12:00:00"}, ...]}
-
-``max_tokens`` is the compile-time buffer capacity (the kernel compiles once
-per buffer size); lookup picks the exact bucket when present, else the
-smallest recorded bucket >= the requested size, else the largest below it.
-All other key fields must match exactly — an untuned geometry deliberately
-falls back to the heuristic instead of borrowing a neighbour's knobs.
-
-If enabling ikr finds a faster config, each shape can have two winners:
-On for each of ikr on/off
+``FLASHINFER_MOE_EP_KNOB_CACHE`` selects the file, or disables it with ``off``.
+The default is ``~/.cache/flashinfer/moe_ep_knob_cache.json``. Replay prefers a
+matching live-token bucket at the requested capacity, then full-capacity records
+from the nearest compatible capacity. Geometry, wire format, numerical policy
+and in-kernel reduction permission still constrain matching.
 """
 
 from __future__ import annotations
@@ -407,6 +382,7 @@ def _matching_entries(
     per_token_scale: bool = False,
     handoff_norm: bool = False,
     device: Optional[str] = None,
+    entries: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Return the cached knob dict for this session key, or ``None`` on miss.
 
@@ -435,9 +411,11 @@ def _matching_entries(
         output_mode="deferred" if use_custom_finalize else "finalized",
         combine_dtype=combine_dtype,
     )
-    path = _cache_path()
-    if path is None:
-        return []
+    if entries is None:
+        path = _cache_path()
+        if path is None:
+            return []
+        entries = _load_entries(path)
     key = dict(
         device=device if device is not None else _current_device_name(),
         dtype=dtype,
@@ -450,7 +428,7 @@ def _matching_entries(
     )
     matches = [
         e
-        for e in _load_entries(path)
+        for e in entries
         if all(e.get(f) == key[f] for f in _KEY_FIELDS)
         and e.get("apply_routing_weights_before_fc2")
         == apply_routing_weights_before_fc2
@@ -530,9 +508,67 @@ def lookup_knobs(
     handoff_norm: bool = False,
     device: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
+    entry = lookup_record(
+        dtype=dtype,
+        world_size=world_size,
+        hidden=hidden,
+        intermediate=intermediate,
+        num_experts=num_experts,
+        topk=topk,
+        max_tokens=max_tokens,
+        live_tokens=live_tokens,
+        combine_dtype=combine_dtype,
+        enable_in_kernel_fc2_reduce=enable_in_kernel_fc2_reduce,
+        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+        use_custom_finalize=use_custom_finalize,
+        batch_invariant=batch_invariant,
+        batch_invariant_version=batch_invariant_version,
+        gate_up_clamp=gate_up_clamp,
+        input_norm_const=input_norm_const,
+        activation=activation,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+        per_token_scale=per_token_scale,
+        handoff_norm=handoff_norm,
+        device=device,
+    )
+    return None if entry is None else _knobs_from_json(entry["knobs"])
+
+
+def lookup_record(
+    *,
+    dtype: str,
+    world_size: int,
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    topk: int,
+    max_tokens: int,
+    live_tokens: Optional[int] = None,
+    combine_dtype: str = "bf16",
+    enable_in_kernel_fc2_reduce: bool = False,
+    apply_routing_weights_before_fc2: bool = False,
+    use_custom_finalize: bool = False,
+    batch_invariant: bool = False,
+    batch_invariant_version: Optional[int] = None,
+    gate_up_clamp: Optional[float] = None,
+    input_norm_const: float = 1.0,
+    activation: str = "swiglu",
+    swiglu_alpha: Optional[float] = None,
+    swiglu_beta: Optional[float] = None,
+    situ_beta: Optional[float] = None,
+    situ_linear_beta: Optional[float] = None,
+    per_token_scale: bool = False,
+    handoff_norm: bool = False,
+    device: Optional[str] = None,
+    entries: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     from flashinfer.moe_ep.core.tuning import select_token_entries
 
     matches = _matching_entries(
+        entries=entries,
         dtype=dtype,
         world_size=world_size,
         hidden=hidden,
@@ -572,7 +608,7 @@ def lookup_knobs(
         )
     else:
         best = max(matches, key=lambda e: (e["max_tokens"], _entry_needs_ikr(e)))
-    return _knobs_from_json(best["knobs"])
+    return best
 
 
 @deprecated_aliases(
@@ -608,21 +644,69 @@ def record_knobs(
     p50_us: Optional[float] = None,
     source: str = "autotune",
 ) -> Optional[str]:
-    """Upsert one tuned entry (exact key incl. ``max_tokens``); atomic write.
+    """Record one winner atomically; return None when the file is disabled."""
+    return write_record(
+        make_record(
+            knobs,
+            dtype=dtype,
+            world_size=world_size,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_experts,
+            topk=topk,
+            max_tokens=max_tokens,
+            live_tokens=live_tokens,
+            combine_dtype=combine_dtype,
+            apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+            use_custom_finalize=use_custom_finalize,
+            batch_invariant=batch_invariant,
+            batch_invariant_version=batch_invariant_version,
+            gate_up_clamp=gate_up_clamp,
+            input_norm_const=input_norm_const,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            per_token_scale=per_token_scale,
+            handoff_norm=handoff_norm,
+            device=device,
+            p50_us=p50_us,
+            source=source,
+        )
+    )
 
-    Deterministic and ikr-tuned winners for the same geometry are separate
-    entries (see :func:`_entry_needs_ikr`); FC1 and post-FC2 routing-weight
-    placement and reduced/deferred output also have separate winners. BF16
-    batch-invariant entries additionally isolate the numerical policy version. A
-    ``--allow-nondeterministic`` sweep does not evict the deterministic winner
-    a reproducible session needs, or vice versa.
 
-    ``live_tokens`` distinguishes workloads at the same workspace capacity.
-
-    Returns the cache path written, or ``None`` when the cache is disabled or
-    the write failed (recording is best-effort — a read-only home directory
-    must not break tuning).
-    """
+def make_record(
+    knobs: Dict[str, Any],
+    *,
+    dtype: str,
+    world_size: int,
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    topk: int,
+    max_tokens: int,
+    live_tokens: Optional[int] = None,
+    combine_dtype: str = "bf16",
+    apply_routing_weights_before_fc2: bool = False,
+    use_custom_finalize: bool = False,
+    batch_invariant: bool = False,
+    batch_invariant_version: Optional[int] = None,
+    gate_up_clamp: Optional[float] = None,
+    input_norm_const: float = 1.0,
+    activation: str = "swiglu",
+    swiglu_alpha: Optional[float] = None,
+    swiglu_beta: Optional[float] = None,
+    situ_beta: Optional[float] = None,
+    situ_linear_beta: Optional[float] = None,
+    per_token_scale: bool = False,
+    handoff_norm: bool = False,
+    device: Optional[str] = None,
+    p50_us: Optional[float] = None,
+    source: str = "autotune",
+) -> Dict[str, Any]:
+    """Build a MegaMoE winner record without reading or writing a file."""
     if (
         batch_invariant
         and dtype == "nvfp4"
@@ -674,9 +758,6 @@ def record_knobs(
         live_tokens = max_tokens
     if type(live_tokens) is not int or not 0 <= live_tokens <= max_tokens:
         raise ValueError("live_tokens must be between zero and max_tokens")
-    path = _cache_path()
-    if path is None:
-        return None
     entry = dict(
         device=device if device is not None else _current_device_name(),
         dtype=dtype,
@@ -701,31 +782,45 @@ def record_knobs(
             batch_invariant_version=policy_version,
             batch_invariant_fingerprint=arithmetic_fingerprint,
         )
+    return entry
+
+
+def _same_record(left, right):
+    return (
+        all(left.get(field) == right.get(field) for field in _KEY_FIELDS)
+        and left.get("max_tokens") == right["max_tokens"]
+        and left.get("live_tokens", left.get("max_tokens")) == right["live_tokens"]
+        and left.get("apply_routing_weights_before_fc2")
+        == right["apply_routing_weights_before_fc2"]
+        and left.get("use_custom_finalize", False) == right["use_custom_finalize"]
+        and left.get("allow_nondeterministic", False)
+        == right.get("allow_nondeterministic", False)
+        and left.get("execution_contract") == right.get("execution_contract")
+        and left.get("batch_invariant", False) == right.get("batch_invariant", False)
+        and (
+            not right.get("batch_invariant", False)
+            or (
+                left.get("batch_invariant_version")
+                == right.get("batch_invariant_version")
+                and left.get("batch_invariant_fingerprint")
+                == right.get("batch_invariant_fingerprint")
+            )
+        )
+        and left.get("profile") in (None, "live_tokens")
+        and _entry_needs_ikr(left) == _entry_needs_ikr(right)
+    )
+
+
+def write_record(entry: Dict[str, Any], *, overwrite: bool = True) -> Optional[str]:
+    """Export a selected record, retaining its measured workload and timestamp."""
+    path = _cache_path()
+    if path is None:
+        return None
     try:
         entries = _load_entries(path)
-        entries = [
-            e
-            for e in entries
-            if not (
-                all(e.get(f) == entry[f] for f in _KEY_FIELDS)
-                and e.get("max_tokens") == max_tokens
-                and e.get("live_tokens", e["max_tokens"]) == live_tokens
-                and e.get("apply_routing_weights_before_fc2")
-                == apply_routing_weights_before_fc2
-                and e.get("use_custom_finalize", False) == use_custom_finalize
-                and e.get("batch_invariant", False) == batch_invariant
-                and (
-                    not batch_invariant
-                    or e.get("batch_invariant_version") == policy_version
-                )
-                and (
-                    not batch_invariant
-                    or e.get("batch_invariant_fingerprint") == arithmetic_fingerprint
-                )
-                and e.get("profile") in (None, "live_tokens")
-                and _entry_needs_ikr(e) == _entry_needs_ikr(entry)
-            )
-        ]
+        if not overwrite and any(_same_record(e, entry) for e in entries):
+            return path
+        entries = [e for e in entries if not _same_record(e, entry)]
         entries.append(entry)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd, tmp = tempfile.mkstemp(
@@ -782,10 +877,12 @@ def resolve_knobs(
     situ_linear_beta: Optional[float] = None,
     per_token_scale: bool = False,
     handoff_norm: bool = False,
+    use_cache: bool = True,
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else built-in heuristic.
 
     Returns ``(knobs, source)`` where source is ``"cache"`` or ``"heuristic"``.
+    ``use_cache=False`` selects the same fallback without reading the file.
     Cheap and deterministic — safe on the engine hot path (called once per
     buffer creation, never per forward).
 
@@ -797,33 +894,34 @@ def resolve_knobs(
     ``--allow-nondeterministic`` stays safe to share with sessions that need a
     reproducible combine.
     """
-    cached = lookup_knobs(
-        dtype=dtype,
-        world_size=world_size,
-        hidden=hidden,
-        intermediate=intermediate,
-        num_experts=num_experts,
-        topk=topk,
-        max_tokens=max_tokens,
-        live_tokens=live_tokens,
-        combine_dtype=combine_dtype,
-        enable_in_kernel_fc2_reduce=enable_in_kernel_fc2_reduce,
-        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
-        use_custom_finalize=use_custom_finalize,
-        batch_invariant=batch_invariant,
-        batch_invariant_version=batch_invariant_version,
-        gate_up_clamp=gate_up_clamp,
-        input_norm_const=input_norm_const,
-        activation=activation,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
-        per_token_scale=per_token_scale,
-        handoff_norm=handoff_norm,
-    )
-    if cached is not None:
-        return cached, "cache"
+    if use_cache:
+        cached = lookup_knobs(
+            dtype=dtype,
+            world_size=world_size,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_experts,
+            topk=topk,
+            max_tokens=max_tokens,
+            live_tokens=live_tokens,
+            combine_dtype=combine_dtype,
+            enable_in_kernel_fc2_reduce=enable_in_kernel_fc2_reduce,
+            apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+            use_custom_finalize=use_custom_finalize,
+            batch_invariant=batch_invariant,
+            batch_invariant_version=batch_invariant_version,
+            gate_up_clamp=gate_up_clamp,
+            input_norm_const=input_norm_const,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            per_token_scale=per_token_scale,
+            handoff_norm=handoff_norm,
+        )
+        if cached is not None:
+            return cached, "cache"
     if batch_invariant and dtype == "nvfp4":
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.nvfp4_batch_invariant import (
             nvfp4_batch_invariant_default_knobs,
