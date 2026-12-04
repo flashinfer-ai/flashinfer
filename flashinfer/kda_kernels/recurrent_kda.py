@@ -877,8 +877,8 @@ def _grouped_kda_host(
     n_seq: cutlass.Int32,
     q_total: cutlass.Int32,
     g_stride_q: cutlass.Int32,
-    state_stride0: cutlass.Int32,
-    src_stride0: cutlass.Int32,
+    state_stride0: cutlass.Int64,
+    src_stride0: cutlass.Int64,
     src_idx_stride: cutlass.Int32,
     scale: cutlass.Float32,
     lower_bound: cutlass.Float32,
@@ -2643,6 +2643,13 @@ def run_recurrent_kda(
         # Normalize both dense and indexed calls to the grouped kernel's packed
         # token axis. Only a non-contiguous gate requires materialization.
         q_grouped = q.reshape(1, -1, H, K)
+        # The grouped kernel indexes tokens in int32 and puts sequences on grid y.
+        if grid_seqs > 65535 or q_grouped.shape[1] * HV * K >= 2**31:
+            raise ValueError(
+                "recurrent_kda decode supports at most 65535 sequences and fewer than "
+                f"2**31 packed token elements per call, got {grid_seqs} sequences and "
+                f"{q_grouped.shape[1]} tokens x {HV} heads x {K}"
+            )
         k_grouped = k.reshape(1, -1, H, K)
         v_grouped = v.reshape(1, -1, HV, V)
         g_grouped = g.reshape(1, -1, HV, K)
