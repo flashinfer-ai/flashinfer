@@ -1250,9 +1250,9 @@ def _check_step(q, k, v, g, beta, out, state, side, span: bool, scale) -> None:
 
 class StepModule:
     """The class's three launches. ``step`` / ``span`` / ``stash`` launch as they are: :class:`.pool.GdnPool` calls
-    them with side buffers it sized for the pool's storage (``get_pool`` drops state kept for a storage that moved or
-    grew) and tensors the public entry has checked. The entries under the nvcc module's names
-    check what that module's binding checked before launching."""
+    them with side buffers it sized for the pool's storage (``get_pool`` drops state kept for a storage that moved and
+    refuses a pool longer than the state it holds) and tensors the public entry has checked. The entries under the
+    nvcc module's names check what that module's binding checked before launching."""
 
     @staticmethod
     def load(device: torch.device) -> None:
