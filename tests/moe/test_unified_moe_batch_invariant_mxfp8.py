@@ -4477,3 +4477,21 @@ def test_the_shape_rule_the_decode_rule_and_gemm1s_form_are_derived_once_per_sha
     clear_rank_cache()
     assert torch.equal(bits(layer(pack, W)), ref)
     assert all(calls[n] == 2 for n in calls), calls
+
+
+def test_the_memo_of_picks_is_bounded():
+    """The MXFP8 runner keeps its ranked lists, its decode rule and its picks in the shared memo: it does not grow with
+    the token counts seen (it starts over at ``runner.PICKS_MAX`` entries), and what is taken again afterwards is equal."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = _runner(k=8, E=64, I=256)
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._in_fmt = "mxfp8_k64"
+    r._hidden = H = 1024
+    seen = {}
+    for T in range(1, 1025):
+        seen[T] = (r._ranked(T, H), r._plan_in_kernel(T, H), r._pick(T))
+        assert len(r._picks) <= R.PICKS_MAX
+    assert len(r._picks) > 0
+    for T in range(1, 1025, 97):
+        assert (r._ranked(T, H), r._plan_in_kernel(T, H), r._pick(T)) == seen[T]

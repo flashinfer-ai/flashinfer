@@ -4793,3 +4793,20 @@ def test_the_standalone_requantization_launches_on_the_ops_own_buffers(monkeypat
     assert len(checks) == 1 and len(launches) == 2
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="fp8bs.quant"):
         api_fp8bs.fp8_block_quantize(rows.float())
+
+
+def test_the_memo_of_picks_is_bounded():
+    """The DeepSeek runner's memos (the default picks per generation, token count, hidden size and block; the fitted
+    tactics) hold at most ``runner.PICKS_MAX`` entries, the bound the other runners' memos share."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+    from flashinfer.fused_moe.batch_invariant.runner_fp8bs import _tactic_bs
+
+    r = _runner(k=8, E=64, I=256)
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    H = 1024
+    for T in range(1, 1025):
+        for block in (128, 32):
+            c1, c2, fused = r._default(T, H, block)
+            assert r._fit(_tactic_bs(c1, c2, fused), T, H, block) == (c1, c2, fused)
+        assert len(r._picks) <= R.PICKS_MAX and len(r._fits) <= R.PICKS_MAX
+    assert r._picks and r._fits

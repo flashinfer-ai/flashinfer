@@ -2422,3 +2422,16 @@ def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
     del W2
     gc.collect()
     assert alive() is None
+
+
+def test_the_memo_of_picks_is_bounded():
+    """The fp8 per-tensor runner's memo of picks (the shared base's) does not grow with the token counts it has seen: it
+    starts over at ``runner.PICKS_MAX`` entries, and a pick taken again afterwards is the same pick."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = BatchInvariantFp8PerTensorRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    picks = {T: r._pick(T) for T in range(1, 1025)}
+    assert 0 < len(r._picks) <= R.PICKS_MAX
+    assert all(r._pick(T) == picks[T] for T in range(1, 1025, 97))

@@ -2828,3 +2828,20 @@ def test_layer_at_gpt_oss_sizes():
     assert torch.equal(bits(out.cpu()), bits(ref))
     out = layer(_routed_pack((xq, xsf), ids.cuda(), weights.cuda()), W)
     assert torch.equal(bits(out.cpu()), bits(ref))
+
+
+def test_the_memo_of_picks_is_bounded():
+    """The mixed pair's runner keeps its ranked lists in a memo that does not grow with the token counts seen: it starts
+    over at ``runner.PICKS_MAX`` entries, and a ranking taken again afterwards is the same."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = BatchInvariantFp4Runner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._in_fmt = "mxfp4w8a_k64"
+    H = 1024
+    seen = {}
+    for T in range(1, 1025):
+        seen[T] = r._ranked(T, H)
+        assert len(r._picks) <= R.PICKS_MAX
+    assert r._picks
+    assert all(r._ranked(T, H) == seen[T] for T in range(1, 1025, 97))

@@ -59,7 +59,13 @@ from ...gemm.batch_invariant.generator import Knobs
 from ..runners import MoERunner, _validate_logits_inputs, _validate_prerouted_inputs
 from . import spec as S
 from .pair_fp4 import MXFP4, MXFP4W8A, NVFP4, Fp4Pair
-from .runner import MOE_BF16_ARCHS, _PackedInputs, pick_generation, routing_term
+from .runner import (
+    MOE_BF16_ARCHS,
+    _PackedInputs,
+    keep_pick,
+    pick_generation,
+    routing_term,
+)
 
 
 def _load_names() -> Dict[str, Any]:
@@ -669,7 +675,7 @@ class BatchInvariantFp4Runner(MoERunner):
         memo = self._memo()
         if ("shape", H) not in memo:
             pair.check_shape(H, w.intermediate_size, E, k, w.gated, in_fmt=self._in_fmt)
-            memo[("shape", H)] = ()
+            keep_pick(memo, ("shape", H), ())
         # the view's tensors against the bodies' operand rules: the pack is the call's one validation, of the weights too
         if not checked:
             if pair.mixed:
@@ -831,7 +837,7 @@ class BatchInvariantFp4Runner(MoERunner):
             if _names.packing_for(r1[0], r2[0]) == "padded":
                 r1 = [c for c in r1 if not c.swap_ab]
                 r2 = [c for c in r2 if not c.swap_ab]
-            memo[key] = (r1, r2)
+            keep_pick(memo, key, (r1, r2))
             return r1, r2
         rows, n_act = _names.rows_per_expert(T, k, E), _names.active_experts(T, k, E)
         in1, in2 = pair.classes(H, I, family, a.gated)
@@ -850,7 +856,7 @@ class BatchInvariantFp4Runner(MoERunner):
                 rows, H, I, E, chain2, in2, sm_count, family, top_k, n_active=n_act
             )
         )  # fmt: skip
-        memo[key] = (r1, r2)
+        keep_pick(memo, key, (r1, r2))
         return r1, r2
 
     def _records_per_gemm(self) -> int:
@@ -957,7 +963,9 @@ class BatchInvariantFp4Runner(MoERunner):
             pick = memo.get(key)
             if pick is None:
                 r1, r2 = self._ranked(key[1], H, gather_form)
-                pick = memo[key] = (_names.gather_form_rule(r1[0], gather_form), r2[0])
+                pick = keep_pick(
+                    memo, key, (_names.gather_form_rule(r1[0], gather_form), r2[0])
+                )
             c1, c2 = pick
         else:
             c1, c2 = _configs_from_tactic_fp4(tuple(tactic))
@@ -1006,8 +1014,10 @@ class BatchInvariantFp4Runner(MoERunner):
         # the two GEMMs' instruction classes: a function of the configuration, the part and the hidden size
         classes = memo.get(("classes", H))
         if classes is None:
-            classes = memo[("classes", H)] = w.classes(
-                self._part[1] if self._part is not None else None
+            classes = keep_pick(
+                memo,
+                ("classes", H),
+                w.classes(self._part[1] if self._part is not None else None),
             )
         in1, in2 = classes
         _names.fused_moe_fp4_run(

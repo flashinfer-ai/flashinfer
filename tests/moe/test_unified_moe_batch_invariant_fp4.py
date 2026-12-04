@@ -5978,3 +5978,26 @@ def test_the_placeholder_operands_are_looked_up_per_device_not_rebuilt(
     monkeypatch.setattr(runner_fp4, "_NO_SF", {})
     monkeypatch.setattr(runner_fp4, "_NO_PTS", {})
     assert torch.equal(bits(layer(pack, W)), ref) and len(builds) >= 2
+
+
+@all_pairs
+def test_the_memo_of_picks_is_bounded(pair):
+    """The fp4 runner's memo (the ranked lists per token count, hidden size and gather form) does not grow with the token
+    counts seen: it starts over at ``runner.PICKS_MAX`` entries, and a ranking taken again afterwards is the same."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = _runner(_QUANT[pair])
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    if pair.mixed:
+        r._in_fmt = "mxfp4w8a_k64"
+    H = 256
+    forms = (False,) if pair.mixed else (False, True)
+    seen = {}
+    for T in range(1, 1025):
+        for gf in forms:
+            seen[(T, gf)] = r._ranked(T, H, gf)
+        assert len(r._picks) <= R.PICKS_MAX
+    assert r._picks
+    for T in range(1, 1025, 97):
+        for gf in forms:
+            assert r._ranked(T, H, gf) == seen[(T, gf)]
