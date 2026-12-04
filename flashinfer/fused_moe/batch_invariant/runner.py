@@ -722,6 +722,12 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             p = keep_pick(memo, key, (r1[0], r2[0]), gen)
         return p
 
+    def _accept_tactic(self, tactic: tuple, c1: Any, c2: Any, w: Any) -> None:
+        """A given tactic's records against the class's record space at this shape, where the class's op refuses a record
+        outside it (a hand-made tactic: a host error instead of an assertion or a compile); memoised per tactic and
+        hidden size, so a replayed winner pays it once. The dispatcher's pick is never asked. The bf16 op takes its
+        records as given: nothing to ask."""
+
     def _cache_key_extras(self) -> tuple:
         return MoERunner._cache_key_extras(self) + (self.TACTIC_TAG,)
 
@@ -765,14 +771,18 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             tuple(inputs[n + 1 :]) or None
         )  # the plan's tensors, in the form the class packed them
         self._hidden = int(xs[0].shape[1])
+        given = None
         if tactic == -1 or tactic is None:
             c1, c2 = self._pick(int(xs[0].shape[0]))
         else:
-            c1, c2 = _configs_from_tactic(tuple(tactic))
+            given = tuple(tactic)
+            c1, c2 = _configs_from_tactic(given)
         # the pack's checked weights object (a plain list: rebuilt from the packed tensors)
         w = getattr(inputs, "weights", None)
         if w is None:
             w = self._weights_from_tensors(self._activation(), tensors)
+        if given is not None:
+            self._accept_tactic(given, c1, c2, w)
         x = xs[0] if na == 1 else tuple(xs)
         return self._launch(x, ids, wts, w, out, c1, c2, plan, inputs)
 

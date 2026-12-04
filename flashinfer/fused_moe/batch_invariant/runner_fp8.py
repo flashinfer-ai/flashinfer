@@ -25,19 +25,25 @@ import torch
 from ...batch_invariant.support import unsupported
 from ..api import QuantFormat
 from ...batch_invariant.support import LazyNames
-from .runner import MOE_BF16_ARCHS, BatchInvariantMoeRunnerBase
+from .runner import MOE_BF16_ARCHS, BatchInvariantMoeRunnerBase, keep_pick
 
 CLASS = "moe.e4m3"
 
 
 def _load_names() -> Dict[str, Any]:
     from .api import keep_weights, kept_weights
-    from .api_fp8 import MoEWeightsE4M3, _fused_moe_fp8_run, check_weights
+    from .api_fp8 import (
+        MoEWeightsE4M3,
+        _fused_moe_fp8_run,
+        check_records,
+        check_weights,
+    )
     from .blocks.epilogue import GEMM2_CHAIN
     from .schedule_fp8 import gemm1_chain
 
     return dict(
         MoEWeightsE4M3=MoEWeightsE4M3,
+        check_records=check_records,
         check_weights=check_weights,
         keep_weights=keep_weights,
         kept_weights=kept_weights,
@@ -112,6 +118,15 @@ class BatchInvariantFp8PerTensorRunner(BatchInvariantMoeRunnerBase):
             _names.keep_weights(view, ticket, CLASS, w)
 
         return w, pending
+
+    def _accept_tactic(self, tactic: tuple, c1: Any, c2: Any, w: Any) -> None:
+        memo = self._memo()
+        key = ("tactic", tactic, self._hidden)
+        if key not in memo:
+            _names.check_records(
+                c1, c2, w, self._hidden, w.intermediate_size, w.num_experts
+            )
+            keep_pick(memo, key, ())
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1q, w.w2q, w.s_w1, w.s_w2, w.s_x, w.s_inter, w.m_inter]
