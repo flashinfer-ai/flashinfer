@@ -929,11 +929,15 @@ def _load_w4a4_weight_tile(
     return weight, decoded_scale
 
 
-def _decode_e2m1_bytes(packed, tile_n: ConstInt, tile_k: ConstInt):
+def _unpack_e2m1_nibbles(packed):
     low = ct.expand_dims(packed & 0xF, axis=2)
     high = ct.expand_dims(packed >> 4, axis=2)
     selector = ct.reshape(ct.arange(2, dtype=ct.int32), (1, 1, 2))
-    codes = ct.where(selector == 0, low, high)
+    return ct.where(selector == 0, low, high)
+
+
+def _decode_e2m1_bytes(packed, tile_n: ConstInt, tile_k: ConstInt):
+    codes = _unpack_e2m1_nibbles(packed)
     magnitude_code = codes & 0x7
     magnitude = ct.astype(magnitude_code, ct.float32)
     magnitude = ct.where(
@@ -950,10 +954,7 @@ def _decode_e2m1_bytes(packed, tile_n: ConstInt, tile_k: ConstInt):
 
 
 def _decode_e2m1_bytes_to_bf16(packed, tile_n: ConstInt, tile_k: ConstInt):
-    low = ct.expand_dims(packed & 0xF, axis=2)
-    high = ct.expand_dims(packed >> 4, axis=2)
-    selector = ct.reshape(ct.arange(2, dtype=ct.int32), (1, 1, 2))
-    codes = ct.where(selector == 0, low, high)
+    codes = _unpack_e2m1_nibbles(packed)
     magnitude_code = ct.astype(codes & 0x7, ct.int32)
     # All E2M1 values are exact in BF16. Constructing their BF16 bits avoids
     # an FP32 select chain before the BF16 MMA input boundary.
@@ -966,6 +967,24 @@ def _decode_e2m1_bytes_to_bf16(packed, tile_n: ConstInt, tile_k: ConstInt):
     values = ct.bitcast(
         ct.astype(magnitude_bits, ct.uint16) | ct.astype(sign_bits, ct.uint16),
         ct.bfloat16,
+    )
+    return ct.reshape(values, (tile_n, tile_k))
+
+
+def _decode_e2m1_bytes_to_e4m3(packed, tile_n: ConstInt, tile_k: ConstInt):
+    codes = _unpack_e2m1_nibbles(packed)
+    magnitude_code = ct.astype(codes & 0x7, ct.int32)
+    # All 16 E2M1 values are exact in E4M3 (bias=7). Construct E4M3 bits
+    # directly so SM90 can run FP8 MMA without ct.float4_e2m1fn support.
+    magnitude_bits = ct.where(
+        magnitude_code == 0,
+        0,
+        0x2C + (magnitude_code << 2) + ct.where(magnitude_code > 1, 0x04, 0),
+    )
+    sign_bits = ct.astype(codes & 0x8, ct.int32) << 4
+    values = ct.bitcast(
+        ct.astype(magnitude_bits, ct.uint8) | ct.astype(sign_bits, ct.uint8),
+        ct.float8_e4m3fn,
     )
     return ct.reshape(values, (tile_n, tile_k))
 
