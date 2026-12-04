@@ -266,3 +266,20 @@ def block_table_mismatch_error(class_name: str, count: int):
         f"block_tables that differ from kv_indices at {count} page entries",
         _BLOCK_TABLE,
     )
+
+
+def scale_value(x, name: str, class_name: str) -> float:
+    """A per-tensor scale a class takes as an operand (the ``k_scale`` / ``v_scale`` of a per-tensor low-bit KV class): ``None``
+    (1.0), or the host number of ``resolve_scale`` -- so a one-element device tensor is read back once per tensor version, not
+    at every ``run()``, and its value is on the host when the class folds it into its constants. A form that is not a scale
+    raises the class's typed error, quoting the forms an operand takes (not the unit-scale rule)."""
+    if x is None:
+        return 1.0
+    return float(
+        resolve_scale(
+            class_name,
+            name,
+            x,
+            f"{name} as the class's per-tensor scale: {_SCALE_FORMS}",
+        )
+    )
