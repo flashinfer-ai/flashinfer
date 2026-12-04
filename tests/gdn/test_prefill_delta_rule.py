@@ -132,8 +132,22 @@ def _run_sm100_stateful_prefill(seq_lens: list[int]) -> None:
 
 @pytest.mark.parametrize(
     "seq_lens",
-    [[1984] * 5, [1024] * 7],
-    ids=["misaligned-five-rows", "aligned-seven-rows"],
+    [
+        [1984] * 4,
+        [1024] * 7,
+        [1984] * 5,
+        [1984, 1984, 1984, 1984, 254],
+        [415] * 9 + [416] * 6,
+        [5994, 643, 642, 642, 642],
+    ],
+    ids=[
+        "misaligned-four-rows",
+        "aligned-seven-rows",
+        "misaligned-five-rows",
+        "short-tail",
+        "near-uniform",
+        "long-first-row",
+    ],
 )
 def test_sm100_stateful_prefill_completes(seq_lens: list[int]):
     """A stateful batch with partial tiles used to wedge the SM100 kernel (#3565)."""
