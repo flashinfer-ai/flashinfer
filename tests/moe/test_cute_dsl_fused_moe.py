@@ -1270,6 +1270,210 @@ class TestKernelInputValidation:
                 **kwargs, c_dtype="bfloat16"
             )
 
+    def test_swap_ab_and_finalize_reject_misaligned_and_invalid_routes(self):
+        if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+            pytest.skip("Swap-AB requires Blackwell SM100 or SM103")
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import moe_unpermute
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab import (
+            launch_finalize_gemm,
+            launch_gather_gemm,
+        )
+
+        device = "cuda"
+        num_tokens, k, n, tile_size = 8, 128, 256, 128
+        a = torch.full((num_tokens, k // 2), 0x22, dtype=torch.uint8, device=device)
+        a_scale = torch.full(
+            (num_tokens, k // 16), 0x38, dtype=torch.uint8, device=device
+        )
+        b = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device=device)
+        b_scale = torch.full(
+            (32, 4, n // 128, 4, k // 64, 1), 0x38, dtype=torch.uint8, device=device
+        )
+        alpha = torch.full((1,), 1.0 / k, dtype=torch.float32, device=device)
+        mapping = torch.full((tile_size,), -1, dtype=torch.int32, device=device)
+        mapping[:num_tokens] = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        expert_idx = torch.zeros(1, dtype=torch.int32, device=device)
+        mn_limit = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
+        num_tiles = torch.tensor([1], dtype=torch.int32, device=device)
+
+        gather_kw = dict(
+            a=a,
+            b=b,
+            a_scale=a_scale,
+            b_scale=b_scale,
+            alpha=alpha,
+            tile_idx_to_expert_idx=expert_idx,
+            tile_idx_to_mn_limit=mn_limit,
+            token_id_mapping=mapping,
+            num_non_exiting_tiles=num_tiles,
+            topk=1,
+            c_dtype="bfloat16",
+            mma_tiler_mn=(128, tile_size),
+            cluster_shape_mn=(1, 1),
+            enable_pdl=False,
+        )
+        # Warm the cache first so subsequent bad-input checks exercise the cache-hit path.
+        out_g, _ = launch_gather_gemm(**gather_kw)
+
+        b_off = torch.empty(b.numel() + 1, dtype=torch.uint8, device=device)[1:].view(
+            b.shape
+        )
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            launch_gather_gemm(**{**gather_kw, "b": b_off})
+
+        out_off = torch.empty(
+            out_g.numel() + 1, dtype=torch.bfloat16, device=device
+        )[1:].view(out_g.shape)
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            launch_gather_gemm(**{**gather_kw, "out": out_off})
+
+        b_scale_off = torch.empty(
+            b_scale.numel() + 1, dtype=torch.uint8, device=device
+        )[1:].view(b_scale.shape)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            launch_gather_gemm(**{**gather_kw, "b_scale": b_scale_off})
+
+        # Warm launch_finalize_gemm cache, then validate alignment and routes on cache hit.
+        a2 = torch.full((tile_size, k // 2), 0x22, dtype=torch.uint8, device=device)
+        a2_scale = torch.full(
+            (32, 4, tile_size // 128, 4, k // 64, 1),
+            0x38,
+            dtype=torch.uint8,
+            device=device,
+        )
+        scales = torch.ones((num_tokens, 1), dtype=torch.float32, device=device)
+        fin_kw = dict(
+            a=a2,
+            b=b,
+            a_scale=a2_scale,
+            b_scale=b_scale,
+            alpha=alpha,
+            tile_idx_to_expert_idx=expert_idx,
+            num_non_exiting_tiles=num_tiles,
+            tile_idx_to_mn_limit=mn_limit,
+            permuted_idx_to_expanded_idx=mapping,
+            token_final_scales=scales,
+            a_dtype="float4_e2m1fn",
+            b_dtype="float4_e2m1fn",
+            mma_tiler_mn=(128, tile_size),
+            cluster_shape_mn=(1, 1),
+            enable_pdl=False,
+            use_fused_finalize=False,
+        )
+        out_f = launch_finalize_gemm(**fin_kw)
+
+        out_f_off = torch.empty(
+            out_f.numel() + 1, dtype=torch.bfloat16, device=device
+        )[1:].view(out_f.shape)
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            launch_finalize_gemm(**{**fin_kw, "out": out_f_off})
+
+        bad_mapping = torch.zeros(tile_size + 1, dtype=torch.int32, device=device)
+        with pytest.raises(ValueError, match="Unsupported split block-scaled GEMM"):
+            launch_finalize_gemm(
+                **{**fin_kw, "permuted_idx_to_expanded_idx": bad_mapping}
+            )
+
+        # Standalone deterministic finalize alignment checks.
+        fin_map = torch.arange(num_tokens, dtype=torch.int32, device=device).view(
+            num_tokens, 1
+        )
+        fin_out = torch.empty((num_tokens, n), dtype=torch.bfloat16, device=device)
+        moe_unpermute(out_f, fin_out, fin_map, scales, num_tokens, 1)
+
+        fin_out_off = torch.empty(
+            fin_out.numel() + 1, dtype=torch.bfloat16, device=device
+        )[1:].view(fin_out.shape)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            moe_unpermute(out_f, fin_out_off, fin_map, scales, num_tokens, 1)
+
+    def test_swap_ab_and_finalize_non_default_stream(self):
+        if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+            pytest.skip("Swap-AB requires Blackwell SM100 or SM103")
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import moe_unpermute
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab import (
+            launch_finalize_gemm,
+            launch_gather_gemm,
+        )
+
+        device = "cuda"
+        num_tokens, k, n, tile_size = 16, 128, 256, 128
+        a = torch.full((num_tokens, k // 2), 0x22, dtype=torch.uint8, device=device)
+        a_scale = torch.full(
+            (num_tokens, k // 16), 0x38, dtype=torch.uint8, device=device
+        )
+        b = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device=device)
+        b_scale = torch.full(
+            (32, 4, n // 128, 4, k // 64, 1), 0x38, dtype=torch.uint8, device=device
+        )
+        alpha = torch.full((1,), 1.0 / k, dtype=torch.float32, device=device)
+        mapping = torch.full((tile_size,), -1, dtype=torch.int32, device=device)
+        mapping[:num_tokens] = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        expert_idx = torch.zeros(1, dtype=torch.int32, device=device)
+        mn_limit = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
+        num_tiles = torch.tensor([1], dtype=torch.int32, device=device)
+        a2 = torch.full((tile_size, k // 2), 0x22, dtype=torch.uint8, device=device)
+        a2_scale = torch.full(
+            (32, 4, tile_size // 128, 4, k // 64, 1),
+            0x38,
+            dtype=torch.uint8,
+            device=device,
+        )
+        scales = torch.full((num_tokens, 1), 0.75, dtype=torch.float32, device=device)
+        fin_map = torch.arange(num_tokens, dtype=torch.int32, device=device).view(
+            num_tokens, 1
+        )
+
+        def run_all():
+            out_g, _ = launch_gather_gemm(
+                a=a,
+                b=b,
+                a_scale=a_scale,
+                b_scale=b_scale,
+                alpha=alpha,
+                tile_idx_to_expert_idx=expert_idx,
+                tile_idx_to_mn_limit=mn_limit,
+                token_id_mapping=mapping,
+                num_non_exiting_tiles=num_tiles,
+                topk=1,
+                c_dtype="bfloat16",
+                mma_tiler_mn=(128, tile_size),
+                cluster_shape_mn=(1, 1),
+                enable_pdl=False,
+            )
+            out_f = launch_finalize_gemm(
+                a=a2,
+                b=b,
+                a_scale=a2_scale,
+                b_scale=b_scale,
+                alpha=alpha,
+                tile_idx_to_expert_idx=expert_idx,
+                num_non_exiting_tiles=num_tiles,
+                tile_idx_to_mn_limit=mn_limit,
+                permuted_idx_to_expanded_idx=mapping,
+                token_final_scales=scales,
+                a_dtype="float4_e2m1fn",
+                b_dtype="float4_e2m1fn",
+                mma_tiler_mn=(128, tile_size),
+                cluster_shape_mn=(1, 1),
+                enable_pdl=False,
+                use_fused_finalize=False,
+            )
+            fin_out = torch.empty((num_tokens, n), dtype=torch.bfloat16, device=device)
+            moe_unpermute(out_f, fin_out, fin_map, scales, num_tokens, 1)
+            return out_g, fin_out
+
+        ref_g, ref_fin = run_all()
+        torch.cuda.synchronize()
+
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            s_g, s_fin = run_all()
+        stream.synchronize()
+
+        assert torch.equal(s_g[:num_tokens], ref_g[:num_tokens])
+        assert torch.equal(s_fin, ref_fin)
+
 
 # =============================================================================
 # Test Class: Tactic-enumeration structural invariants (no GPU required)
