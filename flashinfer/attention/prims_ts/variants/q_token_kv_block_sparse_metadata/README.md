@@ -77,7 +77,7 @@ FP8 MMA on K/V rounded to E4M3. A transform task converts NVFP4 into TMEM
 for G > 8 or more than 32 rows per KV head, and for FP8 Q with G >= 5 or more
 than 16 rows. For BF16 Q with D256 NVFP4 K/V (`kv_block_size = 4`,
 `page_size % 4 == 0`, compact HND or NHD), [`decode/launch.py`](../decode/launch.py)
-dispatches directly to the dedicated 16-warp `tcgen05` and zero-TMEM G1 kernels
+dispatches directly to the dedicated 16-warp `tcgen05` kernel
 in [`prims/`](prims/README.md) with in-kernel Cluster-DSMEM split-KV reduction.
 
 ## Lifecycle and ownership
@@ -180,7 +180,7 @@ flowchart TD
 | [`prims_ts_q_token_kv_block_sparse_metadata.cu`](../../../../../csrc/prims_ts_q_token_kv_block_sparse_metadata.cu) | TVM-FFI host entry points that check geometry and call the launchers |
 | [`q_token_kv_block_sparse_metadata.cuh`](../../../../../include/flashinfer/attention/prims_ts/q_token_kv_block_sparse_metadata.cuh) | Metadata kernels, their launchers and the PDL release |
 | [`direct_sparse_metadata.py`](../decode/kernel/device/direct_sparse_metadata.py) | G1 metadata resolved inside attention |
-| [`prims/`](prims/README.md) | Direct CuTe-DSL + primitives NVFP4 attention kernels (`config.py`, `ptx_intrinsics.py`, `kv_loader.py`, `kv_transform.py`, `split_kv_reduce.py`, `nvfp4_tcgen05_kernel.py`, `nvfp4_small_kv_g1_kernels.py`, `launch.py`) |
+| [`prims/`](prims/README.md) | Direct CuTe-DSL + primitives NVFP4 attention kernels (`config.py`, `ptx_intrinsics.py`, `kv_loader.py`, `kv_transform.py`, `split_kv_reduce.py`, `nvfp4_tcgen05_kernel.py`, `launch.py`) |
 
 ## Tests
 

@@ -543,21 +543,7 @@ def suggest_sparse_group(
         items = routes * num_kv_heads * active_splits
         waves = max(1.0, items / multi_processor_count)
         tile_q = 128 if launch.tile_size_q > 64 else 64
-        item_cost = (
-            2.5
-            if (group == 1 and kv_tokens > 0 and kv_tokens <= 8)
-            else 4.5
-            if (group == 1 and kv_tokens > 0 and kv_tokens <= 64 and waves <= 4.0)
-            else 4.5
-            if (
-                group == 1
-                and kv_tokens > 0
-                and kv_tokens <= 2 * TILE_SIZE_KV
-                and waves <= 1.8
-            )
-            else costs.item_us[tile_q]
-        )
-        cost = waves * (tiles_per_item * costs.tile_us[tile_q] + item_cost)
+        cost = waves * (tiles_per_item * costs.tile_us[tile_q] + costs.item_us[tile_q])
         if group > 1:
             cost += costs.metadata_us[
                 4 if group <= 4 else 8 if group <= 8 else 16 if group <= 16 else 32

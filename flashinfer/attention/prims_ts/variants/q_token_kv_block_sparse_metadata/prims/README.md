@@ -38,9 +38,6 @@ four warp groups with zero local spills:
 
 ### Execution modes
 
-- **Zero-TMEM direct `G = 1` (`nvfp4_small_kv_g1_kernels.py`):** bypasses TMEM/TMA
-  prologue for short contexts (`kv_len <= 8` SIMT `fma.rn.bf16x2` fast kernel;
-  `kv_len <= 64` single-pass overlapped `mma.sync.m16n8k16` mma.sync kernel).
 - **Cooperative Cluster-DSMEM split-KV (`split_kv_reduce.py`):** post-mainloop,
   all 16 warps cooperatively reduce partials in dead `sXF` SMEM across
   dynamic `cluster=(runtime_splits, 1, 1)` (`S = 2..8, 16`) from one compiled cubin
@@ -63,5 +60,4 @@ four warp groups with zero local spills:
 | [`kv_transform.py`](kv_transform.py) | NVFP4 -> BF16 SW128 transform helpers (`rows` and `sep`) |
 | [`split_kv_reduce.py`](split_kv_reduce.py) | 16-warp Cooperative Cluster-DSMEM and fused L2 split-KV reducers |
 | [`nvfp4_tcgen05_kernel.py`](nvfp4_tcgen05_kernel.py) | Main 16-warp `tcgen05` `@cute.kernel` (`q_token_kv_block_nvfp4_tcgen05_kernel`) |
-| [`nvfp4_small_kv_g1_kernels.py`](nvfp4_small_kv_g1_kernels.py) | Zero-TMEM direct `G = 1` SIMT (`q_token_kv_block_nvfp4_simt_g1_kernel`) and `mma.sync` (`q_token_kv_block_nvfp4_mma_sync_g1_kernel`) kernels |
 | [`launch.py`](launch.py) | TMA descriptor construction and runtime dispatch |
