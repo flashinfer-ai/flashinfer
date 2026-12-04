@@ -19,7 +19,10 @@ import cutlass
 from cutlass import Int32
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.task import Task
-from ......device.task import task_context_kwargs
+from ......device.task import (
+    TaskCacheStageInfoMixin,
+    task_context_kwargs,
+)
 from ...device.constants import (
     WARPGROUP_WARPS,
     WARP_LANES,
@@ -36,8 +39,14 @@ from ...device.tile import (
 )
 
 
-class MlaDecodeTask(Task):
+class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
     """MLA decode task with cached thread state and Q-aware KV domain logic."""
+
+    # HEAD/TAIL work reads the K loop state from ``StageInfo``.
+    restore_loop_state_outside_loop = True
+    # ``resolve_domain`` caches the KV length that ``make_task_cache`` reports,
+    # including for the short merged tasks whose loop bounds are static.
+    resolve_domain_every_tile = True
 
     def __init__(self, **kwargs):
         """Initialize MLA-specific task parameters and cached thread indices."""
@@ -69,11 +78,15 @@ class MlaDecodeTask(Task):
 
     def get_domain(self, tile_coord):
         """Return the runtime loop domain for the current 1CTA work tile."""
+        return self.resolve_domain(tile_coord, self.domain)
+
+    def resolve_domain(self, tile_coord, static_domain):
+        """Resolve one tile's loop domain, falling back to the schedule's ``static_domain``."""
         if self.cfg is None:
-            return self.domain
+            return static_domain
         if cutlass.const_expr(self.seqlens_kv is None and self.cfg.seq_len_kv is None):
             # Padding and scheduler tasks have no K/V metadata or mainloop.
-            return self.domain
+            return static_domain
 
         # Persistent 1CTA coordinates combine batch and head tile in z;
         # non-persistent grids keep z as batch. cache_seqs remains batch-owned.

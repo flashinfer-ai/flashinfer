@@ -99,6 +99,7 @@ def test_aot_registers_the_specialized_moe_kernels(monkeypatch, capabilities, ad
             result = [spec] if name.endswith("_modules") else spec
             monkeypatch.setattr(aot, name, Mock(return_value=result))
     monkeypatch.setattr(aot, "gen_attention", lambda *args: ())
+    monkeypatch.setattr(aot, "_gen_cake_tinygemm2_aot_specs", lambda *args: ())
     specialized = aot.gen_specialized_moe_aot_modules
     specialized.return_value = [SimpleNamespace(name="specialized_moe_kernel")]
 

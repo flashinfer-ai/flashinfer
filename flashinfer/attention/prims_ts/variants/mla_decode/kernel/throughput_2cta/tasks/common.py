@@ -17,28 +17,44 @@
 import cutlass.cute as cute
 import cutlass
 from collections.abc import Callable
+from contextlib import contextmanager
 from cutlass.experimental.task_scheduling.memory import ResourceContext
 from cutlass.experimental.task_scheduling.resources import StageInfo
 from cutlass.experimental.task_scheduling.schedule_builder import work_tile_loop
 from cutlass.experimental.task_scheduling.task import Task
-from ......device.task import task_context_kwargs
+from dataclasses import replace
+from ......device.task import (
+    TS_TREE_WALKING_TASK,
+    TaskCacheStageInfoMixin,
+    task_context_kwargs,
+)
 from ...device.schedule import work_queue_tail
 from ..work_queue import MlaWorkQueue
 
 
-class MlaClcTask(Task):
+class MlaClcTask(TaskCacheStageInfoMixin, Task):
     """Stock Task persistent loop with an MLA-specific dynamic K domain."""
+
+    # HEAD/TAIL work reads ``loop_offset`` / ``loop_end`` for the tile's K range.
+    restore_loop_state_outside_loop = True
 
     @cute.jit
     def get_domain(self, tile_coord):
         """Recompute the loop bound required by the stock Task public API."""
 
-        assert isinstance(self.work_queue, MlaWorkQueue)
-        return self.work_queue.k_tile_count_for_tile(tile_coord)
+        work_queue = (
+            self._find_work_tile_loop().work_queue
+            if TS_TREE_WALKING_TASK
+            else self.work_queue
+        )
+        assert isinstance(work_queue, MlaWorkQueue)
+        return work_queue.k_tile_count_for_tile(tile_coord)
 
 
-class MlaTask(Task):
+class MlaTask(TaskCacheStageInfoMixin, Task):
     """Task subclass that recomputes MLA k-domain per persistent work tile."""
+
+    restore_loop_state_outside_loop = True
 
     @cute.jit
     def _run_task_body_persistent(
@@ -145,81 +161,136 @@ class MlaTask(Task):
 class MlaInterleavedTask(MlaTask):
     """Persistent task that carries its interleave lane across work tiles."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        """Create staged parity and index-remapping state for this task."""
+    if TS_TREE_WALKING_TASK:
 
-        super().__init__(*args, **kwargs)
-        self.cumulative_k_parity = cutlass.Int32(0)
-        self.mapped_domain_start = cutlass.Int32(self.domain_start)
-        self.actual_domain = cutlass.Int32(0)
-        self.fixed_loop_end = cutlass.Int32(self.domain_start)
+        def __init__(self, *args, **kwargs) -> None:
+            """Create staged parity and index-remapping state for this task."""
 
-    @cute.jit
-    def _create_stage_info(
-        self,
-        resource,
-        idx,
-        work_tile=None,
-        is_producer=None,
-        resolved_domain=None,
-        label=None,
-        schedule_stage=None,
-        routing_slot=None,
-        context: ResourceContext | None = None,
-    ) -> StageInfo:
-        """Return base pipeline state with the work tile's actual K offset."""
+            super().__init__(*args, **kwargs)
+            # The lane is the schedule's fixed ``domain_loop`` start.
+            self.lane = int(self.first_domain_loop().start)
+            self.cumulative_k_parity = cutlass.Int32(0)
+            self.mapped_domain_start = cutlass.Int32(self.lane)
+            self.actual_domain = cutlass.Int32(0)
+            self.fixed_loop_end = cutlass.Int32(self.lane)
 
-        base_info = Task._create_stage_info(
+        @cute.jit
+        def get_domain(self, tile_coord):
+            """Map this tile's K range onto the fixed lane and return its loop end.
+
+            The loop runs ``range(lane, fixed_loop_end, 2)``; the mapped start,
+            actual domain, and loop end are kept for ``_create_stage_info``.
+            """
+
+            work_queue = self._find_work_tile_loop().work_queue
+            fixed_lane = cutlass.Int32(self.lane)
+            self.actual_domain = work_queue.k_tile_count_for_tile(tile_coord)
+            self.mapped_domain_start = (
+                fixed_lane + self.cumulative_k_parity
+            ) % cutlass.Int32(2)
+            lane_iterations = (
+                self.actual_domain - self.mapped_domain_start + cutlass.Int32(1)
+            ) // cutlass.Int32(2)
+            self.fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
+            return self.fixed_loop_end
+
+        @cute.jit
+        def end_work_tile(self, skip, work_tile) -> None:
+            """Carry the lane's parity into the next tile (zero for skipped tiles)."""
+
+            self.cumulative_k_parity = (
+                self.cumulative_k_parity + work_tile.k_tile_count
+            ) % cutlass.Int32(2)
+
+        def _create_stage_info(self, step, ctx) -> StageInfo:
+            """Return base pipeline state with the work tile's actual K offset."""
+
+            base_info = super()._create_stage_info(step, ctx)
+            return replace(
+                base_info,
+                loop_offset=self.mapped_domain_start
+                + (cutlass.Int32(base_info.loop_offset) - cutlass.Int32(self.lane)),
+                loop_start=self.mapped_domain_start,
+                loop_end=self.actual_domain,
+            )
+
+    else:
+
+        def __init__(self, *args, **kwargs) -> None:
+            """Create staged parity and index-remapping state for this task."""
+
+            super().__init__(*args, **kwargs)
+            self.cumulative_k_parity = cutlass.Int32(0)
+            self.mapped_domain_start = cutlass.Int32(self.domain_start)
+            self.actual_domain = cutlass.Int32(0)
+            self.fixed_loop_end = cutlass.Int32(self.domain_start)
+
+        @cute.jit
+        def _create_stage_info(
             self,
             resource,
             idx,
+            work_tile=None,
+            is_producer=None,
+            resolved_domain=None,
+            label=None,
+            schedule_stage=None,
+            routing_slot=None,
+            context: ResourceContext | None = None,
+        ) -> StageInfo:
+            """Return base pipeline state with the work tile's actual K offset."""
+
+            base_info = Task._create_stage_info(
+                self,
+                resource,
+                idx,
+                work_tile,
+                is_producer,
+                resolved_domain,
+                label,
+                schedule_stage,
+                routing_slot,
+                **task_context_kwargs(context),
+            )
+            actual_loop_offset = self.mapped_domain_start + (
+                cutlass.Int32(base_info.loop_offset) - cutlass.Int32(self.domain_start)
+            )
+            return StageInfo(
+                loop_offset=actual_loop_offset,
+                loop_start=self.mapped_domain_start,
+                loop_end=self.actual_domain,
+                loop_step=base_info.loop_step,
+                stage_idx=base_info.stage_idx,
+                label=base_info.label,
+                barrier=base_info.barrier,
+                work_tile=base_info.work_tile,
+                num_active_stages=base_info.num_active_stages,
+                context=base_info.context,
+                task_cache=base_info.task_cache,
+            )
+
+        @cute.jit
+        def run_one_mla_work_tile(
+            self,
             work_tile,
-            is_producer,
-            resolved_domain,
-            label,
-            schedule_stage,
-            routing_slot,
-            **task_context_kwargs(context),
-        )
-        actual_loop_offset = self.mapped_domain_start + (
-            cutlass.Int32(base_info.loop_offset) - cutlass.Int32(self.domain_start)
-        )
-        return StageInfo(
-            loop_offset=actual_loop_offset,
-            loop_start=self.mapped_domain_start,
-            loop_end=self.actual_domain,
-            loop_step=base_info.loop_step,
-            stage_idx=base_info.stage_idx,
-            label=base_info.label,
-            barrier=base_info.barrier,
-            work_tile=base_info.work_tile,
-            num_active_stages=base_info.num_active_stages,
-            context=base_info.context,
-            task_cache=base_info.task_cache,
-        )
+            context: ResourceContext | None = None,
+        ) -> None:
+            """Run one tile by mapping its local offsets onto this fixed lane."""
 
-    @cute.jit
-    def run_one_mla_work_tile(
-        self,
-        work_tile,
-        context: ResourceContext | None = None,
-    ) -> None:
-        """Run one tile by mapping its local offsets onto this fixed lane."""
-
-        fixed_lane = cutlass.Int32(self.domain_start)
-        self.actual_domain = work_tile.k_tile_count
-        self.mapped_domain_start = (
-            fixed_lane + self.cumulative_k_parity
-        ) % cutlass.Int32(2)
-        lane_iterations = (
-            self.actual_domain - self.mapped_domain_start + cutlass.Int32(1)
-        ) // cutlass.Int32(2)
-        self.fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
-        self.domain = self.fixed_loop_end
-        self._run_task_body_impl(work_tile, **task_context_kwargs(context))
-        self.cumulative_k_parity = (
-            self.cumulative_k_parity + self.actual_domain
-        ) % cutlass.Int32(2)
+            fixed_lane = cutlass.Int32(self.domain_start)
+            self.actual_domain = work_tile.k_tile_count
+            self.mapped_domain_start = (
+                fixed_lane + self.cumulative_k_parity
+            ) % cutlass.Int32(2)
+            lane_iterations = (
+                self.actual_domain - self.mapped_domain_start + cutlass.Int32(1)
+            ) // cutlass.Int32(2)
+            self.fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
+            self.domain = self.fixed_loop_end
+            self._run_task_body_impl(work_tile, **task_context_kwargs(context))
+            self.cumulative_k_parity = (
+                self.cumulative_k_parity + self.actual_domain
+            ) % cutlass.Int32(2)
 
 
 def capture_clc_work_tile_body(
@@ -246,7 +317,9 @@ def capture_clc_work_tile_body(
         else:
             body(prelude_state)
 
-    if work_queue is not None and use_clc_dynamic:
+    # Tree-walking tasks run every launch shape, static or CLC, through the
+    # queue-driven work-tile loop; older tasks looped static launches themselves.
+    if work_queue is not None and (use_clc_dynamic or TS_TREE_WALKING_TASK):
         with work_tile_loop(
             work_queue,
             skip_if=MlaWorkQueue.skip_work_tile_if,
@@ -277,3 +350,23 @@ def fixed_lane_work_tile_bounds(fixed_lane, cumulative_k_parity, actual_domain):
     lane_iterations = (actual_domain - mapped_start + 1) // 2
     fixed_loop_end = fixed_lane + lane_iterations * 2
     return mapped_start, fixed_loop_end
+
+
+@contextmanager
+def work_tile_region(work_queue):
+    """Run one task body per work tile, then the work queue's per-tile tail.
+
+    Tree-walking tasks drive every launch shape, static or CLC, through the
+    queue-driven work-tile loop, with zero-K tiles skippable. Older tasks looped
+    static launches themselves, so the body runs bare and only the tail follows.
+    """
+    if work_queue is not None and TS_TREE_WALKING_TASK:
+        with work_tile_loop(
+            work_queue, skip_if=MlaWorkQueue.skip_work_tile_if
+        ) as work_tiles:
+            with work_tiles.skippable():
+                yield
+            work_queue_tail(work_queue, advance_label="advance_tile")
+    else:
+        yield
+        work_queue_tail(work_queue, advance_label="advance_tile")
