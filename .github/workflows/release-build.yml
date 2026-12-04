@@ -2,7 +2,7 @@ name: Release Build
 
 # Keep this workflow pinned to main in the runner-group workflow allowlist.
 
-# Shared build pipeline of release.yml and nightly-release.yml: the
+# Shared build pipeline of release.yml and nightly-release-dispatch.yml: the
 # flashinfer-python sdist/wheel, the flashinfer-cubin wheel, the JIT-cache
 # provider and shim wheels, and the provider-set validation. It uploads
 # artifacts to the calling run (flashinfer-python-dist, flashinfer-cubin-wheel,

@@ -528,3 +528,92 @@ def test_multi_expert_finalize_leaves_rows_without_local_expert_unwritten():
     assert torch.equal(zeroed[num_local == 0], torch.zeros_like(zeroed[num_local == 0]))
     assert torch.isnan(kept[num_local <= 1]).all()
     assert torch.equal(kept[multi], zeroed[multi])
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize(
+    "use_second_input",
+    [
+        # Large batches go to finalizeKernelWarpPerToken with one input and to
+        # finalizeKernelVecLoad with two.
+        pytest.param(False, id="vs-warp-per-token"),
+        pytest.param(True, id="vs-vec-load"),
+    ],
+)
+@pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32, None])
+@pytest.mark.parametrize(
+    ("hidden_size", "hidden_size_padded"),
+    [
+        pytest.param(2048, 2048, id="h2048"),
+        pytest.param(4096, 4096, id="h4096"),
+        pytest.param(7168, 7168, id="h7168"),
+        pytest.param(2688, 2816, id="h2688-padded-2816"),
+    ],
+)
+@pytest.mark.parametrize("top_k", [2, 4, 5, 6, 8])
+def test_finalize_is_batch_size_invariant(
+    top_k, hidden_size, hidden_size_padded, weights_dtype, use_second_input, enable_pdl
+):
+    """A token's finalize output must not depend on the batch size
+    (flashinfer-ai/flashinfer#8831). Decode-sized batches take the small-batch
+    kernel and large ones the warp-per-token or vectorized kernel; all of them
+    must sum the top-k outputs in the same order, so each token's row is
+    bit-identical in both."""
+    _require_finalize_runtime()
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    big_tokens = 2048
+    total = big_tokens * top_k
+    # Full-precision random values, so the summation order shows up in the
+    # rounding.
+    gemm2_output = torch.randn(
+        (total, hidden_size_padded), device=device, dtype=torch.bfloat16
+    )
+    second = torch.randn_like(gemm2_output) if use_second_input else None
+    expanded = torch.randperm(total, device=device).to(torch.int32)
+    expanded = expanded.reshape(big_tokens, top_k)
+    # Some slots on other ranks, and every 7th token with no local expert.
+    # Token 0 keeps every slot, so the 1-token batch sums all top_k terms.
+    other_rank = torch.rand(expanded.shape, device=device) < 0.2
+    other_rank[0] = False
+    expanded[other_rank] = -1
+    expanded[3::7] = -1
+    expert_weights = (
+        torch.rand((big_tokens, top_k), device=device).to(weights_dtype)
+        if weights_dtype is not None
+        else None
+    )
+    total_num_padded_tokens = torch.tensor([total], device=device, dtype=torch.int32)
+
+    def finalize(num_tokens):
+        output = torch.full((num_tokens, hidden_size), float("nan"), device=device).to(
+            torch.bfloat16
+        )
+        _finalize_module().trtllm_moe_run_finalize(
+            gemm2_output,
+            output,
+            expert_weights[:num_tokens] if expert_weights is not None else None,
+            expanded[:num_tokens].reshape(-1).contiguous(),
+            total_num_padded_tokens,
+            num_tokens,
+            1,
+            top_k,
+            hidden_size,
+            enable_pdl,
+            False,
+            second,
+            True,
+        )
+        return output
+
+    reference = finalize(big_tokens)
+    for num_tokens in (1, 3, 8, 16, 32):
+        small = finalize(num_tokens)
+        # Token 0 has local experts, so its row must be a real sum.
+        assert small[0].abs().amax() > 0, "token 0 wrote a zero row"
+        assert torch.equal(
+            small.view(torch.int16), reference[:num_tokens].view(torch.int16)
+        ), (
+            f"num_tokens={num_tokens} differs from the same tokens in a batch of {big_tokens}"
+        )

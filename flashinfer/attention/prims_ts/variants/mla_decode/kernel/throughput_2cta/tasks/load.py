@@ -16,7 +16,7 @@
 
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
 from cutlass.experimental.task_scheduling.task import Task
-from ...device.schedule import captured_loop_bounds, staged_kv_tma_load, work_queue_tail
+from ...device.schedule import captured_loop_bounds, staged_kv_tma_load
 from ..resources import (
     PageOffsetWindowResource,
     SmemKResource,
@@ -24,7 +24,7 @@ from ..resources import (
     SmemQResource,
     SmemVResource,
 )
-from .common import MlaTask, capture_clc_work_tile_body
+from .common import MlaTask, capture_clc_work_tile_body, work_tile_region
 from ..work_queue import MlaWorkQueue
 
 
@@ -43,25 +43,25 @@ def create_load_combined_task(
     @schedule
     def combined_schedule(smem_q, smem_k, smem_v, page_offsets, work_queue=None):
         """Acquire paired K/V stages, convert once, and publish V after peer DSMEM completion."""
-        smem_q.init_load_state()
-        smem_k.init_load_state()
-        smem_v.init_load_state()
-        smem_k.bind_sparse_request()
-        smem_q.acquire()
-        smem_q.tma_load()
-        smem_q.commit()
-        with domain_loop(loop_start, loop_end, loop_step):
-            page_offsets.wait()
-            page_stage = page_offsets.sparse_stage()
-            smem_k.acquire()
-            smem_v.acquire()
-            smem_v.combined_stage()
-            smem_k.tma_load_shared(page_offset_stage=page_stage)
-            smem_k.commit()
-            smem_v.tma_load_shared(page_offset_stage=page_stage)
-            smem_v.commit()
-            page_offsets.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            smem_q.init_load_state()
+            smem_k.init_load_state()
+            smem_v.init_load_state()
+            smem_k.bind_sparse_request()
+            smem_q.acquire()
+            smem_q.tma_load()
+            smem_q.commit()
+            with domain_loop(loop_start, loop_end, loop_step):
+                page_offsets.wait()
+                page_stage = page_offsets.sparse_stage()
+                smem_k.acquire()
+                smem_v.acquire()
+                smem_v.combined_stage()
+                smem_k.tma_load_shared(page_offset_stage=page_stage)
+                smem_k.commit()
+                smem_v.tma_load_shared(page_offset_stage=page_stage)
+                smem_v.commit()
+                page_offsets.release()
 
     captured = combined_schedule(smem_q, smem_k, smem_v, page_offsets, work_queue)
     return task_class(
@@ -99,38 +99,40 @@ def create_load_k_task(
         smem_q, smem_k, page_offsets=None, page_window=None, work_queue=None
     ):
         """Load Q once and then publish one K stage per loop tile."""
-        smem_q.init_load_state()
-        smem_k.init_load_state()
-        if page_offsets is None:
-            k_pages, window_page, next_window_page = page_window.init_dense_k_window()
-        smem_q.acquire()
-        smem_q.tma_load()
-        smem_q.commit()
-
-        with domain_loop(loop_start, loop_end, loop_step):
-            if page_offsets is not None:
-                page_offsets.wait()
-                page_stage = page_offsets.sparse_stage()
-                smem_k.acquire()
-                smem_k.tma_load_shared(page_offset_stage=page_stage)
-                smem_k.commit()
-                # The last quad has been copied into TMA operands. Only now
-                # may the metadata producer overwrite this shared ring slot.
-                page_offsets.release()
-            else:
-                # Read the page IDs before waiting for the free slot so the
-                # window refresh overlaps the wait instead of following it.
+        with work_tile_region(work_queue):
+            smem_q.init_load_state()
+            smem_k.init_load_state()
+            if page_offsets is None:
                 k_pages, window_page, next_window_page = (
-                    page_window.read_dense_k_window(
-                        cached_k_pages=k_pages,
-                        cached_window_page=window_page,
-                        cached_next_window_page=next_window_page,
-                    )
+                    page_window.init_dense_k_window()
                 )
-                smem_k.acquire()
-                smem_k.tma_load_paged(cached_page_ids=k_pages)
-                smem_k.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+            smem_q.acquire()
+            smem_q.tma_load()
+            smem_q.commit()
+
+            with domain_loop(loop_start, loop_end, loop_step):
+                if page_offsets is not None:
+                    page_offsets.wait()
+                    page_stage = page_offsets.sparse_stage()
+                    smem_k.acquire()
+                    smem_k.tma_load_shared(page_offset_stage=page_stage)
+                    smem_k.commit()
+                    # The last quad has been copied into TMA operands. Only now
+                    # may the metadata producer overwrite this shared ring slot.
+                    page_offsets.release()
+                else:
+                    # Read the page IDs before waiting for the free slot so the
+                    # window refresh overlaps the wait instead of following it.
+                    k_pages, window_page, next_window_page = (
+                        page_window.read_dense_k_window(
+                            cached_k_pages=k_pages,
+                            cached_window_page=window_page,
+                            cached_next_window_page=next_window_page,
+                        )
+                    )
+                    smem_k.acquire()
+                    smem_k.tma_load_paged(cached_page_ids=k_pages)
+                    smem_k.commit()
 
     @schedule
     def load_k_schedule(smem_q, smem_k, page_offsets, work_queue=None):
@@ -330,30 +332,32 @@ def create_load_v_task(
 
     def load_v_body(smem_v, page_offsets=None, page_window=None, work_queue=None):
         """Publish one V stage per logical K tile."""
-        smem_v.init_load_state()
-        if page_offsets is None:
-            v_pages, window_page, next_window_page = page_window.init_dense_v_window()
-        with domain_loop(loop_start, loop_end, loop_step):
-            if page_offsets is not None:
-                page_offsets.wait()
-                page_stage = page_offsets.sparse_stage()
-                smem_v.acquire()
-                smem_v.tma_load_shared(page_offset_stage=page_stage)
-                smem_v.commit()
-                # Keep the ring slot protected through every shared read.
-                page_offsets.release()
-            else:
+        with work_tile_region(work_queue):
+            smem_v.init_load_state()
+            if page_offsets is None:
                 v_pages, window_page, next_window_page = (
-                    page_window.read_dense_v_window(
-                        cached_v_pages=v_pages,
-                        cached_window_page=window_page,
-                        cached_next_window_page=next_window_page,
-                    )
+                    page_window.init_dense_v_window()
                 )
-                smem_v.acquire()
-                smem_v.tma_load_paged(cached_page_ids=v_pages)
-                smem_v.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+            with domain_loop(loop_start, loop_end, loop_step):
+                if page_offsets is not None:
+                    page_offsets.wait()
+                    page_stage = page_offsets.sparse_stage()
+                    smem_v.acquire()
+                    smem_v.tma_load_shared(page_offset_stage=page_stage)
+                    smem_v.commit()
+                    # Keep the ring slot protected through every shared read.
+                    page_offsets.release()
+                else:
+                    v_pages, window_page, next_window_page = (
+                        page_window.read_dense_v_window(
+                            cached_v_pages=v_pages,
+                            cached_window_page=window_page,
+                            cached_next_window_page=next_window_page,
+                        )
+                    )
+                    smem_v.acquire()
+                    smem_v.tma_load_paged(cached_page_ids=v_pages)
+                    smem_v.commit()
 
     @schedule
     def load_v_schedule(smem_v, page_offsets, work_queue=None):
@@ -397,13 +401,13 @@ def create_sparse_offsets_task(
 
     @schedule
     def offsets_schedule(page_offsets, work_queue=None):
-        page_offsets.init_sparse_state()
-        page_offsets.bind_sparse_request()
-        with domain_loop(loop_start, loop_end, loop_step):
-            page_offsets.acquire()
-            page_offsets.load_sparse_offsets()
-            page_offsets.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            page_offsets.init_sparse_state()
+            page_offsets.bind_sparse_request()
+            with domain_loop(loop_start, loop_end, loop_step):
+                page_offsets.acquire()
+                page_offsets.load_sparse_offsets()
+                page_offsets.commit()
 
     result = (
         offsets_schedule(page_offsets)
