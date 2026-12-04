@@ -1,0 +1,815 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""The cuDNN batch-invariant attention class behind ``batch_invariant=True`` on the paged decode, paged prefill and ragged
+prefill wrappers: ``backend="cudnn"`` on every architecture cuDNN's class serves, and ``backend="auto"`` where FlashInfer's own
+class has no kernel (SM90).
+
+cuDNN-FE runs the class through its graph API with the ``BATCH_INVARIANT`` numerical note (``pygraph.sdpa``; FROST engines
+``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103). The guarantee is the mode's:
+a token's output and LSE bits depend on its own Q, K, V, position, head, window and sink alone -- not on the batch around it,
+its padding, the SM count, the plan or the graph capacities -- and every wrapper computes the same bits for the same token,
+so prefill, chunked prefill, ragged prefill, decode and multi-token decode agree. It is cuDNN's class, not FlashInfer's: its
+bits differ from ``attention.bf16`` and match a cuDNN-FE training forward with the same note. cuDNN declines a graph outside
+its class (``cudnnGraphNotSupportedError``); that surfaces as :class:`BatchInvariantUnsupportedError` and nothing falls back,
+since a fallback would mix two classes in one model.
+
+Supported: fp16 / bf16 queries, KV cache and output of one dtype; causal (bottom-right) with an optional left window, or
+non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are cuDNN's: 64 and
+128 everywhere, 256 on SM90 and for SM100 decode. Not supported: low-bit KV caches, custom masks, ranges, soft cap,
+``use_cuda_graph=True`` wrappers. Eager ``run()`` after ``plan()`` may be captured into a CUDA graph once the same batch
+geometry has run eagerly (the first run of a geometry builds the cuDNN graph)."""
+
+from __future__ import annotations
+
+import math
+from collections import OrderedDict
+from typing import Optional
+
+import torch
+
+from ...batch_invariant.support import compute_capability, unsupported
+from . import engine, neutral
+
+CLASS = "attention.cudnn"
+ARCHS = ((9, 0), (10, 0), (10, 3))
+_LOG2E = 1.4426950408889634
+_GRAPHS_KEPT = 32
+_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _cudnn():
+    try:
+        import cudnn  # noqa: PLC0415 -- optional dependency, imported on first use
+    except Exception:  # noqa: BLE001 -- any import failure means the class is unavailable
+        return None
+    if not hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"):
+        return None
+    return cudnn
+
+
+def available(device: torch.device) -> bool:
+    """Whether ``backend="auto"`` may route to this class on ``device``: cuDNN-FE with the note and its FROST runtime are
+    installed and the architecture is one cuDNN's class serves."""
+    if _cudnn() is None or compute_capability(device) not in ARCHS:
+        return False
+    from ...cudnn.utils import cudnn_frontend_frost_runtime_available
+
+    return cudnn_frontend_frost_runtime_available()
+
+
+def _class_reasons(message: str) -> str:
+    """The class's own engines' reasons from cuDNN's decline message (it lists every engine)."""
+    reasons = [
+        part.strip(" ()")
+        for part in message.replace("(", "; ").split("; ")
+        if part.strip().startswith("sdpa_fwd_") and "_bi" in part.split(":")[0]
+    ]
+    return "; ".join(reasons) or message
+
+
+def _pow2(n: int) -> int:
+    return 1 << max(int(n) - 1, 0).bit_length()
+
+
+class CudnnBatchInvariantAttention:
+    """One instance per wrapper, with the interface of :class:`BatchInvariantAttention` that the wrappers call."""
+
+    CLASS = CLASS
+    graph = False
+    _planned = None
+
+    def __init__(
+        self,
+        float_workspace_buffer,
+        kv_layout,
+        kind,
+        backend,
+        jit_args,
+        use_cuda_graph=False,
+    ):
+        if kind not in ("decode", "prefill", "ragged"):
+            raise unsupported(
+                CLASS,
+                f"the {kind} wrapper",
+                "the paged decode, paged prefill and ragged prefill wrappers",
+            )
+        if use_cuda_graph:
+            raise unsupported(
+                CLASS,
+                "use_cuda_graph=True",
+                "eager plan() / run(); capture run() after an eager run of the batch",
+            )
+        if jit_args is not None:
+            raise unsupported(CLASS, "jit_args", "no JIT customisation")
+        if kv_layout not in ("NHD", "HND"):
+            raise unsupported(CLASS, f"kv_layout {kv_layout!r}", '"NHD" or "HND"')
+        self.device = float_workspace_buffer.device
+        if _cudnn() is None:
+            raise unsupported(
+                CLASS,
+                "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
+                "nvidia-cudnn-frontend >= 1.35",
+            )
+        cc = compute_capability(self.device)
+        if cc not in ARCHS:
+            raise unsupported(
+                CLASS, f"compute capability {cc[0]}.{cc[1]}", "SM90, SM100 or SM103"
+            )
+        self.kind = kind
+        self.kv_layout = kv_layout
+        self.workspace = float_workspace_buffer
+        self._own_ws: Optional[torch.Tensor] = None
+        self._graphs: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._total_q = 0
+
+    # ------------------------------------------------------------------ the wrappers' bookkeeping calls
+    def reset_workspace(self, float_workspace_buffer: torch.Tensor) -> None:
+        if float_workspace_buffer.device != self.device:
+            raise unsupported(
+                CLASS,
+                f"a float workspace buffer on {float_workspace_buffer.device}",
+                f"the wrapper's device {self.device}",
+            )
+        self.workspace = float_workspace_buffer
+
+    def bind_graph_buffers(
+        self, *args, **kwargs
+    ) -> None:  # use_cuda_graph=True is refused at construction
+        raise unsupported(CLASS, "use_cuda_graph=True", "eager plan() / run()")
+
+    def refuse(self, **args) -> None:
+        from .wrappers import BatchInvariantAttention
+
+        for name, value in args.items():
+            if value is None or (isinstance(value, (int, bool)) and not value):
+                continue
+            raise unsupported(
+                CLASS,
+                name if isinstance(value, torch.Tensor) else f"{name}={value}",
+                BatchInvariantAttention._PLAN_ARGS_OUTSIDE_THE_CLASS.get(
+                    name, "the class's own inputs"
+                ),
+            )
+
+    def check_dtype_args(self, **dtypes) -> None:
+        for name, value in dtypes.items():
+            self._dtype(value, name)
+
+    def workspace_bytes(self, *args, **kwargs) -> int:
+        """cuDNN sizes its workspace per graph at the first ``run()``; a smaller float workspace is supplemented internally."""
+        return 0
+
+    @staticmethod
+    def _dtype(x, name: str) -> torch.dtype:
+        from ...utils import canonicalize_torch_dtype
+
+        try:
+            return torch.bfloat16 if x is None else canonicalize_torch_dtype(x)
+        except (AttributeError, TypeError, ValueError):
+            raise unsupported(CLASS, f"{name} {x!r}", "a torch dtype") from None
+
+    # ------------------------------------------------------------------ plan
+    def plan(
+        self,
+        *,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        kv_last_page_len,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim_qk,
+        head_dim_vo,
+        page_size,
+        causal,
+        window_left,
+        logits_soft_cap,
+        pos_encoding_mode,
+        q_data_type,
+        kv_data_type,
+        o_data_type,
+        sm_scale,
+        q_len_per_req=1,
+        custom_mask=None,
+        packed_custom_mask=None,
+        use_fp16_qk_reduction=False,
+        fixed_split_size=None,
+        disable_split_kv=False,
+        use_token_head_sf=False,
+        rope_scale=None,
+        rope_theta=None,
+        seq_lens=None,
+        seq_lens_q=None,
+        block_tables=None,
+        v_sf_swizzled=False,
+        has_sinks=None,
+        **_ignored,
+    ) -> None:
+        D = int(head_dim_qk)
+        if head_dim_vo is not None and int(head_dim_vo) != D:
+            raise unsupported(
+                CLASS,
+                f"head_dim_vo {head_dim_vo} with head_dim_qk {D}",
+                "equal query and value head dims",
+            )
+        Hq, Hkv = int(num_qo_heads), int(num_kv_heads)
+        if Hkv <= 0 or Hq % Hkv:
+            raise unsupported(
+                CLASS,
+                f"{Hq} query heads over {Hkv} KV heads",
+                "num_qo_heads a positive multiple of num_kv_heads",
+            )
+        dt = self._dtype(q_data_type, "q_data_type")
+        for name, x in (("kv_data_type", kv_data_type), ("o_data_type", o_data_type)):
+            if x is not None and self._dtype(x, name) != dt:
+                raise unsupported(
+                    CLASS,
+                    f"{name} {self._dtype(x, name)} with q_data_type {dt}",
+                    "one fp16 or bf16 dtype for Q, K / V and O",
+                )
+        if dt not in _DTYPES:
+            raise unsupported(
+                CLASS,
+                f"q_data_type {dt}",
+                "fp16 or bf16 (low-bit KV caches run FlashInfer's own classes)",
+            )
+        if custom_mask is not None or packed_custom_mask is not None:
+            raise unsupported(
+                CLASS,
+                "a custom mask",
+                "the causal mask with an optional left window, or the non-causal class",
+            )
+        if use_token_head_sf or v_sf_swizzled:
+            raise unsupported(
+                CLASS,
+                "per-(token, head) or block KV scales",
+                "an unscaled fp16 / bf16 KV cache",
+            )
+        if logits_soft_cap is not None and logits_soft_cap > 0:
+            raise unsupported(
+                CLASS, f"logits_soft_cap {logits_soft_cap}", "no logits soft cap"
+            )
+        if (
+            pos_encoding_mode not in ("NONE", 0, None)
+            or rope_scale is not None
+            or rope_theta is not None
+        ):
+            raise unsupported(
+                CLASS,
+                f"pos_encoding_mode {pos_encoding_mode!r}",
+                'pos_encoding_mode "NONE" (apply RoPE beforehand)',
+            )
+        if use_fp16_qk_reduction:
+            raise unsupported(
+                CLASS,
+                "use_fp16_qk_reduction",
+                "the fp32 score accumulation of the class",
+            )
+        neutral.check_split_request(CLASS, fixed_split_size, disable_split_kv)
+        window_left = -1 if window_left is None else int(window_left)
+        if window_left < -1:
+            raise unsupported(
+                CLASS,
+                f"window_left {window_left}",
+                "window_left >= 0, or -1 for no window",
+            )
+        causal = True if causal is None else bool(causal)
+        if not causal and window_left >= 0:
+            raise unsupported(
+                CLASS,
+                f"window_left {window_left} with causal=False",
+                "the whole key range under the non-causal class",
+            )
+        scale = 1.0 / math.sqrt(D) if sm_scale is None else float(sm_scale)
+        if not (scale > 0 and math.isfinite(scale)):
+            raise unsupported(
+                CLASS, f"sm_scale {sm_scale}", "a positive finite sm_scale"
+            )
+
+        kv_host = kv_indptr.to("cpu").to(torch.int64)
+        B = kv_host.numel() - 1
+        if self.kind == "decode":
+            if q_len_per_req < 1:
+                raise unsupported(
+                    CLASS,
+                    f"q_len_per_req {q_len_per_req}",
+                    "at least one query token per request",
+                )
+            qo_host = torch.arange(B + 1, dtype=torch.int64) * int(q_len_per_req)
+        else:
+            if qo_indptr is None:
+                raise unsupported(
+                    CLASS, "a plan without qo_indptr", "the packed query offsets"
+                )
+            qo_host = qo_indptr.to("cpu").to(torch.int64)
+        if qo_host.numel() != B + 1 or (
+            B >= 0 and qo_host.numel() and int(qo_host[0]) != 0
+        ):
+            raise unsupported(
+                CLASS,
+                f"qo_indptr of {qo_host.numel()} entries over {B} KV requests",
+                "one KV range per request, rows from 0",
+            )
+        spans = kv_host[1:] - kv_host[:-1]
+        page = 1
+        if self.kind == "ragged":
+            if block_tables is not None:
+                raise unsupported(
+                    CLASS, "block_tables on the ragged wrapper", "kv_indptr"
+                )
+            kv_lens = spans.clone()
+        else:
+            if kv_indices is None or kv_last_page_len is None:
+                raise unsupported(
+                    CLASS,
+                    "a paged plan without kv_indices / kv_last_page_len",
+                    "the paged KV CSR triple",
+                )
+            if (
+                block_tables is not None
+            ):  # serving engines restate the CSR triple; accepted when it agrees
+                neutral.check_block_table_shape(CLASS, block_tables, spans)
+                count = int(
+                    neutral.block_table_mismatches(
+                        block_tables, kv_indices, kv_host, spans
+                    )
+                )
+                if count:
+                    raise neutral.block_table_mismatch_error(CLASS, count)
+            page = int(page_size)
+            last = kv_last_page_len.to("cpu").to(torch.int64)
+            if last.numel() != B or bool(((last < 0) | (last > page)).any()):
+                raise unsupported(
+                    CLASS,
+                    "kv_last_page_len outside 0..page_size or of the wrong length",
+                    "one last-page length per request",
+                )
+            kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
+        q_lens = qo_host[1:] - qo_host[:-1]
+        if bool((q_lens < 0).any()) or bool((spans < 0).any()):
+            raise unsupported(
+                CLASS, "a decreasing qo_indptr / kv_indptr", "non-decreasing offsets"
+            )
+        null = (kv_lens == 0) & (q_lens > 0)
+        if self.kind != "decode":
+            if causal and bool((q_lens > kv_lens).any()):
+                i = int(torch.nonzero(q_lens > kv_lens)[0])
+                raise unsupported(
+                    CLASS,
+                    f"request {i} with {int(q_lens[i])} query tokens over {int(kv_lens[i])} keys",
+                    "kv_len >= q_len per request (the causal class)",
+                )
+            if bool(null.any()):
+                raise unsupported(
+                    CLASS,
+                    f"request {int(torch.nonzero(null)[0])} with query tokens over no key",
+                    "a key per request with query tokens",
+                )
+        elif causal and bool(((q_lens > kv_lens) & ~null).any()):
+            raise unsupported(
+                CLASS,
+                "a decode request with fewer keys than query tokens",
+                "kv_len >= q_len_per_req",
+            )
+        if seq_lens is not None:
+            neutral.check_lengths(
+                CLASS,
+                "seq_lens",
+                seq_lens,
+                kv_lens.tolist(),
+                "the page table" if self.kind != "ragged" else "kv_indptr",
+            )
+        if seq_lens_q is not None:
+            neutral.check_lengths(
+                CLASS, "seq_lens_q", seq_lens_q, q_lens.tolist(), "qo_indptr"
+            )
+
+        # Capacities are powers of two so that a serving loop reuses a handful of cuDNN graphs; padded slots have no rows.
+        # The class's bits do not depend on them.
+        dev = self.device
+        run_q = torch.where(null, 0, q_lens)
+        # Equal query lengths (decode, multi-token decode, uniform prefill) run dense-Q: the class's KV-split placements
+        # serve dense queries, and every layout of the class stores the same bits.
+        dense = B > 0 and int(q_lens.min()) == int(q_lens.max()) > 0
+        if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
+            dense = (
+                dense
+                and int(kv_host[0]) == 0
+                and int(kv_lens.min()) == int(kv_lens.max())
+            )
+        if dense:
+            Bc, Sq = B, int(q_lens[0])
+        else:
+            Bc, Sq = _pow2(max(B, 1)), _pow2(max(int(q_lens.max()) if B else 1, 1))
+        seq_q = torch.zeros(Bc, dtype=torch.int32)
+        seq_kv = torch.zeros(Bc, dtype=torch.int32)
+        seq_q[:B], seq_kv[:B] = run_q.to(torch.int32), kv_lens.to(torch.int32)
+        q_off = torch.full((Bc + 1,), int(qo_host[-1]), dtype=torch.int64)
+        q_off[: B + 1] = qo_host
+        meta = {
+            "seq_q": seq_q.view(-1, 1, 1, 1),
+            "seq_kv": seq_kv.view(-1, 1, 1, 1),
+            "q_off": q_off.view(-1, 1, 1, 1),
+        }
+        if self.kind == "ragged":
+            kv_off = torch.full((Bc + 1,), int(kv_host[-1]), dtype=torch.int64)
+            kv_off[: B + 1] = kv_host
+            meta["kv_off"] = kv_off.view(-1, 1, 1, 1)
+            Skv = (
+                int(kv_lens[0])
+                if dense
+                else _pow2(max(int(kv_lens.max()) if B else 1, 1))
+            )
+            table = None
+        else:
+            Pmax = _pow2(max(int(spans.max()) if B else 1, 1))
+            Skv = Pmax * page
+            # table[i, j] = kv_indices[kv_indptr[i] + j] for the request's pages, page 0 elsewhere (never read)
+            j = torch.arange(Pmax, dtype=torch.int64)
+            src = (kv_host[:-1, None] + j[None, :]).clamp(
+                max=max(int(kv_host[-1]) - 1, 0)
+            )
+            valid = j[None, :] < spans[:, None]
+            table = (src.to(dev), valid.to(dev), Bc, Pmax)
+        on_dev = {k: v.to(dev, non_blocking=True) for k, v in meta.items()}
+        if table is not None:
+            src, valid, Bc_, Pmax = table
+            t = torch.zeros(Bc_, Pmax, dtype=torch.int32, device=dev)
+            if B:
+                t[:B] = torch.where(valid, kv_indices.to(dev, torch.int64)[src], 0).to(
+                    torch.int32
+                )
+            on_dev["table"] = t.view(Bc_, 1, Pmax, 1)
+        null_rows = None
+        if bool(null.any()):
+            null_rows = torch.cat(
+                [
+                    torch.arange(int(qo_host[i]), int(qo_host[i + 1]))
+                    for i in torch.nonzero(null).flatten().tolist()
+                ]
+            ).to(dev)
+        self._planned = {
+            "dt": dt,
+            "D": D,
+            "Hq": Hq,
+            "Hkv": Hkv,
+            "page": page,
+            "causal": causal,
+            "window": window_left,
+            "scale": scale,
+            "has_sinks": has_sinks,
+            "Bc": Bc,
+            "Sq": Sq,
+            "dense": dense,
+            "Skv": Skv,
+            "dev": on_dev,
+            "null_rows": null_rows,
+            "total_q": int(qo_host[-1]),
+        }
+        self._total_q = int(qo_host[-1])
+
+    # ------------------------------------------------------------------ forward() overrides
+    def validate_forward_options(
+        self,
+        *,
+        sm_scale=None,
+        pos_encoding_mode=None,
+        logits_soft_cap=None,
+        rope_scale=None,
+        rope_theta=None,
+        window_left=None,
+        causal=None,
+        use_fp16_qk_reduction=False,
+    ) -> None:
+        p = self._planned
+        if p is None:
+            raise RuntimeError("plan() must be called before forward()")
+        if sm_scale is not None and float(sm_scale) != p["scale"]:
+            raise unsupported(
+                CLASS,
+                f"sm_scale {sm_scale} at forward() after planning {p['scale']}",
+                "the planned sm_scale",
+            )
+        if logits_soft_cap is not None and logits_soft_cap > 0:
+            raise unsupported(
+                CLASS, f"logits_soft_cap {logits_soft_cap}", "no logits soft cap"
+            )
+        if (
+            pos_encoding_mode not in ("NONE", 0, None)
+            or rope_scale is not None
+            or rope_theta is not None
+        ):
+            raise unsupported(CLASS, "fused RoPE", "no fused RoPE")
+        if causal is not None and bool(causal) != p["causal"]:
+            raise unsupported(
+                CLASS,
+                f"causal={bool(causal)} at forward() after planning causal={p['causal']}",
+                "the planned mask mode",
+            )
+        if window_left is not None and int(window_left) != p["window"]:
+            raise unsupported(
+                CLASS, f"window_left {window_left} at forward()", "the planned window"
+            )
+        if use_fp16_qk_reduction:
+            raise unsupported(
+                CLASS,
+                "use_fp16_qk_reduction",
+                "the fp32 score accumulation of the class",
+            )
+
+    # ------------------------------------------------------------------ run
+    def run(
+        self,
+        q,
+        k,
+        v,
+        *,
+        out,
+        return_lse,
+        lse,
+        window_left,
+        scales=(),
+        sinks=None,
+        kv_cache_sf=None,
+        skip_softmax_threshold_scale_factor=None,
+        enable_pdl=None,
+        use_fp16_softmax=None,
+        uses_spcompress=None,
+        lse_base="log2",
+        lse_layout="NH",
+    ):
+        p = self._planned
+        if p is None:
+            raise RuntimeError("plan() must be called before run()")
+        mismatch = engine.sinks_declaration_mismatch(p["has_sinks"], sinks)
+        if mismatch is not None:
+            raise unsupported(
+                CLASS, mismatch, "the same sinks choice at every run() of the plan"
+            )
+        if (
+            use_fp16_softmax
+            or uses_spcompress
+            or skip_softmax_threshold_scale_factor is not None
+        ):
+            raise unsupported(
+                CLASS,
+                "a reduced-precision or skipped softmax",
+                "the fp32 softmax of the class",
+            )
+        if kv_cache_sf is not None:
+            raise unsupported(CLASS, "kv_cache_sf", "an unscaled fp16 / bf16 KV cache")
+        neutral.check_unit_scales(CLASS, scales)
+        if window_left is not None and int(window_left) != p["window"]:
+            raise unsupported(
+                CLASS,
+                f"window_left {window_left} at run() after planning {p['window']}",
+                "the planned window",
+            )
+        if return_lse and (
+            lse_base not in ("log2", "ln") or lse_layout not in ("NH", "HN")
+        ):
+            raise unsupported(
+                CLASS,
+                f"lse_base {lse_base!r} / lse_layout {lse_layout!r}",
+                'lse_base "log2" or "ln", lse_layout "NH" or "HN"',
+            )
+        Hq, _Hkv, D, dt, T = p["Hq"], p["Hkv"], p["D"], p["dt"], p["total_q"]
+        q = q.reshape(-1, Hq, D) if q.dim() != 3 else q
+        if q.shape != (T, Hq, D) or q.dtype != dt or k.dtype != dt or v.dtype != dt:
+            raise unsupported(
+                CLASS,
+                f"q {tuple(q.shape)} {q.dtype}, K / V {k.dtype}",
+                f"q ({T}, {Hq}, {D}) and K / V of the planned dtype {dt}",
+            )
+        if sinks is not None:
+            err = engine.check_sinks(sinks, Hq, q.device)
+            if err is not None:
+                raise unsupported(
+                    CLASS,
+                    f"sinks {err}",
+                    f"a contiguous fp32 ({Hq},) tensor on {q.device}",
+                )
+        if out is None:
+            out = torch.empty(T, Hq, D, dtype=dt, device=q.device)
+        out3 = out.view(T, Hq, D)
+        stats = (
+            torch.empty(T, Hq, dtype=torch.float32, device=q.device)
+            if return_lse
+            else None
+        )
+        if T:
+            self._execute(p, q, k, v, out3, stats, sinks)
+        rows = p["null_rows"]
+        if rows is not None:
+            # a decode request without keys: zeros, and the LSE of the sink alone (natural log here) or -inf
+            out3.index_fill_(0, rows, 0)
+            if stats is not None:
+                fill = (
+                    sinks.view(1, Hq)
+                    if sinks is not None
+                    else torch.full((1, Hq), float("-inf"), device=q.device)
+                )
+                stats.index_copy_(0, rows, fill.expand(rows.numel(), Hq).contiguous())
+        if not return_lse:
+            return out
+        if lse_base == "log2":
+            stats.mul_(_LOG2E)
+        result = stats if lse_layout == "NH" else stats.t().contiguous()
+        if lse is not None:
+            lse.copy_(result.view(lse.shape))
+            result = lse
+        return out, result
+
+    # ------------------------------------------------------------------ the cuDNN graph
+    def _kv_view(self, x: torch.Tensor):
+        """``(dim, stride)`` of the K / V operand: ``[pages, Hkv, page, D]`` (paged) or ``[tokens, Hkv, D]`` (ragged)."""
+        if self.kind == "ragged":
+            return tuple(x.shape), x.stride()
+        if self.kv_layout == "NHD":  # [pages, page, H, D] -> [pages, H, page, D]
+            return (x.shape[0], x.shape[2], x.shape[1], x.shape[3]), (
+                x.stride(0),
+                x.stride(2),
+                x.stride(1),
+                x.stride(3),
+            )
+        return tuple(x.shape), x.stride()
+
+    def _execute(self, p, q, k, v, out, stats, sinks) -> None:
+        from ...cudnn.utils import get_cudnn_attention_handle
+
+        cudnn = _cudnn()
+        handle = get_cudnn_attention_handle(cudnn, device=q.device)
+        kd, ks = self._kv_view(k)
+        vd, vs = self._kv_view(v)
+        key = (
+            p["dt"],
+            p["D"],
+            p["Hq"],
+            p["Hkv"],
+            p["page"],
+            p["causal"],
+            p["window"],
+            p["scale"],
+            p["dense"],
+            p["Bc"],
+            p["Sq"],
+            p["Skv"],
+            q.stride(),
+            out.stride(),
+            kd,
+            ks,
+            vd,
+            vs,
+            stats is not None,
+            sinks is not None,
+        )
+        entry = self._graphs.get(key)
+        if entry is None:
+            entry = self._build(
+                cudnn,
+                handle,
+                p,
+                q,
+                out,
+                kd,
+                ks,
+                vd,
+                vs,
+                stats is not None,
+                sinks is not None,
+            )
+            self._graphs[key] = entry
+            if len(self._graphs) > _GRAPHS_KEPT:
+                self._graphs.popitem(last=False)
+        else:
+            self._graphs.move_to_end(key)
+        g, nodes, ws_bytes = entry
+        dev = p["dev"]
+        if self.kind != "ragged" and self.kv_layout == "NHD":
+            k, v = (
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+            )  # the pool as the graph declares it, [pages, Hkv, page, D]
+        vp = {
+            nodes["q"]: q,
+            nodes["k"]: k,
+            nodes["v"]: v,
+            nodes["o"]: out,
+            nodes["seq_q"]: dev["seq_q"],
+            nodes["seq_kv"]: dev["seq_kv"],
+        }
+        for name in ("q_off", "o_off", "st_off"):
+            if name in nodes and (name != "st_off" or stats is not None):
+                vp[nodes[name]] = dev["q_off"]
+        if self.kind == "ragged":
+            if not p["dense"]:
+                vp[nodes["k_off"]] = dev["kv_off"]
+                vp[nodes["v_off"]] = dev["kv_off"]
+        else:
+            vp[nodes["k_table"]] = dev["table"]
+            vp[nodes["v_table"]] = dev["table"]
+        if stats is not None:
+            vp[nodes["stats"]] = stats
+        if sinks is not None:
+            vp[nodes["sink"]] = sinks.view(1, -1, 1, 1)
+        g.execute(vp, self._workspace(ws_bytes), handle=handle)
+
+    def _workspace(self, nbytes: int) -> torch.Tensor:
+        if self.workspace.numel() * self.workspace.element_size() >= nbytes:
+            return self.workspace
+        if self._own_ws is None or self._own_ws.numel() < nbytes:
+            self._own_ws = torch.empty(nbytes, dtype=torch.uint8, device=self.device)
+        return self._own_ws
+
+    def _build(self, cudnn, handle, p, q, out, kd, ks, vd, vs, with_stats, with_sinks):
+        io = (
+            cudnn.data_type.BFLOAT16
+            if p["dt"] == torch.bfloat16
+            else cudnn.data_type.HALF
+        )
+        g = cudnn.pygraph(
+            io_data_type=io,
+            intermediate_data_type=cudnn.data_type.FLOAT,
+            compute_data_type=cudnn.data_type.FLOAT,
+            handle=handle,
+        )
+        Bc, Sq, Skv, Hq, Hkv, D = p["Bc"], p["Sq"], p["Skv"], p["Hq"], p["Hkv"], p["D"]
+        dev = p["dev"]
+        nodes = {}
+
+        def ragged(x, offsets, name, rows_per_token):
+            if p["dense"] and name in ("q_off", "o_off", "st_off"):
+                return
+            node = g.tensor_like(offsets)
+            x.set_ragged_offset(node).set_ragged_offset_multiplier(rows_per_token)
+            nodes[name] = node
+
+        qt, qh = q.stride(0), q.stride(1)
+        nodes["q"] = g.tensor(
+            dim=[Bc, Hq, Sq, D], stride=[Sq * qt, qh, qt, 1], data_type=io
+        )
+        ragged(nodes["q"], dev["q_off"], "q_off", qt)
+        paging = {}
+        if self.kind == "ragged":
+            for name, (_dims, strides) in (("k", (kd, ks)), ("v", (vd, vs))):
+                t, h = strides[0], strides[1]
+                nodes[name] = g.tensor(
+                    dim=[Bc, Hkv, Skv, D], stride=[Skv * t, h, t, 1], data_type=io
+                )
+                if not p["dense"]:
+                    ragged(nodes[name], dev["kv_off"], name + "_off", t)
+        else:
+            for name, (dims, strides) in (("k", (kd, ks)), ("v", (vd, vs))):
+                nodes[name] = g.tensor(
+                    dim=list(dims), stride=list(strides), data_type=io
+                )
+                nodes[name + "_table"] = g.tensor_like(dev["table"])
+            paging = dict(
+                paged_attention_k_table=nodes["k_table"],
+                paged_attention_v_table=nodes["v_table"],
+                paged_attention_max_seq_len_kv=Skv,
+            )
+        nodes["seq_q"] = g.tensor_like(dev["seq_q"])
+        nodes["seq_kv"] = g.tensor_like(dev["seq_kv"])
+        if with_sinks:
+            nodes["sink"] = g.tensor(
+                dim=[1, Hq, 1, 1], stride=[Hq, 1, 1, 1], data_type=cudnn.data_type.FLOAT
+            )
+        o, st = g.sdpa(
+            q=nodes["q"],
+            k=nodes["k"],
+            v=nodes["v"],
+            generate_stats=with_stats,
+            attn_scale=p["scale"],
+            use_causal_mask_bottom_right=p["causal"],
+            use_padding_mask=True,
+            seq_len_q=nodes["seq_q"],
+            seq_len_kv=nodes["seq_kv"],
+            sink_token=nodes.get("sink"),
+            diagonal_band_left_bound=p["window"] + 1 if p["window"] >= 0 else None,
+            **paging,
+        )
+        ot, oh = out.stride(0), out.stride(1)
+        o.set_output(True).set_dim([Bc, Hq, Sq, D]).set_stride([Sq * ot, oh, ot, 1])
+        ragged(o, dev["q_off"], "o_off", ot)
+        nodes["o"] = o
+        if with_stats:
+            st.set_output(True).set_dim([Bc, Hq, Sq, 1]).set_stride(
+                [Sq * Hq, 1, Hq, 1]
+            ).set_data_type(cudnn.data_type.FLOAT)
+            ragged(st, dev["q_off"], "st_off", Hq)
+            nodes["stats"] = st
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+        try:
+            g.validate()
+            g.build_operation_graph()
+            g.create_execution_plans([cudnn.heur_mode.A])
+            g.check_support()
+            g.build_plans()
+        except cudnn.cudnnGraphNotSupportedError as e:
+            raise unsupported(
+                CLASS,
+                f"this graph ({_class_reasons(str(e))})",
+                "the graphs cuDNN's batch-invariant class serves",
+            ) from None
+        return g, nodes, g.get_workspace_size()

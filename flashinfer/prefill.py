@@ -4406,9 +4406,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
         )
         self._batch_invariant = None
         if batch_invariant:
-            from .attention.batch_invariant.wrappers import BatchInvariantAttention
+            from .attention.batch_invariant.wrappers import (
+                make_batch_invariant_attention,
+            )
 
-            self._batch_invariant = BatchInvariantAttention(
+            self._batch_invariant = make_batch_invariant_attention(
                 float_workspace_buffer,
                 kv_layout,
                 self._BATCH_INVARIANT_KIND,
@@ -7878,9 +7880,11 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         """
         self._batch_invariant = None
         if batch_invariant:
-            from .attention.batch_invariant.wrappers import BatchInvariantAttention
+            from .attention.batch_invariant.wrappers import (
+                make_batch_invariant_attention,
+            )
 
-            self._batch_invariant = BatchInvariantAttention(
+            self._batch_invariant = make_batch_invariant_attention(
                 float_workspace_buffer,
                 kv_layout,
                 "ragged",
