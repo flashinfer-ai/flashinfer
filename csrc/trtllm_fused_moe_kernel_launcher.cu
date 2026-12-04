@@ -4972,7 +4972,6 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
                                            int64_t moe_tactic) {
     ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
     TVM_FFI_ICHECK(quantization_type == Fp8QuantizationType::MxFp8);
-    TVM_FFI_ICHECK(args->do_finalize) << "MXFP8 DA bodies require finalized output.";
     bind_routing_metadata(routing_metadata);
     args->mDtypeExpW = routing_metadata.expert_weights.dtype() == dl_float32 ? btg::Dtype::Fp32
                                                                              : btg::Dtype::Bfloat16;
@@ -5016,7 +5015,6 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
     // Resolve the MXFP8 routing-weight ABI before binding the lane-owned maximum workspace.
     ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
     TVM_FFI_ICHECK(quantization_type == Fp8QuantizationType::MxFp8);
-    TVM_FFI_ICHECK(args->do_finalize) << "MXFP8 DA bodies require finalized output.";
     bind_routing_metadata(routing_metadata);
     args->mDtypeExpW = routing_metadata.expert_weights.dtype() == dl_float32 ? btg::Dtype::Fp32
                                                                              : btg::Dtype::Bfloat16;
@@ -5035,6 +5033,8 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
                                   ? static_cast<float*>(gemm1_clamp_limit.value().data_ptr())
                                   : nullptr;
     args->gemm2_weights_scale = static_cast<float*>(gemm2_weights_scale.data_ptr());
+    args->gemm2_bias =
+        gemm2_bias.has_value() ? static_cast<float*>(gemm2_bias.value().data_ptr()) : nullptr;
     // Launch the complete body after every dtype-specific scale pointer is bound.
     cudaStream_t stream = get_stream(hidden_states.device());
     moe_runner->run(*args, workspace, hidden_states.device().device_id, stream, moe_tactic,
@@ -6639,9 +6639,12 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
     if (quantization_type == Fp8QuantizationType::DeepSeekFp8) {
       auto const body = DeepSeekFP8DABodyBuffers::from_ffi(da_body_workspace);
       selected_launcher->run_deepseek_da_body(routing, body, config, enable_pdl);
-    } else {
-      auto const body = MXFP8DABodyBuffers::from_ffi(da_body_workspace);
-      selected_launcher->run_mxfp8_da_body(routing, body, config, enable_pdl);
+      return {};
+    }
+    auto const body = MXFP8DABodyBuffers::from_ffi(da_body_workspace);
+    selected_launcher->run_mxfp8_da_body(routing, body, config, enable_pdl);
+    if (!do_finalize) {
+      return {body.gemm2_output, routing.expert_weights, routing.expanded_idx_to_permuted_idx};
     }
     return {};
   }
