@@ -677,6 +677,10 @@ def test_top_k_vs_torch_topk_compatibility():
         fi_indices.int(), torch_indices.int(), batch_size, k
     )
     assert accuracy >= 0.98
+    assert flashinfer.top_k(logits, 0)[1].shape == (batch_size, 0)
+    for bad_k in (-1, vocab_size + 1):
+        with pytest.raises(ValueError, match="k must be in"):
+            flashinfer.top_k(logits, bad_k)
 
 
 # ===================== Fused TopK Transform Tests =====================
@@ -2528,20 +2532,6 @@ def _run_transform(
     )
 
 
-@pytest.mark.parametrize("k", [-1, 0, 5])
-def test_top_k_invalid_k(k):
-    scores = torch.empty(1, 4, device="meta")
-    if k == 0:
-        assert flashinfer.top_k(scores, k)[1].shape == (1, 0)
-    else:
-        with pytest.raises(ValueError, match="k must be in"):
-            flashinfer.top_k(scores, k)
-    if k <= 0:
-        for mode in ("page_table", "ragged"):
-            with pytest.raises(ValueError, match="k must be positive"):
-                _run_transform(scores, k, mode)
-
-
 def _run_transform_with_identity_mapping(
     logits, k, transform_mode, deterministic: bool = False
 ):
@@ -3585,6 +3575,8 @@ def test_top_k_transform_deterministic_k1_remap(transform_mode):
         offsets=offsets,
     )
     assert torch.equal(out, ref)
+    with pytest.raises(ValueError, match="k must be positive"):
+        _run_transform(scores, 0, transform_mode)
 
 
 def test_top_k_uint32_pointer_overflow():
