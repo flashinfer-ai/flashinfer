@@ -465,17 +465,21 @@ def _filter_mxfp8_backends(
     is_sf_swizzled_layout,
     alignment,
     enable_pdl,
+    sf_layout,
 ):
     """Keep backends whose public input checks pass before benchmarking."""
     supported_backends = []
     for backend in backends:
+        batch_invariant = backend == "batch_invariant"
         try:
             flashinfer.mxfp8_quantize.validate_call(
                 input_tensor,
                 is_sf_swizzled_layout=is_sf_swizzled_layout,
                 alignment=alignment,
                 enable_pdl=enable_pdl,
-                backend=backend,
+                backend="auto" if batch_invariant else backend,
+                sf_swizzle_layout=sf_layout,
+                batch_invariant=batch_invariant,
             )
         except (ValueError, TypeError, RuntimeError, AssertionError) as exc:
             print(f"[WARNING] Skipping {backend} for mxfp8_quantize: {exc}")
@@ -561,7 +565,11 @@ def testMxfp8Quantize(args):
     # enforces its dtype contract in the binding.
     admitted_backends = []
     for backend in backends:
-        if input_dtype in _mxfp8_input_dtypes(device.type, backend):
+        if backend == "batch_invariant":
+            supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+        else:
+            supported_dtypes = _mxfp8_input_dtypes(device.type, backend)
+        if input_dtype in supported_dtypes:
             admitted_backends.append(backend)
         else:
             print(
@@ -583,6 +591,7 @@ def testMxfp8Quantize(args):
         is_sf_swizzled_layout=is_sf_swizzled_layout,
         alignment=alignment,
         enable_pdl=enable_pdl,
+        sf_layout=sf_layout,
     )
     if not backends:
         print("[ERROR] No backends to test. Exiting.")
@@ -597,14 +606,13 @@ def testMxfp8Quantize(args):
 
     def run_backend(backend, input_tensor):
         if backend == "batch_invariant":
-            if sf_layout_str == "8x4":
-                raise ValueError("batch_invariant is benchmarked with 128x4 / linear")
             return flashinfer.mxfp8_quantize(
                 input_tensor,
                 is_sf_swizzled_layout=is_sf_swizzled_layout,
                 alignment=alignment,
                 enable_pdl=enable_pdl,
                 backend="auto",
+                sf_swizzle_layout=sf_layout,
                 batch_invariant=True,
             )
         return flashinfer.mxfp8_quantize(
@@ -730,7 +738,7 @@ def testMxfp8Quantize(args):
 
     if run_refcheck and "batch_invariant" in outputs:
         # Bitwise: the codes and the (unswizzled) scales of the same rows alone / in a sub-batch / permuted.
-        sf_layout_name = "128x4" if is_sf_swizzled_layout else "linear"
+        sf_layout_name = sf_layout_str
 
         def per_row(x_q, sf, num_rows):
             # The scale buffer has padded_k / 32 columns per row, not k / 32.
