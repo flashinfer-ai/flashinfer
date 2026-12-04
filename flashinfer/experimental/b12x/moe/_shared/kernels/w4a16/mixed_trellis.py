@@ -1847,15 +1847,14 @@ def compile_mixed_trellis(
             broadcast_svh=bool(broadcast_svh),
         )
 
-    compile_m = _fake_m_for_specialization(size_m)
-    compile_rows = compile_m * top_k
-    fc1_cols = 2 * intermediate_size
     cutlass_dtype = cutlass.Float16
     rotation_dtype = _cutlass_element_dtype(rotation_input_dtype)
 
-    def tensor(dtype, elements: int, *, align: int = 16):
+    # Every tensor argument is a per-launch buffer: keep its extent symbolic
+    # (CuTeDSL >= 4.10 rejects a launch that differs from a static extent).
+    def tensor(dtype, *, align: int = 16):
         return cute.runtime.make_fake_compact_tensor(
-            dtype, (max(int(elements), 1),), assumed_align=align
+            dtype, (cute.sym_int(),), assumed_align=align
         )
 
     def tier_args():
@@ -1868,28 +1867,23 @@ def compile_mixed_trellis(
             make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         )
 
-    scratch_elements = max(
-        fc1_cols * compile_rows,
-        hidden_size * compile_rows,
-        4 * 256 * moe_block_size * 256,
-    )
     compile_args = (
         make_ptr(rotation_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(cutlass_dtype),
+        tensor(cutlass_dtype),
         *tier_args(),
         *tier_args(),
-        tensor(cutlass_dtype, compile_rows * fc1_cols),
-        tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass.Int32, moe_block_size),
-        tensor(cutlass.Int32, 1),
-        tensor(cutlass.Int32, 1, align=4),
+        tensor(cutlass_dtype),
+        tensor(cutlass_dtype),
+        tensor(cutlass_dtype),
+        tensor(cutlass.Int32),
+        tensor(cutlass.Int32),
+        tensor(cutlass.Int32, align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Int32, 4 * 256 + 2),
+        tensor(cutlass.Float32),
+        tensor(cutlass.Float32),
+        tensor(cutlass.Int32),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -2103,15 +2097,14 @@ def compile_mixed_trellis3(
             broadcast_svh=bool(broadcast_svh),
         )
 
-    compile_m = _fake_m_for_specialization(size_m)
-    compile_rows = compile_m * top_k
-    fc1_cols = 2 * intermediate_size
     cutlass_dtype = cutlass.Float16
     rotation_dtype = _cutlass_element_dtype(rotation_input_dtype)
 
-    def tensor(dtype, elements: int, *, align: int = 16):
+    # Every tensor argument is a per-launch buffer: keep its extent symbolic
+    # (CuTeDSL >= 4.10 rejects a launch that differs from a static extent).
+    def tensor(dtype, *, align: int = 16):
         return cute.runtime.make_fake_compact_tensor(
-            dtype, (max(int(elements), 1),), assumed_align=align
+            dtype, (cute.sym_int(),), assumed_align=align
         )
 
     def tier_args():
@@ -2124,29 +2117,24 @@ def compile_mixed_trellis3(
             make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         )
 
-    scratch_elements = max(
-        fc1_cols * compile_rows,
-        hidden_size * compile_rows,
-        4 * 256 * moe_block_size * 256,
-    )
     compile_args = (
         make_ptr(rotation_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(cutlass_dtype),
+        tensor(cutlass_dtype),
         *tier_args(),
         *tier_args(),
         *tier_args(),
-        tensor(cutlass_dtype, compile_rows * fc1_cols),
-        tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass.Int32, moe_block_size),
-        tensor(cutlass.Int32, 1),
-        tensor(cutlass.Int32, 1, align=4),
+        tensor(cutlass_dtype),
+        tensor(cutlass_dtype),
+        tensor(cutlass_dtype),
+        tensor(cutlass.Int32),
+        tensor(cutlass.Int32),
+        tensor(cutlass.Int32, align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Int32, 4 * 256 + 2),
+        tensor(cutlass.Float32),
+        tensor(cutlass.Float32),
+        tensor(cutlass.Int32),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),

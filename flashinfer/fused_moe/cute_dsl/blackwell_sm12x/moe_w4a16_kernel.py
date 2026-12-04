@@ -5170,11 +5170,12 @@ def compile_w4a16_gemm(
         )
 
     compile_size_m = _fake_m_for_specialization(size_m)
-    compile_route_blocks = 1
-    compile_route_slots = compile_route_blocks * int(moe_block_size)
+    # Activation, route and workspace buffers are sized per launch, so their
+    # extents stay symbolic: CuTeDSL >= 4.10 rejects a launch whose tensor
+    # differs from a static compile-time extent.
     a_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_size_m * size_k,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     b_fake = cute.runtime.make_fake_compact_tensor(
@@ -5184,7 +5185,7 @@ def compile_w4a16_gemm(
     )
     c_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_size_m * top_k * size_n,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     scales_fake = cute.runtime.make_fake_compact_tensor(
@@ -5206,37 +5207,32 @@ def compile_w4a16_gemm(
     )
     packed_routes_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_slots,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     block_experts_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_blocks,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     topk_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (compile_size_m * top_k,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                size_n * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     locks_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (4 * 256,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
 
@@ -5639,13 +5635,9 @@ def compile_w4a16_fused_moe(
             blocks_per_sm=kernel.blocks_per_sm,
         )
 
-    compile_size_m = _fake_m_for_specialization(size_m)
-    compile_routed_rows = int(compile_size_m) * int(top_k)
-    compile_route_blocks = compile_routed_rows if direct_topk_routes else 1
-    compile_route_slots = compile_route_blocks * int(moe_block_size)
-    packed_route_fake_elements = (
-        compile_routed_rows if direct_topk_routes else compile_route_slots
-    )
+    # Activation, route and workspace buffers are sized per launch, so their
+    # extents stay symbolic: CuTeDSL >= 4.10 rejects a launch whose tensor
+    # differs from a static compile-time extent.
     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     if weight_layout == "modelopt":
         w13_fake = cute.runtime.make_fake_compact_tensor(
@@ -5683,17 +5675,17 @@ def compile_w4a16_fused_moe(
         )
     fc1_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * fc1_cols,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     activated_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * intermediate_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     fc2_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * hidden_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     w13_scales_fake = cute.runtime.make_fake_compact_tensor(
@@ -5734,48 +5726,38 @@ def compile_w4a16_fused_moe(
     )
     packed_routes_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (packed_route_fake_elements,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     block_experts_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_blocks,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     activation_amax_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (num_experts * 2,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     topk_fake = make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4)
     fc1_c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                fc1_cols * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     fc2_c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                hidden_size * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     locks_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (4 * 256 + 2,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
 

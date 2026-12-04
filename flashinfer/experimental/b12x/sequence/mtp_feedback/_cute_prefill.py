@@ -486,7 +486,6 @@ def compile_mtp_prefill_bf16_gemm(
             add_token_path=add_token_path,
             tile_m=tile_m,
         )
-        token_rows = rows // streams if add_token_path else 1
         inputs_fake = cute.runtime.make_fake_compact_tensor(
             cutlass.BFloat16,
             (rows, reduction_width),
@@ -501,12 +500,12 @@ def compile_mtp_prefill_bf16_gemm(
         )
         token_path_fake = cute.runtime.make_fake_compact_tensor(
             cutlass.BFloat16,
-            (token_rows * output_columns,),
+            (cute.sym_int(),),
             assumed_align=16,
         )
         output_fake = cute.runtime.make_fake_compact_tensor(
             cutlass.BFloat16,
-            (rows * output_columns,),
+            (cute.sym_int(),),
             assumed_align=16,
         )
         raise_if_kernel_resolution_frozen(
