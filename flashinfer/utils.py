@@ -204,6 +204,20 @@ def _check_pos_encoding_mode(pos_encoding_mode: str) -> None:
         raise KeyError("Invalid pos_encoding_mode {}".format(pos_encoding_mode))
 
 
+def _check_pos_encoding_mode_supported(
+    backend: str,
+    pos_encoding_mode: str,
+    context: str,
+    unsupported_backends: Tuple[str, ...],
+) -> None:
+    _check_pos_encoding_mode(pos_encoding_mode)
+    if backend in unsupported_backends and pos_encoding_mode != "NONE":
+        raise NotImplementedError(
+            f"{backend} {context} backend does not support position encoding "
+            f"(pos_encoding_mode must be 'NONE'); got {pos_encoding_mode!r}."
+        )
+
+
 def _check_kv_layout(kv_layout: str) -> None:
     if not hasattr(TensorLayout, kv_layout):
         raise KeyError("Invalid kv_layout {}".format(kv_layout))
