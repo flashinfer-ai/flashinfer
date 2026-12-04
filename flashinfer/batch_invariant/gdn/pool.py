@@ -100,11 +100,11 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
     pool's offset, released when that storage is freed, so any view of a long-lived buffer keeps its state)."""
     key = pool_key(pool)
     gp = _POOLS.get(key)
-    if gp is not None and (
-        gp.storage() is not pool.untyped_storage() or int(pool.shape[0]) > gp.slots
-    ):
-        # registered for a storage whose memory has since moved, been released or grown past the slots held
-        gp = None
+    if gp is not None:
+        held = gp.storage()
+        # registered for a storage whose memory has since moved or been released, or grown past the slots held
+        if held is None or held.data_ptr() != key[0] or int(pool.shape[0]) > gp.slots:
+            gp = None
     if gp is None:
         if capturing(pool.device):
             raise RuntimeError(

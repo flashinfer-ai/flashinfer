@@ -137,19 +137,88 @@ def test_state_kept_for_another_storage_is_not_used():
     gdn_pool._POOLS.pop(gdn_pool.pool_key(big), None)
 
 
-def test_first_launches_write_nothing_of_the_callers():
-    from flashinfer.batch_invariant.gdn import step
+def test_state_follows_the_pool_through_another_tensor_object():
+    """A pool handed over as another storage object on the same memory (DLPack) keeps its open rows."""
+    x, s0 = _inputs(6, 13)
+    ref = _reference(x, s0)
+    pool = torch.zeros(2, HV, D, D, device="cuda")
+    pool[1] = s0
+    aliases = []
+    rows = []
+    for t in range(6):
+        p = pool if t % 2 == 0 else torch.from_dlpack(pool)
+        aliases.append(p)
+        rows.append(_bi(p, [1], _cut(x, t, t + 1)))
+    assert torch.equal(torch.cat(rows), ref)
 
+
+def test_span_and_stash_entries_refuse_what_they_cannot_index():
+    x, s0 = _inputs(4, 17)
+    pool = torch.zeros(3, HV, D, D, device="cuda")
+    pool[0] = s0
+    _bi(pool, [0], _cut(x, 0, 1))
+    gp = get_pool(pool, HQ)
+    mod = gdn_pool._module()
+    q, k, v, g, beta = _cut(x, 1, 4)
+    out = torch.empty_like(v)
+    one, zero, three = _i32([0]), _i32([0]), _i32([3])
+    side = gp._side()
+    before = [t.clone() for t in (pool, *side)]
+    bad_side = list(side)
+    bad_side[1] = _strided(side[1])
+    for args in (
+        (q, k, v, g, beta, one, zero, three, _i32([1, 1]), out, pool, *side),
+        (q, k, v, g, beta, one, zero, three, _i32([1]), out[:2], pool, *side),
+        (q, k, v, g, beta, one, zero, three, _i32([1]), out, pool, *bad_side),
+    ):
+        with pytest.raises(RuntimeError):
+            mod.gdn_batch_invariant_decode_span(*args, D**-0.5)
+    rows = gp.slots * spec.CHUNK
+    hist = (
+        torch.zeros(rows, HQ, D, dtype=torch.bfloat16, device="cuda"),
+        torch.zeros(rows, HV, D, dtype=torch.bfloat16, device="cuda"),
+        torch.zeros(rows, HV, device="cuda"),
+        torch.zeros(rows, HV, device="cuda"),
+    )
+    for args in (
+        (k, v, g, beta, one, zero, three, pool, _strided(gp.cnt), *hist),
+        (k, v, g, beta, one, zero, three, pool, gp.cnt, hist[0][:1], *hist[1:]),
+        (k, v, g, beta, one, _i32([0, 0]), three, pool, gp.cnt, *hist),
+    ):
+        with pytest.raises(RuntimeError):
+            mod.gdn_batch_invariant_stash(*args)
+    torch.cuda.synchronize()
+    for t, b in zip((pool, *side), before, strict=True):
+        assert torch.equal(t, b)
+
+
+def test_launches_on_a_slot_that_does_not_exist_write_nothing():
+    """What the module's first launches rely on: a launch whose slot is out of range leaves the pool, its side
+    buffers and the kept rows as they were (a step returns NaN rows)."""
     x, s0 = _inputs(3, 9)
     ref = _reference(x, s0)
     pool = torch.zeros(2, HV, D, D, device="cuda")
     pool[1] = s0
     assert torch.equal(_bi(pool, [1], _cut(x, 0, 1)), ref[0:1])
     gp = get_pool(pool, HQ)
-    before = [t.clone() for t in (pool, *gp._side())]
-    dev = pool.device
-    step._launch_on_no_slot(dev, step._KEYS[dev])
+    mod = gdn_pool._module()
+    side = gp._side()
+    rows = gp.slots * spec.CHUNK
+    hist = (
+        torch.full((rows, HQ, D), 3.0, dtype=torch.bfloat16, device="cuda"),
+        torch.full((rows, HV, D), 3.0, dtype=torch.bfloat16, device="cuda"),
+        torch.full((rows, HV), 3.0, device="cuda"),
+        torch.full((rows, HV), 3.0, device="cuda"),
+    )
+    before = [t.clone() for t in (pool, *side, *hist)]
+    q, k, v, g, beta = _cut(x, 1, 2)
+    none, zero = _i32([-1]), _i32([0])
+    out = torch.zeros_like(v)
+    mod.step(q, k, v, g, beta, none, out, pool, *side, D**-0.5)
+    assert torch.isnan(out.float()).all()
+    mod.span(q, k, v, g, beta, none, zero, zero, zero, gp._no_out, pool, *side, D**-0.5)
+    mod.stash(k, v, g, beta, none, zero, zero, pool, gp.cnt, *hist)
     torch.cuda.synchronize()
-    for t, b in zip((pool, *gp._side()), before, strict=True):
+    for t, b in zip((pool, *side, *hist), before, strict=True):
         assert torch.equal(t, b)
     assert torch.equal(_bi(pool, [1], _cut(x, 1, 2)), ref[1:2])
