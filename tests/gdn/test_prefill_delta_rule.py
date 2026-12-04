@@ -489,6 +489,110 @@ def test_sm12x_prefix_lens_prev_sequence_nan_stays_out(
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize(
+    "seq_lens, prefix_list, target",
+    [
+        # Left-padded middle sequence: its shifted descriptor ends in front
+        # of the next sequence, both with a partial tail and in a single
+        # tile that holds the left pad and the tail at once.
+        ([100, 100, 100], [0, 30, 0], 1),
+        ([100, 20, 100], [0, 30, 0], 1),
+        # Nonzero prefix on sequence 0: its shifted descriptor starts before
+        # the first token of the batch.
+        ([100, 100], [30, 0], 0),
+        ([20, 100], [30, 0], 0),
+    ],
+)
+@pytest.mark.parametrize("nonfinite_input", ["q", "k", "v", "g", "beta"])
+@pytest.mark.parametrize("nonfinite_value", ["nan", "inf"])
+def test_sm12x_prefix_lens_next_sequence_nan_stays_out(
+    qkv_factory,
+    nonfinite_value: str,
+    nonfinite_input: str,
+    seq_lens: list[int],
+    prefix_list: list[int],
+    target: int,
+    seed: int = 0,
+):
+    """A left-padded sequence's descriptor is clipped at its real end, so a
+    NaN or Inf in the next sequence's first token must not leak into the
+    left-padded sequence's output, final state or checkpoints (issue #9372)."""
+    _skip_if_not_sm12x()
+    random.seed(seed)
+    torch.random.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+
+    num_q_heads, num_k_heads, num_v_heads = 2, 2, 4
+    head_size = 128
+    num_sab_heads = max(num_q_heads, num_v_heads)
+    total_seqlen = sum(seq_lens)
+    every = 64
+    counts = [
+        (p + n) // every - p // every
+        for p, n in zip(prefix_list, seq_lens, strict=True)
+    ]
+    starts = exclusive_cumsum(seq_lens)
+    ckpt_starts = exclusive_cumsum(counts)
+    device = torch.device("cuda")
+
+    with device:
+        q, k, v = qkv_factory(
+            seq_lens, num_q_heads, num_k_heads, num_v_heads, head_size, torch.bfloat16
+        )
+        q = torch.nn.functional.normalize(q, p=2.0, dim=-1)
+        k = torch.nn.functional.normalize(k, p=2.0, dim=-1)
+        alpha = 0.9 + 0.1 * torch.rand(total_seqlen, num_sab_heads)
+        beta = torch.rand(total_seqlen, num_sab_heads)
+        initial_state = 0.1 * torch.randn(
+            len(seq_lens), num_sab_heads, head_size, head_size
+        )
+        cu_seqlens = torch.tensor(starts, dtype=torch.int64)
+        prefix_lens = torch.tensor(prefix_list, dtype=torch.int64)
+        checkpoint_cu_starts = torch.tensor(ckpt_starts, dtype=torch.int64)
+
+    def run(inputs):
+        ckpts = torch.full(
+            (sum(counts), num_sab_heads, head_size, head_size),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        )
+        o, state = chunk_gated_delta_rule(
+            **inputs,
+            scale=None,
+            initial_state=initial_state.clone(),
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            use_cp=False,
+            state_checkpoints=ckpts,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_every_n_tokens=every,
+            prefix_lens=prefix_lens,
+        )
+        lo, hi = starts[target], starts[target + 1]
+        c_lo = ckpt_starts[target]
+        target_ckpts = ckpts[c_lo : c_lo + counts[target]]
+        return o[lo:hi], state[target], target_ckpts
+
+    inputs = dict(q=q, k=k, v=v, g=alpha, beta=beta)
+    ref_o, ref_state, ref_checkpoints = run(inputs)
+
+    poisoned = inputs[nonfinite_input].clone()
+    poisoned[starts[target + 1]] = float(nonfinite_value)  # next sequence's first token
+    o, state, checkpoints = run({**inputs, nonfinite_input: poisoned})
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(o, ref_o, atol=0, rtol=0)
+    torch.testing.assert_close(state, ref_state, atol=0, rtol=0)
+    if counts[target] > 0:
+        torch.testing.assert_close(checkpoints, ref_checkpoints, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+# 64: every CP chunk is one block, so the tail sits at blk == 0. 128: the
+# tail of [100, ...] and [200, ...] sits at blk == 1 of its chunk.
+@pytest.mark.parametrize("cp_chunk_len", [64, 128])
 @pytest.mark.parametrize("checkpoint_every_n_tokens", [0, 64])
 @pytest.mark.parametrize("seq_lens", [[100, 128], [200, 128]])
 @pytest.mark.parametrize("nonfinite_input", ["q", "k", "v", "g", "beta"])
@@ -499,6 +603,7 @@ def test_sm12x_cp_next_sequence_nan_stays_out_of_partial_tail(
     nonfinite_input: str,
     seq_lens: list[int],
     checkpoint_every_n_tokens: int,
+    cp_chunk_len: int,
     seed: int = 0,
 ):
     """SM120 context-parallel prefill (T-precompute, MN-precompute, and main
@@ -553,7 +658,7 @@ def test_sm12x_cp_next_sequence_nan_stays_out_of_partial_tail(
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=False,
             use_cp=True,
-            _cp_chunk_len=64,
+            _cp_chunk_len=cp_chunk_len,
             **kwargs,
         )
         checkpoints = kwargs.get("state_checkpoints")
