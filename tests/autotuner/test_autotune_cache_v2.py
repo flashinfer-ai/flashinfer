@@ -150,6 +150,35 @@ def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
         assert all(hit.tactic == 1 for hit in AutoTuner.get()._managed_decoded.values())
     entry = json.loads(_entry_files(cache_root)[0].read_text())
     assert entry["tactic"] == 1
+    AutoTuner.get().save_configs(str(cache_root / "legacy.json"))
+
+    # The persisted descriptor and its local execution form have distinct
+    # blocklist identities; a hit must not bypass the latter.
+    AutoTuner.get()._blocklist.is_blocked = lambda op, runner, tactic: tactic == (
+        9,
+        "rank-local",
+    )
+    _fresh_process()
+    AutoTuner.get()._blocklist.is_blocked = lambda op, runner, tactic: tactic == (
+        9,
+        "rank-local",
+    )
+    with autotune_v2(mode="replay"):
+        _, tactic = AutoTuner.get().choose_one(
+            _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+        )
+    assert tactic == -1
+
+    _fresh_process()
+    AutoTuner.get().load_configs(str(cache_root / "legacy.json"))
+    AutoTuner.get()._blocklist.is_blocked = lambda op, runner, tactic: tactic == (
+        9,
+        "rank-local",
+    )
+    _, tactic = AutoTuner.get().choose_one(
+        _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+    )
+    assert tactic == -1
 
 
 def test_fresh_process_reuses_entry_without_profiling(cache_root, monkeypatch):

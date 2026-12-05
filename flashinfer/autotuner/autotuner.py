@@ -2943,9 +2943,12 @@ class AutoTuner:
                     if r.can_resolve_tactic(inputs, stored_tactic):
                         try:
                             tactic = r.resolve_tactic(inputs, stored_tactic)
-                            winners[cache_key] = (tactic, stored_profile)
                         except Exception:
                             continue
+                        if blocked(type(r).__name__, tactic):
+                            winners[cache_key] = (stored_tactic, stored_profile)
+                            continue
+                        winners[cache_key] = (tactic, stored_profile)
                     if profiling_candidates is not None:
                         covered = self._profiling_cache_candidates.get(
                             (winner_identity, cache_key)
@@ -3056,6 +3059,8 @@ class AutoTuner:
                                 tactic = runners[r_id].resolve_tactic(inputs, tactic)
                             except Exception:
                                 continue
+                            if blocked(runner_name, tactic):
+                                continue
                             # Keep the persisted descriptor as the legacy
                             # source; only this lookup uses its local form.
                         if report is not None:
@@ -3164,6 +3169,8 @@ class AutoTuner:
                         try:
                             tactic = runners[r_id].resolve_tactic(inputs, tactic)
                         except Exception:
+                            continue
+                        if blocked(runner_name, tactic):
                             continue
                     # Promote winner and provenance together within this store's
                     # partition; replay may promote entries of unknown policy.
