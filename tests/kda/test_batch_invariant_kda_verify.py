@@ -269,13 +269,14 @@ def call_operator(p, packed):
 
 def test_verify_adds_no_fingerprint_source():
     """The verify's own kernel holds no row arithmetic and is not a source of the class (the store it needs lives in
-    the step kernel's header, which is one)."""
+    the step kernel, which is one)."""
     sources = spec.TERM_SOURCES + spec.TERM_INCLUDES + spec.TERM_CSRC
     assert sources == (
         "kda_kernels/kda_chunked_bt16.py",
-        "jit/kda_batch_invariant.py",
-        "flashinfer/kda/batch_invariant_decode.cuh",
-        "kda_batch_invariant.cu",
+        "batch_invariant/kda/step_kernel.py",
+        "batch_invariant/kda/cute_ext.py",
+        "batch_invariant/kda/ptx.py",
+        "batch_invariant/fp_interface/cute.py",
     )
     assert bi.class_name("recurrent_kda") == "kda.bf16.c16"
 

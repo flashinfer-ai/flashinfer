@@ -85,6 +85,8 @@ MODULE_ROOTS: Dict[str, Tuple[str, ...]] = {
         "fused_moe/batch_invariant/mx_permute.py",
         "fused_moe/batch_invariant/combine.py",
     ),
+    # the decode step of the KDA class and its inline-PTX instruction set
+    "batch_invariant_kda": ("batch_invariant/kda/step_kernel.py",),
     # the NVFP4 MoE classes' row-mapped per-token quantization (the quantizer class's kernel with a destination row map)
     "batch_invariant_moe_nvfp4_quant": (
         "fused_moe/batch_invariant/blocks/quant_nvfp4.py",
