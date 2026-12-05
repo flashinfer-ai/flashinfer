@@ -1325,6 +1325,7 @@ class TPMoESparseFP4Binding:
     activation_amax: torch.Tensor | None = None
     layer_idx: int | None = None
     plan: object | None = None
+    decode_config: MoeDecodeConfig | None = None
 
     def run(self) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
         return b12x_sparse_moe_fp4(binding=self)
@@ -4396,6 +4397,7 @@ def _alloc_workspace(
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    source_format: str = "modelopt_nvfp4",
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -4422,6 +4424,7 @@ def _alloc_workspace(
         dynamic_tile_n=dynamic_tile_n,
         dynamic_route_mode=dynamic_route_mode,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
+        source_format=source_format,
     )
     if pool is not None:
         if storage_key is None:
@@ -8142,6 +8145,7 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -8217,6 +8221,7 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -9847,6 +9852,7 @@ def build_tp_moe_fp4_binding(
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
+    deterministic_output: bool | None = None,
 ) -> TPMoEFP4Binding:
     workspace = scratch
     if not isinstance(experts, B12XFP4ExpertWeights):
@@ -9901,10 +9907,12 @@ def build_tp_moe_fp4_binding(
         hidden_size=k,
     )
     num_topk = int(topk_ids.shape[1])
-    requested_deterministic_output = _dynamic_deterministic_output_enabled(
-        quant_mode=quant_mode,
-        device=a.device,
-    )
+    if deterministic_output is None:
+        deterministic_output = _dynamic_deterministic_output_enabled(
+            quant_mode=quant_mode,
+            device=a.device,
+        )
+    requested_deterministic_output = bool(deterministic_output)
     plan = plan_tp_moe_execution(
         num_tokens=m,
         num_topk=num_topk,
@@ -10269,6 +10277,7 @@ def build_tp_moe_sparse_fp4_binding(
     swiglu_beta: float | None = None,
     activation_amax: torch.Tensor | None = None,
     layer_idx: int | None = None,
+    decode_config: MoeDecodeConfig | None = None,
 ) -> TPMoESparseFP4Binding:
     if not isinstance(scratch, (TPMoEWorkspace, TPW4A16Workspace, TPMoEWorkspacePool)):
         raise TypeError("scratch must be a TP MoE scratch object")
@@ -10327,6 +10336,7 @@ def build_tp_moe_sparse_fp4_binding(
         swiglu_beta=swiglu_beta,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
+        decode_config=decode_config,
     )
 
 
@@ -14514,14 +14524,11 @@ def b12x_route_experts_fast(
     )
 
 
-def b12x_sparse_moe_fp4(
-    *, binding: TPMoESparseFP4Binding, route_topk_launcher=None
-) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
-    """Execute a fully bound ``gate -> top-k -> routed experts`` block."""
-    if not isinstance(binding, TPMoESparseFP4Binding):
-        raise TypeError("binding must be a TPMoESparseFP4Binding")
+def _select_sparse_routing(
+    binding: TPMoESparseFP4Binding, route_topk_launcher=None
+) -> B12XTopKRouting:
+    """Validate the sparse routing arguments and select the top-k routing."""
     hidden_states = binding.hidden_states
-    experts = binding.experts
     workspace = binding.scratch
     routing = binding.routing
     top_k = binding.top_k
@@ -14534,21 +14541,6 @@ def b12x_sparse_moe_fp4(
     image_correction_bias = binding.image_correction_bias
     image_mask = binding.image_mask
     routed_scaling_factor = binding.routed_scaling_factor
-    output = binding.output
-    return_routing = binding.return_routing
-    input_scales_static = binding.input_scales_static
-    fast_math = binding.fast_math
-    quant_mode = binding.quant_mode
-    swiglu_limit = binding.swiglu_limit
-    swiglu_alpha = binding.swiglu_alpha
-    swiglu_beta = binding.swiglu_beta
-    activation_amax = binding.activation_amax
-    layer_idx = binding.layer_idx
-
-    quant_mode_normalized = _select_prepared_quant_mode(
-        experts,
-        quant_mode,
-    )
 
     if routing is not None:
         if (
@@ -14588,6 +14580,53 @@ def b12x_sparse_moe_fp4(
         )
 
     _validate_sparse_routing(hidden_states, selected)
+    return selected
+
+
+def b12x_sparse_moe_fp4(
+    *,
+    binding: TPMoESparseFP4Binding,
+    route_topk_launcher=None,
+    decode_config: MoeDecodeConfig | None = None,
+    deterministic_output: bool | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
+    """Execute a fully bound ``gate -> top-k -> routed experts`` block.
+
+    ``routed_scaling_factor`` scales gate-derived routing weights inside the
+    top-k route kernel. Caller-supplied ``routing`` weights are not scaled by
+    the kernel, so the factor is applied to their output instead.
+    """
+    if not isinstance(binding, TPMoESparseFP4Binding):
+        raise TypeError("binding must be a TPMoESparseFP4Binding")
+    config = decode_config if decode_config is not None else binding.decode_config
+    if config is None:
+        raise ValueError(
+            "b12x_sparse_moe_fp4 requires a decode_config. Declare the MoE with "
+            "fused_moe.plan_execution() and run it with fused_moe.run_sparse(), "
+            "or pass decode_config to build_tp_moe_sparse_fp4_binding()."
+        )
+    hidden_states = binding.hidden_states
+    experts = binding.experts
+    workspace = binding.scratch
+    routing = binding.routing
+    routed_scaling_factor = binding.routed_scaling_factor
+    output = binding.output
+    return_routing = binding.return_routing
+    input_scales_static = binding.input_scales_static
+    fast_math = binding.fast_math
+    quant_mode = binding.quant_mode
+    swiglu_limit = binding.swiglu_limit
+    swiglu_alpha = binding.swiglu_alpha
+    swiglu_beta = binding.swiglu_beta
+    activation_amax = binding.activation_amax
+    layer_idx = binding.layer_idx
+
+    quant_mode_normalized = _select_prepared_quant_mode(
+        experts,
+        quant_mode,
+    )
+
+    selected = _select_sparse_routing(binding, route_topk_launcher)
 
     moe_binding = build_tp_moe_fp4_binding(
         scratch=workspace,
@@ -14604,9 +14643,11 @@ def b12x_sparse_moe_fp4(
         swiglu_beta=swiglu_beta,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
+        decode_config=config,
+        deterministic_output=deterministic_output,
     )
     routed_output = b12x_moe_fp4(binding=moe_binding)
-    if routed_scaling_factor != 1.0:
+    if routing is not None and routed_scaling_factor != 1.0:
         routed_output.mul_(routed_scaling_factor)
     if return_routing:
         return routed_output, selected
