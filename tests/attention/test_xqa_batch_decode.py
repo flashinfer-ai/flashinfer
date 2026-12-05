@@ -1330,6 +1330,77 @@ def test_xqa_batch_decode_mask_mode_deterministic(
     )
 
 
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize(
+    "make_bad_mask",
+    [
+        lambda m: m[0].contiguous(),  # one [q_len, row] block shared by the batch
+        lambda m: m[:1].expand_as(m),  # stride-0 view: right shape, one block of data
+        lambda m: m.view(torch.int32),  # wrong packing dtype
+        lambda m: torch.cat([m.new_zeros(1), m.flatten()])[1:].view_as(m),  # 2 mod 4
+    ],
+    ids=["shared", "expanded", "int32", "misaligned"],
+)
+def test_xqa_batch_decode_rejects_mask_not_covering_the_batch(make_bad_mask):
+    """The kernel offsets the draft mask per request from a raw pointer, so a mask
+    without one packed uint16 row per query token must raise instead of being
+    read past its end."""
+    batch_size, q_len, page_size, num_kv_heads, head_dim = 3, 4, 16, 2, 128
+    kv_cache = torch.zeros(
+        batch_size, 2, page_size, num_kv_heads, head_dim, device=GPU_DEVICE
+    ).bfloat16()
+    q = torch.zeros(
+        batch_size * q_len, 4 * num_kv_heads, head_dim, device=GPU_DEVICE
+    ).bfloat16()
+    mask = generate_spec_dec_mask(batch_size, q_len, GPU_DEVICE, "causal")
+    with pytest.raises(AssertionError, match="one row of 2 per query token"):
+        flashinfer.decode.xqa_batch_decode_with_kv_cache(
+            q,
+            kv_cache,
+            create_workspace_buffers(GPU_DEVICE)[0],
+            torch.arange(batch_size, dtype=torch.int32, device=GPU_DEVICE)[:, None],
+            torch.full((batch_size,), 8, dtype=torch.int32, device=GPU_DEVICE),
+            8,
+            q_len_per_req=q_len,
+            mask=make_bad_mask(mask),
+        )
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+def test_xqa_batch_decode_accepts_mask_larger_than_the_batch():
+    """A mask preallocated for a larger batch (vLLM sizes it for max_num_reqs) must
+    be accepted, with only its first batch_size blocks read."""
+    batch_size, q_len, page_size, num_kv_heads, head_dim = 3, 4, 16, 2, 128
+    torch.manual_seed(0)
+    kv_cache = torch.randn(
+        batch_size, 2, page_size, num_kv_heads, head_dim, device=GPU_DEVICE
+    ).bfloat16()
+    q = torch.randn(
+        batch_size * q_len, 4 * num_kv_heads, head_dim, device=GPU_DEVICE
+    ).bfloat16()
+    mask = generate_spec_dec_mask(batch_size + 2, q_len, GPU_DEVICE, "causal")
+    out_larger, out_exact = (
+        flashinfer.decode.xqa_batch_decode_with_kv_cache(
+            q,
+            kv_cache,
+            create_workspace_buffers(GPU_DEVICE)[0],
+            torch.arange(batch_size, dtype=torch.int32, device=GPU_DEVICE)[:, None],
+            torch.full((batch_size,), 8, dtype=torch.int32, device=GPU_DEVICE),
+            8,
+            q_len_per_req=q_len,
+            mask=m,
+        )
+        for m in (mask, mask[:batch_size])
+    )
+    assert torch.equal(out_larger, out_exact)
+
+
 if __name__ == "__main__":
     # Run a simple test case
     test_xqa_batch_decode(
