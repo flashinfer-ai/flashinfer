@@ -106,12 +106,37 @@ class BatchAttention:
             dtype=torch.uint8,
             device=torch.device(device),
         )
-        self.page_locked_int_workspace_buffer = torch.empty(
-            8 * 1024 * 1024,
-            dtype=torch.uint8,
-            device=torch.device("cpu"),
-            pin_memory=True,
-        )
+        self._device = self.int_workspace_buffer.device
+        # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (#6533, #10351)
+        self._page_locked_int_workspace_buffers = [
+            torch.empty(
+                8 * 1024 * 1024,
+                dtype=torch.uint8,
+                device=torch.device("cpu"),
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self._device):
+            self._page_locked_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._page_locked_buffer_idx = 0
+        self.page_locked_int_workspace_buffer = self._page_locked_int_workspace_buffers[
+            0
+        ]
+
+    def __del__(self) -> None:
+        try:
+            if (
+                hasattr(self, "_page_locked_copy_events")
+                and torch.cuda.is_initialized()
+            ):
+                for ev in self._page_locked_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
 
     @flashinfer_api
     def plan(
@@ -223,10 +248,16 @@ class BatchAttention:
         # No addtional buf allocated for CUDA graph tensor
         # Allocate outside FlashInfer
         self._kv_indices = kv_indices
+        buf_idx = self._page_locked_buffer_idx % 2
+        ev = self._page_locked_copy_events[buf_idx]
+        if not ev.query():
+            ev.synchronize()
+        pin_buf = self._page_locked_int_workspace_buffers[buf_idx]
+        self.page_locked_int_workspace_buffer = pin_buf
         self._plan_info = self.module.plan(
             self.float_workspace_buffer,
             self.int_workspace_buffer,
-            self.page_locked_int_workspace_buffer,
+            pin_buf,
             qo_indptr_host,
             kv_indptr_host,
             kv_len_arr_host,
@@ -236,6 +267,8 @@ class BatchAttention:
             head_dim_vo,
             causal,
         )
+        ev.record(torch.cuda.current_stream(self._device))
+        self._page_locked_buffer_idx += 1
 
     @flashinfer_api
     def prewarm_paged_kv_stride_variant(self, variant: str = "independent") -> None:

@@ -449,8 +449,13 @@ class BlockSparseAttentionWrapper:
             self._kv_lens_buffer = torch.empty(
                 (0,), dtype=torch.int32, device=self.device
             )
-            self._pin_memory_int_workspace_buffer = torch.empty(
-                (0,), dtype=torch.uint8, device="cpu"
+            self._pin_memory_int_workspace_buffers = [
+                torch.empty((0,), dtype=torch.uint8, device="cpu")
+            ]
+            self._pin_memory_copy_events: list[torch.cuda.Event] = []
+            self._pin_buffer_idx = 0
+            self._pin_memory_int_workspace_buffer = (
+                self._pin_memory_int_workspace_buffers[0]
             )
         else:
             self._int_workspace_buffer = torch.empty(
@@ -459,11 +464,23 @@ class BlockSparseAttentionWrapper:
             self._kv_lens_buffer = torch.empty(
                 (32768,), dtype=torch.int32, device=self.device
             )
-            self._pin_memory_int_workspace_buffer = torch.empty(
-                self._int_workspace_buffer.shape,
-                dtype=torch.uint8,
-                pin_memory=True,
-                device="cpu",
+            # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (#6533, #10351)
+            self._pin_memory_int_workspace_buffers = [
+                torch.empty(
+                    self._int_workspace_buffer.shape,
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                    device="cpu",
+                )
+                for _ in range(2)
+            ]
+            with torch.cuda.device(self.device):
+                self._pin_memory_copy_events = [
+                    torch.cuda.Event(enable_timing=False) for _ in range(2)
+                ]
+            self._pin_buffer_idx = 0
+            self._pin_memory_int_workspace_buffer = (
+                self._pin_memory_int_workspace_buffers[0]
             )
         self._use_cuda_graph = False
         self._kv_layout = "NHD"
@@ -478,6 +495,15 @@ class BlockSparseAttentionWrapper:
         self.M: Optional[int] = None
         self.N: Optional[int] = None
         self._cake_vsa_plan: Optional[dict] = None
+
+    def __del__(self) -> None:
+        try:
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                for ev in self._pin_memory_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
 
     def reset_workspace_buffer(
         self,
@@ -496,16 +522,38 @@ class BlockSparseAttentionWrapper:
             The new int workspace buffer, the device of the new int workspace buffer should
             be the same as the device of the input tensors.
         """
+        for ev in getattr(self, "_pin_memory_copy_events", ()):
+            if not ev.query():
+                ev.synchronize()
         self._float_workspace_buffer = float_workspace_buffer
+        self.device = float_workspace_buffer.device
         self._int_workspace_buffer = int_workspace_buffer
         self._workspace_size = (
             float_workspace_buffer.numel() * float_workspace_buffer.element_size()
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            pin_memory=True,
-        )
+        if self._backend == "cake":
+            self._pin_memory_int_workspace_buffers = [
+                torch.empty((0,), dtype=torch.uint8, device="cpu")
+            ]
+            self._pin_memory_copy_events = []
+        else:
+            self._pin_memory_int_workspace_buffers = [
+                torch.empty(
+                    self._int_workspace_buffer.shape,
+                    dtype=self._int_workspace_buffer.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                for _ in range(2)
+            ]
+            with torch.cuda.device(self.device):
+                self._pin_memory_copy_events = [
+                    torch.cuda.Event(enable_timing=False) for _ in range(2)
+                ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
 
     @flashinfer_api
     def plan(
@@ -1251,10 +1299,16 @@ class BlockSparseAttentionWrapper:
                 logits_soft_cap > 0,  # use_logits_soft_cap
             )
 
+            buf_idx = self._pin_buffer_idx % 2
+            ev = self._pin_memory_copy_events[buf_idx]
+            if not ev.query():
+                ev.synchronize()
+            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+            self._pin_memory_int_workspace_buffer = pin_buf
             self._plan_info = self._cached_module.plan(
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
-                self._pin_memory_int_workspace_buffer,
+                pin_buf,
                 kv_indptr_host,
                 num_blocks_row,
                 num_qo_heads,
@@ -1268,6 +1322,8 @@ class BlockSparseAttentionWrapper:
                 torch.empty(0, dtype=q_data_type),
                 torch.empty(0, dtype=kv_data_type),
             )
+            ev.record(torch.cuda.current_stream(self.device))
+            self._pin_buffer_idx += 1
         else:
             # if the operation is compute-bound, we use the tensor-core implementation
             self._use_tensor_cores = True
@@ -1310,10 +1366,16 @@ class BlockSparseAttentionWrapper:
                 kv_lens_arr_host,
             )
 
+            buf_idx = self._pin_buffer_idx % 2
+            ev = self._pin_memory_copy_events[buf_idx]
+            if not ev.query():
+                ev.synchronize()
+            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+            self._pin_memory_int_workspace_buffer = pin_buf
             args = [
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
-                self._pin_memory_int_workspace_buffer,
+                pin_buf,
                 qo_indptr_host,
                 kv_indptr_host,
                 kv_lens_arr_host,
@@ -1337,6 +1399,8 @@ class BlockSparseAttentionWrapper:
             self._plan_info = self._cached_module.plan(
                 *args,
             )
+            ev.record(torch.cuda.current_stream(self.device))
+            self._pin_buffer_idx += 1
 
         self._pos_encoding_mode = pos_encoding_mode
         self._use_fp16_qk_reduction = use_fp16_qk_reduction
@@ -1753,12 +1817,24 @@ class VariableBlockSparseAttentionWrapper:
         self._kv_lens_buffer = torch.empty(
             (32768,), dtype=torch.int32, device=self.device
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
-        )
+        # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (#6533, #10351)
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=torch.uint8,
+                pin_memory=True,
+                device="cpu",
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
         self._use_cuda_graph = False
         self._kv_layout = "NHD"
         self._qo_indptr: Optional[torch.Tensor] = None
@@ -1766,6 +1842,15 @@ class VariableBlockSparseAttentionWrapper:
         self._paged_kv_indices_buf: Optional[torch.Tensor] = None
         self._paged_kv_last_page_len: Optional[torch.Tensor] = None
         self._backend = backend
+
+    def __del__(self) -> None:
+        try:
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                for ev in self._pin_memory_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
 
     def reset_workspace_buffer(
         self,
@@ -1784,16 +1869,32 @@ class VariableBlockSparseAttentionWrapper:
             The new int workspace buffer, the device of the new int workspace buffer should
             be the same as the device of the input tensors.
         """
+        for ev in getattr(self, "_pin_memory_copy_events", ()):
+            if not ev.query():
+                ev.synchronize()
         self._float_workspace_buffer = float_workspace_buffer
+        self.device = float_workspace_buffer.device
         self._int_workspace_buffer = int_workspace_buffer
         self._workspace_size = (
             float_workspace_buffer.numel() * float_workspace_buffer.element_size()
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            pin_memory=True,
-        )
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=self._int_workspace_buffer.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
 
     @flashinfer_api
     def plan(
@@ -2084,10 +2185,16 @@ class VariableBlockSparseAttentionWrapper:
             kv_lens_arr_host,
         )
 
+        buf_idx = self._pin_buffer_idx % 2
+        ev = self._pin_memory_copy_events[buf_idx]
+        if not ev.query():
+            ev.synchronize()
+        pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+        self._pin_memory_int_workspace_buffer = pin_buf
         args = [
             self._float_workspace_buffer,
             self._int_workspace_buffer,
-            self._pin_memory_int_workspace_buffer,
+            pin_buf,
             qo_indptr_host,
             kv_indptr_host,
             kv_lens_arr_host,
@@ -2111,6 +2218,8 @@ class VariableBlockSparseAttentionWrapper:
         self._plan_info = self._cached_module.plan(
             *args,
         )
+        ev.record(torch.cuda.current_stream(self.device))
+        self._pin_buffer_idx += 1
 
         self._pos_encoding_mode = pos_encoding_mode
         self._use_fp16_qk_reduction = use_fp16_qk_reduction
