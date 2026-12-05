@@ -4020,6 +4020,17 @@ class AutoTuner:
                 ).file_key
             )
 
+    def _blocklisted_managed_record(
+        self, store, custom_op: str, key: ProfilingCacheKey
+    ) -> bool:
+        """Whether the managed record for *key* holds a blocklisted tactic."""
+        if not self._blocklist.is_loaded:
+            return False
+        record = store._lookup_record(key.file_key)
+        return record is not None and self._blocklist.is_blocked(
+            custom_op, record.runner, record.tactic
+        )
+
     def _discard_profile_cache(
         self,
         custom_op,
@@ -4036,6 +4047,10 @@ class AutoTuner:
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        A managed record whose tactic this process's tactics blocklist lists
+        stays on disk: no lookup here serves it, and the store is shared with
+        processes that may run without the blocklist. A successful retune
+        overwrites it through publish.
         """
         winners = self._winner_cache()
         ranked = self._ranked_cache()
@@ -4082,7 +4097,9 @@ class AutoTuner:
                     )
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
-                    if key.file_key != republish_key:
+                    if key.file_key != republish_key and not (
+                        self._blocklisted_managed_record(store, custom_op, key)
+                    ):
                         store.discard(key.file_key)
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
