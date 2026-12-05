@@ -129,6 +129,8 @@ exclude = [
 "flashinfer.experimental.cake_nvfp4_per_token" = ["csrc/**"]
 # CUDA sources of the experimental SM120 DSA indexer, JIT-compiled on first use.
 "flashinfer.experimental.sm120_dsa_indexer" = ["csrc/**"]
+# CUDA sources of the experimental SM90 Mamba2 SSD prefill backend, JIT-compiled on first use.
+"flashinfer.experimental.sm90_ssd_combined" = ["csrc/**", "README.md"]
 # JIT source closure for the experimental SM107 QSA token indexer.
 "flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
 # Route catalog of the experimental SM120 paged MQA-logits export, read at runtime next to its module.
