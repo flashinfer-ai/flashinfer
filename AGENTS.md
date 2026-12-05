@@ -68,6 +68,9 @@ JIT-only and tested under `tests/experimental/`. Follow the
 ## Validation and performance
 
 Run the tests affected by a change and the changed-file pre-commit hooks.
+Keep `.devcontainer/*/devcontainer.json` strict JSON, without comments or trailing
+commas, though Dev Containers accepts both: CI parses them with
+`ci/validate_cuda_versions.py`, outside pre-commit, so run it after editing them.
 Tests under `tests/cpu` must run without a GPU; public test runs have a separate
 CPU lane. Use the regular/full suites when the scope warrants them. Guard tests with
 `flashinfer.utils` architecture checks or the API's backend-support helpers;
@@ -147,12 +150,14 @@ python3 scripts/infra/guardword_hooks.py setup --non-interactive
 ```
 
 - **The scanner location comes from the environment.** On NVIDIA's network or VPN, setup finds
-  it through <https://nv/flashinfer-scanner>. Elsewhere, setup reads it from
-  `FLASHINFER_SCAN_REPO_URL` (for example, an agent secret), and needs none when a scanner
-  checkout already exists in `~/.flashinfer-guardwords-scan` (the devcontainers keep it in a
-  volume across rebuilds). Otherwise, ask the user, who can find it in the internal setup
-  instructions. The address itself is internal: never write it, or what the short link
-  resolves to, into files, commits, PR text, or comments.
+  it through <https://nv/flashinfer-scanner>, except in the devcontainers, whose images lack
+  NVIDIA's certificates. Elsewhere, setup reads it from `FLASHINFER_SCAN_REPO_URL` (for example,
+  an agent secret; the devcontainers pass it through from the host), and needs none when a
+  scanner checkout already exists in `~/.flashinfer-guardwords-scan` (the devcontainers keep it
+  in a volume across rebuilds). Otherwise, ask the user for it: they can open the short link
+  in a browser on NVIDIA's network or VPN and copy the address of the page it opens. The
+  address itself is internal: never write it, or what the short link resolves to, into files,
+  commits, PR text, or comments.
 - **If setup or `status` fails, do not push or open a PR.** Report what failed (for example,
   the environment cannot reach NVIDIA's network) and leave the work local for the user.
 - **Never bypass a guardword failure.** Do not use `--no-verify`, `SKIP=guardwords`, or a

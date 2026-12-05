@@ -118,7 +118,8 @@ class RoutingConfig:
     topk_group : int or None
         Number of groups selected in DeepSeekV3.
     routed_scaling_factor : float or None
-        Fixed routing weight scaling (DeepSeekV3).
+        Fixed routing weight scaling (DeepSeekV3, MiniMax2, LogitBiasSigmoid,
+        LogitBiasSigmoidRenorm).
     """
 
     num_experts: int
@@ -3818,7 +3819,7 @@ class BatchInvariantBf16Config:
     ``RenormalizeNaive``, ``Sigmoid``, ``SigmoidRenorm``, ``TopK``, ``Llama4`` (``top_k = 1``), ``TopKSigmoid`` and
     ``DeepSeekV3`` with or without expert groups), the pre-routed modes take the caller's ids and weights under any
     ``RoutingConfig``: a routing term the from-logits mode has no class for (the group shape rule, ``Llama4`` with
-    ``top_k > 1``, ``MiniMax2``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
+    ``top_k > 1``, ``MiniMax2``, ``LogitBiasSigmoid``, ``LogitBiasSigmoidRenorm``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
     its argument below, so a masked expert keeps a positive score of the smallest magnitudes; while ``top_k`` unmasked
     experts exist it is never selected and the weights are exactly those of the row without it, otherwise masked experts
     fill the remaining slots (in index order; by their bias for the biased methods) with such weights, and a fully masked
@@ -4909,7 +4910,7 @@ class MoEActivationPack:
       ids and BF16 or FP32 weights directly, avoiding packed-id construction.
       The launcher consumes the weights in their native dtype.
     * ``FromLogits`` — **in-kernel**: the caller passes raw ``routing_logits`` (and, for bias-aware
-      methods like DeepSeekV3/MiniMax2, ``routing_bias``); the kernel computes the top-k selection
+      methods like DeepSeekV3/MiniMax2/LogitBiasSigmoid, ``routing_bias``); the kernel computes the top-k selection
       itself per ``RoutingConfig.method``.  ``topk_ids`` / ``topk_weights`` stay ``None`` — the
       runner allocates internal kernel-filled buffers, and the routing result is not surfaced
       back through the pack (routing replay is a separate, future capability). TRTLLM FP4,

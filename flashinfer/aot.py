@@ -34,6 +34,9 @@ from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
 from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.allreduce_fusion_ws2_specialized import (
+    gen_allreduce_fusion_ws2_specialized_module,
+)
 from .jit.attention import (
     gen_batch_decode_module,
     gen_batch_mla_module,
@@ -1222,6 +1225,10 @@ def gen_all_modules(
             jit_specs.append(gen_trtllm_comm_module())
         if has_sm100 or has_sm103:
             jit_specs.append(gen_trtllm_mnnvl_comm_module())
+        # Specialized two-rank AR + residual + RMSNorm (allreduce_fusion on compute
+        # capability 10.3): one module, built for the exact sm_103a target only.
+        if has_sm103a_exact:
+            jit_specs.append(gen_allreduce_fusion_ws2_specialized_module())
         if has_sm100 or has_sm103 or has_sm110:
             # dcp_alltoall: kernel itself supports SM90+, but ptxas 12.6.0 has
             # a known state-space inference bug on cp.async.bulk that aborts

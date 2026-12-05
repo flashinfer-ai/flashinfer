@@ -464,10 +464,9 @@ class MoEEpMegaLayer(nn.Module):
         ``quantize_input=False`` — pre-quantized activations and scales
         cannot be fabricated here.
 
-        For logical EPLB routes, pass the actual input and EPLB buffers so
-        warmup compiles the same staging path as :meth:`forward`.
-        Disable recording in the EPLB buffers to keep warmup out of the
-        load counters.
+        For logical EPLB routes, warm each staging path with a nonempty batch
+        and the EPLB buffers on every EP rank. A zero-row batch does not compile
+        the packed stager. Disable EPLB recording during warmup.
         """
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise MoEEpConfigError(
@@ -799,10 +798,15 @@ class MoEEpMegaLayer(nn.Module):
         Block-scaled CuTeDSL backends on SM100, SM103, and SM107 support
         fused mapping with BF16 inputs or packed activations and scales. Use
         fixed knobs with fused staging enabled and batch invariance disabled.
-        On SM107, disable route-value checks. Warm up with the same routing
-        mode before capture and keep the buffers alive until graph retirement.
+        EPLB requires finalized output. On SM107, disable route-value checks.
+        Warm up with the same routing mode before capture and keep the
+        buffers alive until graph retirement.
         """
         if self._kernel.supports_unfinalized_output:
+            if eplb_routing is not None:
+                raise MoEEpConfigError(
+                    "EPLB routing is not supported with finalize_mode=NONE"
+                )
             raise MoEEpConfigError("finalize_mode=NONE requires forward_unfinalized()")
         if return_workspace_view and t.output is not None:
             raise MoEEpConfigError(
