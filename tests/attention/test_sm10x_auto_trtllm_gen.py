@@ -7,11 +7,13 @@ trtllm-gen otherwise (prefill). The route must produce the explicit trtllm-gen b
 """
 
 import math
+import threading
 
 import pytest
 import torch
 
 import flashinfer
+from flashinfer.cudnn import prefill as cudnn_prefill
 from flashinfer.utils import get_compute_capability
 
 pytestmark = pytest.mark.skipif(
@@ -324,6 +326,75 @@ def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
     if w._backend != "cudnn":
         pytest.skip("this cuDNN install does not serve the paged auto rule")
     assert torch.equal(out, ref)
+
+
+def _short_chunks(hq):
+    """A cuDNN-routed auto plan; each test passes its own hq so its graph is new."""
+    hk, d, q_lens, kv_lens = 8, 128, [64] * 4, [16384] * 4
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16, seed=hq)
+    q = (torch.randn(sum(q_lens), hq, d, device="cuda") * 0.5).to(torch.bfloat16)
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    return q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d
+
+
+def _gate_builds(monkeypatch, fail=False):
+    gate = threading.Event()
+    prepare = cudnn_prefill.prepare_cudnn_batch_prefill
+
+    def gated(*args, **kwargs):
+        gate.wait(120)
+        if fail:
+            raise RuntimeError("injected cuDNN build failure")
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(cudnn_prefill, "prepare_cudnn_batch_prefill", gated)
+    return gate
+
+
+def _rerun(w, q, kv):
+    out = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda")
+    w.run(q, (kv[:, 0], kv[:, 1]), out=out)
+    return out
+
+
+def test_auto_cudnn_plan_runs_trtllm_gen_while_its_graph_builds(monkeypatch):
+    args = _short_chunks(40)
+    gate = _gate_builds(monkeypatch)
+    _, ref = _prefill("trtllm-gen", *args)
+    w, out = _prefill("auto", *args)
+    if w._backend != "cudnn":
+        gate.set()
+        pytest.skip("this cuDNN install does not serve the paged auto rule")
+    assert torch.equal(out, ref)
+    assert w._cudnn_prepared is None
+    gate.set()
+    # The build runs on a fresh worker thread (no CUDA context bound before).
+    assert cudnn_prefill.wait_for_cudnn_prefill_builds(timeout=300)
+    out = _rerun(w, args[0], args[1])
+    assert w._cudnn_prepared is not None
+    _, cudnn_out = _prefill("cudnn", *args)
+    assert torch.equal(out, cudnn_out)
+
+
+def test_a_failed_background_build_leaves_auto_on_trtllm_gen(monkeypatch):
+    args = _short_chunks(48)
+    _gate_builds(monkeypatch, fail=True).set()
+    _, ref = _prefill("trtllm-gen", *args)
+    w, out = _prefill("auto", *args)
+    if w._backend != "cudnn":
+        pytest.skip("this cuDNN install does not serve the paged auto rule")
+    assert cudnn_prefill.wait_for_cudnn_prefill_builds(timeout=300)
+    assert torch.equal(out, ref)
+    assert torch.equal(_rerun(w, args[0], args[1]), ref)
+    assert w._cudnn_prepared is None
+
+
+def test_auto_builds_on_the_first_run_with_background_builds_off(monkeypatch):
+    monkeypatch.setenv("FLASHINFER_CUDNN_BACKGROUND_BUILD", "0")
+    w, _ = _prefill("auto", *_short_chunks(56))
+    if w._backend != "cudnn":
+        pytest.skip("this cuDNN install does not serve the paged auto rule")
+    assert w._cudnn_prepared is not None
 
 
 @pytest.mark.parametrize("causal", [True, False])

@@ -54,7 +54,10 @@ from .cudnn.prefill import (
     CudnnPrefillGraph,
     _PrefillMetadata,
     _CudnnPrefillPlan,
+    _cudnn_prefill_preparation_ready,
+    _request_cudnn_prefill_preparation,
     _reuse_cudnn_prefill_preparation,
+    background_builds_enabled as _cudnn_background_builds_enabled,
 )
 from .jit.attention._lazy import _LazyPagedKVStrideModule
 from .jit import (
@@ -5994,12 +5997,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._max_q_len = max_q_len
         self._max_kv_len = max_kv_len
         self._backend = planned_backend
-        # plan() cannot see run-time sinks: a cuDNN pick that trtllm-gen also
-        # serves sends runs with sinks to trtllm-gen (see run()).
-        self._cudnn_sinks_on_trtllm_gen = (
+        # A cuDNN pick that trtllm-gen also serves runs on trtllm-gen when cuDNN
+        # cannot run it well yet: run-time sinks (plan() cannot see them) and
+        # graphs still building in the background (see run()).
+        self._cudnn_trtllm_gen_fallback = (
             planned_backend == "cudnn" and trtllm_gen_serves
         )
-        if self._cudnn_sinks_on_trtllm_gen:
+        self._cudnn_background = None
+        if self._cudnn_trtllm_gen_fallback:
             self._trtllm_gen_kv_indptr = paged_kv_indptr.to(
                 self.device, dtype=torch.int32, non_blocking=non_blocking
             )
@@ -6737,6 +6742,48 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if accepted is not None:
             _commit_verify_plan(accepted, self, copies)
 
+    def _cudnn_graph_ready(self, q, k_cache, v_cache, sm_scale, window_left, lse_base):
+        """False while this run's cuDNN graph is still building in the background.
+
+        A signature first seen here starts building on the worker and the caller
+        runs trtllm-gen; a failed build keeps it on trtllm-gen.
+        """
+        plan = self._cudnn_plan
+        if (
+            not _cudnn_background_builds_enabled()
+            or plan is None
+            or plan.metadata.causal != self._causal
+            or plan.metadata.window_left != (window_left if window_left >= 0 else None)
+        ):
+            return True
+        prepared = self._cudnn_prepared
+        if prepared is not None and prepared.matches_plan(
+            q, k_cache, v_cache, sm_scale, plan, False, 0, lse_base=lse_base
+        ):
+            return True
+        signature = (
+            plan,
+            q.shape,
+            q.dtype,
+            k_cache.shape,
+            k_cache.dtype,
+            sm_scale,
+            lse_base,
+        )
+        background = self._cudnn_background
+        if background is None or background[0] != signature:
+            key = _request_cudnn_prefill_preparation(
+                q,
+                k_cache,
+                v_cache,
+                sm_scale,
+                self._float_workspace_buffer,
+                plan=plan,
+                lse_base=lse_base,
+            )
+            background = self._cudnn_background = (signature, key)
+        return _cudnn_prefill_preparation_ready(background[1])
+
     @flashinfer_api
     def prewarm_paged_kv_stride_variant(self, variant: str = "independent") -> None:
         r"""Load a lazy paged-KV-stride variant after :meth:`plan`.
@@ -7471,17 +7518,22 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         if (
             self._backend == "cudnn"
-            and sinks is not None
-            and getattr(self, "_cudnn_sinks_on_trtllm_gen", False)
+            and getattr(self, "_cudnn_trtllm_gen_fallback", False)
             and not return_lse
             and q_scale is None
             and k_scale is None
             and v_scale is None
             and kv_cache_sf is None
             and skip_softmax_threshold_scale_factor is None
-        ):
             # cuDNN's sink path loses to trtllm-gen on the short chunks auto gives
             # cuDNN (gpt-oss D64 over 16K-32K caches: 1.4-2.6x).
+            and (
+                sinks is not None
+                or not self._cudnn_graph_ready(
+                    q, k_cache, v_cache, sm_scale, window_left, lse_base
+                )
+            )
+        ):
             return trtllm_batch_context_with_kv_cache(
                 q,
                 (k_cache, v_cache),
