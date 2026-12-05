@@ -118,7 +118,21 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         # Load-aware grouping (MoEFusedFc12SchedulerParams); group_hint is
         # then the fallback for skewed or heavy ranks.
         adaptive_grouping: bool = False,
+        # FC1 activation: "swiglu" (gate/up interleaved FC1 rows, output =
+        # FC1 rows / 2) or "relu2" (non-gated relu(x)^2, output = FC1 rows).
+        fc1_activation: str = "swiglu",
     ) -> None:
+        if fc1_activation not in ("swiglu", "relu2"):
+            raise ValueError(
+                "fc1_activation must be 'swiglu' or 'relu2', got "
+                f"{fc1_activation!r}."
+            )
+        self.fc1_activation = fc1_activation
+        if fc1_activation == "relu2" and gate_up_clamp is not None:
+            raise ValueError(
+                "fc1_activation='relu2' has no gate/up clamp; pass "
+                "gate_up_clamp=None."
+            )
         if fc2_activation_scale_k is None:
             fc2_activation_scale_k = fp8_fc2_activation_scale_k(fp8_scale_mode)
         if fc2_activation_scale_k not in (64, 128):
@@ -499,6 +513,11 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             ),
         )
 
+    @property
+    def fc1_rows_per_output(self) -> int:
+        """FC1 weight rows per FC1 output channel (2 gated, 1 ReLU^2)."""
+        return 1 if getattr(self, "fc1_activation", "swiglu") == "relu2" else 2
+
     def _fc1_staging_smem_budget_bytes(self) -> int:
         """Return storage for the fused FC1 epilogue."""
         return (
@@ -650,6 +669,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             ),
             generate_c=self.generate_c,
             c_dtype=self.c_dtype,
+            fc1_activation=self.fc1_activation,
         )
         self.epilogue = SwapABFp8GluEpilogue(
             fc2_activation_scale_k=self.fc2_activation_scale_k, **_epi_common
@@ -905,7 +925,9 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
                 intermediate_gateup_static,
                 hidden_static,
             ) = self.static_expert_shape
-            intermediate_downproj_static = intermediate_gateup_static // 2
+            intermediate_downproj_static = (
+                intermediate_gateup_static // self.fc1_rows_per_output
+            )
 
             fc1_weight = self._bind_static_fc1_weight(
                 fc1_weight,
@@ -972,6 +994,11 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         experts, hidden_storage_b, intermediate_gateup = fc1_weight.shape
         hidden_b = self._logical_weight_k(hidden_storage_b)
         online_group = self.fc1_gateup_group
+        if cutlass.const_expr(online_group != 0 and self.fc1_rows_per_output == 1):
+            raise ValueError(
+                "fc1_activation='relu2' has no gate/up rows to gather; "
+                "disable the online gate/up interleave."
+            )
         if cutlass.const_expr(online_group != 0):
             # TMA gathers canonical gate/up rows directly into the selected
             # shared layout; no intermediate weight buffer is materialized.
