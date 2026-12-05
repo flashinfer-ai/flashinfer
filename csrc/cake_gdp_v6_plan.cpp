@@ -3118,6 +3118,49 @@ CAKE_ZX_NO_CONTRACT bool ZxListAssignFast(double* T, i64 grid, i64 run, double t
   return true;
 }
 
+// The registry's multi-item list schedules (``ZX_MI_SCHEDULES``, given once per class by
+// ``zx_mi_schedule``): for a class at one SM count, per block count from b0, the ZI segments'
+// readiness order (flat segment numbers: unit h's segments from 1 + m + its pieces' running sum)
+// and each tile group's CTA of ``_zx_table_mi``'s list schedule. Both are functions of the block
+// count only (the model's times and the schedule read the spans alone), so a call of such a block
+// count reads them instead of running the model, the sort and the schedule. Key: the class's 12
+// words, the arch's 6 rate words, the SM count, b0 and n; records: [u16 order length, u16 groups,
+// order bytes, CTA bytes].
+constexpr int kZxMiKey = 21;
+struct ZxMiScheduleSet {
+  int64_t key[kZxMiKey];
+  std::vector<uint32_t> at;  // n + 1 record offsets
+  std::string data;
+};
+std::mutex zx_mi_lock;
+std::shared_ptr<const std::vector<ZxMiScheduleSet>> zx_mi_sets;
+
+void ZxMiSchedule(tvm::ffi::Bytes key, tvm::ffi::Bytes records) {
+  ZxMiScheduleSet e;
+  TVM_FFI_ICHECK(key.size() == kZxMiKey * 8) << "cake_gdp_v6_plan: zx mi schedule key";
+  std::memcpy(e.key, key.data(), sizeof e.key);
+  const int64_t n = e.key[kZxMiKey - 1];
+  TVM_FFI_ICHECK(n >= 0 && n < (int64_t{1} << 20)) << "cake_gdp_v6_plan: zx mi schedule count";
+  e.data.assign(records.data(), records.size());
+  size_t pos = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    TVM_FFI_ICHECK(pos + 4 <= e.data.size()) << "cake_gdp_v6_plan: zx mi schedule record";
+    uint16_t h[2];
+    std::memcpy(h, e.data.data() + pos, 4);
+    e.at.push_back(static_cast<uint32_t>(pos));
+    pos += 4 + size_t{h[0]} + h[1];
+  }
+  TVM_FFI_ICHECK(pos == e.data.size()) << "cake_gdp_v6_plan: zx mi schedule size";
+  e.at.push_back(static_cast<uint32_t>(pos));
+  std::lock_guard<std::mutex> g(zx_mi_lock);
+  auto next = std::make_shared<std::vector<ZxMiScheduleSet>>();
+  if (auto cur = std::atomic_load(&zx_mi_sets))
+    for (const auto& x : *cur)
+      if (!std::equal(x.key, x.key + kZxMiKey - 2, e.key)) next->push_back(x);
+  next->push_back(std::move(e));
+  std::atomic_store(&zx_mi_sets, std::shared_ptr<const std::vector<ZxMiScheduleSet>>(std::move(next)));
+}
+
 // A piece of the multi-item fill: its double CTA, start and end (us) and blocks.
 struct ZxMiPiece {
   i64 cta;
@@ -3392,74 +3435,128 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   Vec<int32_t> roles(grid, -1);
   for (i64 h = 0; h < H; ++h)
     for (i64 js = 0; js < ns; ++js) roles[seg[off[h] + 1 + js]] = static_cast<int32_t>((h << 8) | js);
-  // the model: item done times (a double CTA's first row: its own time and phi of the second's),
-  // the chain, each segment's X ready time, each CTA's first free time
-  Vec<double> done(nseg);
-  for (i64 h = 0; h < H; ++h) {
-    done[off[h]] = C0 + static_cast<double>(span[off[h]]) * B0;
-    for (i64 s = off[h] + 1; s < off[h + 1]; ++s) done[s] = C1 + static_cast<double>(span[s]) * B1;
-  }
-  for (i64 j = 0; j < nd; ++j) {
-    const i64 a = key[j], b = key[grid + j];
-    const double da = done[a], db = done[b];
-    done[a] = da + kZxMiPhi * db;
-    done[b] = da + db;
-  }
-  const double ml = rt[4] / 1000.0, pub = rt[5] / 1000.0;
-  const double sig = cls[10] / 1000.0, tau = cls[9] / 1000.0;
-  Vec<double> ready(nseg, 0.0), T(grid, 0.0);
-  Vec<double> chain_end(H);
-  for (i64 h = 0; h < H; ++h) {
-    const i64 o = off[h], n = Ps[h];
-    double a = std::max(done[o], done[o + 1]) + ml;
-    for (i64 p = 1; p < n; ++p) {
-      const double nxt = p + 1 < n ? done[o + p + 1] : 0.0;
-      ready[o + p] = std::max(a, nxt) + pub;
-      a = std::max(a, nxt) + sig;
-    }
-    chain_end[h] = a;
-  }
-  for (i64 r = 0; r < n_items; ++r) {
-    const i64 c = r < grid ? r : r - grid;
-    T[c] = std::max(T[c], done[key[r]]);
-  }
-  for (i64 c = 0; c < grid; ++c)
-    if (roles[c] >= 0) T[c] = std::max(T[c], chain_end[roles[c] >> 8] + 1.0);
   const i64 run = std::max<i64>(1, cls[11] % kZxMi);
-  // the ZI segments in readiness order (ready, segment, unit): built in (segment, unit) order, then
-  // a stable insertion sort by the ready time (each unit's ready times increase with the segment)
-  Vec<int32_t> order;
-  order.reserve(nseg);
-  for (i64 p = 1; p < P; ++p)
-    for (i64 h = 0; h < H; ++h)
-      if (p < Ps[h]) order.push_back(static_cast<int32_t>(off[h] + p));
-  for (size_t i = 1; i < order.size(); ++i)
-    for (size_t j = i; j > 0 && ready[order[j]] < ready[order[j - 1]]; --j)
-      std::swap(order[j], order[j - 1]);
-  // the groups (run tiles of one segment, in block order), each to its CTA (``ZxListAssign``)
+  Vec<int32_t> order, cnt(grid, 0);
+  Vec<uint16_t> gcta;
   i64 ntiles = 0, ngroups = 0, mx = 0;
-  for (int32_t s : order) {
-    const i64 ntile = (span[s] + 1) / 2;
-    ntiles += ntile;
-    ngroups += (ntile + run - 1) / run;
-    mx = std::max(mx, span[s]);
+  // the registry's schedule of this block count, when it has one that fits this layout (a
+  // permutation of the ZI segments, CTAs below the grid), else the model and the list schedule
+  bool known_sched = false;
+  if (auto sets = std::atomic_load(&zx_mi_sets)) {
+    for (const auto& x : *sets) {
+      const int64_t b0 = x.key[kZxMiKey - 2], nb = x.key[kZxMiKey - 1];
+      if (!(std::equal(cls, cls + 12, x.key) && std::equal(rt.begin(), rt.begin() + 6, x.key + 12) &&
+            x.key[18] == sm && blocks >= b0 && blocks < b0 + nb && x.key[0] == H))
+        continue;
+      const uint8_t* r = reinterpret_cast<const uint8_t*>(x.data.data()) + x.at[blocks - b0];
+      uint16_t hd[2];
+      std::memcpy(hd, r, 4);
+      if (hd[0] != nseg - H) break;
+      Vec<int32_t> unit(nseg, -1);
+      for (i64 h = 0; h < H; ++h)
+        for (i64 t = off[h] + 1; t < off[h + 1]; ++t) unit[t] = static_cast<int32_t>(h);
+      order.resize(hd[0]);
+      bool ok = true;
+      for (i64 i = 0; i < hd[0] && ok; ++i) {
+        const i64 t = r[4 + i];
+        ok = t < nseg && unit[t] >= 0;
+        if (ok) unit[t] = -1;  // each ZI segment once
+        order[i] = static_cast<int32_t>(t);
+        if (ok) {
+          const i64 ntile = (span[t] + 1) / 2;
+          ntiles += ntile;
+          ngroups += (ntile + run - 1) / run;
+          mx = std::max(mx, span[t]);
+        }
+      }
+      ok = ok && ngroups == hd[1];
+      if (ok) {
+        gcta.resize(ngroups);
+        const uint8_t* gc = r + 4 + hd[0];
+        i64 g = 0;
+        for (int32_t t : order) {
+          const i64 ntile = (span[t] + 1) / 2;
+          for (i64 k = 0; k < ntile && ok; k += run, ++g) {
+            ok = gc[g] < grid;
+            gcta[g] = gc[g];
+            cnt[gc[g] % grid] += static_cast<int32_t>(std::min(run, ntile - k));
+          }
+        }
+      }
+      if (!ok) {
+        order.clear(), gcta.clear();
+        std::fill(cnt.begin(), cnt.end(), 0);
+        ntiles = ngroups = mx = 0;
+      }
+      known_sched = ok;
+      break;
+    }
   }
-  Vec<double> grd(ngroups);
-  Vec<uint8_t> gnb(ngroups);
-  {
-    i64 g = 0;
+  if (!known_sched) {
+    // the model: item done times (a double CTA's first row: its own time and phi of the second's),
+    // the chain, each segment's X ready time, each CTA's first free time
+    Vec<double> done(nseg);
+    for (i64 h = 0; h < H; ++h) {
+      done[off[h]] = C0 + static_cast<double>(span[off[h]]) * B0;
+      for (i64 s = off[h] + 1; s < off[h + 1]; ++s) done[s] = C1 + static_cast<double>(span[s]) * B1;
+    }
+    for (i64 j = 0; j < nd; ++j) {
+      const i64 a = key[j], b = key[grid + j];
+      const double da = done[a], db = done[b];
+      done[a] = da + kZxMiPhi * db;
+      done[b] = da + db;
+    }
+    const double ml = rt[4] / 1000.0, pub = rt[5] / 1000.0;
+    const double sig = cls[10] / 1000.0, tau = cls[9] / 1000.0;
+    Vec<double> ready(nseg, 0.0), T(grid, 0.0);
+    Vec<double> chain_end(H);
+    for (i64 h = 0; h < H; ++h) {
+      const i64 o = off[h], n = Ps[h];
+      double a = std::max(done[o], done[o + 1]) + ml;
+      for (i64 p = 1; p < n; ++p) {
+        const double nxt = p + 1 < n ? done[o + p + 1] : 0.0;
+        ready[o + p] = std::max(a, nxt) + pub;
+        a = std::max(a, nxt) + sig;
+      }
+      chain_end[h] = a;
+    }
+    for (i64 r = 0; r < n_items; ++r) {
+      const i64 c = r < grid ? r : r - grid;
+      T[c] = std::max(T[c], done[key[r]]);
+    }
+    for (i64 c = 0; c < grid; ++c)
+      if (roles[c] >= 0) T[c] = std::max(T[c], chain_end[roles[c] >> 8] + 1.0);
+    // the ZI segments in readiness order (ready, segment, unit): built in (segment, unit) order, then
+    // a stable insertion sort by the ready time (each unit's ready times increase with the segment)
+    for (i64 p = 1; p < P; ++p)
+      for (i64 h = 0; h < H; ++h)
+        if (p < Ps[h]) order.push_back(static_cast<int32_t>(off[h] + p));
+    for (size_t i = 1; i < order.size(); ++i)
+      for (size_t j = i; j > 0 && ready[order[j]] < ready[order[j - 1]]; --j)
+        std::swap(order[j], order[j - 1]);
+    // the groups (run tiles of one segment, in block order), each to its CTA (``ZxListAssign``)
     for (int32_t s : order) {
       const i64 ntile = (span[s] + 1) / 2;
-      for (i64 t = 0; t < ntile; t += run, ++g) {
-        grd[g] = ready[s];
-        gnb[g] = static_cast<uint8_t>(std::min(run, ntile - t));
+      ntiles += ntile;
+      ngroups += (ntile + run - 1) / run;
+      mx = std::max(mx, span[s]);
+    }
+    Vec<double> grd(ngroups);
+    Vec<uint8_t> gnb(ngroups);
+    {
+      i64 g = 0;
+      for (int32_t s : order) {
+        const i64 ntile = (span[s] + 1) / 2;
+        for (i64 t = 0; t < ntile; t += run, ++g) {
+          grd[g] = ready[s];
+          gnb[g] = static_cast<uint8_t>(std::min(run, ntile - t));
+        }
       }
     }
+    gcta.resize(ngroups);
+    if (!ZxListAssignFast(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data()))
+      ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data());
   }
-  Vec<uint16_t> gcta(ngroups);
-  Vec<int32_t> cnt(grid, 0);
-  if (!ZxListAssignFast(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data()))
-    ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data());
   const i64 tcap = 3 * mx;
   const i64 ncu = static_cast<i64>(cu.size());
   const i64 total_words =
@@ -4040,6 +4137,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_zx_launcher, V6ZxLauncher);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_table, ZxTable);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_mi_schedule, ZxMiSchedule);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_route, ZxRoute);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_zx_launch, V6ZxLaunch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_upload, V6Upload);

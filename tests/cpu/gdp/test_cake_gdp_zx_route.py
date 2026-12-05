@@ -220,6 +220,42 @@ def _rand_classes(rng, arch):
         )
 
 
+def test_the_multi_item_schedules_are_the_list_schedule():
+    """The native table of every block count of a ZX_MI_SCHEDULES class (its order and CTAs read from the schedule) is
+    the Python table (the model, the sort and the list schedule), and every ZX_MI_ENDS class has its schedule."""
+    native = loader._v6_native_module()
+    if native is None or not hasattr(native, "zx_mi_schedule"):
+        pytest.skip("the native Blackwell prefill planner does not build here")
+    assert set(loader.ZX_MI_SCHEDULES) == set(loader.ZX_MI_ENDS)
+    for (arch, H, least, most, ones, sm), (b0, n, _) in loader.ZX_MI_SCHEDULES.items():
+        cls = next(
+            c
+            for c in loader.ZX_CLASSES[arch]
+            if c[:4] == (H, least, most, ones) and c[11] & loader.ZX_MI
+        )
+        ends = loader.ZX_MI_ENDS[(arch, H, least, most, ones, sm)]
+        assert (b0, n) == (ends[0], len(ends[1])), (arch, cls)
+        name = loader._ZX_PROGRAMS[arch][loader._zx_key(cls)]
+        for blocks in range(b0, b0 + n):
+            L = min(max(blocks * 64 - (blocks % 3) * 21, least), most)
+            cu = (0, L)
+            want = loader._zx_table(name, arch, H, sm, 0, cu, L, cls)
+            out = native.zx_table(
+                _bytes(list(cu)),
+                8,
+                0,
+                H,
+                sm,
+                L,
+                loader._ZX_CLASS_WORDS.pack(*cls),
+                loader._ZX_RATE_WORDS[arch],
+            )
+            grid, n_items, tcap, P, _n = loader._ZX_NATIVE_HEADER.unpack_from(out)
+            got = loader._zx_result(name, H, 0, grid, n_items, tcap, P, bytes(out[20:]))
+            assert got == want, (arch, cls, L)
+            assert array.array("i", bytes(want.words))[1] & loader.ZX_ZI_BIT, (arch, cls, L)
+
+
 @pytest.mark.parametrize("arch", ARCHES)
 def test_the_native_zx_table_is_the_python_table(arch):
     native = loader._v6_native_module()
