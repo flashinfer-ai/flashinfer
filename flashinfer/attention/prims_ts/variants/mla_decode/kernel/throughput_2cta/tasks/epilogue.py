@@ -17,12 +17,19 @@
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
-from ...device.schedule import work_queue_tail
-from .common import MlaTask
+from ......device.task import TS_TREE_WALKING_TASK
+from .common import MlaTask, work_tile_region
 
 
 class MlaOutputTmaTask(MlaTask):
     """Drain global TMA writes once after the persistent work loop."""
+
+    if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def _drain(self) -> None:
+            super()._drain()
+            prims.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def drain_mla_work_tile_tails(self):
@@ -32,6 +39,13 @@ class MlaOutputTmaTask(MlaTask):
 
 class MlaStagedOutputTask(MlaTask):
     """Correction task that drains its per-warp output TMA stores at exit."""
+
+    if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def _drain(self) -> None:
+            super()._drain()
+            prims.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def drain_mla_work_tile_tails(self):
@@ -44,14 +58,14 @@ def create_output_tma_task(output, work_queue=None, **task_kwargs):
 
     @schedule
     def output_schedule(output, work_queue=None):
-        # This task only has epilogue work; declare its empty K loop.
-        with domain_loop(0, 0, 1):
-            pass
-        for iter_n in range(2):
-            output.wait()
-            output.tma_store_output(iter_n=iter_n)
-            output.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            # This task only has epilogue work; declare its empty K loop.
+            with domain_loop(0, 0, 1):
+                pass
+            for iter_n in range(2):
+                output.wait()
+                output.tma_store_output(iter_n=iter_n)
+                output.release()
 
     captured = (
         output_schedule(output)
