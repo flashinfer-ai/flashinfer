@@ -678,40 +678,72 @@ def test_ep_shard_deepseekv3(
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
 @pytest.mark.parametrize(
-    "num_tokens,num_experts,top_k,tile_tokens_dim,routing_method,local_offset,local_count",
+    "num_tokens,num_experts,top_k,tile_tokens_dim,routing_method,local_offset,local_count,coop_block_override",
     [
-        pytest.param(1, 16, 2, 8, RoutingMethodType.Renormalize, 0, 16, id="block"),
         pytest.param(
-            9, 128, 4, 32, RoutingMethodType.Renormalize, 32, 64, id="dynblock"
+            1, 16, 2, 8, RoutingMethodType.Renormalize, 0, 16, None, id="block"
         ),
         pytest.param(
-            65, 128, 4, 64, RoutingMethodType.Renormalize, 32, 64, id="cluster"
+            2,
+            896,
+            16,
+            8,
+            RoutingMethodType.Renormalize,
+            256,
+            256,
+            "1",
+            id="coop-block",
         ),
         pytest.param(
-            8193, 128, 8, 128, RoutingMethodType.Renormalize, 32, 64, id="coop"
+            9, 128, 4, 32, RoutingMethodType.Renormalize, 32, 64, None, id="dynblock"
         ),
         pytest.param(
-            1025, 2048, 8, 128, RoutingMethodType.Renormalize, 512, 256, id="offsets"
-        ),
-        pytest.param(1, 128, 1, 32, RoutingMethodType.Llama4, 0, 128, id="llama4-warp"),
-        pytest.param(
-            3, 128, 1, 32, RoutingMethodType.Llama4, 32, 64, id="llama4-warp-ep"
+            65, 128, 4, 64, RoutingMethodType.Renormalize, 32, 64, None, id="cluster"
         ),
         pytest.param(
-            65, 128, 1, 64, RoutingMethodType.Llama4, 32, 64, id="llama4-cluster"
+            8193, 128, 8, 128, RoutingMethodType.Renormalize, 32, 64, None, id="coop"
         ),
         pytest.param(
-            1025, 128, 1, 128, RoutingMethodType.Llama4, 32, 64, id="llama4-offsets"
+            1025,
+            2048,
+            8,
+            128,
+            RoutingMethodType.Renormalize,
+            512,
+            256,
+            None,
+            id="offsets",
         ),
         pytest.param(
-            128, 16, 4, 32, RoutingMethodType.Renormalize, 0, 16, id="aligned"
+            1, 128, 1, 32, RoutingMethodType.Llama4, 0, 128, None, id="llama4-warp"
         ),
         pytest.param(
-            4, 16, 2, 32, RoutingMethodType.Renormalize, 8, 8, id="empty-local"
+            3, 128, 1, 32, RoutingMethodType.Llama4, 32, 64, None, id="llama4-warp-ep"
+        ),
+        pytest.param(
+            65, 128, 1, 64, RoutingMethodType.Llama4, 32, 64, None, id="llama4-cluster"
+        ),
+        pytest.param(
+            1025,
+            128,
+            1,
+            128,
+            RoutingMethodType.Llama4,
+            32,
+            64,
+            None,
+            id="llama4-offsets",
+        ),
+        pytest.param(
+            128, 16, 4, 32, RoutingMethodType.Renormalize, 0, 16, None, id="aligned"
+        ),
+        pytest.param(
+            4, 16, 2, 32, RoutingMethodType.Renormalize, 8, 8, None, id="empty-local"
         ),
     ],
 )
 def test_routing_tile_padding(
+    monkeypatch,
     num_tokens,
     num_experts,
     top_k,
@@ -719,9 +751,12 @@ def test_routing_tile_padding(
     routing_method,
     local_offset,
     local_count,
+    coop_block_override,
     enable_pdl,
 ):
     """Routing owns padding inside active tiles, including on graph replay."""
+    if coop_block_override is not None:
+        monkeypatch.setenv("FLASHINFER_ROUTING_COOP_BLOCK_KERNEL", coop_block_override)
     device = torch.device("cuda")
     max_ctas = _max_num_ctas_in_batch_dim(
         num_tokens, top_k, num_experts, tile_tokens_dim
@@ -866,7 +901,7 @@ def test_coop_block_bit_exact(
     local_count,
     num_tokens,
 ):
-    """routingIndicesCoopBlockKernel matches the classic static-block path bit-for-bit."""
+    """routingIndicesCoopBlockKernel matches default non-cooperative routing bit-for-bit."""
     seed = stable_seed(
         "coop_block", int(routing_method), num_experts, top_k, str(dtype), num_tokens
     )

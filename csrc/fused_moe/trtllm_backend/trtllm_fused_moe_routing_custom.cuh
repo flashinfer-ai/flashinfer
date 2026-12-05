@@ -2747,7 +2747,9 @@ void run(Data const& data, void* stream) {
   //   - T == 1: tiers in (512, 1024] for all elementwise policies, plus 512-expert SigmoidBias
   //   - T == 2: tiers >= 896 with 64-bit float TopK keys (Sigmoid/SigmoidBias, or None + fp32)
   //   - T == 3: SigmoidBias on 1024-expert tiers (any dtype) or >= 896-expert tiers with bf16
-  //   - T == 4: SigmoidBias + bf16 on 1024-expert tiers; other T==4 stay on split/static block.
+  //   - T == 4: SigmoidBias + bf16 on 1024-expert tiers with K <= 24. In auto mode, K 9..16
+  //     runs split routing because useSplitStaticBoundary takes precedence over this rule, and
+  //     K 17..24 uses the cooperative kernel. Other T==4 stay on split/static block.
   bool const usesFloatTopKKey =
       data.mPreprocessType != RoutingPreprocessType::None || data.mDtypeInput == tg::Dtype::Fp32;
   bool const isSigmoidBias = data.mPreprocessType == RoutingPreprocessType::SigmoidBias;
