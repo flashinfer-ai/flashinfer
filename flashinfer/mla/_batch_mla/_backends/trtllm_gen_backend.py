@@ -577,6 +577,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             seq_lens=self._seq_lens,
             batch_size=self._batch_size,
             max_q_len=self._max_q_len,
+            max_seq_len=self._max_seq_len,
             counter_buffer=self._multi_ctas_kv_counter_buffer,
             bmm1_scale=(
                 _lower_bmm1_scale(resolved_bmm1_scale)
@@ -746,6 +747,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             seq_lens=seq_lens,
             batch_size=batch_size,
             max_q_len=max_q_len,
+            max_seq_len=self._max_seq_len,
             counter_buffer=counter_buffer,
             bmm1_scale=self._bmm1_scale,
             bmm2_scale=self._bmm2_scale,
@@ -768,6 +770,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         seq_lens,
         batch_size,
         max_q_len,
+        max_seq_len,
         counter_buffer,
         bmm1_scale,
         bmm2_scale,
@@ -795,7 +798,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             block_tables,
             seq_lens,
             max_q_len,
-            self._max_seq_len,
+            max_seq_len,
             bmm1_scale,
             bmm2_scale,
             -1,  # o_sf_scale
