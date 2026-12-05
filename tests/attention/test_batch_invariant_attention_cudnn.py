@@ -272,6 +272,24 @@ def test_phases_agree_and_match_reference(d, dtype):
         )
 
 
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("q_len", [1, 2])
+@pytest.mark.parametrize("d", [64, 128])
+def test_small_page_decode_matches_prefill(page, q_len, d):
+    """Decode over pages of 1 / 2 / 4 keys (SGLang's default page size is 1): the same bits as the prefill reference,
+    alone or batched."""
+    dtype = torch.bfloat16
+    reqs = _problem(d, dtype)
+    reference = _run("prefill", reqs, _full(LENGTHS), d, dtype)
+    tail = [(r, n - q_len, n) for r, n in enumerate(LENGTHS)]
+    try:
+        batched = _run("decode", reqs, tail, d, dtype, page=page)
+    except BatchInvariantUnsupportedError as e:
+        pytest.skip(f"cuDNN's class does not serve decode at page {page} here: {e}")
+    _assert_same(reference, batched, f"decode page {page}")
+    _assert_same(batched, _run("decode", reqs, tail[:1], d, dtype, page=page), "alone")
+
+
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
