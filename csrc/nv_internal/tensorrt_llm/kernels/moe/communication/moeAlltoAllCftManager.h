@@ -39,7 +39,7 @@
 //   - NVSwitch fabric (Fabric State: Completed)
 // ============================================================================
 
-#include "tensorrt_llm/common/config.h"
+#include "flashinfer/trtllm/common/config.h"
 
 #include <chrono>
 #include <cstdint>
