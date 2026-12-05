@@ -894,9 +894,14 @@ struct CollectiveMainloopFwd {
       ++smem_pipe_read_v;
       tma_refill.refill_v(tile_idx);
 
-      // N blocks are consumed from high to low. Only the prologue tile can
-      // intersect the causal diagonal or the unpadded K tail; every
-      // subsequent tile is fully valid.
+      // N blocks are consumed from high to low. Mask any steady-state tile
+      // that still overlaps padded K columns or the causal diagonal; apply_mask
+      // returns immediately for fully valid tiles.
+      if constexpr (Is_causal) {
+        apply_mask(tSrS, first_n_block - 1 - tile_idx);
+      } else if (unpadded_seqlen_k < seqlen_k) {
+        apply_mask(tSrS, first_n_block - 1 - tile_idx);
+      }
       softmax_fused.template prepare_online_softmax_n128<false, Is_causal>(
           tSrS, AbsMaxP, mainloop_params.softmax_scale_log2);
       softmax_fused.rescale_o_inplace(tOrO_store);
