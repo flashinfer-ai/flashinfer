@@ -242,11 +242,13 @@ injected = {1}
 
 class Runner(TunableRunner):
     def get_valid_tactics(self, inputs, profile):
-        if mode in ("cache-miss", "canonical-failure"):
-            return [(0, 1), (1, 2)]
+        if mode == "cache-remap" and os.environ["PHASE"] == "reload" and rank == 1:
+            return [(9, "rank-local"), (1, 2)]
         return [(0, 1), (1, 2)]
 
     def get_tactic_identity(self, inputs, tactic):
+        if tactic == (9, "rank-local"):
+            return ("cublasLt", identities[0])
         if (
             mode == "canonical-failure"
             and os.environ["PHASE"] == "reload"
@@ -270,6 +272,9 @@ class Runner(TunableRunner):
             if self.get_tactic_identity(inputs, candidate) == identity:
                 return candidate
         raise ValueError("cached identity is absent from this rank")
+
+    def can_resolve_tactic(self, inputs, tactic):
+        return mode == "cache-remap" and os.environ["PHASE"] == "reload"
 
     def forward(self, inputs, tactic=-1, **kwargs):
         return inputs[0]
@@ -307,13 +312,14 @@ try:
         os.environ["PHASE"] = "reload"
         with autotune(True, cache=cache):
             _, selected = AutoTuner.get().choose_one("op", [runner], cfg, inputs)
-        expected = (0, 1)
+        expected = (9, "rank-local") if mode == "cache-remap" and rank == 1 else (0, 1)
         assert selected == expected, selected
         count = len(calls)
         with autotune(True, cache=cache):
             assert AutoTuner.get().choose_one("op", [runner], cfg, inputs)[1] == expected
         assert len(calls) == count, "warm cache hit profiled again"
-    print(json.dumps({"rank": rank, "case": mode, "result": "ok", "selected": selected}), flush=True)
+        AutoTuner.get().save_configs(cache)
+        assert "rank-local" not in json.dumps(json.loads(open(cache).read()))
 finally:
     set_autotune_process_group(None)
     dist.destroy_process_group()
@@ -321,7 +327,9 @@ finally:
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("case", ["cache-miss", "canonical-failure", "composite"])
+@pytest.mark.parametrize(
+    "case", ["cache-miss", "cache-remap", "canonical-failure", "composite"]
+)
 def test_distributed_cache_recovery_and_composite_tactics(tmp_path, world_size, case):
     processes = []
     deadline = time.monotonic() + 60

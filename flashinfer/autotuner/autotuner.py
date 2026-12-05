@@ -917,6 +917,14 @@ class TunableRunner(ABC):
         """Return a cross-rank algorithm identity, excluding local execution state."""
         return tactic
 
+    def can_resolve_tactic(self, inputs, tactic) -> bool:
+        """Whether this runner can remap a cached tactic to a local descriptor.
+
+        The default preserves the legacy identity implementation, whose
+        persisted tactics are already local execution tactics.
+        """
+        return False
+
     def get_tactic_selection_identity(self, inputs, selection, selection_kind):
         """Return identities using the shape declared by the selection producer.
 
@@ -2912,9 +2920,16 @@ class AutoTuner:
                         ):
                             rejections.append("policy_mismatch")
                         continue
-                    tactic, stored_profile = winners[cache_key]
-                    if blocked(type(r).__name__, tactic):
+                    stored_tactic, stored_profile = winners[cache_key]
+                    if blocked(type(r).__name__, stored_tactic):
                         continue
+                    tactic = stored_tactic
+                    if r.can_resolve_tactic(inputs, stored_tactic):
+                        try:
+                            tactic = r.resolve_tactic(inputs, stored_tactic)
+                            winners[cache_key] = (tactic, stored_profile)
+                        except Exception:
+                            continue
                     if not self._tactic_still_valid(
                         r,
                         inputs,
@@ -3036,6 +3051,13 @@ class AutoTuner:
                                 f"[Autotuner]: Config cache hit for {custom_op} "
                                 f"(runner={runner_name}, source=config file)"
                             )
+                        if runners[r_id].can_resolve_tactic(inputs, tactic):
+                            try:
+                                tactic = runners[r_id].resolve_tactic(inputs, tactic)
+                            except Exception:
+                                continue
+                            # Keep the persisted descriptor as the legacy
+                            # source; only this lookup uses its local form.
                         if report is not None:
                             report._record(
                                 custom_op,
@@ -3138,6 +3160,11 @@ class AutoTuner:
                             f"[Autotuner]: Config cache hit for {custom_op} "
                             f"(runner={runner_name}, source=managed cache)"
                         )
+                    if runners[r_id].can_resolve_tactic(inputs, tactic):
+                        try:
+                            tactic = runners[r_id].resolve_tactic(inputs, tactic)
+                        except Exception:
+                            continue
                     # Promote winner and provenance together within this store's
                     # partition; replay may promote entries of unknown policy.
                     winners[cache_key] = (tactic, None)
@@ -3652,7 +3679,9 @@ class AutoTuner:
                         profiling_candidates=profiling_candidates,
                         validation_profile=p,
                     )
-                    if is_cache_hit and _tune_process_group is not None:
+                    if is_cache_hit and runners[runner_id].can_resolve_tactic(
+                        inputs, tactic
+                    ):
                         try:
                             tactic = runners[runner_id].resolve_tactic(inputs, tactic)
                         except Exception:

@@ -24,6 +24,7 @@ from flashinfer.autotune_cache import (
 )
 from flashinfer.autotuner import (
     AutoTuner,
+    TunableRunner,
     TuningConfig,
     autotune,
 )
@@ -44,6 +45,11 @@ def _fresh_process():
     tuner._managed_stores.clear()
     tuner._managed_decoded.clear()
     return tuner
+
+
+@pytest.fixture(autouse=True)
+def cpu_cuda_capture_guard(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
 
 @pytest.fixture
@@ -106,6 +112,44 @@ def test_tuning_publishes_one_entry_per_op(cache_root, monkeypatch):
 
     # Atomic publication leaves no temp files behind.
     assert list(cache_root.glob("v2/*/entries/*.tmp")) == []
+
+
+def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
+    remapping = False
+
+    class LocalDescriptorRunner(TunableRunner):
+        def can_resolve_tactic(self, inputs, tactic):
+            return remapping
+
+        def resolve_tactic(self, inputs, tactic):
+            assert tactic in (1, (9, "rank-local"))
+            return (9, "rank-local")
+
+        def get_valid_tactics(self, inputs, profile):
+            return [1]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    _install_fake_profile(monkeypatch, times={1: 1.0})
+    inputs = [torch.zeros(8, 16)]
+    with autotune_v2():
+        _, tactic = AutoTuner.get().choose_one(
+            _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+        )
+    assert tactic == 1
+    remapping = True
+
+    for _ in range(2):
+        _fresh_process()
+        with autotune_v2(mode="replay"):
+            _, tactic = AutoTuner.get().choose_one(
+                _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+            )
+        assert tactic == (9, "rank-local")
+        assert all(hit.tactic == 1 for hit in AutoTuner.get()._managed_decoded.values())
+    entry = json.loads(_entry_files(cache_root)[0].read_text())
+    assert entry["tactic"] == 1
 
 
 def test_fresh_process_reuses_entry_without_profiling(cache_root, monkeypatch):

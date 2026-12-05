@@ -172,12 +172,13 @@ inline bool get_algo_identity(const void* algo_desc, size_t workspace_size, int6
     size_t written = 0;
     if (kAlgoIdentityAttrs[j] == CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID ||
         kAlgoIdentityAttrs[j] == CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID) {
-      // Some algorithms do not expose these fields. Preserve their unavailability
-      // instead of comparing an uninitialized value; duplicate identities are rejected.
-      cublasStatus_t status = cublasLtMatmulAlgoConfigGetAttribute(&algo, kAlgoIdentityAttrs[j],
-                                                                   &value, sizeof(value), &written);
-      identity[j] = (status == CUBLAS_STATUS_SUCCESS && written == sizeof(value))
-                        ? static_cast<int64_t>(value)
+      // These fields are uint16_t in cuBLASLt; their documented getter width
+      // must match before widening to the common identity representation.
+      uint16_t shape_id = 0;
+      cublasStatus_t status = cublasLtMatmulAlgoConfigGetAttribute(
+          &algo, kAlgoIdentityAttrs[j], &shape_id, sizeof(shape_id), &written);
+      identity[j] = (status == CUBLAS_STATUS_SUCCESS && written == sizeof(shape_id))
+                        ? static_cast<int64_t>(shape_id)
                         : -1;
     } else if (cublasLtMatmulAlgoConfigGetAttribute(&algo, kAlgoIdentityAttrs[j], &value,
                                                     sizeof(value),
