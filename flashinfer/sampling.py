@@ -282,16 +282,15 @@ def get_sampling_module():
     ) -> torch.Tensor:
         return torch.empty_like(logits, device=logits.device, dtype=torch.float32)
 
-    # torch library for sampling_from_logits
-    @register_custom_op("flashinfer::sampling_from_logits", mutates_args=())
-    def sampling_from_logits(
+    def _sampling_from_logits(
         logits: torch.Tensor,
         indices: Optional[torch.Tensor],
         deterministic: bool,
         generator: Optional[torch.Generator],
         seed: Optional[Union[int, torch.Tensor]] = None,
         offset: Optional[Union[int, torch.Tensor]] = None,
-    ) -> torch.Tensor:
+        return_logprob: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         device = logits.device
         # TODO: support more data types in logits to avoid conversion
         # to float32
@@ -299,6 +298,11 @@ def get_sampling_module():
         batch_size = indices.size(0) if indices is not None else logits.size(0)
         out_dtype = indices.dtype if indices is not None else torch.int32
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
+        logprobs = (
+            torch.empty(batch_size, dtype=torch.float32, device=device)
+            if return_logprob
+            else None
+        )
         if seed is None or offset is None:
             seed, offset = get_seed_and_offset(
                 batch_size * logits.size(1), generator, device
@@ -317,8 +321,55 @@ def get_sampling_module():
             seed_val,
             maybe_offset_arr,
             offset_val,
+            logprobs,
         )
-        return samples
+        return samples, logprobs
+
+    @register_custom_op("flashinfer::sampling_from_logits", mutates_args=())
+    def sampling_from_logits(
+        logits: torch.Tensor,
+        indices: Optional[torch.Tensor],
+        deterministic: bool,
+        generator: Optional[torch.Generator],
+        seed: Optional[Union[int, torch.Tensor]] = None,
+        offset: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        return _sampling_from_logits(
+            logits, indices, deterministic, generator, seed, offset
+        )[0]
+
+    @register_custom_op(
+        "flashinfer::sampling_from_logits_with_logprob", mutates_args=()
+    )
+    def sampling_from_logits_with_logprob(
+        logits: torch.Tensor,
+        indices: Optional[torch.Tensor],
+        deterministic: bool,
+        generator: Optional[torch.Generator],
+        seed: Optional[Union[int, torch.Tensor]] = None,
+        offset: Optional[Union[int, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        samples, logprobs = _sampling_from_logits(
+            logits, indices, deterministic, generator, seed, offset, True
+        )
+        assert logprobs is not None
+        return samples, logprobs
+
+    @register_fake_op("flashinfer::sampling_from_logits_with_logprob")
+    def _fake_sampling_from_logits_with_logprob(
+        logits: torch.Tensor,
+        indices: Optional[torch.Tensor],
+        deterministic: bool,
+        generator: Optional[torch.Generator],
+        seed: Optional[Union[int, torch.Tensor]] = None,
+        offset: Optional[Union[int, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        batch_size = indices.size(0) if indices is not None else logits.size(0)
+        out_dtype = indices.dtype if indices is not None else torch.int32
+        return (
+            torch.empty(batch_size, dtype=out_dtype, device=logits.device),
+            torch.empty(batch_size, dtype=torch.float32, device=logits.device),
+        )
 
     @register_fake_op("flashinfer::sampling_from_logits")
     def _fake_sampling_from_logits(
@@ -848,6 +899,7 @@ def get_sampling_module():
         softmax=softmax,
         sampling_from_probs=sampling_from_probs,
         sampling_from_logits=sampling_from_logits,
+        sampling_from_logits_with_logprob=sampling_from_logits_with_logprob,
         top_p_sampling_from_probs=top_p_sampling_from_probs,
         top_k_sampling_from_probs=top_k_sampling_from_probs,
         min_p_sampling_from_probs=min_p_sampling_from_probs,
@@ -1424,10 +1476,17 @@ def sampling_from_logits(
         same scale bits as ``None`` (``div.rn(log2(e), 1)``), so the tokens agree, but the receipt differs: whether a
         temperature enters the scale is a dimension of the fingerprint, as for :func:`softmax`.
     return_logprob : bool
-        Only with ``batch_invariant=True``. Also return the drawn token's natural log-probability under the full
-        distribution at the given temperature (fp32, shape ``(batch_size,)``, NaN for an invalid row): bit for bit
-        :func:`log_probs` ``(logits, samples, temperature)`` -- the value a trainer re-scoring the token computes, so
-        the rollout's and the trainer's log-probabilities are the same bits with no second pass over the row.
+        Also return the drawn token's natural log-probability under the full
+        distribution (float32, shape ``(batch_size,)``). The default path fuses
+        log-sum-exp and the selected-token result into Gumbel sampling, without
+        materializing a probability matrix. It preserves the sample and RNG
+        consumption of ``return_logprob=False``. Values agree numerically with
+        ``log_softmax(logits.float())``; no batch-invariant guarantee is made.
+        Rows containing NaN or positive infinity, and all-negative-infinity
+        rows, produce NaN log-probabilities.
+
+        With ``batch_invariant=True``, the result is at the given temperature
+        and agrees bit for bit with :func:`log_probs` ``(logits, samples, temperature)``.
     out : Optional[torch.Tensor]
         Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
         (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
@@ -1481,19 +1540,18 @@ def sampling_from_logits(
             out=out,
             logprob_out=logprob_out,
         )
-    if (
-        temperature is not None
-        or return_logprob
-        or out is not None
-        or logprob_out is not None
-    ):
+    if temperature is not None or out is not None or logprob_out is not None:
         raise ValueError(
-            "temperature, return_logprob, out and logprob_out are available under batch_invariant=True only (the "
+            "temperature, out and logprob_out are available under batch_invariant=True only (the "
             "operator's kernel takes none of them and allocates its output)"
         )
-    return get_sampling_module().sampling_from_logits(
-        logits, indices, deterministic, generator, seed, offset
+    module = get_sampling_module()
+    op = (
+        module.sampling_from_logits_with_logprob
+        if return_logprob
+        else module.sampling_from_logits
     )
+    return op(logits, indices, deterministic, generator, seed, offset)
 
 
 @flashinfer_api(trace=sampling_from_probs_trace)

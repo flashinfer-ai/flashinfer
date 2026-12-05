@@ -1493,10 +1493,20 @@ def test_default_path_is_the_operator_kernel(monkeypatch):
         flashinfer.sampling.sampling_from_logits(lg, seed=seed, offset=off),
         mod.sampling_from_logits(lg, None, True, None, seed, off),
     )
-    # the temperature and the log-probability exist under the flag only: the default path refuses them
-    for kw in ({"temperature": 0.7}, {"return_logprob": True}):
-        with pytest.raises(ValueError, match="batch_invariant=True"):
-            flashinfer.sampling.sampling_from_logits(lg, seed=seed, offset=off, **kw)
+    # Temperature is still specific to the class. The default operator can now
+    # return a selected log-probability without entering the batch-invariant path.
+    with pytest.raises(ValueError, match="batch_invariant=True"):
+        flashinfer.sampling.sampling_from_logits(
+            lg, seed=seed, offset=off, temperature=0.7
+        )
+    selected, logp = flashinfer.sampling.sampling_from_logits(
+        lg, seed=seed, offset=off, return_logprob=True
+    )
+    assert torch.equal(
+        selected, mod.sampling_from_logits(lg, None, True, None, seed, off)
+    )
+    expected_logp = lg.log_softmax(-1).gather(1, selected.long()[:, None]).squeeze(1)
+    torch.testing.assert_close(logp, expected_logp, atol=2e-5, rtol=2e-5)
     with pytest.raises(AssertionError, match="without the flag"):
         flashinfer.sampling.sampling_from_probs(
             probs, seed=seed, offset=off, batch_invariant=True
