@@ -1340,8 +1340,9 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         lambda m: m[0].contiguous(),  # one [q_len, row] block shared by the batch
         lambda m: m[:1].expand_as(m),  # stride-0 view: right shape, one block of data
         lambda m: m.view(torch.int32),  # wrong packing dtype
+        lambda m: torch.cat([m.new_zeros(1), m.flatten()])[1:].view_as(m),  # 2 mod 4
     ],
-    ids=["shared", "expanded", "int32"],
+    ids=["shared", "expanded", "int32", "misaligned"],
 )
 def test_xqa_batch_decode_rejects_mask_not_covering_the_batch(make_bad_mask):
     """The kernel offsets the draft mask per request from a raw pointer, so a mask
