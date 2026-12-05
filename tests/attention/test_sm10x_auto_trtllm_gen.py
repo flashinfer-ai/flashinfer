@@ -365,7 +365,7 @@ def test_ragged_mla_auto_with_logical_kv_lengths_skips_trtllm_gen():
         head_dim_vo=128,
         causal=False,
         q_data_type=torch.bfloat16,
-        seq_lens=torch.tensor([32], dtype=torch.int32),
+        seq_lens=torch.tensor([32], dtype=torch.int32, device="cuda"),
     )
     assert w._backend != "trtllm-gen"
 
