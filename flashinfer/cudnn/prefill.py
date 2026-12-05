@@ -63,6 +63,43 @@ def _cudnn_supports_direct_seqlens(dtype: torch.dtype, *, mixed: bool = False) -
         return False
 
 
+def _cudnn_supports_device_split_count() -> bool:
+    """cuDNN-FE chooses the paged D128 split count on the device (knob SPLIT_KV_RUNTIME).
+
+    A graph declared at a class batch then serves every live batch of the class
+    without fixing the count to the declaration.
+    """
+    return CUDNN_AVAILABLE and hasattr(
+        getattr(cudnn, "knob_type", None), "SPLIT_KV_RUNTIME"
+    )
+
+
+def cudnn_class_batch(
+    batch_size: int,
+    q_bound: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    sm_count: int,
+) -> int:
+    """Declared batch of a short-chunk class graph, else ``batch_size``.
+
+    Batch 1 keeps its own graph (cuDNN-FE compiles a batch-one kernel). From
+    batch 2, one graph serves a class: rows past the live batch are
+    zero-length sequences. The capacity follows where cuDNN-FE splits the KV
+    loop: 16 when the class packs GQA heads (fewer Q tiles), otherwise one wave
+    of unpacked units. Larger batches keep the exact declaration.
+    """
+    if batch_size < 2 or q_bound > 128 or num_kv_heads <= 0:
+        return batch_size
+    group = num_qo_heads // num_kv_heads
+    tiles = -(-q_bound // 128)
+    packed = (
+        group > 1 and -(-q_bound * group // 128) * num_kv_heads < tiles * num_qo_heads
+    )
+    capacity = 16 if packed else sm_count // (num_qo_heads * tiles)
+    return capacity if batch_size <= capacity else batch_size
+
+
 def _cudnn_supports_paged_token_offsets(
     dtype: torch.dtype, *, explicit_q: bool, explicit_kv: bool
 ) -> bool:

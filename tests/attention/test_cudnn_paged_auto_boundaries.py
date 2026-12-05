@@ -178,13 +178,14 @@ def test_paged_auto_boundary_replay(case, causal):
     check()
 
 
-def _graph_wrapper(batch, index_capacity, page=16):
+def _graph_wrapper(batch, index_capacity, page=16, **kwargs):
     ws = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
     return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         ws,
         "HND",
         backend="auto",
         use_cuda_graph=True,
+        **kwargs,
         qo_indptr_buf=torch.zeros(batch + 1, dtype=torch.int32, device="cuda"),
         paged_kv_indptr_buf=torch.zeros(batch + 1, dtype=torch.int32, device="cuda"),
         paged_kv_indices_buf=torch.zeros(
@@ -317,3 +318,195 @@ def test_owned_block_table_budget():
     wrapper.plan(*args, **kwargs)
     assert wrapper._backend == "fa2"
     assert wrapper._cudnn_block_tables is None
+
+
+@pytest.mark.parametrize(
+    "batch,q_bound,hq,hk,sms,declared",
+    [
+        (1, 64, 32, 8, 148, 1),  # batch one keeps its own graph
+        (3, 64, 32, 8, 148, 16),  # packed short chunk
+        (16, 64, 32, 8, 148, 16),
+        (17, 64, 32, 8, 148, 17),  # past the class
+        (3, 128, 32, 8, 148, 4),  # unpacked: one wave of units
+        (5, 128, 32, 8, 148, 5),
+        (3, 64, 8, 8, 148, 18),  # MHA never packs
+        (2, 256, 32, 8, 148, 2),  # longer chunks stay exact
+    ],
+)
+def test_cudnn_class_batch(batch, q_bound, hq, hk, sms, declared):
+    assert cudnn_prefill.cudnn_class_batch(batch, q_bound, hq, hk, sms) == declared
+
+
+def test_short_chunk_class_shares_one_graph():
+    """Batches of one short-chunk class plan one cuDNN graph at the class batch."""
+    if (
+        not cudnn_prefill.CUDNN_AVAILABLE
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        or not cudnn_prefill._cudnn_supports_device_split_count()
+    ):
+        pytest.skip("requires SM100/SM103 and cuDNN-FE with SPLIT_KV_RUNTIME")
+    torch.manual_seed(1783)
+    dtype, hq, hk, dim, page = torch.bfloat16, 32, 8, 128, 16
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    auto = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="auto")
+    native = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty_like(ws), "HND", backend="fa2"
+    )
+    keys = []
+    for qs, ks in (
+        ([48, 17, 64], [9000, 12000, 8200]),
+        ([64] * 7, [8192 + 97 * i for i in range(7)]),
+    ):
+        qptr = torch.tensor(
+            [0] + torch.tensor(qs).cumsum(0).tolist(), dtype=torch.int32
+        )
+        pages = [(n + page - 1) // page for n in ks]
+        pptr = torch.tensor(
+            [0] + torch.tensor(pages).cumsum(0).tolist(), dtype=torch.int32
+        )
+        indices = torch.randperm(sum(pages), device="cuda", dtype=torch.int32)
+        last = torch.tensor([(n - 1) % page + 1 for n in ks], dtype=torch.int32)
+        q = torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype)
+        kv = torch.randn(sum(pages), 2, hk, page, dim, device="cuda", dtype=dtype)
+        args = (qptr, pptr, indices, last, hq, hk, dim, page)
+        kwargs = dict(causal=True, q_data_type=dtype, kv_data_type=dtype)
+        auto.plan(*args, **kwargs)
+        native.plan(*args, **kwargs)
+        assert auto._backend == "cudnn"
+        assert auto._cudnn_plan.metadata.actual_seq_lens_q.shape[0] == 16
+        keys.append(auto._cudnn_plan.exact_keys[True])
+        torch.testing.assert_close(
+            auto.run(q, kv), native.run(q, kv), atol=0.02, rtol=0.02
+        )
+    assert keys[0] == keys[1]
+
+
+def test_captured_class_graph_replans_within_retained_buffers():
+    """CUDA-graph wrappers of different fixed batches share a class graph; replans keep captured pointers."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    torch.manual_seed(1789)
+    dtype, page, hq, hk, dim = torch.bfloat16, 16, 32, 8, 128
+    capacity = 16384 // page * 5
+    kv = torch.randn(capacity, 2, hk, page, dim, device="cuda", dtype=dtype)
+    indices = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+
+    def plan(wrapper, qs, ks):
+        pages = [(n + page - 1) // page for n in ks]
+        args = (
+            torch.tensor([0] + torch.tensor(qs).cumsum(0).tolist(), dtype=torch.int32),
+            torch.tensor(
+                [0] + torch.tensor(pages).cumsum(0).tolist(), dtype=torch.int32
+            ),
+            indices[: sum(pages)],
+            torch.tensor([(n - 1) % page + 1 for n in ks], dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+        )
+        kwargs = dict(
+            causal=True, q_data_type=dtype, seq_lens=torch.tensor(ks, dtype=torch.int32)
+        )
+        wrapper.plan(*args, **kwargs)
+        assert wrapper._backend == "cudnn"
+        ref = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            torch.empty(512 << 20, dtype=torch.uint8, device="cuda"),
+            "HND",
+            backend="fa2",
+        )
+        ref.plan(*args, **kwargs)
+        q = torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype)
+        return q, ref.run(q, kv)
+
+    wrapper = _graph_wrapper(3, capacity, max_total_num_rows=3 * 128)
+    q, expected = plan(wrapper, [48, 64, 17], [9000, 16000, 8200])
+    assert wrapper._cudnn_plan.metadata.actual_seq_lens_q.shape[0] == 16
+    key = wrapper._cudnn_plan.exact_keys[True]
+    pointers = (
+        wrapper._cudnn_block_tables.data_ptr(),
+        wrapper._cudnn_q_lens_buffer.data_ptr(),
+        wrapper._cudnn_class_qo_indptr.data_ptr(),
+    )
+    out = torch.empty_like(q)
+    static_q = q.clone()
+    # Warm eagerly before capture (handles and plans are created outside the capture).
+    wrapper.run(static_q, kv, out=out)
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        wrapper.run(static_q, kv, out=out)
+    out.fill_(torch.nan)
+    capture.replay()
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+    # Same class, new lengths: the capture replays the updated metadata.
+    q2, expected = plan(wrapper, [64, 3, 40], [12000, 15000, 9100])
+    static_q[: q2.shape[0]].copy_(q2)
+    out.fill_(torch.nan)
+    capture.replay()
+    torch.testing.assert_close(out[: q2.shape[0]], expected, atol=0.02, rtol=0.02)
+    # Another class (unpacked Q128: one wave of units, 4 on 148 SMs): a new declaration, same owned pointers.
+    q3, expected = plan(wrapper, [100, 128, 65], [9000, 16000, 8200])
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = cudnn_prefill.cudnn_class_batch(3, 128, hq, hk, sms)
+    assert wrapper._cudnn_plan.metadata.actual_seq_lens_q.shape[0] == rows
+    assert pointers == (
+        wrapper._cudnn_block_tables.data_ptr(),
+        wrapper._cudnn_q_lens_buffer.data_ptr(),
+        wrapper._cudnn_class_qo_indptr.data_ptr(),
+    )
+    out3 = torch.empty_like(q3)
+    wrapper.run(q3, kv, out=out3)
+    torch.testing.assert_close(out3, expected, atol=0.02, rtol=0.02)
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        wrapper.run(q3, kv, out=out3)
+    out3.fill_(torch.nan)
+    capture.replay()
+    torch.testing.assert_close(out3, expected, atol=0.02, rtol=0.02)
+    # A wrapper of another fixed batch in the first class shares its graph key.
+    other = _graph_wrapper(5, capacity, max_total_num_rows=3 * 128)
+    plan(other, [48, 64, 17, 33, 64], [9000, 16000, 8200, 4100, 12000])
+    assert other._cudnn_plan.exact_keys[True] == key
+
+
+def test_precompile_covers_later_requests():
+    """After warmup, requests of other lengths, batches and KV extents compile no cuDNN-FE kernel."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    from cudnn.frost import compiled_cache
+
+    from flashinfer.cudnn import precompile_cudnn_paged_prefill
+
+    dtype, page, hq, hk, dim = torch.bfloat16, 16, 32, 8, 128
+    used = precompile_cudnn_paged_prefill(hq, hk, dim, page, dtype=dtype)
+    assert set(used.values()) == {"cudnn"}
+    misses = compiled_cache.stats()["misses"]
+    kv = torch.randn(4096, 2, hk, page, dim, device="cuda", dtype=dtype)
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    for qs, ks in (
+        ([37], [12000]),
+        ([64, 9, 50], [9000, 30000, 4100]),
+        ([100, 120], [20000, 9000]),
+        ([700], [700]),
+    ):
+        pages = [(n + page - 1) // page for n in ks]
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="auto")
+        w.plan(
+            torch.tensor([0] + torch.tensor(qs).cumsum(0).tolist(), dtype=torch.int32),
+            torch.tensor(
+                [0] + torch.tensor(pages).cumsum(0).tolist(), dtype=torch.int32
+            ),
+            torch.arange(sum(pages), device="cuda", dtype=torch.int32),
+            torch.tensor([(n - 1) % page + 1 for n in ks], dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+            causal=True,
+            q_data_type=dtype,
+        )
+        w.run(torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype), kv)
+    assert compiled_cache.stats()["misses"] == misses
