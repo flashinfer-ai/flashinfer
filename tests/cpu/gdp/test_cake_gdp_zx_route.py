@@ -674,4 +674,4 @@ def test_the_probe_bound_is_the_scaled_inference_threshold():
         (-thr) * (loader.ZX_PROBE_WSW - loader.ZX_PROBE_CHUNKS) // loader.ZX_PROBE_WSW
     )
     assert loader.ZX_PROBE_BOUND == thr - pacc == -59106
-    assert 2 <= loader.ZX_PROBE_WINDOWS <= 16
+    assert 2 <= loader.ZX_PROBE_WINDOWS <= 8  # one CTA per window in one cluster

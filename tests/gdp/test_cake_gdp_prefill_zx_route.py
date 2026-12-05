@@ -19,7 +19,8 @@ sequence beside 1-token sequences), with the route switched on: each call's own 
   route's plan is the plan of that call.
 * Slow gates run the ZX program (mode 1); every gate set matches cuDNN within FlashInfer's tolerance, per sequence too.
 * Gates fast in any part of the long sequence (a fast prefix, suffix or middle beside slow gates) run the plan's
-  program: the ZX program, about twice as slow on fast gates, runs only when every probed part is slow.
+  program when every head has such a part: the ZX program, about twice as slow on fast gates, runs as soon as one
+  head is slow in every probed part (half the heads slow, one head slow, the slow heads first or last).
 * A CUDA graph captured as the batch's first call follows the gates of each replay (rewritten in place): each replay
   bit for bit the eager call of the same gates; two routed calls of one capture share its buffers.
 """
@@ -162,20 +163,23 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
 
 def _mixed(lengths, H, with_state, parts):
     """Inputs whose long sequence's gates are slow (shift 6) or fast (shift 2) per part: ``parts`` [(start, end,
-    fast)] as fractions of the long sequence."""
+    fast[, heads])] as fractions of the long sequence and, optionally, of the heads (a ``(first, end)`` fraction
+    pair; every head without it)."""
     slow = bw._inputs(lengths, H, with_state, seed=41, gate_shift=6.0)
     fast = bw._inputs(lengths, H, with_state, seed=41, gate_shift=2.0)
     g = slow["g"].clone()
     s0 = len(lengths) - 1
     L = lengths[-1]
-    for a, b, is_fast in parts:
+    for a, b, is_fast, *heads in parts:
         lo, hi = s0 + int(a * L), s0 + int(b * L)
-        g[lo:hi] = (fast if is_fast else slow)["g"][lo:hi]
+        h0, h1 = (0, H) if not heads else (int(heads[0][0] * H), int(heads[0][1] * H))
+        h1 = max(h1, h0 + 1)  # at least one head (0.01 of 10 heads is head 0)
+        g[lo:hi, h0:h1] = (fast if is_fast else slow)["g"][lo:hi, h0:h1]
     slow["g"] = g
     return slow
 
 
-# (case, parts, mode): the ZX program only when every part is slow
+# (case, parts, mode): the ZX program only when some head is slow in every part
 PROBE_CASES = (
     ("slow", ((0.0, 1.0, False),), 1),
     ("fast", ((0.0, 1.0, True),), 0),
@@ -184,6 +188,14 @@ PROBE_CASES = (
     ("fast-tail", ((0.0, 1.0, False), (0.95, 1.0, True)), 0),
     ("fast-middle", ((0.0, 1.0, False), (0.4, 0.6, True)), 0),
     ("fast-head", ((0.0, 1.0, False), (0.0, 0.05, True)), 0),
+    ("slow-first-heads", ((0.0, 1.0, True), (0.0, 1.0, False, (0.0, 0.5))), 1),
+    ("slow-last-heads", ((0.0, 1.0, True), (0.0, 1.0, False, (0.5, 1.0))), 1),
+    ("one-slow-head", ((0.0, 1.0, True), (0.0, 1.0, False, (0.0, 0.01))), 1),
+    (
+        "each-head-fast-somewhere",
+        ((0.0, 1.0, False), (0.0, 0.5, True, (0.0, 0.5)), (0.5, 1.0, True, (0.5, 1.0))),
+        0,
+    ),
 )
 
 

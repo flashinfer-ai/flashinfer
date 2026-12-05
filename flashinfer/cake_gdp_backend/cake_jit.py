@@ -26054,10 +26054,12 @@ _E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
 # ---- ZX ROUTE (sm_100a / sm_103a dense FP32 calls of one long slow-gate-prone sequence) ----
 # A call of one multi-token sequence q beside 1-token ones whose heads, length and 1-token count fall in a ZX_CLASSES
 # class of its arch launches three programs in one host call, each choice made on the device for this call alone:
-# the probe (cake_gdp_zx_probe.cu: one CTA reads q's gates over ZX_PROBE_WINDOWS windows of ZX_PROBE_CHUNKS chunks
-# spread evenly over q, for four heads w H / 4, and decides the mode: slow only when no probed (window, head) pair's
-# log2 decay reaches the threshold scaled to the window, so a sequence with a fast part anywhere probed takes the C
-# program), the plan's C program (the plan's pick without the slow-gate pass or hybrid rows, unchanged; its item table
+# the probe (cake_gdp_zx_probe.cu: one cluster, a CTA per window, reads q's gates over ZX_PROBE_WINDOWS windows of
+# ZX_PROBE_CHUNKS chunks spread evenly over q, for every head, and decides the mode: slow when some head's log2 decay
+# reaches the threshold scaled to the window in none of its windows, so a call takes the ZX program as soon as one head
+# is slow throughout: such a head sets the plan's time, measured slower than the ZX program for any count of slow
+# heads, and a sequence whose heads all have a fast part anywhere probed takes the C program), the plan's C program
+# (the plan's pick without the slow-gate pass or hybrid rows, unchanged; its item table
 # is the probe's copy, which on a slow call gives every CTA an empty item list: it runs no item and writes nothing;
 # the stale-plan guard reads the copy's planned offsets as the plan's), then the ZX program (the exact [Z|I] split of
 # q on the block build, zi exact: seg0 rows, ZI segment items, the tcgen05 chain and correction tail), which returns
@@ -26068,7 +26070,8 @@ _E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
 # The route is on unless FLASHINFER_CAKE_GDP_ZX_ROUTE is "0" when the registry loads (``set_zx_route`` switches it).
 ZX_ROUTE_ENV = "FLASHINFER_CAKE_GDP_ZX_ROUTE"  # "0": no call is routed; otherwise calls of a class are
 ZX_PROBE_CHUNKS = 3  # one probe window (chunks of 64 rows of n tokens)
-ZX_PROBE_WINDOWS = 8  # windows per call, spread evenly from q's first token to its last
+# windows per call (at most 8: a CTA each in one cluster), spread evenly over q
+ZX_PROBE_WINDOWS = 8
 ZX_PROBE_WSW = 48  # the window the threshold is scaled from (chunks)
 # the threshold: the inference split builds' (INFERENCE_SPLIT_THR log2, fixed point 65536) scaled by the window
 _ZX_THR_Q = round(-14.43 * 65536)

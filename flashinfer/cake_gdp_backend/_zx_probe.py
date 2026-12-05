@@ -13,8 +13,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-The probe launch of a routed Cake GDP prefill call on SM100 / SM103 (ZX ROUTE in the registry): one CTA of
-``cake_gdp_zx_probe.cu`` decides the call's mode from its gates and writes the call's route words.  The library is
+The probe launch of a routed Cake GDP prefill call on SM100 / SM103 (ZX ROUTE in the registry): one cluster of
+``cake_gdp_zx_probe.cu`` (one CTA per probe window) decides the call's mode from its gates and writes the call's route
+words.  The library is
 built through FlashInfer's JIT, named by the digest of its source.
 """
 
