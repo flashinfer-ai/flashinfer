@@ -34,7 +34,6 @@ from cutlass._mlir.dialects import llvm
 from ..common.megamoe_constants import Nvfp4E2M1RcpLimit
 from ..comm.token_comm import CombineFormat
 
-
 # ---------------------------------------------------------------------------
 # fp4 (e2m1) -> fp32 register decode.
 #
@@ -56,7 +55,7 @@ def cvt_e2m1_to_fp32_cvt_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -> No
     the e2m1->f16 step already avoids ALU normalization; f16->f32 is one cheap
     ``cvt.f32.f16`` per element.
     """
-    src_words = cute.recast_tensor(e2m1_reg, Int32)          # (N,) e2m1 -> (N/8,) b32
+    src_words = cute.recast_tensor(e2m1_reg, Int32)  # (N,) e2m1 -> (N/8,) b32
     for w in cutlass.range_constexpr(cute.size(src_words)):
         res = llvm.inline_asm(
             llvm.StructType.get_literal([T.f32()] * 8),
@@ -100,31 +99,31 @@ def cvt_e2m1_to_fp32_optimal_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -
     output-byte MSBs with one ``prmt`` of ``{word<<4, word}`` (selector 0x5140),
     avoiding the non-uniform shift the 4-bit-vs-8-bit stride would otherwise need.
     """
-    src_words = cute.recast_tensor(e2m1_reg, Int32)          # (N,) e2m1 -> (N/8,) b32
-    dst_words = cute.recast_tensor(fp32_reg, Int32)           # write fp32 bit patterns
+    src_words = cute.recast_tensor(e2m1_reg, Int32)  # (N,) e2m1 -> (N/8,) b32
+    dst_words = cute.recast_tensor(fp32_reg, Int32)  # write fp32 bit patterns
     for w in cutlass.range_constexpr(cute.size(src_words)):
         res = llvm.inline_asm(
             llvm.StructType.get_literal([T.i32()] * 8),
             [src_words[w].ir_value()],
             "{\n"
             "  .reg .b32 ha, hb, la, lb, inh, wl, ih, il, hl, ll, hh, lh, sl, sh, p0, p1, p2, p3;\n"
-            "  mov.b32 ha, 0x3F3F3F00;\n"      # hi byte LUT, magnitudes 0..3
-            "  mov.b32 hb, 0x40404040;\n"      # hi byte LUT, magnitudes 4..7
-            "  mov.b32 la, 0xC0800000;\n"      # lo byte LUT, magnitudes 0..3
-            "  mov.b32 lb, 0xC0804000;\n"      # lo byte LUT, magnitudes 4..7
-            "  shr.b32 inh, $8, 16;\n"          # high 4 elements -> low 16 bits
-            "  and.b32 il, $8, 0x00007777;\n"   # low 4 magnitude indices (clear sign)
+            "  mov.b32 ha, 0x3F3F3F00;\n"  # hi byte LUT, magnitudes 0..3
+            "  mov.b32 hb, 0x40404040;\n"  # hi byte LUT, magnitudes 4..7
+            "  mov.b32 la, 0xC0800000;\n"  # lo byte LUT, magnitudes 0..3
+            "  mov.b32 lb, 0xC0804000;\n"  # lo byte LUT, magnitudes 4..7
+            "  shr.b32 inh, $8, 16;\n"  # high 4 elements -> low 16 bits
+            "  and.b32 il, $8, 0x00007777;\n"  # low 4 magnitude indices (clear sign)
             "  and.b32 ih, inh, 0x00007777;\n"  # high 4 magnitude indices
-            "  prmt.b32 hl, ha, hb, il;\n"      # hi bytes for e0..e3
-            "  prmt.b32 ll, la, lb, il;\n"      # lo bytes for e0..e3
-            "  prmt.b32 hh, ha, hb, ih;\n"      # hi bytes for e4..e7
-            "  prmt.b32 lh, la, lb, ih;\n"      # lo bytes for e4..e7
+            "  prmt.b32 hl, ha, hb, il;\n"  # hi bytes for e0..e3
+            "  prmt.b32 ll, la, lb, il;\n"  # lo bytes for e0..e3
+            "  prmt.b32 hh, ha, hb, ih;\n"  # hi bytes for e4..e7
+            "  prmt.b32 lh, la, lb, ih;\n"  # lo bytes for e4..e7
             "  shl.b32 wl, $8, 4;\n"
             "  prmt.b32 sl, wl, $8, 0x5140;\n"  # gather s0..s3 to byte MSBs
             "  and.b32 sl, sl, 0x80808080;\n"
             "  or.b32  hl, hl, sl;\n"
             "  shl.b32 wl, inh, 4;\n"
-            "  prmt.b32 sh, wl, inh, 0x5140;\n" # gather s4..s7 to byte MSBs
+            "  prmt.b32 sh, wl, inh, 0x5140;\n"  # gather s4..s7 to byte MSBs
             "  and.b32 sh, sh, 0x80808080;\n"
             "  or.b32  hh, hh, sh;\n"
             "  prmt.b32 p0, ll, hl, 0x5140;\n"  # {bf16(e0), bf16(e1)}
@@ -179,6 +178,7 @@ class TopkReduce:
         combine_format: CombineFormat,
         *,
         sm_arch: str,
+        sum_order: str = "sequential",
         num_remote_nodes: int = 0,
         ranks_per_node: int = 1,
         num_experts_per_rank: int = 1,
@@ -190,6 +190,9 @@ class TopkReduce:
         max_fetch: int = 8,
         fetch_rounds: int = 4,
     ) -> None:
+        if sum_order not in ('four_chain', 'sequential'):
+            raise ValueError('sum_order must be four_chain or sequential')
+        self.sum_order = sum_order
         self.hidden = int(hidden)
         # Diagnostic decoder choice (MegaMoEDiagnostics.f4cvt_use_manual):
         # manual LUT/PRMT FP4 decode instead of the hardware cvt path; both
@@ -210,19 +213,14 @@ class TopkReduce:
         if arch_code[-1:] in ("a", "f"):
             arch_code = arch_code[:-1]
         if not sm_arch.startswith("sm_") or not arch_code.isdigit():
-            raise ValueError(
-                f"sm_arch must have the form 'sm_XX', got {sm_arch!r}."
-            )
+            raise ValueError(f"sm_arch must have the form 'sm_XX', got {sm_arch!r}.")
         arch_number = int(arch_code)
         if arch_number < 90:
-            raise ValueError(
-                f"sm_arch must target SM90 or newer, got {sm_arch!r}."
-            )
+            raise ValueError(f"sm_arch must target SM90 or newer, got {sm_arch!r}.")
         self.use_scalar_math = arch_number < 100
         if self.use_scalar_math and combine_format.name != "bf16":
             raise ValueError(
-                f"sm_arch={sm_arch!r} only supports BF16 combine, "
-                f"got {combine_format.name!r}."
+                f"sm_arch={sm_arch!r} only supports BF16 combine, " f"got {combine_format.name!r}."
             )
         self.sm_arch = sm_arch
         self.hidden_per_thread = self._hidden_per_thread[combine_format.name]
@@ -258,6 +256,16 @@ class TopkReduce:
                 raise ValueError("Persistent scheduler parameters must be positive.")
             self.num_ctas = self.ctas_per_sm * self.num_sms
             self.warps_per_cta = self._threads // 32
+        # "four_chain" sums unweighted BF16 terms in four independent FMA chains
+        # (ILP on SM90 scalar math); everything else sums in top-k order.
+        if self.sum_order == "four_chain" and not (
+            self.use_scalar_math and self.num_topk <= 32
+            and not self.persistent and not self.num_remote_nodes
+        ):
+            raise ValueError(
+                "sum_order='four_chain' requires SM90 static local BF16 reduction "
+                "with num_topk <= 32."
+            )
 
     @cute.jit
     def _fma(
@@ -310,9 +318,9 @@ class TopkReduce:
     @cute.jit
     def __call__(
         self,
-        combine_quant: cute.Tensor,         # (token, topk, hidden)
+        combine_quant: cute.Tensor,  # (token, topk, hidden)
         combine_sf: Optional[cute.Tensor],  # (token, topk, hidden)
-        reduced_output: cute.Tensor,        # (token, hidden)
+        reduced_output: cute.Tensor,  # (token, hidden)
         topk_score: Optional[cute.Tensor],  # (token, topk)
         stream: cuda.CUstream,
         internode_combine: Optional[cute.Tensor] = None,
@@ -322,9 +330,25 @@ class TopkReduce:
         token_node_slot: Optional[cute.Tensor] = None,
         counters: Optional[cute.Tensor] = None,
         num_tokens_dev: Optional[cute.Tensor] = None,
+        *,
+        shared_term: Optional[cute.Tensor] = None,
+        shared_gate: Optional[cute.Tensor] = None,
+        shared_extra: Optional[cute.Tensor] = None,
     ):
+        if cutlass.const_expr(shared_gate is not None and shared_term is None):
+            raise ValueError("A shared gate requires a shared MLP output")
+        if cutlass.const_expr(self.combine_format.is_quantized and
+                              (shared_term is not None or shared_extra is not None)):
+            raise ValueError("Shared output reduction currently requires BF16 combine")
         """Counters must be zeroed before each persistent launch; the live count is read-only."""
+        if cutlass.const_expr(
+            self.sum_order == "four_chain"
+            and (topk_score is not None or internode_combine is not None)
+        ):
+            raise ValueError("sum_order='four_chain' requires unweighted local terms")
         if cutlass.const_expr(self.persistent):
+            if cutlass.const_expr(shared_term is not None or shared_extra is not None):
+                raise ValueError("Persistent reduction does not accept shared output")
             if cutlass.const_expr(internode_combine is not None):
                 raise ValueError("Persistent reduction does not accept internode partials.")
             if cutlass.const_expr(counters is None or num_tokens_dev is None):
@@ -387,11 +411,13 @@ class TopkReduce:
             )
         reduced_output = cute.make_tensor(
             reduced_output.iterator,
-            cute.make_layout((reduced_output.shape[0], self.hidden), stride=reduced_output.stride))
+            cute.make_layout((reduced_output.shape[0], self.hidden), stride=reduced_output.stride),
+        )
         if cutlass.const_expr(topk_score is not None):
             topk_score = cute.make_tensor(
                 topk_score.iterator,
-                cute.make_layout((topk_score.shape[0], self.num_topk), stride=topk_score.stride))
+                cute.make_layout((topk_score.shape[0], self.num_topk), stride=topk_score.stride),
+            )
 
         if cutlass.const_expr(self.persistent):
             self._reduce_persistent(
@@ -411,6 +437,12 @@ class TopkReduce:
                     local_rank,
                     token_node_slot,
                 ).launch(grid=grid, block=block, stream=stream)
+            elif cutlass.const_expr(shared_term is not None or shared_extra is not None
+                or self.sum_order == "four_chain"):
+                self._reduce_bf16_joint(
+                    combine_quant, topk_score, reduced_output,
+                    shared_term, shared_gate, shared_extra
+                ).launch(grid=grid, block=block, stream=stream)
             else:
                 self._reduce_bf16(
                     combine_quant, topk_score, reduced_output
@@ -424,7 +456,11 @@ class TopkReduce:
         if cutlass.const_expr(cute.depth(combine_sf.layout) >= 2):
             sf = cute.make_tensor(
                 combine_sf.iterator,
-                cute.make_layout((combine_sf.shape[0], self.num_topk, (sf_vec, self.hidden // sf_vec)), stride=combine_sf.stride))
+                cute.make_layout(
+                    (combine_sf.shape[0], self.num_topk, (sf_vec, self.hidden // sf_vec)),
+                    stride=combine_sf.stride,
+                ),
+            )
         else:
             sf = cute.make_tensor(
                 combine_sf.iterator,
@@ -434,13 +470,19 @@ class TopkReduce:
                 ),
             )
 
-        if cutlass.const_expr(self.combine_format.act_dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)):
+        if cutlass.const_expr(
+            self.combine_format.act_dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+        ):
             self._reduce_mxfp8(combine_quant, sf, topk_score, reduced_output).launch(
-                grid=grid, block=block, stream=stream,
+                grid=grid,
+                block=block,
+                stream=stream,
             )
         else:
             self._reduce_fp4(combine_quant, sf, topk_score, reduced_output).launch(
-                grid=grid, block=block, stream=stream,
+                grid=grid,
+                block=block,
+                stream=stream,
             )
 
     @cute.jit
@@ -722,6 +764,117 @@ class TopkReduce:
         )
 
     @cute.kernel
+    def _reduce_bf16_joint(
+        self,
+        combine_output: cute.Tensor,
+        topk_score: Optional[cute.Tensor],
+        reduced_output: cute.Tensor,
+        shared_term: Optional[cute.Tensor] = None,
+        shared_gate: Optional[cute.Tensor] = None,
+        shared_extra: Optional[cute.Tensor] = None,
+    ):
+        threads = self._threads
+        hidden_per_thread = self.hidden_per_thread
+        hidden_tiles = self.hidden_tiles
+        num_topk: cutlass.Constexpr[int] = self.num_topk
+        needs_guard = self.require_predicate
+        prefetch = self.prefetch
+        out_dtype = reduced_output.element_type
+        worker_idx = cute.arch.block_idx()[0] * Int32(threads) + cute.arch.thread_idx()[0]
+        token_idx = worker_idx // hidden_tiles
+        hidden_tile_idx = worker_idx % hidden_tiles
+        if not needs_guard or token_idx < reduced_output.shape[0]:
+            terms = cute.zipped_divide(
+                combine_output[token_idx, None, None], (num_topk, hidden_per_thread)
+            )[(None, None), (0, hidden_tile_idx)]
+            dst = cute.zipped_divide(reduced_output[token_idx, None], (hidden_per_thread,))[
+                (None,), (hidden_tile_idx,)
+            ]
+            load_atom = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128
+            )
+            acc = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
+            score_dtype = (
+                topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
+            )
+            score_reg = cute.make_rmem_tensor((num_topk,), score_dtype)
+            if cutlass.const_expr(topk_score is not None):
+                if cutlass.const_expr(prefetch):
+                    cute.autovec_copy(topk_score[token_idx, None], score_reg)
+            else:
+                for k in cutlass.range_constexpr(num_topk):
+                    score_reg[k] = score_dtype(1)
+            if cutlass.const_expr(self.sum_order == "four_chain"):
+                partial = cute.make_rmem_tensor((hidden_per_thread, 4), cutlass.Float32)
+                partial.fill(0.0)
+                for k in cutlass.range_constexpr(0, num_topk, 1):
+                    term = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
+                    cute.copy(load_atom, terms[k, None], term)
+                    for i in cutlass.range_constexpr(hidden_per_thread):
+                        partial[i, k % 4] = self._fma(
+                            Float32(term[i]), Float32(1.0), partial[i, k % 4]
+                        )
+                for i in cutlass.range_constexpr(hidden_per_thread):
+                    value = self._fma(partial[i, 1], Float32(1.0), partial[i, 0])
+                    value = self._fma(partial[i, 2], Float32(1.0), value)
+                    acc[i] = self._fma(partial[i, 3], Float32(1.0), value)
+            else:
+                for k in cutlass.range_constexpr(0, num_topk, 1):
+                    term = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
+                    cute.copy(load_atom, terms[k, None], term)
+                    if cutlass.const_expr(topk_score is not None and (not prefetch)):
+                        score_reg[k] = topk_score[token_idx, Int32(k)]
+                    score = Float32(score_reg[k])
+                    if cutlass.const_expr(self.use_scalar_math):
+                        for i in cutlass.range_constexpr(hidden_per_thread):
+                            value = Float32(term[i])
+                            if cutlass.const_expr(k == 0):
+                                if cutlass.const_expr(topk_score is not None):
+                                    acc[i] = self._fmul(value, score)
+                                else:
+                                    acc[i] = value
+                            else:
+                                acc[i] = self._fma(value, score, acc[i])
+                    else:
+                        for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
+                            value_pair = (Float32(term[i]), Float32(term[i + 1]))
+                            if cutlass.const_expr(k != 0):
+                                acc[i], acc[i + 1] = self._fma(
+                                    value_pair, score, (acc[i], acc[i + 1])
+                                )
+                            elif cutlass.const_expr(topk_score is not None):
+                                acc[i], acc[i + 1] = self._fmul(value_pair, score)
+                            else:
+                                acc[i] = value_pair[0]
+                                acc[i + 1] = value_pair[1]
+            if cutlass.const_expr(shared_term is not None):
+                shared_slice = cute.zipped_divide(shared_term[token_idx, None], (hidden_per_thread,))[(None,), (hidden_tile_idx,)]
+                shared_values = cute.make_rmem_tensor((hidden_per_thread,), shared_term.element_type)
+                cute.copy(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), shared_term.element_type, num_bits_per_copy=128),
+                          self._mark_alignment(shared_slice, hidden_per_thread * shared_term.element_type.width // 8), shared_values)
+                for i in cutlass.range_constexpr(hidden_per_thread):
+                    value = Float32(shared_values[i])
+                    if cutlass.const_expr(shared_gate is not None):
+                        # Match BF16 shared-output multiplication before summing.
+                        value = (value * Float32(shared_gate[token_idx])).to(cutlass.BFloat16).to(Float32)
+                    acc[i] = acc[i] + value
+            if cutlass.const_expr(shared_extra is not None):
+                extra_slice = cute.zipped_divide(shared_extra[token_idx, None], (hidden_per_thread,))[(None,), (hidden_tile_idx,)]
+                extra_values = cute.make_rmem_tensor((hidden_per_thread,), shared_extra.element_type)
+                cute.copy(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), shared_extra.element_type, num_bits_per_copy=128),
+                          self._mark_alignment(extra_slice, hidden_per_thread * shared_extra.element_type.width // 8), extra_values)
+                for i in cutlass.range_constexpr(hidden_per_thread):
+                    acc[i] = acc[i] + Float32(extra_values[i])
+            out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
+            out.store(acc.load().to(out_dtype))
+            cute.copy(
+                cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=128),
+                out,
+                self._mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
+            )
+
+
+    @cute.kernel
     def _reduce_persistent(
         self,
         combine_quant: cute.Tensor,  # (token, topk, hidden)
@@ -877,11 +1030,12 @@ class TopkReduce:
                 out, self._mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
             )
 
+
     @cute.kernel
     def _reduce_mxfp8(
         self,
         combine_quant: cute.Tensor,
-        combine_sf: cute.Tensor,            # depth-2 broadcast view: logical (token, topk, hidden) e8m0
+        combine_sf: cute.Tensor,  # depth-2 broadcast view: logical (token, topk, hidden) e8m0
         topk_score: Optional[cute.Tensor],
         reduced_output: cute.Tensor,
     ):
@@ -897,22 +1051,27 @@ class TopkReduce:
         token_idx = worker_idx // hidden_tiles
         hidden_tile_idx = worker_idx % hidden_tiles
 
-        score_dtype = topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
+        score_dtype = (
+            topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
+        )
         score_reg = cute.make_rmem_tensor((num_topk,), score_dtype)
         scale_reg = cute.make_rmem_tensor((num_topk,), cutlass.Float8E8M0FNU)
 
         if (not needs_guard) or token_idx < reduced_output.shape[0]:
             # (token, topk, hidden) -> (topk, hidden_per_thread)
             codes = cute.zipped_divide(
-                combine_quant[token_idx, None, None], (num_topk, hidden_per_thread),
+                combine_quant[token_idx, None, None],
+                (num_topk, hidden_per_thread),
             )[(None, None), (0, hidden_tile_idx)]
             # (token, topk, hidden) -> (topk, hidden_per_thread)
             sf = cute.zipped_divide(
-                combine_sf[token_idx, None, None], (num_topk, hidden_per_thread),
+                combine_sf[token_idx, None, None],
+                (num_topk, hidden_per_thread),
             )[(None, None), (0, hidden_tile_idx)]
             # (token, hidden) -> (hidden_per_thread)
             dst = cute.zipped_divide(
-                reduced_output[token_idx, None], (hidden_per_thread,),
+                reduced_output[token_idx, None],
+                (hidden_per_thread,),
             )[(None,), (hidden_tile_idx,)]
 
             if cutlass.const_expr(topk_score is not None):
@@ -922,11 +1081,15 @@ class TopkReduce:
                 for k in cutlass.range_constexpr(num_topk):
                     score_reg[k] = score_dtype(1)
             if cutlass.const_expr(prefetch):
-                cute.autovec_copy(sf[None, 0], scale_reg)       # one scale per topk slot (stride-0 broadcast)
+                cute.autovec_copy(
+                    sf[None, 0], scale_reg
+                )  # one scale per topk slot (stride-0 broadcast)
 
             fp8_dtype = self.combine_format.act_dtype
             load_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), fp8_dtype, num_bits_per_copy=128,
+                cute.nvgpu.CopyUniversalOp(),
+                fp8_dtype,
+                num_bits_per_copy=128,
             )
             acc = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
 
@@ -941,21 +1104,25 @@ class TopkReduce:
                     if cutlass.const_expr(topk_score is not None):
                         score_reg[k] = topk_score[token_idx, Int32(k)]
 
-                scale = Float32(scale_reg[k])                   # e8m0 -> f32
+                scale = Float32(scale_reg[k])  # e8m0 -> f32
                 score = Float32(score_reg[k])
 
                 for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
                     dequant_pair = self._fmul(
-                        (value[i], value[i + 1]), scale,
+                        (value[i], value[i + 1]),
+                        scale,
                     )
                     if cutlass.const_expr(k != 0):
                         acc[i], acc[i + 1] = self._fma(
-                            dequant_pair, score, (acc[i], acc[i + 1]),
+                            dequant_pair,
+                            score,
+                            (acc[i], acc[i + 1]),
                         )
                     else:
                         if cutlass.const_expr(topk_score is not None):
                             acc[i], acc[i + 1] = self._fmul(
-                                dequant_pair, score,
+                                dequant_pair,
+                                score,
                             )
                         else:
                             acc[i] = dequant_pair[0]
@@ -965,14 +1132,15 @@ class TopkReduce:
             out.store(acc.load().to(out_dtype))
             cute.copy(
                 cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=256),
-                out, self._mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
+                out,
+                self._mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
             )
 
     @cute.kernel
     def _reduce_fp4(
         self,
-        combine_quant: cute.Tensor,         # (token, topk, hidden) e2m1 (logical)
-        combine_sf: cute.Tensor,            # depth-2 broadcast view: logical (token, topk, hidden) bf16 amax
+        combine_quant: cute.Tensor,  # (token, topk, hidden) e2m1 (logical)
+        combine_sf: cute.Tensor,  # depth-2 broadcast view: logical (token, topk, hidden) bf16 amax
         topk_score: Optional[cute.Tensor],
         reduced_output: cute.Tensor,
     ):
@@ -988,22 +1156,27 @@ class TopkReduce:
         token_idx = worker_idx // hidden_tiles
         hidden_tile_idx = worker_idx % hidden_tiles
 
-        score_dtype = topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
+        score_dtype = (
+            topk_score.dtype if cutlass.const_expr(topk_score is not None) else cutlass.Float32
+        )
         score_reg = cute.make_rmem_tensor((num_topk,), score_dtype)
         scale_reg = cute.make_rmem_tensor((num_topk,), cutlass.BFloat16)
 
         if (not needs_guard) or token_idx < reduced_output.shape[0]:
             # (token, topk, hidden) -> (topk, hidden_per_thread)
             codes = cute.zipped_divide(
-                combine_quant[token_idx, None, None], (num_topk, hidden_per_thread),
+                combine_quant[token_idx, None, None],
+                (num_topk, hidden_per_thread),
             )[(None, None), (0, hidden_tile_idx)]
             # (token, topk, hidden) -> (topk, hidden_per_thread)
             sf = cute.zipped_divide(
-                combine_sf[token_idx, None, None], (num_topk, hidden_per_thread),
+                combine_sf[token_idx, None, None],
+                (num_topk, hidden_per_thread),
             )[(None, None), (0, hidden_tile_idx)]
             # (token, hidden) -> (hidden_per_thread)
             dst = cute.zipped_divide(
-                reduced_output[token_idx, None], (hidden_per_thread,),
+                reduced_output[token_idx, None],
+                (hidden_per_thread,),
             )[(None,), (hidden_tile_idx,)]
 
             if cutlass.const_expr(topk_score is not None):
@@ -1016,7 +1189,9 @@ class TopkReduce:
                 cute.autovec_copy(sf[None, 0], scale_reg)
 
             load_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), cutlass.Float4E2M1FN, num_bits_per_copy=64,
+                cute.nvgpu.CopyUniversalOp(),
+                cutlass.Float4E2M1FN,
+                num_bits_per_copy=64,
             )
             acc = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
 
@@ -1042,15 +1217,19 @@ class TopkReduce:
 
                 for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
                     dequant_pair = self._fmul(
-                        (value[i], value[i + 1]), scale,
+                        (value[i], value[i + 1]),
+                        scale,
                     )
                     if cutlass.const_expr(k != 0):
                         acc[i], acc[i + 1] = self._fma(
-                            dequant_pair, score, (acc[i], acc[i + 1]),
+                            dequant_pair,
+                            score,
+                            (acc[i], acc[i + 1]),
                         )
                     elif cutlass.const_expr(topk_score is not None):
                         acc[i], acc[i + 1] = self._fmul(
-                            dequant_pair, score,
+                            dequant_pair,
+                            score,
                         )
                     else:
                         acc[i] = dequant_pair[0]
@@ -1060,5 +1239,6 @@ class TopkReduce:
             out.store(acc.load().to(out_dtype))
             cute.copy(
                 cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=256),
-                out, self._mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
+                out,
+                self._mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
             )

@@ -8,7 +8,7 @@ from cutlass.cute.typing import Pointer
 from cutlass.cutlass_dsl import Boolean, Int16, Int32
 
 from .ptx_helpers import nanosleep
-from .utils import ceil_div
+from .utils import ceil_div, round_up
 
 
 @cute.jit
@@ -85,6 +85,74 @@ def mark_alignment(tensor: cute.Tensor, byte_alignment: int) -> cute.Tensor:
     return cute.make_tensor(
         cute.make_ptr(pointer.dtype, pointer.toint(), pointer.memspace, assumed_align=byte_alignment), tensor.layout
     )
+
+
+def fc1_sf_needs_padding(intermediate_size: Optional[int], sf_vec_size: int) -> bool:
+    """Whether the FC1 output scale-factor rows end inside a group of four SF columns.
+
+    The SF layout stores four SF columns per atom along K, so the workspace holds
+    ``round_up(ceil_div(intermediate_size, sf_vec_size), 4)`` columns and FC2 loads every one of them.
+    A runtime (``None``) intermediate size cannot be proven aligned.
+    """
+    return intermediate_size is None or intermediate_size % (4 * sf_vec_size) != 0
+
+
+@cute.jit
+def store_fc1_scale_factor(
+    fc1_output_sf: cute.Tensor,  # (token, intermediate, l) SF view built with tile_atom_to_shape_SF
+    intermediate_output_size,
+    needs_guard: cutlass.Constexpr,
+    sf_vec_size: cutlass.Constexpr,
+    needs_sf_padding: cutlass.Constexpr,
+    token_idx,
+    intermediate_idx,
+    sf,
+):
+    """Write one FC1 output scale factor, and on the row's last SF block also its group padding.
+
+    FC2 reads FC1's SF in whole groups of four columns, while the epilogue only produces the columns
+    that cover ``intermediate_output_size``. The rest of the last group lives in a ``reset="data"``
+    region, so it holds whatever the caller left there, and a NaN encoding there turns FC2's
+    zero-filled K tail into NaN (0 * NaN). A per-launch host fill cannot cover it, since such a
+    region may be a different buffer on every launch, and TMA cannot mask inside a four-column SF
+    atom. So the thread that writes the row's last valid SF block also writes the up to three SF
+    slots after it in the same group, before the FC1-done signal it already precedes.
+
+    Any finite value is correct because both FC2 operands are zero past the intermediate size
+    (their TMA views use the exact K); 1.0 is used. The padding code is only generated when the
+    size is not provably a multiple of ``4 * sf_vec_size``, so aligned shapes pay nothing.
+    ``needs_guard`` predicates the store on the intermediate bound unless it is statically in range.
+    """
+    if cutlass.const_expr(needs_guard):
+        if intermediate_idx < intermediate_output_size:
+            _store_fc1_scale_factor_and_padding(
+                fc1_output_sf, intermediate_output_size, sf_vec_size, needs_sf_padding, token_idx, intermediate_idx, sf
+            )
+    else:
+        _store_fc1_scale_factor_and_padding(
+            fc1_output_sf, intermediate_output_size, sf_vec_size, needs_sf_padding, token_idx, intermediate_idx, sf
+        )
+
+
+@cute.jit
+def _store_fc1_scale_factor_and_padding(
+    fc1_output_sf: cute.Tensor,
+    intermediate_output_size,
+    sf_vec_size: cutlass.Constexpr,
+    needs_sf_padding: cutlass.Constexpr,
+    token_idx,
+    intermediate_idx,
+    sf,
+):
+    fc1_output_sf[token_idx, intermediate_idx, 0] = sf
+    if cutlass.const_expr(needs_sf_padding):
+        # Only the block that reaches the end of the row; its group's later slots are the padding.
+        if intermediate_idx + sf_vec_size >= intermediate_output_size:
+            padded_size = round_up(intermediate_output_size, 4 * sf_vec_size)
+            for slot in cutlass.range_constexpr(1, 4):
+                padding_idx = intermediate_idx + slot * sf_vec_size
+                if padding_idx < padded_size:
+                    fc1_output_sf[token_idx, padding_idx, 0] = fc1_output_sf.element_type(1.0)
 
 
 @cute.jit

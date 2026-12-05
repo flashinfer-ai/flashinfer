@@ -1109,13 +1109,23 @@ class TopkReduce:
                             scale = Float32(0)
                             score = Float32(0)
 
+                    # e8m0 scale, unit score: v * 2^e is exact in fp32 (outside subnormal / overflow results), so
+                    # fma(v, scale, acc) == fma(v * scale, 1, acc) bit for bit -- one packed FMA per pair, no FMUL.
+                    fused_scale = is_fp8 and topk_score is None and not self.use_scalar_math
                     for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
-                        dequant_pair = self._fmul((value[i], value[i + 1]), scale)
-                        if cutlass.const_expr(k != 0):
-                            acc[i], acc[i + 1] = self._fma(dequant_pair, score, (acc[i], acc[i + 1]))
+                        if cutlass.const_expr(fused_scale):
+                            if cutlass.const_expr(k != 0):
+                                acc[i], acc[i + 1] = self._fma((value[i], value[i + 1]), scale, (acc[i], acc[i + 1]))
+                            else:
+                                acc[i], acc[i + 1] = self._fma((value[i], value[i + 1]), scale,
+                                                               (Float32(0.0), Float32(0.0)))
                         else:
-                            # +0 seed: a -0.0 first term yields +0.0 (main's semantics).
-                            acc[i], acc[i + 1] = self._fma(dequant_pair, score, (Float32(0.0), Float32(0.0)))
+                            dequant_pair = self._fmul((value[i], value[i + 1]), scale)
+                            if cutlass.const_expr(k != 0):
+                                acc[i], acc[i + 1] = self._fma(dequant_pair, score, (acc[i], acc[i + 1]))
+                            else:
+                                # +0 seed: a -0.0 first term yields +0.0 (main's semantics).
+                                acc[i], acc[i + 1] = self._fma(dequant_pair, score, (Float32(0.0), Float32(0.0)))
 
             if cutlass.const_expr(shared_term is not None):
                 add_shared_term(

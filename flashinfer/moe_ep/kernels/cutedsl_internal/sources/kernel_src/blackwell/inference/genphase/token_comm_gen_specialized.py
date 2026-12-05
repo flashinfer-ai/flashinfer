@@ -45,6 +45,19 @@ Activation scale factors exist twice:
                          SF bytes + call tag each), so no fence or flag gates them
   fc1_sf_ready[expert]   the canonical atom-major pool the MMA reads, counted in
                          refine items so one expert opens without the others
+
+Adaptive route
+--------------
+Built with ``adaptive_route_experts`` > 0, the caller's plane holds expert ids and the
+sending rank maps each to a slot through the layer's route table
+(``communication/nvlink_domain/adaptive_route.py``). Both outbound transfers depend on
+the slot: the exchange CTAs put slots and per-slot counts on the wire, the pushers pick
+their peers by the slot's owner. Each CTA copies the table's leading entries to shared
+memory once and maps from there. The exchange and pusher CTAs read the table at different
+times and agree on a pick's slot only because the caller never writes the table while a
+launch runs (the contract in adaptive_route.py). The exchange CTA that talks to rank 0 also counts the
+picks of the forward's live rows; the other W - 1 walk the same plane and count nothing.
+Everything behind the wire sees slots only.
 """
 
 import dataclasses
@@ -61,8 +74,10 @@ from cutlass.cutlass_dsl import Int32, Int64, T
 from cutlass.utils.blockscaled_layout import tile_atom_to_shape_SF
 
 from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
+from .....communication.nvlink_domain.adaptive_route import AdaptiveRouteMixin
 from .....communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
 from .....communication.token_protocol import TokenSrcMetadata
+from .....helpers.expert_operands import check_narrow_token_width
 from .....helpers.device_workspace import DeviceWorkspace
 from .....helpers.dsl_helpers import smem_exclusive_prefix, spin_wait
 from .....helpers.iket_compat import iket
@@ -213,9 +228,13 @@ class GenphaseTokenCommArgs:
     topk_scores: Optional[cute.Tensor]  # (max_tokens_per_rank, topk), Float32
     activation: cute.Tensor  # (max_tokens_per_rank, hidden), padded row stride
     activation_sf: cute.Tensor  # (max_tokens_per_rank, hidden / sf_vec_size), padded row stride
+    # iff adaptive_route_experts > 0: the device addresses of the layer's packed route table row, its statistics row
+    # (float32 per expert), forward count (int64), recording flag (int32) and live-row word (int32), then the forward's
+    # token rows and whether this is the forward's first call (Int32 each); communication/nvlink_domain/adaptive_route.py
+    adaptive_route: Optional[tuple] = None
 
 
-class GenphaseTokenComm(KernelComponent):
+class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     """One-round-trip token dispatch for generation-phase MegaMoE.
 
     Owns a standalone kernel launch. ``griddepcontrol_launch_dependents`` fires at
@@ -242,6 +261,10 @@ class GenphaseTokenComm(KernelComponent):
     # long pole; the slot index and mbarrier phase stay compile-time constants
     # because the token loop is fully unrolled.
     pusher_pipeline_depth: ClassVar[int] = 2
+    # Set by a kernel built with the adaptive route and the standalone top-k reduce: the region of its self-validating
+    # combine plane. A pick the route drops for a malformed table entry gets no producer, so the exchange that counts
+    # the picks stores that pick's cell as the encoded zero the reduce reads as a finished zero term.
+    dropped_pick_cells_region: ClassVar[Optional[str]] = None
     # Named barrier ids the refine groups synchronize on. Barrier 0 belongs to the
     # block-wide `sync_threads`, so the groups start at 1.
     refine_barrier_base: ClassVar[int] = 1
@@ -303,6 +326,8 @@ class GenphaseTokenComm(KernelComponent):
     sort_prefix_region: ClassVar[str] = "genphase.token_comm.smem.sort_prefix"
     sort_warp_totals_region: ClassVar[str] = "genphase.token_comm.smem.sort_warp_totals"
     exchange_histogram_region: ClassVar[str] = "genphase.token_comm.smem.exchange_histogram"
+    exchange_route_table_region: ClassVar[str] = "genphase.token_comm.smem.exchange_route_table"
+    pusher_route_table_region: ClassVar[str] = "genphase.token_comm.smem.pusher_route_table"
     # Route words carry (local expert << 16 | offset in the source segment); this
     # marker, above any packed word, is a route the destination does not own.
     route_word_invalid: ClassVar[int] = 0x7FFFFFFF
@@ -349,6 +374,10 @@ class GenphaseTokenComm(KernelComponent):
             "quant_kind": str,
             "topk_index_dtype": type,
             "apply_topk_at_fc1": bool,
+            # Columns of one input token row, when the tokens are narrower than hidden_size. The scale transport
+            # keeps the weight's width: the scales of the columns the tokens do not have are the padding of the
+            # caller's 16-byte scale rows, which must hold finite scales.
+            "activation_hidden_size": OptionalRequirement(int),
         }
 
     @classmethod
@@ -361,11 +390,15 @@ class GenphaseTokenComm(KernelComponent):
             "refine_output_stages": int,
             "smem_limit_bytes": OptionalRequirement(int),
             "sf_plain_transport": OptionalRequirement(bool),
+            # > 0: the caller's ids are this many experts' ids, mapped to slots (and counted) on the sending rank by
+            # the adaptive route (communication/nvlink_domain/adaptive_route.py). 0 (the default) reads them as slot ids.
+            "adaptive_route_experts": OptionalRequirement(int),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
+        self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
         self.world_size = problem_desc["world_size"]
         # Reads (never registers) the kernel tail's epoch and done-signal regions.
         self._tail = GenphaseTail(world_size=self.world_size)
@@ -373,6 +406,9 @@ class GenphaseTokenComm(KernelComponent):
         self.topk = problem_desc["topk"]
         self.max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
         self.hidden_size = problem_desc["hidden_size"]
+        # hidden_size is the K extent of the FC1 weight. The input tokens may be narrower: they are pushed and held
+        # by their own width, and the FC1 gather reads the missing columns as zeros.
+        self.activation_hidden_size = problem_desc.get("activation_hidden_size", self.hidden_size)
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
         self.topk_index_dtype = problem_desc["topk_index_dtype"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
@@ -380,6 +416,13 @@ class GenphaseTokenComm(KernelComponent):
         self.token_padding_block = impl_desc["token_padding_block"]
         self.sf_padding_block = impl_desc["sf_padding_block"]
         self.pusher_cta_count = impl_desc["pusher_cta_count"]
+        if not 0 < self.sf_pusher_cta_count < self.pusher_cta_count:
+            # The first sf_pusher_cta_count pushers carry the scale factors and the rest the data: with either
+            # role empty its ready flag never reaches its target (or, at zero, is not waited on at all).
+            raise ValueError(
+                f"GenPhase needs 0 < sf_pusher_cta_count < pusher_cta_count, got {self.sf_pusher_cta_count} "
+                f"scale-factor pushers of {self.pusher_cta_count}."
+            )
         self.refine_participant_groups = impl_desc["refine_participant_groups"]
         self.refine_output_stages = impl_desc["refine_output_stages"]
         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
@@ -397,13 +440,29 @@ class GenphaseTokenComm(KernelComponent):
         self.exchange_stages_topk_indices = True
         self.exchange_stages_topk_scores = self.apply_topk_at_fc1
         self.exchange_count_tables_in_plan = False
+        self.adaptive_stages_shares = False
         self._build_smem_workspace()
         self.exchange_count_tables_in_plan = True
         for stage_indices, stage_scores in ((True, True), (True, False), (False, False)):
             self.exchange_stages_topk_indices = stage_indices
             self.exchange_stages_topk_scores = stage_scores and self.apply_topk_at_fc1
             try:
-                self._smem_workspace = self._build_smem_workspace()
+                self.adaptive_stages_shares = False
+                base_ws = self._build_smem_workspace()
+                if self.adaptive_route_experts > 0:
+                    # Also stage cumulative_shares in SMEM whenever it does not raise peak SMEM above the base layout.
+                    self.adaptive_stages_shares = True
+                    try:
+                        shares_ws = self._build_smem_workspace()
+                    except ValueError:
+                        shares_ws = None
+                    if shares_ws is not None and shares_ws.total_bytes <= base_ws.total_bytes:
+                        self._smem_workspace = shares_ws
+                    else:
+                        self.adaptive_stages_shares = False
+                        self._smem_workspace = base_ws
+                else:
+                    self._smem_workspace = base_ws
                 break
             except ValueError:
                 if not stage_indices:
@@ -435,6 +494,11 @@ class GenphaseTokenComm(KernelComponent):
             raise NotImplementedError("Genphase token comm supports at most 16384 global experts.")
         if self.topk > self.expert_count:
             raise ValueError(f"topk must not exceed expert_count, got {self.topk} and {self.expert_count}.")
+        if not 0 <= self.adaptive_route_experts <= self.expert_count:
+            raise ValueError("An adaptive route maps at most as many experts as there are slots.")
+        TokenSrcMetadata.validate_routing_capacity(
+            world_size=self.world_size, topk=self.topk, max_tokens_per_rank=self.max_tokens_per_rank
+        )
         if self.max_tokens_per_rank > 1024:
             raise ValueError(
                 f"Genphase token comm requires max_tokens_per_rank <= 1024, got {self.max_tokens_per_rank}."
@@ -452,6 +516,23 @@ class GenphaseTokenComm(KernelComponent):
         elements_per_sf_atom = self.quant_kind.sf_vec_size * 4
         if self.hidden_size % elements_per_sf_atom != 0:
             raise ValueError(f"{self.quant_kind} requires hidden_size divisible by {elements_per_sf_atom}.")
+        if not 0 < self.activation_hidden_size <= self.hidden_size:
+            raise ValueError(
+                f"activation_hidden_size must be in (0, hidden_size={self.hidden_size}], got "
+                f"{self.activation_hidden_size}."
+            )
+        # A token row holds whole scale vectors and, like the fused kernels' rows, whole 64-element blocks.
+        activation_element_block = max(64, self.quant_kind.sf_vec_size)
+        if self.activation_hidden_size % activation_element_block != 0:
+            raise ValueError(
+                f"{self.quant_kind} requires an activation row divisible by {activation_element_block}."
+            )
+        # The caller's scale rows are read at the weight's padded width.
+        check_narrow_token_width(
+            activation_hidden_size=self.activation_hidden_size,
+            hidden_size=self.hidden_size,
+            sf_vec_size=self.quant_kind.sf_vec_size,
+        )
 
         # The caller's top-k plane is exactly `routes_per_rank` elements with no
         # slack, so the bulk copy that stages it has to land on that boundary
@@ -566,7 +647,7 @@ class GenphaseTokenComm(KernelComponent):
 
     @property
     def plain_activation_row_elements(self) -> int:
-        return self._padded_row_elements(self.hidden_size, self.activation_dtype)
+        return self._padded_row_elements(self.activation_hidden_size, self.activation_dtype)
 
     @property
     def plain_activation_sf_row_elements(self) -> int:
@@ -826,7 +907,12 @@ class GenphaseTokenComm(KernelComponent):
         # be inside the region even though no index reaches it; the workspace sizes
         # a region by what its strides occupy for exactly this reason.
         for region_name, dtype, columns, row_elements in (
-            (self.plain_activation_region, self.activation_dtype, self.hidden_size, self.plain_activation_row_elements),
+            (
+                self.plain_activation_region,
+                self.activation_dtype,
+                self.activation_hidden_size,
+                self.plain_activation_row_elements,
+            ),
             (
                 self.plain_activation_sf_region,
                 self.activation_sf_dtype,
@@ -1010,6 +1096,12 @@ class GenphaseTokenComm(KernelComponent):
                 exchange.register_tensor(
                     region_name, cutlass.Int32, (self.local_expert_bucket_count,), byte_alignment=16
                 )
+        if self.adaptive_route_experts > 0:
+            # The route table's leading entries (AdaptiveRouteMixin._adaptive_table_load): every exchange CTA maps
+            # the whole plane, so a pick reads them here instead of chaining dependent global loads.
+            exchange.register_tensor(
+                self.exchange_route_table_region, cutlass.Int32, (self.adaptive_table_entries,), byte_alignment=16
+            )
 
         sort = overlay.add_lifetime("sort")
         sort.register_tensor(
@@ -1053,6 +1145,10 @@ class GenphaseTokenComm(KernelComponent):
                 (warp_count, self.pusher_pipeline_depth, row_elements),
                 stride=(self.pusher_pipeline_depth * row_elements, row_elements, 1),
                 byte_alignment=16,
+            )
+        if self.adaptive_route_experts > 0:
+            pusher.register_tensor(
+                self.pusher_route_table_region, cutlass.Int32, (self.adaptive_table_entries,), byte_alignment=16
             )
 
         refine = overlay.add_lifetime("refine")
@@ -1253,6 +1349,12 @@ class GenphaseTokenComm(KernelComponent):
                 if cutlass.const_expr(plane.stride[0] != row_elements):
                     raise ValueError(f"{plane_name} needs the padded row stride {row_elements}, got {plane.stride[0]}.")
 
+        if cutlass.const_expr((args.adaptive_route is not None) != (self.adaptive_route_experts > 0)):
+            raise ValueError("adaptive_route is passed iff the component is built with adaptive_route_experts")
+        adaptive_route = args.adaptive_route
+        if cutlass.const_expr(adaptive_route is None):
+            adaptive_route = (None,) * 7
+
         self._kernel(
             args.topk_indices,
             args.topk_scores,
@@ -1263,6 +1365,7 @@ class GenphaseTokenComm(KernelComponent):
             shared_workspace,
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
+            *adaptive_route,
         ).launch(
             grid=[self.launch_cluster_width, 1, self.launch_cluster_count],
             cluster=(self.launch_cluster_width, 1, 1),
@@ -1284,6 +1387,13 @@ class GenphaseTokenComm(KernelComponent):
         shared_workspace: cute.Pointer,
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
+        adaptive_tables: Optional[Int64],
+        adaptive_stats: Optional[Int64],
+        adaptive_forwards: Optional[Int64],
+        adaptive_stats_enabled: Optional[Int64],
+        adaptive_live_word: Optional[Int64],
+        adaptive_stats_tokens: Optional[Int32],
+        adaptive_stats_first: Optional[Int32],
     ) -> None:
         """Dispatch CTA roles.
 
@@ -1335,6 +1445,18 @@ class GenphaseTokenComm(KernelComponent):
         cute.arch.sync_threads()
         cute.arch.griddepcontrol_launch_dependents()
 
+        adaptive = None
+        if cutlass.const_expr(self.adaptive_route_experts > 0):
+            adaptive = (
+                adaptive_tables,
+                adaptive_stats,
+                adaptive_forwards,
+                adaptive_stats_enabled,
+                adaptive_live_word,
+                adaptive_stats_tokens,
+                adaptive_stats_first,
+            )
+
         if linear_cta_idx < Int32(self.world_size):
             # Dual identity: this CTA sends to peer `linear_cta_idx` and then
             # counting-sorts what that same peer sent back.
@@ -1347,6 +1469,7 @@ class GenphaseTokenComm(KernelComponent):
                 smem_base,
                 linear_cta_idx,
                 thread_idx,
+                adaptive,
             )
             self._run_sort(device_workspace, local_rank, smem_base, linear_cta_idx, thread_idx)
             self._leave(device_workspace, thread_idx)
@@ -1364,6 +1487,7 @@ class GenphaseTokenComm(KernelComponent):
                 smem_base,
                 linear_cta_idx - Int32(self.pusher_cta_begin),
                 thread_idx,
+                adaptive,
             )
 
         self._run_refine(device_workspace, smem_base, thread_idx)
@@ -1402,6 +1526,7 @@ class GenphaseTokenComm(KernelComponent):
         smem_base: cute.Pointer,
         destination_rank: Int32,
         thread_idx: Int32,
+        adaptive: Optional[tuple] = None,
     ) -> None:
         """Send this rank's whole top-k plane to one peer.
 
@@ -1410,6 +1535,11 @@ class GenphaseTokenComm(KernelComponent):
         (``max_tokens_per_rank * topk`` indices) and every peer needs all of it,
         so each of the W exchange CTAs stages the same source plane and unicasts
         it once. There is no cross-rank multicast to amortize that with.
+
+        With the adaptive route (``adaptive``, the seven operands) the plane holds expert ids. The destination
+        and the per-expert counts are fixed here, on the sender, so this is where each id becomes its slot; every
+        exchange CTA maps the whole plane, and the one that talks to rank 0 also counts the picks, so a pick is
+        counted once.
         """
         iket.range_push("exchange")
         load_mbarrier = self._smem_workspace.ptr(self.exchange_mbarrier_region, smem_base)
@@ -1436,11 +1566,29 @@ class GenphaseTokenComm(KernelComponent):
                 if cutlass.const_expr(self.exchange_stages_topk_scores):
                     score_stage = self._smem_workspace.tensor(self.exchange_score_stage_region, smem_base)
                     tma_load_1d(score_stage.iterator, topk_scores.iterator, load_mbarrier, Int32(score_plane_bytes))
+        route_table = None
+        counted_rows = None
+        drop_cells = None
+        if cutlass.const_expr(adaptive is not None):
+            # Issued behind the plane's bulk copy and ahead of the wait for it, so the two overlap.
+            route_table = self._stage_route_table(adaptive, self.exchange_route_table_region, smem_base, thread_idx)
+            counted_rows = self._adaptive_counted_rows(adaptive, destination_rank, thread_idx)
+            if destination_rank != Int32(0):
+                counted_rows = Int32(0)
+            if cutlass.const_expr(self.dropped_pick_cells_region is not None):
+                # The CTA that counts the picks also completes the cells of the picks a malformed entry drops.
+                drop_cells = (
+                    device_workspace.ptr(self.dropped_pick_cells_region).toint(),
+                    destination_rank == Int32(0),
+                )
+        if cutlass.const_expr(staged_bytes > 0):
             cute.arch.mbarrier_wait(load_mbarrier, 0)
 
         if cutlass.const_expr(self.exchange_stages_topk_indices):
             index_stage = self._smem_workspace.tensor(self.exchange_topk_stage_region, smem_base)
-            self._canonicalize_wire_indices(index_stage, thread_idx)
+            self._canonicalize_wire_indices(
+                index_stage, thread_idx, local_rank, adaptive, counted_rows, route_table, drop_cells
+            )
             # Every thread rewrote its own share of the staged plane; the single thread
             # that copies the plane out reads all of it.
             cute.arch.sync_threads()
@@ -1472,9 +1620,15 @@ class GenphaseTokenComm(KernelComponent):
                 else:
                     # The same Int32 wire form `_canonicalize_wire_indices` stages.
                     raw_index = raw_indices[route]
-                    wire_indices[0] = Int32(self.invalid_expert_marker)
-                    if not self._is_unowned_expert(raw_index):
-                        wire_indices[0] = Int32(raw_index)
+                    if cutlass.const_expr(adaptive is not None):
+                        wire_indices[0] = self._routed_slot(
+                            raw_index, route // Int32(self.topk), local_rank, adaptive, route_table, counted_rows,
+                            route, drop_cells,
+                        )
+                    else:
+                        wire_indices[0] = Int32(self.invalid_expert_marker)
+                        if not self._is_unowned_expert(raw_index):
+                            wire_indices[0] = Int32(raw_index)
                     local_expert = wire_indices[0] - destination_expert_begin
                 if cutlass.Uint32(local_expert) < cutlass.Uint32(self.experts_per_rank):
                     offset = Int32(
@@ -1549,12 +1703,14 @@ class GenphaseTokenComm(KernelComponent):
         """
         epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
         tag = epoch + Int32(1)
-        # A zero tag would make a never-written (zero-initialized) word look present. The 32-bit
-        # epoch wraps after 2^32 calls (about two weeks of continuous decode), so map that one
-        # call's tag to 2: it differs from both neighbours (-1 before, 1 after), which is all the
-        # protocol needs since only the previous call's words can still sit in an inbox.
+        # A zero tag would make a never-written (zero-initialized) word look present, so the one
+        # call at the 32-bit wrap (epoch 0xFFFFFFFF) needs another tag, and any choice repeats some
+        # other call's. `plain_sf_ll` and `refine_row_source_ll` are written only for the rows a
+        # call uses, so a word there can outlive many calls; with 2, the wrap call's words would
+        # match the tag of the call two later, whose reader can take them before its own writer
+        # lands. 0x80000000 is the tag of the call 2^31 away on both sides, the farthest possible.
         if tag == Int32(0):
-            tag = Int32(2)
+            tag = Int32(-(1 << 31))
         return tag
 
     @cute.jit
@@ -1571,8 +1727,85 @@ class GenphaseTokenComm(KernelComponent):
         )
 
     @cute.jit
-    def _canonicalize_wire_indices(self, index_stage: cute.Tensor, thread_idx: Int32) -> None:
-        """Rewrite the staged plane into the Int32 wire form."""
+    def _stage_route_table(
+        self, adaptive: tuple, region_name: str, smem_base: cute.Pointer, thread_idx: Int32
+    ) -> cute.Tensor:
+        """Copy the adaptive route table's leading entries to shared memory: the CTA's threads split the loads,
+        and every pick that follows reads the copy (AdaptiveRouteMixin._adaptive_slot's ``staged``)."""
+        staged = self._smem_workspace.tensor(region_name, smem_base)
+        entries = self._adaptive_table_load(adaptive[0], thread_idx, self.threads_per_cta)
+        self._adaptive_table_store(entries, staged, thread_idx, self.threads_per_cta)
+        cute.arch.sync_threads()
+        return staged
+
+    @cute.jit
+    def _routed_slot(
+        self,
+        raw_index,
+        token: Int32,
+        local_rank: Int32,
+        adaptive: tuple,
+        route_table: cute.Tensor,
+        counted_rows: Optional[Int32] = None,
+        route: Optional[Int32] = None,
+        drop_cells: Optional[tuple] = None,
+    ) -> Int32:
+        """The slot the adaptive route gives one caller-supplied expert id in token row ``token``, or
+        ``invalid_expert_marker`` for an id outside the routed experts or a malformed table entry.
+        ``drop_cells`` (the exchange, with ``route``): the combine plane's address and whether this CTA is the one
+        that completes the cell of a pick a malformed entry drops (:meth:`_complete_dropped_pick`).
+
+        The exchange and the pushers both call this with the same row and rank, so they agree on the pick's
+        destination. ``counted_rows`` (the exchange only) also counts the pick into the statistics row when its
+        row is below it.
+        """
+        slot = Int32(self.invalid_expert_marker)
+        if cutlass.const_expr(self.topk_index_dtype is cutlass.Int32):
+            in_range = cutlass.Uint32(raw_index) < cutlass.Uint32(self.adaptive_route_experts)
+        else:
+            in_range = cutlass.Uint64(raw_index) < cutlass.Uint64(self.adaptive_route_experts)
+        if in_range:
+            if cutlass.const_expr(counted_rows is not None):
+                slot = self._adaptive_pick(adaptive, counted_rows, Int32(raw_index), token, local_rank, route_table)
+            else:
+                slot = self._adaptive_slot(adaptive[0], Int32(raw_index), token, local_rank, route_table)
+            if cutlass.Uint32(slot) >= cutlass.Uint32(self.expert_count):
+                slot = Int32(self.invalid_expert_marker)
+                if cutlass.const_expr(drop_cells is not None):
+                    if drop_cells[1]:
+                        self._complete_dropped_pick(drop_cells[0], route)
+        return slot
+
+    @cute.jit
+    def _complete_dropped_pick(self, plane: Int64, route: Int32) -> None:
+        """Store the combine cell of pick ``route`` (token row ``route // topk``, top-k slot ``route % topk``) as
+        the encoded zero: every 16-bit half reads 0xFFFF, which the polled reduce decodes as +0.0 and treats as
+        arrived. Only a dropped pick, which no FC2 epilogue writes, comes here.
+
+        The previous call's standalone reduce reads this cell and then clears it (a dropped pick's id is in range,
+        so the reduce waits for its cell), and this store must land after that clear. Stream order provides it:
+        the reduce clears inside its own grid and never fires ``launch_dependents``, and this kernel is a plain
+        launch, so it starts only once the reduce grid has completed and its stores are visible (with
+        ``pdl_first`` it is a programmatic dependent and runs ``griddepcontrol_wait`` at entry, before any role).
+        The tail epoch this kernel waits for at entry and the done signals its pushers wait for do not order it:
+        the main kernel's tail advances the epoch and sends the done signals (``GenphaseTail.signal_done``) while
+        the reduce may still be clearing. The caller keeps the next call behind the previous call's reduce on one
+        stream (or behind an event), as for any reader of the reduce's output."""
+        row_bytes = self.hidden_size * 2
+        self._fill_dropped_pick_cell(plane + Int64(route) * Int64(row_bytes), row_bytes, Int64(-1))
+
+    @cute.jit
+    def _canonicalize_wire_indices(
+        self,
+        index_stage: cute.Tensor,
+        thread_idx: Int32,
+        local_rank: Optional[Int32] = None,
+        adaptive: Optional[tuple] = None,
+        counted_rows: Optional[Int32] = None,
+        route_table: Optional[cute.Tensor] = None,
+        drop_cells: Optional[tuple] = None,
+    ) -> None:
+        """Rewrite the staged plane into the Int32 wire form (slot ids; ``adaptive``: mapped from expert ids)."""
         wire_indices = self._wire_index_view(index_stage)
         narrow_rounds = ceil_div(self.routes_per_rank, self.threads_per_cta)
         narrowed = cute.make_rmem_tensor((narrow_rounds,), cutlass.Int32)
@@ -1582,7 +1815,12 @@ class GenphaseTokenComm(KernelComponent):
             narrowed[narrow_round] = Int32(self.invalid_expert_marker)
             if route < Int32(self.routes_per_rank):
                 raw_index = index_stage[route]
-                if not self._is_unowned_expert(raw_index):
+                if cutlass.const_expr(adaptive is not None):
+                    narrowed[narrow_round] = self._routed_slot(
+                        raw_index, route // Int32(self.topk), local_rank, adaptive, route_table, counted_rows,
+                        route, drop_cells,
+                    )
+                elif not self._is_unowned_expert(raw_index):
                     narrowed[narrow_round] = Int32(raw_index)
 
         cute.arch.sync_threads()
@@ -1601,7 +1839,14 @@ class GenphaseTokenComm(KernelComponent):
 
     @cute.jit
     def _classify_tokens(
-        self, topk_indices: cute.Tensor, global_warp_idx: Int32, lane_idx: Int32, role_warp_count: int
+        self,
+        topk_indices: cute.Tensor,
+        global_warp_idx: Int32,
+        lane_idx: Int32,
+        role_warp_count: int,
+        local_rank: Optional[Int32] = None,
+        adaptive: Optional[tuple] = None,
+        route_table: Optional[cute.Tensor] = None,
     ) -> cute.Tensor:
         """One bit per (token, peer): does this warp owe that peer this token?
 
@@ -1642,7 +1887,13 @@ class GenphaseTokenComm(KernelComponent):
 
                 if lane_owns_slot:
                     raw_index = topk_indices[token, slot]
-                    if not self._is_unowned_expert(raw_index):
+                    if cutlass.const_expr(adaptive is not None):
+                        # The exchange's mapping of the same pick (no counting here), so both name one destination.
+                        raw_index = self._routed_slot(raw_index, token, local_rank, adaptive, route_table)
+                        owned = raw_index != Int32(self.invalid_expert_marker)
+                    else:
+                        owned = not self._is_unowned_expert(raw_index)
+                    if owned:
                         lane_rank = cutlass.Uint32(raw_index) // cutlass.Uint32(self.experts_per_rank)
                         if cutlass.const_expr(mask_words == 1):
                             masks[token_round, 0] = masks[token_round, 0] | (cutlass.Uint32(1) << lane_rank)
@@ -1670,6 +1921,7 @@ class GenphaseTokenComm(KernelComponent):
         smem_base: cute.Pointer,
         pusher_idx: Int32,
         thread_idx: Int32,
+        adaptive: Optional[tuple] = None,
     ) -> None:
         """Push this rank's tokens to every peer that routed to them.
 
@@ -1704,7 +1956,12 @@ class GenphaseTokenComm(KernelComponent):
                 sf_row_bytes = self.plain_activation_sf_row_elements * int(self.activation_sf_dtype.width) // 8
                 self._preload_first_row(activation_sf, sf_stage, mbarriers, stage_state, sf_row_bytes, global_warp_idx, warp_idx)
             iket.range_push("pusher.classify")
-            destination_masks = self._classify_tokens(topk_indices, global_warp_idx, lane_idx, role_warp_count)
+            route_table = None
+            if cutlass.const_expr(adaptive is not None):
+                route_table = self._stage_route_table(adaptive, self.pusher_route_table_region, smem_base, thread_idx)
+            destination_masks = self._classify_tokens(
+                topk_indices, global_warp_idx, lane_idx, role_warp_count, local_rank, adaptive, route_table
+            )
             iket.range_pop()
             iket.range_push("pusher.sf")
             if cutlass.const_expr(self.sf_plain_transport):
@@ -1755,7 +2012,12 @@ class GenphaseTokenComm(KernelComponent):
             data_row_bytes = self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
             self._preload_first_row(activation, data_stage, mbarriers, stage_state, data_row_bytes, data_warp_idx, warp_idx)
             iket.range_push("pusher.classify")
-            destination_masks = self._classify_tokens(topk_indices, data_warp_idx, lane_idx, role_warp_count)
+            route_table = None
+            if cutlass.const_expr(adaptive is not None):
+                route_table = self._stage_route_table(adaptive, self.pusher_route_table_region, smem_base, thread_idx)
+            destination_masks = self._classify_tokens(
+                topk_indices, data_warp_idx, lane_idx, role_warp_count, local_rank, adaptive, route_table
+            )
             iket.range_pop()
             iket.range_push("pusher.data")
             stage_state = self._push_one_plane(
@@ -1983,7 +2245,11 @@ class GenphaseTokenComm(KernelComponent):
             # reset them for the previous call before this call's increments land.
             self._tail.wait_previous_done(device_workspace, previous_done)
             counter_address = device_workspace.ptr(self.token_data_ready_region).toint()
-            red_add_relaxed_sys_s32(peer_rank_ptr_mapper.map(counter_address, lane_idx, Int64(0)), Int32(1))
+            # Lane l signals peers l, l + 32, ...: one warp covers every rank of a world larger than 32.
+            for peer_round in cutlass.range_constexpr(self.destination_mask_words):
+                peer = lane_idx + Int32(peer_round * 32)
+                if peer < Int32(self.world_size):
+                    red_add_relaxed_sys_s32(peer_rank_ptr_mapper.map(counter_address, peer, Int64(0)), Int32(1))
 
     @cute.jit
     def _publish_payload_flags(
@@ -2544,6 +2810,10 @@ class GenphaseTokenComm(KernelComponent):
         # table and the first claim depend only on the helper's prefix tables, so
         # they run ahead of the metadata; only the row sources wait for it.
         sf_tag = self._call_tag(device_workspace)
+        if cutlass.const_expr(self.adaptive_route_experts > 0):
+            # Pusher CTAs wrote and read pusher_route_table_region through the generic proxy; order those
+            # shared-memory accesses for the async proxy ahead of the CTA barrier before refine reuses the overlay.
+            cute.arch.fence_proxy("async.shared", space="cta")
         iket.range_push("refine.wait_prefix")
         if thread_idx == Int32(0):
             if cutlass.const_expr(self.sf_plain_transport):
