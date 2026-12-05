@@ -2924,6 +2924,13 @@ class AutoTuner:
                     if blocked(type(r).__name__, stored_tactic):
                         continue
                     tactic = stored_tactic
+                    if r.can_resolve_tactic(inputs, stored_tactic):
+                        try:
+                            tactic = r.resolve_tactic(inputs, stored_tactic)
+                        except Exception:
+                            continue
+                        if blocked(type(r).__name__, tactic):
+                            continue
                     if not self._tactic_still_valid(
                         r,
                         inputs,
@@ -2945,10 +2952,6 @@ class AutoTuner:
                             tactic = r.resolve_tactic(inputs, stored_tactic)
                         except Exception:
                             continue
-                        if blocked(type(r).__name__, tactic):
-                            winners[cache_key] = (stored_tactic, stored_profile)
-                            continue
-                        winners[cache_key] = (tactic, stored_profile)
                     if profiling_candidates is not None:
                         covered = self._profiling_cache_candidates.get(
                             (winner_identity, cache_key)
@@ -3170,8 +3173,8 @@ class AutoTuner:
                             tactic = runners[r_id].resolve_tactic(inputs, tactic)
                         except Exception:
                             continue
-                        if blocked(runner_name, tactic):
-                            continue
+                    if blocked(runner_name, tactic):
+                        continue
                     # Promote winner and provenance together within this store's
                     # partition; replay may promote entries of unknown policy.
                     winners[cache_key] = (tactic, None)
