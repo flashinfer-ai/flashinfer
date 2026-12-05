@@ -10,6 +10,7 @@ No GPU is required — profiling is monkeypatched and inputs are CPU tensors.
 """
 
 import contextlib
+import dataclasses
 import json
 from dataclasses import replace
 
@@ -18,8 +19,10 @@ import torch
 
 import flashinfer.autotune_cache as autotune_cache_module
 from flashinfer.autotune_cache import (
+    AttachedAutotuneCache,
     ManagedAutotuneCache,
     MeasurementPolicy,
+    attached_autotune_cache,
     autotune_v2,
 )
 from flashinfer.autotuner import (
@@ -43,6 +46,7 @@ def _fresh_process():
     tuner._managed_cache = None
     tuner._managed_stores.clear()
     tuner._managed_decoded.clear()
+    tuner._warned_store_replacements.clear()
     return tuner
 
 
@@ -363,6 +367,83 @@ def test_attach_is_idempotent_and_root_switch_replaces(cache_root, tmp_path):
     with autotune_v2(cache_root=other_root):
         assert tuner._managed_cache is not first
         assert tuner._managed_cache.root == other_root
+
+
+def _record_log(monkeypatch, level):
+    records = []
+    monkeypatch.setattr(
+        autotune_cache_module.logger, level, lambda msg, *a, **k: records.append(msg)
+    )
+    return records
+
+
+def test_process_store_replacement_warns_once_per_pair(
+    cache_root, tmp_path, monkeypatch
+):
+    """A process-scope attach that replaces a different store warns (not just
+    INFO), once per (old, new) identity pair; re-attaching the same store or
+    selecting another store with cache_scope="context" stays quiet."""
+    warnings = _record_log(monkeypatch, "warning")
+    root_a, root_b = tmp_path / "a", tmp_path / "b"
+    with autotune_v2(cache_root=root_a):
+        pass
+    with autotune_v2(cache_root=root_a):
+        pass
+    assert warnings == []
+    with autotune_v2(cache_root=root_b, cache_scope="context"):
+        pass
+    assert warnings == []
+
+    with autotune_v2(cache_root=root_b):
+        pass
+    assert len(warnings) == 1
+    assert str(root_a) in warnings[0] and str(root_b) in warnings[0]
+    with autotune_v2(cache_root=root_a):
+        pass
+    assert len(warnings) == 2  # B -> A is a different pair
+    with autotune_v2(cache_root=root_b):
+        pass
+    with autotune_v2(cache_root=root_a):
+        pass
+    assert len(warnings) == 2  # both pairs already reported
+
+
+def test_process_store_replacement_warns_on_env_change(cache_root, monkeypatch):
+    """Same root, different environment identity (here a measurement policy)
+    is still a replacement of the store bare lookups read."""
+    warnings = _record_log(monkeypatch, "warning")
+    with autotune_v2():
+        pass
+    with autotune_v2(measurement_policy=MeasurementPolicy(execution_mode="eager")):
+        pass
+    assert len(warnings) == 1
+
+
+def test_attached_autotune_cache_reports_ambient_store(cache_root, tmp_path):
+    assert attached_autotune_cache() is None
+    with autotune_v2(cache_root=tmp_path / "a"):
+        inside = attached_autotune_cache()
+    store = AutoTuner.get()._managed_cache
+    after = attached_autotune_cache()
+    assert inside == after
+    assert after == AttachedAutotuneCache(
+        root=tmp_path / "a", env_hash=store.env_hash, env_dir=store.env_dir
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        after.env_hash = "x"
+    # A context-scoped store is not the process store and is not reported.
+    with autotune_v2(cache_root=tmp_path / "b", cache_scope="context"):
+        assert attached_autotune_cache() == after
+    assert attached_autotune_cache() == after
+    with autotune_v2(cache_root=tmp_path / "b"):
+        pass
+    assert attached_autotune_cache().root == tmp_path / "b"
+
+
+def test_attached_autotune_cache_is_public():
+    import flashinfer
+
+    assert flashinfer.attached_autotune_cache is attached_autotune_cache
 
 
 def test_entry_failure_does_not_leak_tuning_mode(cache_root):
