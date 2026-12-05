@@ -26,11 +26,14 @@ independently.  State pools and BF16 / FP16 state: ``test_cake_gdp_prefill_state
 
 from __future__ import annotations
 
+import gc
 import itertools
 import json
 import os
 import subprocess
 import sys
+import time
+import weakref
 
 import pytest
 import torch
@@ -92,9 +95,10 @@ def warmup_jit():
     yield
 
 
-def _inputs(lengths, H, with_state, *, seed=0, n=N_HH):
-    """The request's inputs: L2-normalized q / k, BF16 v, FP32 gates in (0, 1), FP32 betas, a random initial
-    state for the sequences of ``with_state`` and a zero one for the others."""
+def _inputs(lengths, H, with_state, *, seed=0, n=N_HH, gate_shift=2.0):
+    """The request's inputs: L2-normalized q / k, BF16 v, FP32 gates in (0, 1) (``exp(-softplus(x / 2 -
+    gate_shift))``: the larger the shift, the slower the decay), FP32 betas, a random initial state for the sequences
+    of ``with_state`` and a zero one for the others."""
     g = torch.Generator(device=_device()).manual_seed(seed)
     device = _device()
     T = sum(lengths)
@@ -115,7 +119,9 @@ def _inputs(lengths, H, with_state, *, seed=0, n=N_HH):
         "k": unit(T * n),
         "v": torch.randn(T * n, H, V, generator=g, device=device).to(torch.bfloat16),
         "g": torch.exp(
-            -F.softplus(0.5 * torch.randn(T, H, generator=g, device=device) - 2.0)
+            -F.softplus(
+                0.5 * torch.randn(T, H, generator=g, device=device) - gate_shift
+            )
         ),
         "beta": torch.rand(T * n, H, generator=g, device=device),
         "num_householder": n,
@@ -318,6 +324,43 @@ def test_the_chosen_plan_and_the_plan_of_record_agree(H, lengths, monkeypatch):
         )
         _check_close(f"state of sequence {seq}", state[seq], rec_state[seq], lengths)
         start += length
+
+
+@needs_cudnn
+@pytest.mark.parametrize("gate_shift", [2.0, 6.0], ids=["fast_gates", "slow_gates"])
+def test_the_cuts_of_record_and_the_near_start_rule_agree(gate_shift, monkeypatch):
+    """H40 with an 8K prefill beside one-token sequences, a batch whose launch takes the cuts of record
+    (V6_FLAG_RECORD_CUTS): that launch and the same plan under the near-start rule (the flag cleared) both match
+    cuDNN within FlashInfer's tolerance, and each other, with fast gates and with slow ones (whose cuts saturate only
+    past 128 chunks of warm-up: under the cuts of record the 8K sequence runs unsplit)."""
+    H, lengths = 40, [1] * 4 + [8192]
+    cu = [0, *itertools.accumulate(lengths)]
+    arch = loader.arch_for_capability(get_compute_capability(_device()))
+    sm = loader.sm_count(_device().index or 0)
+    launch = loader.prefill_v6_launch(
+        cu, num_heads=H, num_householder=N_HH, sm_count=sm, arch=arch
+    )
+    assert launch.split and launch.flags == loader.V6_FLAG_RECORD_CUTS
+    inputs = _inputs(lengths, H, [1] * 4 + [0], seed=17, gate_shift=gate_shift)
+    out, state = _call(inputs, "cake")
+    ref_out, ref_state = _call(inputs, "cudnn")
+    real = loader.prefill_v6_launch
+
+    def near_start_launch(*args, **kwargs):
+        return real(*args, **kwargs)._replace(flags=0)
+
+    monkeypatch.setattr(loader, "prefill_v6_launch", near_start_launch)
+    near_out, near_state = _call(inputs, "cake")
+    monkeypatch.undo()
+    for name, a, b in (
+        ("output", out, ref_out),
+        ("final state", state, ref_state),
+        ("output (near-start)", near_out, ref_out),
+        ("final state (near-start)", near_state, ref_state),
+        ("output (record vs near-start)", out, near_out),
+        ("final state (record vs near-start)", state, near_state),
+    ):
+        _check_close(name, a, b, lengths)
 
 
 def _cuts(plan, seq):
@@ -534,8 +577,16 @@ print("STALE " + json.dumps(result))
         ([2048, 2048], [3000, 1096]),
         ([2048, 2048], [0, 4096]),
         ([256] * 16, [255] + [256] * 14 + [257]),
+        ([36864, 28672], [28672, 36864]),
     ],
-    ids=["tiny-moves", "long-shrinks", "rebalance", "to-empty", "block-shift"],
+    ids=[
+        "tiny-moves",
+        "long-shrinks",
+        "rebalance",
+        "to-empty",
+        "block-shift",
+        "slow-gate-swap",
+    ],
 )
 def test_a_graph_replayed_on_other_lengths_fails_explicitly(captured, replayed):
     env = {**os.environ, "CUDA_LAUNCH_BLOCKING": "1"}
@@ -564,9 +615,9 @@ def test_a_graph_replayed_on_other_lengths_fails_explicitly(captured, replayed):
 
 def test_back_to_back_eager_calls_of_new_batches():
     """Eager calls of batches the process has not planned, issued back to back without a synchronization: each
-    call uploads its item table (with a split build's zeroed workspace) on the copy stream while the previous
-    call's kernel still runs.  The upload never lands in memory that kernel still uses (its workspaces freed on
-    the compute stream), so every call equals the same call made alone, bit for bit."""
+    call uploads its item table on the copy stream while the previous call's kernel still runs (a split build's
+    workspace is the stream's resident one).  The upload never lands in memory that kernel still uses (its
+    workspaces freed on the compute stream), so every call equals the same call made alone, bit for bit."""
     H = 10
     batches = [[1] * (i % 3) + [24576 - 192 * i] for i in range(8)]
     inputs = [
@@ -589,6 +640,180 @@ def test_back_to_back_eager_calls_of_new_batches():
         torch.cuda.synchronize()
         for i, (a, b) in enumerate(zip(alone, together, strict=True)):
             assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]), f"batch {i}"
+
+
+def _resident(stream):
+    """The resident split workspace (buffer, zero words) of ``stream`` on the test device."""
+    return backend._SPLIT_WS_EAGER[(_device().index or 0, stream.cuda_stream)]
+
+
+def test_the_split_workspace_is_resident_and_left_zero():
+    """Split launches of batches of growing and shrinking N x H, slow gates (no cut saturates: every owner waits for
+    its seed-done count) and an initial state on every sequence: every launch on a stream reuses its resident
+    workspace (no fill, the same buffer while it fits), leaves the buffer's zero words zero, and gives bit for bit the
+    output and state of the same call on a fresh zeroed workspace."""
+    stream = torch.cuda.current_stream(_device())
+    batches = [
+        (10, [8192]),
+        (20, [1] * 15 + [4085]),
+        (10, [1] * 3 + [5000, 3189]),
+        (40, [8192]),
+        (10, [1] * 7 + [8185]),
+        (24, [4096]),
+        (80, [4096]),
+    ]
+    batches = [(H, lengths) for H, lengths in batches if _plan(lengths, H).split]
+    assert len(batches) >= 5, batches
+    runs = [
+        _inputs(lengths, H, [1] * len(lengths), seed=60 + i, gate_shift=6.0)
+        for i, (H, lengths) in enumerate(batches)
+    ]
+    fresh = []
+    for inputs in runs:
+        backend._SPLIT_WS_EAGER.clear()
+        fresh.append(_call(inputs, "cake"))
+        torch.cuda.synchronize()
+    backend._SPLIT_WS_EAGER.clear()
+    held = None
+    for sweep in range(2):
+        for i, inputs in enumerate(runs):
+            got = _call(inputs, "cake")
+            torch.cuda.synchronize()
+            buf, zero = _resident(stream)
+            assert not buf[: 4 * zero].any(), f"batch {i}: a seed-done word stayed set"
+            if sweep == 1:
+                # the first sweep grew the buffer to every batch: the second reuses it
+                assert buf.data_ptr() == held, f"batch {i}: the workspace was replaced"
+            assert torch.equal(got[0], fresh[i][0]), f"batch {i}: output"
+            assert torch.equal(got[1], fresh[i][1]), f"batch {i}: state"
+        held = _resident(stream)[0].data_ptr()
+
+
+def test_split_workspaces_of_streams_and_graphs_are_their_own():
+    """Two streams run split batches concurrently (no synchronization between them) while a graph captured on a third
+    stream replays: each stream has its own resident workspace, the capture took its stream's warmed one (an eager
+    call on that stream afterwards gets a new one), and every result equals the same call made alone, bit for bit."""
+    H = 10
+    a_in = _inputs([1] * 4 + [8188], H, [1] * 5, seed=71, gate_shift=6.0)
+    b_in = _inputs([3000, 5192], H, [1, 1], seed=72, gate_shift=4.0)
+    g_in = _inputs([1] * 2 + [6142], H, [1] * 3, seed=73, gate_shift=6.0)
+    alone = {
+        name: _call(x, "cake") for name, x in (("a", a_in), ("b", b_in), ("g", g_in))
+    }
+    torch.cuda.synchronize()
+    T = 6144
+    out = torch.empty(T, H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.empty(3, H, V, K, device=_device())
+    graph = _graph(g_in, out, state)
+    s_a, s_b = torch.cuda.Stream(device=_device()), torch.cuda.Stream(device=_device())
+    s_g = torch.cuda.Stream(device=_device())
+    for s in (s_a, s_b, s_g):
+        s.wait_stream(torch.cuda.current_stream(_device()))
+    for round_ in range(4):
+        out.fill_(float("nan"))
+        state.fill_(float("nan"))
+        for s in (s_a, s_b, s_g):
+            s.wait_stream(torch.cuda.current_stream(_device()))
+        with torch.cuda.stream(s_a):
+            got_a = _call(a_in, "cake")
+        with torch.cuda.stream(s_b):
+            got_b = _call(b_in, "cake")
+        with torch.cuda.stream(s_g):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert _resident(s_a)[0].data_ptr() != _resident(s_b)[0].data_ptr()
+        for name, got in (("a", got_a), ("b", got_b), ("g", (out, state))):
+            assert torch.equal(got[0], alone[name][0]), (round_, name, "output")
+            assert torch.equal(got[1], alone[name][1]), (round_, name, "state")
+    graphs = {t.data_ptr() for t, _word in backend._SPLIT_WS_IN_GRAPHS}
+    for s in (s_a, s_b):
+        assert _resident(s)[0].data_ptr() not in graphs
+
+
+def test_a_small_captured_split_workspace_takes_no_release_word(monkeypatch):
+    """Within the keep budget a capture's split workspace is kept for the life of the process and its graph retains
+    no user object (no release word); past the budget the graph takes one."""
+    H = 10
+    lens = [1] * 3 + [8189]
+    assert _plan(lens, H).split
+    x = _inputs(lens, H, [1] * len(lens), seed=91, gate_shift=6.0)
+    want = _call(x, "cake")
+    torch.cuda.synchronize()
+    out = torch.empty(sum(lens), H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.empty(len(lens), H, V, K, device=_device())
+    monkeypatch.setattr(backend, "_graph_kept_bytes", 0)
+    graph = _graph(x, out, state)
+    buf, word = backend._SPLIT_WS_IN_GRAPHS[-1]
+    assert word is None and backend._graph_kept_bytes == buf.numel()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, want[0]) and torch.equal(state, want[1])
+    monkeypatch.setattr(backend, "_GRAPH_KEEP_BYTES", 0)
+    graph2 = _graph(x, out, state)
+    assert backend._SPLIT_WS_IN_GRAPHS[-1][1] is not None, (
+        "no release word past the budget: the user-object hook is not available"
+    )
+    del graph, graph2
+
+
+def test_a_graphs_split_workspace_is_released_with_the_graph(monkeypatch):
+    """Each graph keeps the split workspace it took while it lives: destroying one graph releases its buffer alone
+    (dropped at the next capture or workspace growth, with its capture entry), the other graph keeps its buffer and
+    replays bit for bit, and a graph captured afterwards takes a workspace of its own.  (No keep budget, so every
+    graph takes a release word.)"""
+    monkeypatch.setattr(backend, "_GRAPH_KEEP_BYTES", 0)
+    H = 10
+    lengths = {"a": [1] * 3 + [8189], "b": [1] * 5 + [6139], "c": [7168]}
+    assert all(_plan(lens, H).split for lens in lengths.values())
+    ins = {
+        name: _inputs(lens, H, [1] * len(lens), seed=81 + i, gate_shift=6.0)
+        for i, (name, lens) in enumerate(lengths.items())
+    }
+    alone = {name: _call(x, "cake") for name, x in ins.items()}
+    torch.cuda.synchronize()
+    bufs = {
+        name: (
+            torch.empty(sum(lens), H, V, dtype=torch.bfloat16, device=_device()),
+            torch.empty(len(lens), H, V, K, device=_device()),
+        )
+        for name, lens in lengths.items()
+    }
+    graphs, taken = {}, {}
+    for name in ("a", "b"):
+        graphs[name] = _graph(ins[name], *bufs[name])
+        taken[name] = backend._SPLIT_WS_IN_GRAPHS[-1]
+        assert taken[name][1] is not None, (
+            "no release word: the user-object hook is not available"
+        )
+    refs = {name: weakref.ref(buf) for name, (buf, _word) in taken.items()}
+    words = {name: word for name, (_buf, word) in taken.items()}
+    del taken
+    graphs.pop("b")
+    gc.collect()
+    torch.cuda.synchronize()
+    deadline = time.monotonic() + 30.0
+    while not words["b"].value and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert words["b"].value == 1, "the destroyed graph's release word was not set"
+    assert words["a"].value == 0, "a live graph's release word was set"
+    # the next capture drops the released buffer
+    graphs["c"] = _graph(ins["c"], *bufs["c"])
+    gc.collect()
+    assert refs["b"]() is None, "the destroyed graph's workspace is still held"
+    assert refs["a"]() is not None, "a live graph's workspace was dropped"
+    held = {buf.data_ptr() for buf, _word in backend._SPLIT_WS_IN_GRAPHS}
+    assert refs["a"]().data_ptr() in held
+    assert not any(
+        buf is refs["a"]() for buf, _zero in backend._SPLIT_WS_EAGER.values()
+    )
+    for name in ("a", "c"):
+        out, state = bufs[name]
+        out.fill_(float("nan"))
+        state.fill_(float("nan"))
+        graphs[name].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, alone[name][0]), (name, "output")
+        assert torch.equal(state, alone[name][1]), (name, "state")
 
 
 def test_repeated_calls_are_bitwise_equal():
@@ -661,6 +886,146 @@ def test_other_householder_counts_are_refused(n):
     inputs = _inputs([64], 4, [1], seed=2, n=n)
     with pytest.raises(ValueError, match=f"num_householder={n}"):
         _call(inputs, "cake")
+
+
+# The slow-gate layout (cake_jit SLOW-GATE LAYOUT): batches whose long sequences the host gives two layouts in one
+# item table, the device running the slow-gate rows of a (sequence, head) iff its gates decay slowly; the last four
+# are batches of a whole-sequence class (E2_WHOLE: one slow-gate row per head over the whole sequence).
+E2_SHAPES = [
+    (10, [36864, 28672], [1, 0]),
+    (40, [1] * 8 + [8192], [1] * 8 + [0]),
+    (80, [4096], [0]),
+    (80, [1, 1, 4096], [1, 1, 0]),
+    (80, [1] * 32 + [4096], [1] * 32 + [0]),
+    (24, [1] * 8 + [4096], [1] * 8 + [0]),
+]
+E2_IDS = [
+    "C_H10",
+    "H40_d8",
+    "H80_L4096",
+    "H80_L4096_d2",
+    "H80_L4096_d32",
+    "H24_L4096_d8",
+]
+
+
+def _e2_mode(monkeypatch, mode):
+    monkeypatch.setattr(loader, "E2_MODE", mode)
+    loader.clear_plan_caches()
+    backend._ITEM_TABLES_EAGER.clear()
+
+
+def _e2_launch(lengths, H):
+    return loader.prefill_v6_launch(
+        [0, *itertools.accumulate(lengths)],
+        num_heads=H,
+        num_householder=N_HH,
+        sm_count=loader.sm_count(_device().index or 0),
+        arch=loader.arch_for_capability(get_compute_capability(_device())),
+    )
+
+
+def _e2_band(lengths, H, monkeypatch):
+    _e2_mode(monkeypatch, "auto")
+    launch = _e2_launch(lengths, H)
+    if not launch.candidate.endswith("/e2"):
+        pytest.skip(f"{launch.candidate}: the batch is outside the slow-gate band here")
+    return launch
+
+
+@needs_cudnn
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_layout_follows_the_gates(H, lengths, with_state, monkeypatch):
+    """A band batch: with fast gates the dual table runs the plan's layout, bit for bit the plan alone (E2 off);
+    with slow gates it runs the slow-gate layout, bit for bit that layout alone (E2 force); both match cuDNN."""
+    _e2_band(lengths, H, monkeypatch)
+    for shift in (2.0, 6.0):
+        inputs = _inputs(lengths, H, with_state, seed=23, gate_shift=shift)
+        _e2_mode(monkeypatch, "auto")
+        out, state = _call(inputs, "cake")
+        _e2_mode(monkeypatch, "off" if shift == 2.0 else "force")
+        same_out, same_state = _call(inputs, "cake")
+        assert torch.equal(out, same_out) and torch.equal(state, same_state), shift
+        ref_out, ref_state = _call(inputs, "cudnn")
+        _check_close(f"output (shift {shift})", out, ref_out, lengths)
+        _check_close(f"final state (shift {shift})", state, ref_state, lengths)
+
+
+@needs_cudnn
+@pytest.mark.parametrize(
+    "shift", [2.5, 3.0, 4.0, 6.0], ids=["g25", "g3", "gmid", "gslow"]
+)
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_layout_alone_matches_cudnn(
+    H, lengths, with_state, shift, monkeypatch
+):
+    """The slow-gate layout forced whatever the gates (E2 force) matches cuDNN within FlashInfer's tolerance, per
+    sequence too, including gates that decay too fast for it to be chosen."""
+    _e2_band(lengths, H, monkeypatch)
+    _e2_mode(monkeypatch, "force")
+    inputs = _inputs(lengths, H, with_state, seed=29, gate_shift=shift)
+    out, state = _call(inputs, "cake")
+    ref_out, ref_state = _call(inputs, "cudnn")
+    _check_close("output", out, ref_out, lengths)
+    _check_close("final state", state, ref_state, lengths)
+    start = 0
+    for seq, length in enumerate(lengths):
+        _check_close(
+            f"output of sequence {seq}",
+            out[start : start + length],
+            ref_out[start : start + length],
+            lengths,
+        )
+        _check_close(f"state of sequence {seq}", state[seq], ref_state[seq], lengths)
+        start += length
+
+
+@needs_cudnn
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_layout_is_chosen_per_head(H, lengths, with_state, monkeypatch):
+    """Fast gates on the even heads and slow gates on the odd ones: each head takes its own layout, so the even
+    heads equal the plan alone and the odd heads the slow-gate layout alone, bit for bit, and all match cuDNN."""
+    _e2_band(lengths, H, monkeypatch)
+    inputs = _inputs(lengths, H, with_state, seed=37, gate_shift=2.0)
+    slow = _inputs(lengths, H, with_state, seed=37, gate_shift=6.0)
+    inputs["g"][:, 1::2] = slow["g"][:, 1::2]
+    _e2_mode(monkeypatch, "auto")
+    out, state = _call(inputs, "cake")
+    _e2_mode(monkeypatch, "off")
+    off_out, off_state = _call(inputs, "cake")
+    _e2_mode(monkeypatch, "force")
+    force_out, force_state = _call(inputs, "cake")
+    assert torch.equal(out[:, 0::2], off_out[:, 0::2]) and torch.equal(
+        state[:, 0::2], off_state[:, 0::2]
+    )
+    assert torch.equal(out[:, 1::2], force_out[:, 1::2]) and torch.equal(
+        state[:, 1::2], force_state[:, 1::2]
+    )
+    ref_out, ref_state = _call(inputs, "cudnn")
+    _check_close("output", out, ref_out, lengths)
+    _check_close("final state", state, ref_state, lengths)
+
+
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_a_slow_gate_graph_follows_the_gates_of_each_replay(
+    H, lengths, with_state, monkeypatch
+):
+    """One graph of a band batch, replayed after its gates are rewritten in place (fast, slow, fast): each replay
+    takes the layout its gates choose and equals the eager call on the same gates, bit for bit."""
+    _e2_band(lengths, H, monkeypatch)
+    T = sum(lengths)
+    fast = _inputs(lengths, H, with_state, seed=41, gate_shift=2.0)
+    slow = _inputs(lengths, H, with_state, seed=41, gate_shift=6.0)
+    out = torch.zeros(T, H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.zeros(len(lengths), H, V, K, device=_device())
+    inputs = {**fast, "g": fast["g"].clone()}
+    graph = _graph(inputs, out, state)
+    for gates in (fast, slow, fast):
+        inputs["g"].copy_(gates["g"])
+        graph.replay()
+        torch.cuda.synchronize()
+        eager_out, eager_state = _call({**inputs, "g": gates["g"]}, "cake")
+        assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
 
 
 # ``use_qk_l2norm_in_kernel=True``: one pre-pass launch normalizes the raw q / k rows (FP32 sum and product, one

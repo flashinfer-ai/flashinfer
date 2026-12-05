@@ -140,6 +140,7 @@ exclude = [
   "fp8bs_gemm_decodem_sm90_dispatch.json",
   "_build_meta.py",
   "sparse_mla_sm90_dispatch.json",
+  "rmsnorm_serve_sm90_dispatch.json",
   "ptgq_fp8_g128_sm90_dispatch.json",
   # Dispatch allowlist of the SM103 specialized sparse-MLA decode kernel,
   # read at runtime next to its module.
@@ -149,6 +150,7 @@ exclude = [
   "gqa_fp8q_sm90_dispatch.json",
   "top_p_renorm_probs_specialized_workloads.json",
   "mm_mxfp8_specialized_sm107_workloads.json",
+  "allreduce_fusion_ws2_specialized_workloads.json",
 ]
 # Token-count/contract allowlist of the specialized SM120 NVFP4-W4A16 MoE
 # backend, read at import time next to its module.

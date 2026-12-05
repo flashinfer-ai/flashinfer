@@ -4508,12 +4508,24 @@ class AutoTuner:
                     profile_inputs=tensors,
                     republish_key=cache_key.file_key,
                 )
+            # Publish coverage using the prepared runner's hash, the
+            # tactic-pool signature read before enumeration (matching
+            # choose_one), and whether default tactic -1 participated so
+            # v1->v1 warm reuse stays intact while autotune_v2() consumers
+            # still compare -1 when it was not ranked.
+            profiling_candidates = _ProfilingCandidates.from_runners(
+                runners,
+                inputs,
+                [tactic_key],
+                race_default=-1 in valid_tactics,
+            )
             self._cache_profile_result(
                 cache_key,
                 profile,
                 tuning_config,
                 ranked[0],
                 self._selection_record([t for t, _ in scored], 0),
+                profiling_candidates=profiling_candidates,
             )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
