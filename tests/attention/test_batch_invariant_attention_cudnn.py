@@ -791,7 +791,7 @@ def test_custom_mask_rows_are_batch_invariant_and_match_reference():
         )
 
 
-@pytest.mark.parametrize("page, width", [(16, 4), (1, 2), (2, 2)])
+@pytest.mark.parametrize("page, width", [(16, 4), (1, 2), (2, 2), (1, 4), (4, 4)])
 def test_cuda_graph_verify_with_a_custom_mask_follows_replans(page, width, monkeypatch):
     """Speculative verify under use_cuda_graph=True, as SGLang captures it: fixed request slots, one verify width,
     custom_mask_buf of max_num_tokens * max_kv_len bytes and a mask indptr buffer; every step replans with new KV lengths
