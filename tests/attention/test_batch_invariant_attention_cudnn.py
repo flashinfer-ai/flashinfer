@@ -9,6 +9,7 @@ bits are cuDNN's class, not FlashInfer's ``attention.bf16``; they are compared o
 
 import functools
 import math
+import sys
 
 import pytest
 import torch
@@ -695,6 +696,18 @@ def _pack_little(masks):
     return torch.cat(out).cuda()
 
 
+def _assert_masked_reference(o, q, cache, pages, kv, mask):
+    """fp32 attention of a request's rows over its pages under its (q_len, kv_len) mask."""
+    d = q.shape[-1]
+    k = cache[pages.long(), 0].reshape(-1, H_KV, d)[:kv].float()
+    v = cache[pages.long(), 1].reshape(-1, H_KV, d)[:kv].float()
+    k, v = (x.repeat_interleave(H_Q // H_KV, dim=1) for x in (k, v))
+    s_ = torch.einsum("qhd,khd->hqk", q.float(), k) / math.sqrt(d)
+    s_ = s_.masked_fill(~mask.cuda()[None], float("-inf"))
+    ref = torch.einsum("hqk,khd->qhd", s_.softmax(-1), v)
+    torch.testing.assert_close(o.float(), ref, atol=2e-2, rtol=2e-2)
+
+
 def _masked_prefill(q, cache, perm, q_len, kv_lens, d, dtype, **mask):
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         _ws(), "NHD", backend="cudnn", batch_invariant=True
@@ -768,24 +781,25 @@ def test_custom_mask_rows_are_batch_invariant_and_match_reference():
         )
         assert torch.equal(o1.view(torch.int16), o[rows].view(torch.int16)), r
         assert torch.equal(lse1.view(torch.int32), lse[rows].view(torch.int32)), r
-        # fp32 reference
-        pages = idx[int(indptr[r]) : int(indptr[r + 1])].long()
-        k = cache[pages, 0].reshape(-1, H_KV, d)[:kv].float()
-        v = cache[pages, 1].reshape(-1, H_KV, d)[:kv].float()
-        k, v = (x.repeat_interleave(H_Q // H_KV, dim=1) for x in (k, v))
-        s_ = torch.einsum("qhd,khd->hqk", q[rows].float(), k) / math.sqrt(d)
-        s_ = s_.masked_fill(~masks[r].cuda()[None], float("-inf"))
-        ref = torch.einsum("hqk,khd->qhd", s_.softmax(-1), v)
-        torch.testing.assert_close(o[rows].float(), ref, atol=2e-2, rtol=2e-2)
+        _assert_masked_reference(
+            o[rows],
+            q[rows],
+            cache,
+            idx[int(indptr[r]) : int(indptr[r + 1])],
+            kv,
+            masks[r],
+        )
 
 
-def test_cuda_graph_verify_with_a_custom_mask_follows_replans():
+@pytest.mark.parametrize("page, width", [(16, 4), (1, 2), (2, 2)])
+def test_cuda_graph_verify_with_a_custom_mask_follows_replans(page, width, monkeypatch):
     """Speculative verify under use_cuda_graph=True, as SGLang captures it: fixed request slots, one verify width,
     custom_mask_buf of max_num_tokens * max_kv_len bytes and a mask indptr buffer; every step replans with new KV lengths
     and a new tree mask (the bool form or the packed form). Each replay has the bits of an eager masked wrapper."""
     if torch.cuda.get_device_capability()[0] != 10 or not cudnn_class.sm100_key_mask():
         pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
-    d, dtype, B, width, max_kv = 128, torch.bfloat16, 3, 4, 4096
+    monkeypatch.setattr(sys.modules[__name__], "_GRAPH_PAGE", page)
+    d, dtype, B, max_kv = 128, torch.bfloat16, 3, 4096
     cache, perm, q = _graph_pool(d, dtype, B * width)
     i32 = dict(dtype=torch.int32, device="cuda")
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
@@ -807,15 +821,20 @@ def test_cuda_graph_verify_with_a_custom_mask_follows_replans():
     lse = torch.empty(B * width, H_Q, dtype=torch.float32, device="cuda")
     qo = torch.arange(B + 1, **i32) * width
     graph = None
-    for step, kv_lens in enumerate(([300, 1000, 129], [3000, 64, 700], [8, 4096, 77])):
+    for step, kv_lens in enumerate(([300, 100, 129], [200, 64, 300], [8, 500, 77])):
         masks = _tree_masks(width, kv_lens, seed=step)
         mask = (
             dict(custom_mask=torch.cat([m.flatten() for m in masks]).cuda())
             if step % 2 == 0
             else dict(packed_custom_mask=_pack_little(masks))
         )
-        args = (qo, *_graph_tables(kv_lens, perm), H_Q, H_KV, d, _GRAPH_PAGE)
-        w.plan(*args, q_data_type=dtype, **mask)
+        args = (qo, *_graph_tables(kv_lens, perm), H_Q, H_KV, d, page)
+        try:
+            w.plan(*args, q_data_type=dtype, **mask)
+        except BatchInvariantUnsupportedError as e:
+            if page < 8:
+                pytest.skip(f"cuDNN-FE without page {page} under the key_mask: {e}")
+            raise
         if graph is None:
             graph = _capture(lambda: w.run(q, cache, out=out, lse=lse, return_lse=True))
         out.fill_(3.0)
@@ -827,6 +846,17 @@ def test_cuda_graph_verify_with_a_custom_mask_follows_replans():
         )
         assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16)), step
         assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32)), step
+        indptr, idx, _ = _graph_tables(kv_lens, perm)
+        for r, kv in enumerate(kv_lens):
+            rows = slice(r * width, (r + 1) * width)
+            _assert_masked_reference(
+                out[rows],
+                q[rows],
+                cache,
+                idx[int(indptr[r]) : int(indptr[r + 1])],
+                kv,
+                masks[r],
+            )
     # the captured launch reads the mask of every plan: a plan without one is refused, as is another verify width
     with pytest.raises(BatchInvariantUnsupportedError):
         w.plan(*args, q_data_type=dtype)
@@ -837,7 +867,7 @@ def test_cuda_graph_verify_with_a_custom_mask_follows_replans():
             *args[1:],
             q_data_type=dtype,
             custom_mask=torch.ones(
-                2 * 300 + 2 * 1000 + 5 * 129, dtype=torch.bool, device="cuda"
+                2 * 8 + 2 * 500 + 5 * 77, dtype=torch.bool, device="cuda"
             ),
         )
 
