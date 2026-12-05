@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, ClassVar
 
+from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
 from flashinfer.moe_ep.sm90_routing import (
     SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     normalize_sm90_routing_profile,
@@ -88,6 +89,17 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
     # top-6 and 64 otherwise (default_fp4_fc2_act_scale_k).  Not a tactic
     # field.
     fc2_act_scale_k: int | None = field(default=None, kw_only=True)
+    # Expert activation. "swiglu": canonical FC1 holds 2 * intermediate_size
+    # gate||up rows. "relu2": non-gated relu(x)^2, FC1 holds
+    # intermediate_size rows; gate_up_clamp does not apply, and the FC2
+    # activation scale block is 128 (fc2_act_scale_k None or 128).
+    activation: Literal["swiglu", "relu2"] = field(default="swiglu", kw_only=True)
+    # False leaves the routing weights to the top-k reduction (or to the
+    # caller with finalize_mode=NONE) instead of folding them before FC2.
+    apply_routing_weights_before_fc2: bool = field(default=True, kw_only=True)
+    # NONE makes MoEEpMegaLayer.forward_unfinalized return the per-route
+    # FC2 rows instead of launching the top-k reduction.
+    finalize_mode: FinalizeMode = field(default=FinalizeMode.AUTO, kw_only=True)
 
     _weight_format: ClassVar[str] = "MXFP4"
     _kind_contract: ClassVar[str] = "MXFP4 x FP8 Humming"
@@ -226,6 +238,23 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             raise ValueError(
                 f"fc2_act_scale_k must be 64 or 128; got {self.fc2_act_scale_k!r}"
             )
+        if self.activation not in ("swiglu", "relu2"):
+            raise ValueError(
+                f"activation must be 'swiglu' or 'relu2', got {self.activation!r}"
+            )
+        if self.activation == "relu2" and self.fc2_act_scale_k not in (None, 128):
+            raise ValueError(
+                "activation='relu2' forms 128-channel FC2 activation scale "
+                f"blocks; got fc2_act_scale_k={self.fc2_act_scale_k!r}"
+            )
+        if not isinstance(self.apply_routing_weights_before_fc2, bool):
+            raise ValueError("apply_routing_weights_before_fc2 must be a bool")
+        validate_finalize_mode(
+            self.finalize_mode,
+            (FinalizeMode.AUTO, FinalizeMode.DEFAULT, FinalizeMode.NONE),
+        )
+        if self.finalize_mode is FinalizeMode.NONE and self.knobs == "auto":
+            raise ValueError("finalize_mode=NONE requires fixed/offline-tuned knobs.")
 
 
 __all__ = ["Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig"]

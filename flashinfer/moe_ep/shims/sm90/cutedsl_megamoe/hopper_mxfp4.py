@@ -214,6 +214,14 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     # tactic field, on when omitted; the kernel builds it only on the layouts
     # its fc2_row_store_blocker admits and is unchanged elsewhere.
     fc2_row_store: bool = field(default=True, kw_only=True)
+    # FC1 activation.  "swiglu": FC1 holds gate/up rows (2 * intermediate).
+    # "relu2": non-gated relu(x)^2, FC1 holds intermediate rows; each epilogue
+    # warpgroup forms one 128-channel h scale block, so it needs
+    # fc2_act_scale_k=128 but admits M=128 / ping-pong tiles.
+    fc1_activation: Literal["swiglu", "relu2"] = field(default="swiglu", kw_only=True)
+    # Leave the per-topk FC2 rows unreduced (no TopkReduce launch); the
+    # caller reads them through ``unreduced_expert_output`` and reduces.
+    defer_topk_reduce: bool = field(default=False, kw_only=True)
     routing_profile: str = field(
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
@@ -294,6 +302,7 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
             "fold_producer_warps",
             "tail_split_pairs",
             "fc2_row_store",
+            "defer_topk_reduce",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 raise ValueError(f"{field_name} must be a bool.")
@@ -328,8 +337,37 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
             raise ValueError(
                 f"fc2_act_scale_k must be 64 or 128, got {self.fc2_act_scale_k!r}."
             )
-        if self.fc2_act_scale_k == 128 and (
-            self.mma_tiler_mnk[0] != 256 or self.pingpong
+        if self.fc1_activation not in ("swiglu", "relu2"):
+            raise ValueError(
+                "fc1_activation must be 'swiglu' or 'relu2', got "
+                f"{self.fc1_activation!r}."
+            )
+        relu2 = self.fc1_activation == "relu2"
+        if relu2 and self.fc2_act_scale_k != 128:
+            raise ValueError(
+                f"{self._weight_format} fc1_activation='relu2' needs "
+                f"fc2_act_scale_k=128; got {self.fc2_act_scale_k!r}."
+            )
+        if relu2 and self.fc1_ready_mode != "tile":
+            raise ValueError(
+                f"{self._weight_format} fc1_activation='relu2' needs "
+                "fc1_ready_mode='tile'."
+            )
+        if self.defer_topk_reduce and (
+            self.in_kernel_fc2_reduce
+            or self.grouped_token_back
+            or self.effective_rank_dedup != "off"
+            or self.split_reduce_tail
+        ):
+            raise ValueError(
+                "defer_topk_reduce needs the per-topk FC2 staging rows: "
+                "in_kernel_fc2_reduce, grouped_token_back, rank dedup and "
+                "split_reduce_tail must be off."
+            )
+        if (
+            not relu2
+            and self.fc2_act_scale_k == 128
+            and (self.mma_tiler_mnk[0] != 256 or self.pingpong)
         ):
             # One h block is the output of one M=256 task tile (both epilogue
             # warpgroups); a cached or default M=128 tactic does not qualify.
@@ -359,7 +397,9 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
         )
         proxy_cls = (
             _HybridBlockwiseProxyConfig
-            if self.fc2_act_scale_k == _MXFP4_FC2_ACTIVATION_SCALE_K
+            # ReLU^2 forms its 128-channel h block per warpgroup, so the
+            # 64-channel proxy's tile rule is the one it must satisfy.
+            if self.fc2_act_scale_k == _MXFP4_FC2_ACTIVATION_SCALE_K or relu2
             else MegaMoEHopperFp8Config
         )
         proxy_cls(**base_kwargs)
@@ -432,6 +472,12 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     @property
     def mxfp4_hybrid(self) -> bool:
         return True
+
+    @property
+    def fc1_out(self) -> int:
+        if self.fc1_activation == "relu2":
+            return self.intermediate
+        return 2 * self.intermediate
 
 
 @dataclasses.dataclass
@@ -584,6 +630,8 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             ("fc2_row_store", c.fc2_row_store),
             ("optional_fields", _OPTIONAL_VALUES(c)),
             ("split_reduce_tail", c.split_reduce_tail),
+            ("fc1_activation", c.fc1_activation),
+            ("defer_topk_reduce", c.defer_topk_reduce),
             *super()._mega_compile_key(),
         )
 
@@ -642,10 +690,31 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
 
     def _kernel_extra_kwargs(self) -> Dict[str, Any]:
         c = self.config
-        return {
+        extra = {
             **{name: getattr(c, name) for name in _OPTIONAL_FIELDS},
             "split_reduce_tail": c.split_reduce_tail,
         }
+        if c.fc1_activation != "swiglu":
+            extra["fc1_activation"] = c.fc1_activation
+        return extra
+
+    def unreduced_expert_output(self, num_tokens: int) -> torch.Tensor:
+        """``[num_tokens, num_topk, hidden]`` BF16 per-topk FC2 rows.
+
+        With ``defer_topk_reduce`` the launch stops before the top-k
+        reduction; row ``[t, k]`` is the output of expert ``topk_idx[t, k]``
+        for this rank's token ``t``, without the routing weight when
+        ``apply_routing_weights_before_fc2`` is False.  The view aliases the
+        symmetric workspace: consume it before the next launch.
+        """
+        mega = self._mega
+        if mega is None or mega.kernel is None:
+            raise RuntimeError("unreduced_expert_output needs a compiled launch.")
+        offset, nbytes, _, shape = mega.kernel.region_view(
+            "unreduced_expert_output", shared=True
+        )
+        rows = mega.shared_workspace[offset : offset + nbytes]
+        return rows.view(torch.bfloat16).view(shape)[:num_tokens]
 
     def _push_kernel_extra_kwargs(self) -> Dict[str, Any]:
         return {}
@@ -929,7 +998,9 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 token_back_mode=c.resolved_token_back_mode,
                 epi_flag_batch=c.epi_flag_batch,
                 flag_batch=c.flag_batch,
-                gate_up_clamp=self._gate_up_clamp,
+                gate_up_clamp=(
+                    None if c.fc1_activation == "relu2" else self._gate_up_clamp
+                ),
                 grouped_token_back=c.grouped_token_back,
                 rank_dedup=c.effective_rank_dedup,
                 combine_format=c.combine_format,
@@ -948,6 +1019,8 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 tail_split_pairs=c.tail_split_pairs,
                 **self._kernel_extra_kwargs(),
             )
+            # Skip the TopkReduce launch; callers read unreduced_expert_output().
+            kernel.defer_reductions = c.defer_topk_reduce
             launch_clusters = max(1, int(max_active_clusters * c.cluster_scale))
 
         mega = self._allocate_compiled_workspace(kernel)
@@ -1405,6 +1478,14 @@ def _apply_fp4_push_policy(
         )
     if requested == "pull":
         return config
+    # The Push kernel has SwiGLU FC1 only and always reduces the top-k rows.
+    if config.fc1_activation != "swiglu" or config.defer_topk_reduce:
+        if requested == "push":
+            raise ValueError(
+                "dispatch_mode='push' supports neither fc1_activation='relu2' "
+                "nor defer_topk_reduce=True."
+            )
+        return config
 
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
         select_hopper_fp4_push_policy,
@@ -1559,10 +1640,16 @@ def _resolve_hopper_mxfp4_mega_moe_config(
     fc2_act_scale_k: Optional[int] = None,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
     split_reduce_tail: bool = False,
+    fc1_activation: Literal["swiglu", "relu2"] = "swiglu",
+    defer_topk_reduce: bool = False,
 ) -> MegaMoEHopperMxfp4Config:
     """Resolve the complete MXFP4 constructor request without allocation."""
     if fc2_act_scale_k is None:
-        fc2_act_scale_k = default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
+        fc2_act_scale_k = (
+            128
+            if fc1_activation == "relu2"
+            else default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
+        )
 
     routing_profile = normalize_sm90_routing_profile(routing_profile)
     manual_geometry = any(
@@ -1752,7 +1839,13 @@ def _resolve_hopper_mxfp4_mega_moe_config(
     )
     if cluster_scale is not None:
         resolved.pop("cluster_scale", None)
-    if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
+    # Applied with the final geometry: ReLU^2 relaxes the 1x128 tile rule.
+    activation_fields: Dict[str, Any] = {}
+    if fc1_activation != "swiglu":
+        activation_fields["fc1_activation"] = fc1_activation
+    if defer_topk_reduce:
+        activation_fields["defer_topk_reduce"] = True
+    if resolved or activation_fields or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
         # complete tactic (legacy 17/19-field inputs reset omitted strategies).
         # Manual selection uses an internal geometry
@@ -1762,6 +1855,7 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         config = dataclasses.replace(
             config,
             **resolved,
+            **activation_fields,
             fc2_act_scale_k=cast(Literal[64, 128], fc2_act_scale_k),
         )
         if not isinstance(config, MegaMoEHopperMxfp4Config):
@@ -1823,6 +1917,8 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
     fc2_act_scale_k: Optional[int] = None,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
     split_reduce_tail: bool = False,
+    fc1_activation: Literal["swiglu", "relu2"] = "swiglu",
+    defer_topk_reduce: bool = False,
 ) -> MegaMoEHopperMxfp4SymmBuffer:
     """Allocate symmetric inputs and a fused Humming MXFP4 frontend.
 
@@ -1879,6 +1975,8 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
         fc2_act_scale_k=fc2_act_scale_k,
         dispatch_mode=dispatch_mode,
         split_reduce_tail=split_reduce_tail,
+        fc1_activation=fc1_activation,
+        defer_topk_reduce=defer_topk_reduce,
     )
     return _get_symm_buffer_for_hopper_mxfp4_mega_moe_from_resolved_config(config)
 
@@ -2064,7 +2162,7 @@ def _has_split_reduce_tail(config: MegaMoEHopperMxfp4Config) -> bool:
     """The kernel's rule: no split tail with in-kernel reduce or grouped
     token-back. Its other terms (internode GIN, whole-token return, combine
     dedup, deferred reductions) are options this frontend refuses or never
-    passes to its kernel."""
+    passes to its kernel (defer_topk_reduce rejects split_reduce_tail)."""
     return (
         config.split_reduce_tail
         and not config.in_kernel_fc2_reduce
@@ -2149,6 +2247,19 @@ def hopper_mxfp4_mega_moe(
     fold = False
     # Launch the full padded workspace.  topk_idx[n:] == -1 masks tail rows;
     # this matches the kernel-team fused driver and keeps compile shape stable.
+    if frontend.config.defer_topk_reduce:
+        # The top-k axis is still open: return [n, topk, hidden] rows.  No
+        # reduce runs, so there is no caller output or addend to write.
+        if y is not None or output_addend is not None or direct_output:
+            raise ValueError(
+                "defer_topk_reduce returns the unreduced [tokens, topk, hidden] "
+                "rows; pass y=None, no output_addend and direct_output=False."
+            )
+        frontend.run(inputs, num_tokens=None, sync=False)
+        result = frontend.unreduced_expert_output(n)
+        if sync and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+        return result
     if not direct:
         if output_addend is not None and n > 0:
             # The launch stores into the workspace output before the addend is read.

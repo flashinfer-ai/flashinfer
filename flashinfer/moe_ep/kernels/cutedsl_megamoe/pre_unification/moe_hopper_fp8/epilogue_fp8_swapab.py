@@ -40,6 +40,7 @@ from .epilogue_fp8_common import (
 )
 
 Fc1EpilogueStoreTileN = 64
+Fc1Activations = ("swiglu", "relu2")
 SwapABTileMChoices = (128, 256)
 # Dense FP8 WGMMA supports every multiple of eight through 256. Keep a
 # literal tuple so the host sweep can discover choices without importing CUDA.
@@ -317,6 +318,7 @@ class SwapABFp8GluEpilogue:
         enable_mxfp4_safe_quantization: bool = False,
         generate_c: bool = False,
         c_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
+        fc1_activation: str = "swiglu",
     ) -> None:
         # FC1-output channels per FC2-activation (h) scale: None = the scale
         # mode's default (128 blockwise, 64 MXFP4 / NVFP4 hybrid).
@@ -324,6 +326,39 @@ class SwapABFp8GluEpilogue:
             fc2_activation_scale_k = fp8_fc2_activation_scale_k(fp8_scale_mode)
         if fc2_activation_scale_k not in (64, 128):
             raise ValueError("fc2_activation_scale_k must be 64 or 128")
+        if fc1_activation not in Fc1Activations:
+            raise ValueError(
+                f"fc1_activation must be one of {Fc1Activations}, got "
+                f"{fc1_activation!r}."
+            )
+        # "relu2" is the non-gated relu(x)^2: every FC1 weight row is one
+        # output channel, so a warpgroup's raw M=128 rows store 128 channels
+        # in natural row order instead of folding gate/up pairs to 64.
+        self._fc1_relu2 = fc1_activation == "relu2"
+        if self._fc1_relu2:
+            if fp8_scale_mode == "per_tensor":
+                raise NotImplementedError(
+                    "fc1_activation='relu2' needs a blockwise or mxfp4_hybrid "
+                    "FC1 output scale."
+                )
+            if generate_c:
+                raise NotImplementedError(
+                    "fc1_activation='relu2' does not support generate_c."
+                )
+            if glu_clamp is not None:
+                raise ValueError(
+                    "fc1_activation='relu2' has no gate/up clamp; pass "
+                    "glu_clamp=None."
+                )
+            if fc2_activation_scale_k != 128:
+                raise ValueError(
+                    "fc1_activation='relu2' forms one h scale per warpgroup "
+                    "(128 output channels); fc2_activation_scale_k must be 128."
+                )
+        # (m_sub, row half) value slices per token pair: SwiGLU folds each
+        # M64 fragment's gate rows r and up rows r+8 into one value, ReLU^2
+        # keeps both rows.
+        self._fc1_value_slices = 4 if self._fc1_relu2 else 2
         self.fc2_activation_scale_k = int(fc2_activation_scale_k)
         self.fc1_output_dtype = fc1_output_dtype
         self.fc1_output_layout = fc1_output_layout
@@ -388,7 +423,9 @@ class SwapABFp8GluEpilogue:
                 f"expected {expected_warpgroup_count}."
             )
         self._wg_raw_tile_m = 128
-        self._wg_output_tile_m = self._wg_raw_tile_m // 2
+        self._wg_output_tile_m = (
+            self._wg_raw_tile_m if self._fc1_relu2 else self._wg_raw_tile_m // 2
+        )
         # The h scale block (self._fc2_activation_scale_k channels) is formed
         # from the output channels of one task tile; it spans this many WGMMA
         # fragments / epilogue warpgroups (64 channels each).
@@ -420,6 +457,17 @@ class SwapABFp8GluEpilogue:
             self.fp8_scale_mode,
             token_group_count=self._token_group_count,
         )
+        if self._fc1_relu2:
+            # ReLU^2 keeps twice the values per token pair; split the token
+            # groups so a chunk's values and scales fit the dead FC1
+            # accumulator scratch instead of extending live registers.
+            self._blockwise_fc1_group_chunks = next(
+                (
+                    c for c in (2, 3)
+                    if self._token_group_count % c == 0
+                ),
+                1,
+            )
         self._reuse_fc1_accum_temp_scratch = (
             _resolve_mxfp4_reuse_fc1_accum_scratch(self.fp8_scale_mode)
         )
@@ -683,13 +731,23 @@ class SwapABFp8GluEpilogue:
             values.layout.shape, self.fc1_output_dtype
         )
         r_fp8.store(values.load().to(self.fc1_output_dtype))
-        for m_sub in cutlass.range_constexpr(2):
-            src = m_sub * 2
-            output_col = (
-                cutlass.Int32(m_sub * 32)
-                + cutlass.Int32(local_warp_idx * 8)
-                + lane_group
-            )
+        for value_slice in cutlass.range_constexpr(self._fc1_value_slices):
+            src = value_slice * 2
+            if cutlass.const_expr(self._fc1_relu2):
+                # Natural row order: slice = (m_sub, row half) of the warp's
+                # 16 rows in each M64 fragment.
+                output_col = (
+                    cutlass.Int32((value_slice // 2) * 64)
+                    + cutlass.Int32(local_warp_idx * 16)
+                    + cutlass.Int32((value_slice % 2) * 8)
+                    + lane_group
+                )
+            else:
+                output_col = (
+                    cutlass.Int32(value_slice * 32)
+                    + cutlass.Int32(local_warp_idx * 8)
+                    + lane_group
+                )
             sC_stage[token0, output_col] = r_fp8[src + 0]
             sC_stage[token1, output_col] = r_fp8[src + 1]
 
@@ -837,6 +895,32 @@ class SwapABFp8GluEpilogue:
         groups_per_chunk = self._blockwise_fc1_groups_per_chunk
         folded_values_per_chunk_m64 = 2 * groups_per_chunk
         group_start = chunk_idx * groups_per_chunk
+        if cutlass.const_expr(self._fc1_relu2):
+            # Accumulator registers [g*4 .. g*4+3] of an M64 fragment hold
+            # (row r tok0, row r tok1, row r+8 tok0, row r+8 tok1); value
+            # slice m_sub * 2 + row_half keeps that row in natural order.
+            for local_group in cutlass.range_constexpr(groups_per_chunk):
+                token_group = group_start + local_group
+                pair_base = local_group * 2
+                for m_sub in cutlass.range_constexpr(2):
+                    src = (
+                        m_sub * (2 * self._folded_values_per_m64_thread)
+                        + token_group * 4
+                    )
+                    for row_half in cutlass.range_constexpr(2):
+                        dst = (
+                            (m_sub * 2 + row_half)
+                            * folded_values_per_chunk_m64
+                            + pair_base
+                        )
+                        for tok in cutlass.range_constexpr(2):
+                            x = (
+                                accumulators[src + row_half * 2 + tok]
+                                * fc1_act_weight_dequant_scale
+                            )
+                            x = fmax(x, Float32(0.0))
+                            r_swiglu[dst + tok] = x * x
+            return
         group_layout = cute.make_layout(4)
         group_swiglu_layout = cute.make_layout(
             (2, 2), stride=(1, folded_values_per_chunk_m64)
@@ -1000,9 +1084,11 @@ class SwapABFp8GluEpilogue:
                 topk_score1 = Float32(
                     real_topk_scores[token_tile_base + token1]
                 )
-                for m_sub in cutlass.range_constexpr(2):
+                for value_slice in cutlass.range_constexpr(
+                    self._fc1_value_slices
+                ):
                     reg_base = (
-                        m_sub * folded_values_per_chunk_m64 + pair_base
+                        value_slice * folded_values_per_chunk_m64 + pair_base
                     )
                     r_swiglu[reg_base + 0] = (
                         r_swiglu[reg_base + 0] * topk_score0
@@ -1045,6 +1131,23 @@ class SwapABFp8GluEpilogue:
                     -r_swiglu[folded_values_per_chunk_m64 + idx1],
                 ),
             )
+            if cutlass.const_expr(self._fc1_relu2):
+                # Slices 2 and 3 (second M64 fragment); ReLU^2 values are
+                # non-negative, so no absolute value is needed.
+                token0_max = fmax(
+                    token0_max,
+                    fmax(
+                        r_swiglu[2 * folded_values_per_chunk_m64 + idx0],
+                        r_swiglu[3 * folded_values_per_chunk_m64 + idx0],
+                    ),
+                )
+                token1_max = fmax(
+                    token1_max,
+                    fmax(
+                        r_swiglu[2 * folded_values_per_chunk_m64 + idx1],
+                        r_swiglu[3 * folded_values_per_chunk_m64 + idx1],
+                    ),
+                )
             for delta in (4, 8, 16):
                 token0_max = fmax(
                     token0_max,
@@ -1333,7 +1436,7 @@ class SwapABFp8GluEpilogue:
         groups_per_chunk = self._blockwise_fc1_groups_per_chunk
         folded_values_per_chunk_m64 = 2 * groups_per_chunk
         group_start = chunk_idx * groups_per_chunk
-        group_layout = cute.make_layout(4)
+        group_layout = cute.make_layout(2 * self._fc1_value_slices)
         thread_in_warp = tidx % WarpThreadCount
         lane_group = thread_in_warp // 4
         lane_mod = thread_in_warp % 4
@@ -1352,9 +1455,11 @@ class SwapABFp8GluEpilogue:
                 scale0_rcp = Float32(1.0) / scale0_rcp
                 scale1_rcp = Float32(1.0) / scale1_rcp
             r_quant = cute.make_rmem_tensor(group_layout.shape, self.acc_dtype)
-            for m_sub in cutlass.range_constexpr(2):
-                reg_base = m_sub * folded_values_per_chunk_m64 + pair_base
-                dst = m_sub * 2
+            for value_slice in cutlass.range_constexpr(self._fc1_value_slices):
+                reg_base = (
+                    value_slice * folded_values_per_chunk_m64 + pair_base
+                )
+                dst = value_slice * 2
                 r_quant[dst + 0] = r_swiglu[reg_base + 0] * scale0_rcp
                 r_quant[dst + 1] = r_swiglu[reg_base + 1] * scale1_rcp
             self._quantize_store_fc1_pair_swapab(
@@ -1406,7 +1511,9 @@ class SwapABFp8GluEpilogue:
         )
         groups_per_chunk = self._blockwise_fc1_groups_per_chunk
         folded_values_per_chunk_m64 = 2 * groups_per_chunk
-        value_layout = cute.make_layout(2 * folded_values_per_chunk_m64)
+        value_layout = cute.make_layout(
+            self._fc1_value_slices * folded_values_per_chunk_m64
+        )
         scale_layout = cute.make_layout(folded_values_per_chunk_m64)
         scratch_regs = cute.size(value_layout) + cute.size(scale_layout)
         reuse_accum_temp_scratch = (
@@ -1573,7 +1680,9 @@ class SwapABFp8GluEpilogue:
                 ) >= work_tile_info.valid_tokens_in_cta_tile:
                     # Zero the staged payload of a skipped chunk before the
                     # unchanged TMA store.
-                    r_zero = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    r_zero = cute.make_rmem_tensor(
+                        (2 * self._fc1_value_slices,), self.acc_dtype
+                    )
                     r_zero.fill(0.0)
                     lane_mod_zero = tidx % WarpThreadCount % 4
                     lane_group_zero = tidx % WarpThreadCount // 4
@@ -1617,7 +1726,8 @@ class SwapABFp8GluEpilogue:
             "c", gmem_fc1_output, work_tile_info,
         )
 
-        # Each M=128 WG folds to one contiguous output-channel block of 64.
+        # Each M=128 WG stores one contiguous output-channel block of
+        # _wg_output_tile_m (64 folded SwiGLU, 128 ReLU^2).
         output_n_tile = (
             work_tile_info.tile_m_idx
             * cutlass.Int32(self._wgmma_fragment_count)
@@ -1672,7 +1782,7 @@ class SwapABFp8GluEpilogue:
             stage_idx = store_stage_idx
             g_fc1_output_wg_view = cute.local_tile(
                 real_fc1_output,
-                (self._token_tile_n, Fc1EpilogueStoreTileN, 1),
+                (self._token_tile_n, self._wg_output_tile_m, 1),
                 (work_tile_info.tile_n_idx, output_n_tile, 0),
             )
             if _iket_active:
@@ -2530,7 +2640,7 @@ class SwapABFp8GluEpilogue:
                 )
                 g_view = cute.local_tile(
                     real_fc1_output,
-                    (self._token_tile_n, Fc1EpilogueStoreTileN, 1),
+                    (self._token_tile_n, self._wg_output_tile_m, 1),
                     (tile_n_idx, output_n_tile, 0),
                 )
                 tma_store_fc1_output(
