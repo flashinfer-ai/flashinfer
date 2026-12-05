@@ -462,7 +462,7 @@ def _route_meta(
             NVFP4_SF_M_ALIGN,
             DECODE_BLOCK_N,
             total_scale,
-            1 if scale_out is None else scale_out.shape[0],
+            1 if scale_out is None or scale_out.shape[1] == 0 else scale_out.shape[1],
             1 if scale_out is None else scale_out.stride(0),
             1 if scale_out is None else scale_out.stride(1),
             True,
@@ -474,6 +474,8 @@ def _route_meta(
             ),
         )
     else:
+        if scale_out is not None:
+            scale_out.zero_()
         block_n = 256
         if num_experts <= PREFILL_FUSED_PREFIX_MAX_EXPERTS:
             workspace.counts.zero_()
@@ -644,7 +646,6 @@ def nvfp4_q0_route_triton(
             or value.data_ptr() % ALIGN_BYTES
         ):
             raise ValueError(f"workspace.{name} does not match the Q0 route contract")
-    workspace.scale_out.zero_()
     _route_meta(topk_ids, topk_weights, num_experts, workspace, workspace.scale_out)
     _nvfp4_q0_route_direct_kernel[(num_tokens, ceil_div(hidden_size, DIRECT_BLOCK_K))](
         x,
