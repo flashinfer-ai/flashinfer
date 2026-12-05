@@ -1987,6 +1987,7 @@ def test_casta_gather_readiness_matches_architecture(sm_arch, umma_cta_count, ro
     from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
         _build_schedule_validate,
         _make_pipeline_configs,
+        _schedule_sections,
     )
 
     cfg = make_config(
@@ -2039,7 +2040,8 @@ def test_casta_gather_readiness_matches_architecture(sm_arch, umma_cta_count, ro
         assert not set(ready) & set(cast.src_resources)
         mma = next(task for task in tasks if task.name == "MmaTask0")
         # The relay owns B's wait; MMA only consumes and releases it.
-        b_stages = [entry[1] for entry in mma.loop_schedule_list if entry[0] in ready]
+        _, loop, _ = _schedule_sections(mma)
+        b_stages = [stage for resource, stage, _ in loop if resource in ready]
         assert ScheduleStage.ConsumerRelease in b_stages
         assert ScheduleStage.ConsumerTryWait not in b_stages
         assert ScheduleStage.ConsumerWait not in b_stages
