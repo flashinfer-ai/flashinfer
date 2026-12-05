@@ -462,3 +462,44 @@ def test_captured_class_graph_replans_within_retained_buffers():
     other = _graph_wrapper(5, capacity, max_total_num_rows=3 * 128)
     plan(other, [48, 64, 17, 33, 64], [9000, 16000, 8200, 4100, 12000])
     assert other._cudnn_plan.exact_keys[True] == key
+
+
+def test_precompile_covers_later_requests():
+    """After warmup, requests of other lengths, batches and KV extents compile no cuDNN-FE kernel."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    from cudnn.frost import compiled_cache
+
+    from flashinfer.cudnn import precompile_cudnn_paged_prefill
+
+    dtype, page, hq, hk, dim = torch.bfloat16, 16, 32, 8, 128
+    used = precompile_cudnn_paged_prefill(hq, hk, dim, page, dtype=dtype)
+    assert set(used.values()) == {"cudnn"}
+    misses = compiled_cache.stats()["misses"]
+    kv = torch.randn(4096, 2, hk, page, dim, device="cuda", dtype=dtype)
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    for qs, ks in (
+        ([37], [12000]),
+        ([64, 9, 50], [9000, 30000, 4100]),
+        ([100, 120], [20000, 9000]),
+        ([700], [700]),
+    ):
+        pages = [(n + page - 1) // page for n in ks]
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="auto")
+        w.plan(
+            torch.tensor([0] + torch.tensor(qs).cumsum(0).tolist(), dtype=torch.int32),
+            torch.tensor(
+                [0] + torch.tensor(pages).cumsum(0).tolist(), dtype=torch.int32
+            ),
+            torch.arange(sum(pages), device="cuda", dtype=torch.int32),
+            torch.tensor([(n - 1) % page + 1 for n in ks], dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+            causal=True,
+            q_data_type=dtype,
+        )
+        w.run(torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype), kv)
+    assert compiled_cache.stats()["misses"] == misses
