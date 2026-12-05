@@ -26891,14 +26891,14 @@ def _zx_table_mi(
             done[(h, p)] = C1 + spans_u[h][p] * B1
     by_row = {r: k for k, r in seg_row.items()}
     for j in range(nd):
-        a, b = by_row[j], by_row[grid + j]
-        da, db = done[a], done[b]
-        done[a] = da + ZX_MI_PHI * db
-        done[b] = da + db
+        ka, kb = by_row[j], by_row[grid + j]
+        da, db = done[ka], done[kb]
+        done[ka] = da + ZX_MI_PHI * db
+        done[kb] = da + db
     ml, pub = ZX_MLOAD_MILLI / 1000, ZX_PUB_MILLI / 1000
     sig = cls[10] / 1000
     ready: dict[tuple[int, int], float] = {}
-    chain_end = []
+    chain_end: list[float] = []
     for h in range(H):
         a = max(done[(h, 0)], done[(h, 1)]) + ml
         for p in range(1, Ps[h]):
