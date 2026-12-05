@@ -375,6 +375,7 @@ enum class RoutingPreprocessType {
   Softmax,      // Apply softmax on all expert scores before topK
   Sigmoid,      // Apply sigmoid(score) for topK selection (no bias)
   SigmoidBias,  // Apply sigmoid(score) + bias for topK selection (DeepSeek-style)
+  LogitBias,    // Apply score + bias for topK selection (bias in logit space)
 };
 
 enum class RoutingPostprocessType {
@@ -382,7 +383,8 @@ enum class RoutingPostprocessType {
   Softmax,             // Apply softmax on top-K scores
   Sigmoid,             // Apply sigmoid on top-K scores (selection ranks the raw logits)
   SumNormalize,        // Normalize top-K scores by their sum
-  ScaledSumNormalize,  // Recover sigmoid scores, normalize by sum and scale (DeepSeek-style)
+  ScaledSumNormalize,  // Un-biased sigmoid scores, normalized by sum and scaled (LogitBias:
+                       // normalized only if mNormTopkProb)
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
