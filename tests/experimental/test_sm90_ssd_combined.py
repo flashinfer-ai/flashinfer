@@ -582,12 +582,13 @@ def test_large_step_prefix_sum_absorption(seqlen: int):
     # PR #9574 Review #34 repro: a single giant dt step must not absorb
     # subsequent smaller dA steps in the FP32 prefix sum.
     device = torch.device("cuda")
-    x = torch.full((1, seqlen, 1, 1), 2.0**-30, device=device, dtype=torch.bfloat16)
+    x = torch.zeros((1, seqlen, 1, 8), device=device, dtype=torch.bfloat16)
+    x[:, :, :, 0] = 2.0**-30
     dt = torch.zeros((1, seqlen, 1), device=device, dtype=torch.float32)
     dt[0, 0, 0] = float(2**30)
     A = torch.tensor([-1.0], device=device, dtype=torch.float32)
-    B = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
-    C = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    B = torch.zeros((1, seqlen, 1, 8), device=device, dtype=torch.bfloat16)
+    C = torch.zeros((1, seqlen, 1, 8), device=device, dtype=torch.bfloat16)
     B[:, :, :, 0] = 1.0
     C[:, :, :, 0] = 1.0
 
@@ -610,13 +611,13 @@ def test_cross_boundary_cancellation(seqlen: int, boundary: int):
     # PR #9574 Review #62 repro: large cancelling state components across
     # chunk/sub-chunk boundaries must preserve the small 2^-10 signal.
     device = torch.device("cuda")
-    x = torch.zeros((1, seqlen, 1, 1), device=device, dtype=torch.bfloat16)
-    x[:, boundary - 2 : boundary, :, :] = 1024.0
-    B = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    x = torch.zeros((1, seqlen, 1, 8), device=device, dtype=torch.bfloat16)
+    x[:, boundary - 2 : boundary, :, 0] = 1024.0
+    B = torch.zeros((1, seqlen, 1, 8), device=device, dtype=torch.bfloat16)
     B[:, boundary - 2, :, 0] = 1.0
     B[:, boundary - 2, :, 1] = 1.0
     B[:, boundary - 1, :, 0] = 2.0**-10
-    C = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    C = torch.zeros((1, seqlen, 1, 8), device=device, dtype=torch.bfloat16)
     C[:, boundary, :, 0] = 1.0
     C[:, boundary, :, 1] = -1.0
     dt = torch.zeros((1, seqlen, 1), device=device, dtype=torch.float32)
@@ -838,6 +839,58 @@ def test_cpu_validation_rejects_invalid_inputs():
         chunk_scan(x_cpu, C_cpu, CB_cpu, dt_proc_cpu, dA_cs_cpu, S_cpu)
 
 
+@_requires_sm90
+def test_wgmma_contract_validation():
+    dev = torch.device("cuda")
+    x_ok = torch.zeros((1, 16, 2, 16), dtype=torch.bfloat16, device=dev)
+    dt_ok = torch.zeros((1, 16, 2), dtype=torch.float32, device=dev)
+    A_ok = -torch.ones((2,), dtype=torch.float32, device=dev)
+    B_ok = torch.zeros((1, 16, 1, 16), dtype=torch.bfloat16, device=dev)
+    C_ok = torch.zeros((1, 16, 1, 16), dtype=torch.bfloat16, device=dev)
+    dt_proc_ok = torch.zeros((1, 2, 1, 128), dtype=torch.float32, device=dev)
+    dA_cs_ok = torch.zeros((1, 2, 1, 128), dtype=torch.float32, device=dev)
+    CB_ok = torch.zeros((1, 1, 1, 128, 128), dtype=torch.float32, device=dev)
+
+    # Non-multiple-of-8 headdim
+    x_bad_d = torch.zeros((1, 16, 2, 12), dtype=torch.bfloat16, device=dev)
+    S_bad_d = torch.zeros((1, 1, 2, 12, 16), dtype=torch.float32, device=dev)
+    with pytest.raises(ValueError, match="headdim must be divisible by 8"):
+        sm90_ssd_combined_fwd(x_bad_d, dt_ok, A_ok, B_ok, C_ok)
+    with pytest.raises(ValueError, match="headdim must be divisible by 8"):
+        chunk_state(x_bad_d, B_ok, dt_proc_ok, dA_cs_ok)
+    with pytest.raises(ValueError, match="headdim must be divisible by 8"):
+        chunk_scan(x_bad_d, C_ok, CB_ok, dt_proc_ok, dA_cs_ok, S_bad_d)
+
+    # Non-multiple-of-8 dstate
+    B_bad_n = torch.zeros((1, 16, 1, 12), dtype=torch.bfloat16, device=dev)
+    C_bad_n = torch.zeros((1, 16, 1, 12), dtype=torch.bfloat16, device=dev)
+    S_bad_n = torch.zeros((1, 1, 2, 16, 12), dtype=torch.float32, device=dev)
+    with pytest.raises(ValueError, match="dstate must be divisible by 8"):
+        sm90_ssd_combined_fwd(x_ok, dt_ok, A_ok, B_bad_n, C_bad_n)
+    with pytest.raises(ValueError, match="dstate must be divisible by 8"):
+        chunk_state(x_ok, B_bad_n, dt_proc_ok, dA_cs_ok)
+    with pytest.raises(ValueError, match="dstate must be divisible by 8"):
+        bmm_cb(B_bad_n, C_bad_n)
+    with pytest.raises(ValueError, match="dstate must be divisible by 8"):
+        chunk_scan(x_ok, C_bad_n, CB_ok, dt_proc_ok, dA_cs_ok, S_bad_n)
+
+    # Misaligned 16-byte data pointer (offset by 1 bf16 = 2 bytes)
+    flat = torch.zeros((1 * 16 * 2 * 16 + 1,), dtype=torch.bfloat16, device=dev)
+    x_unaligned = flat[1:].view(1, 16, 2, 16)
+    S_ok = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32, device=dev)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        sm90_ssd_combined_fwd(x_unaligned, dt_ok, A_ok, B_ok, C_ok)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        chunk_state(x_unaligned, B_ok, dt_proc_ok, dA_cs_ok)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        chunk_scan(x_unaligned, C_ok, CB_ok, dt_proc_ok, dA_cs_ok, S_ok)
+
+    flat_b = torch.zeros((1 * 16 * 1 * 16 + 1,), dtype=torch.bfloat16, device=dev)
+    B_unaligned = flat_b[1:].view(1, 16, 1, 16)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        bmm_cb(B_unaligned, C_ok)
+
+
 # ---------------------------------------------------------------------------
 # Section F: Super-Chunk K3b_sc Unit, Stress, and CUDA Graph Tests
 # ---------------------------------------------------------------------------
@@ -851,6 +904,8 @@ def test_cpu_validation_rejects_invalid_inputs():
         (1, 600, 8, 1, 64, 128, 2, "2d", True, True),
         (1, 1000, 16, 2, 128, 64, 3, "1d", True, True),
         (2, 700, 8, 2, 64, 128, 3, None, False, True),
+        (1, 512, 8, 1, 32, 32, 2, "1d", False, True),
+        (1, 600, 8, 1, 48, 96, 2, "2d", False, True),
     ],
 )
 def test_super_chunk_scan_direct_vs_fp64(
@@ -926,7 +981,8 @@ def test_super_chunk_scan_direct_vs_fp64(
 
 @_requires_sm90
 @pytest.mark.parametrize("use_z", [False, True])
-def test_super_chunk_combined_fwd_and_cuda_graph(use_z):
+@pytest.mark.parametrize("use_init", [False, True])
+def test_super_chunk_combined_fwd_and_cuda_graph(use_z, use_init):
     """End-to-end super-chunk path (H=32, T=5350 > 16 MB state) accuracy, determinism, and Graph."""
     inputs = _make_inputs(
         batch=1,
@@ -937,7 +993,7 @@ def test_super_chunk_combined_fwd_and_cuda_graph(use_z):
         dstate=128,
         d_mode="1d",
         use_z=use_z,
-        use_initial_states=True,
+        use_initial_states=use_init,
         seed=77,
     )
     ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
@@ -988,6 +1044,31 @@ def test_super_chunk_extreme_dt_absorption():
 
     ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=False)
     got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=False)
+    assert torch.isfinite(got_out).all()
+    assert got_fs is not None and torch.isfinite(got_fs).all()
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("a_scale", [1.8, 4.5])
+def test_super_chunk_fast_decay_regimes(a_scale: float):
+    """Verify super-chunk shifted pivot (-110 <= dA_end < -55) and exact fallback (dA_end < -110)."""
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=4240,
+        nheads=32,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="1d",
+        use_z=False,
+        use_initial_states=True,
+        seed=123,
+    )
+    inputs["A"] = torch.full_like(inputs["A"], -a_scale)
+
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
     assert torch.isfinite(got_out).all()
     assert got_fs is not None and torch.isfinite(got_fs).all()
     _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)

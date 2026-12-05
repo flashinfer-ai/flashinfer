@@ -30,6 +30,11 @@ namespace flashinfer::sm90_ssd_combined {
 constexpr int kMaxCudaDevices = 64;
 constexpr int kChunkSize = 128;
 constexpr int kWarpSize = 32;
+constexpr float kLog2E = 1.4426950408889634f;
+
+// Fast base-2 exponential helper for non-positive exponents (1 MUFU ex2.approx vs ~15-op IEEE
+// expf).
+__device__ __forceinline__ float exp2_neg(float x) { return exp2f(fminf(x, 0.0f) * kLog2E); }
 
 template <auto Kernel>
 inline cudaError_t ensure_dynamic_smem(int smem_bytes, int static_smem_bytes = 0) {
@@ -166,71 +171,6 @@ inline cudaError_t launch_chunk_cumsum(const float* dt,       // [batch, seq_len
 // ---------------------------------------------------------------------------
 // Stage 1b (K1): chunk_state
 // ---------------------------------------------------------------------------
-
-__global__ void chunk_state_kernel(
-    const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
-    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const float* __restrict__ dt_proc,    // [batch, nheads, nchunks, 128]
-    const float* __restrict__ dA_cs,      // [batch, nheads, nchunks, 128]
-    int seq_len, int ngroups, int dDim, int nDim,
-    float* __restrict__ S_local  // [batch, nchunks, nheads, dDim, nDim]
-) {
-  extern __shared__ __nv_bfloat16 smem[];
-  __nv_bfloat16* sx = smem;                      // [kChunkSize, dDim]
-  __nv_bfloat16* sB = smem + kChunkSize * dDim;  // [kChunkSize, nDim]
-
-  __shared__ float sw[kChunkSize];
-
-  const int nheads = gridDim.y, nchunks = gridDim.x;
-  const int b = blockIdx.z, h = blockIdx.y, ch = blockIdx.x;
-  const int g = h / (nheads / ngroups);
-  const int tid = threadIdx.x;
-
-  const __nv_bfloat16* x_base = x + static_cast<int64_t>(b) * seq_len * nheads * dDim;
-  const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-
-  for (int i = tid; i < kChunkSize * dDim; i += blockDim.x) {
-    const int local_t = i / dDim;
-    const int d = i % dDim;
-    const int t = ch * kChunkSize + local_t;
-
-    sx[i] = (t < seq_len) ? x_base[(static_cast<int64_t>(t) * nheads + h) * dDim + d]
-                          : __float2bfloat16(0.0f);
-  }
-
-  for (int i = tid; i < kChunkSize * nDim; i += blockDim.x) {
-    const int local_t = i / nDim;
-    const int n = i % nDim;
-    const int t = ch * kChunkSize + local_t;
-
-    sB[i] = (t < seq_len) ? B_base[(static_cast<int64_t>(t) * ngroups + g) * nDim + n]
-                          : __float2bfloat16(0.0f);
-  }
-
-  if (tid < kChunkSize) {
-    const int64_t base_idx = ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize;
-    const float dt = dt_proc[base_idx + tid];
-    const float dA_end = dA_cs[base_idx + kChunkSize - 1];
-    const float dA = dA_cs[base_idx + tid];
-
-    sw[tid] = expf(fminf(dA_end - dA, 0.0f)) * dt;
-  }
-
-  __syncthreads();
-
-  float* out_base = S_local + ((static_cast<int64_t>(b) * nchunks + ch) * nheads + h) * dDim * nDim;
-
-  for (int i = tid; i < dDim * nDim; i += blockDim.x) {
-    const int row = i / nDim;
-    const int col = i % nDim;
-
-    float sum = 0.0f;
-    for (int j = 0; j < kChunkSize; ++j) {
-      sum += __bfloat162float(sx[j * dDim + row]) * sw[j] * __bfloat162float(sB[j * nDim + col]);
-    }
-    out_base[row * nDim + col] = sum;
-  }
-}
 
 template <bool kFuseCumsum>
 __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
@@ -424,12 +364,51 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
   }
 }
 
+// XOR-swizzled FP32 state layout [64, 128] (0 bank conflicts on float2/float4 accesses).
+__device__ __forceinline__ int swizzle_s_fp32(int row, int col) {
+  return row * 128 + (col ^ ((row & 7) << 2));
+}
+
+inline CUresult make_tmap_4d_bf16(CUtensorMap* tmap, void* ptr, uint64_t d0, uint64_t d1,
+                                  uint64_t d2, uint64_t d3, uint32_t box0, uint32_t box2,
+                                  CUtensorMapL2promotion l2_promo) {
+  uint64_t globalDim[4] = {d0, d1, d2, d3};
+  uint64_t globalStrides[3] = {d0 * 2, d1 * d0 * 2, d2 * d1 * d0 * 2};
+  uint32_t boxDim[4] = {box0, 1, box2, 1};
+  uint32_t elemStrides[4] = {1, 1, 1, 1};
+  return cuTensorMapEncodeTiled(tmap, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, ptr, globalDim,
+                                globalStrides, boxDim, elemStrides, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B, l2_promo,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+}
+
+inline CUresult make_tmap_3d_cb(CUtensorMap* tmap, void* ptr, uint64_t bcg) {
+  uint64_t globalDim[3] = {128, 128, bcg};
+  uint64_t globalStrides[2] = {128 * 4, 128 * 128 * 4};
+  uint32_t boxDim[3] = {32, 64, 1};
+  uint32_t elemStrides[3] = {1, 1, 1};
+  return cuTensorMapEncodeTiled(tmap, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 3, ptr, globalDim,
+                                globalStrides, boxDim, elemStrides, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+}
+
+// Bitwise-exact 4-warp prefix sum: lane 3 stores ((w0+w1)+w2)+w3 == dA[127] so no extra barrier
+// is needed to broadcast dA_end.
+__device__ __forceinline__ void warp0_prefix_sum_4(float* s_warp_cs, int lane) {
+  const float w_orig = (lane < 4) ? s_warp_cs[lane] : 0.0f;
+  float ps = warp_prefix_sum(w_orig);
+  const float ps2 = __shfl_sync(0xffffffffu, ps, 2);
+  if (lane == 3) ps = ps2 + w_orig;
+  if (lane < 4) s_warp_cs[lane] = ps;
+}
+
 __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
-    const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
-    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const float* __restrict__ dt,         // [batch, seq_len, nheads]
-    const float* __restrict__ A,          // [nheads]
-    const float* __restrict__ dt_bias,    // [nheads] or nullptr
+    const __grid_constant__ CUtensorMap tmap_x,  // [batch, seq_len, nheads, dDim] box 64x64
+    const __grid_constant__ CUtensorMap tmap_B,  // [batch, seq_len, ngroups, nDim] box 64x64
+    const float* __restrict__ dt,                // [batch, seq_len, nheads]
+    const float* __restrict__ A,                 // [nheads]
+    const float* __restrict__ dt_bias,           // [nheads] or nullptr
     bool dt_softplus, float dt_min, float dt_max,
     float* __restrict__ dt_proc,  // [batch, nheads, nchunks, 128]
     float* __restrict__ dA_cs,    // [batch, nheads, nchunks, 128]
@@ -439,12 +418,13 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
 ) {
   // Zero static SMEM so `smem_raw` starts at address 0x0 (guaranteed 1024B-aligned for
   // SWIZZLE_128B WGMMA descriptors with base_offset == 0).
-  // Layout (66,560 B total; 3 CTAs/SM = 199,680 B <= 228 KB Hopper max SMEM):
-  //   [ 0 KB,  8 KB): sx_hi[64 * 64]          (SWIZZLE_128B)
-  //   [ 8 KB, 16 KB): sx_lo[64 * 64]          (SWIZZLE_128B)
-  //   [16 KB, 48 KB): sB[2][2][64 * 64]       (2-stage cp.async, SWIZZLE_128B, LBO = 8192 B)
-  //   [48 KB, 64 KB): sx_raw[2][64 * 64]      (2-stage cp.async, linear 16B-aligned)
-  //   [64 KB, 65 KB): sw[128], s_warp_cs[4], s_dA_end
+  // Layout (66,560 B total; 3 CTAs/SM = 199,680 B <= 232,448 B Hopper max SMEM):
+  //   [ 0 KB,  8 KB): sx_hi[64 * 64]       (SWIZZLE_128B)
+  //   [ 8 KB, 16 KB): sx_lo[64 * 64]       (SWIZZLE_128B)
+  //   [16 KB, 48 KB): sB[2][2][64 * 64]    (2-stage TMA, SWIZZLE_128B, LBO = 8192 B)
+  //   [48 KB, 64 KB): sx_raw[2][64 * 64]   (2-stage TMA, SWIZZLE_128B)
+  //   [64 KB, 65 KB): sw[128], s_warp_cs[4], bar_step[2]
+  // Epilogue reuses [0 KB, 32 KB) as XOR-swizzled sS_fp32[64 * 128] -> coalesced STG.128.
   extern __shared__ char smem_raw[];
   __nv_bfloat16* sx_hi = reinterpret_cast<__nv_bfloat16*>(smem_raw + 0);
   __nv_bfloat16* sx_lo = reinterpret_cast<__nv_bfloat16*>(smem_raw + 8192);
@@ -452,71 +432,107 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
   __nv_bfloat16* sx_raw_base = reinterpret_cast<__nv_bfloat16*>(smem_raw + 49152);
   float* sw = reinterpret_cast<float*>(smem_raw + 65536);
   float* s_warp_cs = sw + kChunkSize;
-  float* s_dA_end = s_warp_cs + (kChunkSize / kWarpSize);
+  uint64_t* bar_step0 = reinterpret_cast<uint64_t*>(smem_raw + 65536 + 544);
+  uint64_t* bar_step1 = bar_step0 + 1;
 
   const int tiles_per_head = ndTiles * nnTiles;
-  const int num_sc = gridDim.x, nheads = gridDim.y / tiles_per_head;
-  const int sc = blockIdx.x, h = blockIdx.y / tiles_per_head, tile_id = blockIdx.y % tiles_per_head,
+  // Head-inner grid (blockIdx.x = h * tiles_per_head + tile_id, blockIdx.y = sc) keeps all heads
+  // on the same super-chunk active concurrently for maximal B L2 cache reuse.
+  const int nheads = gridDim.x / tiles_per_head, num_sc = gridDim.y;
+  const int h = blockIdx.x / tiles_per_head, tile_id = blockIdx.x % tiles_per_head, sc = blockIdx.y,
             b = blockIdx.z;
   const int d_tile = tile_id / nnTiles, n_tile = tile_id % nnTiles;
   const int d_base = d_tile * 64, n_base = n_tile * 128;
   const int g = h / (nheads / ngroups);
 
   const int tid = threadIdx.x;
-  const int warp = tid / kWarpSize, lane = tid % kWarpSize;
-  const int row_inside = tid / 8;
-  const int col = (tid % 8) * 8;
-
-  const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
-  const float A_h = A[h];
-  const float dt_bias_h = (dt_bias != nullptr) ? dt_bias[h] : 0.0f;
-  const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-  const __nv_bfloat16* x_base = x + static_cast<int64_t>(b) * seq_len * nheads * dDim;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int row_inside = tid >> 3;
+  const int col = (tid & 7) * 8;
 
   int ch_start, ch_end;
   super_chunk_range(sc, nchunks, num_sc, ch_start, ch_end);
   const int total_steps = (ch_end - ch_start) * 2;
+  if (total_steps <= 0) return;
 
-  auto issue_step_load = [&](int stage, int step_idx) {
-    const int ch = ch_start + (step_idx >> 1);
-    const int k_base = (step_idx & 1) * 64;
-    __nv_bfloat16* sB0 = sB_base + stage * (2 * 64 * 64);
-    __nv_bfloat16* sB1 = sB0 + 64 * 64;
-    __nv_bfloat16* sx_raw = sx_raw_base + stage * (64 * 64);
+  const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
+  const float A_h = A[h];
+  const float dt_bias_h = (dt_bias != nullptr) ? dt_bias[h] : 0.0f;
 
-    const int n_col0 = n_base + col;
-    const int n_col1 = n_base + 64 + col;
-    const int d_col = d_base + col;
-
-#pragma unroll
-    for (int r0 = 0; r0 < 64; r0 += 16) {
-      const int row = r0 + row_inside;
-      const int swiz = swizzle_64_offset(row, col);
-      const int t = ch * kChunkSize + k_base + row;
-      const int64_t b_row_off = (static_cast<int64_t>(t) * ngroups + g) * nDim;
-
-      const bool valid_b0 = (t < seq_len) && (n_col0 < nDim);
-      cp_async_cg_16B(sB0 + swiz, valid_b0 ? (B_base + b_row_off + n_col0) : B_base,
-                      valid_b0 ? 16 : 0);
-
-      const bool valid_b1 = (t < seq_len) && (n_col1 < nDim);
-      cp_async_cg_16B(sB1 + swiz, valid_b1 ? (B_base + b_row_off + n_col1) : B_base,
-                      valid_b1 ? 16 : 0);
-
-      const bool valid_x = (t < seq_len) && (d_col < dDim);
-      const __nv_bfloat16* g_x =
-          valid_x ? x_base + (static_cast<int64_t>(t) * nheads + h) * dDim + d_col : x_base;
-      cp_async_cg_16B(sx_raw + row * 64 + col, g_x, valid_x ? 16 : 0);
-    }
-    cp_async_commit();
+  auto load_raw_dt = [&](int ch_c) -> float {
+    const int t = ch_c * kChunkSize + tid;
+    return (t < seq_len) ? dt_base[static_cast<int64_t>(t) * nheads + h] : 0.0f;
   };
 
-  // Prologue: prefetch first half-chunk (B + raw x) before dt/dA cumsum so its global
-  // latency overlaps with the first chunk's prefix sum.
-  issue_step_load(0, 0);
+  // Issue first chunk's strided dt load before mbarrier_init so it hides behind init + TMA.
+  float pref_dt = load_raw_dt(ch_start);
+
+  if (tid == 0) {
+    mbarrier_init(bar_step0, 1);
+    mbarrier_init(bar_step1, 1);
+    fence_mbarrier_init();
+  }
+  __syncthreads();
+
+  uint32_t ph0 = 0, ph1 = 0;
+
+  auto issue_step_tma = [&](int stage, int step_idx) {
+    if (tid == 0) {
+      const int ch = ch_start + (step_idx >> 1);
+      const int k_base = (step_idx & 1) * 64;
+      __nv_bfloat16* sB0 = sB_base + stage * (2 * 64 * 64);
+      __nv_bfloat16* sB1 = sB0 + 64 * 64;
+      __nv_bfloat16* sx_raw = sx_raw_base + stage * (64 * 64);
+      uint64_t* bar = (stage == 0) ? bar_step0 : bar_step1;
+      mbarrier_arrive_expect_tx(bar, 24576);
+      tma_load_4d(sB0, &tmap_B, bar, n_base, g, ch * kChunkSize + k_base, b);
+      tma_load_4d(sB1, &tmap_B, bar, n_base + 64, g, ch * kChunkSize + k_base, b);
+      tma_load_4d(sx_raw, &tmap_x, bar, d_base, h, ch * kChunkSize + k_base, b);
+    }
+  };
+
+  auto compute_cumsum = [&](int ch_c, float raw_dt) -> float {
+    const int64_t delta_idx =
+        ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch_c) * kChunkSize;
+    const int t = ch_c * kChunkSize + tid;
+    float dt_val = 0.0f;
+    float dA = 0.0f;
+    if (t < seq_len) {
+      dt_val = raw_dt;
+      if (dt_bias != nullptr) dt_val += dt_bias_h;
+      if (dt_softplus) dt_val = fmaxf(dt_val, 0.0f) + log1pf(exp2f(-fabsf(dt_val) * kLog2E));
+      dt_val = fminf(fmaxf(dt_val, dt_min), dt_max);
+      dA = fmaxf(dt_val * A_h, -110.0f);
+    }
+
+    dA = warp_prefix_sum(dA);
+    if (lane == kWarpSize - 1) s_warp_cs[warp] = dA;
+    __syncthreads();
+
+    if (warp == 0) warp0_prefix_sum_4(s_warp_cs, lane);
+    __syncthreads();
+
+    if (warp > 0) dA += s_warp_cs[warp - 1];
+    if (d_tile == 0 && n_tile == 0) {
+      dt_proc[delta_idx + tid] = dt_val;
+      dA_cs[delta_idx + tid] = dA;
+    }
+
+    const float dA_end = s_warp_cs[3];
+    sw[tid] = exp2_neg(dA_end - dA) * dt_val;
+    return fminf(dA_end, 0.0f);
+  };
+
+  // Prologue: prefetch first half-chunk (B + X) via TMA while computing ch_start cumsum + sw.
+  issue_step_tma(0, 0);
 
   float acc[64] = {};
-  float dA_sc = 0.0f;
+  float pending_chunk_dA = compute_cumsum(ch_start, pref_dt);
+  float dA_sc = pending_chunk_dA;
+  __syncthreads();  // publish sw[0..127] for ch_start
+  if (ch_start + 1 < ch_end) {
+    pref_dt = load_raw_dt(ch_start + 1);
+  }
 
   for (int step = 0; step < total_steps; ++step) {
     const int cur = step & 1;
@@ -525,84 +541,33 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
     const int k_base = (step & 1) * 64;
 
     if (step + 1 < total_steps) {
-      issue_step_load(nxt, step + 1);
+      issue_step_tma(nxt, step + 1);
     }
 
-    if (k_base == 0) {
-      const int64_t delta_idx =
-          ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize;
-      const int t = ch * kChunkSize + tid;
-      float dt_val = 0.0f;
-      float dA = 0.0f;
-      if (t < seq_len) {
-        dt_val = dt_base[static_cast<int64_t>(t) * nheads + h];
-        if (dt_bias != nullptr) {
-          dt_val += dt_bias_h;
-        }
-        if (dt_softplus) {
-          dt_val = fmaxf(dt_val, 0.0f) + log1pf(expf(-fabsf(dt_val)));
-        }
-        dt_val = fminf(fmaxf(dt_val, dt_min), dt_max);
-        dA = fmaxf(dt_val * A_h, -110.0f);
-      }
-
-      dA = warp_prefix_sum(dA);
-      if (lane == kWarpSize - 1) {
-        s_warp_cs[warp] = dA;
-      }
-      __syncthreads();
-
-      if (warp == 0) {
-        float prefix_sum = (lane < (kChunkSize / kWarpSize)) ? s_warp_cs[lane] : 0.0f;
-        prefix_sum = warp_prefix_sum(prefix_sum);
-        if (lane < (kChunkSize / kWarpSize)) {
-          s_warp_cs[lane] = prefix_sum;
-        }
-      }
-      __syncthreads();
-
-      if (warp > 0) {
-        dA += s_warp_cs[warp - 1];
-      }
-      if (d_tile == 0 && n_tile == 0) {
-        dt_proc[delta_idx + tid] = dt_val;
-        dA_cs[delta_idx + tid] = dA;
-      }
-      if (tid == kChunkSize - 1) {
-        *s_dA_end = dA;
-      }
-      __syncthreads();
-
-      const float dA_end = *s_dA_end;
-      sw[tid] = expf(fminf(dA_end - dA, 0.0f)) * dt_val;
-
-      const float chunk_dA = fminf(dA_end, 0.0f);
-      if (ch > ch_start) {
-        const float decay = expf(chunk_dA);
+    if (k_base == 0 && ch > ch_start) {
+      const float decay = exp2_neg(pending_chunk_dA);
 #pragma unroll
-        for (int i = 0; i < 64; ++i) {
-          acc[i] *= decay;
-        }
+      for (int i = 0; i < 64; ++i) acc[i] *= decay;
+      dA_sc += pending_chunk_dA;
+      if (ch + 1 < ch_end) {
+        // Prefetch ch+1's strided dt early so its load latency hides behind chunk ch.
+        pref_dt = load_raw_dt(ch + 1);
       }
-      dA_sc += chunk_dA;
-      __syncthreads();
     }
 
-    if (step + 1 < total_steps) {
-      cp_async_wait_group<1>();
+    if (cur == 0) {
+      mbarrier_wait(bar_step0, ph0);
     } else {
-      cp_async_wait_group<0>();
+      mbarrier_wait(bar_step1, ph1);
     }
 
-    // Each thread converts the exact 4 rows it cp_async'd into sx_raw[cur] (no extra barrier
-    // needed before reading sx_raw[cur]), packing split-BF16 outputs as 128-bit STS.128 stores.
     const __nv_bfloat16* sx_raw_cur = sx_raw_base + cur * (64 * 64);
 #pragma unroll
     for (int r0 = 0; r0 < 64; r0 += 16) {
       const int row = r0 + row_inside;
       const int swiz = swizzle_64_offset(row, col);
 
-      const uint4 loaded = *reinterpret_cast<const uint4*>(sx_raw_cur + row * 64 + col);
+      const uint4 loaded = *reinterpret_cast<const uint4*>(sx_raw_cur + swiz);
       const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&loaded);
       const float w = sw[k_base + row];
 
@@ -646,28 +611,48 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
     }
 
     wgmma_commit_group();
+
+    // On k_base == 64, sw[0..127] was already consumed before the barrier above: overlap ch+1's
+    // entire cumsum + sw expf with these 8 m64n128k16 WGMMAs!
+    if (k_base == 64 && ch + 1 < ch_end) {
+      pending_chunk_dA = compute_cumsum(ch + 1, pref_dt);
+    }
+
     wgmma_wait_group<0>();
     wgmma_fence_acc(acc);
 
     if (step + 1 < total_steps) __syncthreads();
   }
 
-  float* out_base = S_sc + ((static_cast<int64_t>(b) * num_sc + sc) * nheads + h) * dDim * nDim;
-
-  const int r0 = d_base + warp * 16 + (lane >> 2);
-  const int r1 = r0 + 8;
-
+  // Coalesced STG.128 Epilogue: stage acc[64] -> XOR-swizzled sS_fp32[64, 128] in smem_raw[0..32KB)
+  // so 128 threads emit full 128-byte coalesced float4 cache-line writes to S_sc.
+  __syncthreads();
+  float* sS_out = reinterpret_cast<float*>(smem_raw);
+  const int r0_local = warp * 16 + (lane >> 2);
+  const int r1_local = r0_local + 8;
 #pragma unroll
   for (int atom_n = 0; atom_n < 16; ++atom_n) {
-    const int c = n_base + atom_n * 8 + (lane & 3) * 2;
-    if (c >= nDim) continue;
-    if (r0 < dDim) {
-      *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r0) * nDim + c]) =
-          make_float2(acc[atom_n * 4 + 0], acc[atom_n * 4 + 1]);
-    }
-    if (r1 < dDim) {
-      *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r1) * nDim + c]) =
-          make_float2(acc[atom_n * 4 + 2], acc[atom_n * 4 + 3]);
+    const int c_local = atom_n * 8 + (lane & 3) * 2;
+    *reinterpret_cast<float2*>(sS_out + swizzle_s_fp32(r0_local, c_local)) =
+        make_float2(acc[atom_n * 4 + 0], acc[atom_n * 4 + 1]);
+    *reinterpret_cast<float2*>(sS_out + swizzle_s_fp32(r1_local, c_local)) =
+        make_float2(acc[atom_n * 4 + 2], acc[atom_n * 4 + 3]);
+  }
+  __syncthreads();
+
+  float* out_base = S_sc + ((static_cast<int64_t>(b) * num_sc + sc) * nheads + h) * dDim * nDim;
+  const int r_in = tid >> 5;        // 0..3
+  const int col4 = (tid & 31) * 4;  // 0..124
+  const int n_off = n_base + col4;
+  if (n_off < nDim) {
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+      const int row = i * 4 + r_in;
+      const int d_off = d_base + row;
+      if (d_off < dDim) {
+        const float4 v = *reinterpret_cast<const float4*>(sS_out + swizzle_s_fp32(row, col4));
+        *reinterpret_cast<float4*>(&out_base[static_cast<int64_t>(d_off) * nDim + n_off]) = v;
+      }
     }
   }
 
@@ -684,30 +669,20 @@ inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_le
                                       int dDim, int nDim,
                                       float* S_local,  // [batch, nchunks, nheads, dDim, nDim]
                                       cudaStream_t stream) {
-  const bool use_tc =
+  const bool valid =
       (dDim % 8 == 0) && (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
       (reinterpret_cast<uintptr_t>(B) % 16 == 0) && (reinterpret_cast<uintptr_t>(S_local) % 8 == 0);
-  if (!use_tc) {
-    dim3 grid(nchunks, nheads, batch);
-    dim3 block(256);
-
-    const int smem_bytes = kChunkSize * (dDim + nDim) * static_cast<int>(sizeof(__nv_bfloat16));
-    const int static_smem_bytes = kChunkSize * static_cast<int>(sizeof(float));
-    cudaError_t attr_err = ensure_dynamic_smem<chunk_state_kernel>(smem_bytes, static_smem_bytes);
-    if (attr_err != cudaSuccess) return attr_err;
-
-    chunk_state_kernel<<<grid, block, smem_bytes, stream>>>(x, B, dt_proc, dA_cs, seq_len, ngroups,
-                                                            dDim, nDim, S_local);
-  } else {
-    const int ndTiles = (dDim + 63) / 64;
-    const int nnTiles = (nDim + 127) / 128;
-    dim3 grid(nchunks, nheads * ndTiles * nnTiles, batch);
-    dim3 block(128);
-
-    chunk_state_tc_kernel<false><<<grid, block, 0, stream>>>(
-        x, B, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, const_cast<float*>(dt_proc),
-        const_cast<float*>(dA_cs), seq_len, ngroups, dDim, ndTiles, nDim, nnTiles, S_local);
+  if (!valid) {
+    return cudaErrorInvalidValue;
   }
+  const int ndTiles = (dDim + 63) / 64;
+  const int nnTiles = (nDim + 127) / 128;
+  dim3 grid(nchunks, nheads * ndTiles * nnTiles, batch);
+  dim3 block(128);
+
+  chunk_state_tc_kernel<false><<<grid, block, 0, stream>>>(
+      x, B, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, const_cast<float*>(dt_proc),
+      const_cast<float*>(dA_cs), seq_len, ngroups, dDim, ndTiles, nDim, nnTiles, S_local);
   return cudaGetLastError();
 }
 
@@ -723,15 +698,11 @@ inline cudaError_t launch_chunk_cumsum_state(
     float* dA_cs,    // [batch, nheads, nchunks, 128]
     float* S_local,  // [batch, nchunks, nheads, dDim, nDim]
     cudaStream_t stream) {
-  const bool use_tc =
+  const bool valid =
       (dDim % 8 == 0) && (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
       (reinterpret_cast<uintptr_t>(B) % 16 == 0) && (reinterpret_cast<uintptr_t>(S_local) % 8 == 0);
-  if (!use_tc) {
-    cudaError_t err = launch_chunk_cumsum(dt, A, dt_bias, dt_softplus, dt_min, dt_max, batch,
-                                          seq_len, nchunks, nheads, dt_proc, dA_cs, stream);
-    if (err != cudaSuccess) return err;
-    return launch_chunk_state(x, B, dt_proc, dA_cs, batch, seq_len, nchunks, nheads, ngroups, dDim,
-                              nDim, S_local, stream);
+  if (!valid) {
+    return cudaErrorInvalidValue;
   }
   const int ndTiles = (dDim + 63) / 64;
   const int nnTiles = (nDim + 127) / 128;
@@ -760,22 +731,33 @@ inline cudaError_t launch_super_chunk_state(
   const bool valid = (num_sc >= 1) && (num_sc <= nchunks) && (dDim % 8 == 0) && (nDim % 8 == 0) &&
                      (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
                      (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
-                     (reinterpret_cast<uintptr_t>(S_sc) % 8 == 0);
+                     (reinterpret_cast<uintptr_t>(S_sc) % 16 == 0);
   if (!valid) {
     return cudaErrorInvalidValue;
   }
+
+  CUtensorMap tmap_x, tmap_B;
+  if (make_tmap_4d_bf16(&tmap_x, const_cast<__nv_bfloat16*>(x), dDim, nheads, seq_len, batch, 64,
+                        64, CU_TENSOR_MAP_L2_PROMOTION_NONE) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+  if (make_tmap_4d_bf16(&tmap_B, const_cast<__nv_bfloat16*>(B), nDim, ngroups, seq_len, batch, 64,
+                        64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+
   const int ndTiles = (dDim + 63) / 64;
   const int nnTiles = (nDim + 127) / 128;
-  dim3 grid(num_sc, nheads * ndTiles * nnTiles, batch);
+  dim3 grid(nheads * ndTiles * nnTiles, num_sc, batch);
   dim3 block(128);
 
-  constexpr int kSmemBytes = 66560;  // 65 KB (sx_hi/lo + 2-stage sB/sx_raw + sw/s_warp_cs/s_dA_end)
+  constexpr int kSmemBytes = 66560;  // 65 KB (sx_hi/lo + 2-stage TMA sB/sx_raw + sw/s_warp_cs/bars)
   cudaError_t attr_err = ensure_dynamic_smem<super_chunk_state_kernel>(kSmemBytes);
   if (attr_err != cudaSuccess) return attr_err;
 
   super_chunk_state_kernel<<<grid, block, kSmemBytes, stream>>>(
-      x, B, dt, A, dt_bias, dt_softplus, dt_min, dt_max, dt_proc, dA_cs, seq_len, nchunks, ngroups,
-      dDim, ndTiles, nDim, nnTiles, S_sc, dA_sc_end);
+      tmap_x, tmap_B, dt, A, dt_bias, dt_softplus, dt_min, dt_max, dt_proc, dA_cs, seq_len, nchunks,
+      ngroups, dDim, ndTiles, nDim, nnTiles, S_sc, dA_sc_end);
   return cudaGetLastError();
 }
 
@@ -801,7 +783,7 @@ __global__ void pass_state_kernel(
   const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
   for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
     const int64_t da_idx = (da_head_base + c) * dA_stride + (dA_stride - 1);
-    s_decay[c] = expf(fminf(dA_cs[da_idx], 0.0f));
+    s_decay[c] = exp2_neg(dA_cs[da_idx]);
   }
   __syncthreads();
 
@@ -822,10 +804,9 @@ __global__ void pass_state_kernel(
     const float next_local = S_local[s_idx + chunk_stride];
     S_in[s_idx] = running;
 
-    const float decay =
-        (ch < kMaxCachedChunks)
-            ? s_decay[ch]
-            : expf(fminf(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)], 0.0f));
+    const float decay = (ch < kMaxCachedChunks)
+                            ? s_decay[ch]
+                            : exp2_neg(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)]);
     running = decay * running + cur_local;
 
     cur_local = next_local;
@@ -837,7 +818,7 @@ __global__ void pass_state_kernel(
     const float decay =
         (last_ch < kMaxCachedChunks)
             ? s_decay[last_ch]
-            : expf(fminf(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)], 0.0f));
+            : exp2_neg(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)]);
     running = decay * running + cur_local;
   }
 
@@ -862,7 +843,7 @@ __global__ void pass_state_vec4_kernel(
   const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
   for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
     const int64_t da_idx = (da_head_base + c) * dA_stride + (dA_stride - 1);
-    s_decay[c] = expf(fminf(dA_cs[da_idx], 0.0f));
+    s_decay[c] = exp2_neg(dA_cs[da_idx]);
   }
   __syncthreads();
 
@@ -887,10 +868,9 @@ __global__ void pass_state_vec4_kernel(
     }
     reinterpret_cast<float4*>(S_in)[s_idx] = running;
 
-    const float decay =
-        (ch < kMaxCachedChunks)
-            ? s_decay[ch]
-            : expf(fminf(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)], 0.0f));
+    const float decay = (ch < kMaxCachedChunks)
+                            ? s_decay[ch]
+                            : exp2_neg(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)]);
     running.x = decay * running.x + cur_local.x;
     running.y = decay * running.y + cur_local.y;
     running.z = decay * running.z + cur_local.z;
@@ -942,197 +922,130 @@ inline cudaError_t launch_pass_state(
 // Stage 3a (K3a): bmm_cb
 // ---------------------------------------------------------------------------
 
-__global__ void bmm_cb_kernel(
-    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const __nv_bfloat16* __restrict__ C,  // [batch, seq_len, ngroups, nDim]
-    int seq_len, int nDim,
+// Hopper TMA + WGMMA lower-triangular CB = C @ B^T with coalesced float4 epilogue.
+// Computes the 3 lower-triangular 64x64 tiles per (b, ch, g); zeros upper triangle of diagonal
+// tiles (tile_id == 0 and tile_id == 2).
+__global__ void __launch_bounds__(128, 3) bmm_cb_wgmma_kernel(
+    const __grid_constant__ CUtensorMap tmap_C,  // [batch, seq_len, ngroups, nDim] box 64x64
+    const __grid_constant__ CUtensorMap tmap_B,  // [batch, seq_len, ngroups, nDim] box 64x64
+    int nchunks, int ngroups, int nDim,
     float* __restrict__ CB  // [batch, nchunks, ngroups, 128, 128]
 ) {
-  extern __shared__ __nv_bfloat16 smem[];
-  __nv_bfloat16* sB = smem;                      // [kChunkSize, nDim]
-  __nv_bfloat16* sC = smem + kChunkSize * nDim;  // [kChunkSize, nDim]
+  // Zero static SMEM so smem_raw starts at 0x0 (1024B-aligned for SWIZZLE_128B WGMMA).
+  // Layout (32,832 B):
+  //   [ 0 KB, 16 KB): sC[2][64 * 64] bf16 (2-stage TMA)
+  //   [16 KB, 32 KB): sB[2][64 * 64] bf16 (2-stage TMA)
+  //   [32 KB, +16 B): bar[2]
+  // Epilogue reuses [0 KB, 16 KB) as XOR-swizzled sOut[64 * 64] fp32 -> coalesced STG.128.
+  extern __shared__ char smem_raw[];
+  __nv_bfloat16* sC_base = reinterpret_cast<__nv_bfloat16*>(smem_raw + 0);
+  __nv_bfloat16* sB_base = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16384);
+  uint64_t* bar0 = reinterpret_cast<uint64_t*>(smem_raw + 32768);
+  uint64_t* bar1 = bar0 + 1;
 
-  const int ngroups = gridDim.y, nchunks = gridDim.x;
-  const int b = blockIdx.z, g = blockIdx.y, ch = blockIdx.x;
+  const int ch = blockIdx.x / 3;
+  const int tile_id = blockIdx.x % 3;
+  const int m_blk = (tile_id == 0) ? 0 : 1;
+  const int n_blk = (tile_id == 2) ? 1 : 0;
+  const int g = blockIdx.y;
+  const int b = blockIdx.z;
+
   const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
 
-  const int64_t batch_offset = static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-  const __nv_bfloat16* B_base = B + batch_offset;
-  const __nv_bfloat16* C_base = C + batch_offset;
-
-  for (int i = tid; i < kChunkSize * nDim; i += blockDim.x) {
-    const int row = i / nDim;
-    const int col = i % nDim;
-    const int t = ch * kChunkSize + row;
-    const int64_t elem_offset = (static_cast<int64_t>(t) * ngroups + g) * nDim + col;
-
-    sB[i] = (t < seq_len) ? B_base[elem_offset] : __float2bfloat16(0.0f);
-    sC[i] = (t < seq_len) ? C_base[elem_offset] : __float2bfloat16(0.0f);
+  if (tid == 0) {
+    mbarrier_init(bar0, 1);
+    mbarrier_init(bar1, 1);
+    fence_mbarrier_init();
   }
+  __syncthreads();
 
+  auto issue_k_tile = [&](int stage, int k_tile) {
+    if (tid == 0) {
+      uint64_t* bar = (stage == 0) ? bar0 : bar1;
+      __nv_bfloat16* sC_dst = sC_base + stage * (64 * 64);
+      __nv_bfloat16* sB_dst = sB_base + stage * (64 * 64);
+      mbarrier_arrive_expect_tx(bar, 16384);
+      tma_load_4d(sC_dst, &tmap_C, bar, k_tile * 64, g, ch * kChunkSize + m_blk * 64, b);
+      tma_load_4d(sB_dst, &tmap_B, bar, k_tile * 64, g, ch * kChunkSize + n_blk * 64, b);
+    }
+  };
+
+  const int num_k_tiles = (nDim + 63) / 64;
+  issue_k_tile(0, 0);
+
+  float acc[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+  uint32_t ph0 = 0, ph1 = 0;
+  wgmma_fence_acc(acc);
+  for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
+    const int cur = k_tile & 1;
+    if (k_tile + 1 < num_k_tiles) {
+      if (k_tile > 0) {
+        // Stage (cur ^ 1) was read by (k_tile - 1)'s WGMMA; wait for it to finish before reusing.
+        wgmma_wait_group<0>();
+        __syncthreads();
+      }
+      issue_k_tile(cur ^ 1, k_tile + 1);
+    }
+    if (cur == 0) {
+      mbarrier_wait(bar0, ph0);
+    } else {
+      mbarrier_wait(bar1, ph1);
+    }
+
+    const __nv_bfloat16* sC_cur = sC_base + cur * (64 * 64);
+    const __nv_bfloat16* sB_cur = sB_base + cur * (64 * 64);
+    wgmma_fence();
+#pragma unroll
+    for (int k0 = 0; k0 < 64; k0 += 16) {
+      const uint64_t desc_c = make_wgmma_desc(sC_cur + k0, 16, 1024, kWgmmaSwizzle128B);
+      const uint64_t desc_b = make_wgmma_desc(sB_cur + k0, 16, 1024, kWgmmaSwizzle128B);
+      wgmma_m64n64k16_ss_bf16<0, 0>(acc, desc_c, desc_b);
+    }
+    wgmma_commit_group();
+  }
+  wgmma_wait_group<0>();
+  wgmma_fence_acc(acc);
+  __syncthreads();
+
+  // Stage through XOR-swizzled sOut[64, 64] -> coalesced 128-bit float4 global stores.
+  float* sOut = reinterpret_cast<float*>(smem_raw + 0);
+  const int r0 = warp * 16 + (lane >> 2);
+  const int r1 = r0 + 8;
+  const int gr0 = m_blk * 64 + r0;
+  const int gr1 = m_blk * 64 + r1;
+#pragma unroll
+  for (int atom_n = 0; atom_n < 8; ++atom_n) {
+    const int c = atom_n * 8 + (lane & 3) * 2;
+    const int gc = n_blk * 64 + c;
+    float v0 = acc[atom_n * 4 + 0];
+    float v1 = acc[atom_n * 4 + 1];
+    float v2 = acc[atom_n * 4 + 2];
+    float v3 = acc[atom_n * 4 + 3];
+    if (tile_id != 1) {
+      if (gr0 < gc) v0 = 0.0f;
+      if (gr0 < gc + 1) v1 = 0.0f;
+      if (gr1 < gc) v2 = 0.0f;
+      if (gr1 < gc + 1) v3 = 0.0f;
+    }
+    *reinterpret_cast<float2*>(sOut + r0 * 64 + (c ^ ((r0 & 3) << 2))) = make_float2(v0, v1);
+    *reinterpret_cast<float2*>(sOut + r1 * 64 + (c ^ ((r1 & 3) << 2))) = make_float2(v2, v3);
+  }
   __syncthreads();
 
   float* out_base =
       CB + ((static_cast<int64_t>(b) * nchunks + ch) * ngroups + g) * kChunkSize * kChunkSize;
-
-  for (int i = tid; i < kChunkSize * kChunkSize; i += blockDim.x) {
-    const int row = i / kChunkSize;
-    const int col = i % kChunkSize;
-
-    float sum = 0.0f;
-    if (row >= col) {
-      for (int n = 0; n < nDim; ++n) {
-        sum += __bfloat162float(sC[row * nDim + n]) * __bfloat162float(sB[col * nDim + n]);
-      }
-    }
-    out_base[row * kChunkSize + col] = sum;
-  }
-}
-
-// Computes the 3 lower-triangular 64x64 tiles of CB = C @ B^T per (b, ch, g).
-// Only entries with row >= col are defined; the upper-right 64x64 block is skipped.
-__global__ void bmm_cb_tc_kernel(
-    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const __nv_bfloat16* __restrict__ C,  // [batch, seq_len, ngroups, nDim]
-    int seq_len, int nDim,
-    float* __restrict__ CB  // [batch, nchunks, ngroups, 128, 128]
-) {
-  __shared__ __align__(16) __nv_bfloat16 sB[2 * 64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sC[2 * 64 * 64];
-
-  constexpr int kAtomM = 2, kAtomN = 4;
-
-  const int ngroups = gridDim.y, nchunks = gridDim.x / 3;
-  const int b = blockIdx.z, g = blockIdx.y, ch = blockIdx.x / 3, ch_tile_id = blockIdx.x % 3;
-  const int ch_row_base = (ch_tile_id == 0) ? 0 : 64, ch_col_base = (ch_tile_id < 2) ? 0 : 64;
-
-  const int tid = threadIdx.x;
-  const int warp = tid / 32, lane = tid % 32;
-  const int warp_m = warp / 2, warp_n = warp % 2;
-
-  const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-  const __nv_bfloat16* C_base = C + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-
-  auto load_stage = [&](int stage, int k_tile) {
-    // each thread load 16B once,
-    // 8 threads 1 row, 128 threads 16 rows,
-    // 4 iterations to cover 64 rows
-    __nv_bfloat16* sB_stage = sB + stage * (64 * 64);
-    __nv_bfloat16* sC_stage = sC + stage * (64 * 64);
-
-    const int row_inside = tid >> 3;
-    const int col = (tid & 7) * 8;
-    const int k = k_tile * 64 + col;
-
+  const int r_in = tid >> 4;      // 0..7
+  const int c4 = (tid & 15) * 4;  // 0..60
 #pragma unroll
-    for (int r0 = 0; r0 < 64; r0 += 16) {
-      const int row = r0 + row_inside;
-      const int swiz = swizzle_64_offset(row, col);
-
-      const int t_b = ch * kChunkSize + ch_col_base + row;
-      const bool valid_b = (t_b < seq_len) && (k < nDim);
-      const __nv_bfloat16* g_b =
-          valid_b ? B_base + (static_cast<int64_t>(t_b) * ngroups + g) * nDim + k : B_base;
-      cp_async_cg_16B(sB_stage + swiz, g_b, valid_b ? 16 : 0);
-
-      const int t_c = ch * kChunkSize + ch_row_base + row;
-      const bool valid_c = (t_c < seq_len) && (k < nDim);
-      const __nv_bfloat16* g_c =
-          valid_c ? C_base + (static_cast<int64_t>(t_c) * ngroups + g) * nDim + k : C_base;
-      cp_async_cg_16B(sC_stage + swiz, g_c, valid_c ? 16 : 0);
-    }
-  };
-
-  float acc[kAtomM][kAtomN][4] = {};
-
-  // prologue
-  load_stage(0, 0);
-  cp_async_commit();
-
-  const int num_k_tiles = (nDim + 63) / 64;
-
-  for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
-    const int cur = k_tile & 1;
-    const int nxt = cur ^ 1;
-
-    if (k_tile + 1 < num_k_tiles) {
-      load_stage(nxt, k_tile + 1);
-      cp_async_commit();
-      cp_async_wait_group<1>();
-    } else {
-      cp_async_wait_group<0>();
-    }
-
-    __syncthreads();
-
-    __nv_bfloat16* sB_cur = sB + cur * 64 * 64;
-    __nv_bfloat16* sC_cur = sC + cur * 64 * 64;
-
-#pragma unroll
-    for (int k0 = 0; k0 < 64; k0 += 16) {
-      const int comp = lane / 8;
-      uint32_t frag_a[kAtomM][4];
-      uint32_t frag_b[kAtomN / 2][4];
-
-#pragma unroll
-      for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-        const int c_row = warp_m * 32 + atom_m * 16 + (comp % 2) * 8 + (lane % 8);
-        const int c_col = k0 + (comp / 2) * 8;
-        ldmatrix_x4(frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2], frag_a[atom_m][3],
-                    sC_cur + swizzle_64_offset(c_row, c_col));
-      }
-
-#pragma unroll
-      for (int nb = 0; nb < kAtomN / 2; ++nb) {
-        const int b_row = warp_n * 32 + nb * 16 + (comp / 2) * 8 + (lane % 8);
-        const int b_col = k0 + (comp % 2) * 8;
-        ldmatrix_x4(frag_b[nb][0], frag_b[nb][1], frag_b[nb][2], frag_b[nb][3],
-                    sB_cur + swizzle_64_offset(b_row, b_col));
-      }
-
-#pragma unroll
-      for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-#pragma unroll
-        for (int nb = 0; nb < kAtomN / 2; ++nb) {
-          mma_m16n8k16_bf16(acc[atom_m][nb * 2][0], acc[atom_m][nb * 2][1], acc[atom_m][nb * 2][2],
-                            acc[atom_m][nb * 2][3], frag_a[atom_m][0], frag_a[atom_m][1],
-                            frag_a[atom_m][2], frag_a[atom_m][3], frag_b[nb][0], frag_b[nb][1]);
-          mma_m16n8k16_bf16(acc[atom_m][nb * 2 + 1][0], acc[atom_m][nb * 2 + 1][1],
-                            acc[atom_m][nb * 2 + 1][2], acc[atom_m][nb * 2 + 1][3],
-                            frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2],
-                            frag_a[atom_m][3], frag_b[nb][2], frag_b[nb][3]);
-        }
-      }
-    }
-
-    if (k_tile + 2 < num_k_tiles) {
-      __syncthreads();
-    }
-  }
-
-  float* out_base =
-      CB + ((static_cast<int64_t>(b) * nchunks + ch) * ngroups + g) * kChunkSize * kChunkSize;
-
-#pragma unroll
-  for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-    const int r0 = ch_row_base + warp_m * 32 + atom_m * 16 + (lane >> 2);
-    const int r1 = r0 + 8;
-#pragma unroll
-    for (int atom_n = 0; atom_n < kAtomN; ++atom_n) {
-      const int c0 = ch_col_base + warp_n * 32 + atom_n * 8 + (lane & 3) * 2;
-      float v0 = acc[atom_m][atom_n][0];
-      float v1 = acc[atom_m][atom_n][1];
-      float v2 = acc[atom_m][atom_n][2];
-      float v3 = acc[atom_m][atom_n][3];
-      if (ch_tile_id != 1) {
-        if (r0 < c0) v0 = 0.0f;
-        if (r0 < c0 + 1) v1 = 0.0f;
-        if (r1 < c0) v2 = 0.0f;
-        if (r1 < c0 + 1) v3 = 0.0f;
-      }
-      *reinterpret_cast<float2*>(&out_base[r0 * kChunkSize + c0]) = make_float2(v0, v1);
-      *reinterpret_cast<float2*>(&out_base[r1 * kChunkSize + c0]) = make_float2(v2, v3);
-    }
+  for (int r_blk = 0; r_blk < 64; r_blk += 8) {
+    const int r = r_blk + r_in;
+    *reinterpret_cast<float4*>(out_base + (m_blk * 64 + r) * kChunkSize + n_blk * 64 + c4) =
+        *reinterpret_cast<const float4*>(sOut + r * 64 + (c4 ^ ((r & 3) << 2)));
   }
 }
 
@@ -1141,128 +1054,30 @@ inline cudaError_t launch_bmm_cb(const __nv_bfloat16* B,  // [batch, seq_len, ng
                                  int batch, int seq_len, int nchunks, int ngroups, int nDim,
                                  float* CB,  // [batch, nchunks, ngroups, 128, 128]
                                  cudaStream_t stream) {
-  const bool use_tc = (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
-                      (reinterpret_cast<uintptr_t>(C) % 16 == 0) &&
-                      (reinterpret_cast<uintptr_t>(CB) % 8 == 0);
-  if (!use_tc) {
-    dim3 grid(nchunks, ngroups, batch);
-    dim3 block(256);
-
-    const int smem_bytes = 2 * kChunkSize * nDim * static_cast<int>(sizeof(__nv_bfloat16));
-    cudaError_t attr_err = ensure_dynamic_smem<bmm_cb_kernel>(smem_bytes);
-    if (attr_err != cudaSuccess) return attr_err;
-
-    bmm_cb_kernel<<<grid, block, smem_bytes, stream>>>(B, C, seq_len, nDim, CB);
-  } else {
-    dim3 grid(nchunks * 3, ngroups, batch);
-    dim3 block(128);
-
-    bmm_cb_tc_kernel<<<grid, block, 0, stream>>>(B, C, seq_len, nDim, CB);
+  const bool valid = (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
+                     (reinterpret_cast<uintptr_t>(C) % 16 == 0) &&
+                     (reinterpret_cast<uintptr_t>(CB) % 16 == 0);
+  if (!valid) {
+    return cudaErrorInvalidValue;
   }
+  CUtensorMap tmap_C, tmap_B;
+  if (make_tmap_4d_bf16(&tmap_C, const_cast<__nv_bfloat16*>(C), nDim, ngroups, seq_len, batch, 64,
+                        64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) != CUDA_SUCCESS ||
+      make_tmap_4d_bf16(&tmap_B, const_cast<__nv_bfloat16*>(B), nDim, ngroups, seq_len, batch, 64,
+                        64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+  constexpr int kSmemBytes = 32832;
+  dim3 grid(nchunks * 3, ngroups, batch);
+  dim3 block(128);
+  bmm_cb_wgmma_kernel<<<grid, block, kSmemBytes, stream>>>(tmap_C, tmap_B, nchunks, ngroups, nDim,
+                                                           CB);
   return cudaGetLastError();
 }
 
 // ---------------------------------------------------------------------------
 // Stage 3b (K3b): chunk_scan + epilogue
 // ---------------------------------------------------------------------------
-
-__global__ void chunk_scan_kernel(
-    const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
-    const __nv_bfloat16* __restrict__ C,  // [batch, seq_len, ngroups, nDim]
-    const float* __restrict__ CB,         // [batch, nchunks, ngroups, 128, 128]
-    const float* __restrict__ dt_proc,    // [batch, nheads, nchunks, 128]
-    const float* __restrict__ dA_cs,      // [batch, nheads, nchunks, 128]
-    const float* __restrict__ S_in,       // [batch, nchunks, nheads, dDim, nDim]
-    const __nv_bfloat16* __restrict__ D,  // [nheads] or [nheads, dDim] or nullptr
-    bool d_has_dDim,
-    const __nv_bfloat16* __restrict__ z,  // [batch, seq_len, nheads, dDim] or nullptr
-    int seq_len, int ngroups, int dDim, int nDim,
-    __nv_bfloat16* __restrict__ out  // [batch, seq_len, nheads, dDim]
-) {
-  __shared__ float sdt[kChunkSize];
-  __shared__ float sdA[kChunkSize];
-
-  extern __shared__ __nv_bfloat16 smem[];
-  __nv_bfloat16* sx = smem;                      // [kChunkSize, dDim]
-  __nv_bfloat16* sC = smem + kChunkSize * dDim;  // [kChunkSize, nDim]
-
-  const int nheads = gridDim.y, nchunks = gridDim.x;
-  const int b = blockIdx.z, h = blockIdx.y, ch = blockIdx.x;
-  const int g = h / (nheads / ngroups);
-  const int tid = threadIdx.x;
-
-  {
-    const int local_t_idx = tid % kChunkSize;
-    const int64_t t_idx =
-        ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize + local_t_idx;
-    if (tid < kChunkSize) {
-      sdt[local_t_idx] = dt_proc[t_idx];
-    } else {
-      sdA[local_t_idx] = dA_cs[t_idx];
-    }
-  }
-
-  const __nv_bfloat16* x_base = x + static_cast<int64_t>(b) * seq_len * nheads * dDim;
-  const __nv_bfloat16* C_base = C + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-
-  for (int i = tid; i < kChunkSize * dDim; i += blockDim.x) {
-    const int local_t = i / dDim;
-    const int d = i % dDim;
-    const int t = ch * kChunkSize + local_t;
-
-    sx[i] = (t < seq_len) ? x_base[(static_cast<int64_t>(t) * nheads + h) * dDim + d]
-                          : __float2bfloat16(0.0f);
-  }
-
-  for (int i = tid; i < kChunkSize * nDim; i += blockDim.x) {
-    const int local_t = i / nDim;
-    const int n = i % nDim;
-    const int t = ch * kChunkSize + local_t;
-
-    sC[i] = (t < seq_len) ? C_base[(static_cast<int64_t>(t) * ngroups + g) * nDim + n]
-                          : __float2bfloat16(0.0f);
-  }
-
-  __syncthreads();
-
-  const float* S_in_base =
-      S_in + ((static_cast<int64_t>(b) * nchunks + ch) * nheads + h) * dDim * nDim;
-  const float* CB_base =
-      CB + ((static_cast<int64_t>(b) * nchunks + ch) * ngroups + g) * kChunkSize * kChunkSize;
-
-  for (int i = tid; i < kChunkSize * dDim; i += blockDim.x) {
-    const int row = i / dDim;
-    const int col = i % dDim;
-    const int t = ch * kChunkSize + row;
-
-    if (t >= seq_len) continue;
-
-    float y_inter = 0.0f;
-    for (int n = 0; n < nDim; ++n) {
-      y_inter += __bfloat162float(sC[row * nDim + n]) * S_in_base[col * nDim + n];
-    }
-    y_inter *= expf(fminf(sdA[row], 0.0f));
-
-    float y_intra = 0.0f;
-    for (int k = 0; k <= row; ++k) {
-      y_intra += expf(fminf(sdA[row] - sdA[k], 0.0f)) * sdt[k] * CB_base[row * kChunkSize + k] *
-                 __bfloat162float(sx[k * dDim + col]);
-    }
-
-    const int64_t out_idx = ((static_cast<int64_t>(b) * seq_len + t) * nheads + h) * dDim + col;
-
-    float y = y_inter + y_intra;
-    if (D != nullptr) {
-      const float d_val = __bfloat162float(d_has_dDim ? D[h * dDim + col] : D[h]);
-      y += d_val * __bfloat162float(sx[row * dDim + col]);
-    }
-    if (z != nullptr) {
-      const float z_val = __bfloat162float(z[out_idx]);
-      y *= z_val / (1.0f + expf(-z_val));
-    }
-    out[out_idx] = __float2bfloat16(y);
-  }
-}
 
 __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
     const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
@@ -1574,86 +1389,80 @@ inline cudaError_t launch_chunk_scan(
     int batch, int seq_len, int nchunks, int nheads, int ngroups, int dDim, int nDim,
     __nv_bfloat16* out,  // [batch, seq_len, nheads, dDim]
     cudaStream_t stream) {
-  const bool use_tc =
+  const bool valid =
       (dDim % 8 == 0) && (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
       (reinterpret_cast<uintptr_t>(C) % 16 == 0) && (reinterpret_cast<uintptr_t>(S_in) % 16 == 0) &&
       (reinterpret_cast<uintptr_t>(CB) % 8 == 0) && (reinterpret_cast<uintptr_t>(out) % 4 == 0) &&
       (z == nullptr || reinterpret_cast<uintptr_t>(z) % 4 == 0);
-
-  if (!use_tc) {
-    dim3 grid(nchunks, nheads, batch);
-    dim3 block(256);
-
-    const int smem_bytes = kChunkSize * (dDim + nDim) * static_cast<int>(sizeof(__nv_bfloat16));
-    const int static_smem_bytes = 2 * kChunkSize * static_cast<int>(sizeof(float));
-    cudaError_t attr_err = ensure_dynamic_smem<chunk_scan_kernel>(smem_bytes, static_smem_bytes);
-    if (attr_err != cudaSuccess) return attr_err;
-
-    chunk_scan_kernel<<<grid, block, smem_bytes, stream>>>(
-        x, C, CB, dt_proc, dA_cs, S_in, D, d_has_dDim, z, seq_len, ngroups, dDim, nDim, out);
-  } else {
-    const int ndTiles = (dDim + 63) / 64;
-
-    dim3 grid(nchunks, nheads * ndTiles, batch);
-    dim3 block(128);
-
-    chunk_scan_tc_kernel<<<grid, block, 0, stream>>>(x, C, CB, dt_proc, dA_cs, S_in, D, d_has_dDim,
-                                                     z, seq_len, ngroups, dDim, ndTiles, nDim, out);
+  if (!valid) {
+    return cudaErrorInvalidValue;
   }
+
+  const int ndTiles = (dDim + 63) / 64;
+  dim3 grid(nchunks, nheads * ndTiles, batch);
+  dim3 block(128);
+
+  chunk_scan_tc_kernel<<<grid, block, 0, stream>>>(x, C, CB, dt_proc, dA_cs, S_in, D, d_has_dDim, z,
+                                                   seq_len, ngroups, dDim, ndTiles, nDim, out);
   return cudaGetLastError();
 }
 
 // ---------------------------------------------------------------------------
-// Stage 3b (K3b_sc): super_chunk_scan (S_smem V3)
+// Stage 3b (K3b_sc): super_chunk_scan (S_smem V4 — Hopper TMA + Shifted Pivot)
 // ---------------------------------------------------------------------------
 // 1-warpgroup (128 threads) per (super-chunk, head, d_tile, batch).
 // Keeps the exact FP32 running state sS_fp32[64, 128] pinned in SMEM (XOR-swizzled
 // to eliminate 8-way float2 bank conflicts) across all chunks in the super-chunk:
-//   Prologue: cp.async S_sc[b, sc, h] -> sS_fp32 (32 KB) + C[ch_start, n=0] -> sCx (16 KB),
-//             overlapped with ch_start scalar loads + expf.
+//   Prologue: when sc == 0 && !has_init_state, fast-zero sS_fp32 and skip Phase 1 on ch == 0;
+//             otherwise 1-thread TMA C[ch_start, n=0] -> sCx (16 KB, SWIZZLE_128B) +
+//             cp.async S_sc[b, sc, h] -> sS_fp32 (32 KB), overlapped with ch_start scalars.
 //   Per chunk ch in [ch_start, ch_end):
-//     Phase 1: Y_inter = exp(dA) * (C @ sS_fp32^T)   (WGMMA SS m64n64k16, split-BF16 S from SMEM)
-//     Phase 2: Y_intra = M @ X                       (2-stage swizzled sCB[2], upper-tri skip,
-//                                                     factored exp(dA_r)*exp(-dA_c) when dA>=-40,
-//                                                     double-buffered fragA[2] RS WGMMA overlap)
-//     Phase 3: Coalesced 128-bit Epilogue            (staged through XOR-swizzled sBuf1 / sY_fp32
-//                                                     for coalesced LDG.128(z)/STG.128(out),
-//                                                     overlapped with B[0..31] cp.async prefetch)
-//     Phase 4: Inline S update directly in sS_fp32   (2-stage sB[2][32,128], WGMMA SS m64n128k16,
-//                                                     prefetches C[ch+1, n=0] + scalars on step=3,
-//                                                     skipped on last chunk; 0 L1/L2 state traffic)
+//     Phase 1: Y_inter = exp2_neg(dA) * (C @ sS_fp32^T) (1-thread TMA C, WGMMA SS m64n64k16,
+//                                                        split-BF16 S directly from SMEM; skipped
+//                                                        on ch == 0 when !has_init_state)
+//     P1->2:   Split-X TMA X[0..63] (8 KB, waited before Strip 0 WGMMA) + X[64..127] (8 KB,
+//              waited before Strip 4 WGMMA) + CB[0] (8 KB) overlapped with decay scaling.
+//     Phase 2: Y_intra = M @ X                          (2-stage TMA sCB[2], 64-bit LDS
+//                                                        s_inv_exp_dt, -55 half-range + one-shot
+//                                                        -110 chunk pivot, strip-to-strip
+//                                                        wgmma_wait_group<1>() RS WGMMA overlap)
+//     Phase 3: Epilogue (+ D * X, * SiLU(z))         (kHasZ=false: stage acc0 -> sBuf1, acc1 ->
+//                                                     sBuf0[1] + 1-thread TMA Store out, overlapped
+//                                                     with Phase 4; kHasZ=true: FP32 sY_fp32 +
+//                                                     coalesced LDG.128(z) / STG.128(out))
+//     Phase 4: Inline S update directly in sS_fp32   (2-stage TMA sB[2][32,128], WGMMA SS
+//                                                     m64n128k16, prefetches C[ch+1, n=0] on
+//                                                     step=3, skipped on last chunk)
 //
-// Dynamic SMEM: 76,288 B (74.5 KB) -> 3 CTAs/SM (228.9 KB <= 232.4 KB Hopper max SMEM), 0 B spills.
-__device__ __forceinline__ int swizzle_s_fp32(int row, int col) {
-  return row * 128 + (col ^ ((row & 7) << 2));
-}
-
+// Dynamic SMEM: 76,416 B (74.6 KB) -> 3 CTAs/SM (229.2 KB <= 232.4 KB Hopper max SMEM), 0 B spills.
 __device__ __forceinline__ int swizzle_y_fp32(int row, int col) {
   return row * 64 + (col ^ ((row & 3) << 3));
 }
 
 template <bool kHasZ>
 __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
-    const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
-    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const __nv_bfloat16* __restrict__ C,  // [batch, seq_len, ngroups, nDim]
-    const float* __restrict__ CB,         // [batch, nchunks, ngroups, 128, 128]
-    const float* __restrict__ dt_proc,    // [batch, nheads, nchunks, 128]
-    const float* __restrict__ dA_cs,      // [batch, nheads, nchunks, 128]
-    const float* __restrict__ S_sc,       // [batch, num_sc, nheads, dDim, nDim] (read-only)
-    const __nv_bfloat16* __restrict__ D,  // [nheads] or [nheads, dDim] or nullptr
+    const __grid_constant__ CUtensorMap tmap_x,    // [batch, seq_len, nheads, dDim] box 64x64
+    const __grid_constant__ CUtensorMap tmap_B,    // [batch, seq_len, ngroups, nDim] box 32x64
+    const __grid_constant__ CUtensorMap tmap_C,    // [batch, seq_len, ngroups, nDim] box 128x64
+    const __grid_constant__ CUtensorMap tmap_CB,   // [batch*nchunks*ngroups, 128, 128] box 64x32
+    const __grid_constant__ CUtensorMap tmap_out,  // [batch, seq_len, nheads, dDim] box 64x64
+    const float* __restrict__ dt_proc,             // [batch, nheads, nchunks, 128]
+    const float* __restrict__ dA_cs,               // [batch, nheads, nchunks, 128]
+    const float* __restrict__ S_sc,                // [batch, num_sc, nheads, dDim, nDim]
+    const __nv_bfloat16* __restrict__ D,           // [nheads] or [nheads, dDim] or nullptr
     bool d_has_dDim,
     const __nv_bfloat16* __restrict__ z,  // [batch, seq_len, nheads, dDim] or nullptr
-    int seq_len, int nchunks, int ngroups, int dDim, int ndTiles, int nDim,
-    __nv_bfloat16* __restrict__ out  // [batch, seq_len, nheads, dDim]
+    int seq_len, int nchunks, int ngroups, int dDim, int ndTiles, int nDim, bool has_init_state,
+    __nv_bfloat16* __restrict__ out  // [batch, seq_len, nheads, dDim] (used when kHasZ)
 ) {
   // Zero static SMEM so `smem_raw` starts at address 0x0 (1024B-aligned for SWIZZLE_128B WGMMA).
-  // Layout (76,288 B = 74.5 KB; 3 CTAs/SM = 228,864 B <= 232,448 B Hopper max dynamic SMEM):
+  // Layout (76,416 B = 74.625 KB; 3 CTAs/SM = 229,248 B <= 232,448 B Hopper max dynamic SMEM):
   //   [ 0 KB, 16 KB): sCx     [128 * 64] bf16  (P1: C; P2/P3/P4: X, SWIZZLE_128B)
-  //   [16 KB, 32 KB): sBuf0   [16 KB]          (P1: sS_hi/sS_lo; P2: sCB[2]; P4: sB[2][32*128])
-  //   [32 KB, 40 KB): sBuf1   [ 8 KB]          (P3: coalesced epi staging; P4: sx_hi + sx_lo)
+  //   [16 KB, 32 KB): sBuf0   [16 KB]          (P1: sS_hi/lo; P2: sCB[2]; P3/P4: sB[2] + acc1)
+  //   [32 KB, 40 KB): sBuf1   [ 8 KB]          (P3: acc0 store; P4: sx_hi + sx_lo)
   //   [40 KB, 72 KB): sS_fp32 [64 * 128] fp32  (XOR-swizzled running FP32 state across chunks)
   //   [72 KB, 74.5K): sdt[128], sdA[128], sw[128], s_exp_dA[128], s_inv_exp_dt[128]
+  //   [74.5K, +56 B): 7 mbarriers (bar_c, bar_x0, bar_x1, bar_cb0, bar_cb1, bar_b0, bar_b1)
   extern __shared__ char smem_raw[];
   __nv_bfloat16* sCx = reinterpret_cast<__nv_bfloat16*>(smem_raw + 0);
   __nv_bfloat16* sBuf0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16384);
@@ -1664,12 +1473,22 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
   float* sw = sdA + kChunkSize;
   float* s_exp_dA = sw + kChunkSize;
   float* s_inv_exp_dt = s_exp_dA + kChunkSize;
+  uint64_t* mbar_base = reinterpret_cast<uint64_t*>(smem_raw + 76288);
+  uint64_t* bar_c = mbar_base + 0;
+  uint64_t* bar_x0 = mbar_base + 1;
+  uint64_t* bar_x1 = mbar_base + 2;
+  uint64_t* bar_cb0 = mbar_base + 3;
+  uint64_t* bar_cb1 = mbar_base + 4;
+  uint64_t* bar_b0 = mbar_base + 5;
+  uint64_t* bar_b1 = mbar_base + 6;
 
-  const int num_sc = gridDim.x;
-  const int nheads = gridDim.y / ndTiles;
-  const int sc = blockIdx.x;
-  const int h = blockIdx.y / ndTiles;
-  const int d_tile = blockIdx.y % ndTiles;
+  // Head-inner grid (blockIdx.x = h * ndTiles + d_tile, blockIdx.y = sc) keeps all heads on the
+  // same super-chunk active concurrently for maximal C/B/CB L2 cache reuse.
+  const int nheads = gridDim.x / ndTiles;
+  const int num_sc = gridDim.y;
+  const int h = blockIdx.x / ndTiles;
+  const int d_tile = blockIdx.x % ndTiles;
+  const int sc = blockIdx.y;
   const int b = blockIdx.z;
   const int d_base = d_tile * 64;
   const int g = h / (nheads / ngroups);
@@ -1683,22 +1502,72 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
   super_chunk_range(sc, nchunks, num_sc, ch_start, ch_end);
   if (ch_start >= ch_end) return;
 
-  const float d_scalar = (D != nullptr && !d_has_dDim) ? __bfloat162float(D[h]) : 0.0f;
-  const __nv_bfloat16* C_base = C + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-
-  auto issue_c_tile = [&](int ch_c, int n_base) {
-    const int row_in_c = tid >> 3;    // 0..15
-    const int col_c = (tid & 7) * 8;  // 0..56
-    const int k_c = n_base + col_c;
+  if (tid == 0) {
 #pragma unroll
-    for (int r0 = 0; r0 < kChunkSize; r0 += 16) {
-      const int row = r0 + row_in_c;
-      const int swiz = swizzle_64_offset(row, col_c);
-      const int t_c = ch_c * kChunkSize + row;
-      const bool valid_c = (t_c < seq_len) && (k_c < nDim);
-      const __nv_bfloat16* g_c =
-          valid_c ? C_base + (static_cast<int64_t>(t_c) * ngroups + g) * nDim + k_c : C_base;
-      cp_async_cg_16B(sCx + swiz, g_c, valid_c ? 16 : 0);
+    for (int i = 0; i < 7; ++i) mbarrier_init(mbar_base + i, 1);
+    fence_mbarrier_init();
+  }
+  __syncthreads();
+
+  // Scalar phase tracking keeps local stack frame at 0 bytes.
+  uint32_t ph_c = 0, ph_x0 = 0, ph_x1 = 0;
+  uint32_t ph_cb0 = 0, ph_cb1 = 0;
+  uint32_t ph_b0 = 0, ph_b1 = 0;
+
+  const float d_scalar = (D != nullptr && !d_has_dDim) ? __bfloat162float(D[h]) : 0.0f;
+
+  auto issue_c_tma = [&](int ch_c, int n_base) {
+    if (tid == 0) {
+      mbarrier_arrive_expect_tx(bar_c, 16384);
+      tma_load_4d(sCx, &tmap_C, bar_c, n_base, g, ch_c * kChunkSize, b);
+    }
+  };
+
+  auto issue_x_tma = [&](int ch_x) {
+    if (tid == 0) {
+      // Split X into rows [0..63] (8 KB, needed at Strip 0) and [64..127] (8 KB, not needed
+      // until Strip 4) so Strip 0 only waits on 8 KB.
+      mbarrier_arrive_expect_tx(bar_x0, 8192);
+      tma_load_4d(sCx, &tmap_x, bar_x0, d_base, h, ch_x * kChunkSize, b);
+      mbarrier_arrive_expect_tx(bar_x1, 8192);
+      tma_load_4d(sCx + 64 * 64, &tmap_x, bar_x1, d_base, h, ch_x * kChunkSize + 64, b);
+    }
+  };
+
+  auto issue_cb_tma = [&](int stage, int ch_cb, int m_blk_s, int k_strip_s) {
+    if (tid == 0) {
+      float* dst = reinterpret_cast<float*>(sBuf0) + stage * (64 * 32);
+      uint64_t* bar = (stage == 0) ? bar_cb0 : bar_cb1;
+      mbarrier_arrive_expect_tx(bar, 8192);
+      tma_load_3d(dst, &tmap_CB, bar, k_strip_s * 32, m_blk_s * 64,
+                  (b * nchunks + ch_cb) * ngroups + g);
+    }
+  };
+
+  auto wait_cb_stage = [&](int stage) {
+    if (stage == 0) {
+      mbarrier_wait(bar_cb0, ph_cb0);
+    } else {
+      mbarrier_wait(bar_cb1, ph_cb1);
+    }
+  };
+
+  auto issue_b32_tma = [&](int stage, int ch_b, int k_base_s) {
+    if (tid == 0) {
+      __nv_bfloat16* sB0 = sBuf0 + stage * (2 * 32 * 64);
+      __nv_bfloat16* sB1 = sB0 + 32 * 64;
+      uint64_t* bar = (stage == 0) ? bar_b0 : bar_b1;
+      mbarrier_arrive_expect_tx(bar, 8192);
+      tma_load_4d(sB0, &tmap_B, bar, 0, g, ch_b * kChunkSize + k_base_s, b);
+      tma_load_4d(sB1, &tmap_B, bar, 64, g, ch_b * kChunkSize + k_base_s, b);
+    }
+  };
+
+  auto wait_b_stage = [&](int stage) {
+    if (stage == 0) {
+      mbarrier_wait(bar_b0, ph_b0);
+    } else {
+      mbarrier_wait(bar_b1, ph_b1);
     }
   };
 
@@ -1710,15 +1579,25 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
     const float dA_clamped = fminf(dA_v, 0.0f);
     sdt[tid] = dt_v;
     sdA[tid] = dA_v;
-    s_exp_dA[tid] = expf(dA_clamped);
-    s_inv_exp_dt[tid] = (dA_clamped >= -40.0f) ? (expf(-dA_clamped) * dt_v) : 0.0f;
+    s_exp_dA[tid] = exp2f(dA_clamped * kLog2E);
+    // -55.0f half-range: exp(+55) = 7.69e23 -> overflow-free even with extreme dt = 2^30.
+    s_inv_exp_dt[tid] = (dA_clamped >= -55.0f) ? (exp2f(-dA_clamped * kLog2E) * dt_v) : 0.0f;
   };
 
-  // Prologue: async-load S_sc[b, sc, h] -> sS_fp32 (32 KB) and C[ch_start, n=0] -> sCx (16 KB),
-  // overlapped with ch_start scalar loads + expf. Wait only for S_sc so C stays in flight
-  // during Phase 1's sS_fp32 -> sS_hi/sS_lo split.
-  bool c0_prefetched = true;
-  {
+  // Prologue: when sc == 0 and no initial_states are provided, sS_fp32 is identically zero so we
+  // zero it in SMEM and skip Phase 1 on ch == 0. Otherwise TMA C[ch_start, n=0] + cp.async S_sc.
+  bool c0_prefetched = false;
+  if (sc == 0 && !has_init_state) {
+    float4* sS_f4 = reinterpret_cast<float4*>(sS_fp32);
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int i = tid; i < 2048; i += 128) sS_f4[i] = z4;
+    load_scalars(ch_start);
+    __syncthreads();
+  } else {
+    issue_c_tma(ch_start, 0);
+    c0_prefetched = true;
+
     const float* S_in_base =
         S_sc + ((static_cast<int64_t>(b) * num_sc + sc) * nheads + h) * dDim * nDim;
     const int row_in = tid >> 5;      // 0..3
@@ -1732,19 +1611,18 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                       valid ? (S_in_base + static_cast<int64_t>(d_off) * nDim + col4) : S_in_base,
                       valid ? 16 : 0);
     }
-    cp_async_commit();  // Group A: S_sc
-
-    issue_c_tile(ch_start, 0);
-    cp_async_commit();  // Group B: C[ch_start, n=0]
+    cp_async_commit();
 
     load_scalars(ch_start);
 
-    cp_async_wait_group<1>();
-    fence_proxy_async_shared_cta();
+    cp_async_wait_group<0>();
     __syncthreads();
   }
 
   for (int ch = ch_start; ch < ch_end; ++ch) {
+    // Capture true chunk decay before Phase 2's optional in-place chunk pivot overwrites s_exp_dA.
+    const float chunk_decay = s_exp_dA[kChunkSize - 1];
+
     // Phases 1-3 share acc0[32] (rows 0..63) and acc1[32] (rows 64..127); scoped here so
     // their register lifetime ends before Phase 4's s_acc[64] (0 B local spills).
     {
@@ -1758,20 +1636,20 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
 
       // -----------------------------------------------------------------------
       // Phase 1: Inter-chunk Y_inter = exp(dA) * (C @ sS_fp32^T)
+      // Skipped on ch == 0 when no initial_states are provided.
       // -----------------------------------------------------------------------
-      {
+      if (ch > 0 || has_init_state) {
         __nv_bfloat16* sS_hi = sBuf0;
         __nv_bfloat16* sS_lo = sBuf0 + 64 * 64;
 
 #pragma unroll 1
         for (int n_base = 0; n_base < nDim; n_base += 64) {
           if (!(n_base == 0 && c0_prefetched)) {
-            issue_c_tile(ch, n_base);
-            cp_async_commit();
+            issue_c_tma(ch, n_base);
           }
           if (n_base == 0) c0_prefetched = false;
 
-          // Split sS_fp32 directly from SMEM into BF16 hi/lo while C is in flight.
+          // Split sS_fp32 directly from SMEM into BF16 hi/lo while TMA C is in flight.
           const int row_in_s = tid >> 4;     // 0..7
           const int col_s = (tid & 15) * 4;  // 0..60
 #pragma unroll
@@ -1796,7 +1674,7 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                 *reinterpret_cast<const uint32_t*>(&lo0), *reinterpret_cast<const uint32_t*>(&lo1));
           }
 
-          cp_async_wait_group<0>();
+          mbarrier_wait(bar_c, ph_c);
           fence_proxy_async_shared_cta();
           __syncthreads();
 
@@ -1826,45 +1704,11 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         }
       }
 
-      // Overlap cp.async of X[ch] -> sCx and first CB strip -> sCB[0] with Phase 1 decay scaling.
-      const float* CB_base =
-          CB + ((static_cast<int64_t>(b) * nchunks + ch) * ngroups + g) * kChunkSize * kChunkSize;
-      float* sCB_base = reinterpret_cast<float*>(sBuf0);
+      // Overlap TMA of X[ch] (split 8 KB top + 8 KB bottom) and CB[0] with Phase 1 decay scaling.
+      issue_x_tma(ch);
+      issue_cb_tma(0, ch, 0, 0);
 
-      auto issue_cb_strip = [&](int stage, int m_blk_s, int k_strip_s) {
-        float* dst = sCB_base + stage * (64 * 32);
-        const int r_in = tid >> 3;
-        const int c4 = (tid & 7) * 4;
-        const int g_col = k_strip_s * 32 + c4;
-#pragma unroll
-        for (int r0 = 0; r0 < 64; r0 += 16) {
-          const int row = r0 + r_in;
-          const int swiz_c = ((c4 >> 2) ^ (row & 7)) << 2;
-          cp_async_cg_16B(dst + row * 32 + swiz_c,
-                          CB_base + (m_blk_s * 64 + row) * kChunkSize + g_col, 16);
-        }
-      };
-
-      {
-        const __nv_bfloat16* x_base = x + static_cast<int64_t>(b) * seq_len * nheads * dDim;
-        const int row_in_x = tid >> 3;    // 0..15
-        const int col_x = (tid & 7) * 8;  // 0..56
-#pragma unroll
-        for (int r0 = 0; r0 < kChunkSize; r0 += 16) {
-          const int row = r0 + row_in_x;
-          const int swiz = swizzle_64_offset(row, col_x);
-          const int t = ch * kChunkSize + row;
-          const bool valid_x = (t < seq_len) && (d_base + col_x < dDim);
-          const __nv_bfloat16* g_x =
-              valid_x ? x_base + (static_cast<int64_t>(t) * nheads + h) * dDim + d_base + col_x
-                      : x_base;
-          cp_async_cg_16B(sCx + swiz, g_x, valid_x ? 16 : 0);
-        }
-      }
-      issue_cb_strip(0, 0, 0);
-      cp_async_commit();
-
-      {
+      if (ch > 0 || has_init_state) {
         const float w00 = s_exp_dA[row_band[0] + (lane >> 2)];
         const float w01 = s_exp_dA[row_band[0] + (lane >> 2) + 8];
         const float w10 = s_exp_dA[row_band[1] + (lane >> 2)];
@@ -1884,39 +1728,60 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
 
       // -----------------------------------------------------------------------
       // Phase 2: Intra-chunk Y_intra = M @ X
-      //   - 2-stage swizzled sCB[2] overlaps next CB strip cp.async with WGMMA
+      //   - 2-stage TMA swizzled sCB[2] overlaps next CB strip with WGMMA
       //   - Upper-triangular warps (k0 > r_base) skip CB reads + split-BF16 ALU
-      //   - Factored exp(dA_r)*(exp(-dA_c)*dt_c) when dA_end >= -40 (exact fallback otherwise)
+      //   - Factored exp(dA_r)*(exp(-dA_c)*dt_c) via 64-bit LDS for dA_end >= -55,
+      //     extended to -110 <= dA_end < -55 via one-shot in-place shifted pivot
+      //     (exact IEEE expf fallback when dA_end < -110)
       //   - Double-buffered fragA[2] overlaps sub=1 M prep with sub=0 RS WGMMA
       // -----------------------------------------------------------------------
       {
+        float* sCB_base = reinterpret_cast<float*>(sBuf0);
         const int r0_in = warp * 16 + (lane >> 2);
         const int r1_in = r0_in + 8;
-        const bool use_factored = (sdA[kChunkSize - 1] >= -40.0f);
+        const float dA_end_val = sdA[kChunkSize - 1];
+        bool chunk_factored = (dA_end_val >= -55.0f);
+
+        if (!chunk_factored && dA_end_val >= -110.0f && dA_end_val <= sdA[0]) {
+          // One-shot in-place shifted pivot reuses s_exp_dA / s_inv_exp_dt (s_exp_dA was already
+          // consumed by Phase 1 decay scaling above; chunk_decay was saved before Phase 1).
+          const float piv = 0.5f * dA_end_val;
+          const float dA_t = fminf(sdA[tid], 0.0f);
+          const float e_row = exp2f((dA_t - piv) * kLog2E);
+          const float e_col = exp2f((piv - dA_t) * kLog2E) * sdt[tid];
+          __syncthreads();
+          s_exp_dA[tid] = e_row;
+          s_inv_exp_dt[tid] = e_col;
+          __syncthreads();
+          chunk_factored = true;
+        }
+
+        uint32_t hi0[4], lo0[4], hi1[4], lo1[4];
 
         auto run_cb_strip = [&](float(&acc)[32], int m_blk, int k_strip, int cur_stage,
-                                bool has_next, int next_m_blk, int next_k_strip) {
+                                bool is_first_phase2, bool is_first_acc, bool wait_x0, bool wait_x1,
+                                bool has_next, int next_m_blk, int next_k_strip, bool prefetch_b0) {
+          if (!is_first_phase2) __syncthreads();
           if (has_next) {
-            issue_cb_strip(cur_stage ^ 1, next_m_blk, next_k_strip);
-            cp_async_commit();
-            cp_async_wait_group<1>();
-          } else {
-            cp_async_wait_group<0>();
+            issue_cb_tma(cur_stage ^ 1, ch, next_m_blk, next_k_strip);
+          } else if (prefetch_b0) {
+            // sCB[0] ([16KB..24KB)) was retired by this __syncthreads(): prefetch Phase 4's
+            // B[ch, 0..31] right now so it overlaps with Strip 5 AND Phase 3 Epilogue!
+            issue_b32_tma(0, ch, 0);
           }
-          fence_proxy_async_shared_cta();
-          __syncthreads();
+          wait_cb_stage(cur_stage);
 
           const float* sCB_cur = sCB_base + cur_stage * (64 * 32);
+          const int r_base = m_blk * 64 + warp * 16;
           const int row0 = m_blk * 64 + r0_in;
           const int row1 = m_blk * 64 + r1_in;
           const float dA_r0 = sdA[row0];
           const float dA_r1 = sdA[row1];
-          const float er0 = use_factored ? s_exp_dA[row0] : 0.0f;
-          const float er1 = use_factored ? s_exp_dA[row1] : 0.0f;
+          const float er0 = chunk_factored ? s_exp_dA[row0] : 0.0f;
+          const float er1 = chunk_factored ? s_exp_dA[row1] : 0.0f;
 
           auto build_sub_frags = [&](int sub, uint32_t(&f_hi)[4], uint32_t(&f_lo)[4]) {
             const int k0 = k_strip * 32 + sub * 16;
-            const int r_base = m_blk * 64 + warp * 16;
             if (k0 > r_base) {
               f_hi[0] = f_hi[1] = f_hi[2] = f_hi[3] = 0;
               f_lo[0] = f_lo[1] = f_lo[2] = f_lo[3] = 0;
@@ -1942,25 +1807,25 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
             };
 
             if (k0 < r_base) {
-              if (use_factored) {
-                const float w_c0_0 = s_inv_exp_dt[c0_g], w_c0_1 = s_inv_exp_dt[c0_g + 1];
-                const float w_c1_0 = s_inv_exp_dt[c1_g], w_c1_1 = s_inv_exp_dt[c1_g + 1];
+              if (chunk_factored) {
+                const float2 wc0 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c0_g);
+                const float2 wc1 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c1_g);
                 const float2 cb00 = read_cb_pair(r0_in, c0_l);
                 const float2 cb10 = read_cb_pair(r1_in, c0_l);
                 const float2 cb01 = read_cb_pair(r0_in, c1_l);
                 const float2 cb11 = read_cb_pair(r1_in, c1_l);
-                split_pair(make_float2(cb00.x * er0 * w_c0_0, cb00.y * er0 * w_c0_1), f_hi[0],
+                split_pair(make_float2(cb00.x * er0 * wc0.x, cb00.y * er0 * wc0.y), f_hi[0],
                            f_lo[0]);
-                split_pair(make_float2(cb10.x * er1 * w_c0_0, cb10.y * er1 * w_c0_1), f_hi[1],
+                split_pair(make_float2(cb10.x * er1 * wc0.x, cb10.y * er1 * wc0.y), f_hi[1],
                            f_lo[1]);
-                split_pair(make_float2(cb01.x * er0 * w_c1_0, cb01.y * er0 * w_c1_1), f_hi[2],
+                split_pair(make_float2(cb01.x * er0 * wc1.x, cb01.y * er0 * wc1.y), f_hi[2],
                            f_lo[2]);
-                split_pair(make_float2(cb11.x * er1 * w_c1_0, cb11.y * er1 * w_c1_1), f_hi[3],
+                split_pair(make_float2(cb11.x * er1 * wc1.x, cb11.y * er1 * wc1.y), f_hi[3],
                            f_lo[3]);
               } else {
                 auto make_full = [&](float dA_r, int c_g, float2 cb) -> float2 {
-                  return make_float2(cb.x * expf(fminf(dA_r - sdA[c_g], 0.0f)) * sdt[c_g],
-                                     cb.y * expf(fminf(dA_r - sdA[c_g + 1], 0.0f)) * sdt[c_g + 1]);
+                  return make_float2(cb.x * exp2_neg(dA_r - sdA[c_g]) * sdt[c_g],
+                                     cb.y * exp2_neg(dA_r - sdA[c_g + 1]) * sdt[c_g + 1]);
                 };
                 split_pair(make_full(dA_r0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0], f_lo[0]);
                 split_pair(make_full(dA_r1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1], f_lo[1]);
@@ -1968,38 +1833,52 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                 split_pair(make_full(dA_r1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3], f_lo[3]);
               }
             } else {
-              auto make_diag = [&](int row, float dA_r, float er, int c_g, float2 cb) -> float2 {
-                float m0 = 0.0f, m1 = 0.0f;
-                if (use_factored) {
-                  if (c_g <= row) m0 = cb.x * (er * s_inv_exp_dt[c_g]);
-                  if (c_g + 1 <= row) m1 = cb.y * (er * s_inv_exp_dt[c_g + 1]);
-                } else {
-                  if (c_g <= row) m0 = cb.x * expf(fminf(dA_r - sdA[c_g], 0.0f)) * sdt[c_g];
-                  if (c_g + 1 <= row)
-                    m1 = cb.y * expf(fminf(dA_r - sdA[c_g + 1], 0.0f)) * sdt[c_g + 1];
-                }
-                return make_float2(m0, m1);
-              };
-              split_pair(make_diag(row0, dA_r0, er0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0],
-                         f_lo[0]);
-              split_pair(make_diag(row1, dA_r1, er1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1],
-                         f_lo[1]);
-              split_pair(make_diag(row0, dA_r0, er0, c1_g, read_cb_pair(r0_in, c1_l)), f_hi[2],
-                         f_lo[2]);
-              split_pair(make_diag(row1, dA_r1, er1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3],
-                         f_lo[3]);
+              if (chunk_factored) {
+                const float2 wc0 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c0_g);
+                const float2 wc1 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c1_g);
+                auto make_diag_f = [](int row, float er, int c_g, float2 wc, float2 cb) -> float2 {
+                  return make_float2((c_g <= row) ? (cb.x * (er * wc.x)) : 0.0f,
+                                     (c_g + 1 <= row) ? (cb.y * (er * wc.y)) : 0.0f);
+                };
+                split_pair(make_diag_f(row0, er0, c0_g, wc0, read_cb_pair(r0_in, c0_l)), f_hi[0],
+                           f_lo[0]);
+                split_pair(make_diag_f(row1, er1, c0_g, wc0, read_cb_pair(r1_in, c0_l)), f_hi[1],
+                           f_lo[1]);
+                split_pair(make_diag_f(row0, er0, c1_g, wc1, read_cb_pair(r0_in, c1_l)), f_hi[2],
+                           f_lo[2]);
+                split_pair(make_diag_f(row1, er1, c1_g, wc1, read_cb_pair(r1_in, c1_l)), f_hi[3],
+                           f_lo[3]);
+              } else {
+                auto make_diag_e = [&](int row, float dA_r, int c_g, float2 cb) -> float2 {
+                  float m0 = 0.0f, m1 = 0.0f;
+                  if (c_g <= row) m0 = cb.x * exp2_neg(dA_r - sdA[c_g]) * sdt[c_g];
+                  if (c_g + 1 <= row) m1 = cb.y * exp2_neg(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                  return make_float2(m0, m1);
+                };
+                split_pair(make_diag_e(row0, dA_r0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0],
+                           f_lo[0]);
+                split_pair(make_diag_e(row1, dA_r1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1],
+                           f_lo[1]);
+                split_pair(make_diag_e(row0, dA_r0, c1_g, read_cb_pair(r0_in, c1_l)), f_hi[2],
+                           f_lo[2]);
+                split_pair(make_diag_e(row1, dA_r1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3],
+                           f_lo[3]);
+              }
             }
           };
 
-          uint32_t hi0[4], lo0[4], hi1[4], lo1[4];
           const uint64_t desc_x0 = make_wgmma_desc(sCx + (k_strip * 32) * 64, /*lbo=*/128,
                                                    /*sbo=*/1024, kWgmmaSwizzle128B);
           const uint64_t desc_x1 = make_wgmma_desc(sCx + (k_strip * 32 + 16) * 64, /*lbo=*/128,
                                                    /*sbo=*/1024, kWgmmaSwizzle128B);
 
-          // Issue sub=0 WGMMA, then prepare sub=1 fragments while sub=0 executes on Tensor Core.
+          // Pipeline sub=0 with previous strip's sub=1 WGMMA (hi0/lo0 already retired by
+          // wait_group<1> at previous strip end). Then drain previous strip's sub=1 before
+          // overwriting hi1/lo1.
           build_sub_frags(0, hi0, lo0);
-          wgmma_fence_acc(acc);
+          if (wait_x0) mbarrier_wait(bar_x0, ph_x0);
+          if (wait_x1) mbarrier_wait(bar_x1, ph_x1);
+
           wgmma_fence_reg(hi0);
           wgmma_fence_reg(lo0);
           wgmma_fence();
@@ -2007,6 +1886,7 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
           wgmma_m64n64k16_rs_bf16<1>(acc, lo0, desc_x0);
           wgmma_commit_group();
 
+          if (!is_first_acc) wgmma_wait_group<1>();
           build_sub_frags(1, hi1, lo1);
           wgmma_fence_reg(hi1);
           wgmma_fence_reg(lo1);
@@ -2014,51 +1894,36 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
           wgmma_m64n64k16_rs_bf16<1>(acc, hi1, desc_x1);
           wgmma_m64n64k16_rs_bf16<1>(acc, lo1, desc_x1);
           wgmma_commit_group();
-
-          wgmma_wait_group<0>();
-          wgmma_fence_acc(acc);
+          wgmma_wait_group<1>();
         };
 
-        run_cb_strip(acc0, 0, 0, 0, true, 0, 1);
-        run_cb_strip(acc0, 0, 1, 1, true, 1, 0);
+        const bool need_b0 = (ch + 1 < ch_end);
+        wgmma_fence_acc(acc0);
+        run_cb_strip(acc0, 0, 0, 0, true, true, true, false, true, 0, 1, false);
+        run_cb_strip(acc0, 0, 1, 1, false, false, false, false, true, 1, 0, false);
+        wgmma_wait_group<0>();
+        wgmma_fence_acc(acc0);
+
+        wgmma_fence_acc(acc1);
 #pragma unroll 1
         for (int k_strip = 0; k_strip < 4; ++k_strip) {
-          run_cb_strip(acc1, 1, k_strip, k_strip & 1, k_strip + 1 < 4, 1, k_strip + 1);
+          run_cb_strip(acc1, 1, k_strip, k_strip & 1, false, (k_strip == 0), false, (k_strip == 2),
+                       k_strip + 1 < 4, 1, k_strip + 1, (k_strip == 3) && need_b0);
         }
-      }
-
-      // Prefetch Phase 4's B[ch, 0..31] into sBuf0[stage=0] (sCB[0] was already consumed on
-      // k_strip=2 before k_strip=3's __syncthreads()) so it overlaps with Phase 3 Epilogue!
-      if (ch + 1 < ch_end) {
-        const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
-        __nv_bfloat16* sB0 = sBuf0;
-        __nv_bfloat16* sB1 = sBuf0 + 32 * 64;
-        const int r_in = tid >> 3;
-        const int col = (tid & 7) * 8;
-#pragma unroll
-        for (int r0 = 0; r0 < 32; r0 += 16) {
-          const int row = r0 + r_in;
-          const int swiz = swizzle_64_offset(row, col);
-          const int t = ch * kChunkSize + row;
-          const int64_t b_row_off = (static_cast<int64_t>(t) * ngroups + g) * nDim;
-          const bool valid_b0 = (t < seq_len) && (col < nDim);
-          cp_async_cg_16B(sB0 + swiz, valid_b0 ? (B_base + b_row_off + col) : B_base,
-                          valid_b0 ? 16 : 0);
-          const bool valid_b1 = (t < seq_len) && (64 + col < nDim);
-          cp_async_cg_16B(sB1 + swiz, valid_b1 ? (B_base + b_row_off + 64 + col) : B_base,
-                          valid_b1 ? 16 : 0);
-        }
-        cp_async_commit();
+        wgmma_wait_group<0>();
+        wgmma_fence_acc(acc1);
       }
 
       // -----------------------------------------------------------------------
-      // Phase 3: Coalesced 128-bit Epilogue (+ D * X, * SiLU(z), STG.128 -> out)
-      //   - kHasZ=false: stage 64x64 BF16 in sBuf1 (8 KB, XOR-swizzled) -> coalesced STG.128
+      // Phase 3: Epilogue (+ D * X, * SiLU(z), out)
+      //   - kHasZ=false: stage acc0 -> sBuf1 (8 KB, SWIZZLE_128B) -> TMA Store,
+      //                  stage acc1 -> sBuf0[1] (8 KB, SWIZZLE_128B) -> TMA Store
+      //                  (overlaps acc1 TMA Store with Phase 4 sw expf + step=0 sx_hi/lo)
       //   - kHasZ=true:  stage 64x64 FP32 in [24KB..40KB) (16 KB, XOR-swizzled) -> coalesced
       //                  LDG.128(z) + FP32 SiLU gate + coalesced STG.128 (zero double-rounding)
       // -----------------------------------------------------------------------
       if constexpr (!kHasZ) {
-        auto run_coalesced_half = [&](const float(&cur_acc)[32], int m_blk) {
+        auto stage_half_bf16 = [&](const float(&cur_acc)[32], int m_blk, __nv_bfloat16* dst_smem) {
           const int r0_local = warp * 16 + (lane >> 2);
           const int r1_local = r0_local + 8;
           const int r0_chunk = m_blk * 64 + r0_local;
@@ -2084,35 +1949,23 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
               y10 += d_val0 * xf1.x;
               y11 += d_val1 * xf1.y;
             }
-            *reinterpret_cast<__nv_bfloat162*>(sBuf1 + swizzle_64_elem(r0_local, c_local)) =
+            *reinterpret_cast<__nv_bfloat162*>(dst_smem + swizzle_64_elem(r0_local, c_local)) =
                 __floats2bfloat162_rn(y00, y01);
-            *reinterpret_cast<__nv_bfloat162*>(sBuf1 + swizzle_64_elem(r1_local, c_local)) =
+            *reinterpret_cast<__nv_bfloat162*>(dst_smem + swizzle_64_elem(r1_local, c_local)) =
                 __floats2bfloat162_rn(y10, y11);
           }
+          fence_proxy_async_shared_cta();
           __syncthreads();
-
-          const int r_in = tid >> 3;       // 0..15
-          const int col8 = (tid & 7) * 8;  // 0..56
-          const int d0 = d_base + col8;
-          if (d0 < dDim) {
-#pragma unroll
-            for (int r0 = 0; r0 < 64; r0 += 16) {
-              const int row = r0 + r_in;
-              const int t = ch * kChunkSize + m_blk * 64 + row;
-              if (t < seq_len) {
-                const uint4 vec =
-                    *reinterpret_cast<const uint4*>(sBuf1 + swizzle_64_offset(row, col8));
-                const int64_t out_idx =
-                    ((static_cast<int64_t>(b) * seq_len + t) * nheads + h) * dDim + d0;
-                *reinterpret_cast<uint4*>(&out[out_idx]) = vec;
-              }
-            }
+          if (tid == 0) {
+            tma_store_4d(dst_smem, &tmap_out, d_base, h, ch * kChunkSize + m_blk * 64, b);
+            tma_store_commit_group();
           }
-          if (m_blk == 0) __syncthreads();
         };
 
-        run_coalesced_half(acc0, 0);
-        run_coalesced_half(acc1, 1);
+        // acc0 -> sBuf1 ([32KB..40KB)); its __syncthreads() also retires sCB[1] ([24KB..32KB)).
+        stage_half_bf16(acc0, 0, sBuf1);
+        // acc1 -> sBuf0[1] ([24KB..32KB)), overlapped with acc0 TMA store.
+        stage_half_bf16(acc1, 1, sBuf0 + 4096);
       } else {
         // Ensure all warps have finished reading sCB[1] ([24KB..32KB)) before reusing
         // [24KB..40KB) as a 16 KB (64x64) FP32 staging buffer for exact z-gated epilogue.
@@ -2194,43 +2047,28 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
 
     // -------------------------------------------------------------------------
     // Phase 4: Inline state update sS_fp32 = exp(dA_end) * sS_fp32 + (w * X)^T @ B
-    //   - 2-stage double-buffered sB[2][32, 128] in sBuf0 (16 KB)
+    //   - 2-stage double-buffered TMA sB[2][32, 128] in sBuf0 (16 KB)
     //   - sx_hi[32, 64] + sx_lo[32, 64] in sBuf1 (8 KB)
     //   - Direct register -> XOR-swizzled sS_fp32 SMEM update (0 L1/L2 traffic!)
     //   - Skipped on the last chunk of the super-chunk.
     // -------------------------------------------------------------------------
     if (ch + 1 < ch_end) {
       const float dA_end = sdA[kChunkSize - 1];
-      sw[tid] = expf(fminf(dA_end - sdA[tid], 0.0f)) * sdt[tid];
+      sw[tid] = exp2_neg(dA_end - sdA[tid]) * sdt[tid];
+      if constexpr (!kHasZ) {
+        // Ensure acc0 TMA store finished reading sBuf1 before step=0 writes sx_hi/sx_lo.
+        if (tid == 0) tma_store_wait_group<1>();
+      }
       __syncthreads();
 
       float s_acc[64];
 #pragma unroll
       for (int i = 0; i < 64; ++i) s_acc[i] = 0.0f;
 
-      const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
       __nv_bfloat16* sx_hi = sBuf1;
       __nv_bfloat16* sx_lo = sBuf1 + 32 * 64;
       const int row_inside = tid >> 3;  // 0..15
       const int col = (tid & 7) * 8;    // 0..56
-
-      auto issue_b32 = [&](int stage, int k_base_s) {
-        __nv_bfloat16* sB0 = sBuf0 + stage * (2 * 32 * 64);
-        __nv_bfloat16* sB1 = sB0 + 32 * 64;
-#pragma unroll
-        for (int r0 = 0; r0 < 32; r0 += 16) {
-          const int row = r0 + row_inside;
-          const int swiz = swizzle_64_offset(row, col);
-          const int t = ch * kChunkSize + k_base_s + row;
-          const int64_t b_row_off = (static_cast<int64_t>(t) * ngroups + g) * nDim;
-          const bool valid_b0 = (t < seq_len) && (col < nDim);
-          cp_async_cg_16B(sB0 + swiz, valid_b0 ? (B_base + b_row_off + col) : B_base,
-                          valid_b0 ? 16 : 0);
-          const bool valid_b1 = (t < seq_len) && (64 + col < nDim);
-          cp_async_cg_16B(sB1 + swiz, valid_b1 ? (B_base + b_row_off + 64 + col) : B_base,
-                          valid_b1 ? 16 : 0);
-        }
-      };
 
 #pragma unroll 1
       for (int step = 0; step < 4; ++step) {
@@ -2238,9 +2076,8 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         const int nxt = cur ^ 1;
         const int k_base = step * 32;
 
-        if (step + 1 < 4) {
-          issue_b32(nxt, k_base + 32);
-          cp_async_commit();
+        if (step == 1 || step == 2) {
+          issue_b32_tma(nxt, ch, k_base + 32);
         }
 
         // Scale X[ch, k_base..k_base+31] (already in sCx) by w and split into BF16 hi/lo.
@@ -2270,19 +2107,23 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
           *reinterpret_cast<uint4*>(sx_lo + swiz) = lo_u;
         }
 
-        if (step + 1 < 4) {
-          cp_async_wait_group<1>();
-        } else {
-          cp_async_wait_group<0>();
+        if (step == 0) {
+          // acc1 TMA store drained during sw exp2_neg + step=0 sx_hi/lo; now safe to load B[32..63]
+          // into sBuf0[1] ([24KB..32KB)).
+          if constexpr (!kHasZ) {
+            if (tid == 0) tma_store_wait_group<0>();
+          }
+          issue_b32_tma(1, ch, 32);
         }
+
+        wait_b_stage(cur);
         fence_proxy_async_shared_cta();
         __syncthreads();
 
         // On step == 3, all threads have finished reading sCx: prefetch C[ch+1, n=0] -> sCx
         // so it overlaps with step=3 WGMMA + sS_fp32 update + ch+1 scalar loads.
         if (step == 3) {
-          issue_c_tile(ch + 1, 0);
-          cp_async_commit();
+          issue_c_tma(ch + 1, 0);
           c0_prefetched = true;
         }
 
@@ -2307,25 +2148,28 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
       }
 
       // Direct register -> XOR-swizzled sS_fp32 SMEM update (zero bank conflicts, zero L1/L2).
-      const float decay = expf(fminf(dA_end, 0.0f));
       const int r0 = warp * 16 + (lane >> 2);
       const int r1 = r0 + 8;
 #pragma unroll
       for (int atom_n = 0; atom_n < 16; ++atom_n) {
         const int c = atom_n * 8 + (lane & 3) * 2;
         float2 s0 = *reinterpret_cast<const float2*>(sS_fp32 + swizzle_s_fp32(r0, c));
-        s0.x = decay * s0.x + s_acc[atom_n * 4 + 0];
-        s0.y = decay * s0.y + s_acc[atom_n * 4 + 1];
+        s0.x = chunk_decay * s0.x + s_acc[atom_n * 4 + 0];
+        s0.y = chunk_decay * s0.y + s_acc[atom_n * 4 + 1];
         *reinterpret_cast<float2*>(sS_fp32 + swizzle_s_fp32(r0, c)) = s0;
 
         float2 s1 = *reinterpret_cast<const float2*>(sS_fp32 + swizzle_s_fp32(r1, c));
-        s1.x = decay * s1.x + s_acc[atom_n * 4 + 2];
-        s1.y = decay * s1.y + s_acc[atom_n * 4 + 3];
+        s1.x = chunk_decay * s1.x + s_acc[atom_n * 4 + 2];
+        s1.y = chunk_decay * s1.y + s_acc[atom_n * 4 + 3];
         *reinterpret_cast<float2*>(sS_fp32 + swizzle_s_fp32(r1, c)) = s1;
       }
 
       load_scalars(ch + 1);
       __syncthreads();
+    } else {
+      if constexpr (!kHasZ) {
+        if (tid == 0) tma_store_wait_group<0>();
+      }
     }
   }
 }
@@ -2343,7 +2187,7 @@ inline cudaError_t launch_super_chunk_scan(
     const __nv_bfloat16* z,  // [batch, seq_len, nheads, dDim] or nullptr
     int batch, int seq_len, int nchunks, int num_sc, int nheads, int ngroups, int dDim, int nDim,
     __nv_bfloat16* out,  // [batch, seq_len, nheads, dDim]
-    cudaStream_t stream) {
+    cudaStream_t stream, bool has_init_state = true) {
   const bool valid =
       (num_sc >= 1) && (num_sc <= nchunks) && (nDim <= 128) && (dDim % 8 == 0) && (nDim % 8 == 0) &&
       (reinterpret_cast<uintptr_t>(x) % 16 == 0) && (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
@@ -2354,23 +2198,51 @@ inline cudaError_t launch_super_chunk_scan(
     return cudaErrorInvalidValue;
   }
 
+  // Encode Hopper TMA descriptors. X and out are accessed once per head (L2_PROMOTION_NONE);
+  // B, C, and CB are reused across all heads in each group (L2_PROMOTION_L2_256B).
+  CUtensorMap tmap_x, tmap_B, tmap_C, tmap_CB, tmap_out;
+  if (make_tmap_4d_bf16(&tmap_x, const_cast<__nv_bfloat16*>(x), dDim, nheads, seq_len, batch, 64,
+                        64, CU_TENSOR_MAP_L2_PROMOTION_NONE) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+  if (make_tmap_4d_bf16(&tmap_B, const_cast<__nv_bfloat16*>(B), nDim, ngroups, seq_len, batch, 64,
+                        32, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+  if (make_tmap_4d_bf16(&tmap_C, const_cast<__nv_bfloat16*>(C), nDim, ngroups, seq_len, batch, 64,
+                        128, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+  if (make_tmap_3d_cb(&tmap_CB, const_cast<float*>(CB),
+                      static_cast<uint64_t>(batch) * nchunks * ngroups) != CUDA_SUCCESS) {
+    return cudaErrorInvalidValue;
+  }
+  if (z == nullptr) {
+    if (make_tmap_4d_bf16(&tmap_out, out, dDim, nheads, seq_len, batch, 64, 64,
+                          CU_TENSOR_MAP_L2_PROMOTION_NONE) != CUDA_SUCCESS) {
+      return cudaErrorInvalidValue;
+    }
+  } else {
+    tmap_out = tmap_x;  // unused when kHasZ == true
+  }
+
   const int ndTiles = (dDim + 63) / 64;
-  dim3 grid(num_sc, nheads * ndTiles, batch);
+  dim3 grid(nheads * ndTiles, num_sc, batch);
   dim3 block(128);
 
-  constexpr int kSmemBytes = 76288;  // 74.5 KB (3 CTAs/SM = 228.9 KB <= 232.4 KB Hopper max SMEM)
+  constexpr int kSmemBytes = 76416;  // 74.625 KB (3 CTAs/SM = 229.2 KB <= 232.4 KB Hopper max SMEM)
   if (z != nullptr) {
     cudaError_t attr_err = ensure_dynamic_smem<super_chunk_scan_kernel<true>>(kSmemBytes);
     if (attr_err != cudaSuccess) return attr_err;
-    super_chunk_scan_kernel<true>
-        <<<grid, block, kSmemBytes, stream>>>(x, B, C, CB, dt_proc, dA_cs, S_sc, D, d_has_dDim, z,
-                                              seq_len, nchunks, ngroups, dDim, ndTiles, nDim, out);
+    super_chunk_scan_kernel<true><<<grid, block, kSmemBytes, stream>>>(
+        tmap_x, tmap_B, tmap_C, tmap_CB, tmap_out, dt_proc, dA_cs, S_sc, D, d_has_dDim, z, seq_len,
+        nchunks, ngroups, dDim, ndTiles, nDim, has_init_state, out);
   } else {
     cudaError_t attr_err = ensure_dynamic_smem<super_chunk_scan_kernel<false>>(kSmemBytes);
     if (attr_err != cudaSuccess) return attr_err;
-    super_chunk_scan_kernel<false>
-        <<<grid, block, kSmemBytes, stream>>>(x, B, C, CB, dt_proc, dA_cs, S_sc, D, d_has_dDim, z,
-                                              seq_len, nchunks, ngroups, dDim, ndTiles, nDim, out);
+    super_chunk_scan_kernel<false><<<grid, block, kSmemBytes, stream>>>(
+        tmap_x, tmap_B, tmap_C, tmap_CB, tmap_out, dt_proc, dA_cs, S_sc, D, d_has_dDim, z, seq_len,
+        nchunks, ngroups, dDim, ndTiles, nDim, has_init_state, out);
   }
   return cudaGetLastError();
 }

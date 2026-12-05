@@ -52,6 +52,7 @@ void chunk_cumsum(TensorView dt,                 // [batch, seq_len, nheads]
     dt_bias_ptr = static_cast<const float*>(dt_bias.value().data_ptr());
   }
 
+  ffi::CUDADeviceGuard device_guard(dt.device().device_id);
   cudaStream_t stream = get_stream(dt.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_chunk_cumsum(
@@ -84,6 +85,7 @@ void chunk_state(TensorView x,        // [batch, seq_len, nheads, dDim]
   const int nDim = static_cast<int>(B.shape()[3]);
   const int nchunks = static_cast<int>(dt_proc.shape()[2]);
 
+  ffi::CUDADeviceGuard device_guard(x.device().device_id);
   cudaStream_t stream = get_stream(x.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_chunk_state(
@@ -127,6 +129,7 @@ void super_chunk_state(TensorView x,                  // [batch, seq_len, nheads
   const int num_sc = static_cast<int>(S_sc.shape()[1]);
 
   const float* dt_bias_ptr = check_optional_input<float>(dt_bias);
+  ffi::CUDADeviceGuard device_guard(x.device().device_id);
   cudaStream_t stream = get_stream(x.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_super_chunk_state(
@@ -167,6 +170,7 @@ void pass_state(TensorView S_local,  // [batch, nchunks, nheads, dDim, nDim]
     init_state_ptr = static_cast<const float*>(init_state.value().data_ptr());
   }
 
+  ffi::CUDADeviceGuard device_guard(S_local.device().device_id);
   cudaStream_t stream = get_stream(S_local.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_pass_state(
@@ -192,6 +196,7 @@ void bmm_cb(TensorView B,  // [batch, seq_len, ngroups, nDim]
   const int nDim = static_cast<int>(B.shape()[3]);
   const int nchunks = static_cast<int>(CB.shape()[1]);
 
+  ffi::CUDADeviceGuard device_guard(B.device().device_id);
   cudaStream_t stream = get_stream(B.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_bmm_cb(
@@ -241,6 +246,7 @@ void chunk_scan(TensorView x,            // [batch, seq_len, nheads, dDim]
     z_ptr = static_cast<const __nv_bfloat16*>(z.value().data_ptr());
   }
 
+  ffi::CUDADeviceGuard device_guard(x.device().device_id);
   cudaStream_t stream = get_stream(x.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_chunk_scan(
@@ -287,6 +293,7 @@ void super_chunk_scan(TensorView x,            // [batch, seq_len, nheads, dDim]
   const __nv_bfloat16* D_ptr = check_optional_input<__nv_bfloat16>(D);
   const __nv_bfloat16* z_ptr = check_optional_input<__nv_bfloat16>(z);
 
+  ffi::CUDADeviceGuard device_guard(x.device().device_id);
   cudaStream_t stream = get_stream(x.device());
 
   cudaError_t status = flashinfer::sm90_ssd_combined::launch_super_chunk_scan(
@@ -357,6 +364,7 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
   auto* out_ptr = static_cast<__nv_bfloat16*>(out.data_ptr());
   auto* final_state_ptr = static_cast<float*>(final_state.data_ptr());
 
+  ffi::CUDADeviceGuard device_guard(x.device().device_id);
   cudaStream_t stream = get_stream(x.device());
   cudaError_t status;
 
@@ -385,7 +393,8 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
 
     status = flashinfer::sm90_ssd_combined::launch_super_chunk_scan(
         x_ptr, B_ptr, C_ptr, CB_ptr, dt_proc_ptr, dA_cs_ptr, states_ptr, D_ptr, d_has_dDim, z_ptr,
-        batch, seq_len, nchunks, num_sc, nheads, ngroups, dDim, nDim, out_ptr, stream);
+        batch, seq_len, nchunks, num_sc, nheads, ngroups, dDim, nDim, out_ptr, stream,
+        /*has_init_state=*/init_state_ptr != nullptr);
     TVM_FFI_ICHECK_EQ(status, cudaSuccess)
         << "ssd_combined_fwd/super_chunk_scan failed: " << cudaGetErrorString(status);
     return;

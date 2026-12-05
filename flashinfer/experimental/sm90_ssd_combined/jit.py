@@ -29,6 +29,7 @@ def get_sm90_ssd_module():
         "sm90_ssd_combined",
         [_CSRC / "binding.cu"],
         extra_cuda_cflags=[*nvcc_flags, "-O3"],
+        extra_ldflags=["-lcuda"],
         extra_include_paths=[_CSRC],
-        use_fast_math=False,  # Exact IEEE FP32 for expf/log1pf/cumsum.
+        use_fast_math=False,  # Exact IEEE FP32 for log1pf/div/cumsum; hot decays use exp2f(x*log2e).
     ).build_and_load()

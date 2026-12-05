@@ -31,6 +31,14 @@ def _get_sm_count(device: torch.device) -> int:
     return count
 
 
+def _check_alignment(tensor: torch.Tensor, name: str, align_bytes: int) -> None:
+    if tensor.data_ptr() % align_bytes != 0:
+        raise ValueError(
+            f"{name} data pointer must be {align_bytes}-byte aligned, "
+            f"got address {hex(tensor.data_ptr())}"
+        )
+
+
 def chunk_cumsum(
     dt: torch.Tensor,  # shape [batch, seq_len, nheads]
     A: torch.Tensor,  # shape [nheads]
@@ -128,6 +136,8 @@ def chunk_state(
     batch, seq_len, nheads, dDim = x.shape
     if batch <= 0 or seq_len <= 0 or nheads <= 0 or dDim <= 0:
         raise ValueError(f"x dimensions must be positive, got shape {x.shape}")
+    if dDim % 8 != 0:
+        raise ValueError(f"headdim must be divisible by 8, got {dDim}")
 
     if B.ndim != 4:
         raise ValueError(
@@ -151,6 +161,10 @@ def chunk_state(
         raise ValueError(f"B ngroups/dstate must be positive, got shape {B.shape}")
     if nheads % ngroups != 0:
         raise ValueError(f"nheads ({nheads}) must be divisible by ngroups ({ngroups})")
+    if nDim % 8 != 0:
+        raise ValueError(f"dstate must be divisible by 8, got {nDim}")
+    _check_alignment(x, "x", 16)
+    _check_alignment(B, "B", 16)
 
     nchunks = (seq_len + 127) // 128
     expected_dt_shape = (batch, nheads, nchunks, 128)
@@ -264,6 +278,8 @@ def bmm_cb(
     batch, seq_len, ngroups, nDim = B.shape
     if batch <= 0 or seq_len <= 0 or ngroups <= 0 or nDim <= 0:
         raise ValueError(f"B dimensions must be positive, got shape {B.shape}")
+    if nDim % 8 != 0:
+        raise ValueError(f"dstate must be divisible by 8, got {nDim}")
 
     if not C.is_cuda or C.device != B.device:
         raise ValueError(
@@ -275,6 +291,8 @@ def bmm_cb(
         raise ValueError(f"C must be bfloat16, got {C.dtype}")
     if not C.is_contiguous():
         raise ValueError("C must be contiguous")
+    _check_alignment(B, "B", 16)
+    _check_alignment(C, "C", 16)
 
     nchunks = (seq_len + chunk_size - 1) // chunk_size
 
@@ -316,6 +334,8 @@ def chunk_scan(
     batch, seq_len, nheads, dDim = x.shape
     if batch <= 0 or seq_len <= 0 or nheads <= 0 or dDim <= 0:
         raise ValueError(f"x dimensions must be positive, got shape {x.shape}")
+    if dDim % 8 != 0:
+        raise ValueError(f"headdim must be divisible by 8, got {dDim}")
 
     if C.ndim != 4:
         raise ValueError(
@@ -339,6 +359,8 @@ def chunk_scan(
         raise ValueError(f"C ngroups/dstate must be positive, got shape {C.shape}")
     if nheads % ngroups != 0:
         raise ValueError(f"nheads ({nheads}) must be divisible by ngroups ({ngroups})")
+    if nDim % 8 != 0:
+        raise ValueError(f"dstate must be divisible by 8, got {nDim}")
 
     nchunks = (seq_len + 127) // 128
 
@@ -407,6 +429,13 @@ def chunk_scan(
         if not z.is_contiguous():
             raise ValueError("z must be contiguous")
 
+    _check_alignment(x, "x", 16)
+    _check_alignment(C, "C", 16)
+    _check_alignment(S_in, "S_in", 16)
+    _check_alignment(CB, "CB", 8)
+    if z is not None:
+        _check_alignment(z, "z", 4)
+
     out = torch.empty_like(x)
 
     d_has_dDim = D is not None and D.ndim == 2
@@ -467,6 +496,8 @@ def sm90_ssd_combined_fwd(
     batch, seq_len, nheads, dDim = x.shape
     if batch <= 0 or seq_len <= 0 or nheads <= 0 or dDim <= 0:
         raise ValueError(f"x dimensions must be positive, got shape {x.shape}")
+    if dDim % 8 != 0:
+        raise ValueError(f"headdim must be divisible by 8, got {dDim}")
 
     dev = x.device
 
@@ -511,6 +542,8 @@ def sm90_ssd_combined_fwd(
         raise ValueError(f"B ngroups/dstate must be positive, got shape {B.shape}")
     if nheads % ngroups != 0:
         raise ValueError(f"nheads ({nheads}) must be divisible by ngroups ({ngroups})")
+    if nDim % 8 != 0:
+        raise ValueError(f"dstate must be divisible by 8, got {nDim}")
 
     if not C.is_cuda or C.device != dev or C.shape != B.shape:
         raise ValueError(
@@ -567,6 +600,10 @@ def sm90_ssd_combined_fwd(
         if initial_states.dtype != torch.float32 or not initial_states.is_contiguous():
             raise ValueError("initial_states must be contiguous float32")
 
+    input_tensors = [
+        t for t in (x, dt, A, B, C, D, z, dt_bias, initial_states) if t is not None
+    ]
+
     if out is not None:
         if not out.is_cuda or out.device != dev or out.shape != x.shape:
             raise ValueError(
@@ -574,8 +611,8 @@ def sm90_ssd_combined_fwd(
             )
         if out.dtype != torch.bfloat16 or not out.is_contiguous():
             raise ValueError("out must be contiguous bfloat16")
-        if _tensors_overlap(out, x) or (z is not None and _tensors_overlap(out, z)):
-            raise ValueError("out must not overlap input tensors x or z")
+        if any(_tensors_overlap(out, inp) for inp in input_tensors):
+            raise ValueError("out must not overlap input tensors")
     else:
         out = torch.empty_like(x)
 
@@ -595,13 +632,20 @@ def sm90_ssd_combined_fwd(
             )
         if final_states.dtype != torch.float32 or not final_states.is_contiguous():
             raise ValueError("final_states must be contiguous float32")
-        if initial_states is not None and _tensors_overlap(
-            final_states, initial_states
+        if _tensors_overlap(final_states, out) or any(
+            _tensors_overlap(final_states, inp) for inp in input_tensors
         ):
-            raise ValueError("final_states must not overlap initial_states")
+            raise ValueError("final_states must not overlap out or input tensors")
         final_states_buf = final_states
     else:
         final_states_buf = torch.empty(state_shape, dtype=torch.float32, device=dev)
+
+    _check_alignment(x, "x", 16)
+    _check_alignment(B, "B", 16)
+    _check_alignment(C, "C", 16)
+    _check_alignment(out, "out", 4)
+    if z is not None:
+        _check_alignment(z, "z", 4)
 
     nchunks = (seq_len + chunk_size - 1) // chunk_size
 
@@ -622,11 +666,6 @@ def sm90_ssd_combined_fwd(
     full_state_bytes = batch * nchunks * nheads * dDim * nDim * 4
     sc_eligible = (
         nDim <= 128
-        and dDim % 8 == 0
-        and nDim % 8 == 0
-        and x.data_ptr() % 16 == 0
-        and B.data_ptr() % 16 == 0
-        and C.data_ptr() % 16 == 0
         and out.data_ptr() % 16 == 0
         and (z is None or z.data_ptr() % 16 == 0)
         and full_state_bytes > 16 * 1024 * 1024
