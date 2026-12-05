@@ -2911,81 +2911,85 @@ CAKE_ZX_NO_CONTRACT Vec<i64> ZxAssign(const Vec<ZxGroup>& groups, const Vec<doub
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+  // the one-row table's assignment (``ZxTableInto``): the CTAs not yet given a group sorted once, per
+  // tile count a ring FIFO of CTA indices, each CTA's time in T (the same order as the heap's)
   const i64 grid = static_cast<i64>(free.size());
-  using FreeCta = std::pair<double, i64>;
-  Vec<FreeCta> heap;
-  heap.reserve(grid);
-  for (i64 c = 0; c < grid; ++c) heap.push_back({free[c], c});
-  std::make_heap(heap.begin(), heap.end(), std::greater<FreeCta>());
-  const size_t nq = static_cast<size_t>(run);
-  Vec<Vec<FreeCta>> fifo(nq);
-  Vec<size_t> fhead(nq, 0);
-  for (auto& f : fifo) f.reserve(groups.size());
-  // the queue of the earliest waiting CTA (nq: the heap), or -1 when none waits
+  TVM_FFI_ICHECK(grid < 65536) << "cake_gdp_v6_plan: zx grid";
+  Vec<double> T(free.begin(), free.end());
+  auto before = [&T](uint16_t a, uint16_t b) { return T[a] < T[b] || (T[a] == T[b] && a < b); };
+  Vec<uint16_t> init(grid);
+  for (i64 c = 0; c < grid; ++c) init[c] = static_cast<uint16_t>(c);
+  std::sort(init.begin(), init.end(), before);
+  size_t ih = 0;
+  const size_t ninit = init.size();
+  const i64 nq = run;
+  i64 ring = 64;
+  while (ring <= grid) ring *= 2;
+  const i64 rmask = ring - 1;
+  Vec<uint16_t> fifo(static_cast<size_t>(nq * ring));
+  Vec<i64> fhead(nq, 0), ftail(nq, 0);
   auto least = [&]() -> i64 {
-    i64 at = heap.empty() ? -1 : static_cast<i64>(nq);
-    const FreeCta* best = heap.empty() ? nullptr : &heap.front();
-    for (size_t k = 0; k < nq; ++k) {
-      if (fhead[k] == fifo[k].size()) continue;
-      const FreeCta& h = fifo[k][fhead[k]];
-      if (best == nullptr || h < *best) {
-        best = &h;
-        at = static_cast<i64>(k);
+    i64 at = ih == ninit ? -1 : nq;
+    int best = ih == ninit ? -1 : init[ih];
+    for (i64 k = 0; k < nq; ++k) {
+      if (fhead[k] == ftail[k]) continue;
+      const uint16_t h = fifo[k * ring + (fhead[k] & rmask)];
+      if (best < 0 || before(h, static_cast<uint16_t>(best))) {
+        best = h;
+        at = k;
       }
     }
     return at;
   };
-  auto top = [&](i64 at) -> const FreeCta& {
-    return at == static_cast<i64>(nq) ? heap.front() : fifo[at][fhead[at]];
+  auto top = [&](i64 at) -> uint16_t {
+    return at == nq ? init[ih] : fifo[at * ring + (fhead[at] & rmask)];
   };
   auto pop = [&](i64 at) {
-    if (at == static_cast<i64>(nq)) {
-      std::pop_heap(heap.begin(), heap.end(), std::greater<FreeCta>());
-      heap.pop_back();
-    } else {
+    if (at == nq)
+      ++ih;
+    else
       ++fhead[at];
-    }
   };
-  // a push to FIFO nb: whether the pushed CTA is its head now (the earliest waiting CTA may change)
-  auto push = [&](i64 nb, double t, i64 c) -> bool {
-    Vec<FreeCta>& f = fifo[nb - 1];
-    f.push_back({t, c});
-    size_t i = f.size() - 1;
-    for (; i > fhead[nb - 1] && f[i] < f[i - 1]; --i) std::swap(f[i], f[i - 1]);
-    return i == fhead[nb - 1];
+  auto push = [&](i64 nb, uint16_t c) -> bool {
+    uint16_t* f = fifo.data() + (nb - 1) * ring;
+    const i64 h = fhead[nb - 1];
+    i64 i = ftail[nb - 1]++;
+    TVM_FFI_ICHECK(i - h < ring) << "cake_gdp_v6_plan: zx queue";
+    f[i & rmask] = c;
+    for (; i > h && before(f[i & rmask], f[(i - 1) & rmask]); --i)
+      std::swap(f[i & rmask], f[(i - 1) & rmask]);
+    return i == h;
   };
   Vec<uint64_t> ready((grid + 63) / 64, 0);
   i64 nready = 0;
   Vec<i64> cta;
   cta.reserve(groups.size());
-  // the queue of the earliest waiting CTA, kept across groups: a pop or a push that becomes a
-  // FIFO's head may change it, nothing else does
   i64 lat = least();
   for (const ZxGroup& g : groups) {
-    while (lat >= 0 && top(lat).first <= g.rd) {
-      const i64 c = top(lat).second;
+    TVM_FFI_ICHECK(g.nb >= 1 && g.nb <= run) << "cake_gdp_v6_plan: zx group size";
+    while (lat >= 0 && T[top(lat)] <= g.rd) {
+      const uint16_t c = top(lat);
       ready[c >> 6] |= uint64_t{1} << (c & 63);
       ++nready;
       pop(lat);
       lat = least();
     }
-    double best;
-    i64 c;
+    uint16_t c;
     if (nready > 0) {
       size_t wi = 0;
       while (ready[wi] == 0) ++wi;
-      c = static_cast<i64>(wi * 64 + __builtin_ctzll(ready[wi]));
+      c = static_cast<uint16_t>(wi * 64 + __builtin_ctzll(ready[wi]));
       ready[wi] &= ready[wi] - 1;
       --nready;
-      best = g.rd;
+      T[c] = g.rd + tau * g.nb;
+      if (push(g.nb, c)) lat = least();
     } else {
-      c = top(lat).second;
-      best = top(lat).first;
+      c = top(lat);
       pop(lat);
+      T[c] = T[c] + tau * g.nb;
+      push(g.nb, c);
       lat = least();
     }
-    TVM_FFI_ICHECK(g.nb >= 1 && g.nb <= run) << "cake_gdp_v6_plan: zx group size";
-    if (push(g.nb, best + tau * g.nb, c)) lat = least();
     cta.push_back(c);
   }
   return cta;
