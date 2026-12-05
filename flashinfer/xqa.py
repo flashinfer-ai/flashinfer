@@ -402,6 +402,25 @@ def xqa(
     if get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12]:
         raise RuntimeError("XQA is only supported on SM90, SM100, SM120/SM121 GPUs")
 
+    if q_seq_len > 1:
+        assert mask is not None, "Mask is required for speculative decoding"
+        # The kernel reads one packed row per query token, offset per request from
+        # a raw pointer: a mask shared across the batch, or an expand()ed view of
+        # one, would be read past its end.
+        row_len = (q_seq_len + 31) // 32 * 2
+        num_rows = q.shape[0] if use_ragged_q else batch_size * q_seq_len
+        assert (
+            mask.dtype == torch.uint16
+            and mask.device == q.device
+            and mask.is_contiguous()
+            and mask.shape[-1] == row_len
+            and mask.numel() >= num_rows * row_len
+        ), (
+            f"mask must be a contiguous torch.uint16 tensor on {q.device} with one "
+            f"row of {row_len} per query token ({num_rows} rows), got "
+            f"{mask.dtype} {tuple(mask.shape)} on {mask.device}"
+        )
+
     xqa_module = get_xqa_module(
         q.dtype,
         k_cache.dtype,
@@ -415,7 +434,6 @@ def xqa(
     )
 
     if q_seq_len > 1:
-        assert mask is not None, "Mask is required for speculative decoding"
         if sinks is not None:
             run_sm90_fp8_mha = False  # TODO: mha_sm90.cu has precision issue if sinks and speculative decoding are used simultaneously
         if (
