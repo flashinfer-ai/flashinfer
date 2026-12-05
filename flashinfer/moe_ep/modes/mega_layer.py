@@ -6,7 +6,7 @@ import dataclasses
 import warnings
 import weakref
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -126,6 +126,8 @@ class MoEEpMegaLayer(nn.Module):
 
         self._kernel = create_mega_kernel(self._megakernel_config)
         self._kernel.bind_ep_bootstrap(bootstrap)
+        # id(workspace handle) -> the backend's flat-path plan, or False.
+        self._eager_flat_plans: dict[int, Any] = {}
         self._runtime = None
         self._workspace: Any = None
         # Check backend geometry and compiler capabilities before collective
@@ -400,11 +402,28 @@ class MoEEpMegaLayer(nn.Module):
             self._default_workspace_handle = None
         if self._workspaces.get(id(workspace)) is workspace:
             del self._workspaces[id(workspace)]
+        self._eager_flat_plans.pop(id(workspace), None)
 
     @property
     def supports_output_view(self) -> bool:
         """Whether ``forward(return_workspace_view=True)`` is supported."""
         return self._kernel.supports_output_view
+
+    @property
+    def default_workspace_capacities(self) -> tuple[int, ...] | None:
+        """Per-rank token capacities the backend's default tactics for this
+        layer were measured at (create workspaces with these), or None."""
+        return self._kernel.default_workspace_capacities(self._fleet_params)
+
+    @property
+    def supports_direct_output(self) -> bool:
+        """Whether ``forward(direct_output=True)`` is supported."""
+        return self._kernel.supports_direct_output
+
+    @property
+    def supports_output_addend(self) -> bool:
+        """Whether ``forward(direct_output=True, output_addend=...)`` is supported."""
+        return self._kernel.supports_output_addend
 
     @property
     def output_buffer(self) -> torch.Tensor:
@@ -524,7 +543,7 @@ class MoEEpMegaLayer(nn.Module):
                     and t.output is None
                     and getattr(self._megakernel_config, "knobs", None) != "auto"
                 ),
-                **({"eplb_routing": eplb_routing} if eplb_routing is not None else {}),
+                eplb_routing=eplb_routing,
             )
         torch.cuda.synchronize()
         if uses_dummy_input:
@@ -727,6 +746,96 @@ class MoEEpMegaLayer(nn.Module):
             transformed_weights,
         )
 
+    def _note_eager_flat(
+        self,
+        t: "MoEEpTensors",
+        workspace: MoEEpMegaWorkspace,
+        backend_workspace: Any,
+        kernel: MegaKernelBackend,
+        transformed_weights: Any,
+    ) -> None:
+        """Keep what the direct forward that just returned established."""
+        plans = self._eager_flat_plans
+        if (
+            id(workspace) in plans
+            or t.num_tokens < 1
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        plans[id(workspace)] = (
+            self._mega_config.quantize_input
+            and kernel.eager_flat_plan(backend_workspace, transformed_weights)
+        ) or False
+
+    def _forward_eager_flat(
+        self,
+        plan: Any,
+        t: "MoEEpTensors",
+        workspace: MoEEpMegaWorkspace,
+        output_addend: torch.Tensor | None = None,
+        before_reduce: Callable[[], None] | None = None,
+    ) -> torch.Tensor | None:
+        """``forward(t, workspace=workspace, direct_output=True)`` for a call that
+        repeats the forward ``plan`` was made from; None = not taken, nothing
+        was staged or launched.
+
+        Every test of ``forward`` and ``_prepare_inputs`` for this call form is
+        made again or holds for the life of the handle.
+        """
+        if output_addend is not None and not self._kernel.supports_output_addend:
+            return None
+        backend_workspace = workspace._backend_workspace
+        kernel = workspace._kernel
+        fleet_params = workspace._fleet_params
+        transformed_weights = self._transformed
+        output = t.output
+        if (
+            transformed_weights is None
+            or output is None
+            or not self._mega_config.quantize_input
+            or self._input_signature(t)
+            != self._forward_signatures.get(id(backend_workspace))
+        ):
+            return None
+        hidden_states = t.hidden_states
+        num_tokens = hidden_states.shape[0]
+        if (
+            num_tokens < 1
+            or num_tokens > fleet_params.max_tokens_per_rank
+            or output.ndim != 2
+            or output.shape[0] != num_tokens
+            or output.shape[1] != fleet_params.token_hidden_size
+            or output.dtype != torch.bfloat16
+            or output.device != hidden_states.device
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        kernel.stage_inputs(t, backend_workspace, quantize_input=True)
+        if self._staged_kernel is not kernel:
+            self._staged_kernel = kernel
+        if self._staged_workspace is not backend_workspace:
+            self._staged_workspace = backend_workspace
+        if self._staged_transformed is not transformed_weights:
+            self._staged_transformed = transformed_weights
+        result = kernel._compute_eager_flat(
+            plan,
+            backend_workspace,
+            transformed_weights,
+            output,
+            output_addend,
+            before_reduce,
+        )
+        if result is None:
+            result = kernel._compute_prepared(
+                backend_workspace,
+                transformed_weights,
+                output=output,
+                direct_output=True,
+                output_addend=output_addend,
+                before_reduce=before_reduce,
+            )
+        return result
+
     def stage_inputs(
         self,
         t: "MoEEpTensors",
@@ -785,6 +894,9 @@ class MoEEpMegaLayer(nn.Module):
         workspace: MoEEpMegaWorkspace | None = None,
         return_workspace_view: bool = False,
         eplb_routing: EplbRouting | None = None,
+        direct_output: bool = False,
+        output_addend: torch.Tensor | None = None,
+        before_reduce: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Run MegaMoE and return either an owned tensor or a workspace view.
 
@@ -801,7 +913,31 @@ class MoEEpMegaLayer(nn.Module):
         EPLB requires finalized output. On SM107, disable route-value checks.
         Warm up with the same routing mode before capture and keep the
         buffers alive until graph retirement.
+
+        ``direct_output=True`` (with ``t.output``, on backends that support it)
+        lets the final reduction write ``t.output`` itself instead of reducing
+        into the workspace and copying; the values are the same.
+
+        ``output_addend`` (with ``direct_output=True``, on backends that
+        support it) is a BF16 tensor of the shape of ``t.output`` that the
+        final reduction adds, with the bits of a separate BF16 add.
+        ``before_reduce`` (with ``output_addend``) is called once between the
+        fused kernel's launch and the first kernel that reads the addend.
         """
+        if (
+            direct_output
+            and workspace is not None
+            and eplb_routing is None
+            and (output_addend is not None or before_reduce is None)
+            and not return_workspace_view
+        ):
+            flat_plan = self._eager_flat_plans.get(id(workspace))
+            if flat_plan:
+                result = self._forward_eager_flat(
+                    flat_plan, t, workspace, output_addend, before_reduce
+                )
+                if result is not None:
+                    return result
         if self._kernel.supports_unfinalized_output:
             if eplb_routing is not None:
                 raise MoEEpConfigError(
@@ -816,6 +952,21 @@ class MoEEpMegaLayer(nn.Module):
             raise MoEEpConfigError(
                 "return_workspace_view=True is not supported by this MegaMoE backend"
             )
+        if direct_output and t.output is None:
+            raise MoEEpConfigError("direct_output=True requires t.output")
+        if direct_output and not self.supports_direct_output:
+            raise MoEEpConfigError(
+                "direct_output=True is not supported by this MegaMoE backend"
+            )
+        if output_addend is not None or before_reduce is not None:
+            if output_addend is None:
+                raise MoEEpConfigError("before_reduce requires output_addend")
+            if not direct_output:
+                raise MoEEpConfigError("output_addend requires direct_output=True")
+            if not self.supports_output_addend:
+                raise MoEEpConfigError(
+                    "output_addend is not supported by this MegaMoE backend"
+                )
 
         if workspace is None:
             if self._destroyed:
@@ -860,9 +1011,23 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_kernel = kernel
         self._staged_workspace = backend_workspace
         self._staged_transformed = transformed_weights
-        return kernel._compute_prepared(
-            backend_workspace, transformed_weights, output=output
+        if not direct_output:
+            return kernel._compute_prepared(
+                backend_workspace, transformed_weights, output=output
+            )
+        result = kernel._compute_prepared(
+            backend_workspace,
+            transformed_weights,
+            output=output,
+            direct_output=True,
+            output_addend=output_addend,
+            before_reduce=before_reduce,
         )
+        if workspace is not None and eplb_routing is None:
+            self._note_eager_flat(
+                t, workspace, backend_workspace, kernel, transformed_weights
+            )
+        return result
 
     def forward_unfinalized(
         self,
