@@ -3,6 +3,7 @@
 #include <flashinfer/attention/sparse_mla_sm120/execution/attention_plan.h>
 #include <tvm/ffi/container/array.h>
 
+#include <flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/prefill_fp8.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/dsv32_fp8/resources.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/dsv41_bf16/resources.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/dsv41_fp8/resources.cuh>
@@ -63,7 +64,7 @@ void decode_resources(ExecutionPlan& p) {
 }
 
 template <ModelType MT>
-void prefill_resources(ExecutionPlan& p) {
+void prefill_resources(ExecutionPlan& p, int sm_count) {
   if constexpr (MT == ModelType::DSV4) {
     p.block_threads = BLOCK_THREADS;
     p.shared_bytes = p.numeric == NumericRoute::QkBF16PvFP8
@@ -75,11 +76,17 @@ void prefill_resources(ExecutionPlan& p) {
     p.shared_bytes = Resources::SHARED_BYTES;
     if constexpr (is_dsv41(MT)) {
       if (p.metadata.extra_fp4) {
-        using MixedResources =
-            Fp8PrefillResources<MT, QkComputeMode::FP8,
-                                kernels::dsv41_fp8::Dsv41MixedCachePrefillResources>;
-        p.block_threads = MixedResources::BLOCK_THREADS;
-        p.shared_bytes = MixedResources::SHARED_BYTES;
+        if (uses_cute_fp8_prefill(p.metadata, p.numeric, p.implementation, sm_count)) {
+          p.head_blocks = p.metadata.heads / 32;
+          p.block_threads = 384;
+          p.shared_bytes = sizeof(cute_prefill::integrated::Shared);
+        } else {
+          using MixedResources =
+              Fp8PrefillResources<MT, QkComputeMode::FP8,
+                                  kernels::dsv41_fp8::Dsv41MixedCachePrefillResources>;
+          p.block_threads = MixedResources::BLOCK_THREADS;
+          p.shared_bytes = MixedResources::SHARED_BYTES;
+        }
       }
     } else if constexpr (MT != ModelType::DOTS3_SWA) {
       if (p.implementation == Implementation::SwapAB) {
@@ -172,7 +179,7 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
       RES(DSV4_1_INLINE);
     }
 #undef RES
-    if (is_dsv41(mt) && p.implementation == Implementation::Ordinary) set_fp8_decode_resources(p);
+    if (uses_cute_fp8_decode_compat(mt, p.implementation)) set_fp8_decode_resources(p);
   } else if (requested == NumericRoute::FullBF16) {
     p.implementation = Implementation::FullBF16;
     p.head_blocks = (m.heads + 15) / 16;
@@ -221,9 +228,9 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
     p.active_splits = 1;
     p.merge = Merge::Direct;
     p.specialized_heads = m.heads;
-#define RES(M)                          \
-  case ModelType::M:                    \
-    prefill_resources<ModelType::M>(p); \
+#define RES(M)                                         \
+  case ModelType::M:                                   \
+    prefill_resources<ModelType::M>(p, caps.sm_count); \
     break
     switch (mt) {
       RES(DSV3_2);

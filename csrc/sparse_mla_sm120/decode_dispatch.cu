@@ -11,8 +11,8 @@ namespace flashinfer::sparse_mla_sm120 {
 
 cudaError_t dispatch_decode(const execution::AttentionParams& p,
                             const execution::ExecutionPlan& plan, cudaStream_t stream) {
-  const bool compatibility = is_dsv41(static_cast<ModelType>(plan.metadata.model)) &&
-                             plan.implementation == execution::Implementation::Ordinary;
+  const bool compatibility = execution::uses_cute_fp8_decode_compat(
+      static_cast<ModelType>(plan.metadata.model), plan.implementation);
   if (!compatibility && plan.implementation != execution::Implementation::Dsv4Fp8SplitKVDecode)
     return dispatch_legacy_decode(p, plan, stream);
   const auto& m = plan.metadata;
@@ -55,12 +55,15 @@ cudaError_t dispatch_decode(const execution::AttentionParams& p,
   a.chunks_per_block = compatibility ? plan.cpb : 0;
   a.indices_stride = m.indices_stride;
   a.extra_indices_stride = m.extra_indices_stride;
-  auto launch = [&](auto groups, auto fused, auto split, auto inline_scale, auto partial) {
+  auto launch = [&](auto groups, auto fused, auto split, auto inline_scale, auto partial,
+                    auto extra_fp4) {
     constexpr int W = decltype(groups)::value;
     constexpr bool PartialOnly = decltype(partial)::value;
     constexpr bool Mega = decltype(fused)::value;
-    auto kernel = dsv4_fp8_splitkv_decode::decode<W, Mega, decltype(split)::value,
-                                                  decltype(inline_scale)::value, PartialOnly>;
+    constexpr bool ExtraFp4 = decltype(extra_fp4)::value;
+    auto kernel =
+        dsv4_fp8_splitkv_decode::decode<W, Mega, decltype(split)::value,
+                                        decltype(inline_scale)::value, PartialOnly, ExtraFp4>;
     static thread_local bool configured[32] = {};
     auto status = configure_dynamic_smem_per_device(
         kernel, sizeof(dsv4_fp8_splitkv_decode::Shared<W>), configured);
@@ -97,29 +100,37 @@ cudaError_t dispatch_decode(const execution::AttentionParams& p,
     }
     return cudaSuccess;
   };
-  auto heads = [&](auto fused, auto inline_scale, auto partial) {
+  auto heads = [&](auto fused, auto inline_scale, auto partial, auto extra_fp4) {
     if (compatibility) {
       if (m.heads <= 8)
-        return a.splits == 8 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                             : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial);
-      return a.splits == 8 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                           : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial);
+        return a.splits == 8
+                   ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial, extra_fp4)
+                   : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial,
+                            extra_fp4);
+      return a.splits == 8
+                 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial, extra_fp4)
+                 : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial, extra_fp4);
     }
     if (m.heads == 8)
-      return a.splits == 8 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                           : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial);
+      return a.splits == 8
+                 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial, extra_fp4)
+                 : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial, extra_fp4);
     if (m.heads <= 64)
-      return a.splits == 8 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                           : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial);
+      return a.splits == 8
+                 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial, extra_fp4)
+                 : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial, extra_fp4);
     return cudaErrorInvalidValue;
   };
-  auto layout = [&](auto inlined) {
-    if (!p.mega.output) return heads(std::false_type{}, inlined, std::true_type{});
-    if (compatibility) return heads(std::true_type{}, inlined, std::true_type{});
-    return heads(std::true_type{}, inlined, std::false_type{});
+  auto layout = [&](auto inlined, auto extra_fp4) {
+    if (!p.mega.output) return heads(std::false_type{}, inlined, std::true_type{}, extra_fp4);
+    if (compatibility) return heads(std::true_type{}, inlined, std::true_type{}, extra_fp4);
+    return heads(std::true_type{}, inlined, std::false_type{}, extra_fp4);
   };
-  return m.model == int(ModelType::DSV4_1_INLINE) ? layout(std::true_type{})
-                                                  : layout(std::false_type{});
+  auto dispatch_fp4 = [&](auto inlined) {
+    return m.extra_fp4 ? layout(inlined, std::true_type{}) : layout(inlined, std::false_type{});
+  };
+  return m.model == int(ModelType::DSV4_1_INLINE) ? dispatch_fp4(std::true_type{})
+                                                  : dispatch_fp4(std::false_type{});
 }
 
 namespace execution {
