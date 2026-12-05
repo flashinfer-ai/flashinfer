@@ -144,11 +144,23 @@ def _select(
             f"backend {backend!r} is not supported; accepted: {list(_PUBLIC_BACKENDS)}"
         )
     options = dict(options or {})
+    key = tuple(
+        sorted((k, None if torch.is_tensor(v) else v) for k, v in options.items())
+    )
+    name = _select_impl(device, pv_format, key)
+    return name, _IMPLS[name], options
+
+
+# supports() decides from the option names and non-tensor values only, so the verdict is cached per call signature.
+@functools.lru_cache(maxsize=256)
+def _select_impl(
+    device: torch.device, pv_format: Optional[str], option_key: Tuple[Any, ...]
+) -> str:
     reasons = []
     for name, impl in _IMPLS.items():
-        reason = impl.supports(device, pv_format, options)
+        reason = impl.supports(device, pv_format, dict(option_key))
         if reason is None:
-            return name, impl, options
+            return name
         reasons.append(f"{name}: {reason}")
     raise NotImplementedError(
         "deco_attention has no implementation for this call: " + "; ".join(reasons)

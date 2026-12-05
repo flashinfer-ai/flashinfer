@@ -23,8 +23,9 @@ import torch
 import flashinfer
 
 D = 128
-# Relative L2 error of O vs the fp32 reference: measured on B300 at these shapes, bound = measured x ~1.3.
-REL_L2_BOUND = {"randn": 0.17, "outlier": 0.18, "peaky": 0.42}
+# Relative L2 error of O vs the fp32 reference. Max measured on B300 at these shapes: randn 0.126, outlier 0.107,
+# peaky 0.282; bound = measured x ~1.3.
+REL_L2_BOUND = {"randn": 0.17, "outlier": 0.14, "peaky": 0.37}
 
 
 def _supported() -> bool:
