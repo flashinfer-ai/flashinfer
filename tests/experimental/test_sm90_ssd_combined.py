@@ -130,6 +130,9 @@ def _make_inputs(
     use_z: bool = True,
     use_dt_bias: bool = True,
     use_initial_states: bool = True,
+    state_dtype: torch.dtype = torch.float32,
+    dt_dtype: torch.dtype = torch.float32,
+    dt_bias_dtype: torch.dtype = torch.float32,
     device: str = "cuda",
 ) -> dict:
     """Create reproducible random inputs matching the SM90 SSD contract."""
@@ -147,12 +150,12 @@ def _make_inputs(
     C = _randn(
         (batch, seqlen, ngroups, dstate), dtype=torch.bfloat16, mult=0.25 * scale
     )
-    dt = _randn((batch, seqlen, nheads), dtype=torch.float32) - 1.5
+    dt = (_randn((batch, seqlen, nheads), dtype=torch.float32) - 1.5).to(dt_dtype)
     A = -(
         torch.rand((nheads,), generator=gen, device=device, dtype=torch.float32) * 0.5
         + 0.1
     )
-    dt_bias = _randn((nheads,), dtype=torch.float32, mult=0.3) if use_dt_bias else None
+    dt_bias = _randn((nheads,), dtype=dt_bias_dtype, mult=0.3) if use_dt_bias else None
 
     if d_mode == "1d":
         D = _randn((nheads,), dtype=torch.bfloat16)
@@ -167,7 +170,7 @@ def _make_inputs(
         else None
     )
     initial_states = (
-        _randn((batch, nheads, headdim, dstate), dtype=torch.float32, mult=0.2 * scale)
+        _randn((batch, nheads, headdim, dstate), dtype=state_dtype, mult=0.2 * scale)
         if use_initial_states
         else None
     )
@@ -1072,3 +1075,195 @@ def test_super_chunk_fast_decay_regimes(a_scale: float):
     assert torch.isfinite(got_out).all()
     assert got_fs is not None and torch.isfinite(got_fs).all()
     _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+
+# ---------------------------------------------------------------------------
+# Section G: Multi-Dtype State & dt/dt_bias Support (Step 6.1)
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("use_init", [False, True])
+@pytest.mark.parametrize(
+    "nheads,seqlen",
+    [
+        (8, 300),  # 4-kernel path + scalar pass_state
+        (32, 4240),  # super-chunk path + vec4 pass_state
+    ],
+    ids=["4kernel-H8", "superchunk-H32"],
+)
+def test_multi_dtype_states(state_dtype, use_init, nheads, seqlen):
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=seqlen,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="1d",
+        use_z=False,
+        use_initial_states=use_init,
+        state_dtype=state_dtype,
+        seed=201,
+    )
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
+
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, dt_softplus=True, state_dtype=state_dtype
+    )
+    assert got_fs is not None
+    assert got_fs.dtype == state_dtype
+    fs_tol = {
+        torch.float32: 1e-3,
+        torch.float16: 2e-3,
+        torch.bfloat16: 1e-2,
+    }[state_dtype]
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs, fs_rel_l2_tol=fs_tol)
+
+    # Caller-provided final_states buffer should match bitwise without passing state_dtype
+    fs_buf = torch.empty_like(got_fs)
+    got_out2, got_fs2 = sm90_ssd_combined_fwd(
+        **inputs, dt_softplus=True, final_states=fs_buf
+    )
+    assert got_fs2 is fs_buf
+    assert torch.equal(got_out2, got_out)
+    assert torch.equal(got_fs2, got_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "nheads,seqlen",
+    [(8, 300), (32, 4240)],
+    ids=["4kernel-H8", "superchunk-H32"],
+)
+def test_return_final_states_false_matches_bitwise(state_dtype, nheads, seqlen):
+    for use_init in (False, True):
+        inputs = _make_inputs(
+            batch=1,
+            seqlen=seqlen,
+            nheads=nheads,
+            ngroups=1,
+            headdim=64,
+            dstate=128,
+            d_mode="1d",
+            use_z=False,
+            use_initial_states=use_init,
+            state_dtype=state_dtype,
+            seed=211,
+        )
+        out_with_fs, fs = sm90_ssd_combined_fwd(
+            **inputs,
+            dt_softplus=True,
+            state_dtype=state_dtype,
+            return_final_states=True,
+        )
+        assert fs is not None and fs.dtype == state_dtype
+
+        out_no_fs, fs_none = sm90_ssd_combined_fwd(
+            **inputs,
+            dt_softplus=True,
+            state_dtype=state_dtype,
+            return_final_states=False,
+        )
+        assert fs_none is None
+        assert torch.equal(out_no_fs, out_with_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "dt_dtype,dt_bias_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ],
+    ids=["dt_bf16-bias_bf16", "dt_bf16-bias_fp32", "dt_fp32-bias_bf16"],
+)
+@pytest.mark.parametrize(
+    "nheads,seqlen",
+    [(8, 300), (32, 4240)],
+    ids=["4kernel-H8", "superchunk-H32"],
+)
+def test_bf16_dt_and_dt_bias(dt_dtype, dt_bias_dtype, nheads, seqlen):
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=seqlen,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="1d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+        dt_dtype=dt_dtype,
+        dt_bias_dtype=dt_bias_dtype,
+        seed=223,
+    )
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+    # Standalone chunk_cumsum + 5-stage pipeline must also accept bf16 dt / dt_bias.
+    if nheads == 8:
+        dt_proc, dA_cs = chunk_cumsum(
+            inputs["dt"],
+            inputs["A"],
+            dt_bias=inputs["dt_bias"],
+            dt_softplus=True,
+        )
+        S_local = chunk_state(inputs["x"], inputs["B"], dt_proc, dA_cs)
+        S_in, fs_stage = pass_state(S_local, dA_cs, inputs["initial_states"])
+        CB = bmm_cb(inputs["B"], inputs["C"])
+        out_stage = chunk_scan(
+            inputs["x"],
+            inputs["C"],
+            CB,
+            dt_proc,
+            dA_cs,
+            S_in,
+            D=inputs["D"],
+            z=inputs["z"],
+        )
+        assert torch.equal(out_stage, got_out)
+        assert got_fs is not None and torch.equal(fs_stage, got_fs)
+
+
+@_requires_sm90
+def test_step6_1_dtype_validation_errors():
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=128,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        state_dtype=torch.bfloat16,
+        seed=233,
+    )
+    # state_dtype mismatch against initial_states
+    with pytest.raises(ValueError, match="initial_states dtype"):
+        sm90_ssd_combined_fwd(**inputs, state_dtype=torch.float32)
+
+    # state_dtype mismatch against final_states
+    bad_fs = torch.empty_like(inputs["initial_states"], dtype=torch.float16)
+    with pytest.raises(ValueError, match="final_states dtype"):
+        sm90_ssd_combined_fwd(**inputs, final_states=bad_fs)
+
+    # Unsupported state_dtype
+    with pytest.raises(ValueError, match="state_dtype"):
+        sm90_ssd_combined_fwd(
+            **{**inputs, "initial_states": None}, state_dtype=torch.float64
+        )
+
+    # Unsupported dt dtype
+    with pytest.raises(ValueError, match="dt must be"):
+        sm90_ssd_combined_fwd(**{**inputs, "dt": inputs["dt"].to(torch.float16)})
+
+    # Unsupported dt_bias dtype
+    with pytest.raises(ValueError, match="dt_bias must be"):
+        sm90_ssd_combined_fwd(
+            **{**inputs, "dt_bias": inputs["dt_bias"].to(torch.float16)}
+        )

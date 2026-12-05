@@ -20,6 +20,8 @@ import torch
 from .jit import get_sm90_ssd_module
 
 _SM_COUNT_CACHE: Dict[int, int] = {}
+_VALID_DT_DTYPES = (torch.float32, torch.bfloat16)
+_VALID_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 def _get_sm_count(device: torch.device) -> int:
@@ -55,8 +57,8 @@ def chunk_cumsum(
         )
     if not dt.is_cuda:
         raise ValueError(f"dt must be a CUDA tensor, got device {dt.device}")
-    if dt.dtype != torch.float32:
-        raise ValueError(f"dt must be float32, got {dt.dtype}")
+    if dt.dtype not in _VALID_DT_DTYPES:
+        raise ValueError(f"dt must be float32 or bfloat16, got {dt.dtype}")
     if not dt.is_contiguous():
         raise ValueError("dt must be contiguous")
 
@@ -86,8 +88,10 @@ def chunk_cumsum(
             raise ValueError(
                 f"dt_bias must have shape ({nheads},), got {dt_bias.shape}"
             )
-        if dt_bias.dtype != torch.float32:
-            raise ValueError(f"dt_bias must be float32, got {dt_bias.dtype}")
+        if dt_bias.dtype not in _VALID_DT_DTYPES:
+            raise ValueError(
+                f"dt_bias must be float32 or bfloat16, got {dt_bias.dtype}"
+            )
         if not dt_bias.is_contiguous():
             raise ValueError("dt_bias must be contiguous")
 
@@ -198,6 +202,7 @@ def pass_state(
     dA_cs: torch.Tensor,  # shape [batch, nheads, nchunks, 128]
     # shape [batch, nheads, dDim, nDim] or None
     init_state: Optional[torch.Tensor] = None,
+    state_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if S_local.ndim != 5:
         raise ValueError(
@@ -230,6 +235,18 @@ def pass_state(
     if not dA_cs.is_contiguous():
         raise ValueError("dA_cs must be contiguous")
 
+    if state_dtype is None:
+        resolved_state_dtype = (
+            init_state.dtype if init_state is not None else torch.float32
+        )
+    else:
+        resolved_state_dtype = state_dtype
+    if resolved_state_dtype not in _VALID_STATE_DTYPES:
+        raise ValueError(
+            "state_dtype must be float32, bfloat16, or float16, "
+            f"got {resolved_state_dtype}"
+        )
+
     if init_state is not None:
         expected_init_shape = (batch, nheads, dDim, nDim)
         if not init_state.is_cuda or init_state.device != S_local.device:
@@ -240,15 +257,18 @@ def pass_state(
             raise ValueError(
                 f"init_state must have shape {expected_init_shape}, got {init_state.shape}"
             )
-        if init_state.dtype != torch.float32:
-            raise ValueError(f"init_state must be float32, got {init_state.dtype}")
+        if init_state.dtype != resolved_state_dtype:
+            raise ValueError(
+                f"init_state dtype {init_state.dtype} doesn't match "
+                f"state_dtype {resolved_state_dtype}"
+            )
         if not init_state.is_contiguous():
             raise ValueError("init_state must be contiguous")
 
     S_in = torch.empty_like(S_local)
     final_state = torch.empty(
         (batch, nheads, dDim, nDim),
-        dtype=torch.float32,
+        dtype=resolved_state_dtype,
         device=S_local.device,
     )
 
@@ -460,20 +480,25 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 def sm90_ssd_combined_fwd(
     x: torch.Tensor,  # [batch, seq_len, nheads, dDim] (bf16)
-    dt: torch.Tensor,  # [batch, seq_len, nheads] (fp32)
+    dt: torch.Tensor,  # [batch, seq_len, nheads] (fp32 or bf16)
     A: torch.Tensor,  # [nheads] (fp32)
     B: torch.Tensor,  # [batch, seq_len, ngroups, nDim] (bf16)
     C: torch.Tensor,  # [batch, seq_len, ngroups, nDim] (bf16)
     chunk_size: int = 128,
     D: Optional[torch.Tensor] = None,  # [nheads] or [nheads, dDim] (bf16)
     z: Optional[torch.Tensor] = None,  # [batch, seq_len, nheads, dDim] (bf16)
-    dt_bias: Optional[torch.Tensor] = None,  # [nheads] (fp32)
+    dt_bias: Optional[torch.Tensor] = None,  # [nheads] (fp32 or bf16)
     dt_softplus: bool = False,
     dt_limit: Tuple[float, float] = (0.0, float("inf")),
-    initial_states: Optional[torch.Tensor] = None,  # [batch, nheads, dDim, nDim] (fp32)
+    initial_states: Optional[
+        torch.Tensor
+    ] = None,  # [batch, nheads, dDim, nDim] (fp32/bf16/fp16)
     out: Optional[torch.Tensor] = None,  # [batch, seq_len, nheads, dDim] (bf16)
-    final_states: Optional[torch.Tensor] = None,  # [batch, nheads, dDim, nDim] (fp32)
+    final_states: Optional[
+        torch.Tensor
+    ] = None,  # [batch, nheads, dDim, nDim] (fp32/bf16/fp16)
     return_final_states: bool = True,
+    state_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Run all 5 SM90 Mamba2 SSD prefill stages in a single C++ TVM-FFI call.
 
@@ -509,8 +534,8 @@ def sm90_ssd_combined_fwd(
         raise ValueError(
             f"dt must have shape {(batch, seq_len, nheads)}, got {dt.shape}"
         )
-    if dt.dtype != torch.float32:
-        raise ValueError(f"dt must be float32, got {dt.dtype}")
+    if dt.dtype not in _VALID_DT_DTYPES:
+        raise ValueError(f"dt must be float32 or bfloat16, got {dt.dtype}")
     if not dt.is_contiguous():
         raise ValueError("dt must be contiguous")
 
@@ -577,14 +602,29 @@ def sm90_ssd_combined_fwd(
             raise ValueError(
                 f"dt_bias must be on {dev} with shape ({nheads},), got {dt_bias.shape} on {dt_bias.device}"
             )
-        if dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
-            raise ValueError("dt_bias must be contiguous float32")
+        if dt_bias.dtype not in _VALID_DT_DTYPES or not dt_bias.is_contiguous():
+            raise ValueError("dt_bias must be contiguous float32 or bfloat16")
 
     if len(dt_limit) != 2:
         raise ValueError(f"dt_limit must be a 2-tuple (dt_min, dt_max), got {dt_limit}")
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
+
+    if state_dtype is None:
+        if initial_states is not None:
+            resolved_state_dtype = initial_states.dtype
+        elif final_states is not None:
+            resolved_state_dtype = final_states.dtype
+        else:
+            resolved_state_dtype = torch.float32
+    else:
+        resolved_state_dtype = state_dtype
+    if resolved_state_dtype not in _VALID_STATE_DTYPES:
+        raise ValueError(
+            "state_dtype must be float32, bfloat16, or float16, "
+            f"got {resolved_state_dtype}"
+        )
 
     state_shape = (batch, nheads, dDim, nDim)
     if initial_states is not None:
@@ -597,8 +637,13 @@ def sm90_ssd_combined_fwd(
                 f"initial_states must be on {dev} with shape {state_shape}, "
                 f"got {initial_states.shape} on {initial_states.device}"
             )
-        if initial_states.dtype != torch.float32 or not initial_states.is_contiguous():
-            raise ValueError("initial_states must be contiguous float32")
+        if initial_states.dtype != resolved_state_dtype:
+            raise ValueError(
+                f"initial_states dtype {initial_states.dtype} doesn't match "
+                f"state_dtype {resolved_state_dtype}"
+            )
+        if not initial_states.is_contiguous():
+            raise ValueError("initial_states must be contiguous")
 
     input_tensors = [
         t for t in (x, dt, A, B, C, D, z, dt_bias, initial_states) if t is not None
@@ -616,6 +661,7 @@ def sm90_ssd_combined_fwd(
     else:
         out = torch.empty_like(x)
 
+    final_states_buf: Optional[torch.Tensor]
     if final_states is not None:
         if not return_final_states:
             raise ValueError(
@@ -630,15 +676,24 @@ def sm90_ssd_combined_fwd(
                 f"final_states must be on {dev} with shape {state_shape}, "
                 f"got {final_states.shape} on {final_states.device}"
             )
-        if final_states.dtype != torch.float32 or not final_states.is_contiguous():
-            raise ValueError("final_states must be contiguous float32")
+        if final_states.dtype != resolved_state_dtype:
+            raise ValueError(
+                f"final_states dtype {final_states.dtype} doesn't match "
+                f"state_dtype {resolved_state_dtype}"
+            )
+        if not final_states.is_contiguous():
+            raise ValueError("final_states must be contiguous")
         if _tensors_overlap(final_states, out) or any(
             _tensors_overlap(final_states, inp) for inp in input_tensors
         ):
             raise ValueError("final_states must not overlap out or input tensors")
         final_states_buf = final_states
+    elif return_final_states:
+        final_states_buf = torch.empty(
+            state_shape, dtype=resolved_state_dtype, device=dev
+        )
     else:
-        final_states_buf = torch.empty(state_shape, dtype=torch.float32, device=dev)
+        final_states_buf = None
 
     _check_alignment(x, "x", 16)
     _check_alignment(B, "B", 16)
@@ -713,4 +768,4 @@ def sm90_ssd_combined_fwd(
         final_states_buf,
     )
 
-    return out, (final_states_buf if return_final_states else None)
+    return out, final_states_buf

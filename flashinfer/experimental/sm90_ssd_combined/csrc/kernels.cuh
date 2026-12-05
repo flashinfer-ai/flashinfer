@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -31,6 +32,75 @@ constexpr int kMaxCudaDevices = 64;
 constexpr int kChunkSize = 128;
 constexpr int kWarpSize = 32;
 constexpr float kLog2E = 1.4426950408889634f;
+
+enum class StateDtype : int {
+  kFP32 = 0,
+  kBF16 = 1,
+  kFP16 = 2,
+};
+
+__device__ __forceinline__ float load_dt_as_float(const void* ptr, int64_t idx, bool is_bf16) {
+  return is_bf16 ? __bfloat162float(static_cast<const __nv_bfloat16*>(ptr)[idx])
+                 : static_cast<const float*>(ptr)[idx];
+}
+
+__device__ __forceinline__ float load_state_as_float(const float* p, int64_t idx) { return p[idx]; }
+__device__ __forceinline__ float load_state_as_float(const __nv_bfloat16* p, int64_t idx) {
+  return __bfloat162float(p[idx]);
+}
+__device__ __forceinline__ float load_state_as_float(const __half* p, int64_t idx) {
+  return __half2float(p[idx]);
+}
+
+__device__ __forceinline__ void store_float_as_state(float* p, int64_t idx, float v) { p[idx] = v; }
+__device__ __forceinline__ void store_float_as_state(__nv_bfloat16* p, int64_t idx, float v) {
+  p[idx] = __float2bfloat16_rn(v);
+}
+__device__ __forceinline__ void store_float_as_state(__half* p, int64_t idx, float v) {
+  p[idx] = __float2half_rn(v);
+}
+
+struct alignas(8) Bf16x4 {
+  __nv_bfloat162 lo;
+  __nv_bfloat162 hi;
+};
+
+struct alignas(8) Halfx4 {
+  __half2 lo;
+  __half2 hi;
+};
+
+__device__ __forceinline__ float4 load_state_vec4_as_float4(const float* p, int64_t vec_idx) {
+  return reinterpret_cast<const float4*>(p)[vec_idx];
+}
+__device__ __forceinline__ float4 load_state_vec4_as_float4(const __nv_bfloat16* p,
+                                                            int64_t vec_idx) {
+  const Bf16x4 raw = reinterpret_cast<const Bf16x4*>(p)[vec_idx];
+  const float2 f01 = __bfloat1622float2(raw.lo);
+  const float2 f23 = __bfloat1622float2(raw.hi);
+  return make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+__device__ __forceinline__ float4 load_state_vec4_as_float4(const __half* p, int64_t vec_idx) {
+  const Halfx4 raw = reinterpret_cast<const Halfx4*>(p)[vec_idx];
+  const float2 f01 = __half22float2(raw.lo);
+  const float2 f23 = __half22float2(raw.hi);
+  return make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+
+__device__ __forceinline__ void store_float4_as_state_vec4(float* p, int64_t vec_idx, float4 v) {
+  reinterpret_cast<float4*>(p)[vec_idx] = v;
+}
+__device__ __forceinline__ void store_float4_as_state_vec4(__nv_bfloat16* p, int64_t vec_idx,
+                                                           float4 v) {
+  const Bf16x4 raw{__float22bfloat162_rn(make_float2(v.x, v.y)),
+                   __float22bfloat162_rn(make_float2(v.z, v.w))};
+  reinterpret_cast<Bf16x4*>(p)[vec_idx] = raw;
+}
+__device__ __forceinline__ void store_float4_as_state_vec4(__half* p, int64_t vec_idx, float4 v) {
+  const Halfx4 raw{__float22half2_rn(make_float2(v.x, v.y)),
+                   __float22half2_rn(make_float2(v.z, v.w))};
+  reinterpret_cast<Halfx4*>(p)[vec_idx] = raw;
+}
 
 // Fast base-2 exponential helper for non-positive exponents (1 MUFU ex2.approx vs ~15-op IEEE
 // expf).
@@ -87,10 +157,12 @@ __device__ __host__ __forceinline__ void super_chunk_range(int sc, int nchunks, 
 // Stage 1a: chunk_cumsum
 // ---------------------------------------------------------------------------
 
-__global__ void chunk_cumsum_kernel(const float* __restrict__ dt,       // [batch, seq_len, nheads]
-                                    const float* __restrict__ A,        // [nheads]
-                                    const float* __restrict__ dt_bias,  // [nheads] or nullptr
-                                    int seq_len, bool dt_softplus, float dt_min, float dt_max,
+__global__ void chunk_cumsum_kernel(const void* __restrict__ dt,  // [batch, seq_len, nheads]
+                                    bool dt_is_bf16,
+                                    const float* __restrict__ A,       // [nheads]
+                                    const void* __restrict__ dt_bias,  // [nheads] or nullptr
+                                    bool dt_bias_is_bf16, int seq_len, bool dt_softplus,
+                                    float dt_min, float dt_max,
                                     float* __restrict__ dt_proc,  // [batch, nheads, nchunks, 128]
                                     float* __restrict__ dA_cs     // [batch, nheads, nchunks, 128]
 ) {
@@ -103,15 +175,16 @@ __global__ void chunk_cumsum_kernel(const float* __restrict__ dt,       // [batc
   const int warp = tid / kWarpSize, lane = tid % kWarpSize;
   const int t = ch * kChunkSize + tid;
 
-  const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
+  const int64_t dt_batch_offset = static_cast<int64_t>(b) * seq_len * nheads;
 
   float dt_val = 0.0f;
   float dA = 0.0f;
 
   if (t < seq_len) {
-    dt_val = dt_base[static_cast<int64_t>(t) * nheads + h];
+    dt_val =
+        load_dt_as_float(dt, dt_batch_offset + static_cast<int64_t>(t) * nheads + h, dt_is_bf16);
     if (dt_bias != nullptr) {
-      dt_val += dt_bias[h];
+      dt_val += load_dt_as_float(dt_bias, h, dt_bias_is_bf16);
     }
     if (dt_softplus) {
       // Overflow-safe softplus: max(x, 0) + log1p(exp(-|x|))
@@ -152,19 +225,22 @@ __global__ void chunk_cumsum_kernel(const float* __restrict__ dt,       // [batc
   dA_cs[out_idx] = dA;
 }
 
-inline cudaError_t launch_chunk_cumsum(const float* dt,       // [batch, seq_len, nheads]
-                                       const float* A,        // [nheads]
-                                       const float* dt_bias,  // [nheads] or nullptr
-                                       bool dt_softplus, float dt_min, float dt_max, int batch,
-                                       int seq_len, int nchunks, int nheads,
+inline cudaError_t launch_chunk_cumsum(const void* dt,  // [batch, seq_len, nheads]
+                                       bool dt_is_bf16,
+                                       const float* A,       // [nheads]
+                                       const void* dt_bias,  // [nheads] or nullptr
+                                       bool dt_bias_is_bf16, bool dt_softplus, float dt_min,
+                                       float dt_max, int batch, int seq_len, int nchunks,
+                                       int nheads,
                                        float* dt_proc,  // [batch, nheads, nchunks, 128]
                                        float* dA_cs,    // [batch, nheads, nchunks, 128]
                                        cudaStream_t stream) {
   dim3 grid(nchunks, nheads, batch);
   dim3 block(kChunkSize);
 
-  chunk_cumsum_kernel<<<grid, block, 0, stream>>>(dt, A, dt_bias, seq_len, dt_softplus, dt_min,
-                                                  dt_max, dt_proc, dA_cs);
+  chunk_cumsum_kernel<<<grid, block, 0, stream>>>(dt, dt_is_bf16, A, dt_bias, dt_bias_is_bf16,
+                                                  seq_len, dt_softplus, dt_min, dt_max, dt_proc,
+                                                  dA_cs);
   return cudaGetLastError();
 }
 
@@ -176,10 +252,11 @@ template <bool kFuseCumsum>
 __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
     const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
     const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const float* __restrict__ dt,         // [batch, seq_len, nheads] (used iff kFuseCumsum)
-    const float* __restrict__ A,          // [nheads] (used iff kFuseCumsum)
-    const float* __restrict__ dt_bias,    // [nheads] or nullptr (used iff kFuseCumsum)
-    bool dt_softplus, float dt_min, float dt_max,
+    const void* __restrict__ dt,          // [batch, seq_len, nheads] (used iff kFuseCumsum)
+    bool dt_is_bf16,
+    const float* __restrict__ A,       // [nheads] (used iff kFuseCumsum)
+    const void* __restrict__ dt_bias,  // [nheads] or nullptr (used iff kFuseCumsum)
+    bool dt_bias_is_bf16, bool dt_softplus, float dt_min, float dt_max,
     float* __restrict__ dt_proc,  // [batch, nheads, nchunks, 128] (out if kFuseCumsum else in)
     float* __restrict__ dA_cs,    // [batch, nheads, nchunks, 128] (out if kFuseCumsum else in)
     int seq_len, int ngroups, int dDim, int ndTiles, int nDim, int nnTiles,
@@ -210,13 +287,14 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
 
   if constexpr (kFuseCumsum) {
     const int t = ch * kChunkSize + tid;
-    const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
+    const int64_t dt_batch_offset = static_cast<int64_t>(b) * seq_len * nheads;
     float dt_val = 0.0f;
     float dA = 0.0f;
     if (t < seq_len) {
-      dt_val = dt_base[static_cast<int64_t>(t) * nheads + h];
+      dt_val =
+          load_dt_as_float(dt, dt_batch_offset + static_cast<int64_t>(t) * nheads + h, dt_is_bf16);
       if (dt_bias != nullptr) {
-        dt_val += dt_bias[h];
+        dt_val += load_dt_as_float(dt_bias, h, dt_bias_is_bf16);
       }
       if (dt_softplus) {
         dt_val = fmaxf(dt_val, 0.0f) + log1pf(expf(-fabsf(dt_val)));
@@ -406,10 +484,11 @@ __device__ __forceinline__ void warp0_prefix_sum_4(float* s_warp_cs, int lane) {
 __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
     const __grid_constant__ CUtensorMap tmap_x,  // [batch, seq_len, nheads, dDim] box 64x64
     const __grid_constant__ CUtensorMap tmap_B,  // [batch, seq_len, ngroups, nDim] box 64x64
-    const float* __restrict__ dt,                // [batch, seq_len, nheads]
-    const float* __restrict__ A,                 // [nheads]
-    const float* __restrict__ dt_bias,           // [nheads] or nullptr
-    bool dt_softplus, float dt_min, float dt_max,
+    const void* __restrict__ dt,                 // [batch, seq_len, nheads]
+    bool dt_is_bf16,
+    const float* __restrict__ A,       // [nheads]
+    const void* __restrict__ dt_bias,  // [nheads] or nullptr
+    bool dt_bias_is_bf16, bool dt_softplus, float dt_min, float dt_max,
     float* __restrict__ dt_proc,  // [batch, nheads, nchunks, 128]
     float* __restrict__ dA_cs,    // [batch, nheads, nchunks, 128]
     int seq_len, int nchunks, int ngroups, int dDim, int ndTiles, int nDim, int nnTiles,
@@ -455,13 +534,17 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
   const int total_steps = (ch_end - ch_start) * 2;
   if (total_steps <= 0) return;
 
-  const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
+  const int64_t dt_batch_offset = static_cast<int64_t>(b) * seq_len * nheads;
   const float A_h = A[h];
-  const float dt_bias_h = (dt_bias != nullptr) ? dt_bias[h] : 0.0f;
+  const float dt_bias_h =
+      (dt_bias != nullptr) ? load_dt_as_float(dt_bias, h, dt_bias_is_bf16) : 0.0f;
 
   auto load_raw_dt = [&](int ch_c) -> float {
     const int t = ch_c * kChunkSize + tid;
-    return (t < seq_len) ? dt_base[static_cast<int64_t>(t) * nheads + h] : 0.0f;
+    return (t < seq_len)
+               ? load_dt_as_float(dt, dt_batch_offset + static_cast<int64_t>(t) * nheads + h,
+                                  dt_is_bf16)
+               : 0.0f;
   };
 
   // Issue first chunk's strided dt load before mbarrier_init so it hides behind init + TMA.
@@ -681,7 +764,7 @@ inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_le
   dim3 block(128);
 
   chunk_state_tc_kernel<false><<<grid, block, 0, stream>>>(
-      x, B, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, const_cast<float*>(dt_proc),
+      x, B, nullptr, false, nullptr, nullptr, false, false, 0.0f, 0.0f, const_cast<float*>(dt_proc),
       const_cast<float*>(dA_cs), seq_len, ngroups, dDim, ndTiles, nDim, nnTiles, S_local);
   return cudaGetLastError();
 }
@@ -689,11 +772,12 @@ inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_le
 inline cudaError_t launch_chunk_cumsum_state(
     const __nv_bfloat16* x,  // [batch, seq_len, nheads, dDim]
     const __nv_bfloat16* B,  // [batch, seq_len, ngroups, nDim]
-    const float* dt,         // [batch, seq_len, nheads]
-    const float* A,          // [nheads]
-    const float* dt_bias,    // [nheads] or nullptr
-    bool dt_softplus, float dt_min, float dt_max, int batch, int seq_len, int nchunks, int nheads,
-    int ngroups, int dDim, int nDim,
+    const void* dt,          // [batch, seq_len, nheads]
+    bool dt_is_bf16,
+    const float* A,       // [nheads]
+    const void* dt_bias,  // [nheads] or nullptr
+    bool dt_bias_is_bf16, bool dt_softplus, float dt_min, float dt_max, int batch, int seq_len,
+    int nchunks, int nheads, int ngroups, int dDim, int nDim,
     float* dt_proc,  // [batch, nheads, nchunks, 128]
     float* dA_cs,    // [batch, nheads, nchunks, 128]
     float* S_local,  // [batch, nchunks, nheads, dDim, nDim]
@@ -709,20 +793,21 @@ inline cudaError_t launch_chunk_cumsum_state(
   dim3 grid(nchunks, nheads * ndTiles * nnTiles, batch);
   dim3 block(128);
 
-  chunk_state_tc_kernel<true><<<grid, block, 0, stream>>>(x, B, dt, A, dt_bias, dt_softplus, dt_min,
-                                                          dt_max, dt_proc, dA_cs, seq_len, ngroups,
-                                                          dDim, ndTiles, nDim, nnTiles, S_local);
+  chunk_state_tc_kernel<true><<<grid, block, 0, stream>>>(
+      x, B, dt, dt_is_bf16, A, dt_bias, dt_bias_is_bf16, dt_softplus, dt_min, dt_max, dt_proc,
+      dA_cs, seq_len, ngroups, dDim, ndTiles, nDim, nnTiles, S_local);
   return cudaGetLastError();
 }
 
 inline cudaError_t launch_super_chunk_state(
     const __nv_bfloat16* x,  // [batch, seq_len, nheads, dDim]
     const __nv_bfloat16* B,  // [batch, seq_len, ngroups, nDim]
-    const float* dt,         // [batch, seq_len, nheads]
-    const float* A,          // [nheads]
-    const float* dt_bias,    // [nheads] or nullptr
-    bool dt_softplus, float dt_min, float dt_max, int batch, int seq_len, int nchunks, int num_sc,
-    int nheads, int ngroups, int dDim, int nDim,
+    const void* dt,          // [batch, seq_len, nheads]
+    bool dt_is_bf16,
+    const float* A,       // [nheads]
+    const void* dt_bias,  // [nheads] or nullptr
+    bool dt_bias_is_bf16, bool dt_softplus, float dt_min, float dt_max, int batch, int seq_len,
+    int nchunks, int num_sc, int nheads, int ngroups, int dDim, int nDim,
     float* dt_proc,    // [batch, nheads, nchunks, 128]
     float* dA_cs,      // [batch, nheads, nchunks, 128]
     float* S_sc,       // [batch, num_sc, nheads, dDim, nDim]
@@ -756,8 +841,8 @@ inline cudaError_t launch_super_chunk_state(
   if (attr_err != cudaSuccess) return attr_err;
 
   super_chunk_state_kernel<<<grid, block, kSmemBytes, stream>>>(
-      tmap_x, tmap_B, dt, A, dt_bias, dt_softplus, dt_min, dt_max, dt_proc, dA_cs, seq_len, nchunks,
-      ngroups, dDim, ndTiles, nDim, nnTiles, S_sc, dA_sc_end);
+      tmap_x, tmap_B, dt, dt_is_bf16, A, dt_bias, dt_bias_is_bf16, dt_softplus, dt_min, dt_max,
+      dt_proc, dA_cs, seq_len, nchunks, ngroups, dDim, ndTiles, nDim, nnTiles, S_sc, dA_sc_end);
   return cudaGetLastError();
 }
 
@@ -765,13 +850,14 @@ inline cudaError_t launch_super_chunk_state(
 // Stage 2 (K2): pass_state
 // ---------------------------------------------------------------------------
 
+template <typename StateT>
 __global__ void pass_state_kernel(
-    const float* S_local,                  // [batch, nchunks, nheads, dDim, nDim]
-    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, dA_stride]
-    const float* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
+    const float* S_local,                   // [batch, nchunks, nheads, dDim, nDim]
+    const float* __restrict__ dA_cs,        // [batch, nheads, nchunks, dA_stride]
+    const StateT* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
     int nchunks, int dA_stride, int dDim, int nDim,
-    float* S_in,                     // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
-    float* __restrict__ final_state  // [batch, nheads, dDim, nDim]
+    float* S_in,                      // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
+    StateT* __restrict__ final_state  // [batch, nheads, dDim, nDim] or nullptr
 ) {
   constexpr int kMaxCachedChunks = 256;
   __shared__ float s_decay[kMaxCachedChunks];
@@ -792,7 +878,7 @@ __global__ void pass_state_kernel(
   if (local_e_idx >= state_elems) return;
 
   const int64_t e_idx = (static_cast<int64_t>(b) * nheads + h) * state_elems + local_e_idx;
-  float running = (init_state != nullptr) ? init_state[e_idx] : 0.0f;
+  float running = (init_state != nullptr) ? load_state_as_float(init_state, e_idx) : 0.0f;
 
   const int64_t chunk_stride = static_cast<int64_t>(nheads) * state_elems;
   int64_t s_idx = (static_cast<int64_t>(b) * nchunks * nheads + h) * state_elems + local_e_idx;
@@ -815,23 +901,25 @@ __global__ void pass_state_kernel(
   {
     const int last_ch = nchunks - 1;
     S_in[s_idx] = running;
-    const float decay =
-        (last_ch < kMaxCachedChunks)
-            ? s_decay[last_ch]
-            : exp2_neg(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)]);
-    running = decay * running + cur_local;
+    if (final_state != nullptr) {
+      const float decay =
+          (last_ch < kMaxCachedChunks)
+              ? s_decay[last_ch]
+              : exp2_neg(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)]);
+      running = decay * running + cur_local;
+      store_float_as_state(final_state, e_idx, running);
+    }
   }
-
-  final_state[e_idx] = running;
 }
 
+template <typename StateT>
 __global__ void pass_state_vec4_kernel(
-    const float* S_local,                  // [batch, nchunks, nheads, dDim, nDim]
-    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, dA_stride]
-    const float* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
+    const float* S_local,                   // [batch, nchunks, nheads, dDim, nDim]
+    const float* __restrict__ dA_cs,        // [batch, nheads, nchunks, dA_stride]
+    const StateT* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
     int nchunks, int dA_stride, int dDim, int nDim,
-    float* S_in,                     // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
-    float* __restrict__ final_state  // [batch, nheads, dDim, nDim]
+    float* S_in,                      // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
+    StateT* __restrict__ final_state  // [batch, nheads, dDim, nDim] or nullptr
 ) {
   constexpr int kMaxCachedChunks = 256;
   __shared__ float s_decay[kMaxCachedChunks];
@@ -853,7 +941,7 @@ __global__ void pass_state_vec4_kernel(
 
   const int64_t elem_idx = (static_cast<int64_t>(b) * nheads + h) * vec_elems + local_elem_idx;
   float4 running =
-      (init_state != nullptr) ? reinterpret_cast<const float4*>(init_state)[elem_idx] : float4{};
+      (init_state != nullptr) ? load_state_vec4_as_float4(init_state, elem_idx) : float4{};
 
   const int64_t chunk_stride = static_cast<int64_t>(nheads) * vec_elems;
   int64_t s_idx = (static_cast<int64_t>(b) * nchunks * nheads + h) * vec_elems + local_elem_idx;
@@ -880,42 +968,72 @@ __global__ void pass_state_vec4_kernel(
     s_idx += chunk_stride;
   }
 
-  reinterpret_cast<float4*>(final_state)[elem_idx] = running;
+  if (final_state != nullptr) {
+    store_float4_as_state_vec4(final_state, elem_idx, running);
+  }
 }
 
-inline cudaError_t launch_pass_state(
-    const float* S_local,     // [batch, nchunks, nheads, dDim, nDim]
-    const float* dA_cs,       // [batch, nheads, nchunks, dA_stride]
-    const float* init_state,  // [batch, nheads, dDim, nDim] or nullptr
+template <typename StateT>
+inline cudaError_t launch_pass_state_typed(
+    const float* S_local,      // [batch, nchunks, nheads, dDim, nDim]
+    const float* dA_cs,        // [batch, nheads, nchunks, dA_stride]
+    const StateT* init_state,  // [batch, nheads, dDim, nDim] or nullptr
     int batch, int nchunks, int nheads, int dDim, int nDim,
-    float* S_in,         // [batch, nchunks, nheads, dDim, nDim]
-    float* final_state,  // [batch, nheads, dDim, nDim]
-    cudaStream_t stream, int dA_stride = kChunkSize) {
+    float* S_in,          // [batch, nchunks, nheads, dDim, nDim]
+    StateT* final_state,  // [batch, nheads, dDim, nDim] or nullptr
+    cudaStream_t stream, int dA_stride) {
   // Use float4 vectorization only when total vec4 warps >= 1024 (~2 warps per H100 warp
   // scheduler across 132 SMs, i.e. total_vec4 >= 32768). Below this threshold, scalar
   // 1-float/thread (still 128B-coalesced) maintains 4x higher warp occupancy to hide L2 latency.
+  constexpr size_t kStateVecAlign = 4 * sizeof(StateT);
   const int64_t total_vec4 = static_cast<int64_t>(batch) * nheads * ((dDim * nDim) / 4);
   const bool use_vec4 =
       (total_vec4 >= 32768) && ((dDim * nDim) % 4 == 0) &&
       (reinterpret_cast<uintptr_t>(S_local) % 16 == 0) &&
       (reinterpret_cast<uintptr_t>(S_in) % 16 == 0) &&
-      (reinterpret_cast<uintptr_t>(final_state) % 16 == 0) &&
-      (init_state == nullptr || reinterpret_cast<uintptr_t>(init_state) % 16 == 0);
+      (final_state == nullptr || reinterpret_cast<uintptr_t>(final_state) % kStateVecAlign == 0) &&
+      (init_state == nullptr || reinterpret_cast<uintptr_t>(init_state) % kStateVecAlign == 0);
   if (!use_vec4) {
     dim3 grid((dDim * nDim + 255) / 256, nheads, batch);
     dim3 block(256);
 
-    pass_state_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dA_stride,
-                                                  dDim, nDim, S_in, final_state);
+    pass_state_kernel<StateT><<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks,
+                                                          dA_stride, dDim, nDim, S_in, final_state);
   } else {
     const int vec_elems = (dDim * nDim) / 4;
     dim3 grid((vec_elems + 63) / 64, nheads, batch);
     dim3 block(64);
 
-    pass_state_vec4_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks,
-                                                       dA_stride, dDim, nDim, S_in, final_state);
+    pass_state_vec4_kernel<StateT><<<grid, block, 0, stream>>>(
+        S_local, dA_cs, init_state, nchunks, dA_stride, dDim, nDim, S_in, final_state);
   }
   return cudaGetLastError();
+}
+
+inline cudaError_t launch_pass_state(
+    const float* S_local,    // [batch, nchunks, nheads, dDim, nDim]
+    const float* dA_cs,      // [batch, nheads, nchunks, dA_stride]
+    const void* init_state,  // [batch, nheads, dDim, nDim] or nullptr
+    int batch, int nchunks, int nheads, int dDim, int nDim,
+    float* S_in,        // [batch, nchunks, nheads, dDim, nDim]
+    void* final_state,  // [batch, nheads, dDim, nDim] or nullptr
+    cudaStream_t stream, int dA_stride = kChunkSize, StateDtype state_dtype = StateDtype::kFP32) {
+  switch (state_dtype) {
+    case StateDtype::kFP32:
+      return launch_pass_state_typed<float>(S_local, dA_cs, static_cast<const float*>(init_state),
+                                            batch, nchunks, nheads, dDim, nDim, S_in,
+                                            static_cast<float*>(final_state), stream, dA_stride);
+    case StateDtype::kBF16:
+      return launch_pass_state_typed<__nv_bfloat16>(
+          S_local, dA_cs, static_cast<const __nv_bfloat16*>(init_state), batch, nchunks, nheads,
+          dDim, nDim, S_in, static_cast<__nv_bfloat16*>(final_state), stream, dA_stride);
+    case StateDtype::kFP16:
+      return launch_pass_state_typed<__half>(S_local, dA_cs, static_cast<const __half*>(init_state),
+                                             batch, nchunks, nheads, dDim, nDim, S_in,
+                                             static_cast<__half*>(final_state), stream, dA_stride);
+    default:
+      return cudaErrorInvalidValue;
+  }
 }
 
 // ---------------------------------------------------------------------------
