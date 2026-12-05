@@ -498,7 +498,10 @@ def get_gemm_module():
                 return ("cublasLt", tuple(identity_buf.tolist()))
 
             def can_resolve_tactic(self, inputs, tactic):
-                return _is_cublaslt_algo_tactic(tactic)
+                return (
+                    _is_cublaslt_algo_tactic(tactic)
+                    and not torch.cuda.is_current_stream_capturing()
+                )
 
             def _local_descriptor(self, inputs, identity):
                 _, identity_cache = self._get_algos_and_identities(inputs)

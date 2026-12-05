@@ -2924,16 +2924,10 @@ class AutoTuner:
                     if blocked(type(r).__name__, stored_tactic):
                         continue
                     tactic = stored_tactic
-                    if r.can_resolve_tactic(inputs, stored_tactic):
-                        try:
-                            tactic = r.resolve_tactic(inputs, stored_tactic)
-                            winners[cache_key] = (tactic, stored_profile)
-                        except Exception:
-                            continue
                     if not self._tactic_still_valid(
                         r,
                         inputs,
-                        tactic,
+                        stored_tactic,
                         custom_op,
                         "memory",
                         validation_profile=validation_profile,
@@ -2946,6 +2940,12 @@ class AutoTuner:
                         # Fall through: another runner, a disk source, or
                         # (in tuning mode) a re-profile may still serve.
                         continue
+                    if r.can_resolve_tactic(inputs, stored_tactic):
+                        try:
+                            tactic = r.resolve_tactic(inputs, stored_tactic)
+                            winners[cache_key] = (tactic, stored_profile)
+                        except Exception:
+                            continue
                     if profiling_candidates is not None:
                         covered = self._profiling_cache_candidates.get(
                             (winner_identity, cache_key)
