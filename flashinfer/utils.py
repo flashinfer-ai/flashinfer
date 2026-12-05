@@ -1022,6 +1022,43 @@ def get_device_sm_count(device: torch.device) -> int:
     return get_device_properties(device).multi_processor_count
 
 
+_sm_budget: Optional[int] = None
+
+
+@contextlib.contextmanager
+def sm_budget(num_sms: int):
+    """Cap the SMs that persistent kernels launched inside the block may use.
+
+    A static persistent kernel fixes each cluster's work at launch, so a kernel
+    on another stream that holds a few SMs delays it until those SMs free up.
+    Under a budget, kernels that honor it size their grid to ``num_sms`` SMs and
+    leave the rest free. Nested budgets keep the smaller value. The budget is
+    part of the compile and autotune cache keys, so each budget gets its own
+    kernels and tactics, and a CUDA graph keeps the budget it was captured with.
+
+    Honored by the CuTe-DSL ``mm_mxfp8`` and ``mm_fp4`` backends.
+    """
+    global _sm_budget
+    if num_sms < 1:
+        raise ValueError(f"SM budget must be positive, got {num_sms}")
+    previous = _sm_budget
+    _sm_budget = num_sms if previous is None else min(previous, num_sms)
+    try:
+        yield
+    finally:
+        _sm_budget = previous
+
+
+def get_sm_budget() -> Optional[int]:
+    """The SM budget set by :func:`sm_budget`, or None outside one."""
+    return _sm_budget
+
+
+def sm_budget_cache_key() -> tuple:
+    """Autotune cache-key extras for runners that honor :func:`sm_budget`."""
+    return () if _sm_budget is None else (("num_sms", _sm_budget),)
+
+
 @functools.cache
 def get_device_name(device: torch.device) -> str:
     return get_device_properties(device).name
