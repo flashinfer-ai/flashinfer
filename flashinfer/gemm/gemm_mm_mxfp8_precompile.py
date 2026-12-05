@@ -13,13 +13,14 @@ import torch
 from filelock import FileLock
 
 from ..utils import get_device_index
+from ..jit.cute_dsl_core import _available_host_memory_bytes
 from .gemm_mm_fp4_cute_dsl import (
-    _available_host_memory_bytes,
-    _blockscaled_mxfp8_gemm_cache_key_files,
+    _blockscaled_gemm_cache_key_files,
     _make_blockscaled_gemm_compile_fn,
-    _mm_mxfp8_cache_key,
-    _mxfp8_blockscaled_kernel_disk_name,
+    _blockscaled_kernel_disk_name,
 )
+
+from .gemm_mm_mxfp8_cute_dsl import _make_mm_mxfp8_kernel, _mm_mxfp8_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -47,23 +48,10 @@ def _mm_mxfp8_precompile_worker(payload):
 
         from ..cute_dsl.utils import torch_to_cutlass_dtype
         from ..jit.cute_dsl_core import JitSpecCuteDsl
-        from .kernels.dense_blockscaled_gemm_sm100 import (
-            Sm100BlockScaledPersistentDenseGemmKernel,
-        )
-        from .kernels.dense_blockscaled_gemm_sm100_splitk import (
-            Sm100BlockScaledSplitKGemmKernel,
-        )
 
-        sf_vec_size, tile, cluster, swap, prefetch, pdl, dtype, slices = payload[
-            "cache_key"
-        ]
-        kernel = (
-            Sm100BlockScaledSplitKGemmKernel(sf_vec_size, tile, slices, pdl)
-            if slices > 1
-            else Sm100BlockScaledPersistentDenseGemmKernel(
-                sf_vec_size, tile, cluster, prefetch, pdl
-            )
-        )
+        cache_key = payload["cache_key"]
+        _, _, _, swap, _, _, _, _, dtype, _, _ = cache_key
+        kernel = _make_mm_mxfp8_kernel(cache_key)
         compile_fn = _make_blockscaled_gemm_compile_fn(
             kernel,
             ab_cutlass_dtype=cutlass.Float8E4M3FN,
@@ -76,6 +64,7 @@ def _mm_mxfp8_precompile_worker(payload):
             sf_k=payload["sf_k"],
             batch_size=1,
             max_active_clusters=payload["max_active_clusters"],
+            dynamic_max_active_clusters=True,
         )
         spec = JitSpecCuteDsl("mm_mxfp8", name, compile_fn, payload["source_sha256"])
         spec.compile_and_persist(force=False)
@@ -153,7 +142,7 @@ def precompile_mm_mxfp8_tactics(
     device_index = get_device_index(device)
     # Occupancy and compilation-target lookup both depend on the current device.
     with torch.cuda.device(device_index):
-        source_hash = _hash_source_files(_blockscaled_mxfp8_gemm_cache_key_files())
+        source_hash = _hash_source_files(_blockscaled_gemm_cache_key_files())
         module = JitSpecCuteDsl("mm_mxfp8", "precompile", None, source_hash)
         cache_identity = hashlib.sha256(str(module.module_dir).encode()).hexdigest()[
             :16
@@ -171,7 +160,7 @@ def precompile_mm_mxfp8_tactics(
             payloads = {}
             for tile, cluster, swap, prefetch, slices in tactics:
                 key = _mm_mxfp8_cache_key(
-                    32, tile, cluster, swap, prefetch, enable_pdl, out_dtype, slices
+                    (tile, cluster, swap, prefetch, slices), enable_pdl, out_dtype
                 )
                 if (device_index, key) in kernel_cache:
                     continue
@@ -179,7 +168,7 @@ def precompile_mm_mxfp8_tactics(
                 if cluster_size not in max_clusters:
                     max_clusters[cluster_size] = get_max_active_clusters(cluster_size)
                 mac = max_clusters[cluster_size]
-                name = _mxfp8_blockscaled_kernel_disk_name(key, 1, mac)
+                name = _blockscaled_kernel_disk_name(key, 1, None)
                 spec = JitSpecCuteDsl("mm_mxfp8", name, None, source_hash)
                 if spec.is_compiled:
                     continue
