@@ -5409,7 +5409,7 @@ kernel_cake_gdp_bc0bb5892356c4610583(const __grid_constant__ CUtensorMap Q, cons
                             unsigned int q_dst9 = smem_kq_addr + kq_cur9 * 32768 + (unsigned int)(kh * 16384 + (1 - m9) * 8192);
                             tma_3d_gmem2smem(k_dst9, (&K), kh * 64, exp_row9, head_5, kq_full_addr + (kq_cur9) * 8);
                             tma_3d_gmem2smem(q_dst9, (&Q), kh * 64, tok_blk9, head_5, kq_full_addr + (kq_cur9) * 8);
-                            if (i9 + 1 < nch_5) {
+                            if (i9 + 1 < nch_5 && nch_5 >= 16) {
                                 asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&K))), "r"((int)(kh * 64)), "r"((int)(exp_row9 + 64)), "r"((int)(head_5)) : "memory");
                                 if (x9 + 1 - (x9 + 1) / num_hh * num_hh == 0) {
                                     asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&Q))), "r"((int)(kh * 64)), "r"((int)(start_tok_5 + (x9 + 1) / num_hh * 64)), "r"((int)(head_5)) : "memory");
