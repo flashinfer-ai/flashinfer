@@ -1,0 +1,16 @@
+{
+  "comment": "Eligibility allowlist for the specialized SM120 NVFP4-W4A16 routed-MoE backend: the runner declines every token count off this list. The sampled token counts 1, 4, 16, 64, 1024, 4096, 8192 and 16384 were measured faster than the stock b12x_w4a16 backend through the public MoELayer API on RTX PRO 6000; other token counts in the large range were not measured individually. An earlier comparison against a serving engine was not repeated for the current kernels and is not claimed here. Token counts off this list are served by another configured backend only when the weight pack carries that backend's own prepared view.",
+  "backends": ["specialized"],
+  "contract": {
+    "num_experts": 128,
+    "top_k": 6,
+    "hidden_size": 2688,
+    "intermediate_size": 1856,
+    "activation": "relu2",
+    "quant_mode": "w4a16",
+    "source_format": "modelopt",
+    "compute_capability": [12, 0]
+  },
+  "token_counts_exact": [1, 4, 16, 64, 1024],
+  "token_counts_min_large": 4096
+}

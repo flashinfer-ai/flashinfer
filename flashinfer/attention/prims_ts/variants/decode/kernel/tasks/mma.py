@@ -24,6 +24,7 @@ from cutlass.experimental.task_scheduling.schedule_builder import (
 from cutlass.experimental.task_scheduling.task import Task
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_INST0, KV_INST1
+from .....device.task import runtime_domain_end
 from .common import (
     DecodeGenTask,
     PackedDecodeWorkQueue,
@@ -235,7 +236,7 @@ def create_mma_task(
         # overwrites its S columns. Full-SMEM P remains score-dependent during
         # Softmax replay, but owns independent storage once the replay commits
         # and releases S; that completed handoff enables the QK-before-PV cadence.
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             if cfg.uses_two_inst_tmem_p:
                 consume_staged_pv_mma(
                     smem_kv,
@@ -460,7 +461,7 @@ def create_mma_task_dual_transform_kv(
             consume_staged_qk_mma(
                 tmem_k, tmem_s0, q_desc, "k_desc_0", "qk_mma_head", WorkStage.Head, cfg
             )
-            with domain_loop(0, domain, 1, unroll=1):
+            with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
                 consume_staged_qk_mma(
                     tmem_k,
                     tmem_s0,
@@ -590,7 +591,7 @@ def create_mma_task_one_inst_qkv(
 
         qk_mma(q_desc, "qk_mma_head", WorkStage.Head)
 
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             qk_mma(q_desc, "qk_mma_loop", WorkStage.Loop)
             pv_mma("vp_mma_loop", WorkStage.Loop)
 
@@ -768,7 +769,7 @@ def create_mma_task_split_kv(
         # in registers: the next QK goes first and overlaps the exponentials
         # of this tile (``stages_q128_p_in_smem``).
         qk_before_pv = cfg.stages_q128_p_in_smem
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             for inst_idx, smem_k, smem_v, tmem_s, tmem_stats_done, smem_p in (
                 (KV_INST0, smem_k0, smem_v0, tmem_s0, tmem_stats_done0, smem_p0),
                 (KV_INST1, smem_k1, smem_v1, tmem_s1, tmem_stats_done1, smem_p1),

@@ -23,7 +23,7 @@ Under this rule:
 - The grouped GEMM uses the CuTeDSL interface: `cute.copy(tma_atom, ..., cache_policy=Int64(EVICT_FIRST))` (`GroupedGemm(evict_weights=True)`), which generates `cp.async.bulk.tensor....L2::cache_hint`.
 - The direct GEMM's TMA is the hand-written P1/P2 (`tma_load_if_lt` in `direct.py`) and carries no cache hint.
 - The policy values are CUTLASS's `CacheHintSm90`: `EVICT_FIRST = 0x12F0000000000000`, `EVICT_NORMAL = 0x1000000000000000` (at the top of `gemm.py`).
-- For usage, see `evict_weights` of `GroupedGemm` in `gemm.py`, and `moe.weight_evict`.
+- For usage, see `evict_weights` of `GroupedGemm` in `gemm.py`, and `schedule.weight_evict`.
 
 ## 1. Hand-written PTX (3 kinds: P1, P2, and P4, which is used only for M < 2048)
 

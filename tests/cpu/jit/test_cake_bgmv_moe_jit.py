@@ -405,6 +405,7 @@ def test_aot_prebuilds_the_bundles_only_for_windowed_arches(monkeypatch):
                 aot, attr, lambda *args, _result=result, **kwargs: _result
             )
     monkeypatch.setattr(aot, "gen_attention", lambda *args: ())
+    monkeypatch.setattr(aot, "_gen_cake_tinygemm2_aot_specs", lambda *args: [])
     specialized = []
     generic = []
 

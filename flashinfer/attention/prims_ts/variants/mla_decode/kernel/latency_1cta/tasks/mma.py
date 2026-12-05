@@ -24,6 +24,7 @@ from ...device.schedule import (
     staged_qk_mma,
     work_tile_schedule_loop,
 )
+from ......device.task import runtime_domain_end
 from .common import MlaDecodeTask
 
 
@@ -114,7 +115,7 @@ def create_single_kv_pipe_mma_task(
                     # before any of the K slices QK retains for PV.
                     smem_kv.release()
                     smem_kv.release()
-            with domain_loop(0, domain, 1):
+            with domain_loop(0, runtime_domain_end(domain), 1):
                 if pv_before_qk:
                     pv_mma(
                         smem_kv,
@@ -246,7 +247,7 @@ def create_throughput_latency_mma_task(
                     consumer_label="k_desc_0",
                     release_k=False,
                 )
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     staged_pv_mma(
                         smem_kv,
                         smem_p0,
@@ -323,7 +324,7 @@ def create_throughput_latency_mma_task(
                     consumer_label="k_desc_1",
                     release_k=not cfg.sparse_reuse_kv,
                 )
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     tmem_s0.acquire()
                     staged_pv_mma(
                         smem_kv,

@@ -43,6 +43,7 @@ def create_bf16_tensor(
     device: Union[str, torch.device] = "cuda",
     generator: Optional[torch.Generator] = None,
     perf_positive_only: bool = False,
+    rank_slice: Optional[int] = None,
 ) -> torch.Tensor:
     """Create a synthetic BF16 activation / weight payload.
 
@@ -67,19 +68,30 @@ def create_bf16_tensor(
             f"{pos_prob} and {neg_prob}."
         )
 
+    if rank_slice is not None and (not shape or not 0 <= rank_slice < shape[0]):
+        raise ValueError("rank_slice must select an existing leading-dimension index")
     magnitude = float(nonzero_value)
     if perf_run:
         out = torch.empty(shape, dtype=torch.bfloat16, device=device)
         low = 0.0 if perf_positive_only else -magnitude
         out.uniform_(low, magnitude, generator=generator)
-        return out
+        return out if rank_slice is None else out[rank_slice].clone()
 
     pos_threshold = pos_prob
     neg_threshold = pos_prob + neg_prob
-    out = torch.zeros(shape, dtype=torch.bfloat16, device=device)
     rand = torch.rand(shape, device=device, generator=generator)
-    out[rand < pos_threshold] = magnitude
-    out[(rand >= pos_threshold) & (rand < neg_threshold)] = -magnitude
+    if rank_slice is not None:
+        rand = rand[rank_slice]
+    out = torch.zeros(rand.shape, dtype=torch.bfloat16, device=device)
+    # Keep the original single RNG launch and its state advance. Bound the
+    # temporary masks: a full DeepSeek FC1 mask alone occupies 15.75 GiB.
+    flat_out = out.view(-1)
+    chunk_size = 1 << 23
+    for start in range(0, rand.numel(), chunk_size):
+        values = rand.view(-1)[start:start + chunk_size]
+        chunk = flat_out[start:start + chunk_size]
+        chunk[values < pos_threshold] = magnitude
+        chunk[(values >= pos_threshold) & (values < neg_threshold)] = -magnitude
     return out
 
 

@@ -1,30 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Online (warmup-time) knob autotuning for the CuTeDSL MegaMoE frontends.
+"""Native candidate grids and collective timing for retained Blackwell kernels.
 
-Times a curated candidate knob set on the live problem and applies the winner
-to the session's frontend, replacing the static two-profile heuristic in
-:mod:`.tuner` with a measured choice.  The candidate space mirrors the
-restricted sweep used with the kernel team's tester
-(``tester.tester --sweep --use_knob ...``).  Every dtype includes
-``in_kernel_fc2_reduce`` when the session permits it (the tester's overall
-NVFP4 winners at 8 and 2048 tokens are in-flight-reduce candidates): each
-session's combine destinations are all sym-heap allocated up front, so the
-knob can flip per-compile.  Note an ikr winner makes the session's output
-nondeterministic in accumulation order; callers that need bit-reproducible
-outputs should leave ``enable_in_kernel_fc2_reduce=False``.
-
-The tune is a COLLECTIVE operation: the mega kernel's dispatch/combine spans
-all EP ranks, so every rank must call the autotune entry point in the same
-iteration with the same candidate list.  Ranks compile and launch each
-candidate in lockstep (barriers around compile and timing), and the winner is
-agreed on by all-reducing per-candidate times with MAX (the slowest rank is
-the real latency of a collective kernel) — the argmin index is then identical
-everywhere.
-
-Cost: one ``cute.compile`` per candidate (minutes each), paid once per
-session at the first launch.  Narrow ``candidates`` to trade quality for
-startup time.
+The v2 protocol controls lookup, persistence and whether a search runs. These
+sweeps own candidate preparation, native timing and collective winner selection.
 """
 
 from __future__ import annotations
@@ -323,6 +302,100 @@ def _tuning_specification(value):
     return value
 
 
+def _preparation_phase(name, prepare, *, label, process_group=None):
+    import torch.distributed as dist
+
+    world_size = dist.get_world_size(process_group) if dist.is_initialized() else 1
+    multi_rank = world_size > 1
+    result, error = None, None
+    try:
+        result = prepare()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    errors = [error]
+    if multi_rank:
+        errors = [None] * world_size
+        dist.all_gather_object(errors, error, group=process_group)
+    if any(errors):
+        raise RuntimeError(
+            f"[cutedsl-autotune] {label}: {name} failed on EP ranks: {errors}. "
+            "The collective sweep is aborted; do not reuse partially prepared "
+            "storage. Restart the EP communicator/job after a collective failure."
+        )
+    return result
+
+
+def prepare_tuning_knobs(
+    frontend,
+    knobs,
+    launch,
+    prepare_launch,
+    *,
+    label,
+    config_overrides=None,
+    process_group=None,
+):
+    """Install and compile collectively without measuring a candidate."""
+    import torch.distributed as dist
+
+    world_size = dist.get_world_size(process_group) if dist.is_initialized() else 1
+    multi_rank = world_size > 1
+
+    def phase(name, fn):
+        return _preparation_phase(name, fn, label=label, process_group=process_group)
+
+    if (
+        callable(getattr(frontend, "prepare_tuning_local", None))
+        and prepare_launch is not None
+    ):
+        prepared = phase(
+            "local preparation",
+            lambda: frontend.prepare_tuning_local(
+                knobs, config_overrides=config_overrides
+            )
+            if config_overrides
+            else frontend.prepare_tuning_local(knobs),
+        )
+        if multi_rank:
+            pending = getattr(prepared, "_compile_prepare", None)
+            storage = (
+                (
+                    pending["shared_bytes"],
+                    getattr(frontend, "_mega", None) is not None,
+                )
+                if pending is not None
+                else None
+            )
+            storages = [None] * world_size
+            dist.all_gather_object(storages, storage, group=process_group)
+            if any(s != storage for s in storages):
+                raise RuntimeError(
+                    "EP ranks disagree on symmetric storage size or lifetime; "
+                    "abort the sweep before collective allocation/free"
+                )
+        release = getattr(frontend, "prepare_tuning_release", None)
+        allocate = getattr(frontend, "prepare_tuning_allocate_local", None)
+        if callable(release) and callable(allocate):
+            phase("collective storage release", lambda: release(prepared))
+            phase("local storage allocation", lambda: allocate(prepared))
+        phase(
+            "collective storage preparation",
+            lambda: frontend.prepare_tuning_collective(prepared),
+        )
+
+        def compile_launch():
+            ready = prepare_launch()
+            if not callable(ready):
+                raise TypeError("prepare_launch must return a prepared callable")
+            return ready
+
+        return phase("compilation/launch preparation", compile_launch)
+    frontend.apply_knobs(knobs)
+    if config_overrides:
+        _apply_config_overrides(frontend, config_overrides)
+    return prepare_launch() if prepare_launch is not None else launch
+
+
 def autotune_knobs(
     frontend: Any,
     launch: Callable[[], None],
@@ -339,6 +412,7 @@ def autotune_knobs(
     ] = None,
     process_group: Any = None,
     measure_launch: Optional[Callable[[Callable[[], None]], float]] = None,
+    on_scores: Optional[Callable[[List[float]], None]] = None,
 ) -> Dict[str, Any]:
     """Time each candidate on the live problem and apply the winner.
 
@@ -373,22 +447,9 @@ def autotune_knobs(
     multi_rank = world_size > 1
 
     def phase(name, prepare):
-        result, error = None, None
-        try:
-            result = prepare()
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        errors = [error]
-        if multi_rank:
-            errors = [None] * world_size
-            dist.all_gather_object(errors, error, group=process_group)
-        if any(errors):
-            raise RuntimeError(
-                f"[cutedsl-autotune] {label}: {name} failed on EP ranks: {errors}. "
-                "The collective sweep is aborted; do not reuse partially prepared "
-                "storage. Restart the EP communicator/job after a collective failure."
-            )
-        return result
+        return _preparation_phase(
+            name, prepare, label=label, process_group=process_group
+        )
 
     def preflight():
         if not candidates:
@@ -468,56 +529,15 @@ def autotune_knobs(
             dist.barrier(group=process_group)
 
     def install(knobs):
-        if (
-            callable(getattr(frontend, "prepare_tuning_local", None))
-            and prepare_launch is not None
-        ):
-            prepared = phase(
-                "local preparation",
-                lambda: frontend.prepare_tuning_local(
-                    knobs, config_overrides=config_overrides
-                )
-                if config_overrides
-                else frontend.prepare_tuning_local(knobs),
-            )
-            if multi_rank:
-                pending = getattr(prepared, "_compile_prepare", None)
-                storage = (
-                    (
-                        pending["shared_bytes"],
-                        getattr(frontend, "_mega", None) is not None,
-                    )
-                    if pending is not None
-                    else None
-                )
-                storages = [None] * world_size
-                dist.all_gather_object(storages, storage, group=process_group)
-                if any(s != storage for s in storages):
-                    raise RuntimeError(
-                        "EP ranks disagree on symmetric storage size or lifetime; "
-                        "abort the sweep before collective allocation/free"
-                    )
-            release = getattr(frontend, "prepare_tuning_release", None)
-            allocate = getattr(frontend, "prepare_tuning_allocate_local", None)
-            if callable(release) and callable(allocate):
-                phase("collective storage release", lambda: release(prepared))
-                phase("local storage allocation", lambda: allocate(prepared))
-            phase(
-                "collective storage preparation",
-                lambda: frontend.prepare_tuning_collective(prepared),
-            )
-
-            def compile_launch():
-                ready = prepare_launch()
-                if not callable(ready):
-                    raise TypeError("prepare_launch must return a prepared callable")
-                return ready
-
-            return phase("compilation/launch preparation", compile_launch)
-        frontend.apply_knobs(knobs)
-        if config_overrides:
-            _apply_config_overrides(frontend, config_overrides)
-        return prepare_launch() if prepare_launch is not None else launch
+        return prepare_tuning_knobs(
+            frontend,
+            knobs,
+            launch,
+            prepare_launch,
+            label=label,
+            config_overrides=config_overrides,
+            process_group=process_group,
+        )
 
     def measure(candidate_launch):
         if measure_launch is not None:
@@ -571,6 +591,8 @@ def autotune_knobs(
     t = torch.tensor(scores, dtype=torch.float64, device=device)
     if collective:
         dist.all_reduce(t, op=dist.ReduceOp.MAX, group=process_group)
+    if on_scores is not None:
+        on_scores(t.tolist())
     best = int(torch.argmin(t).item())
     if not math.isfinite(float(t[best])):
         raise RuntimeError(
@@ -611,14 +633,21 @@ def autotune_nvfp4_mega_moe(
     candidates: Optional[List[Dict[str, Any]]] = None,
     warmup_iters: int = 3,
     timed_iters: int = 10,
-) -> Dict[str, Any]:
+    process_group: Any = None,
+    force_tune: bool = True,
+    prepare_candidate: Optional[Callable] = None,
+    execution_contract: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     """Autotune the NVFP4 mega session on the caller's staged inputs.
 
     Arguments mirror :func:`.nvfp4.nvfp4_mega_moe`; ``y`` is clobbered by the
     candidate launches. Deferred sessions leave ``y`` untouched and time only
     the megakernel, excluding the caller's finalizer. Apply the winner and
     return its knob dict; rebuild any earlier launch thunks or borrowed views.
-    COLLECTIVE -- see :func:`autotune_knobs`.
+    Every EP rank participates through ``process_group``. Explicit calls search
+    afresh by default. ``force_tune=False`` follows the current v2 context and
+    returns None on a replay miss. See :func:`autotune_knobs` for native timing.
+    ``prepare_candidate`` can include a caller-owned finalizer in each trial.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.comm import (
         resolve_gate_up_clamp,
@@ -629,7 +658,7 @@ def autotune_nvfp4_mega_moe(
         nvfp4_mega_moe,
     )
 
-    def launch() -> None:
+    def launch(*, sync: bool = True) -> None:
         # sync=True: the tune loop times launches with perf_counter, so the
         # call must block until the kernel (and output copy) complete.
         nvfp4_mega_moe(
@@ -642,7 +671,7 @@ def autotune_nvfp4_mega_moe(
             swiglu_beta=swiglu_beta,
             gate_up_clamp=gate_up_clamp,
             activation_clamp=activation_clamp,
-            sync=True,
+            sync=sync,
         )
 
     frontend = symm_buffer._frontend
@@ -656,10 +685,10 @@ def autotune_nvfp4_mega_moe(
         overrides["gate_up_clamp"] = clamp
     cfg = frontend.config
 
-    def prepare_launch() -> Callable[[], None]:
+    def prepare_launch(*, sync: bool = True) -> Callable[[], None]:
         _validate_tuning_output(y, frontend, num_tokens)
         nvfp4_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
-        return launch
+        return lambda: launch(sync=sync)
 
     if cfg.use_custom_finalize:
         n = num_tokens if num_tokens is not None else cfg.num_tokens_per_rank
@@ -668,12 +697,27 @@ def autotune_nvfp4_mega_moe(
                 f"num_tokens must be in [0, {cfg.num_tokens_per_rank}], got {n}."
             )
 
-        def prepare_launch() -> Callable[[], None]:
+        def prepare_launch(*, sync: bool = True) -> Callable[[], None]:
             thunk = nvfp4_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
+            if not sync:
+                stream = torch.cuda.current_stream().cuda_stream
+
+                def launch_unreduced_async() -> None:
+                    nonlocal stream, thunk
+                    current = torch.cuda.current_stream().cuda_stream
+                    if current != stream:
+                        thunk = nvfp4_mega_launch_thunk(
+                            transformed_l1, transformed_l2, symm_buffer
+                        )
+                        stream = current
+                    thunk()
+
+                return launch_unreduced_async
 
             def launch_unreduced() -> None:
                 thunk()
-                torch.cuda.synchronize()
+                if sync:
+                    torch.cuda.synchronize()
 
             return launch_unreduced
 
@@ -690,47 +734,38 @@ def autotune_nvfp4_mega_moe(
             ),
         )
 
-    def _record(winner: Dict[str, Any], p50_s: float) -> None:
-        # Persist for future pure-lookup engine starts; rank 0 writes (the
-        # winner is identical on all ranks after the all_reduce).
-        from flashinfer.moe_ep.core.tuning import tuning_live_tokens
-
+    def record_fields():
         cfg = symm_buffer._frontend.config
-        live_tokens = tuning_live_tokens(num_tokens, cfg.num_tokens_per_rank)
-        if cfg.rank == 0:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache import (
-                record_knobs,
-            )
+        return dict(
+            dtype="nvfp4",
+            world_size=cfg.world_size,
+            hidden=cfg.hidden,
+            intermediate=cfg.intermediate,
+            num_experts=cfg.num_total_experts,
+            topk=cfg.num_topk,
+            max_tokens=cfg.num_tokens_per_rank,
+            combine_dtype=cfg.combine_dtype,
+            apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
+            use_custom_finalize=cfg.use_custom_finalize,
+            source="autotune",
+            batch_invariant=getattr(cfg, "batch_invariant", False),
+            gate_up_clamp=cfg.gate_up_clamp,
+            input_norm_const=getattr(cfg, "input_norm_const", 1.0),
+            **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
+        )
 
-            record_knobs(
-                winner,
-                dtype="nvfp4",
-                world_size=cfg.world_size,
-                hidden=cfg.hidden,
-                intermediate=cfg.intermediate,
-                num_experts=cfg.num_total_experts,
-                topk=cfg.num_topk,
-                max_tokens=cfg.num_tokens_per_rank,
-                live_tokens=live_tokens,
-                combine_dtype=cfg.combine_dtype,
-                apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
-                use_custom_finalize=cfg.use_custom_finalize,
-                p50_us=p50_s * 1e6,
-                source="autotune",
-                batch_invariant=getattr(cfg, "batch_invariant", False),
-                gate_up_clamp=cfg.gate_up_clamp,
-                input_norm_const=getattr(cfg, "input_norm_const", 1.0),
-                **(batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {}),
-            )
+    if prepare_candidate is not None:
+        prepare_launch = prepare_candidate
 
-    return autotune_knobs(
+    from .tuning_protocol import choose_knobs
+
+    return choose_knobs(
         symm_buffer._frontend,
         launch,
         candidates,
         label="nvfp4_mega",
         warmup_iters=warmup_iters,
         timed_iters=timed_iters,
-        on_winner=_record,
         prepare_launch=prepare_launch,
         config_overrides=overrides,
         candidate_filter=(
@@ -740,6 +775,18 @@ def autotune_nvfp4_mega_moe(
         )
         if getattr(cfg, "batch_invariant", False)
         else None,
+        workspace=symm_buffer,
+        record_fields=record_fields,
+        num_tokens=num_tokens,
+        process_group=process_group,
+        force_tune=force_tune,
+        prepare_async=lambda: prepare_launch(sync=False),
+        valid_knobs=is_valid_nvfp4_for_config,
+        execution_contract=execution_contract
+        or {
+            "finalizer": "unfinalized" if cfg.use_custom_finalize else "native",
+            "output": "view" if y is None else "copy",
+        },
     )
 
 
@@ -755,8 +802,10 @@ def autotune_bf16_mega_moe(
     candidates: Optional[List[Dict[str, Any]]] = None,
     warmup_iters: int = 3,
     timed_iters: int = 10,
-) -> Dict[str, Any]:
-    """Autotune admitted BF16 plans, filtering against the session's shape."""
+    process_group: Any = None,
+    force_tune: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Tune admitted BF16 plans; force_tune=False follows v2 lookup/search controls."""
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.bf16 import (
         bf16_mega_moe,
         bf16_mega_launch_thunk,
@@ -765,7 +814,7 @@ def autotune_bf16_mega_moe(
         resolve_gate_up_clamp,
     )
 
-    def launch() -> None:
+    def launch(*, sync: bool = True) -> None:
         bf16_mega_moe(
             y,
             transformed_l1,
@@ -774,7 +823,7 @@ def autotune_bf16_mega_moe(
             num_tokens=num_tokens,
             gate_up_clamp=gate_up_clamp,
             activation_clamp=activation_clamp,
-            sync=True,
+            sync=sync,
         )
 
     frontend = symm_buffer._frontend
@@ -783,10 +832,10 @@ def autotune_bf16_mega_moe(
     )
     overrides = {"gate_up_clamp": clamp} if clamp is not None else {}
 
-    def prepare_launch():
+    def prepare_launch(*, sync: bool = True):
         _validate_tuning_output(y, frontend, num_tokens)
         bf16_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
-        return launch
+        return lambda: launch(sync=sync)
 
     cfg = frontend.config
     builtin_candidates = candidates is None
@@ -807,50 +856,44 @@ def autotune_bf16_mega_moe(
             proposed, cfg, is_valid_bf16_for_config, what="BF16 MegaMoE"
         )
 
-    def _record(winner: Dict[str, Any], p50_s: float) -> None:
-        # Persist for future pure-lookup engine starts; rank 0 writes (the
-        # winner is identical on all ranks after the all_reduce).
-        from flashinfer.moe_ep.core.tuning import tuning_live_tokens
-
-        # A launch-level clamp override may have updated an existing frontend
-        # during the sweep. Record the arithmetic that was actually measured.
+    def record_fields():
         cfg = symm_buffer._frontend.config
-        live_tokens = tuning_live_tokens(num_tokens, cfg.num_tokens_per_rank)
-        if cfg.rank == 0:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache import (
-                record_knobs,
-            )
+        return dict(
+            dtype="bf16",
+            world_size=cfg.world_size,
+            hidden=cfg.hidden,
+            intermediate=cfg.intermediate,
+            num_experts=cfg.num_total_experts,
+            topk=cfg.num_topk,
+            max_tokens=cfg.num_tokens_per_rank,
+            apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
+            use_custom_finalize=cfg.use_custom_finalize,
+            batch_invariant=cfg.batch_invariant,
+            gate_up_clamp=cfg.gate_up_clamp,
+            source="autotune",
+            **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
+        )
 
-            record_knobs(
-                winner,
-                dtype="bf16",
-                world_size=cfg.world_size,
-                hidden=cfg.hidden,
-                intermediate=cfg.intermediate,
-                num_experts=cfg.num_total_experts,
-                topk=cfg.num_topk,
-                max_tokens=cfg.num_tokens_per_rank,
-                live_tokens=live_tokens,
-                apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
-                use_custom_finalize=cfg.use_custom_finalize,
-                batch_invariant=cfg.batch_invariant,
-                gate_up_clamp=cfg.gate_up_clamp,
-                p50_us=p50_s * 1e6,
-                source="autotune",
-                **(batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {}),
-            )
+    from .tuning_protocol import choose_knobs
 
-    return autotune_knobs(
+    return choose_knobs(
         symm_buffer._frontend,
         launch,
         candidates,
         label="bf16_mega",
         warmup_iters=warmup_iters,
         timed_iters=timed_iters,
-        on_winner=_record,
         prepare_launch=prepare_launch,
         config_overrides=overrides,
         candidate_filter=filter_candidates,
+        workspace=symm_buffer,
+        record_fields=record_fields,
+        num_tokens=num_tokens,
+        process_group=process_group,
+        force_tune=force_tune,
+        prepare_async=lambda: prepare_launch(sync=False),
+        valid_knobs=is_valid_bf16_for_config,
+        execution_contract={"output": "view" if y is None else "copy"},
     )
 
 
@@ -865,14 +908,16 @@ def autotune_bf16_mxfp8_mega_moe(
     candidates: Optional[List[Dict[str, Any]]] = None,
     warmup_iters: int = 3,
     timed_iters: int = 10,
-) -> Dict[str, Any]:
-    """Autotune the BF16×MXFP8 MegaMoE session on staged inputs."""
+    process_group: Any = None,
+    force_tune: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Tune staged BF16×MXFP8; force_tune=False follows v2 lookup/search controls."""
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.bf16_mxfp8 import (
         bf16_mxfp8_mega_moe,
         bf16_mxfp8_mega_launch_thunk,
     )
 
-    def launch() -> None:
+    def launch(*, sync: bool = True) -> None:
         bf16_mxfp8_mega_moe(
             y,
             transformed_l1,
@@ -880,16 +925,16 @@ def autotune_bf16_mxfp8_mega_moe(
             symm_buffer,
             num_tokens=num_tokens,
             gate_up_clamp=gate_up_clamp,
-            sync=True,
+            sync=sync,
         )
 
     frontend = symm_buffer._frontend
     overrides = {"gate_up_clamp": gate_up_clamp} if gate_up_clamp is not None else {}
 
-    def prepare_launch():
+    def prepare_launch(*, sync: bool = True):
         _validate_tuning_output(y, frontend, num_tokens)
         bf16_mxfp8_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
-        return launch
+        return lambda: launch(sync=sync)
 
     cfg = frontend.config
     if candidates is None:
@@ -898,45 +943,33 @@ def autotune_bf16_mxfp8_mega_moe(
             batch_invariant=cfg.batch_invariant,
         )
 
-    def _record(winner: Dict[str, Any], p50_s: float) -> None:
-        # Persist for future pure-lookup engine starts; rank 0 writes (the
-        # winner is identical on all ranks after the all_reduce).
-        from flashinfer.moe_ep.core.tuning import tuning_live_tokens
-
+    def record_fields():
         cfg = symm_buffer._frontend.config
-        live_tokens = tuning_live_tokens(num_tokens, cfg.num_tokens_per_rank)
-        if cfg.rank == 0:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache import (
-                record_knobs,
-            )
+        return dict(
+            dtype=cfg.kind,
+            world_size=cfg.world_size,
+            hidden=cfg.hidden,
+            intermediate=cfg.intermediate,
+            num_experts=cfg.num_total_experts,
+            topk=cfg.num_topk,
+            max_tokens=cfg.num_tokens_per_rank,
+            source="autotune",
+            batch_invariant=cfg.batch_invariant,
+            apply_routing_weights_before_fc2=cfg.batch_invariant,
+            gate_up_clamp=cfg.gate_up_clamp,
+            use_custom_finalize=cfg.use_custom_finalize,
+            **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
+        )
 
-            record_knobs(
-                winner,
-                dtype=cfg.kind,
-                world_size=cfg.world_size,
-                hidden=cfg.hidden,
-                intermediate=cfg.intermediate,
-                num_experts=cfg.num_total_experts,
-                topk=cfg.num_topk,
-                max_tokens=cfg.num_tokens_per_rank,
-                live_tokens=live_tokens,
-                p50_us=p50_s * 1e6,
-                source="autotune",
-                batch_invariant=cfg.batch_invariant,
-                apply_routing_weights_before_fc2=cfg.batch_invariant,
-                gate_up_clamp=cfg.gate_up_clamp,
-                use_custom_finalize=cfg.use_custom_finalize,
-                **(batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {}),
-            )
+    from .tuning_protocol import choose_knobs
 
-    return autotune_knobs(
+    return choose_knobs(
         symm_buffer._frontend,
         launch,
         candidates,
         label="bf16_mxfp8_mega",
         warmup_iters=warmup_iters,
         timed_iters=timed_iters,
-        on_winner=_record,
         prepare_launch=prepare_launch,
         config_overrides=overrides,
         candidate_filter=lambda proposed: _session_candidates(
@@ -945,6 +978,14 @@ def autotune_bf16_mxfp8_mega_moe(
             is_valid_bf16_mxfp8_for_config,
             what="mixed BF16/MXFP8 MegaMoE",
         ),
+        workspace=symm_buffer,
+        record_fields=record_fields,
+        num_tokens=num_tokens,
+        process_group=process_group,
+        force_tune=force_tune,
+        prepare_async=lambda: prepare_launch(sync=False),
+        valid_knobs=is_valid_bf16_mxfp8_for_config,
+        execution_contract={"output": "view" if y is None else "copy"},
     )
 
 

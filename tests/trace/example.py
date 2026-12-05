@@ -177,6 +177,7 @@ rmsnorm_quant_h7168.json
 silu_and_mul_h16384.json
 silu_and_mul_mxfp8_experts_quantize_k8192.json
 silu_and_mul_nvfp4_quantize_k16384.json
+softcap_sampling_from_logits_v262144.json
 sdsa_thresholds_from_sample_counters2.json
 sdsa_token_sparse_kv_indices_top_k2048_lists2.json
 sdsa_top_k_from_candidates_pair2_range2.json
@@ -187,6 +188,7 @@ top_k_varlen_n4096_k512.json
 top_k_varlen_n8192_k1024.json
 top_p_sampling_v128256.json
 top_p_sampling_v151936.json
+trtllm_batch_decode_mla_sparse_h64_d_qk576_ckv512_kpe64_nope192_ps32_topk2048.json
 trtllm_bf16_moe_topk2_e8_h1024_i512.json
 trtllm_bf16_routed_moe_topk2_e8_h1024.json
 trtllm_fp4_block_scale_routed_moe_topk2_e8_h1024_act3.json
@@ -215,6 +217,7 @@ trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
+softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
 
 import contextlib
@@ -2769,6 +2772,15 @@ with contextlib.suppress(Exception):
 with contextlib.suppress(Exception):
     flashinfer.top_k_top_p_sampling_from_logits(_sp_logits, 50, 0.9)
 
+# softcap_sampling_from_logits (Gemma vocab=262144), with an int seed and with a device seed.
+_sc_logits = (torch.randn(8, 262144, device=device) * 3.0).to(torch.bfloat16)
+_sc_temperature = torch.full((2,), 0.6, dtype=torch.float32, device=device)
+for _sc_seed in (1234, torch.tensor([1234], dtype=torch.int64, device=device)):
+    with contextlib.suppress(Exception):
+        flashinfer.softcap_sampling_from_logits(
+            _sc_logits, _sc_temperature, _sc_seed, 30.0
+        )
+
 # chain_speculative_sampling.
 with contextlib.suppress(Exception):
     _csd_B, _csd_S, _csd_V = 4, 3, 32000
@@ -3985,3 +3997,38 @@ top_k_from_candidates.fi_trace(
     ranges=torch.empty(2, 256, dtype=torch.int32),
     top_keys=torch.empty(256, 2048, dtype=torch.int32),
 )
+
+
+# cuDNN token-sparse MLA: GLM geometry, physical token IDs, auto at 128 rows.
+def example_cudnn_sparse_mla():
+    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+    from flashinfer.mla._cudnn_sparse import _get_sparse_attention_forward
+    from flashinfer.trace.templates.attention import (
+        trtllm_batch_decode_mla_sparse_trace,
+    )
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        return
+    if _get_sparse_attention_forward() is None:
+        return
+    inputs = trtllm_batch_decode_mla_sparse_trace.init(
+        batch_size=128,
+        q_len_per_request=1,
+        num_query_rows=128,
+        num_heads=64,
+        qk_nope_head_dim=192,
+        num_pages=128,
+        page_size=32,
+        sparse_mla_top_k=2048,
+        workspace_size=32 << 20,
+    )
+    inputs["workspace_buffer"].zero_()
+    inputs["bmm1_scale"] = 1 / 16
+    topk_lengths = inputs.pop("sparse_mla_top_k_lens")
+    trtllm_batch_decode_with_kv_cache_mla(**inputs, backend="auto")
+    trtllm_batch_decode_with_kv_cache_mla.fi_trace(
+        save_dir=SAVE_DIR, **inputs, sparse_mla_top_k_lens=topk_lengths
+    )
+
+
+example_cudnn_sparse_mla()

@@ -449,11 +449,10 @@ class MoEEpMegaLayer(nn.Module):
     ) -> None:
         """Run one full eager forward so ``forward`` becomes graph-capturable.
 
-        Forces every lazy host-side step — workspace allocation (symmetric
-        heap), ``cute.compile``, the ``knobs="auto"`` autotune sweep, and one
-        real kernel launch (module load) — then synchronizes the device.
-        Rubin automatic tuning requires an enabled tuning context and can replace
-        a captured default workspace for later selection while retaining its
+        Completes lazy allocation, compilation, automatic cache selection and
+        any search enabled by the current v2 context, then executes a forward
+        and synchronizes the device. Later automatic selection can replace
+        a captured default workspace while retaining its
         old storage until layer destruction. Explicit handles remain fixed
         after capture; create another handle when they need further tuning.
 
@@ -465,10 +464,9 @@ class MoEEpMegaLayer(nn.Module):
         ``quantize_input=False`` — pre-quantized activations and scales
         cannot be fabricated here.
 
-        For logical EPLB routes, pass the actual input and EPLB buffers so
-        warmup compiles the same staging path as :meth:`forward`.
-        Disable recording in the EPLB buffers to keep warmup out of the
-        load counters.
+        For logical EPLB routes, warm each staging path with a nonempty batch
+        and the EPLB buffers on every EP rank. A zero-row batch does not compile
+        the packed stager. Disable EPLB recording during warmup.
         """
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise MoEEpConfigError(
@@ -623,6 +621,7 @@ class MoEEpMegaLayer(nn.Module):
         workspace: MoEEpMegaWorkspace | None = None,
         compile_tokens_per_rank: int | None = None,
         eplb_routing: EplbRouting | None = None,
+        output_mode: str | None = None,
     ) -> tuple[FleetParams, Any, MegaKernelBackend, bool, Any]:
         if (
             compile_tokens_per_rank is not None
@@ -680,7 +679,7 @@ class MoEEpMegaLayer(nn.Module):
             backend_workspace = self._ensure_workspace()
             validation_key = id(backend_workspace)
         if workspace is None and kernel.coordinate_workspace_replacement(
-            backend_workspace
+            backend_workspace, num_tokens=t.num_tokens, output_mode=output_mode
         ):
             replacement = kernel.prepare_workspace(self._bootstrap, fleet_params)
             if self._default_workspace_handle is None:
@@ -799,10 +798,15 @@ class MoEEpMegaLayer(nn.Module):
         Block-scaled CuTeDSL backends on SM100, SM103, and SM107 support
         fused mapping with BF16 inputs or packed activations and scales. Use
         fixed knobs with fused staging enabled and batch invariance disabled.
-        On SM107, disable route-value checks. Warm up with the same routing
-        mode before capture and keep the buffers alive until graph retirement.
+        EPLB requires finalized output. On SM107, disable route-value checks.
+        Warm up with the same routing mode before capture and keep the
+        buffers alive until graph retirement.
         """
         if self._kernel.supports_unfinalized_output:
+            if eplb_routing is not None:
+                raise MoEEpConfigError(
+                    "EPLB routing is not supported with finalize_mode=NONE"
+                )
             raise MoEEpConfigError("finalize_mode=NONE requires forward_unfinalized()")
         if return_workspace_view and t.output is not None:
             raise MoEEpConfigError(
@@ -830,7 +834,12 @@ class MoEEpMegaLayer(nn.Module):
             kernel,
             quantize_input,
             transformed_weights,
-        ) = self._prepare_inputs(t, workspace=workspace, eplb_routing=eplb_routing)
+        ) = self._prepare_inputs(
+            t,
+            workspace=workspace,
+            eplb_routing=eplb_routing,
+            output_mode="view" if return_workspace_view else "copy",
+        )
         output = t.output
         if output is None and not return_workspace_view:
             # Owned-output allocation must stay ahead of the staging round

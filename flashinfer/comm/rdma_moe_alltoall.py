@@ -723,6 +723,41 @@ class RdmaMoeAlltoAll:
         combine time. Inputs must remain valid and unchanged until the
         asynchronous operation completes. When returned, invoke ``recv_hook``
         exactly once before consuming results or submitting another operation.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Token-major input tensor. Typed dispatch accepts BF16 activations or
+            prequantized wire-format payloads; opaque dispatch accepts raw bytes
+            with the configured per-token layout.
+        topk_idx : torch.Tensor
+            Token routing ids with shape ``[tokens, top_k]`` and dtype
+            ``torch.int32``. Distinct expert ids per token are required; ``-1``
+            marks unused picks.
+        x_scales : Optional[torch.Tensor]
+            Optional scale lane paired with ``x`` for prequantized or opaque
+            dispatch layouts.
+        input_dtype : str
+            ``"bf16"`` or ``"prequantized"`` for typed dispatch, or ``"raw"``
+            for opaque dispatch.
+        output_dtype : str
+            ``"wire"`` to keep receive buffers in communication format, or
+            ``"bf16"`` to dequantize typed FP8/NVFP4 receives before returning.
+        nvfp4_global_scale : float
+            Positive finite host scalar used to quantize BF16 inputs for NVFP4
+            typed dispatch. All ranks must supply the same value.
+        topk_weights : Optional[torch.Tensor]
+            Float32 routing weights matching ``topk_idx``. Required by the
+            planned BF16-local-partial reduction path.
+        out : Optional[Tuple[torch.Tensor, ...]]
+            Optional preallocated output tuple reusing data, scales, counts,
+            source metadata, and expert ranges.
+        cumulative_local_expert_recv_stats : Optional[torch.Tensor]
+            Optional per-local-expert cumulative receive counters reused across
+            dispatches.
+        return_recv_hook : bool
+            When ``True``, also return a callback that must run exactly once on
+            the same CUDA stream to finish the receive phase.
         """
         stream = self._check_call()
         precision = self.dispatch_dtype
@@ -980,6 +1015,31 @@ class RdmaMoeAlltoAll:
         ``out`` optionally reuses the BF16 ``[tokens, hidden]`` result tensor.
         A receive hook, when requested, must execute once on the send stream
         before the output is consumed or another operation is submitted.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local expert outputs with shape
+            ``[local_num_experts, world_size * capacity, hidden]`` and dtype
+            ``torch.bfloat16``.
+        handle : DispatchHandle
+            Dispatch metadata returned by :meth:`dispatch` for the same buffer
+            instance and problem shape.
+        topk_idx : Optional[torch.Tensor]
+            Token routing ids with shape ``[tokens, top_k]`` and dtype
+            ``torch.int32``. Omit in planned mode.
+        topk_weights : Optional[torch.Tensor]
+            Float32 routing weights matching ``topk_idx``. Omit in planned mode.
+        global_scale : Optional[torch.Tensor]
+            NVFP4 expert-output scales with shape
+            ``[local_num_experts, world_size * capacity, 1]``. Required only
+            for NVFP4 combine outside planned mode.
+        out : Optional[torch.Tensor]
+            Optional preallocated BF16 output tensor of shape
+            ``[tokens, hidden]``.
+        return_recv_hook : bool
+            When ``True``, also return a callback that must run exactly once on
+            the same CUDA stream to finish the receive phase.
         """
         if self.combine_reduction == _PLANNED_REDUCTION:
             if (

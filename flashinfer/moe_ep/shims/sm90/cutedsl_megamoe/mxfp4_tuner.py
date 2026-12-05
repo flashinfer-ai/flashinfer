@@ -78,7 +78,6 @@ _BASE_TACTICS = (
         group_hint=512,
         stages=1,
         load_balance="static",
-        dedup_dispatch=True,
         active_dispatch_warps=2,
         fc1_store_offload=True,
     ),
@@ -214,7 +213,10 @@ _BASE_TACTICS = (
 
 # Indices into _BASE_TACTICS for the token buckets above.
 _DEFAULT_INDICES = {
-    "block_permutation_v1": (13, 14, 11, 0, 1, 15, 8, 6),
+    # Dispatch dedup (rank_dedup="dispatch") measured no faster than off on
+    # the dedup rows (H200, DeepSeek-V4 Pro EP4 64 / EP8 512): the 32 / 512
+    # buckets take their dedup-free twins 13 / 6.
+    "block_permutation_v1": (13, 13, 11, 0, 1, 6, 8, 6),
     "published_exact_balanced_v1": (4, 16, 16, 10, 7, 3, 12, 5),
 }
 
@@ -493,18 +495,21 @@ def _base_candidate_union_sha256() -> str:
 def hopper_mxfp4_cache_provenance_sha256(
     *,
     routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
+    fc2_act_scale_k: int = 64,
     include_fused_defaults: bool = True,
 ) -> str:
     """Return the exact cache identity for the shipped tuning domain.
 
-    ``include_fused_defaults`` must match the candidate domain the cache entry
-    was tuned over (see ``hopper_mxfp4_candidates``).
+    Winners measured with 1x128 h scales (``fc2_act_scale_k=128``) get their
+    own identity; 1x64 keeps the historical one so existing entries still
+    match.  ``include_fused_defaults`` must match the candidate domain the
+    cache entry was tuned over (see ``hopper_mxfp4_candidates``).
     """
 
     profile = normalize_hopper_mxfp4_routing_profile(routing_profile)
     candidate_union_sha256 = _base_candidate_union_sha256()
 
-    payload = {
+    payload: dict[str, Any] = {
         "execution_mode": "fused",
         "routing_profile": profile,
         "runtime_candidate_union_sha256": candidate_union_sha256,
@@ -530,6 +535,8 @@ def hopper_mxfp4_cache_provenance_sha256(
         # Tuning measures epi_warps token-back only (hopper_mxfp4_candidates).
         "tuned_token_back_modes": ["epi_warps"],
     }
+    if fc2_act_scale_k != 64:
+        payload["fc2_act_scale_k"] = int(fc2_act_scale_k)
     fused_defaults = mxfp4_fused_default_provenance(profile)
     if include_fused_defaults and fused_defaults is not None:
         optimization_domain["fused_default_extension"] = fused_defaults
@@ -556,6 +563,22 @@ def is_hopper_mxfp4_tactic_shape_compatible(
     normalized = validate_hopper_mxfp4_tactic(tactic)
     tile_k = int(normalized["mma_tiler_mnk"][2])
     return hidden % tile_k == 0 and intermediate % tile_k == 0
+
+
+def is_hopper_mxfp4_tactic_h_block_compatible(
+    tactic: Mapping[str, Any],
+    *,
+    fc2_act_scale_k: int,
+) -> bool:
+    """Whether a tactic can form the FC2-activation (h) scale block.
+
+    A 1x128 block is the output of one M=256 cooperative task tile (both
+    epilogue warpgroups), so it excludes M=128 and ping-pong tactics.
+    """
+
+    if fc2_act_scale_k == 64:
+        return True
+    return int(tactic["mma_tiler_mnk"][0]) == 256 and not tactic["pingpong"]
 
 
 def _token_bucket(max_tokens: int) -> int:
@@ -588,6 +611,7 @@ def _ordered_base_candidates(
     hidden: int,
     intermediate: int,
     routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
+    fc2_act_scale_k: int = 64,
 ) -> list[dict[str, Any]]:
     """Put a legal default first, otherwise keep the base union's order."""
     profile = normalize_hopper_mxfp4_routing_profile(routing_profile)
@@ -597,10 +621,14 @@ def _ordered_base_candidates(
         if is_hopper_mxfp4_tactic_shape_compatible(
             tactic, hidden=hidden, intermediate=intermediate
         )
+        and is_hopper_mxfp4_tactic_h_block_compatible(
+            tactic, fc2_act_scale_k=fc2_act_scale_k
+        )
     ]
     if not legal:
         raise ValueError(
-            f"no runtime MXFP4 fused tactic supports hidden={hidden}, intermediate={intermediate}"
+            f"no runtime MXFP4 fused tactic supports hidden={hidden}, "
+            f"intermediate={intermediate}, fc2_act_scale_k={fc2_act_scale_k}"
         )
     default = hopper_mxfp4_default_tactic(max_tokens, routing_profile=profile)
     if default not in legal:
@@ -616,6 +644,7 @@ __all__ = [
     "Mxfp4RoutingProfile",
     "hopper_mxfp4_cache_provenance_sha256",
     "hopper_mxfp4_default_tactic",
+    "is_hopper_mxfp4_tactic_h_block_compatible",
     "is_hopper_mxfp4_tactic_shape_compatible",
     "is_valid_hopper_mxfp4_tactic",
     "normalize_hopper_mxfp4_routing_profile",

@@ -259,11 +259,20 @@ def tcgen05_cp_32x128b_x4(taddr, sdesc, two_cta=False):
 
 
 def tcgen05_mma_nvf4(
-    d_taddr, adesc, bdesc, idesc: int, asf_taddr, bsf_taddr, accumulate, two_cta=False
+    d_taddr,
+    adesc,
+    bdesc,
+    idesc: int,
+    asf_taddr,
+    bsf_taddr,
+    accumulate,
+    two_cta=False,
+    acol=None,
 ):
     """``tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16`` (= ``scale_vec::4X``: one E4M3
     scale per 16 values). BLOCK16 must be named: the primitive maps ``Tcgen05MMAScaleVecSize.X4`` to
-    block32 (and X2 to block16), the opposite of the PTX definition."""
+    block32 (and X2 to block16), the opposite of the PTX definition. ``acol``: the A operand's collector
+    use (sm_107a; ``a_collector``)."""
     prims.tcgen05_mma_block_scale(
         prims.Tcgen05MMAKind.MXF4NVF4,
         prims.CTAGroup.CTA_2 if two_cta else prims.CTAGroup.CTA_1,
@@ -275,6 +284,17 @@ def tcgen05_mma_nvf4(
         tmem_ptr(asf_taddr),
         tmem_ptr(bsf_taddr),
         scale_vec_size=prims.Tcgen05MMAScaleVecSize.BLOCK16,
+        **({} if acol is None else {"collector_op": acol}),
+    )
+
+
+def a_collector(h: int):
+    """``wide``: the A collector use of weight half h's MMA (plain Python, chosen while tracing): the first reads the
+    A box from shared memory into the collector (fill), the second takes it from there (lastuse)."""
+    return (
+        prims.Tcgen05MMACollectorOp.FILL
+        if h == 0
+        else prims.Tcgen05MMACollectorOp.LASTUSE
     )
 
 
@@ -287,7 +307,8 @@ SCALE_DESC = 0x400800000000
 
 
 def mma_idesc(m: int, n: int) -> int:
-    """Instruction descriptor of kind::mxf4nvf4 with E2M1 A/B and K-major operands."""
+    """Instruction descriptor of kind::mxf4nvf4 with E2M1 A/B and K-major operands (K 64 per MMA; | 0x8, the k_dim bit
+    3: K 128 on sm_107a, ``GroupedGemm(k128)``, as CuTeDSL's ``Tcgen05MxOmmaInstrDesc`` encodes it)."""
     return 0x480 | (n >> 3) << 17 | (m >> 4) << 24
 
 
@@ -533,14 +554,20 @@ class GroupedGemm:
         launch_pdl: Prefetch weights before ``griddepcontrol.wait`` and trigger dependents.
         evict_weights: Load an expert's weights with L2 EVICT_FIRST on its last row block (EVICT_NORMAL
             before, while other row blocks still reuse them), as FlashInfer's swap_ab MoE does.
-        claim_tiles: Above 0, in a launch with at least this many tiles (``moe.claim_tiles``), after its two
+        claim_tiles: Above 0, in a launch with at least this many tiles (``schedule.claim_tiles``), after its two
             round-robin tiles (``bidx``, ``bidx + grid``) each CTA takes the next from the global counter at
             ``claims_ptr`` (zero on entry; the launch's last claim zeroes it again), one tile ahead, instead of
             ``tile += grid``; the load warp passes the tile ids to the MMA and epilogue warps through a shared-memory
             ring.
+        wpair: 1-CTA weight-major tiles of two adjacent 128-row weight blocks (N tiles 2 j, 2 j + 1) and bm tokens:
+            per stage both weight boxes and one activation box, two MMAs into two accumulators, so the activations
+            and their scales come into shared memory once per 256 weight rows (``schedule_sm107.weight_pair_gate_up``,
+            ``schedule_sm107.weight_pair_down``).
+        k128: MMAs of K 128 (sm_107a; bk a multiple of 128): half the MMA instructions of K 64
+            (``schedule_sm107.k128_mmas``).
         x_sf_gather: The activation block scales are linear rows of K / 16 bytes that two scale warps
             (``_sf_warp``) load per stage for the tile's rows and store into the stage's 128x4
-            block, instead of the TMA loading a tile-packed copy (``moe.sf_gather_mode``). 1: the MoE input's rows
+            block, instead of the TMA loading a tile-packed copy (``schedule.sf_gather_mode``). 1: the MoE input's rows
             [tokens, K / 16] at ``sfa_ptr``, through ``rowtok_ptr`` (Int32 [rows], the token of each row), loaded by the scale warps;
             3: the scatter's row-major copy [rows, K / 16] at ``sfa_ptr`` through the TMA, a bm x bk / 16 box per
             stage into the stage's scale block (row-major, completing on ``sf_full``), which one of the two scale
@@ -575,8 +602,11 @@ class GroupedGemm:
         token_major: The MMA's M is the tile's bm = 128 tokens (activations as operand A), N the bn weight rows
             (bn 256). The long batches' gate/up (act, x_sf_gather 3) and, with fused_out, the long batches'
             down GEMM (x_sf_gather 0: the TMA brings the tile-packed activation scales as the MMA's A scales).
+        w_l2_256: With token_major: the weights' TMA with 256 B L2 promotion (else the descriptor's 128 B; the same
+            output bits).
         clear: With fused_out: Int32 count at clr_ptr zeroed after the wait (the expert route counts, which ReduceRoutes
-            zeroes without fusion).
+            zeroes without fusion); with token_major (the long batches' gate/up): SelectExperts(atomic_offsets)'
+            expert totals, which ScatterChunks has read.
 
     With act: the epilogue quantizes the SwiGLU output, rounded to BF16, to NVFP4 with a unit second-level
     scale (block scale e4m3(bmax / 6) per 16 values, no row scale; FlashInfer prims_ts' per-token intermediate) and
@@ -600,6 +630,9 @@ class GroupedGemm:
         l2_tiles=0,
         evict_weights=False,
         claim_tiles=0,
+        wpair=False,
+        wide=False,
+        k128=False,
         x_sf_gather=0,
         unit_a_gs=False,
         two_cta=False,
@@ -619,7 +652,31 @@ class GroupedGemm:
         place_experts=0,
         k_tail=False,
         pair_table=False,
+        wsplit=0,
+        die=None,
+        w_l2_256=True,
+        worker_regs=32,
     ):
+        # wsplit = E (sm_107a, with die; locality.localize_weights): the weights and their block scales are a copy in
+        # the split layout [2, E, N / 2, ...] (each expert's first N / 2 rows on die 0's memory, the second half on die
+        # 1's). Weight tile w (NT per expert of bn rows; the weights' TMA boxes have cta_bn rows) is tile
+        # locality.split_tile(w) of the split rows: every weight access remaps it (TMA coordinates, the L2 prefetch);
+        # the output bits are the same.
+        # die (a locality.SmTable, with wsplit; schedule_sm107.die_schedule): each N half's tiles run on the SMs of the
+        # die whose memory holds it. Each CTA reads its SM's die from the table (die_mask, compile-time constants) and
+        # takes a rank in it with an atomic (claims[die]; a die whose ranks are all taken: one of the other's; claims[2]
+        # counts the CTAs, the last zeroes the three); a die's G CTAs (G0: the grid's share of die 0's SMs) take its
+        # tiles (each row block's N tiles of its half). The short batches' weight-major GEMMs claim: the first two
+        # round-robin (j = rank, rank + G), the rest claimed from the die's counter (claims[3 + die]), then, its list
+        # done, from the other die's (claims[5] counts the CTAs done; the last zeroes claims[3..5]). The long batches'
+        # token-major and CTA-pair GEMMs do not claim: j = rank + i G. CTA pairs take one rank per pair: the leader's
+        # (the peer's atomics add 0), passed to the peer through claims[8 + pair] (written before the cluster
+        # barrier's arrive, which releases it; read after its wait); G counts pairs. Only the tiles' order changes:
+        # the same output bits.
+        self.wsplit = wsplit
+        self.die = die is not None
+        self.die_mask = tuple(die.mask) if die is not None else ()
+        self.die_counts = tuple(die.counts) if die is not None else ()
         # route_rows = topk (short batches at block_m <= 32, no Scatter): the tiles' rows are routes listed per expert
         # by SelectExperts(eroute): row i of tile t is route eroute[tbase[t] + i] (rowtok_ptr; token = route / topk).
         # The weight-major gate/up gathers its activation rows and block scales by token (x_gather with x_sf_gather 2)
@@ -713,8 +770,9 @@ class GroupedGemm:
             act,
         )
         self.launch_pdl = launch_pdl
-        # token-major: operand TMA through per-CTA descriptor copies with 256 B L2 promotion (``_l2_256_desc``). Needs
-        # tmap_ptr (grid_ctas x 512 B).
+        # token-major: operand TMA through per-CTA descriptor copies with 256 B L2 promotion (``_l2_256_desc``; the
+        # weights only with w_l2_256). Needs tmap_ptr (grid_ctas x 512 B).
+        self.w_l2_256 = w_l2_256
         # l2_tiles (PDL, weight-major): before its griddepcontrol.wait the load warp also L2-prefetches the weights
         # and weight scales of the CTA's tiles 1 .. l2_tiles (cp.async.bulk.prefetch.L2 holds the kernel's completion).
         self.l2_tiles = l2_tiles
@@ -811,7 +869,7 @@ class GroupedGemm:
         ), (
             "fused_out: the weight-major down GEMM of a short batch, or the token-major one of a long batch"
         )
-        assert not clear or fused_out
+        assert not clear or fused_out or token_major
         self.fused_out, self.clear = fused_out, clear
         # claim_tiles: each CTA's first two tiles are round-robin, the rest claimed. The load warp runs at most
         # 1 + ceil(stages / KT) tiles ahead of the epilogue, so a ring one deeper never makes it wait for a free slot.
@@ -819,6 +877,54 @@ class GroupedGemm:
         assert not claim_tiles or not self.token_major, "claim_tiles: weight-major"
         self.dynamic = claim_tiles > 0
         self.claim_tiles = claim_tiles
+        # wpair (1-CTA weight-major): tile q covers N tiles 2 (q % TNT) and 2 (q % TNT) + 1 of row block q // TNT
+        # (TNT = ceil(NT / 2)): per stage two 128-row weight boxes (weight smem slots 2 s and 2 s + 1) and one
+        # activation box that both MMAs read, into two accumulators of bm columns per accumulator stage; the
+        # activations and their scales come into shared memory once per 256 weight rows instead of once per 128
+        self.wpair = bool(wpair)
+        assert not self.wpair or (
+            not (two_cta or token_major or self.n_tail or skip_empty or l2_tiles)
+            and n % 128 == 0
+            and bn == 128
+            and (not fused_out or n % 256 == 0)  # the fused down: whole pairs only
+        ), "wpair: 1-CTA weight-major"
+        self.wslots = 2 if self.wpair else 1
+        # wide (sm_107a; the long batches' token-major down pairs, pair_table): pair tile q covers N tiles 2 (q % TNT)
+        # and 2 (q % TNT) + 1 of pair-table entry q // TNT (TNT = NT / 2). Per stage two weight boxes (B operand slots
+        # 2 s and 2 s + 1, each CTA its half of each tile's rows) and one activation box that both MMAs read, the
+        # second through the A collector (fill, lastuse): the activations and their scales come into shared memory
+        # and through the tensor cores' operand path once per 512 weight rows instead of once per 256. Two
+        # accumulators of bn columns (512): one stage, so the scales of only one K-128 step at a time in TMEM (576
+        # columns, sm_107a's exclusive allocation), and the epilogue's first half no longer overlaps the next tile's
+        # MMAs (the accumulators are freed after the second half's load).
+        self.wide = bool(wide)
+        if self.wide:
+            assert (
+                token_major
+                and two_cta
+                and pair_table
+                and not act
+                and k128
+                and bn == 256
+                and acc_stages == 1
+                # the split layout: both N tiles in one half
+                and (not wsplit or n % (4 * bn) == 0)
+                and not k_tail
+                and n % (2 * bn) == 0
+            ), "wide: the token-major down pairs"
+            self.wslots = 2
+        self.halves = 2 if self.wide else 1  # wide: the accumulator halves of a tile
+        # k128 (sm_107a): MMAs of K 128 (instruction descriptor k_dim 2: bit 3), each reading 64 bytes of an operand
+        # row and the scales of two 64-K blocks (the TMEM scale columns of two consecutive K blocks: [K block][row
+        # block] order, as for K 64): half the MMA instructions per stage
+        self.k128 = bool(k128)
+        assert not self.k128 or (bk % 128 == 0 and not self.wpair), "k128"
+        if self.wide:
+            self.tnt = self.nt // 2
+        if self.wpair:
+            # an odd N tile count (Nemotron 3 Super's gate/up: 21 N tiles): the last pair's second half reloads the
+            # pair's first N tile (no extra DRAM traffic) and stores nothing
+            self.tnt = -(-self.nt // 2)
         # acc_stages (weight-major): TMEM accumulators that the MMA warp and the epilogue alternate between (tile i in
         # i % acc_stages), so a tile's epilogue overlaps the next tile's MMAs (FlashInfer prims_ts: 2)
         assert acc_stages in (1, 2) and (
@@ -828,6 +934,18 @@ class GroupedGemm:
         # (the load warp runs at most acc_stages + ceil(stages / KT) tiles ahead of the epilogue)
         self.ring = (
             1 + acc_stages + (stages + self.kt - 1) // self.kt if self.dynamic else 0
+        )
+        assert not wsplit or (not self.n_tail and n % 512 == 0), (
+            "wsplit: whole 256-row tiles in each half"
+        )
+        assert not self.die or (
+            wsplit
+            and not skip_empty
+            and not (token_major and claim_tiles)
+            and self.tnt % 2 == 0
+            and self.nt % (2 * self.wslots) == 0
+        ), (
+            "die: over split weights; token-major and CTA pairs without claiming, no skip_empty"
         )
         self.mma_mn = (bm, self.cta_bn) if self.token_major else (bn, self.cta_bm)
         # the B scales' rows in each CTA (two_cta: all of the MMA's N: the token-major pair's bn weight rows, wm2's bm
@@ -859,18 +977,20 @@ class GroupedGemm:
         self.role_warp = {r: self.D + i for i, r in enumerate(order) if r != "pad"}
         self.threads = 32 * (self.D + 4 + self.G)
         self.epi_threads = 32 * self.D
+        # the worker warps' registers (schedule_sm107.gate_up_worker_regs), the epilogue warps' the rest
+        assert worker_regs in (32, 48)
+        self.regs_worker = worker_regs
         self.regs_epi = min(
             256,
-            (self.MAXNREG * (self.D + 4 + self.G) - 32 * (4 + self.G))
+            (self.MAXNREG * (self.D + 4 + self.G) - worker_regs * (4 + self.G))
             // self.D
             // 8
             * 8,
         )
-        self.regs_worker = 32
         # Bytes per stage
-        self.w_bytes = self.cta_bn * bk // 2
+        self.w_bytes = self.cta_bn * bk // 2 * self.wslots
         self.a_bytes = self.cta_bm * bk // 2
-        self.wsf_bytes = bn // 128 * bk // 64 * 512
+        self.wsf_bytes = bn // 128 * bk // 64 * 512 * self.wslots
         self.asf_bytes = bk // 64 * 512
         # bytes the TMA brings per stage on stage_ready (activation scales: separately with x_sf_gather)
         self.stage_bytes = (
@@ -890,13 +1010,20 @@ class GroupedGemm:
         else:  # the weight-major epilogues need none (the SwiGLU pairs are in-thread: _epilogue_weight_major_act)
             self.scratch_bytes = 0
         # TMEM: accumulator, then weight scales, then activation scales.
-        self.acc_cols = bn if self.token_major else bm
+        self.acc_cols = bn if self.token_major else bm * self.wslots
         # Weight-major epilogue: tcgen05.ld.32x32b.x{bm} below 64 tokens, else x64 chunks.
         self.ld_rep = min(bm, 64)
-        self.wsf_cols = bn // 128 * 4 * (bk // 64)
+        self.wsf_cols = bn // 128 * 4 * (bk // 64) * self.wslots
         self.asf_cols = 4 * (bk // 64)
         used = self.acc_cols * self.acc_stages + self.wsf_cols + self.asf_cols
         self.tmem_cols = max(32, 1 << (used - 1).bit_length())
+        if self.wide:
+            # two accumulators; one K-128 step's scales: each weight half's (bn / 128) x 8 columns, the activations' 8
+            self.acc_cols = 2 * bn
+            self.wsf_cols = 2 * (bn // 128) * 8
+            self.asf_cols = 8
+            used = self.acc_cols + self.wsf_cols + self.asf_cols
+            self.tmem_cols = 576
         # live_n (weight-major tiles of bm >= 32 tokens, 1-CTA and wm2): the MMAs of a tile take N = its live tokens
         # rounded up to 8 (a runtime instruction descriptor), not bm, as FlashInfer's cute_dsl swap-AB MoE does. The
         # padding columns are not computed (their accumulator columns keep stale values; the epilogues skip the
@@ -908,8 +1035,8 @@ class GroupedGemm:
         # CTA's half: N = 2 x their count rounded up to 8 (the columns past N / 2 are the second CTA's padding rows;
         # columns below N / 2 stay tokens 0 .. N / 2 - 1), else bm (up to 1.5% faster in the tails of the experts).
         self.live_n = not token_major and bm >= 32 and (not two_cta or self.wm2)
-        if (
-            self.tmem_cols > 512
+        if self.tmem_cols > (
+            576 if self.wide else 512
         ):  # an exception, not an assert: pick_tiles_token_major relies on it
             raise ValueError(
                 f"TMEM: {used} columns of accumulators and scales exceed 512"
@@ -948,6 +1075,7 @@ class GroupedGemm:
                 (8, 8 * r),
                 (4, 4 * r),
                 (4, 4),
+                (4, 8 if self.die else 0),
             ]
             off = 0
             for align, size in members:
@@ -973,6 +1101,7 @@ class GroupedGemm:
             (4, 4 * r),
             (4, 4),
             (4, 4 * self.place_words),
+            (4, 8 if self.die else 0),
         ]
         off = 0
         for align, size in members:
@@ -1050,13 +1179,13 @@ class GroupedGemm:
 
     @staticmethod
     @functools.cache
-    def pick_tiles_token_major(n, k, *, cta_smem, **kw):
+    def pick_tiles_token_major(n, k, *, cta_smem, bn=None, **kw):
         """(bn, bk, stages, acc_stages) of the long batches' token-major down GEMM (fused, or unfused as CTA pairs; one
-        CTA per SM; sized with fused_out, whose shared memory the unfused pairs share): bn 256 as CTA pairs
-        (``two_cta``: MMAs of 256 x 256) or where the K loop is short (k = I <= 1024), else 128; K 512 where at least 3
+        CTA per SM; sized with fused_out, whose shared memory the unfused pairs share): ``bn`` if given, else bn 256 as
+        CTA pairs (``two_cta``: MMAs of 256 x 256) or where the K loop is short (k = I <= 1024), else 128; K 512 where at least 3
         stages fit, else K 256; as many stages as the shared memory holds (``cta_smem``: the most a CTA can opt in
         to); two TMEM accumulators where they fit."""
-        bn = 256 if kw.get("two_cta") or k <= 1024 else 128
+        bn = bn or (256 if kw.get("two_cta") or k <= 1024 else 128)
         cands = []
         tail = kw.get("k_tail", False)
         for bk in (
@@ -1120,22 +1249,25 @@ class GroupedGemm:
         )
         self.mma_tiler = (mn[0], mn[1], self.bk)
         self.mma_tiler_sfb = (self.mma_sfb_mn[0], self.mma_sfb_mn[1], self.bk)
+        # the weights' wslots slots per stage on their operand: A weight-major (wpair), B token-major (wide)
+        sa = self.stages * (1 if self.token_major else self.wslots)
+        sb = self.stages * (self.wslots if self.token_major else 1)
         self.a_smem = sm100_utils.make_smem_layout_a(
-            self.tiled_mma, self.mma_tiler, self.ab_dtype, self.stages
+            self.tiled_mma, self.mma_tiler, self.ab_dtype, sa
         )
         self.b_smem = sm100_utils.make_smem_layout_b(
-            self.tiled_mma, self.mma_tiler, self.ab_dtype, self.stages
+            self.tiled_mma, self.mma_tiler, self.ab_dtype, sb
         )
         self.sfa_smem = blockscaled_utils.make_smem_layout_sfa(
-            self.tiled_mma, self.mma_tiler, SF_VEC, self.stages
+            self.tiled_mma, self.mma_tiler, SF_VEC, sa
         )
         if self.two_cta:  # the weight scales of all bn rows in each CTA
             self.sfb_smem = blockscaled_utils.make_smem_layout_sfb(
-                self.tiled_mma_sfb, self.mma_tiler_sfb, SF_VEC, self.stages
+                self.tiled_mma_sfb, self.mma_tiler_sfb, SF_VEC, sb
             )
         else:
             self.sfb_smem = blockscaled_utils.make_smem_layout_sfb(
-                self.tiled_mma, self.mma_tiler, SF_VEC, self.stages
+                self.tiled_mma, self.mma_tiler, SF_VEC, sb
             )
 
     @cute.jit
@@ -1308,6 +1440,7 @@ class GroupedGemm:
                 tile_empty: cute.struct.MemRange[cutlass.Int64, ring]
                 sTiles: cute.struct.MemRange[cutlass.Int32, ring]
                 tmem_holding: cute.struct.MemRange[cutlass.Int32, 1]
+                sDie: cute.struct.MemRange[cutlass.Int32, 2 if self.die else 0]
         else:
 
             @cute.struct
@@ -1349,6 +1482,7 @@ class GroupedGemm:
                 sTiles: cute.struct.MemRange[cutlass.Int32, ring]
                 tmem_holding: cute.struct.MemRange[cutlass.Int32, 1]
                 sPlace: cute.struct.MemRange[cutlass.Int32, self.place_words]
+                sDie: cute.struct.MemRange[cutlass.Int32, 2 if self.die else 0]
 
         self.storage = Storage
         a_gs = cute.make_tensor(a_gs_ptr, cute.make_layout(rows))
@@ -1485,7 +1619,12 @@ class GroupedGemm:
             cute.arch.setmaxregister_increase(self.regs_epi)
             if warp == 0:
                 if cutlass.const_expr(TWO):
-                    cute.arch.alloc_tmem(self.tmem_cols, holding, is_two_cta=True)
+                    cute.arch.alloc_tmem(
+                        self.tmem_cols,
+                        holding,
+                        is_two_cta=True,
+                        **({"arch": "sm_107"} if self.tmem_cols > 512 else {}),
+                    )
                 else:
                     cute.arch.alloc_tmem(self.tmem_cols, holding)
             if cutlass.const_expr(
@@ -1495,6 +1634,14 @@ class GroupedGemm:
                 cute.arch.griddepcontrol_launch_dependents()
             if warp == 0:
                 with cute.arch.elect_one():
+                    dd0 = Int32(0)
+                    rr0 = Int32(0)
+                    # die, CTA pairs: the leader ranks the pair (the peer's atomics add 0; it reads the pair's die
+                    # and rank from claims[8 + pair] after the cluster barrier)
+                    inc = (1 - rank) if TWO else Int32(1)
+                    if cutlass.const_expr(self.die):
+                        # issued first: its round trip overlaps the barrier initialization
+                        dd0, rr0 = self._die_rank_issue(claims, inc)
                     for s in cutlass.range_constexpr(self.stages):
                         cute.arch.mbarrier_init(stage_free + s, 1)
                         # The TMA loads, and the scale warps with x_sf_gather; two_cta (the leader's): its load
@@ -1515,6 +1662,29 @@ class GroupedGemm:
                         cute.arch.mbarrier_init(acc_ready + a, 1)
                     if cutlass.const_expr(TWO):
                         cute.arch.mbarrier_init(st.tmem_dealloc.data_ptr(), 1)
+                    if cutlass.const_expr(self.die):
+                        self._die_rank_finish(
+                            st, claims, grid // 2 if TWO else grid, dd0, rr0, inc
+                        )
+                        if cutlass.const_expr(TWO):
+                            # the leader's into the pair's slot, the peer's (unused) into claims[7]; both written
+                            # unconditionally (a jit helper called under a nested dynamic branch would not compile)
+                            sdl = st.sDie.get_tensor(cute.make_layout(2))
+                            cute.arch.atomic_exch(
+                                cute.make_ptr(
+                                    Int32,
+                                    claims.toint()
+                                    + Int64(
+                                        cutlass.select_(rank == 0, 8 + bidx // 2, 7)
+                                    )
+                                    * 4,
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                sdl[0] * 65536 + sdl[1],
+                                sem="relaxed",
+                                scope="gpu",
+                            )
                     for s in cutlass.range_constexpr(self.ring):
                         # the load warp puts a tile id; the MMA warp and the epilogue have read it
                         cute.arch.mbarrier_init(st.tile_full.data_ptr() + s, 1)
@@ -1528,8 +1698,30 @@ class GroupedGemm:
             if cutlass.const_expr(
                 TWO
             ):  # the peer's barriers are initialized before any remote arrive
-                cute.arch.cluster_arrive_relaxed()
+                if cutlass.const_expr(self.die):
+                    cute.arch.cluster_arrive()  # releases the pair's die slot
+                else:
+                    cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+                if cutlass.const_expr(self.die):
+                    # both CTAs: the pair's die and rank from its slot (the leader's own values)
+                    if warp == 0:
+                        with cute.arch.elect_one():
+                            v = cute.arch.atomic_add(
+                                cute.make_ptr(
+                                    Int32,
+                                    claims.toint() + Int64(8 + bidx // 2) * 4,
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                Int32(0),
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                            sdp = st.sDie.get_tensor(cute.make_layout(2))
+                            sdp[0] = v >> 16
+                            sdp[1] = v & 0xFFFF
+                    bar_sync_cta(1)
             tmem_base = st.tmem_holding.get_tensor(cute.make_layout(1))[0]
             if warp == 0:
                 if cutlass.const_expr(TWO):
@@ -1587,6 +1779,13 @@ class GroupedGemm:
             else:
                 self._epilogue_weight_major(*ea, rank)
             bar_sync_cta(1)
+            if cutlass.const_expr(self.die):
+                if cutlass.const_expr(TWO):
+                    if (tidx == 0) & (rank == 0):  # pairs: the leaders
+                        self._die_rank_done(claims, grid // 2)
+                else:
+                    if tidx == 0:
+                        self._die_rank_done(claims, grid)
             if warp == 0:
                 if cutlass.const_expr(TWO):
                     # both CTAs are done with the pair's TMEM before either deallocates it
@@ -1601,6 +1800,7 @@ class GroupedGemm:
                         cute.arch.retrieve_tmem_ptr(Float32, 16, holding),
                         self.tmem_cols,
                         is_two_cta=True,
+                        **({"arch": "sm_107"} if self.tmem_cols > 512 else {}),
                     )
                 else:
                     cute.arch.dealloc_tmem(
@@ -1611,8 +1811,13 @@ class GroupedGemm:
             cute.arch.setmaxregister_decrease(self.regs_worker)
             bar_sync_cta(1)
             if cutlass.const_expr(TWO):
-                cute.arch.cluster_arrive_relaxed()
+                if cutlass.const_expr(self.die):
+                    cute.arch.cluster_arrive()
+                else:
+                    cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+                if cutlass.const_expr(self.die):
+                    bar_sync_cta(1)  # (the epilogue side's: sDie from the pair's slot)
             if cutlass.const_expr(self.place_tiles):
                 if warp == self.role_warp["load"]:
                     if cutlass.const_expr(self.place_tiles == 1):
@@ -1979,7 +2184,8 @@ class GroupedGemm:
         dw, dx = {}, {}
         if cutlass.const_expr(self.token_major):
             # Operands only; the scales' loads use the kernel-parameter descriptors.
-            dw = {"tma_desc_ptr": self._l2_256_desc(tma_w, tmap_base)}
+            if cutlass.const_expr(self.w_l2_256):
+                dw = {"tma_desc_ptr": self._l2_256_desc(tma_w, tmap_base)}
             if cutlass.const_expr(not self.x_gather):
                 dx = {"tma_desc_ptr": self._l2_256_desc(tma_x, tmap_base + 128)}
         TNT = self.tnt
@@ -1994,31 +2200,42 @@ class GroupedGemm:
         )
         for i in cutlass.range_constexpr(PREFETCH):
             start = bidx + (i // KT) * grid
+            if cutlass.const_expr(self.die):
+                start = self._die_first(st, bidx, num_tiles, i // KT)
             if start < num_tiles:
                 wtile = experts[start // NT] * NT + start % NT
+                if cutlass.const_expr(self.wpair):
+                    wtile = experts[start // TNT] * NT + self.wslots * (start % TNT)
                 bar = stage_ready + i
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
                 wp = {}  # the weights' L2 policy (evict_weights)
                 if cutlass.const_expr(self.evict_weights):
                     wp = dict(
-                        cache_policy=self._weight_policy(start // NT, nrb, experts)
+                        cache_policy=self._weight_policy(start // TNT, nrb, experts)
                     )
-                cute.copy(
-                    tma_w,
-                    tWg[(None, wtile, i % KT, 0)],
-                    tWs[(None, i)],
-                    tma_bar_ptr=bar,
-                    **wp,
-                    **dw,
-                )
-                cute.copy(
-                    tma_wsf,
-                    tWSFg[(None, wtile, i % KT, 0)],
-                    tWSFs[(None, i)],
-                    tma_bar_ptr=bar,
-                    **wp,
-                )
+                for h in cutlass.range_constexpr(self.wslots):
+                    wth = wtile + h
+                    if cutlass.const_expr(self.wpair):
+                        wth = wtile + cutlass.min(
+                            Int32(h), NT - 1 - self.wslots * (start % TNT)
+                        )
+                    wth = self._wsplit_tile(wth, NT)
+                    cute.copy(
+                        tma_w,
+                        tWg[(None, wth, i % KT, 0)],
+                        tWs[(None, self.wslots * i + h)],
+                        tma_bar_ptr=bar,
+                        **wp,
+                        **dw,
+                    )
+                    cute.copy(
+                        tma_wsf,
+                        tWSFg[(None, wth, i % KT, 0)],
+                        tWSFs[(None, self.wslots * i + h)],
+                        tma_bar_ptr=bar,
+                        **wp,
+                    )
         if cutlass.const_expr(PREFETCH > 0 and self.l2_tiles > 0):
             # lane l: tile 1 + l // PER, part l % PER (PER - 1 data chunks of CH bytes, then the scales)
             BNK = self.bn * (self.k // 2)
@@ -2030,8 +2247,10 @@ class GroupedGemm:
             ti = lane // PER
             part = lane % PER
             nxt = bidx + (ti + 1) * grid
+            if cutlass.const_expr(self.die):
+                nxt = self._die_first(st, bidx, num_tiles, ti + 1)
             if ti < self.l2_tiles and nxt < num_tiles:
-                wt = experts[nxt // NT] * NT + nxt % NT
+                wt = self._wsplit_tile(experts[nxt // NT] * NT + nxt % NT, NT)
                 if part < ND:
                     l2_prefetch(w_raw.toint() + Int64(wt) * BNK + Int64(part) * CH, CH)
                 else:
@@ -2042,7 +2261,7 @@ class GroupedGemm:
         slot = Int32(0)
         phase = Int32(0)
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         if cutlass.const_expr(self.skip_empty):
             tile = self._skip(tile, grid, num_tiles, limits)
         if cutlass.const_expr(self.dynamic):
@@ -2051,7 +2270,22 @@ class GroupedGemm:
             if cutlass.const_expr(self.dynamic):
                 # from the CTA's second tile on, claim the next now; its value is used after this tile's stages
                 claim = Int32(0)
-                if (cute.arch.lane_idx() == 0) & (tile >= grid) & claiming:
+                if cutlass.const_expr(self.die):
+                    # die: from the CTA's second tile on, claim from its die's counter (claims[3 + die])
+                    if (cute.arch.lane_idx() == 0) & (tile_idx >= 1) & claiming:
+                        dd = st.sDie.get_tensor(cute.make_layout(2))[0]
+                        claim = cute.arch.atomic_add(
+                            cute.make_ptr(
+                                Int32,
+                                claims.toint() + 12 + Int64(dd) * 4,
+                                cute.AddressSpace.gmem,
+                                assumed_align=4,
+                            ),
+                            Int32(1),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                elif (cute.arch.lane_idx() == 0) & (tile >= grid) & claiming:
                     claim = cute.arch.atomic_add(
                         claims, Int32(1), sem="relaxed", scope="gpu"
                     )
@@ -2075,8 +2309,16 @@ class GroupedGemm:
                     wtile = experts[b0] * NT + tile % NT
                 else:
                     wtile = experts[mb] * NT + tile % NT
+                # wide: N tiles 2 (q % TNT) + h of entry q // TNT
+                if cutlass.const_expr(self.wide):
+                    b0 = ptab[tile // TNT]
+                    mb = b0 + rank
+                    wtile = experts[b0] * NT + 2 * (tile % TNT)
                 wtile_b = 2 * wtile + rank
                 xb = mb
+            if cutlass.const_expr(self.wpair):
+                wtile = experts[mb] * NT + self.wslots * (tile % TNT)
+                wtile_b = wtile
             pol = Int64(EVICT_NORMAL)
             if cutlass.const_expr(self.evict_weights):
                 # two_cta (not pair_table): mb is this CTA's 128-row block while nrb counts the pair tiles, so rank 0
@@ -2085,6 +2327,10 @@ class GroupedGemm:
                 # EVICT_FIRST up to 1.5% slower, where this GEMM gets evict_weights (M <= 1024, few experts,
                 # 4096 <= H < 6144); kept as is.
                 pol = self._weight_policy(mb, nrb, experts)
+            if cutlass.const_expr(self.wsplit):
+                # the split layout's tiles, once per tile (a weight pair's two N tiles are in one half: + h below)
+                wtile_b = self._wsplit_tile(wtile_b, self.n // self.cta_bn)
+                wtile = self._wsplit_tile(wtile, NT)
             for kt in cutlass.range(KT, unroll=1):
                 bar = stage_ready + slot
                 if seq >= PREFETCH:
@@ -2123,21 +2369,33 @@ class GroupedGemm:
                             if cutlass.const_expr(self.evict_weights)
                             else {}
                         )
-                        cute.copy(
-                            tma_w,
-                            tWg[(None, wtile_b, kt, 0)],
-                            tWs[(None, slot)],
-                            tma_bar_ptr=bar,
-                            **wp,
-                            **dw,
-                        )
-                        cute.copy(
-                            tma_wsf,
-                            tWSFg[(None, wtile, kt, 0)],
-                            tWSFs[(None, slot)],
-                            tma_bar_ptr=bar,
-                            **wp,
-                        )
+                        for h in cutlass.range_constexpr(self.wslots):
+                            # weights: wtile_b (CTA pairs: 2 wtile + rank), scales: wtile
+                            wth = wtile + h
+                            wbh = wtile_b + h
+                            if cutlass.const_expr(self.wide):
+                                # this CTA's half of N tile wtile + h
+                                wbh = wtile_b + 2 * h
+                            if cutlass.const_expr(self.wpair):
+                                wth = wtile + cutlass.min(
+                                    Int32(h), NT - 1 - self.wslots * (tile % TNT)
+                                )
+                                wbh = wth
+                            cute.copy(
+                                tma_w,
+                                tWg[(None, wbh, kt, 0)],
+                                tWs[(None, self.wslots * slot + h)],
+                                tma_bar_ptr=bar,
+                                **wp,
+                                **dw,
+                            )
+                            cute.copy(
+                                tma_wsf,
+                                tWSFg[(None, wth, kt, 0)],
+                                tWSFs[(None, self.wslots * slot + h)],
+                                tma_bar_ptr=bar,
+                                **wp,
+                            )
                 if cutlass.const_expr(not self.x_gather):
                     cute.copy(
                         tma_x,
@@ -2172,7 +2430,19 @@ class GroupedGemm:
                     phase ^= 1
             if cutlass.const_expr(self.zero_rows):
                 self._zero_rows(zero_ptr, tile, num_tiles, ptab[0], rank)
-            if cutlass.const_expr(self.dynamic):
+            if cutlass.const_expr(self.dynamic and self.die):
+                tile = self._put_tile_die(
+                    st,
+                    claims,
+                    cute.arch.shuffle_sync(claim, 0),
+                    tile,
+                    tile_idx,
+                    grid,
+                    num_tiles,
+                    claiming,
+                )
+                tile_idx += 1
+            elif cutlass.const_expr(self.dynamic):
                 tile = self._put_tile(
                     st,
                     claims,
@@ -2187,7 +2457,7 @@ class GroupedGemm:
             elif cutlass.const_expr(self.skip_empty):
                 tile = self._skip(tile + grid, grid, num_tiles, limits)
             else:
-                tile += grid
+                tile = self._die_step(st, tile, grid, num_tiles)
         if cutlass.const_expr(self.zero_rows):
             if num_tiles == 0:
                 self._zero_rows(zero_ptr, bidx, grid, ptab[0], rank)
@@ -2215,6 +2485,201 @@ class GroupedGemm:
                             base + c * 16, [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
                         )
             r += step
+
+    @cute.jit
+    def _die_rank_issue(self, claims, inc):
+        """die: this CTA's die (its SM's bit of die_mask) and the claim of a rank in it (claims[die]; inc: 1, a pair's
+        peer 0, its rank comes from the leader)."""
+        sm = Int32(cute.arch.smid())
+        word = Int32(0)
+        for i, m in enumerate(self.die_mask):
+            word = cutlass.select_(
+                sm // 32 == i, Int32(m - (1 << 32) if m >= 1 << 31 else m), word
+            )
+        d = (word >> (sm % 32)) & 1
+        r = cute.arch.atomic_add(
+            cute.make_ptr(
+                Int32,
+                claims.toint() + Int64(d) * 4,
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            inc,
+            sem="relaxed",
+            scope="gpu",
+        )
+        return d, r
+
+    def _die_g0(self, grid):
+        """die: the CTAs that take die 0's ranks: the grid's share of die 0's SMs, rounded."""
+        n0, n1 = self.die_counts
+        return (grid * n0 + (n0 + n1) // 2) // (n0 + n1)
+
+    @cute.jit
+    def _die_rank_finish(self, st, claims, grid, d, r, inc):
+        """die: the rank among the die's G CTAs (its ranks all taken: a rank in the other die) into shared memory."""
+        g0 = self._die_g0(grid)
+        if r >= cutlass.select_(d == 0, g0, grid - g0):
+            d = 1 - d
+            r = cute.arch.atomic_add(
+                cute.make_ptr(
+                    Int32,
+                    claims.toint() + Int64(d) * 4,
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                inc,
+                sem="relaxed",
+                scope="gpu",
+            )
+        sd = st.sDie.get_tensor(cute.make_layout(2))
+        sd[0] = d
+        sd[1] = r
+
+    @cute.jit
+    def _die_rank_done(self, claims, grid):
+        """die, one thread at the CTA's end: count it (claims[2]); the last CTA zeroes the rank counters (every CTA took
+        its rank at its start)."""
+        cb = claims.toint()
+        fin = cute.arch.atomic_add(
+            cute.make_ptr(Int32, cb + 8, cute.AddressSpace.gmem, assumed_align=4),
+            Int32(1),
+            sem="acq_rel",
+            scope="gpu",
+        )
+        if fin == grid - 1:
+            for i in cutlass.range_constexpr(3):
+                cute.arch.atomic_exch(
+                    cute.make_ptr(
+                        Int32, cb + 4 * i, cute.AddressSpace.gmem, assumed_align=4
+                    ),
+                    Int32(0),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+
+    @cute.jit
+    def _put_tile_die(self, st, claims, claim, tile, idx, grid, num_tiles, claiming):
+        """die with claim_tiles, load warp: the tile after this CTA's idx-th: its die's static second (j = rank + G),
+        then j = 2 G + claim from its die's counter; its die's list done: one claim from the other die's (j = 2 G' +
+        c); both done: the CTA is done (claims[5] counts them; the last zeroes claims[3..5]). Only the CTAs with a
+        static second tile claim and count: min(G, L - G) of a die's G (L: each die's list), all but where the dies'
+        G differ and the larger is above L / 2 (e.g. 104 / 108 of 212 CTAs with 425-431 tiles)."""
+        sd = st.sDie.get_tensor(cute.make_layout(2))
+        d = sd[0]
+        nxt = self._die_step(st, tile, grid, num_tiles)
+        if claiming:
+            if idx >= 1:
+                g0 = self._die_g0(grid)
+                g = cutlass.select_(d == 0, g0, grid - g0)
+                go = grid - g
+                half = num_tiles // 2
+                j = 2 * g + claim
+                nxt = self._die_tile(d, j, num_tiles)
+                if j >= half:
+                    cb = claims.toint()
+                    c2 = Int32(0)
+                    if cute.arch.lane_idx() == 0:
+                        c2 = cute.arch.atomic_add(
+                            cute.make_ptr(
+                                Int32,
+                                cb + 12 + Int64(1 - d) * 4,
+                                cute.AddressSpace.gmem,
+                                assumed_align=4,
+                            ),
+                            Int32(1),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                    c2 = cute.arch.shuffle_sync(c2, 0)
+                    j2 = 2 * go + c2
+                    nxt = self._die_tile(1 - d, j2, num_tiles)
+                    if j2 >= half:
+                        if cute.arch.lane_idx() == 0:
+                            fin = cute.arch.atomic_add(
+                                cute.make_ptr(
+                                    Int32,
+                                    cb + 20,
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                Int32(1),
+                                sem="acq_rel",
+                                scope="gpu",
+                            )
+                            # the CTAs that count (those with a static second tile, j = rank + G < half)
+                            counting = cutlass.select_(
+                                g < half - g, g, half - g
+                            ) + cutlass.select_(go < half - go, go, half - go)
+                            if fin == counting - 1:
+                                for i in cutlass.range_constexpr(3):
+                                    cute.arch.atomic_exch(
+                                        cute.make_ptr(
+                                            Int32,
+                                            cb + 12 + 4 * i,
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=4,
+                                        ),
+                                        Int32(0),
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+            slot = idx % self.ring
+            ring = st.sTiles.get_tensor(cute.make_layout(self.ring))
+            full = st.tile_full.data_ptr() + slot
+            empty = st.tile_empty.data_ptr() + slot
+            phase = ((idx // self.ring) % 2) ^ 1
+            cute.arch.mbarrier_wait(empty, phase)
+            with cute.arch.elect_one():
+                ring[slot] = nxt
+                cute.arch.mbarrier_arrive(full)
+        return nxt
+
+    @cute.jit
+    def _die_tile(self, d, j, num_tiles):
+        """die: the j-th tile of die d's list (row block j // (TNT / 2), N tile j % (TNT / 2) of the die's half), or
+        num_tiles past the list."""
+        THN = self.tnt // 2
+        return cutlass.select_(
+            j < num_tiles // 2, (j // THN) * self.tnt + d * THN + j % THN, num_tiles
+        )
+
+    @cute.jit
+    def _die_first(self, st, bidx, num_tiles, wave=0):
+        """The CTA's first tile (or its wave-th, wave < 2): bidx (die: its die's j = rank + wave * G)."""
+        t = bidx
+        if cutlass.const_expr(self.die):
+            sd = st.sDie.get_tensor(cute.make_layout(2))
+            d = sd[0]
+            grid, _, _ = cute.arch.grid_dim()
+            if cutlass.const_expr(self.two_cta):
+                grid = grid // 2  # the pairs
+            g0 = self._die_g0(grid)
+            g = cutlass.select_(d == 0, g0, grid - g0)
+            t = self._die_tile(d, sd[1] + wave * g, num_tiles)
+        return t
+
+    @cute.jit
+    def _die_step(self, st, tile, grid, num_tiles):
+        """The CTA's tile after ``tile``: ``tile + grid``; die: j + G in its die's list."""
+        t = tile + grid
+        if cutlass.const_expr(self.die):
+            sd = st.sDie.get_tensor(cute.make_layout(2))
+            d = sd[0]
+            g0 = self._die_g0(grid)
+            g = cutlass.select_(d == 0, g0, grid - g0)
+            THN = self.tnt // 2
+            j = (tile // self.tnt) * THN + tile % self.tnt - d * THN
+            t = self._die_tile(d, j + g, num_tiles)
+        return t
+
+    def _wsplit_tile(self, w, nt):
+        """wsplit: weight tile w (nt tiles per expert) -> its tile in the split layout (``locality.split_tile``)."""
+        if self.wsplit == 0:
+            return w
+        h = nt // 2
+        n = w % nt
+        return ((n // h) * self.wsplit + w // nt) * h + n % h
 
     @cute.jit
     def _claiming(self, num_tiles, grid):
@@ -2258,7 +2723,7 @@ class GroupedGemm:
         """The tile after this CTA's idx-th: ``tile + grid``, or (dynamic, in a claiming launch) the one the load warp
         put in the ring, whose slot is freed once the caller's ``threads`` (the MMA warp, the epilogue warps) have
         read it."""
-        nxt = tile + grid
+        nxt = self._die_step(st, tile, grid, num_tiles)
         if cutlass.const_expr(self.dynamic):
             claiming = self._claiming(num_tiles, grid)
             slot = idx % self.ring
@@ -2310,7 +2775,7 @@ class GroupedGemm:
         sf_full = st.sf_full.data_ptr()
         rows_i = [lane + 32 * j for j in range(bm // 32)] if bm >= 32 else [lane % bm]
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             for kt in cutlass.range(KT, unroll=1):
                 seq = tile_idx * KT + kt
@@ -2389,7 +2854,7 @@ class GroupedGemm:
         a_full = st.a_full.data_ptr()
         slot = Int32(0)
         phase = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             mb = tile // NT
             if cutlass.const_expr(self.two_cta):
@@ -2418,7 +2883,7 @@ class GroupedGemm:
                 if slot == self.stages:
                     slot = Int32(0)
                     phase ^= 1
-            tile += grid
+            tile = self._die_step(st, tile, grid, num_tiles)
 
     @cute.jit
     def _place_tiles(
@@ -2509,7 +2974,7 @@ class GroupedGemm:
         a_full = st.a_full.data_ptr()
         lane = cute.arch.lane_idx()
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             for kt in cutlass.range(KT, unroll=1):
                 seq = tile_idx * KT + kt
@@ -2547,7 +3012,7 @@ class GroupedGemm:
         4-byte word q = g % W (W = bk / 64) of rows g / W + (128 / W) j into the 128x4 layout (q * 512 + r % 32 * 16 +
         r / 32 * 4). Rows past the tile's routes are not loaded. The CTAs of the tiles in column 0 also write each
         route's row to inverse[] (ReduceRoutes)."""
-        NT = self.nt
+        NT = self.tnt  # (wpair: tiles of two N tiles per row block)
         KT = self.k // self.bk
         bm = self.bm
         T = self.route_rows
@@ -2582,7 +3047,7 @@ class GroupedGemm:
         slot = Int32(0)
         phase = Int32(0)
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             mb = tile // NT
             lim = limits[mb] - mb * bm
@@ -2689,7 +3154,7 @@ class GroupedGemm:
         second producer next to the TMA. Rows past the tile's routes (``limits``) read the scales of its last route
         (ignored by the MMA's padded columns): their row tokens are stale (the workspace is shared by every batch
         size: another M's values)."""
-        NT = self.nt
+        NT = self.tnt  # (wpair: tiles of two N tiles per row block)
         KT = self.k // self.bk
         bm = self.bm
         Q = self.bk // 64  # 4-scale words per row and stage
@@ -2708,7 +3173,7 @@ class GroupedGemm:
         rows_i = [lane + 32 * j for j in range(RL)] if bm >= 32 else [lane % bm]
         seq = Int32(0)
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             mb = tile // NT
             last = limits[mb] - 1
@@ -2781,8 +3246,8 @@ class GroupedGemm:
         limits=None,
     ):
         """MMA partition: per stage copy the weight then activation block scales to TMEM
-        (``tcgen05.cp.warpx4.32x128b``, 512 B per 128 rows x 64 K), then one MMA per 64 K, then
-        commit the stage; after the tile commit the accumulator.
+        (``tcgen05.cp.warpx4.32x128b``, 512 B per 128 rows x 64 K), then one MMA per 64 K (k128: per 128 K;
+        wpair: one per weight half), then commit the stage; after the tile commit the accumulator.
 
         TMEM: accumulator at column 0, weight scales at acc_cols (column 8 kc + 4 rb for 256
         weight rows), activation scales after them (column 4 kc).
@@ -2796,10 +3261,11 @@ class GroupedGemm:
         """
         KT = self.kt
         KC = self.bk // 64
-        RB = self.bn // 128
+        RB = self.bn // 128 * self.wslots
         HALF = 4  # MMAs per 128-byte K chunk of an operand row
         TWO = self.two_cta
-        idesc = mma_idesc(*(self.mma_shape if TWO else self.mma_mn))
+        kbits = 0x8 if self.k128 else 0
+        idesc = mma_idesc(*(self.mma_shape if TWO else self.mma_mn)) | kbits
         sW = st.sW.data_ptr().toint()
         sX = st.sX.data_ptr().toint()
         sWSF = st.sWSF.data_ptr().toint()
@@ -2807,18 +3273,19 @@ class GroupedGemm:
         wsf_col = tmem_base + self.acc_cols * self.acc_stages
         xsf_col = wsf_col + self.wsf_cols
         A = self.acc_stages
-        # Descriptor address fields are 16-byte units below 2^14: a stage step is a plain add.
-        wsf0 = Int64((sWSF >> 4) & 0x3FFF) | SCALE_DESC
-        xsf0 = Int64((sXSF >> 4) & 0x3FFF) | SCALE_DESC
+        # Descriptor address fields are 16-byte units below 2^16 (sm_107a's CTAs use up to 327 KB): a stage step is a
+        # plain add.
+        wsf0 = Int64((sWSF >> 4) & 0xFFFF) | SCALE_DESC
+        xsf0 = Int64((sXSF >> 4) & 0xFFFF) | SCALE_DESC
         odesc = OPERAND_DESC_SW64 if self.bk == 128 else OPERAND_DESC
-        w0 = Int64((sW >> 4) & 0x3FFF) | odesc
-        x0 = Int64((sX >> 4) & 0x3FFF) | odesc
+        w0 = Int64((sW >> 4) & 0xFFFF) | odesc
+        x0 = Int64((sX >> 4) & 0xFFFF) | odesc
         last_step = self.stages - 1
         tile_idx = Int32(0)
         slot = Int32(0)
         phase = Int32(0)
         wsf_desc, xsf_desc, w_desc, x_desc = wsf0, xsf0, w0, x0
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         if cutlass.const_expr(self.skip_empty):
             tile = self._skip(tile, grid, num_tiles, limits)
         while tile < num_tiles:
@@ -2829,7 +3296,7 @@ class GroupedGemm:
                 if cutlass.const_expr(TWO):  # wm2
                     n = cutlass.select_(live > self.bm // 2, Int32(self.bm), 2 * n)
                 tile_idesc = Int32(
-                    mma_idesc((self.mma_shape if TWO else self.mma_mn)[0], 0)
+                    mma_idesc((self.mma_shape if TWO else self.mma_mn)[0], 0) | kbits
                 ) | ((n >> 3) << 17)
             else:
                 tile_idesc = idesc
@@ -2838,56 +3305,114 @@ class GroupedGemm:
             cute.arch.mbarrier_wait(acc_free + buf, ((tile_idx // A) % 2) ^ 1)
             for kt in cutlass.range(KT, unroll=1):
                 cute.arch.mbarrier_wait(stage_ready + slot, phase)
-                with cute.arch.elect_one():
-                    for kc in cutlass.range_constexpr(KC):
-                        for rb in cutlass.range_constexpr(RB):
-                            off = rb * KC * 512 + kc * 512
+                if cutlass.const_expr(self.wide):
+                    self._mma_stage_wide(
+                        acc_t,
+                        kt,
+                        slot,
+                        stage_free,
+                        wsf_col,
+                        xsf_col,
+                        wsf_desc,
+                        xsf_desc,
+                        w_desc,
+                        x_desc,
+                        idesc,
+                    )
+                else:
+                    with cute.arch.elect_one():
+                        for kc in cutlass.range_constexpr(KC):
+                            for rb in cutlass.range_constexpr(RB):
+                                off = rb * KC * 512 + kc * 512
+                                tcgen05_cp_32x128b_x4(
+                                    wsf_col + 4 * (RB * kc + rb),
+                                    wsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
+                                    TWO,
+                                )
+                    with cute.arch.elect_one():
+                        for kc in cutlass.range_constexpr(KC):
+                            off = kc * 512
                             tcgen05_cp_32x128b_x4(
-                                wsf_col + 4 * (RB * kc + rb),
-                                wsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
+                                xsf_col + 4 * kc,
+                                xsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
                                 TWO,
                             )
-                with cute.arch.elect_one():
-                    for kc in cutlass.range_constexpr(KC):
-                        off = kc * 512
-                        tcgen05_cp_32x128b_x4(
-                            xsf_col + 4 * kc,
-                            xsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
-                            TWO,
-                        )
-                with cute.arch.elect_one():
-                    for kb in cutlass.range_constexpr(KC):
-                        w_k = (kb % HALF) * 2 + (kb // HALF) * (self.cta_bn * 128 >> 4)
-                        x_k = (kb % HALF) * 2 + (kb // HALF) * (self.cta_bm * 128 >> 4)
-                        acc = (kt > 0) if kb == 0 else True
-                        if cutlass.const_expr(self.token_major):
-                            tcgen05_mma_nvf4(
-                                acc_t,
-                                x_desc + x_k,
-                                w_desc + w_k,
-                                idesc,
-                                xsf_col + 4 * kb,
-                                wsf_col + 4 * RB * kb,
-                                acc,
-                                TWO,
+                    with cute.arch.elect_one():
+                        if cutlass.const_expr(self.k128):
+                            # two MMAs of K 128 per 128-byte K chunk of an operand row (64 bytes each), each reading the
+                            # scale columns of two 64-K blocks
+                            for kb in cutlass.range_constexpr(self.bk // 128):
+                                w_k = (kb % 2) * 4 + (kb // 2) * (
+                                    self.cta_bn * 128 >> 4
+                                )
+                                x_k = (kb % 2) * 4 + (kb // 2) * (
+                                    self.cta_bm * 128 >> 4
+                                )
+                                acc = (kt > 0) if kb == 0 else True
+                                if cutlass.const_expr(self.token_major):
+                                    tcgen05_mma_nvf4(
+                                        acc_t,
+                                        x_desc + x_k,
+                                        w_desc + w_k,
+                                        idesc,
+                                        xsf_col + 8 * kb,
+                                        wsf_col + 8 * RB * kb,
+                                        acc,
+                                        TWO,
+                                    )
+                                else:
+                                    tcgen05_mma_nvf4(
+                                        acc_t,
+                                        w_desc + w_k,
+                                        x_desc + x_k,
+                                        tile_idesc,
+                                        wsf_col + 8 * kb,
+                                        xsf_col + 8 * kb,
+                                        acc,
+                                        TWO,
+                                    )
+                        else:
+                            for kb in cutlass.range_constexpr(KC):
+                                w_k = (kb % HALF) * 2 + (kb // HALF) * (
+                                    self.cta_bn * 128 >> 4
+                                )
+                                x_k = (kb % HALF) * 2 + (kb // HALF) * (
+                                    self.cta_bm * 128 >> 4
+                                )
+                                acc = (kt > 0) if kb == 0 else True
+                                if cutlass.const_expr(self.token_major):
+                                    tcgen05_mma_nvf4(
+                                        acc_t,
+                                        x_desc + x_k,
+                                        w_desc + w_k,
+                                        idesc,
+                                        xsf_col + 4 * kb,
+                                        wsf_col + 4 * RB * kb,
+                                        acc,
+                                        TWO,
+                                    )
+                                else:
+                                    # wpair: weight half h in smem slot 2 s + h, its accumulator at + h bm columns, its
+                                    # scales at column 4 (2 kb + h) (the copies above: 4 (RB kc + rb))
+                                    for h in cutlass.range_constexpr(self.wslots):
+                                        tcgen05_mma_nvf4(
+                                            acc_t + h * self.bm,
+                                            w_desc
+                                            + ((h * (self.w_bytes // self.wslots)) >> 4)
+                                            + w_k,
+                                            x_desc + x_k,
+                                            tile_idesc,
+                                            wsf_col + 4 * (self.wslots * kb + h),
+                                            xsf_col + 4 * kb,
+                                            acc,
+                                            TWO,
+                                        )
+                        if cutlass.const_expr(TWO):  # both CTAs' slot is free
+                            tcgen05.commit(
+                                stage_free + slot, Int16(3), tcgen05.CtaGroup.TWO
                             )
                         else:
-                            tcgen05_mma_nvf4(
-                                acc_t,
-                                w_desc + w_k,
-                                x_desc + x_k,
-                                tile_idesc,
-                                wsf_col + 4 * kb,
-                                xsf_col + 4 * kb,
-                                acc,
-                                TWO,
-                            )
-                    if cutlass.const_expr(TWO):  # both CTAs' slot is free
-                        tcgen05.commit(
-                            stage_free + slot, Int16(3), tcgen05.CtaGroup.TWO
-                        )
-                    else:
-                        tcgen05.commit(stage_free + slot)
+                            tcgen05.commit(stage_free + slot)
                 wrap = slot == last_step
                 slot = Int32(cutlass.select_(wrap, Int32(0), slot + 1))
                 phase = Int32(cutlass.select_(wrap, phase ^ 1, phase))
@@ -2910,6 +3435,66 @@ class GroupedGemm:
             tile_idx += 1
         if cutlass.const_expr(self.launch_pdl and not self.act):
             cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _mma_stage_wide(
+        self,
+        acc_t,
+        kt,
+        slot,
+        stage_free,
+        wsf_col,
+        xsf_col,
+        wsf_desc,
+        xsf_desc,
+        w_desc,
+        x_desc,
+        idesc,
+    ):
+        """``wide``: one stage of the MMA warp. Per K-128 step kb: the step's scales (each weight half's bn / 128 row
+        blocks x two K blocks, the activations' two K blocks) into one set of TMEM columns (issued after the previous
+        step's MMAs, which the tensor pipe completes first), then the two halves' MMAs, the activation box read once
+        through the A collector; then the stage's commit."""
+        KC = self.bk // 64
+        R1 = self.bn // 128
+        with cute.arch.elect_one():
+            for kb in cutlass.range_constexpr(self.bk // 128):
+                for h in cutlass.range_constexpr(2):
+                    for kcl in cutlass.range_constexpr(2):
+                        for rb in cutlass.range_constexpr(R1):
+                            off = (
+                                h * (self.wsf_bytes // 2)
+                                + rb * KC * 512
+                                + (2 * kb + kcl) * 512
+                            )
+                            tcgen05_cp_32x128b_x4(
+                                wsf_col + 8 * R1 * h + 4 * (R1 * kcl + rb),
+                                wsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
+                                True,
+                            )
+                for kcl in cutlass.range_constexpr(2):
+                    off = (2 * kb + kcl) * 512
+                    tcgen05_cp_32x128b_x4(
+                        xsf_col + 4 * kcl,
+                        xsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
+                        True,
+                    )
+                w_k = (kb % 2) * 4 + (kb // 2) * (self.cta_bn * 128 >> 4)
+                x_k = (kb % 2) * 4 + (kb // 2) * (self.cta_bm * 128 >> 4)
+                acc = (kt > 0) if kb == 0 else True
+                for h in cutlass.range_constexpr(2):
+                    tcgen05_mma_nvf4(
+                        acc_t + h * self.bn,
+                        x_desc + x_k,
+                        w_desc + ((h * (self.w_bytes // 2)) >> 4) + w_k,
+                        idesc,
+                        xsf_col,
+                        wsf_col + 8 * R1 * h,
+                        acc,
+                        True,
+                        acol=a_collector(h),
+                    )
+            tcgen05.commit(stage_free + slot, Int16(3), tcgen05.CtaGroup.TWO)
 
     # ---------------------------------------------------------------------------------- epilogues
     @cute.jit
@@ -2950,7 +3535,7 @@ class GroupedGemm:
         stg = st.sScratch.data_ptr().toint()
         RS = self.row_stride
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         if cutlass.const_expr(self.skip_empty):
             tile = self._skip(tile, grid, num_tiles, limits)
         while tile < num_tiles:
@@ -2960,6 +3545,10 @@ class GroupedGemm:
                 eb = ptab[tile // NT]
                 mb = eb + rank
             nb = tile % NT
+            if cutlass.const_expr(self.wide):  # N tiles 2 nb + h of entry tile // TNT
+                eb = ptab[tile // self.tnt]
+                mb = eb + rank
+                nb = tile % self.tnt
             wg = w_gs[experts[eb]]
             row_end = limits[eb]
             row = mb * self.bm + r
@@ -2983,47 +3572,62 @@ class GroupedGemm:
             A = self.acc_stages
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
-            acc = tmem_load(
-                tmem_base + buf * self.acc_cols + g * HC, HC, 1, min(HC, 64), tidx % 128
-            )
-            if tidx < 128:
-                cute.arch.cp_async_bulk_wait_group(
-                    0, read=True
-                )  # the previous tile's row has left the staging
-            bar_sync(0, self.epi_threads)
-            self._release_acc(acc_free, buf, tidx)
-            sc = wg * rw
-            rbase = stg + r * RS + g * HC * 2
-            for c in cutlass.range_constexpr(HC // 8):
-                words = [
-                    cvt_bf16x2(
-                        acc[8 * c + 2 * i] * sc,
-                        acc[8 * c + 2 * i + 1] * sc,
-                        packed=True,
-                    )
-                    for i in range(4)
-                ]
-                st_shared_v4(rbase + 16 * c, words)
-            cute.arch.fence_proxy("async.shared", space="cta")
-            bar_sync(0, self.epi_threads)
-            if tidx < 128:
-                if row < row_end:
-                    dst = cute.make_ptr(
-                        BFloat16,
-                        out_base + (Int64(tok) * self.n + nb * self.bn) * 2,
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    )
-                    src = cute.make_ptr(
-                        BFloat16, stg + r * RS, cute.AddressSpace.smem, assumed_align=16
-                    )
-                    if cutlass.const_expr(self.fused_out):
-                        prims.cp_reduce_async_bulk_global_shared_cta(
-                            dst, src, self.bn * 2, noftz=True
+            # wide: the two accumulator halves one after the other (N tiles 2 nb + hw), the staging reused once the
+            # bulk group has read it
+            for hw in cutlass.range_constexpr(self.halves):
+                acc = tmem_load(
+                    tmem_base + buf * self.acc_cols + hw * self.bn + g * HC,
+                    HC,
+                    1,
+                    min(HC, 64),
+                    tidx % 128,
+                )
+
+                if tidx < 128:
+                    cute.arch.cp_async_bulk_wait_group(
+                        0, read=True
+                    )  # the previous tile's row has left the staging
+                bar_sync(0, self.epi_threads)
+                # wide: the accumulators are freed after the second half's load
+                if cutlass.const_expr(hw == self.halves - 1):
+                    self._release_acc(acc_free, buf, tidx)
+                sc = wg * rw
+                rbase = stg + r * RS + g * HC * 2
+                for c in cutlass.range_constexpr(HC // 8):
+                    words = [
+                        cvt_bf16x2(
+                            acc[8 * c + 2 * i] * sc,
+                            acc[8 * c + 2 * i + 1] * sc,
+                            packed=True,
                         )
-                    else:
-                        prims.cp_async_bulk_global_shared_cta(dst, src, self.bn * 2)
-                    cute.arch.cp_async_bulk_commit_group()
+                        for i in range(4)
+                    ]
+                    st_shared_v4(rbase + 16 * c, words)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                bar_sync(0, self.epi_threads)
+                if tidx < 128:
+                    if row < row_end:
+                        dst = cute.make_ptr(
+                            BFloat16,
+                            out_base
+                            + (Int64(tok) * self.n + (self.halves * nb + hw) * self.bn)
+                            * 2,
+                            cute.AddressSpace.gmem,
+                            assumed_align=16,
+                        )
+                        src = cute.make_ptr(
+                            BFloat16,
+                            stg + r * RS,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        )
+                        if cutlass.const_expr(self.fused_out):
+                            prims.cp_reduce_async_bulk_global_shared_cta(
+                                dst, src, self.bn * 2, noftz=True
+                            )
+                        else:
+                            prims.cp_async_bulk_global_shared_cta(dst, src, self.bn * 2)
+                        cute.arch.cp_async_bulk_commit_group()
             tile = self._next_tile(
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads
             )
@@ -3083,7 +3687,7 @@ class GroupedGemm:
         osf_base = osf.toint()
         SFO = 8192  # the block-scale staging blocks (after the FP4 staging)
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             mb = tile // NT
             if cutlass.const_expr(self.two_cta):
@@ -3287,7 +3891,7 @@ class GroupedGemm:
                             q_base + Int64(rt) * (K2 // 2) + nb * 64 + cq * 16, v
                         )
             tile_idx += 1
-            tile += grid
+            tile = self._die_step(st, tile, grid, num_tiles)
 
     @cute.jit
     def _epilogue_weight_major(
@@ -3317,7 +3921,7 @@ class GroupedGemm:
         out_base = out.iterator.toint()
         a_gs_base = a_gs.iterator.toint()
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         if cutlass.const_expr(self.skip_empty):
             tile = self._skip(tile, grid, num_tiles, limits)
         while tile < num_tiles:
@@ -3325,6 +3929,8 @@ class GroupedGemm:
             nb = tile % NT
             if cutlass.const_expr(self.wm2):
                 nb = 2 * (tile % TNT) + rank
+            if cutlass.const_expr(self.wpair):
+                nb = self.wslots * (tile % TNT)
             expert = experts[mb]
             row_end = limits[mb]
             wg = w_gs[expert]
@@ -3339,13 +3945,18 @@ class GroupedGemm:
             A = self.acc_stages
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
-            acc = tmem_load(
-                tmem_base + buf * self.acc_cols if A > 1 else tmem_base,
-                bm,
-                1,
-                self.ld_rep,
-                tidx,
-            )
+            accs = []
+            for h in cutlass.range_constexpr(self.wslots):
+                accs.append(
+                    tmem_load(
+                        (tmem_base + buf * self.acc_cols if A > 1 else tmem_base)
+                        + h * bm,
+                        bm,
+                        1,
+                        self.ld_rep,
+                        tidx,
+                    )
+                )
             bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, buf, tidx)
             ag = []
@@ -3356,26 +3967,34 @@ class GroupedGemm:
                 cute.arch.sync_warp()
                 for c in cutlass.range_constexpr(bm // 4):
                     ag.extend(ld_shared_v4(sc_addr + 16 * c, Float32))
-            # One base address per tile and immediate row offsets; token pairs share one cvt.
-            base = (
-                out_base + (Int64(mb * bm) * self.n + nb * 128 + warp * 32 + lane) * 2
-            )
-            lim = row_end - mb * bm
-            for tp in cutlass.range_constexpr(bm // 2):
-                t0, t1 = 2 * tp, 2 * tp + 1
-                if cutlass.const_expr(self.unit_a_gs):
-                    v0 = acc[t0] * wg
-                    v1 = acc[t1] * wg
-                else:
-                    v0 = acc[t0] * (ag[t0] * wg)
-                    v1 = acc[t1] * (ag[t1] * wg)
-                h0, h1 = cvt_bf16x2(v0, v1)
-                p0 = gmem_bf16(base + t0 * self.n * 2)
-                p1 = gmem_bf16(base + t1 * self.n * 2)
-                if t0 < lim:
-                    p0[0] = h0
-                if t1 < lim:
-                    p1[0] = h1
+            for h in cutlass.range_constexpr(self.wslots):
+                acc = accs[h]
+                # One base address per tile and immediate row offsets; token pairs share one cvt.
+                base = (
+                    out_base
+                    + (Int64(mb * bm) * self.n + (nb + h) * 128 + warp * 32 + lane) * 2
+                )
+                lim = row_end - mb * bm
+                limh = lim
+                if cutlass.const_expr(
+                    self.wpair
+                ):  # an odd N tile count's last half: nothing stored
+                    limh = cutlass.select_(nb + h < NT, lim, Int32(0))
+                for tp in cutlass.range_constexpr(bm // 2):
+                    t0, t1 = 2 * tp, 2 * tp + 1
+                    if cutlass.const_expr(self.unit_a_gs):
+                        v0 = acc[t0] * wg
+                        v1 = acc[t1] * wg
+                    else:
+                        v0 = acc[t0] * (ag[t0] * wg)
+                        v1 = acc[t1] * (ag[t1] * wg)
+                    h0, h1 = cvt_bf16x2(v0, v1)
+                    p0 = gmem_bf16(base + t0 * self.n * 2)
+                    p1 = gmem_bf16(base + t1 * self.n * 2)
+                    if t0 < limh:
+                        p0[0] = h0
+                    if t1 < limh:
+                        p1[0] = h1
             tile = self._next_tile(
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads
             )
@@ -3402,7 +4021,7 @@ class GroupedGemm:
         """fused_out: the tile's rows 4 l .. 4 l + 3 (lane l; lanes past bm / 4 re-read the last ones): their routing
         weights into wv, their tokens into tv, the tile expert's w_gs into gv (tile clamped to the launch's tiles)."""
         bm = self.bm
-        mb = cutlass.max(cutlass.min(tile, num_tiles - 1), 0) // self.nt
+        mb = cutlass.max(cutlass.min(tile, num_tiles - 1), 0) // self.tnt
         if cutlass.const_expr(self.route_rows):
             w, t = self._route_vals(
                 mb, limits[mb] - mb * bm, lane, rowtok, tbp, a_gs, True
@@ -3477,7 +4096,7 @@ class GroupedGemm:
         tv = cute.make_rmem_tensor((4,), Uint32)
         gv = cute.make_rmem_tensor((1,), Float32)
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         if warp == 0:
             self._fused_rows(
                 tile,
@@ -3496,6 +4115,9 @@ class GroupedGemm:
         while tile < num_tiles:
             mb = tile // NT
             nb = tile % NT
+            if cutlass.const_expr(self.wpair):
+                mb = tile // self.tnt
+                nb = self.wslots * (tile % self.tnt)
             row_end = limits[mb]
             bar_sync(0, self.epi_threads)
             if (warp == 0) & (lane < bm // 4):
@@ -3512,13 +4134,18 @@ class GroupedGemm:
             A = self.acc_stages
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
-            acc = tmem_load(
-                tmem_base + buf * self.acc_cols if A > 1 else tmem_base,
-                bm,
-                1,
-                self.ld_rep,
-                tidx,
-            )
+            accs = []
+            for h in cutlass.range_constexpr(self.wslots):
+                accs.append(
+                    tmem_load(
+                        (tmem_base + buf * self.acc_cols if A > 1 else tmem_base)
+                        + h * bm,
+                        bm,
+                        1,
+                        self.ld_rep,
+                        tidx,
+                    )
+                )
             bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, buf, tidx)
             nxt = self._next_tile(st, tile, tile_idx, grid, num_tiles, self.epi_threads)
@@ -3538,11 +4165,13 @@ class GroupedGemm:
                     tbp,
                 )
             lim = row_end - mb * bm
-            colb = Int64((nb * 128 + warp * 32 + lane - (lane & 1)) * 2)
-            if lim >= bm:  # a full tile: no row checks
-                self._fused_out(acc, fa, fa + 4 * bm, colb, lane, lim, False)
-            else:
-                self._fused_out(acc, fa, fa + 4 * bm, colb, lane, lim, True)
+            for h in cutlass.range_constexpr(self.wslots):
+                acc = accs[h]
+                colb = Int64(((nb + h) * 128 + warp * 32 + lane - (lane & 1)) * 2)
+                if lim >= bm:  # a full tile: no row checks
+                    self._fused_out(acc, fa, fa + 4 * bm, colb, lane, lim, False)
+                else:
+                    self._fused_out(acc, fa, fa + 4 * bm, colb, lane, lim, True)
             tile = nxt
             tile_idx += 1
 
@@ -3633,10 +4262,13 @@ class GroupedGemm:
             cute.arch.store(smem_ptr(Uint32, sfo + 512 + 4 * tidx, 4), Uint32(0))
         sc_addr = st.sScales.data_ptr().toint() + warp * (4 * bm)
         tile_idx = Int32(0)
-        tile = bidx
+        tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
             mb = tile // NT
             nb = tile % NT
+            if cutlass.const_expr(self.wpair):
+                mb = tile // self.tnt
+                nb = self.wslots * (tile % self.tnt)
             expert = experts[mb]
             row_end = limits[mb]
             # lane l: row scales 4 l .. 4 l + 3 of the tile (lanes past bm / 4 re-read the last ones)
@@ -3657,8 +4289,13 @@ class GroupedGemm:
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
             col = tmem_base + buf * self.acc_cols if A > 1 else tmem_base
-            acc = [
-                tmem_ld_16x256b(col + ((32 * warp + 16 * j) << 16), R) for j in range(2)
+            # wpair: the accumulator of weight half h at + h bm columns
+            accs = [
+                [
+                    tmem_ld_16x256b(col + h * bm + ((32 * warp + 16 * j) << 16), R)
+                    for j in range(2)
+                ]
+                for h in range(self.wslots)
             ]
             cute.arch.fence_view_async_tmem_load()
             bar_sync(0, ET)
@@ -3667,53 +4304,148 @@ class GroupedGemm:
                 if lane < bm // 4:
                     st_shared_v4(sc_addr + lane * 16, pre, Float32)
                 cute.arch.sync_warp()
-            lim = row_end - mb * bm
-            for r in cutlass.range_constexpr(R):
-                if 8 * r < lim:
-                    if cutlass.const_expr(not self.unit_a_gs):
-                        agv = ld_shared_v2_f32(sc_addr + 4 * (8 * r + 2 * c))
-                    for tt in cutlass.range_constexpr(2):
-                        tau = 8 * r + 2 * c + tt
-                        if cutlass.const_expr(self.unit_a_gs):
-                            sg = wg  # (1 * wg)
-                        else:
-                            sg = agv[tt] * wg
-                        if cutlass.const_expr(not self.gated):
-                            # outputs i (h 0) and i + 8 (h 1) of block kb = 2 w + j, token tau
-                            for j in cutlass.range_constexpr(2):
-                                yb = list(
-                                    relu2_bf16_pair(
-                                        sg, acc[j][4 * r + tt], acc[j][4 * r + 2 + tt]
+            for hw in cutlass.range_constexpr(self.wslots):
+                acc = accs[hw]
+                nbh = (
+                    nb + hw
+                )  # (bound here: the dynamic branches below see this half's value)
+                if cutlass.const_expr(hw > 0):
+                    bar_sync(
+                        0, ET
+                    )  # the previous half has read the scale staging block
+                lim = row_end - mb * bm
+                if cutlass.const_expr(self.wpair):
+                    lim = cutlass.select_(nbh < NT, row_end - mb * bm, Int32(0))
+                for r in cutlass.range_constexpr(R):
+                    if 8 * r < lim:
+                        if cutlass.const_expr(not self.unit_a_gs):
+                            agv = ld_shared_v2_f32(sc_addr + 4 * (8 * r + 2 * c))
+                        for tt in cutlass.range_constexpr(2):
+                            tau = 8 * r + 2 * c + tt
+                            if cutlass.const_expr(self.unit_a_gs):
+                                sg = wg  # (1 * wg)
+                            else:
+                                sg = agv[tt] * wg
+                            if cutlass.const_expr(not self.gated):
+                                # outputs i (h 0) and i + 8 (h 1) of block kb = 2 w + j, token tau
+                                for j in cutlass.range_constexpr(2):
+                                    yb = list(
+                                        relu2_bf16_pair(
+                                            sg,
+                                            acc[j][4 * r + tt],
+                                            acc[j][4 * r + 2 + tt],
+                                        )
                                     )
-                                )
-                                mb_ = cute.arch.fmax(
-                                    yb[0], yb[1]
-                                )  # ReLU2's outputs are >= 0: a plain max
-                                for sh in cutlass.range_constexpr(3):
                                     mb_ = cute.arch.fmax(
-                                        mb_,
-                                        cute.arch.shuffle_sync_bfly(
-                                            mb_, offset=4 << sh
-                                        ),
+                                        yb[0], yb[1]
+                                    )  # ReLU2's outputs are >= 0: a plain max
+                                    for sh in cutlass.range_constexpr(3):
+                                        mb_ = cute.arch.fmax(
+                                            mb_,
+                                            cute.arch.shuffle_sync_bfly(
+                                                mb_, offset=4 << sh
+                                            ),
+                                        )
+                                    sfwb, sffb, _ = cvt_e4m3x2(
+                                        mb_ * Float32(1.0 / 6.0), Float32(0.0)
                                     )
-                                sfwb, sffb, _ = cvt_e4m3x2(
-                                    mb_ * Float32(1.0 / 6.0), Float32(0.0)
+                                    invb = sel_if_pos(mb_, cute.arch.rcp_approx(sffb))
+                                    wb = []
+                                    sqb = mul_f32x2(yb[0], yb[1], invb, invb)
+                                    for h in cutlass.range_constexpr(2):
+                                        scb = sqb[h]
+                                        bb = cvt_e2m1x2(
+                                            scb,
+                                            cute.arch.shuffle_sync_bfly(scb, offset=4),
+                                        )
+                                        hb = bb | (
+                                            cute.arch.shuffle_sync_bfly(bb, offset=8)
+                                            << 8
+                                        )
+                                        wb.append(
+                                            hb
+                                            | (
+                                                cute.arch.shuffle_sync_bfly(
+                                                    hb, offset=16
+                                                )
+                                                << 16
+                                            )
+                                        )
+                                    if (i == 0) & (tau < lim):
+                                        st_global_v2(
+                                            q_base
+                                            + Int64(mb * bm + tau) * (K // 2)
+                                            + nbh * 64
+                                            + 16 * warp
+                                            + 8 * j,
+                                            wb[0],
+                                            wb[1],
+                                        )
+                                    if (
+                                        i == 0
+                                    ):  # block kb: 128x4 block kb / 4 = w / 2, byte tau % 32 * 16 + tau / 32 * 4 + kb % 4
+                                        cute.arch.store(
+                                            smem_ptr(
+                                                Uint8,
+                                                sfo
+                                                + (warp // 2) * 512
+                                                + tau % 32 * 16
+                                                + tau // 32 * 4
+                                                + 2 * (warp % 2)
+                                                + j,
+                                                1,
+                                            ),
+                                            Uint8(sfwb & 0xFF),
+                                        )
+                            else:
+                                y = []
+                                if cutlass.const_expr(self.packed_g):
+                                    y = list(
+                                        swiglu_wm_pair(
+                                            sg,
+                                            acc[0][4 * r + tt],
+                                            acc[1][4 * r + tt],
+                                            acc[0][4 * r + 2 + tt],
+                                            acc[1][4 * r + 2 + tt],
+                                        )
+                                    )
+                                else:
+                                    for j in cutlass.range_constexpr(2):
+                                        o = self._act(
+                                            acc[j][4 * r + tt] * sg,
+                                            acc[j][4 * r + 2 + tt] * sg,
+                                        )
+                                        y.append(Float32(o.to(BFloat16)))
+                                m = cute.arch.fmax(
+                                    cute.math.absf(y[0]), cute.math.absf(y[1])
                                 )
-                                invb = sel_if_pos(mb_, cute.arch.rcp_approx(sffb))
-                                wb = []
-                                sqb = mul_f32x2(yb[0], yb[1], invb, invb)
-                                for h in cutlass.range_constexpr(2):
-                                    scb = sqb[h]
-                                    bb = cvt_e2m1x2(
-                                        scb, cute.arch.shuffle_sync_bfly(scb, offset=4)
+                                for sh in cutlass.range_constexpr(3):
+                                    m = cute.arch.fmax(
+                                        m,
+                                        cute.arch.shuffle_sync_bfly(m, offset=4 << sh),
                                     )
-                                    hb = bb | (
-                                        cute.arch.shuffle_sync_bfly(bb, offset=8) << 8
+                                sfw, sff, _ = cvt_e4m3x2(
+                                    m * Float32(1.0 / 6.0), Float32(0.0)
+                                )
+                                inv = sel_if_pos(m, cute.arch.rcp_approx(sff))
+                                words = []
+                                if cutlass.const_expr(self.packed_g):
+                                    scg = mul_f32x2(y[0], y[1], inv, inv)
+                                for j in cutlass.range_constexpr(2):
+                                    if cutlass.const_expr(self.packed_g):
+                                        sc = scg[j]
+                                    else:
+                                        sc = y[j] * inv
+                                    byte = cvt_e2m1x2(
+                                        sc, cute.arch.shuffle_sync_bfly(sc, offset=4)
+                                    )  # (i, i + 1) at even i
+                                    half = byte | (
+                                        cute.arch.shuffle_sync_bfly(byte, offset=8) << 8
                                     )
-                                    wb.append(
-                                        hb
+                                    words.append(
+                                        half
                                         | (
-                                            cute.arch.shuffle_sync_bfly(hb, offset=16)
+                                            cute.arch.shuffle_sync_bfly(half, offset=16)
                                             << 16
                                         )
                                     )
@@ -3721,130 +4453,57 @@ class GroupedGemm:
                                     st_global_v2(
                                         q_base
                                         + Int64(mb * bm + tau) * (K // 2)
-                                        + nb * 64
-                                        + 16 * warp
-                                        + 8 * j,
-                                        wb[0],
-                                        wb[1],
+                                        + nbh * 32
+                                        + 8 * warp,
+                                        words[0],
+                                        words[1],
                                     )
                                 if (
                                     i == 0
-                                ):  # block kb: 128x4 block kb / 4 = w / 2, byte tau % 32 * 16 + tau / 32 * 4 + kb % 4
+                                ):  # block w of row tau in the 128x4 layout: tau % 32 * 16 + tau / 32 * 4 + w
                                     cute.arch.store(
                                         smem_ptr(
                                             Uint8,
-                                            sfo
-                                            + (warp // 2) * 512
-                                            + tau % 32 * 16
-                                            + tau // 32 * 4
-                                            + 2 * (warp % 2)
-                                            + j,
+                                            sfo + tau % 32 * 16 + tau // 32 * 4 + warp,
                                             1,
                                         ),
-                                        Uint8(sfwb & 0xFF),
+                                        Uint8(sfw & 0xFF),
                                     )
-                        else:
-                            y = []
-                            if cutlass.const_expr(self.packed_g):
-                                y = list(
-                                    swiglu_wm_pair(
-                                        sg,
-                                        acc[0][4 * r + tt],
-                                        acc[1][4 * r + tt],
-                                        acc[0][4 * r + 2 + tt],
-                                        acc[1][4 * r + 2 + tt],
-                                    )
-                                )
-                            else:
-                                for j in cutlass.range_constexpr(2):
-                                    o = self._act(
-                                        acc[j][4 * r + tt] * sg,
-                                        acc[j][4 * r + 2 + tt] * sg,
-                                    )
-                                    y.append(Float32(o.to(BFloat16)))
-                            m = cute.arch.fmax(
-                                cute.math.absf(y[0]), cute.math.absf(y[1])
+                # the tile's block scales (rows mb * 128 .., K blocks nbh * 4 ..): the 16-byte chunks of rows
+                # 0 .. min(bm, 32) - 1 of the 128x4 block (full sectors)
+                if cutlass.const_expr(
+                    not self.gated
+                ):  # non-gated: the tile's two 128x4 blocks 2 nbh, 2 nbh + 1
+                    bar_sync(0, ET)
+                    if (tidx < min(bm, 32) * 4) & (nbh < NT):
+                        for sb in cutlass.range_constexpr(2):
+                            word = cute.arch.load(
+                                smem_ptr(Uint32, sfo + 512 * sb + 4 * tidx, 4), Uint32
                             )
-                            for sh in cutlass.range_constexpr(3):
-                                m = cute.arch.fmax(
-                                    m,
-                                    cute.arch.shuffle_sync_bfly(m, offset=4 << sh),
-                                )
-                            sfw, sff, _ = cvt_e4m3x2(
-                                m * Float32(1.0 / 6.0), Float32(0.0)
+                            st_global(
+                                osf_base
+                                + Int64(mb) * (K // 64 * 512)
+                                + (2 * nbh + sb) * 512
+                                + 4 * tidx,
+                                word,
+                                Uint32,
+                                4,
                             )
-                            inv = sel_if_pos(m, cute.arch.rcp_approx(sff))
-                            words = []
-                            if cutlass.const_expr(self.packed_g):
-                                scg = mul_f32x2(y[0], y[1], inv, inv)
-                            for j in cutlass.range_constexpr(2):
-                                if cutlass.const_expr(self.packed_g):
-                                    sc = scg[j]
-                                else:
-                                    sc = y[j] * inv
-                                byte = cvt_e2m1x2(
-                                    sc, cute.arch.shuffle_sync_bfly(sc, offset=4)
-                                )  # (i, i + 1) at even i
-                                half = byte | (
-                                    cute.arch.shuffle_sync_bfly(byte, offset=8) << 8
-                                )
-                                words.append(
-                                    half
-                                    | (
-                                        cute.arch.shuffle_sync_bfly(half, offset=16)
-                                        << 16
-                                    )
-                                )
-                            if (i == 0) & (tau < lim):
-                                st_global_v2(
-                                    q_base
-                                    + Int64(mb * bm + tau) * (K // 2)
-                                    + nb * 32
-                                    + 8 * warp,
-                                    words[0],
-                                    words[1],
-                                )
-                            if (
-                                i == 0
-                            ):  # block w of row tau in the 128x4 layout: tau % 32 * 16 + tau / 32 * 4 + w
-                                cute.arch.store(
-                                    smem_ptr(
-                                        Uint8,
-                                        sfo + tau % 32 * 16 + tau // 32 * 4 + warp,
-                                        1,
-                                    ),
-                                    Uint8(sfw & 0xFF),
-                                )
-            # the tile's block scales (rows mb * 128 .., K blocks nb * 4 ..): the 16-byte chunks of rows
-            # 0 .. min(bm, 32) - 1 of the 128x4 block (full sectors)
-            if cutlass.const_expr(
-                not self.gated
-            ):  # non-gated: the tile's two 128x4 blocks 2 nb, 2 nb + 1
-                bar_sync(0, ET)
-                if tidx < min(bm, 32) * 4:
-                    for sb in cutlass.range_constexpr(2):
+                else:
+                    bar_sync(0, ET)
+                    if (tidx < min(bm, 32) * 4) & (nbh < NT):
                         word = cute.arch.load(
-                            smem_ptr(Uint32, sfo + 512 * sb + 4 * tidx, 4), Uint32
+                            smem_ptr(Uint32, sfo + 4 * tidx, 4), Uint32
                         )
                         st_global(
                             osf_base
                             + Int64(mb) * (K // 64 * 512)
-                            + (2 * nb + sb) * 512
+                            + nbh * 512
                             + 4 * tidx,
                             word,
                             Uint32,
                             4,
                         )
-            else:
-                bar_sync(0, ET)
-                if tidx < min(bm, 32) * 4:
-                    word = cute.arch.load(smem_ptr(Uint32, sfo + 4 * tidx, 4), Uint32)
-                    st_global(
-                        osf_base + Int64(mb) * (K // 64 * 512) + nb * 512 + 4 * tidx,
-                        word,
-                        Uint32,
-                        4,
-                    )
             tile = self._next_tile(
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads
             )

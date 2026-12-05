@@ -15,6 +15,7 @@ class AutoTuningState:
     lookup_scope: tuple | None = None
     graph_captured: bool = False
     serving_generation: int | None = None
+    selection_failed: bool = False
 
     def record_selection(
         self,

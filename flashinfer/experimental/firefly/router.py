@@ -65,6 +65,11 @@ class SelectExperts:
         rows_per_cta: Tokens per CTA (1 short batches, 16 long batches).
         num_warps: Warps per CTA (1, 4); warp w handles rows w, w + num_warps, ...
         partial: Count each expert's routes of the CTA's chunk into ``Partial`` (long batches).
+        atomic_offsets: With partial: the experts' totals at ``Partial[0, :]`` (zero on entry; the gate/up zeroes them
+            after ScatterChunks, ``GroupedGemm(clear)``), each CTA adding its chunk's count of an expert with one
+            gpu-scope atomic whose old value, the chunk's first row within the expert (in arrival order), goes to
+            ``Partial[1 + chunk, :]``: no ``ScanCounts``. The routes' rows within an expert then vary between calls;
+            each row's results do not.
         launch_pdl: ``griddepcontrol.wait`` / ``launch_dependents`` first.
         ranks: Short batches (no placement kernel): rank each route within its expert with an atomic on
             ``ecount`` (passed as ``partial_ptr``, zero on entry) into ``inverse``.
@@ -92,6 +97,7 @@ class SelectExperts:
         zero_out=0,
         base=0,
         win_dtype=Float32,
+        atomic_offsets=False,
     ):
         # topk: the routes' slots (global: under expert parallelism a token may route to more experts than this rank
         # holds; ids outside the rank's experts are skipped), 1 <= topk <= min(all experts, 32) (moe.check_support)
@@ -106,6 +112,8 @@ class SelectExperts:
             num_warps,
         )
         self.partial, self.launch_pdl, self.ranks = partial, launch_pdl, ranks
+        assert not atomic_offsets or partial
+        self.atomic_offsets = atomic_offsets
         assert not eroute or ranks
         self.eroute = eroute
         assert not zero_out or ranks
@@ -297,8 +305,28 @@ class SelectExperts:
                 cute.make_ptr(Int32, partial_ptr.toint(), GMEM, assumed_align=4),
                 cute.make_layout(1 << 30),
             )
-            for i in cutlass.range_constexpr((E + NTH - 1) // NTH):
-                if cutlass.const_expr(E % NTH == 0):  # noqa: SIM114 (compile-time branch; the elif is a runtime check)
-                    pt[cta * E + t + i * NTH] = hist[t + i * NTH]
-                elif t + i * NTH < E:
-                    pt[cta * E + t + i * NTH] = hist[t + i * NTH]
+            if cutlass.const_expr(self.atomic_offsets):
+                for i in cutlass.range_constexpr((E + NTH - 1) // NTH):
+                    ea = t + i * NTH
+                    if ea < E:
+                        h = hist[ea]
+                        o = Int32(0)
+                        if h > 0:
+                            o = cute.arch.atomic_add(
+                                cute.make_ptr(
+                                    Int32,
+                                    partial_ptr.toint() + Int64(ea) * 4,
+                                    GMEM,
+                                    assumed_align=4,
+                                ),
+                                h,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                        pt[(cta + 1) * E + ea] = o
+            else:
+                for i in cutlass.range_constexpr((E + NTH - 1) // NTH):
+                    if cutlass.const_expr(E % NTH == 0):  # noqa: SIM114 (compile-time branch; the elif is a runtime check)
+                        pt[cta * E + t + i * NTH] = hist[t + i * NTH]
+                    elif t + i * NTH < E:
+                        pt[cta * E + t + i * NTH] = hist[t + i * NTH]

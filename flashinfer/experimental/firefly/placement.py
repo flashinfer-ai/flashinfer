@@ -1,11 +1,13 @@
 """Route placement for the per-token MoE: ``ScanCounts`` (long batches), and the L2 prefetch helper of the grouped
 GEMMs.
 
-``ScanCounts``: one CTA (4 warps) per expert turns ``Partial[chunk, expert]`` route counts into
+``ScanCounts``: one CTA (8 warps) per expert turns ``Partial[chunk, expert]`` route counts into
 exclusive offsets in place and appends the expert's total at ``Partial[chunks, expert]``. Thread t
-takes chunks 4 t .. 4 t + 3 of each 512-chunk step: thread-local inclusive scan, warp scan with
+takes chunks 4 t .. 4 t + 3 of each 1024-chunk step: thread-local inclusive scan, warp scan with
 ``shfl.sync.up``, warp totals through shared memory, plus the running total of earlier steps.
-Integer results do not depend on the reduction order. No inline PTX.
+Integer results do not depend on the reduction order. No inline PTX. Each step's loads wait for the
+previous step's scan, so the steps are serial: 8 warps take M = 16384 (1024 chunks) in one step
+instead of two, 28% less time there than 4 warps (16 warps are slower again).
 
 Short batches have no placement kernel: ``SelectExperts`` ranks each route within its expert, and the ``Scatter``
 (block_m 64) or the gate/up GEMM itself (block_m <= 32, ``GroupedGemm(place_tiles)``) turns the ranks into rows.
@@ -57,7 +59,7 @@ class ScanCounts:
     """Per-expert exclusive offsets of the per-chunk route counts."""
 
     def __init__(self, num_experts):
-        self.E, self.warps = num_experts, 4  # the long batches: no PDL
+        self.E, self.warps = num_experts, 8  # the long batches: no PDL
 
     @cute.jit
     def __call__(self, partial_ptr: cute.Pointer, chunks: Int32, stream):

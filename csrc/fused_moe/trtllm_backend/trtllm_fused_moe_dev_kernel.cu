@@ -1686,6 +1686,96 @@ __global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Ordered small-batch finalize, for SMALL_BATCH_FINALIZE_MAX_LOADS < topK <=
+// ORDERED_FINALIZE_LOADS. Same (token, hidden slice) grid as finalizeKernelSmallBatch, but each
+// thread sums its topK outputs itself in k order, like finalizeKernel, finalizeKernelVecLoad and
+// the warp-per-token kernels. A token's output then does not depend on the batch size
+// (flashinfer-ai/flashinfer#8831), at about the cost of the split: up to 8 independent 128-bit
+// loads per thread are in flight.
+constexpr int ORDERED_FINALIZE_THREADS = 128;
+constexpr int ORDERED_FINALIZE_LOADS = 8;
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
+    finalizeKernelSmallBatchOrdered(KernelParams params) {
+  using Type = typename KernelParams::Type;
+  constexpr int ElemPerVec = 128 / cutlass::sizeof_bits<Type>::value;
+  using VecElem = cutlass::Array<Type, ElemPerVec>;
+  using ComputeElem = cutlass::Array<float, ElemPerVec>;
+
+  int64_t const tokenIdx = blockIdx.x;
+  int const vecIdx = blockIdx.y * blockDim.x + threadIdx.x;
+  int const numVecs = params.hiddenDim / ElemPerVec;
+  int64_t const numVecsPadded = params.hiddenDimPadded / ElemPerVec;
+  bool const active = vecIdx < numVecs;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  // Let the next kernel launch while this one runs; it waits on this grid before reading the
+  // output.
+  if constexpr (KernelParams::UsePdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+  // Wait on the primary kernel before reading the permutation and expert weights from routing.
+  if constexpr (KernelParams::UsePdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+
+  // Every thread reads all topK slots, so each block knows whether the token has a local expert.
+  int permutedIdx[ORDERED_FINALIZE_LOADS];
+  float scale[ORDERED_FINALIZE_LOADS];
+  bool hasLocalExpert = false;
+#pragma unroll
+  for (int k = 0; k < ORDERED_FINALIZE_LOADS; ++k) {
+    permutedIdx[k] = -1;
+    scale[k] = 0.f;
+    if (k < params.topK) {
+      int64_t const expandedIdx = tokenIdx * params.topK + k;
+      permutedIdx[k] = params.expandedIdxToPermutedIdx[expandedIdx];
+      scale[k] = params.expertWeightsPtr != nullptr
+                     ? static_cast<float>(params.expertWeightsPtr[expandedIdx])
+                     : 1.f;
+      hasLocalExpert = hasLocalExpert || permutedIdx[k] != -1;
+    }
+  }
+  if (!active || (!hasLocalExpert && !params.zeroRowsWithoutLocalExpert)) {
+    return;
+  }
+
+  VecElem in[ORDERED_FINALIZE_LOADS];
+  VecElem in2[ORDERED_FINALIZE_LOADS];
+#pragma unroll
+  for (int k = 0; k < ORDERED_FINALIZE_LOADS; ++k) {
+    if (permutedIdx[k] != -1) {
+      float4 const v = vectorizedLoadPtx(reinterpret_cast<float4 const*>(params.inPtr) +
+                                         permutedIdx[k] * numVecsPadded + vecIdx);
+      in[k] = *reinterpret_cast<VecElem const*>(&v);
+      if constexpr (KernelParams::UseSecondInput) {
+        float4 const v2 = vectorizedLoadPtx(reinterpret_cast<float4 const*>(params.inPtr2) +
+                                            permutedIdx[k] * numVecsPadded + vecIdx);
+        in2[k] = *reinterpret_cast<VecElem const*>(&v2);
+      }
+    }
+  }
+  ComputeElem acc;
+  acc.fill(0.f);
+#pragma unroll
+  for (int k = 0; k < ORDERED_FINALIZE_LOADS; ++k) {
+    if (permutedIdx[k] != -1) {
+      ComputeElem expertResult = arrayConvert<VecElem, ComputeElem>(in[k]);
+      if constexpr (KernelParams::UseSecondInput) {
+        expertResult = expertResult + arrayConvert<VecElem, ComputeElem>(in2[k]);
+      }
+      acc = acc + scale[k] * expertResult;
+    }
+  }
+  reinterpret_cast<VecElem*>(params.outPtr +
+                             static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
+      arrayConvert<ComputeElem, VecElem>(acc);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 template <typename KernelParams>
 __global__ void finalizeDeepSeekKernel(KernelParams params) {
   using Type = typename KernelParams::Type;
@@ -1808,7 +1898,14 @@ void run(Data const& data, void* stream) {
         numBlocksX * numBlocksY < 1184 && vectorWidthAligned &&
         data.topK > SMALL_BATCH_FINALIZE_MAX_LOADS &&
         data.topK <= SMALL_BATCH_FINALIZE_MAX_TOPK_GROUPS * SMALL_BATCH_FINALIZE_MAX_LOADS;
-    if (useSmallBatch) {
+    if (useSmallBatch && data.topK <= ORDERED_FINALIZE_LOADS) {
+      // One topK group summed in k order, so decode-sized batches match the large-batch kernels.
+      int const numVecs = data.hiddenDim / finalizeElemsPerVector;
+      dim3 numBlocks(data.numTokens,
+                     (numVecs + ORDERED_FINALIZE_THREADS - 1) / ORDERED_FINALIZE_THREADS);
+      LAUNCH_TOPK_EXPW(data, finalizeKernelSmallBatchOrdered, numBlocks, ORDERED_FINALIZE_THREADS,
+                       0, stream);
+    } else if (useSmallBatch) {
       // Fewest topK groups that keep each thread at SMALL_BATCH_FINALIZE_MAX_LOADS loads or fewer.
       int kSplit = 1;
       while (kSplit * SMALL_BATCH_FINALIZE_MAX_LOADS < data.topK) {

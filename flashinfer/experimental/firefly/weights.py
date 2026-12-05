@@ -25,7 +25,7 @@ weights ``[E, H, I]``. Needs FlashInfer (quantization); the kernels do not.
 """
 
 from contextlib import nullcontext
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -147,7 +147,9 @@ def kernel_weights(
 
 
 class KernelWeights(NamedTuple):
-    """The weight arguments of ``CuteMoE``, in its order."""
+    """The weight arguments of ``CuteMoE``, in its order. On sm_107a (``localize_weights``): w1 / w1_sf and w2 / w2_sf
+    may be in the split layout (4-D: ``[2, E, N / 2, ...]``, "split"), or come with a copy in that layout in w1d /
+    w1d_sf and w2d / w2d_sf ("copy"; None without)."""
 
     w1: torch.Tensor  # [E, 2I, H / 2] FP4 (uint8), gate/up rows interleaved per 8 (non-gated: [E, I, H / 2])
     w1_sf: torch.Tensor  # swizzled E4M3 block scales of w1
@@ -155,6 +157,12 @@ class KernelWeights(NamedTuple):
     w2: torch.Tensor  # [E, H, I / 2] FP4 (uint8)
     w2_sf: torch.Tensor  # swizzled E4M3 block scales of w2
     w2_gs: torch.Tensor  # [E] FP32
+    w1d: Optional[torch.Tensor] = (
+        None  # a copy of w1 in the split layout, on the dies' memory ("copy")
+    )
+    w1d_sf: Optional[torch.Tensor] = None
+    w2d: Optional[torch.Tensor] = None
+    w2d_sf: Optional[torch.Tensor] = None
 
 
 def prepare_weights(
@@ -224,9 +232,36 @@ def check_weights(
         w2_sf=(E * round_up(H, 128) * round_up(I // 16, 4), 1),
         w2_gs=((E,), 4),
     )
+    # the split layout (localize_weights): w and its scales both [2, E, N / 2, ...], N a multiple of 512; as the only
+    # copy (w1 / w2, "split") or as a copy next to the ordinary layout (w1d / w2d, "copy")
+    for wn, n, k in (("w1", n1, H), ("w2", H, I), ("w1d", n1, H), ("w2d", H, I)):
+        t, sf = getattr(w, wn), getattr(w, wn + "_sf")
+        if (t is None) != (sf is None):
+            raise ValueError(f"weights.{wn} / {wn}_sf: both or neither")
+        if t is None:
+            continue
+        if wn.endswith("d") and (t.dim() != 4 or getattr(w, wn[:2]).dim() == 4):
+            raise ValueError(
+                f"weights.{wn}: the split copy of an ordinary {wn[:2]} (4-D), got {tuple(t.shape)}"
+            )
+        # the weight's layout decides: an ordinary weight's block scales may be any view of the right size (below)
+        if t.dim() == 4:
+            if not (
+                n % 512 == 0
+                and tuple(t.shape) == (2, E, n // 2, k // 2)
+                and tuple(sf.shape) == (2, E, n // 2, round_up(k // 16, 4))
+            ):
+                raise ValueError(
+                    f"weights.{wn} / {wn}_sf: split shapes {tuple(t.shape)} / {tuple(sf.shape)}, expected "
+                    f"{(2, E, n // 2, k // 2)} / {(2, E, n // 2, round_up(k // 16, 4))} with N = {n} a multiple of 512"
+                )
+            want[wn] = (tuple(t.shape), 1)
+            want[wn + "_sf"] = (tuple(sf.shape), 1)
     for name, t in zip(KernelWeights._fields, w, strict=True):
+        if t is None and name in ("w1d", "w1d_sf", "w2d", "w2d_sf"):
+            continue
         shape, size = want[name]
-        align = 32 if name in ("w1", "w2") else 16
+        align = 32 if name in ("w1", "w2", "w1d", "w2d") else 16
         if isinstance(shape, tuple):
             bad = (
                 tuple(t.shape) != shape and f"shape {tuple(t.shape)}, expected {shape}"
@@ -260,12 +295,16 @@ def check_weights(
 
 def weight_view(w: KernelWeights, gated: bool = True) -> dict:
     """``CuteMoE``'s weights as a FlashInfer weight view (``MoEWeightPack.prepare_for(<backend key>, view)``): the six
-    tensors under ``KernelWeights``' field names, and ``gated`` (checked against the layer's activation). From
+    tensors (and the split copies of ``localize_weights(localize="copy")``) under ``KernelWeights``' field names, and
+    ``gated`` (checked against the layer's activation). From
     checkpoint NVFP4 tensors (linear block scales): ``k_w1, k_sf1, k_sf2 = kernel_weights(w1, w1_sf, w2_sf, w1_order=,
     gated=)``, then ``weight_view(KernelWeights(k_w1, k_sf1, w1_gs, w2, k_sf2, w2_gs), gated)``; from BF16 experts:
     ``prepare_view``."""
-    check_weights(w, w.w1.shape[0], w.w1.shape[2] * 2, w.w2.shape[2] * 2, gated)
-    return {**w._asdict(), "gated": bool(gated)}
+    check_weights(w, w.w1_gs.shape[0], w.w1.shape[-1] * 2, w.w2.shape[-1] * 2, gated)
+    return {
+        **{k: t for k, t in w._asdict().items() if t is not None},
+        "gated": bool(gated),
+    }
 
 
 def view_weights(view) -> KernelWeights:
@@ -277,6 +316,10 @@ def view_weights(view) -> KernelWeights:
         view["w2"],
         view["w2_sf"],
         view["w2_gs"],
+        view.get("w1d"),
+        view.get("w1d_sf"),
+        view.get("w2d"),
+        view.get("w2d_sf"),
     )
 
 
@@ -302,6 +345,71 @@ def check_nvfp4_4over6(setting):
         )
 
 
+def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
+    """``w`` with its gate/up and down weights (and their block scales) also, or only, in the split layout of
+    ``locality.localize_tensor`` (``[2, E, N / 2, ...]``: each expert's first N / 2 rows in die 0's memory, the second
+    half in die 1's; the gate/up's first half holds the gate and up rows of the first I / 2 outputs), on a two-domain
+    sm_107a GPU with an SM table (``locality.sm_table``, probed here: call it outside a CUDA graph capture). Where
+    ``schedule_sm107.die_schedule`` holds, the grouped GEMMs then run each half's tiles on its die's SMs: 0.76-0.90x the
+    time of ordinary weights on the larger test shapes.
+
+    ``localize``:
+
+    - "split" (or True): the split layout only (4-D w1 / w1_sf, w2 / w2_sf; the caller drops ``w``): one copy, read
+      by every path through remapped tiles. The kernels outside the die schedule then read each tile from one die's
+      memory rather than from both; so the short batches run by die and the unit direct path keeps one wave
+      (``schedule_sm107.die_schedule(split)``, ``split_direct``; not the per-token direct path), and experts smaller than
+      ``schedule_sm107.DIE_LARGE_EXPERT`` keep the ordinary layout (``split_layout``);
+    - "copy": the split layout as a copy (w1d / w1d_sf, w2d / w2d_sf) next to the ordinary weights: twice the weight
+      memory; the die schedule reads the copy, every other kernel the ordinary weights;
+    - False: ``w`` itself.
+
+    A tensor pair whose N is not a multiple of 512, or that cannot be allocated so (``locality.split_empty``: no
+    locality-domain memory, or its placement reads back otherwise), keeps only the ordinary layout; so does everything
+    on other GPUs, or where the SM table cannot be probed (``locality.sm_table`` None). The split tensors' memory is
+    released by ``locality.release_deferred`` once they are gone."""
+    from . import locality, schedule_sm107
+
+    if localize is False or localize is None:
+        return w
+    if localize is True:
+        localize = "split"
+    if localize not in ("copy", "split"):
+        raise ValueError(f"localize={localize!r}: 'copy', 'split', True or False")
+    dev = w.w1.device
+    if not locality.supported(dev) or locality.sm_table(dev) is None:
+        return w
+    if (
+        localize == "split"
+        and w.w1.dim() == 3
+        and w.w2.dim() == 3
+        and not schedule_sm107.split_layout(
+            w.w1.shape[1] * w.w1.shape[2], w.w2.shape[1] * w.w2.shape[2]
+        )
+    ):
+        return w  # small experts: the ordinary layout (schedule_sm107.split_layout)
+    ws = list(w)
+    for i, di in (
+        (0, 6),
+        (3, 8),
+    ):  # (w1, w1_sf) -> w1d / w1d_sf, (w2, w2_sf) -> w2d / w2d_sf
+        t, sf = ws[i], ws[i + 1]
+        if t.dim() == 4 or ws[di] is not None:
+            continue  # already split
+        e, n = t.shape[0], t.shape[1]
+        sf3 = sf.reshape(e, n, -1) if sf.numel() % (e * n) == 0 else sf
+        if not (locality.split_ok(t) and locality.split_ok(sf3)):
+            continue
+        a = locality.localize_tensor(t)
+        b = locality.localize_tensor(sf3) if a is not None else None
+        if a is not None and b is not None:
+            if localize == "split":
+                ws[i], ws[i + 1] = a, b
+            else:
+                ws[di], ws[di + 1] = a, b
+    return KernelWeights(*ws)
+
+
 def prepare_view(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
@@ -313,6 +421,7 @@ def prepare_view(
     activation=None,
     device=None,
     nvfp4_4over6=None,
+    localize=False,
 ) -> dict:
     """This package's FlashInfer weight view from the canonical BF16 experts every ``XxxConfig.prepare_weights`` takes
     (``w1`` [E, 2I, H] with the rows [up, gate] for a gated activation, [E, I, H] for ``ReLU2``; ``w2`` [E, H, I]),
@@ -326,7 +435,16 @@ def prepare_view(
 
     ``quant``: NVFP4 weights and activations only. ``nvfp4_4over6`` (cute_dsl: selects the view's ``fc2_input_scale``;
     it must equal the layer's ``QuantConfig.nvfp4_4over6``) must resolve to None (``check_nvfp4_4over6``): 4over6 is
-    not supported. So the view has no ``fc2_input_scale`` (it would matter only for cute_dsl's per-token GEMM2 input)."""
+    not supported. So the view has no ``fc2_input_scale`` (it would matter only for cute_dsl's per-token GEMM2 input).
+
+    ``localize`` (``localize_weights``, two-domain sm_107a GPUs): the weights in the split layout (each die's half in
+    its own memory, for ``schedule_sm107.die_schedule``): "split" (or True) as the only copy, "copy" next to the
+    ordinary weights (twice the weight memory); False (default) neither.
+
+    First the memory of localized weights already dropped on ``device`` is released (``locality.release_deferred``:
+    nothing to do unless some were), so that a reload has it before quantizing: call this outside any CUDA graph
+    capture on ``device``, as ``localize`` needs anyway."""
+    from . import locality
     from .activation import as_activation, is_gated
 
     if quant is not None:
@@ -348,7 +466,8 @@ def prepare_view(
             if w1_bf16.is_cuda
             else torch.device("cuda", torch.cuda.current_device())
         )
+    locality.release_deferred(device)
     w = prepare_weights(
         w1_bf16, w2_bf16, w1_order="up_gate", gated=gated, device=device
     )
-    return weight_view(w, gated)
+    return weight_view(localize_weights(w, localize), gated)

@@ -9,6 +9,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+
 try:
     from cutlass.cute import iket  # type: ignore
 except ImportError:  # pragma: no cover -- fallback for wheels without cute.iket
@@ -29,10 +30,12 @@ from ..common.megamoe_constants import (
     Fp8DispatchScaleAtomK,
     Fp8E4M3RcpLimit,
     Fp8E5M2RcpLimit,
+    Fp8ActSfPlanes,
     Fp8E8M0SfVecSize,
     Fp8Fc2ActivationScaleK,
     Fp8Fc2ActSfKTilesPerGroup,
     Fp8Fc2ActSfPlanesPerKTile,
+    fp8_fc2_activation_scale_k,
     Fp8GateUpInterleave,
     Fp8WeightScaleBlockK,
     Fp8WeightScaleBlockN,
@@ -41,14 +44,31 @@ from ..common.megamoe_constants import (
 )
 from ..moe_nvfp4_swapab.moe_utils import spin_wait, _nanosleep
 
+# Per-K-tile IKET events (operand waits, WGMMA issue/wait, TMA issue) fire
+# every K tile and swamp the trace; task-level ranges are always emitted.
+_IKET_PER_K_BLOCK = os.environ.get("MEGA_IKET_PER_K_BLOCK", "0") == "1"
 
 # =============================================================================
 # Sm90SwigluFp8Fc12Kernel
 # =============================================================================
 
+
 class Sm90SwigluFp8Fc12Kernel:
 
     _setmaxnreg_min = 24
+    # Source ranks whose pool rows open each expert (segment-major schedule,
+    # set by the internode MegaMoE subclass); 0 = expert-major walk.
+    sched_local_source_begin = 0
+    sched_local_source_count = 0
+    # Segment-major: run the node-local blocks' FC2 last (internode early
+    # return, set by the MegaMoE subclass), and with it the local FC1 of the
+    # experts from sched_seg0_fc1_experts on (None: all local FC1 first).
+    # sched_ret_phases = 2 runs the remote origins' even tokens' blocks
+    # before their odd ones (sched_num_sources = world size).
+    sched_defer_local_fc2 = False
+    sched_seg0_fc1_experts = None
+    sched_ret_phases = 1
+    sched_num_sources = 0
     _setmaxnreg_max = 256
     _setmaxnreg_granularity = 8
     _sm90_cta_register_budget = 65536
@@ -106,6 +126,20 @@ class Sm90SwigluFp8Fc12Kernel:
         self._iket_fc1_weight_load_range = f"{variant}_fc1_{weight_load}"
         self._iket_fc2_weight_load_range = f"{variant}_fc2_{weight_load}"
 
+    # The default keeps the existing offline-interleaved ABI and code path.
+    fc1_gateup_group = 0
+    no_weight_interleave = False
+
+    def set_no_weight_interleave(self, enabled: bool = False) -> None:
+        from ..hopper.gateup_layout import configure_no_weight_interleave
+        configure_no_weight_interleave(self, enabled)
+
+
+    def set_fc1_weight_layout(self, layout: str) -> None:
+        """Select W1 storage before compilation (forward inference only)."""
+        from ..hopper.gateup_layout import configure_fc1_weight_layout
+        configure_fc1_weight_layout(self, layout)
+
     def __init__(
         self,
         # Geometry (no defaults; perf-sensitive + coupled by the validator):
@@ -144,8 +178,17 @@ class Sm90SwigluFp8Fc12Kernel:
         # Tail-split pair tasks (see MoEFusedFc12SchedulerParams); needs GEMM
         # cluster_shape_mn == (2, 1).
         tail_split_pairs: bool = False,
-        fc2_activation_scale_k: int = Fp8Fc2ActivationScaleK,
+        # FC1-output channels per FC2-activation (h) scale: None = the scale
+        # mode's default (128 blockwise, 64 MXFP4 / NVFP4 hybrid).
+        fc2_activation_scale_k: Optional[int] = None,
+        # Backward specialization: two M64 groups share one M128N128 CTA.
+        m_wg_split: bool = False,
+        # Load-aware grouping (MoEFusedFc12SchedulerParams); group_hint is
+        # then the fallback for skewed or heavy ranks.
+        adaptive_grouping: bool = False,
     ) -> None:
+        if fc2_activation_scale_k is None:
+            fc2_activation_scale_k = fp8_fc2_activation_scale_k(fp8_scale_mode)
         if fc2_activation_scale_k not in (64, 128):
             raise ValueError("fc2_activation_scale_k must be 64 or 128")
         self.fc2_activation_scale_k = fc2_activation_scale_k
@@ -153,6 +196,7 @@ class Sm90SwigluFp8Fc12Kernel:
         self.fc2_act_sf_k_tiles_per_group = (
             4 // self.fc2_act_sf_planes_per_k_tile
         )
+        self.m_wg_split = bool(m_wg_split)
         # v1 only supports the static scheduler specialization. Dynamic CLC
         # scheduling remains future work.
         if not force_static_sched:
@@ -196,7 +240,7 @@ class Sm90SwigluFp8Fc12Kernel:
                 "limited to independent 1CTA WGMMA; "
                 "use_2cta_instrs must be False."
             )
-        if m not in NonSwapTileMChoices or n not in NonSwapTileNChoices:
+        if (m not in NonSwapTileMChoices or n not in NonSwapTileNChoices) and not self.m_wg_split:
             raise ValueError(
                 "Sm90SwigluFp8Fc12Kernel in moe_hopper_fp8 only "
                 f"supports mma_tiler M in {NonSwapTileMChoices} and N in "
@@ -204,6 +248,12 @@ class Sm90SwigluFp8Fc12Kernel:
                 "use_2cta_instrs=False; "
                 f"got mma_tiler_mnk={mma_tiler_mnk}, use_2cta_instrs={use_2cta_instrs}."
             )
+
+        if self.m_wg_split and (
+            mma_tiler_mnk != (128, 128, 128) or pingpong
+            or fp8_scale_mode != "blockwise" or tail_split_pairs
+        ):
+            raise ValueError("M-split requires cooperative M128N128K128 blockwise without tail split")
 
         # Store ab_dtype so workspace-size helpers can use it without tensors.
         self.ab_dtype = ab_dtype
@@ -213,6 +263,12 @@ class Sm90SwigluFp8Fc12Kernel:
                 f"got {fp8_scale_mode!r}."
             )
         self.fp8_scale_mode = fp8_scale_mode
+        if fp8_scale_mode == "blockwise" and mma_tiler_mnk[2] != Fp8BlockScaleK:
+            # x and h are both 1x128 blocks, promoted once per K tile.
+            raise ValueError(
+                f"blockwise FP8 requires mma_tiler K={Fp8BlockScaleK}; "
+                f"got mma_tiler_mnk={mma_tiler_mnk}."
+            )
         if fp8_accum_mode not in ("1xacc", "2xacc"):
             raise ValueError(
                 "fp8_accum_mode must be '1xacc' or '2xacc', "
@@ -282,6 +338,7 @@ class Sm90SwigluFp8Fc12Kernel:
 
         # Fused fc12 sched-side knobs
         self.group_hint = group_hint
+        self.adaptive_grouping = bool(adaptive_grouping)
         self.token_padding_block = token_padding_block
         self.sf_padding_block = sf_padding_block
         self.load_balance_mode = load_balance_mode
@@ -303,12 +360,12 @@ class Sm90SwigluFp8Fc12Kernel:
                 f"fragment per task, got mma_tiler_mnk={self.mma_tiler}."
             )
         self.wgmma_tiler = (
-            self.mma_tiler[0],
+            64 if self.m_wg_split else self.mma_tiler[0],
             self.wgmma_tile_n,
             self.mma_tiler[2],
         )
         self.wgmma_tile_m = 64
-        self.wgmma_m_fragments = self.mma_tiler[0] // self.wgmma_tile_m
+        self.wgmma_m_fragments = 1 if self.m_wg_split else self.mma_tiler[0] // self.wgmma_tile_m
 
         self.atom_layout_mnk = (1, 1, 1)
 
@@ -318,7 +375,7 @@ class Sm90SwigluFp8Fc12Kernel:
         self.occupancy = 1
         self.epilogue_warps_per_warpgroup = 4
         self.epilogue_warpgroup_count = (
-            2 if self.pingpong else self.wgmma_n_splits
+            2 if self.pingpong or self.m_wg_split else self.wgmma_n_splits
         )
         # Early pub covers every layout: pp tiles belong to one WG (its
         # warp0 publishes), 1-WG non-pp has a single publisher, and 2-WG
@@ -473,37 +530,23 @@ class Sm90SwigluFp8Fc12Kernel:
         """
         if self.enable_token_comm:
             self._apply_mega_warp_layout()
-
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
-
         tiled_mma = self._create_tiled_mma()
-
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
         assert self.mma_tiler[2] % mma_inst_shape_k == 0, (
             f"mma_tiler K ({self.mma_tiler[2]}) must be a multiple of "
             f"MMA instruction K ({mma_inst_shape_k})"
         )
-
-        # Hopper WGMMA's ``thr_id`` describes the 128-thread warpgroup, not a
-        # CTA-group split along M.  The MoE scheduler must see the full CTA
-        # tile shape.
         self.cta_tile_shape_mnk = self.mma_tiler
-
         self.cluster_layout_mnk = cute.make_layout((*self.cluster_shape_mn, 1))
         self.cluster_layout_vmnk = cute.make_layout((1, *self.cluster_layout_mnk.shape))
-
-        # A is shared by CTAs along cluster-N; B is shared along cluster-M.
         self.num_mcast_ctas_a = self.cluster_shape_mn[1]
         self.num_mcast_ctas_b = self.cluster_shape_mn[0]
         self.is_a_mcast = self.num_mcast_ctas_a > 1
         self.is_b_mcast = self.num_mcast_ctas_b > 1
-
-        # Epilogue is autonomous: it owns acc stage, subtile dispatch, TMA
-        # commit/drain, and piggyback red.add decisions.
-        # The MMA->epilogue acc pipeline is a strict single-stage handoff.
-        # fc2 output dtype is hard-coded BFloat16 in both epilogues.
         self.use_fc2_tma_store = (
-            not self.enable_token_comm or self.token_back_by_dispatch
+            not self.m_wg_split and not getattr(self, "direct_rank_rows", False)
+            and (not self.enable_token_comm or self.token_back_by_dispatch)
         )
         effective_fc2_store_stages = (
             self.fc2_store_pipeline_stages if self.use_fc2_tma_store else 1
@@ -532,18 +575,20 @@ class Sm90SwigluFp8Fc12Kernel:
             fp8_output_rcp_limit=self.fp8_output_rcp_limit,
             pingpong=self.pingpong,
             generate_c=self.generate_c,
+            inline_legacy_h=getattr(self, "inline_legacy_h", False),
+            inline_h_live_rows=getattr(self, "inline_h_live_rows", 0),
+            inline_h_beta=getattr(self, "inline_h_beta", 1.0),
             c_dtype=self.c_dtype,
         )
         _epi_common["fc1_store_offload"] = self.fc1_store_offload
         _epi_common["fc1_early_done_publish"] = self.fc1_early_done_publish
+        if self.sched_defer_local_fc2:
+            _epi_common["seg1_done_signals"] = self.sched_ret_phases
+        if getattr(self, "direct_rank_rows", False):
+            _epi_common["token_back_by_dispatch"] = False  # no per-expert completion polling in the tail
         self.epilogue = self._make_epilogue(_epi_common)
-
         if self.num_sched_stages is None:
             self.num_sched_stages = 2
-
-        # FC1 FP8 M64xN64 and FC2 BF16 M64xN32 are both 4 KiB, so the
-        # epilogue roles overlay one WG-private temporal ring. Allocate for
-        # the larger of the independently selected FC1/FC2 stage counts.
         self.num_c_stage = (
             self.epilogue_warpgroup_count * self.epilogue.store_buffer_stages
         )
@@ -551,7 +596,6 @@ class Sm90SwigluFp8Fc12Kernel:
             self.epilogue.bytes_per_stage * self.num_c_stage
             + self.epilogue.fc1_amax_smem_bytes
         )
-
         (
             self.num_acc_stage,
             self.num_ab_stage,
@@ -566,10 +610,9 @@ class Sm90SwigluFp8Fc12Kernel:
             self.occupancy,
             self.num_sched_stages,
         )
-
         self.a_smem_layout_staged = sm90_utils.make_smem_layout_a(
             self.a_layout,
-            self.wgmma_tiler,
+            self.mma_tiler if self.m_wg_split else self.wgmma_tiler,
             self.a_dtype,
             self.num_ab_stage,
         )
@@ -589,12 +632,6 @@ class Sm90SwigluFp8Fc12Kernel:
         self.fc2_c_smem_layout_staged = self.epilogue.fc2_staged_smem_layout(
             self.num_c_stage,
         )
-        # sD (FC2) overlays sC (FC1, allocated at FC1 size).  A smaller FC2
-        # stage still fits, but its per-WG stage offsets no longer line up
-        # with FC1's, so the two WGs must not run different phases at once:
-        # not allowed with ping-pong.  The forward FC1 FP8 M64xN64 and FC2
-        # BF16 M64xN32 stages are both 4 KiB; the relaxed form is for
-        # subclasses (backward dGLU) whose two phases differ.
         fc1_stage_bytes = self.epilogue.bytes_per_stage
         fc2_stage_bytes = self.epilogue.fc2_bytes_per_stage
         if fc2_stage_bytes > fc1_stage_bytes or (
@@ -606,12 +643,7 @@ class Sm90SwigluFp8Fc12Kernel:
                 f"fc1={fc1_stage_bytes} B, fc2={fc2_stage_bytes} B, "
                 f"pingpong={self.pingpong}."
             )
-
-        # Read epilogue's autonomous decisions.
         self.num_acc_stage = 1
-
-        # Blockwise activation scales share the AB stage/full barrier. Four
-        # contiguous FP32 planes keep each TMA row transaction 16-byte aligned.
         atom_thr_size = 1
         self.atom_thr_size = atom_thr_size  # store as Python int for use in @cute.kernel
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, 0))
@@ -630,6 +662,19 @@ class Sm90SwigluFp8Fc12Kernel:
         return Fp8GluEpilogue(
             fc2_activation_scale_k=self.fc2_activation_scale_k, **epi_common
         )
+
+    def _fc2_activation_scale_k(self) -> int:
+        """FC1-output channels per FC2-activation (h) scale (blockwise / hybrid)."""
+        return self.fc2_activation_scale_k
+
+    def _fc2_act_sf_k_tiles_per_group(self) -> int:
+        """K tiles whose h scales one four-plane activation-scale TMA box carries.
+
+        A K tile of ``mma_tiler[2]`` channels consumes ``K / h block`` planes:
+        FP8 (K128) 4 / 2 groups at h 128 / 64, MXFP4 / NVFP4 hybrid K128 4 / 2,
+        K256 2 / 1."""
+        planes_per_k_tile = self.mma_tiler[2] // self._fc2_activation_scale_k()
+        return 4 // planes_per_k_tile
 
     def _activation_sf_bytes_per_stage(self) -> int:
         if self.fp8_scale_mode not in ("blockwise", "mxfp4_hybrid"):
@@ -663,8 +708,7 @@ class Sm90SwigluFp8Fc12Kernel:
         occupancy: int,
         num_sched_stages: int,
     ) -> Tuple[int, int, int]:
-        """Compute stage counts for ACC, AB+SF, and scheduler.
-        """
+        """Compute stage counts for ACC, AB+SF, and scheduler."""
         num_acc_stage = 1
 
         a_smem_layout_stage_one = sm90_utils.make_smem_layout_a(
@@ -789,6 +833,7 @@ class Sm90SwigluFp8Fc12Kernel:
         """Budget whole warpgroups against the launch's register pool."""
         if not self.fold_producer_warps:
             self.reallocate_folded_registers = False
+            self._fit_unfolded_warpgroup_registers()
             return
 
         inference_1x_pingpong = (
@@ -806,7 +851,14 @@ class Sm90SwigluFp8Fc12Kernel:
         )
         # Folded dispatch/TMA/scheduler share one physical warpgroup and
         # must execute the same setmaxnreg instruction and immediate.
-        self.dispatch_reg_cnt = 48
+        # N104 blockwise inference needs more accumulator registers. Moving
+        # the folded producer group to 24 leaves 240 for each math thread
+        # within the same CTA register pool.
+        narrow_blockwise_inference = (
+            self.fp8_scale_mode == "blockwise" and not self.generate_c
+            and self.mma_tiler[0] == 256 and self.mma_tiler[1] == 104
+        )
+        self.dispatch_reg_cnt = 24 if narrow_blockwise_inference else 48
         if (
             inference_1x_pingpong and large_accum_tile
             and self.token_back_standalone
@@ -827,6 +879,58 @@ class Sm90SwigluFp8Fc12Kernel:
         pool = entry_regs * self.threads_per_cta
         per_epi_warp = (pool // 32 - other_regs) // n_epi
         self.epi_reg_cnt = min(256, (per_epi_warp // 8) * 8)
+
+    def _fit_unfolded_warpgroup_registers(self) -> None:
+        from .warpgroup_register_policy import fit_uniform_warpgroup_registers
+        assert self.dispatch_warp_id[0] == len(self.epilogue_warp_id) + 4
+        offload = bool(getattr(self, 'fc1_store_offload', False))
+        desired_epi = self.epi_reg_cnt
+        offload_regs = self.epi_aux_reg_cnt
+        if offload and getattr(self, "is_swap_ab", False) and self.mma_tiler[1] <= 64:
+            # A swap-AB token tile of N <= 64 holds at most 64 accumulator
+            # registers per math thread: 176 math registers leave the whole
+            # producer group 104 for a lean store server, which keeps the
+            # offload (FP4 MegaMoE on H200: 0.5-2% over inline stores).
+            offload_regs = 104
+            desired_epi = min(desired_epi, 176)
+        plan = fit_uniform_warpgroup_registers(
+            len(self.epilogue_warp_id), self.threads_per_cta, desired_epi,
+            self.dispatch_reg_cnt, len(self.token_back_warp_id or ()),
+            self.token_back_reg_cnt,
+            max(48, self.tma_a_reg_cnt, self.tma_b_reg_cnt, self.sched_reg_cnt),
+            offload, offload_regs,
+            self._sm90_cta_register_budget,
+        )
+        self.epi_reg_cnt = plan['epilogue']
+        self.tma_a_reg_cnt = self.tma_b_reg_cnt = self.sched_reg_cnt = self.epi_aux_reg_cnt = plan['producer']
+        self.unfolded_producer_regs = plan['producer']
+        self.unfolded_entry_regs = plan['entry']
+        self.fc1_store_offload = plan['offload']
+        if plan['enable_early']:
+            self.fc1_early_done_publish = True
+        self._unfolded_register_policy_applied = True
+
+    @cute.jit
+    def _set_unfolded_warpgroup_registers(self, warp_idx):
+        # Every range begins and ends at a physical four-warp boundary.  The
+        # math warpgroups raise their budget inside the epilogue branch: ptxas
+        # sizes code after this shared block for its smallest setmaxnreg, so
+        # an increase here would leave the epilogue body at the producer
+        # budget (local-memory spills, ~6x slower FP4 MegaMoE).
+        if warp_idx >= cutlass.Int32(len(self.epilogue_warp_id)):
+            if warp_idx < cutlass.Int32(self.dispatch_warp_id[0]):
+                if cutlass.const_expr(self.unfolded_producer_regs > self.unfolded_entry_regs):
+                    cute.arch.setmaxregister_increase(self.unfolded_producer_regs)
+                else:
+                    cute.arch.setmaxregister_decrease(self.unfolded_producer_regs)
+            else:
+                if cutlass.const_expr(self.token_back_standalone):
+                    if warp_idx < cutlass.Int32(self.token_back_warp_id[0]):
+                        cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
+                    else:
+                        cute.arch.setmaxregister_decrease(self.token_back_reg_cnt)
+                else:
+                    cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
 
     @cute.jit
     def _set_folded_producer_registers(self, warp_idx: cutlass.Int32) -> None:
@@ -849,6 +953,8 @@ class Sm90SwigluFp8Fc12Kernel:
         after every warp-role register field is final and before
         ``validate_register_policy``.
         """
+        if getattr(self, '_unfolded_register_policy_applied', False):
+            return
         if not getattr(self, "fc1_store_offload", False):
             # Swap-AB kernels share the Mega init path but have no FC1
             # store offload (and no offload fields) -- nothing to fit.
@@ -996,16 +1102,25 @@ class Sm90SwigluFp8Fc12Kernel:
     ):
         """Initialize WGMMA operand fragments and AB consumer state."""
         warpgroup_thread_layout = cute.make_layout(
-            self.wgmma_n_splits,
+            2 if self.m_wg_split else self.wgmma_n_splits,
             stride=32 * self.epilogue_warps_per_warpgroup,
         )
         thr_mma = tiled_mma.get_slice(warpgroup_thread_layout(n_half))
-        tCsA = thr_mma.partition_A(sA)
-        sB_half = cute.local_tile(
-            sB,
-            cute.slice_(self.wgmma_tiler, (0, None, None)),
-            (n_half, 0, None),
-        )
+        if cutlass.const_expr(self.m_wg_split):
+            sA_half = cute.local_tile(
+                sA, cute.slice_(self.wgmma_tiler, (None, 0, None)), (n_half, 0, None),
+            )
+            tCsA = thr_mma.partition_A(sA_half)
+            sB_half = cute.local_tile(
+                sB, cute.slice_(self.wgmma_tiler, (0, None, None)), (0, 0, None),
+            )
+        else:
+            tCsA = thr_mma.partition_A(sA)
+            sB_half = cute.local_tile(
+                sB,
+                cute.slice_(self.wgmma_tiler, (0, None, None)),
+                (n_half, 0, None),
+            )
         tCsB = thr_mma.partition_B(sB_half)
         tCrA = tiled_mma.make_fragment_A(tCsA)
         tCrB = tiled_mma.make_fragment_B(tCsB)
@@ -1047,6 +1162,8 @@ class Sm90SwigluFp8Fc12Kernel:
         iket_active,
     ):
         """Accumulate every K tile directly into one long-lived fragment."""
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            iket_active = False
         if local_warp_idx < self.epilogue_warps_per_warpgroup:
             k_pipe_mmas = 1
             assert 0 < k_pipe_mmas < self.num_ab_stage
@@ -1159,6 +1276,8 @@ class Sm90SwigluFp8Fc12Kernel:
         iket_active,
     ):
         """Promote one K tile at a time into a long-lived accumulator."""
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            iket_active = False
         if local_warp_idx < self.epilogue_warps_per_warpgroup:
             accumulators.fill(0.0)
             num_k_blocks = cute.size(tCrA, mode=[2])
@@ -1248,6 +1367,8 @@ class Sm90SwigluFp8Fc12Kernel:
                 cutlass.Int32(m_sub * 64 + local_warp_idx * 16)
                 + lane_group
             )
+            if cutlass.const_expr(self.m_wg_split):
+                token_row0 += (tidx // cutlass.Int32(128)) * cutlass.Int32(64)
             token_row1 = token_row0 + cutlass.Int32(8)
             activation_scales[m_sub * 2] = Float32(
                 smem_activation_sf[token_row0, scale_plane, stage_idx]
@@ -1332,15 +1453,18 @@ class Sm90SwigluFp8Fc12Kernel:
         is_phase_linear1,
         tidx,
         iket_active,
+        *,
+        dy_cq_ctx=None,
     ):
         """Run one blockwise WGMMA task tile and promote each scaled partial."""
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            iket_active = False
         accumulators.fill(0.0)
         activation_scale_layout = self._activation_scale_rmem_layout()
         activation_scales = cute.make_rmem_tensor(
             activation_scale_layout.shape, Float32
         )
-        # Three fragments need either a small CTA or an active math-region
-        # register increase. A host-side quota alone does not prevent spill.
+        guard_scale_reads = getattr(self, "guard_blockwise_scale_reads", False)
         has_overlap_register_budget = (
             self.threads_per_cta <= 256
             or (self.fold_producer_warps and self.epi_reg_cnt >= 224)
@@ -1398,19 +1522,74 @@ class Sm90SwigluFp8Fc12Kernel:
                 weight_scale = Float32(
                     smem_weight_sf[n_half, ab_consumer_state.index]
                 )
-                weight_sf_pipeline.consumer_release(ab_consumer_state)
-                if iket_active:
-                    iket.range_push("wgmma_wait_release")
-                cute.nvgpu.warpgroup.wait_group(0)
-                ab_pipeline.consumer_release(ab_consumer_state)
-                if iket_active:
-                    iket.range_pop()
-                self._promote_accum_temp_blockwise_fc1(
-                    accumulators=accumulators,
-                    accum_temp=accum_temp,
-                    activation_scales=activation_scales,
-                    weight_scale=weight_scale,
-                )
+                if cutlass.const_expr(getattr(self, "is_swap_ab", False) or guard_scale_reads):
+                    # Finish shared scale reads before an async producer reuses the stage.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                if cutlass.const_expr(guard_scale_reads):
+                    # Every reader must reach the fence before the signalling lane releases.
+                    cute.arch.sync_warp()
+                if cutlass.const_expr(dy_cq_ctx is not None):
+                    if dy_cq_ctx[8] == k_tile % dy_cq_ctx[9]:
+                        cute.nvgpu.warpgroup.wait_group(0)
+                        self._promote_accum_temp_blockwise_fc1(
+                            accumulators=accumulators,
+                            accum_temp=accum_temp,
+                            activation_scales=activation_scales,
+                            weight_scale=weight_scale,
+                        )
+                        from ..moe_hopper_fp8_bwd.fused_dy_col_quant import (
+                            quantize_shared_tile,
+                        )
+
+                        if iket_active:
+                            iket.range_push("dy_column_quant_from_A")
+                        quantize_shared_tile(
+                            dy_cq_ctx[0],
+                            smem_activation_sf,
+                            dy_cq_ctx[1],
+                            dy_cq_ctx[2],
+                            tidx,
+                            dy_cq_ctx[7],
+                            dy_cq_ctx[5],
+                            dy_cq_ctx[6],
+                            k_tile * cutlass.Int32(128),
+                            dy_cq_ctx[4],
+                            dy_cq_ctx[3],
+                            ab_consumer_state.index,
+                            k_tile % cutlass.Int32(4),
+                        )
+                        if iket_active:
+                            iket.range_pop()
+                        weight_sf_pipeline.consumer_release(ab_consumer_state)
+                        ab_pipeline.consumer_release(ab_consumer_state)
+                    else:
+                        weight_sf_pipeline.consumer_release(ab_consumer_state)
+                        if iket_active:
+                            iket.range_push("wgmma_wait_release")
+                        cute.nvgpu.warpgroup.wait_group(0)
+                        ab_pipeline.consumer_release(ab_consumer_state)
+                        if iket_active:
+                            iket.range_pop()
+                        self._promote_accum_temp_blockwise_fc1(
+                            accumulators=accumulators,
+                            accum_temp=accum_temp,
+                            activation_scales=activation_scales,
+                            weight_scale=weight_scale,
+                        )
+                else:
+                    weight_sf_pipeline.consumer_release(ab_consumer_state)
+                    if iket_active:
+                        iket.range_push("wgmma_wait_release")
+                    cute.nvgpu.warpgroup.wait_group(0)
+                    ab_pipeline.consumer_release(ab_consumer_state)
+                    if iket_active:
+                        iket.range_pop()
+                    self._promote_accum_temp_blockwise_fc1(
+                        accumulators=accumulators,
+                        accum_temp=accum_temp,
+                        activation_scales=activation_scales,
+                        weight_scale=weight_scale,
+                    )
             else:
                 half_k_blocks = num_k_blocks // 2
                 if cutlass.const_expr(overlap_fc2):
@@ -1448,6 +1627,12 @@ class Sm90SwigluFp8Fc12Kernel:
                 weight_scale = Float32(
                     smem_weight_sf[n_half, ab_consumer_state.index]
                 )
+                if cutlass.const_expr(getattr(self, "is_swap_ab", False) or guard_scale_reads):
+                    # Finish shared scale reads before an async producer reuses the stage.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                if cutlass.const_expr(guard_scale_reads):
+                    # Every reader must reach the fence before the signalling lane releases.
+                    cute.arch.sync_warp()
                 weight_sf_pipeline.consumer_release(ab_consumer_state)
                 cute.nvgpu.warpgroup.wait_group(1 if overlap_fc2 else 0)
                 self._promote_accum_temp_blockwise_fc2(
@@ -1456,7 +1641,6 @@ class Sm90SwigluFp8Fc12Kernel:
                     activation_scales=activation_scales,
                     weight_scale=weight_scale,
                 )
-
                 if cutlass.const_expr(not overlap_fc2):
                     self._issue_blockwise_fc2_partial(
                         tiled_mma, tCrA, tCrB, accum_second,
@@ -1474,6 +1658,10 @@ class Sm90SwigluFp8Fc12Kernel:
                 if iket_active:
                     iket.range_push("wgmma_wait_release")
                 cute.nvgpu.warpgroup.wait_group(0)
+                if cutlass.const_expr(guard_scale_reads):
+                    # The second FC2 scale plane was loaded after the first fence.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
                 ab_pipeline.consumer_release(ab_consumer_state)
                 if iket_active:
                     iket.range_pop()
@@ -1484,7 +1672,6 @@ class Sm90SwigluFp8Fc12Kernel:
                     weight_scale=weight_scale,
                 )
             ab_consumer_state.advance()
-
         return ab_consumer_state
 
     @cute.jit
@@ -1507,6 +1694,8 @@ class Sm90SwigluFp8Fc12Kernel:
         k_tile_cnt_fc2,
         _iket_active,
         tidx,
+        *,
+        dy_cq_ctx=None,
     ):
         """Issue WGMMA for one scheduler task tile.
 
@@ -1519,16 +1708,6 @@ class Sm90SwigluFp8Fc12Kernel:
                 work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
             )
             k_tile_cnt = cutlass.Int32(0)
-            # Inner MMA-mainloop IKET range. Its compile-time name identifies
-            # FC1/FC2, swap-AB vs non-swap-AB, per-tensor vs blockwise, and
-            # 1xacc vs 2xacc. It covers only the MMA portion of this task tile:
-            # operand-pipeline waits, WGMMA issue/commit/wait, and blockwise
-            # scale promotion when enabled. SwiGLU, quantization, and stores
-            # are measured by separate epilogue ranges after this range ends.
-            # Only local warp 0 of each WGMMA/epilogue warpgroup emits this
-            # representative child range; all four warps execute the MMA.
-            # ``reset_count`` only rewinds the consumer state's logical count;
-            # it is not a pipeline wait and therefore has no nested wait range.
             if is_phase_linear1:
                 k_tile_cnt = k_tile_cnt_fc1
                 if _iket_active:
@@ -1537,9 +1716,7 @@ class Sm90SwigluFp8Fc12Kernel:
                 k_tile_cnt = k_tile_cnt_fc2
                 if _iket_active:
                     iket.range_push(self._iket_fc2_mma_mainloop_range)
-
             ab_consumer_state.reset_count()
-
             if cutlass.const_expr(self.fp8_scale_mode == "per_tensor"):
                 if cutlass.const_expr(self.fp8_accum_mode == "1xacc"):
                     ab_consumer_state = self._mma_per_tensor_1xacc(
@@ -1584,11 +1761,10 @@ class Sm90SwigluFp8Fc12Kernel:
                     is_phase_linear1=is_phase_linear1,
                     tidx=tidx,
                     iket_active=_iket_active,
+                    dy_cq_ctx=dy_cq_ctx,
                 )
-
             if _iket_active:
                 iket.range_pop()
-
         return ab_consumer_state
 
     # ── MegaMoE communication hook stubs ─────────────────────────────────────
@@ -1625,6 +1801,10 @@ class Sm90SwigluFp8Fc12Kernel:
         """
         return 1
 
+    def token_comm_hook_prepare_device_resources(self, token_comm_args):
+        """Kernel entry: materialize comm handles (NCCL GIN).  No-op base."""
+        pass
+
     @cute.jit
     def token_comm_hook_sched_warp_pre_init_wait(self, token_comm_args):
         """Sched warp: wait for dispatch barrier before reading sizes.  No-op base."""
@@ -1647,6 +1827,11 @@ class Sm90SwigluFp8Fc12Kernel:
         self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx,
     ):
         """Body for standalone token-back warps 12-15 (MegaMoE-only).  No-op base."""
+        pass
+
+    @cute.jit
+    def token_comm_hook_epilogue_tail(self, token_comm_args, *, warp_idx, lane_idx, tidx):
+        """Epilogue warps' kernel-tail work, from their own branch.  No-op base."""
         pass
 
     @cute.jit
@@ -1730,6 +1915,8 @@ class Sm90SwigluFp8Fc12Kernel:
         _iket_active,
         reuse_single_scale_tile: cutlass.Constexpr = False,
     ):
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            _iket_active = False
         gA_mkl = cute.local_tile(
             real_a,
             cute.slice_(self.mma_tiler, (None, 0, None)),
@@ -1810,6 +1997,8 @@ class Sm90SwigluFp8Fc12Kernel:
         mcast_mask,
         _iket_active,
     ):
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            _iket_active = False
         gB_nkl = cute.local_tile(
             real_b,
             cute.slice_(self.mma_tiler, (0, None, None)),
@@ -1884,6 +2073,8 @@ class Sm90SwigluFp8Fc12Kernel:
         mcast_mask,
         _iket_active,
     ):
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            _iket_active = False
         gA_mkl = cute.local_tile(
             real_a,
             cute.slice_(self.mma_tiler, (None, 0, None)),
@@ -1943,6 +2134,8 @@ class Sm90SwigluFp8Fc12Kernel:
         _iket_active,
         reuse_single_scale_tile: cutlass.Constexpr = False,
     ):
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            _iket_active = False
         gA_mkl = cute.local_tile(
             real_a,
             cute.slice_(self.mma_tiler, (None, 0, None)),
@@ -2031,6 +2224,8 @@ class Sm90SwigluFp8Fc12Kernel:
         mcast_mask,
         _iket_active,
     ):
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            _iket_active = False
         gB_nkl = cute.local_tile(
             real_b,
             cute.slice_(self.mma_tiler, (0, None, None)),
@@ -2094,6 +2289,8 @@ class Sm90SwigluFp8Fc12Kernel:
         reuse_single_scale_tile: cutlass.Constexpr = False,
         fc1_ready_counter_ptr=None,
     ):
+        if cutlass.const_expr(not _IKET_PER_K_BLOCK):
+            _iket_active = False
         # The activation-scale box may use a different (non-)multicast split than
         # B: a (n / cluster_m) x 16 B sub-box is misaligned for TMA when n=8, so
         # the caller passes the sf box's own CTA coord / layout / mask (equal to
@@ -2237,6 +2434,9 @@ class Sm90SwigluFp8Fc12Kernel:
         # MegaMoE subclass passes a zero-copy ``i32 stride=(2,)`` view onto
         # ``expert_recv_count_sum`` filled by the dispatch warps.
         expert_token_sizes: Optional[cute.Tensor] = None,
+        # Internode segment-major schedule: ``(world_size, experts)`` int64
+        # per-source receive counts; None keeps the single expert-major walk.
+        expert_source_counts: Optional[cute.Tensor] = None,
         # ── MegaMoE token-comm bundle (None on the lean path) ────────────
         # All MegaMoE-specific device branches are gated by
         # ``cutlass.const_expr(token_comm_args is not None)`` so they vanish
@@ -2322,13 +2522,37 @@ class Sm90SwigluFp8Fc12Kernel:
         # B_gemm (fc1 weights): (experts, hidden, intermediate_gateup) with hidden stride-1 (K-major)
         # -> (N=intermediate_gateup, K=hidden, L=experts).
         experts, hidden_b, intermediate_gateup = fc1_weight.shape
-        fc1_weight_gemm = cute.make_tensor(
-            fc1_weight.iterator,
-            cute.make_layout(
-                (intermediate_gateup, hidden_b, experts),
-                stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
-            ),
-        )
+        online_group = self.fc1_gateup_group
+        if cutlass.const_expr(online_group != 0):
+            # TMA gathers canonical gate/up rows directly into the selected
+            # shared layout; no intermediate weight buffer is materialized.
+            fc1_weight_gemm = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (
+                        (online_group, 2, intermediate_gateup // (2 * online_group)),
+                        hidden_b,
+                        experts,
+                    ),
+                    stride=(
+                        (
+                            fc1_weight.stride[2],
+                            (intermediate_gateup // 2) * fc1_weight.stride[2],
+                            online_group * fc1_weight.stride[2],
+                        ),
+                        fc1_weight.stride[1],
+                        fc1_weight.stride[0],
+                    ),
+                ),
+            )
+        else:
+            fc1_weight_gemm = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (intermediate_gateup, hidden_b, experts),
+                    stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
+                ),
+            )
 
         # C_gemm is a user-view output tensor; epilogue owns its store path.
         intermediate_downproj = fc1_output.shape[1]
@@ -2678,10 +2902,15 @@ class Sm90SwigluFp8Fc12Kernel:
 
         sched_params = MoEFusedFc12SchedulerParams(
             scenario=self.scenario,
-            expert_shape=(expert_cnt, intermediate_gateup, hidden_dim),
+            expert_shape=(
+                expert_cnt,
+                0 if getattr(self, "phase_mode", "both") == "fc2" else intermediate_gateup,
+                0 if getattr(self, "phase_mode", "both") == "fc1" else hidden_dim,
+            ),
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             group_hint=self.group_hint,
+            adaptive_grouping=self.adaptive_grouping,
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             load_balance_mode=self.load_balance_mode,
@@ -2691,6 +2920,13 @@ class Sm90SwigluFp8Fc12Kernel:
             expert_token_prefix_sum=offs,
             expert_token_sizes=expert_token_sizes,
             tail_split_pairs=self.tail_split_pairs,
+            expert_source_counts=expert_source_counts,
+            local_source_begin=self.sched_local_source_begin,
+            local_source_count=self.sched_local_source_count,
+            defer_local_fc2=self.sched_defer_local_fc2,
+            seg0_fc1_experts=self.sched_seg0_fc1_experts,
+            ret_phases=self.sched_ret_phases,
+            num_sources=self.sched_num_sources,
         )
         grid = sched_params.get_grid_shape(max_active_clusters)
         epilogue_fc2_output = (
@@ -2757,10 +2993,9 @@ class Sm90SwigluFp8Fc12Kernel:
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
-            min_blocks_per_mp=1 if self.reallocate_folded_registers else 0,
+            min_blocks_per_mp=1 if (self.reallocate_folded_registers or (self.enable_token_comm and not self.fold_producer_warps)) else 0,
             stream=stream,
         )
-
 
     @cute.kernel
     def kernel(
@@ -2819,6 +3054,119 @@ class Sm90SwigluFp8Fc12Kernel:
         tma_tensor_weight_single: Optional[cute.Tensor] = None,
         tma_atom_fc2_weight_single: Optional[cute.CopyAtom] = None,
         tma_tensor_fc2_weight_single: Optional[cute.Tensor] = None,
+        shared_smem_base=None,
+        control_smem_base=None,
+    ):
+        self.device_main(
+            tiled_mma,
+            tma_atom_fc1_activation,
+            tma_tensor_fc1_activation,
+            tma_atom_weight,
+            tma_tensor_weight,
+            tma_atom_fc1_output,
+            tma_tensor_fc1_output,
+            tma_atom_fc2_activation,
+            tma_tensor_fc2_activation,
+            tma_atom_fc2_weight,
+            tma_tensor_fc2_weight,
+            tma_atom_fc2_output,
+            tma_atom_fc1_activation_sf,
+            tma_tensor_fc1_activation_sf,
+            tma_atom_fc2_activation_sf,
+            tma_tensor_fc2_activation_sf,
+            activation_gemm,
+            fc1_weight_gemm,
+            activation_sf_gemm,
+            fc1_weight_sf_gemm,
+            fc1_activation_dequant_scale,
+            fc1_weight_dequant_scale,
+            fc1_output_gemm,
+            fc1_output_sf_gemm,
+            fc1_c_gemm,
+            fc2_weight_gemm,
+            fc2_weight_sf_gemm,
+            fc2_activation_dequant_scale,
+            fc2_weight_dequant_scale,
+            fc2_output_gemm,
+            topk_scores,
+            fc1_done_counter,
+            offs,
+            sched_params,
+            cluster_layout_mnk,
+            cluster_layout_vmnk,
+            a_smem_layout_staged,
+            b_smem_layout_staged,
+            activation_sf_smem_layout_staged,
+            c_smem_layout_staged,
+            fc2_c_smem_layout_staged,
+            token_comm_args,
+            tma_atom_weight_single,
+            tma_tensor_weight_single,
+            tma_atom_fc2_weight_single,
+            tma_tensor_fc2_weight_single,
+            shared_smem_base,
+            control_smem_base,
+        )
+
+    @cute.jit
+    def device_main(
+        self,
+        tiled_mma: cute.TiledMma,
+        # fc1 TMA atoms / tensors
+        tma_atom_fc1_activation: cute.CopyAtom,
+        tma_tensor_fc1_activation: cute.Tensor,
+        tma_atom_weight: cute.CopyAtom,
+        tma_tensor_weight: cute.Tensor,
+        tma_atom_fc1_output: cute.CopyAtom,
+        tma_tensor_fc1_output: cute.Tensor,
+        # fc2 TMA atoms / tensors (fc1_output→A, fc2_weight→B)
+        tma_atom_fc2_activation: cute.CopyAtom,
+        tma_tensor_fc2_activation: cute.Tensor,
+        tma_atom_fc2_weight: cute.CopyAtom,
+        tma_tensor_fc2_weight: cute.Tensor,
+        tma_atom_fc2_output: cute.CopyAtom,
+        tma_atom_fc1_activation_sf: cute.CopyAtom,
+        tma_tensor_fc1_activation_sf: cute.Tensor,
+        tma_atom_fc2_activation_sf: cute.CopyAtom,
+        tma_tensor_fc2_activation_sf: cute.Tensor,
+        # GEMM-domain tensors (fc1)
+        activation_gemm: cute.Tensor,
+        fc1_weight_gemm: cute.Tensor,
+        activation_sf_gemm: cute.Tensor,
+        fc1_weight_sf_gemm: cute.Tensor,
+        fc1_activation_dequant_scale: cute.Tensor,
+        fc1_weight_dequant_scale: cute.Tensor,
+        fc1_output_gemm: cute.Tensor,
+        fc1_output_sf_gemm: cute.Tensor,
+        fc1_c_gemm: cute.Tensor,
+        # GEMM-domain tensors (fc2)
+        fc2_weight_gemm: cute.Tensor,
+        fc2_weight_sf_gemm: cute.Tensor,
+        fc2_activation_dequant_scale: cute.Tensor,
+        fc2_weight_dequant_scale: cute.Tensor,
+        fc2_output_gemm: cute.Tensor,
+        # topk + cross-phase sync workspace
+        topk_scores: cute.Tensor,
+        fc1_done_counter: cute.Tensor,
+        # Scheduling
+        offs: Optional[cute.Tensor],
+        sched_params: MoEFusedFc12SchedulerParams,
+        cluster_layout_mnk: cute.Layout,
+        cluster_layout_vmnk: cute.Layout,
+        # SMEM layouts
+        a_smem_layout_staged: cute.ComposedLayout,
+        b_smem_layout_staged: cute.ComposedLayout,
+        activation_sf_smem_layout_staged: cute.Layout,
+        c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
+        fc2_c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
+        token_comm_args=None,
+        # Non-multicast weight atoms (None unless tail_split_pairs).
+        tma_atom_weight_single: Optional[cute.CopyAtom] = None,
+        tma_tensor_weight_single: Optional[cute.Tensor] = None,
+        tma_atom_fc2_weight_single: Optional[cute.CopyAtom] = None,
+        tma_tensor_fc2_weight_single: Optional[cute.Tensor] = None,
+        shared_smem_base=None,
+        control_smem_base=None,
     ):
         """Device kernel for fused fc1+fc2 non-swap-AB FP8 grouped GEMM.
 
@@ -2830,6 +3178,10 @@ class Sm90SwigluFp8Fc12Kernel:
         loop (acc consumer state, subtile dispatch, TMA commit/drain, and
         the piggyback ``red.release.gpu.add.s32`` to ``fc1_done_counter``).
         """
+        # Internode: materialize the NCCL GIN handles while the by-value
+        # DevComm argument dominates the whole kernel (no-op otherwise).
+        if cutlass.const_expr(token_comm_args is not None):
+            self.token_comm_hook_prepare_device_resources(token_comm_args)
         a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, 0))
         b_smem_layout = cute.slice_(b_smem_layout_staged, (None, None, 0))
 
@@ -2837,7 +3189,7 @@ class Sm90SwigluFp8Fc12Kernel:
         # whole cluster-N groups because edge CTAs still publish completion.
         ext_fc2_spin_threshold = (
             (
-                fc1_weight_gemm.shape[0]
+                cute.size(fc1_weight_gemm, mode=[0])
                 + self.cta_tile_shape_mnk[1] * self.cluster_shape_mn[1]
                 - 1
             )
@@ -2950,7 +3302,11 @@ class Sm90SwigluFp8Fc12Kernel:
                 ]
                 sched_storage: SchedStorage
 
-        smem = utils.SmemAllocator()
+        if cutlass.const_expr(shared_smem_base is None):
+            smem = utils.SmemAllocator()
+        else:
+            from ..hopper.kernel_composition import OverlaySmemAllocator
+            smem = OverlaySmemAllocator(shared_smem_base,capacity=self.overlay_capacity,control_base=control_smem_base)
         storage = smem.allocate(SharedStorage)
 
         # MegaMoE-only dispatch-warp SMEM (pull_buffer, mbarriers, etc.).
@@ -3122,37 +3478,16 @@ class Sm90SwigluFp8Fc12Kernel:
             sWeightSf = sA
 
         # Cluster wait after pipeline init and before producer/consumer use.
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        if cutlass.const_expr(getattr(self,'external_compute',False)):
+            pipeline.NamedBarrier(barrier_id=13,num_threads=self.threads_per_cta-32).arrive_and_wait()
+        else:
+            pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         if cutlass.const_expr(self.enable_token_comm and self.fold_producer_warps):
             if cutlass.const_expr(self.reallocate_folded_registers):
                 self._set_folded_producer_registers(warp_idx)
         elif cutlass.const_expr(self.enable_token_comm):
-            if warp_idx < cutlass.Int32(len(self.epilogue_warp_id)):
-                cute.arch.setmaxregister_increase(self.epi_reg_cnt)
-            elif warp_idx == self.tma_a_warp_id:
-                cute.arch.setmaxregister_decrease(self.tma_a_reg_cnt)
-            elif warp_idx == self.tma_b_warp_id:
-                cute.arch.setmaxregister_decrease(self.tma_b_reg_cnt)
-            elif warp_idx == self.sched_warp_id:
-                cute.arch.setmaxregister_decrease(self.sched_reg_cnt)
-            elif warp_idx == self.epi_aux_warp_id:
-                if cutlass.const_expr(self.fc1_store_offload):
-                    # The store server needs a fat register file (the cute
-                    # TMA-partition machinery spills badly below ~200): this
-                    # is an INCREASE from the launch allocation, not the
-                    # idle warp's usual decrease.
-                    cute.arch.setmaxregister_increase(self.epi_aux_reg_cnt)
-                else:
-                    cute.arch.setmaxregister_decrease(self.epi_aux_reg_cnt)
-            else:
-                if cutlass.const_expr(self.token_back_standalone):
-                    if warp_idx < self.token_back_warp_id[0]:
-                        cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
-                    else:
-                        cute.arch.setmaxregister_decrease(self.token_back_reg_cnt)
-                else:
-                    cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
+            self._set_unfolded_warpgroup_registers(warp_idx)
 
         mma_tiler_k = self.mma_tiler[2]
         # ``fc1_weight_gemm.shape[1]`` / ``fc2_weight_gemm.shape[1]``
@@ -3168,7 +3503,7 @@ class Sm90SwigluFp8Fc12Kernel:
         # matches the number of scheduler-published FC1 task tiles.
         fc2_spin_threshold = (
             (
-                fc1_weight_gemm.shape[0]
+                cute.size(fc1_weight_gemm, mode=[0])
                 + self.cta_tile_shape_mnk[1] * self.cluster_shape_mn[1]
                 - 1
             )
@@ -3747,7 +4082,10 @@ class Sm90SwigluFp8Fc12Kernel:
             else:
                 n_half = epilogue_group_idx
 
-            if cutlass.const_expr(self.enable_token_comm and self.reallocate_folded_registers):
+            if cutlass.const_expr(
+                self.enable_token_comm
+                and (self.reallocate_folded_registers or not self.fold_producer_warps)
+            ):
                 cute.arch.setmaxregister_increase(self.epi_reg_cnt)
 
             (
@@ -3833,7 +4171,7 @@ class Sm90SwigluFp8Fc12Kernel:
             # None).  Passing Python None explicitly to @cute.jit methods
             # triggers a CuteDSL codegen issue; const_expr dispatch avoids any
             # None-as-JIT-argument path.
-            if cutlass.const_expr(token_comm_args is not None):
+            if cutlass.const_expr(token_comm_args is not None and not getattr(self, "local_epilogue", False)):
                 self.epilogue.run(
                     **_run_kwargs, token_comm_args=token_comm_args
                 )
@@ -3842,6 +4180,12 @@ class Sm90SwigluFp8Fc12Kernel:
 
             if cutlass.const_expr(self.enable_token_comm):
                 cute.arch.fence_acq_rel_sys()
+                self.token_comm_hook_epilogue_tail(
+                    token_comm_args,
+                    warp_idx=warp_idx,
+                    lane_idx=cute.arch.lane_idx(),
+                    tidx=tidx,
+                )
 
         # ════════════════════════════════════════════════════════════════════
         # Empty-warp FC1 store server (offload experiment).

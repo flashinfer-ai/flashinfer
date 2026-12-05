@@ -16,6 +16,8 @@ from datetime import timedelta
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
+
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
 # collective; a cold cache is not a hang.

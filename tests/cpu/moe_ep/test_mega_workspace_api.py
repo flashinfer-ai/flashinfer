@@ -183,7 +183,7 @@ def test_live_tactics_change_pool_key_for_all_cached_backends(monkeypatch, confi
     monkeypatch.setattr(
         "flashinfer.jit.cake_megamoe_topk_reduce.supports_device", lambda: False
     )
-    options = {"knobs": "cache"} if config_name.startswith("Sm107") else {}
+    options = {"knobs": "cache"} if config_name.startswith(("Sm100", "Sm107")) else {}
     if config_name == "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig":
         options["kernel_name"] = "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
     backend = create_mega_kernel(
@@ -231,6 +231,20 @@ def test_live_tactics_change_pool_key_for_all_cached_backends(monkeypatch, confi
     backend._workspace_knobs(dataclasses.replace(fleet, tuning_live_tokens=8))
     assert cache.resolve_knobs.call_count == 3
     assert all(c.kwargs["max_tokens"] == 64 for c in cache.resolve_knobs.call_args_list)
+    if config_name.startswith("Sm100"):
+        defaults = create_mega_kernel(dataclasses.replace(backend._config, knobs=None))
+        defaults.bind_ep_bootstrap(backend._ep_bootstrap)
+        monkeypatch.setattr(
+            defaults._tuning_cache(),
+            "lookup_knobs",
+            mock.Mock(side_effect=AssertionError("cache read")),
+        )
+        assert defaults.live_token_buckets(fleet) == []
+        assert defaults._workspace_pool_key(
+            dataclasses.replace(fleet, tuning_live_tokens=8)
+        ) == defaults._workspace_pool_key(
+            dataclasses.replace(fleet, tuning_live_tokens=32)
+        )
 
 
 @pytest.mark.cpu_only
@@ -253,6 +267,7 @@ def test_live_profile_pool_shares_only_equal_tactics(monkeypatch, tmp_path):
         kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         finalize_mode=FinalizeMode.NONE,
         apply_routing_weights_before_fc2=False,
+        knobs="cache",
     )
     backend = create_mega_kernel(config)
     backend.bind_ep_bootstrap(

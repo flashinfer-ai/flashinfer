@@ -40,6 +40,7 @@ from .api import (
     CudnnFrostMxfp8Mxfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
+    SpecializedW4A16Config,
     CakeStepFunConfig,
     CakeWarpDecodeConfig,
     CudnnGroupedGemmBf16Config,
@@ -68,6 +69,7 @@ from .api import (
     CuteDslConfig,
     FireflyNvfp4Config,
     BatchInvariantBf16Config,
+    BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
     FrostLowLatencyConfig,
@@ -76,18 +78,22 @@ from .api import (
     MoEWeightPack,
     PrimsTsConfig,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
+    SpecializedFp8BlockSmallTConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
     TrtllmFp8PerTensorConfig,
     TrtllmMxInt4Config,
+    W4A16MxFp4LatentConfig,
 )
 from .runners import (
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    SpecializedW4A16Runner,
     CakeStepFunRunner,
     CakeWarpDecodeRunner,
     CudnnGroupedGemmBf16Runner,
@@ -117,14 +123,17 @@ from .runners import (
     FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTRunner,
     TrtllmBf16RoutedRunner,
     TrtllmFp4RoutedRunner,
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+    W4A16MxFp4LatentRunner,
 )
 from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner
@@ -133,11 +142,14 @@ from .backends.cudnn_frost.mxfp8_mxfp4.moe import CudnnFrostMxfp8Mxfp4MoeRunner
 from .backends.frost_low_latency.runner import FrostLowLatencyRunner
 from .batch_invariant.runner import BatchInvariantMoeRunner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
+from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
+    SpecializedW4A16Runner,
+    W4A16MxFp4LatentRunner,
     BatchInvariantMoeRunner,
     BatchInvariantFp8PerTensorRunner,
     FrostLowLatencyRunner,
@@ -174,9 +186,11 @@ _RunnerT = Union[
     FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTRunner,
     TrtllmFp4RoutedRunner,
     TrtllmBf16RoutedRunner,
     TrtllmFp8BlockRunner,
@@ -184,11 +198,14 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    BatchInvariantFp8BlockRunner,
     BatchInvariantFp4Runner,
 ]
 
 # Map backend-config class -> runner class
 _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
+    SpecializedW4A16Config: SpecializedW4A16Runner,
+    W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
     BatchInvariantBf16Config: BatchInvariantMoeRunner,
     FrostLowLatencyConfig: FrostLowLatencyRunner,
     CakeStepFunConfig: CakeStepFunRunner,
@@ -224,9 +241,11 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     FireflyNvfp4Config: FireflyNvfp4Runner,
     PrimsTsConfig: PrimsTsRunner,
     SM12xFp8Config: SM12xFp8Runner,
+    SpecializedFp8BlockConfig: SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Config: SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Config: SM12xNvfp4Bf16Runner,
     SM12xNvfp4Config: SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTConfig: SpecializedFp8BlockSmallTRunner,
     TrtllmFp4Config: TrtllmFp4RoutedRunner,
     TrtllmBf16Config: TrtllmBf16RoutedRunner,
     TrtllmFp8BlockConfig: TrtllmFp8BlockRunner,
@@ -235,6 +254,7 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
     BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
+    BatchInvariantFp8BlockConfig: BatchInvariantFp8BlockRunner,
     BatchInvariantFp4Config: BatchInvariantFp4Runner,
 }
 

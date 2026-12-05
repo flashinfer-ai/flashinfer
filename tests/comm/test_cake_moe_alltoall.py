@@ -183,6 +183,8 @@ def _compute_sf_size(
         ("dtype", "Tensor type"),
         ("packed_dtype", "packed fp4"),
         ("extent", "extent"),
+        ("misaligned", "16-byte aligned"),
+        ("partial_block", "multiple of 32"),
     ],
 )
 @pytest.mark.skipif(
@@ -191,7 +193,8 @@ def _compute_sf_size(
 )
 def test_moe_combine_rejects_invalid_output_scales(invalid_kind, error_match):
     num_tokens = 8
-    hidden_size = 64
+    # The quantizers take whole 32-element MXFP8 blocks.
+    hidden_size = 48 if invalid_kind == "partial_block" else 64
     payload = make_payload(num_tokens, hidden_size, torch.bfloat16)
     routes = torch.zeros((num_tokens, 1), dtype=torch.int32, device="cuda")
     received, workspaces, metainfo, combine_offsets = dispatch_from_single_rank(
@@ -223,6 +226,10 @@ def test_moe_combine_rejects_invalid_output_scales(invalid_kind, error_match):
     elif invalid_kind == "extent":
         output_scales = torch.empty(scale_extent + 1, dtype=torch.uint8, device="cuda")
     output = torch.empty((num_tokens, output_width), dtype=output_dtype, device="cuda")
+    if invalid_kind == "misaligned":
+        output = torch.empty(
+            num_tokens * output_width + 1, dtype=output_dtype, device="cuda"
+        )[1:].view(num_tokens, output_width)
     with pytest.raises(Exception, match=error_match):
         cake_kernels.combine(
             combine_payload,
@@ -1364,6 +1371,99 @@ def test_moe_combine_multi_rank_single_gpu(
     use_lora,
     enable_pdl,
 ):
+    check_moe_combine_multi_rank(
+        world_size,
+        num_tokens,
+        vector_dim,
+        top_k,
+        dtype,
+        payload_in_workspace,
+        quant_mode,
+        sf_layout,
+        use_lora,
+        enable_pdl,
+    )
+
+
+# (world_size, num_tokens, vector_dim, top_k): top_k 2 and 8 combine in BF16 and then
+# quantize the sum in a separate kernel; top_k 10, 16 and 22 fuse the combine and the
+# quantization in one kernel.
+MXFP8_ZERO_BLOCK_PARAMS = [
+    (4, 16, 4096, 2),
+    (8, 16, 7168, 8),
+    (8, 16, 4096, 10),
+    (8, 16, 4096, 16),
+    (8, 16, 4096, 22),
+]
+
+
+@pytest.mark.parametrize(
+    "sf_layout",
+    [SfLayout.layout_linear, SfLayout.layout_128x4, SfLayout.layout_8x4],
+)
+@pytest.mark.parametrize(
+    "world_size,num_tokens,vector_dim,top_k", MXFP8_ZERO_BLOCK_PARAMS
+)
+def test_moe_combine_mxfp8_zero_blocks(
+    world_size, num_tokens, vector_dim, top_k, sf_layout
+):
+    # A 32-element block of zeros has scale byte 0 and must code zeros, not NaN.
+    check_moe_combine_multi_rank(
+        world_size,
+        num_tokens,
+        vector_dim,
+        top_k,
+        torch.bfloat16,
+        True,
+        CombineQuantMode.MXFP8,
+        sf_layout,
+        False,
+        True,
+        zero_block_stride=3,
+    )
+
+
+@pytest.mark.parametrize(
+    "sf_layout",
+    [SfLayout.layout_linear, SfLayout.layout_128x4, SfLayout.layout_8x4],
+)
+@pytest.mark.parametrize(
+    "world_size,num_tokens,vector_dim,top_k", MXFP8_ZERO_BLOCK_PARAMS
+)
+def test_moe_combine_mxfp8_tiny_scales(
+    world_size, num_tokens, vector_dim, top_k, sf_layout
+):
+    # A 32-element block whose scale lies in (2^-127, 2^-126) has scale byte 1,
+    # not 0, and its codes do not saturate.
+    check_moe_combine_multi_rank(
+        world_size,
+        num_tokens,
+        vector_dim,
+        top_k,
+        torch.bfloat16,
+        True,
+        CombineQuantMode.MXFP8,
+        sf_layout,
+        False,
+        True,
+        tiny_block_stride=3,
+    )
+
+
+def check_moe_combine_multi_rank(
+    world_size,
+    num_tokens,
+    vector_dim,
+    top_k,
+    dtype,
+    payload_in_workspace,
+    quant_mode,
+    sf_layout,
+    use_lora,
+    enable_pdl,
+    zero_block_stride=0,
+    tiny_block_stride=0,
+):
     torch.cuda.set_device(0)
     compute_capability = get_compute_capability(torch.device("cuda"))
     compute_capability_number = compute_capability[0] * 10 + compute_capability[1]
@@ -1397,6 +1497,21 @@ def test_moe_combine_multi_rank_single_gpu(
 
     # Create a random input tensor
     reference_tensor = make_payload(total_tokens, vector_dim, dtype)
+    if zero_block_stride:
+        # Every zero_block_stride-th 32-column block of each token is zero, and so is
+        # the whole first token; the combined sums of these blocks are exactly zero.
+        reference_tensor.view(total_tokens, -1, 32)[:, ::zero_block_stride] = 0
+        reference_tensor[0] = 0
+    if tiny_block_stride:
+        # Every tiny_block_stride-th 32-column block of each token, from the second,
+        # holds values in [0, c] with c at its first column. The expert scales of a
+        # token's top_k routes sum to (0.5, 1.5] * top_k, so the combined block's
+        # amax / 448 lies in (1.1, 3.3] * 2^-127: a scale just above the subnormal
+        # 2^-127, the UE8M0 byte 1 or 2.
+        c = 448.0 * 2.0**-127 * 2.2 / top_k
+        tiny = reference_tensor.view(total_tokens, -1, 32)[:, 1::tiny_block_stride]
+        tiny.copy_(torch.rand(tiny.shape, device=tiny.device) * c)
+        tiny[..., 0] = c
     input_tensors = [
         token_selected_experts,
         reference_tensor,
@@ -1557,6 +1672,7 @@ def test_moe_combine_multi_rank_single_gpu(
                 reference_result[rank],
                 sf_swizzle_layout=sf_layout,
             )
+            assert not combine_results[rank].to(torch.float32).isnan().any()
             # Compare FP8 values via float32 cast (assert_close doesn't accept fp8 dtype).
             torch.testing.assert_close(
                 combine_results[rank].to(torch.float32),

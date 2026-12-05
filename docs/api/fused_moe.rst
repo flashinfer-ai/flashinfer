@@ -238,6 +238,7 @@ Utility Functions
     convert_to_block_layout
     reorder_rows_for_gated_act_gemm
     interleave_cute_dsl_moe_weights
+    prims_ts_fp4_block_scale_moe_routing_tile_n
     interleave_moe_weights_for_sm90_mixed_gemm
     interleave_moe_scales_for_sm90_mixed_gemm
     preprocess_moe_weights_for_sm90_mixed_gemm_humming
@@ -882,3 +883,14 @@ cuDNN Grouped-GEMM MoE
     CudnnGroupedGemmMxfp8Runner
     CudnnGroupedGemmNvfp4Config
     CudnnGroupedGemmNvfp4Runner
+
+
+SM90 W4A16 latent-MoE routed-expert block
+-----------------------------------------
+
+Served through the ``"specialized"`` backend (``backend="auto"`` routes to
+it on its dispatch allowlist; the composable ``"reference"`` torch path
+serves everything else, including under
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``).
+
+.. autofunction:: w4a16_mxfp4_latent_routed_moe

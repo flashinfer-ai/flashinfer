@@ -58,10 +58,8 @@ _CLUSTER_SHAPES = ((1, 1, 1), (2, 1, 1), (1, 2, 1), (2, 2, 1))
 PERF_KNOBS: Dict[str, Tuple[Any, ...]] = {
     "swap_ab": (False, True),
     "pingpong": (False, True),
-    # Wire-level top-k dedup on dispatch; bit-exact with the non-dedup path
-    # (the duplicate pool rows receive the same payload bytes either way).
-    # COLLECTIVE: changes the route-word wire format -- all EP ranks must
-    # agree (a mixed on/off pair mis-decodes the flag bits).
+    # Dispatch-side top-k dedup (alias of rank_dedup="dispatch"); bit-exact
+    # with the non-dedup path.  COLLECTIVE: all EP ranks must agree.
     "dedup_dispatch": (False, True),
     # How many of the 4 dispatch warps do token-comm work (the rest idle);
     # output-invariant partitioning (rank-local, no wire-format coupling).
@@ -152,17 +150,36 @@ def validate_dispatch_pull(
 
 
 def default_knobs(
-    num_tokens: int, *, fp8_scale_mode: str = "per_tensor"
+    num_tokens: int,
+    *,
+    fp8_scale_mode: str = "per_tensor",
+    world_size: int = 4,
+    num_experts: int = 384,
+    num_topk: int = 6,
+    hidden: Optional[int] = None,
+    intermediate: Optional[int] = None,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    ranks_per_node: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Default geometry knobs for a compile-time token count (buffer size).
 
     Wraps the kernel drop's token-bucket heuristic table
     (``heuristic_config.select_heuristic_config``), keyed on
-    ``fp8_scale_mode`` and the buffer capacity, so the ``knobs=None``
-    fallback matches the shim's established default launch configs.  The
+    ``fp8_scale_mode`` and the buffer capacity (eight- and sixteen-rank
+    DeepSeek-V4 layouts take the table's measured ``EP8_OVERRIDES`` /
+    ``EP16_OVERRIDES``), so the
+    ``knobs=None`` fallback matches the shim's established default launch
+    configs.  The
     table also carries the per-bucket ``token_back_mode``, ``group_hint``
     and ``tail_split_pairs``; perf knobs it does not cover (``flag_batch`` /
     ``epi_flag_batch``) are left unset -- the config defaults apply.
+
+    With ``hidden`` and ``intermediate`` (post-SwiGLU width) the provider's
+    workload policy selects the launch from the expert density and shape
+    (single-node only); its scheduling companions (``epi_flag_batch``,
+    ``active_dispatch_warps``, ``cluster_scale``, ``dispatch_pull_depth``)
+    come with the geometry.
 
     Returns a fresh dict each call.
     """
@@ -171,10 +188,19 @@ def default_knobs(
     )
 
     sel = select_heuristic_config(
-        fp8_scale_mode, max(int(num_tokens), 1), fc2_activation_scale_k=64
+        fp8_scale_mode,
+        max(int(num_tokens), 1),
+        world_size=world_size,
+        num_total_experts=num_experts,
+        num_topk=num_topk,
+        hidden=hidden,
+        intermediate=None if intermediate is None else 2 * int(intermediate),
+        generate_c=generate_c,
+        deterministic=deterministic,
+        ranks_per_node=ranks_per_node,
     )
     c = sel.config
-    return {
+    knobs = {
         "swap_ab": c.swap_ab,
         "pingpong": c.pingpong,
         "mma_tiler_mnk": tuple(c.mma_tiler_mnk),
@@ -184,6 +210,16 @@ def default_knobs(
         "group_hint": c.group_hint,
         "tail_split_pairs": c.tail_split_pairs,
     }
+    if c.adaptive_grouping:
+        knobs["adaptive_grouping"] = True
+    if sel.source == "workload_heuristic":
+        knobs.update(
+            epi_flag_batch=tuple(c.epi_flag_batch),
+            active_dispatch_warps=c.active_dispatch_warps,
+            cluster_scale=c.cluster_scale,
+            dispatch_pull_depth=c.dispatch_pull_depth,
+        )
+    return knobs
 
 
 @deprecated_aliases(apply_topk_in_fc1="apply_routing_weights_before_fc2")
@@ -196,9 +232,8 @@ def is_valid(
     """``True`` if ``knobs`` is a compilable SM90 FP8 MegaMoE combo.
 
     Mirrors the kernel ctor / config ``__post_init__`` rules; unspecified
-    knobs fall back to the kernel defaults, so a partial dict is fine.  The
-    swap-AB N72/N80 token tiles are blockwise-only: they are rejected when
-    ``fp8_scale_mode`` is given and is not ``"blockwise"``.
+    knobs fall back to the kernel defaults, so a partial dict is fine.
+    Swap-AB token tiles are any multiple of 8 in [8, 256].
     """
     swap_ab = bool(knobs.get("swap_ab", False))
     pingpong = bool(knobs.get("pingpong", False))
@@ -208,9 +243,7 @@ def is_valid(
     in_kernel = knobs.get("in_kernel_fc2_reduce", False)
 
     if swap_ab:
-        if m not in (128, 256) or n not in (8, 16, 32, 64, 72, 80, 128):
-            return False
-        if n in (72, 80) and (m != 256 or fp8_scale_mode not in (None, "blockwise")):
+        if m not in (128, 256) or n % 8 or not 8 <= n <= 256:
             return False
         if pingpong and m != 128:
             return False
@@ -219,6 +252,11 @@ def is_valid(
             return False
         if pingpong and n != 128:
             return False
+    # Blockwise quantizes the FC1 output with one scale per 128 channels,
+    # formed from one task tile's channels (tile N / 2 native, M / 2
+    # swap-AB): only N=256 / M=256 tiles, never ping-pong.
+    if fp8_scale_mode == "blockwise" and (pingpong or (m if swap_ab else n) != 256):
+        return False
     if k % 128 != 0 or (fp8_scale_mode == "blockwise" and k != 128):
         return False
     if ck != 1 or (cm, cn) not in ((1, 1), (2, 1), (1, 2), (2, 2)):
@@ -256,6 +294,13 @@ def is_valid(
             return False
         if in_kernel or not apply_routing_weights_before_fc2:
             return False
+    # Deterministic slots replace the atomic dispatch path that dedup /
+    # grouped token-back reserve on, and the in-kernel reduce adds topk in
+    # arrival order.
+    if knobs.get("deterministic", False) and (
+        in_kernel or grouped or knobs.get("dedup_dispatch", False)
+    ):
+        return False
     pull = dict(PULL_KNOB_DEFAULTS)
     pull.update((k, knobs[k]) for k in PULL_KNOB_DEFAULTS if k in knobs)
     token_back_mode = knobs.get("token_back_mode")
@@ -282,12 +327,14 @@ def iter_candidates(
     *,
     include_correctness: bool = False,
     base: Optional[Dict[str, Any]] = None,
+    fp8_scale_mode: str = "per_tensor",
 ) -> Iterator[Dict[str, Any]]:
     """Yield valid knob dicts (cross-product), each merged onto ``base``.
 
     ``include_correctness=False`` (default) sweeps only the perf knobs
     (output invariant); set ``True`` to also enumerate the correctness
-    knobs.  Illegal combos (per :func:`is_valid`) are skipped.
+    knobs.  Illegal combos (per :func:`is_valid` for ``fp8_scale_mode``)
+    are skipped.
     """
     space = dict(PERF_KNOBS)
     if include_correctness:
@@ -296,7 +343,7 @@ def iter_candidates(
     for values in itertools.product(*(space[n] for n in names)):
         knobs = dict(base or {})
         knobs.update(zip(names, values, strict=False))
-        if is_valid(knobs):
+        if is_valid(knobs, fp8_scale_mode=fp8_scale_mode):
             yield knobs
 
 
@@ -314,6 +361,9 @@ def with_knobs(config: Any, knobs: Optional[Dict[str, Any]]) -> Any:
     overrides = {k: v for k, v in knobs.items() if k in fields}
     if not overrides:
         return config
+    # The load-aware mode belongs to the hint it was selected with.
+    if "group_hint" in overrides and "adaptive_grouping" in fields:
+        overrides.setdefault("adaptive_grouping", False)
     return dataclasses.replace(config, **overrides)
 
 

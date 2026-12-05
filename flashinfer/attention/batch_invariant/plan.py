@@ -12,9 +12,19 @@ does not allow. Which of the two kinds a Q tile gets is the planner's choice (it
 count); every choice computes the same bits (R3).
 
 Positions are bottom-right causal: token ``i`` of request ``b`` (``0 <= i < q_len``) sits at
-``p = kv_len - q_len + i`` and sees keys ``[max(0, p - window_left), p]``. Under the non-causal class (``causal=False``) every
-token of the request sees its ``kv_len`` keys: the row block's visible range is ``[0, kv_len)`` whatever its tokens, and the
-unit and group construction is otherwise the same.
+``p = kv_len - q_len + i`` and sees keys ``[max(0, p - window_left), p]``. What a row sees is the planner's ``mask_mode``; the unit
+and group construction is the same under every mode, only a row block's tile and chunk range differs:
+
+* ``"non_causal"`` (the non-causal class): every token of the request sees its ``kv_len`` keys, so a row block's visible range is
+  ``[0, kv_len)`` whatever its tokens (no window).
+* ``"key_ranges"`` (the ranged class; ``ranges``): token ``i`` also sees its own key range ``[a_i, b_i)``; a row block's tiles and
+  chunks are the hull of its tokens' visible keys, which may reach past the block's last position.
+* ``"key_set"`` (the explicit-key-set class): a row's keys are data inside ``[0, kv_len)``; a row block's range is the tiles
+  between the first and the last tile in which one of its rows has a visible key (``key_tiles``, a summary of the sets; the
+  request's whole key range without it).
+
+The tiles of a block's range that hold no visible key of a row are that row's null steps and the tiles outside it hold none --
+absent leaves either way, so a tighter range only saves null steps (R3).
 """
 
 from __future__ import annotations
@@ -24,14 +34,23 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from .spec import TILE_KEYS, chunk_len
+from .spec import (
+    MASK_CAUSAL,
+    MASK_KEY_RANGES,
+    MASK_KEY_SET,
+    MASK_NON_CAUSAL,
+    TILE_KEYS,
+    check_mask_mode,
+    chunk_len,
+)
 
 DESC_FIELDS = 16
 # descriptor fields (int32); F_QBASE = qo_indptr[req], the packed token index of the request's first token;
 # F_TILE_LO / F_TILE_HI are the unit's OWN tiles (the row block's visible range clipped to the unit's chunks): every role
 # of the kernel walks exactly that range and derives the chunk boundaries from the absolute tile index;
 # F_KVPTR0 / F_NPAGES = kv_indptr[req] and the request's page count (token offset and count under the ragged layout): the Swaps
-# load warp takes the request's page range from the descriptor (a plan runs with its own kv_indptr: engine.run_attention)
+# load warp takes the request's page range from the descriptor (a plan runs with its own kv_indptr: engine.run_attention); under
+# key ranges / key sets, which never take the Swaps body, the two fields hold F_VIS / F_KEY_LO (below)
 (
     F_REQ,
     F_QTOK0,
@@ -50,8 +69,46 @@ DESC_FIELDS = 16
     F_KVPTR0,
     F_NPAGES,
 ) = range(16)
+F_VIS = F_KVPTR0
+F_KEY_LO = F_NPAGES
+RANGE_ROW_TOKENS = (
+    DESC_FIELDS // 2
+)  # the (a, b) pairs per table row of a key_ranges row-visibility block
 # F_GROUP: the unit's split group (an index into Plan.groups) when the group's chunk fold runs IN-KERNEL (the unit that completes the
 # group folds it: blocks/correction.py), -1 otherwise (mode 0, or a group left to the fixup kernel)
+# F_VIS (every mask mode whose visible keys are data: ``keys_are_data``): the table row (``DESC_FIELDS`` int32) at which the
+# row-visibility block of the unit's request starts. ``engine.plan_attention`` appends the requests' blocks to the table behind the
+# unit rows and fills the field, so the kernels' descriptor argument carries both. The slot is field 14, which the other modes use
+# as F_KVPTR0: the Swaps body, the only reader of F_KVPTR0 / F_NPAGES, runs the causal and the non-causal mode alone, neither of which
+# has a row-visibility block, and the row body reads field 14 under a ``keys_are_data`` mode alone. The block's layout per mode:
+#   key_ranges  per query token of the request, in token order, the pair ``(a, b)``: the keys ``[a, b)`` of the request the row sees
+#               next to its causal keys (``a == b``: none), ``RANGE_ROW_TOKENS`` pairs per table row (``engine.pack_key_ranges``)
+#   key_set     per query token of the request, in token order, ``ceil(kv_len / 128) * 4`` int32: bit ``k % 32`` of word ``k // 32``
+#               is key ``k`` of the row, bits past ``kv_len`` zero (``engine.pack_key_sets``)
+# F_KEY_LO (the same modes, field 15, which the others use as F_NPAGES -- read by the Swaps body alone, which never runs them): the
+# first key any row of the unit's row block sees, a lower bound of every row's visible keys (0: none known). The row body zeroes the
+# V rows below it (``blocks.mma.zero_v_outside``), as it zeroes those before the window start under the causal mode, which it
+# computes from the position (``blocks.mma.first_key``). key_ranges: the smallest of the first row's window start and the block's
+# range starts; key_set: the smallest first visible key of the block's tokens (``build_plan``'s ``key_first``; ``kv_len`` for a block
+# without a visible key, so that all its V rows are zeroed and a paired partner keeps its own bound; 0 without the summary; under
+# a fixed launch written on the device by ``engine.plan_attention`` over ``build_array_plan``'s 0)
+MASK_SUFFIX = {
+    MASK_CAUSAL: "",
+    MASK_NON_CAUSAL: "_nc",
+    MASK_KEY_RANGES: "_br",
+    MASK_KEY_SET: "_mk",
+}  # the kernel objects' name suffix per mode (the causal mode's names have none)
+
+
+def keys_are_data(mask_mode: str) -> bool:
+    """The modes in which a row's visible keys are data of the row (not a function of its position or of its request's length):
+    the row body reads them from the request's row-visibility block (``F_VIS``), a split group's present chunks are decided by the
+    partials (``m != -inf``), a row without a visible key stores ``+0``, and the units take the row body. The causal and the
+    non-causal mode are the two others: no block, present chunks from the position or the request's length, and the Swaps body
+    for decode-sized units."""
+    return check_mask_mode(mask_mode) in (MASK_KEY_RANGES, MASK_KEY_SET)
+
+
 INKERNEL_MAX_ROWS = 32  # merge == "auto": groups of at most this many rows (every decode unit) and at most INKERNEL_MAX_CHUNKS chunks fold
 INKERNEL_MAX_CHUNKS = 2  # in-kernel (measured faster for small decode batches, within noise at B = 1); wider groups (prefill split
 FUSE2_MIN_ROWS = 8  # D = 256 two-chunk rule (build_plan): fused decode-sized units only from this many live rows (g x q_len) per unit
@@ -441,6 +498,38 @@ def budget_unit_kinds(
     return out
 
 
+def range_hulls(ranges, tok0: int, q_len: int, tpt: int, kv_len: int) -> tuple:
+    """Per row block of a request (``tpt`` tokens each, the request's tokens ``tok0 .. tok0 + q_len`` of the packed ``ranges``):
+    the smallest range start and the largest range end over the block's tokens that have a range, as two lists (``kv_len`` and
+    ``0`` for a block without one). ``ranges`` is a sequence of ``(a, b)`` pairs or an integer array of shape ``(total_q, 2)``
+    (reduced with numpy: the planner's cost per token is then a few nanoseconds)."""
+    n_blk = -(-q_len // tpt)
+    if hasattr(ranges, "shape"):
+        import numpy as np
+
+        seg = ranges[tok0 : tok0 + q_len]
+        has = seg[:, 0] < seg[:, 1]
+        if not bool(((seg[:, 0] >= 0) & (seg[:, 1] <= kv_len))[has].all()):
+            raise ValueError(f"a range outside the request's keys [0, {kv_len})")
+        a = np.full(n_blk * tpt, kv_len, dtype=np.int64)
+        e = np.zeros(n_blk * tpt, dtype=np.int64)
+        a[:q_len] = np.where(has, seg[:, 0], kv_len)
+        e[:q_len] = np.where(has, seg[:, 1], 0)
+        return a.reshape(n_blk, tpt).min(axis=1).tolist(), e.reshape(n_blk, tpt).max(
+            axis=1
+        ).tolist()
+    los, his = [kv_len] * n_blk, [0] * n_blk
+    for i, (a, e) in enumerate(ranges[tok0 : tok0 + q_len]):
+        if a < e:
+            if a < 0 or e > kv_len:
+                raise ValueError(
+                    f"range ({a}, {e}) outside the request's keys [0, {kv_len})"
+                )
+            los[i // tpt] = min(los[i // tpt], a)
+            his[i // tpt] = max(his[i // tpt], e)
+    return los, his
+
+
 def build_plan(
     qo_indptr: Sequence[int],
     kv_indptr: Sequence[int],
@@ -462,9 +551,17 @@ def build_plan(
     row_budget: int = -1,
     null_requests: bool = False,
     *,
-    causal: bool = True,
+    mask_mode: str = MASK_CAUSAL,
+    key_tiles: Optional[tuple] = None,
+    key_first: Optional[Sequence[int]] = None,
+    ranges: Optional[Sequence[Sequence[int]]] = None,
 ) -> Plan:
-    """``split_policy``: ``"auto"`` chooses the unit kinds. A Swaps-body batch (``small_swap``: every unit at most ``swap_max_rows``
+    """``ranges`` (the ranged class, ``mask_mode="key_ranges"``): per packed query token its key range ``(a, b)`` -- the keys ``[a, b)`` of its request, within
+    ``[0, kv_len]``, ``a == b`` for none (a sequence of pairs, or an integer array of shape ``(total_q, 2)``). A row block's tile
+    and chunk ranges are the hull of its tokens' visible keys (the causal keys and the range of every token), so they may reach
+    past the block's last position; tiles and chunks inside the hull without a visible key for a row are that row's null steps
+    and absent chunks.
+    ``split_policy``: ``"auto"`` chooses the unit kinds. A Swaps-body batch (``small_swap``: every unit at most ``swap_max_rows``
     live rows) takes the kinds and the launch grid of ``swaps_unit_kinds`` (a makespan model over the SM count: every unit fused on
     the grid of integral waves, or every multi-chunk unit split). Otherwise a multi-chunk tile of at most ``INKERNEL_MAX_ROWS`` rows
     (a decode unit) splits when the fused unit count would leave the machine underfilled (``< 2 x SM``), a wider tile (a prefill
@@ -482,10 +579,30 @@ def build_plan(
     ``unit_budget`` / ``row_budget``: the fixed capacity of a launch captured in a CUDA graph (``budget_unit_kinds``: at most
     ``unit_budget`` units and ``row_budget`` partial rows; the tiles beyond stay fused). ``null_requests``: a request with query tokens and no keys gets no unit (its output rows are
     the caller's) instead of being refused.
-    ``causal``: the mask mode (a class dimension): ``False`` gives every row block the request's whole key range ``[0, kv_len)``
-    (no window; a request with query tokens and no key has a row without a visible key and is refused)."""
+    ``mask_mode`` (keyword-only): what a row sees. ``"non_causal"`` gives every row block the request's whole key range
+    ``[0, kv_len)`` (no window; a request with query tokens and no key has a row without a visible key and is refused).
+    ``"key_set"`` (the explicit-key-set class) -- a row block spans its request's tiles ``[0, ceil(kv_len / T))``, or with
+    ``key_tiles = (first, last)`` (per query token of the batch, in packed order: the first and the last tile holding a visible
+    key of the token, ``first > last`` for a token without one) the tiles from the block's smallest ``first`` to its largest
+    ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). ``key_first`` (read
+    with ``key_tiles``, in the same order): per token its first visible key (``kv_len`` for a token without one), which gives the
+    block's units their ``F_KEY_LO`` (its smallest over the block's tokens, so ``kv_len`` for a block without a visible key; 0
+    without ``key_first``). ``window_left`` is not
+    read (the caller folds the window into the key sets); a request may have more query tokens than keys, and needs at least one
+    key."""
     assert merge in ("auto", "fixup", "inkernel"), merge
-    assert causal or window_left < 0, (
+    masked = check_mask_mode(mask_mode) == MASK_KEY_SET
+    non_causal = mask_mode == MASK_NON_CAUSAL
+    assert (ranges is not None) == (mask_mode == MASK_KEY_RANGES), (
+        "the key_ranges mode plans with the tokens' ranges, the other modes without"
+    )
+    assert key_first is None or key_tiles is not None, (
+        "key_first is read with key_tiles, the summary it belongs to"
+    )
+    assert not (small_swap and keys_are_data(mask_mode)), (
+        "the Swaps body runs the causal and the non-causal mode alone"
+    )
+    assert not non_causal or window_left < 0, (
         "window_left is not a parameter of the non-causal class"
     )
     assert Hq % Hkv == 0, (Hq, Hkv)
@@ -495,31 +612,54 @@ def build_plan(
     T, C = TILE_KEYS, chunk_len(D)
     B = len(qo_indptr) - 1
     kv_lens = kv_lengths(kv_indptr, kv_last_page_len, page)
+    data_keys = keys_are_data(mask_mode)
     tiles = []  # (b, h, tok0, ntok, chunk_lo, chunk_hi, tile_lo, tile_hi, kv_len, q_len)
+    # under the modes whose keys are data: per tile, its F_KEY_LO
+    key_los: List[int] = []
     for b in range(B):
         q_len = qo_indptr[b + 1] - qo_indptr[b]
         kv_len = kv_lens[b]
         if q_len == 0 or (null_requests and kv_len == 0):
             continue
-        if causal:
-            assert kv_len >= q_len, (
-                f"request {b}: kv_len {kv_len} < q_len {q_len} (bottom-right causal needs kv_len >= q_len)"
+        if masked:
+            assert kv_len >= 1, (
+                f"request {b}: {q_len} query tokens over no key (a key set needs a key range)"
             )
-        else:
+        elif non_causal:
             assert kv_len >= 1, (
                 f"request {b}: {q_len} query tokens over no key (a non-causal row needs a visible key)"
             )
+        else:
+            assert kv_len >= q_len, (
+                f"request {b}: kv_len {kv_len} < q_len {q_len} (bottom-right causal needs kv_len >= q_len)"
+            )
+        if ranges is not None:
+            hull_lo, hull_hi = range_hulls(ranges, qo_indptr[b], q_len, tpt, kv_len)
         for tok0 in range(0, q_len, tpt):
             ntok = min(tpt, q_len - tok0)
-            if causal:
+            if non_causal:
+                L_max, lo_min = kv_len, 0
+            else:
                 p_first = kv_len - q_len + tok0
                 p_last = p_first + ntok - 1
                 L_max = p_last + 1
                 lo_min = max(0, p_first - window_left) if window_left >= 0 else 0
-            else:
-                L_max, lo_min = kv_len, 0
+            if ranges is not None:
+                lo_min = min(lo_min, hull_lo[tok0 // tpt])
+                L_max = max(L_max, hull_hi[tok0 // tpt])
             chunk_lo, chunk_hi = lo_min // C, -(-L_max // C)
             tile_lo, tile_hi = lo_min // T, -(-L_max // T)
+            key_lo = lo_min if ranges is not None else 0
+            if masked:
+                tile_lo, tile_hi = 0, -(-kv_len // T)
+                if key_tiles is not None:
+                    a = qo_indptr[b] + tok0
+                    first = min(key_tiles[0][a : a + ntok])
+                    last = max(key_tiles[1][a : a + ntok])
+                    tile_lo, tile_hi = (first, last + 1) if last >= first else (0, 1)
+                    if key_first is not None:
+                        key_lo = min(key_first[a : a + ntok])
+                chunk_lo, chunk_hi = tile_lo // (C // T), -(-tile_hi // (C // T))
             for h in range(Hkv):
                 tiles.append(
                     (
@@ -535,6 +675,8 @@ def build_plan(
                         q_len,
                     )
                 )
+            if data_keys:
+                key_los += [key_lo] * Hkv
     if split_policy == "split":
         do_split_narrow = do_split_wide = True
     elif split_policy == "fused":
@@ -667,6 +809,17 @@ def build_plan(
                 ]
             )
         plan.ws_rows += n * rows
+    if data_keys:
+        # field 15 of these modes is the row block's first visible key (F_KEY_LO), not the page count; the rows are still in
+        # tile order: one per fused tile, one per chunk of a split tile
+        if len(plan.desc) != len(tiles):
+            key_los = [
+                k
+                for t, fused_unit, k in zip(tiles, kinds, key_los, strict=True)
+                for _ in range(1 if fused_unit else t[5] - t[4])
+            ]
+        for unit, key_lo in zip(plan.desc, key_los, strict=True):
+            unit[F_KEY_LO] = key_lo
     # longest units first, then the waves of ``grid`` units alternate direction (``snake_order``): the persistent CTAs walk units
     # u = bidx, bidx + grid, ..., so CTA j takes the j-th unit of every wave and the alternation pairs a wave's long units with the
     # next wave's short ones. A placement: the order of units reaches no value (every unit restarts its state)
@@ -740,16 +893,24 @@ class ArrayPlan:
             )
         )
 
-    def with_kv_lens(self, kv_lens: np.ndarray, kv_indptr: np.ndarray) -> "ArrayPlan":
+    def with_kv_lens(
+        self,
+        kv_lens: np.ndarray,
+        kv_indptr: np.ndarray,
+        vis_rows: Optional[np.ndarray] = None,
+    ) -> "ArrayPlan":
         """This plan for other KV lengths of the same shape: the same units, groups and order; the lengths and the requests'
-        page-table ranges rewritten."""
+        page-table ranges rewritten. ``vis_rows`` (the ``key_set`` mode): the table row of every request's row-visibility
+        block, which field 14 holds under that mode in the place of the page-table offset (``F_VIS``)."""
 
         def rewrite(table: np.ndarray) -> np.ndarray:
             table = table.copy()
             req = table[:, F_REQ]
             table[:, F_KVLEN] = kv_lens[req]
-            table[:, F_KVPTR0] = kv_indptr[req]
-            table[:, F_NPAGES] = kv_indptr[req + 1] - kv_indptr[req]
+            table[:, F_KVPTR0] = kv_indptr[req] if vis_rows is None else vis_rows[req]
+            table[:, F_NPAGES] = (
+                kv_indptr[req + 1] - kv_indptr[req] if vis_rows is None else 0
+            )  # F_KEY_LO under the key_set mode: build_array_plan's 0 (engine.plan_attention writes it on the device)
             return table
 
         desc = rewrite(self.desc_array)
@@ -853,7 +1014,8 @@ def build_array_plan(
     previous: Optional[ArrayPlan] = None,
     kv_indptr: Optional[np.ndarray] = None,
     *,
-    causal: bool,
+    mask_mode: str,
+    vis_rows: Optional[np.ndarray] = None,
 ) -> ArrayPlan:
     """``build_plan`` computed over arrays: request ``b`` has ``q_lens[b]`` query tokens over ``kv_lens[b]`` keys and its packed
     rows start at ``sum(q_lens[:b])``. The tables and the grid are those of ``build_plan`` with the same arguments, entry for
@@ -862,9 +1024,26 @@ def build_array_plan(
     ``previous``: the last plan of the caller; when this batch differs from that one in its KV lengths alone, with every
     Q tile on the same key tiles and chunks -- a decode loop between two tile boundaries --, the tables are that plan's with
     the lengths rewritten (``ArrayPlan.with_kv_lens``), the same tables as planning afresh. ``kv_indptr``: the page-table
-    offsets the descriptors carry (``F_KVPTR0`` / ``F_NPAGES``); one key per page when omitted. ``causal``: the mask mode,
-    as in ``build_plan`` (no default here: a caller that forgot it would plan the other class's key ranges)."""
+    offsets the descriptors carry (``F_KVPTR0`` / ``F_NPAGES``); one key per page when omitted. ``mask_mode`` (keyword-only): what a row
+    sees, as in ``build_plan`` (no default here: a caller that forgot it would plan another class's key ranges). The modes a
+    fixed launch runs: ``"causal"``, ``"non_causal"`` and ``"key_set"``. Under ``"key_set"`` a row block spans its request's
+    whole key range ``[0, kv_len)`` -- the non-causal geometry, with no summary of the key sets (a tile without a visible key
+    of a row is that row's null step) --, ``window_left`` is not read (the window is folded into the sets) and ``vis_rows``
+    gives, per request, the table row at which its row-visibility block starts: the value of every unit's ``F_VIS``."""
     assert merge in ("auto", "fixup", "inkernel"), merge
+    assert check_mask_mode(mask_mode) != MASK_KEY_RANGES, (
+        "the array planner does not plan the key_ranges mode (its row blocks' hulls are data)"
+    )
+    masked = mask_mode == MASK_KEY_SET
+    assert masked == (vis_rows is not None), (
+        "the key_set mode plans with the requests' row-visibility rows, the other modes without"
+    )
+    assert not (small_swap and masked), (
+        "the Swaps body runs the causal and the non-causal mode alone"
+    )
+    causal = mask_mode == MASK_CAUSAL
+    if masked:
+        window_left = -1  # not a parameter of the geometry: the sets hold the window
     assert causal or window_left < 0, (
         "window_left is not a parameter of the non-causal class"
     )
@@ -892,7 +1071,7 @@ def build_array_plan(
     else:
         short = live[kv_lens[live] < 1]
         assert not short.size, (
-            f"request {int(short[0]) if short.size else 0}: query tokens over no key (a non-causal row needs a visible key)"
+            f"request {int(short[0]) if short.size else 0}: query tokens over no key (a row needs a key of its request)"
         )
     # the Q tiles in the planner's order: request, first token, KV head
     tiles_r = -(-q_lens[live] // tpt)
@@ -913,14 +1092,14 @@ def build_array_plan(
     shape = (
         (Hq, Hkv, D, window_left, split_policy, sm_count, q_rows, merge)
         + (small_swap, swap_max_rows, grid, grid_search, unit_budget, row_budget)
-        + (null_requests, bool(causal)),
+        + (null_requests, mask_mode),
         q_lens.copy(),  # the caller may reuse its array for the next batch
         live,
         lo_min // T,
         -(-l_max // T),
     )
     if previous is not None and previous.same_shape(shape):
-        return previous.with_kv_lens(kv_lens, kv_indptr)
+        return previous.with_kv_lens(kv_lens, kv_indptr, vis_rows)
     n_tiles = req.size * Hkv
 
     def tiles(a: np.ndarray) -> np.ndarray:
@@ -1058,8 +1237,14 @@ def build_array_plan(
     desc[:, F_TILE_HI] = tile_hi
     desc[:, F_QBASE] = qbase_t[tile]
     desc[:, F_GROUP] = np.where(split_u, grp_t[tile], -1)
-    desc[:, F_KVPTR0] = kv_indptr[b_t[tile]]
-    desc[:, F_NPAGES] = kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]]
+    # field 14: the request's page-table offset, or under the key_set mode the row of its row-visibility block (F_VIS); field 15:
+    # the request's page count, or under the key_set mode the first visible key of the row block (F_KEY_LO), 0 here: this
+    # planner reads no summary of the sets (a fixed launch packs them on the device and reads nothing back; engine.plan_attention
+    # computes the field there from the packed bytes and writes it over this 0 after the table's copy)
+    desc[:, F_KVPTR0] = (kv_indptr if vis_rows is None else vis_rows)[b_t[tile]]
+    desc[:, F_NPAGES] = (
+        kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]] if vis_rows is None else 0
+    )
     # longest first (stable), then the waves of the launch grid in alternating direction: build_plan's order
     if num_units:
         order = np.argsort(tile_lo - tile_hi, kind="stable")

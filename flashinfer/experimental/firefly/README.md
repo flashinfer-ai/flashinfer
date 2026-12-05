@@ -1,4 +1,4 @@
-# Firefly: NVFP4 routed MoE for SM100 / SM103 (experimental)
+# Firefly: NVFP4 routed MoE for SM100 / SM103 / SM107 (experimental)
 
 This backend is experimental and may change or be removed without
 compatibility guarantees. Listing `FireflyNvfp4Config()` among the
@@ -11,10 +11,19 @@ prepared, the layer times each one (CUDA graph replays) and keeps the fastest
 per input shape, which can be Firefly; the autotuner has a single tactic to
 choose for it. Tracking issue: flashinfer-ai/flashinfer#9994.
 
-Firefly runs the routed experts of a MoE layer on datacenter Blackwell
-(tested on B200/SM100 and GB300/SM103) from per-token or per-tensor NVFP4
+Firefly runs the routed experts of a MoE layer on datacenter Blackwell and
+Rubin (tested on B200/SM100, GB300/SM103 and VR NVL72/SM107) from per-token or per-tensor NVFP4
 activations and NVFP4 weights, with CuTe DSL kernels that choose their schedule from the
-batch size (from 1 token to `tune_max_num_tokens`).
+batch size (from 1 token to `tune_max_num_tokens`). On SM107 the schedule has its own
+rules: two 128-row weight blocks per tile in the short batches' GEMMs except by die (at up to 32 tokens
+per tile from H = 2048 the gate/up with K tiles of 256 and the down with its stages in the
+327 KB of shared memory a CTA can use on SM107, as the down from M = 2 before its weight
+pairs), MMAs of K 128, the 1-CTA gate/up's weights without the 256 B L2 promotion,
+token-major down pairs over 512 weight rows per pair tile (the activation box read once
+for two N tiles through the MMA's A collector, in SM107's 576 TMEM columns:
+0.92-1.02x the time in short bursts, 0.96-1.01x at the power limit,
+`schedule_sm107.wide_down_pairs`) and other CTA-pair limits in the long batches', and
+fewer batches on the direct path (`moe.py`).
 
 ## Contract
 
@@ -42,6 +51,58 @@ The weight view is Firefly's own (gate/up rows interleaved per 8, block
 scales swizzled 128x4, one FP32 global scale per expert from its amax): build
 it with `FireflyNvfp4Config.prepare_weights` from the canonical BF16 experts
 and register it under `"firefly_nvfp4"`.
+
+On SM107 with two locality domains (the two dies, each with its own memory),
+`prepare_weights(localize=...)` stores each expert's first half of rows
+(gate/up: the gate and up rows of the first I / 2 outputs; down: the first
+H / 2 output columns) in die 0's memory and the second half in die 1's, as
+`[2, E, N / 2, ...]` tensors in one virtual address range
+(`weights.localize_weights`; N a multiple of 512, else that GEMM keeps the
+ordinary layout): `"split"` (or `True`) as their only copy, `"copy"` next to
+the ordinary weights. Where `schedule_sm107.die_schedule` holds, the grouped
+GEMMs read that layout and run each half's tiles on the SMs of the die that holds
+it (the die of each SM is probed once per device, `locality.sm_table`), with
+the same output bits: on short batches whose expected weight bytes reach
+200-300 MB the weight-major GEMMs, 0.76-0.90x the time of the ordinary weights
+on the larger test shapes; on long batches the token-major GEMMs and the CTA
+pairs (H >= 4096, else up to 256 routes per expert), 0.82-0.94x at M =
+2048-4096 and 0.95-0.98x at the power limit at M = 16384 on the larger shapes.
+The short batches' GEMMs by die take one 128-row weight block per tile, not
+the weight pairs of the ordinary weights (`schedule_sm107.weight_pair_gate_up`,
+`weight_pair_down`: 0.92-1.01x the time of the pairs at M = 1-2048, geometric
+mean 0.98), and at H >= 4096 size their stages for the 327 KB
+of shared memory a CTA can use on SM107 (`schedule_sm107.die_cta_smem`; with
+the fused finalize only the gate/up, from H 5120): up to 0.94x the time. So
+do the long batches' 1-CTA down GEMMs by die (`schedule_sm107.die_long_down_smem`;
+fused at bn 256), and at H >= 4096 after a 1-CTA gate/up the down runs 1-CTA
+rather than as CTA pairs (`die_long_down`): 0.95-0.985x at M = 1024-8192.
+With `"copy"` every other kernel reads the ordinary weights, so no batch size
+is slower; the cost is twice the weight memory. With `"split"` (one copy) the
+other kernels read the split layout, each tile from one die's memory, half the
+CTAs from the other die's: so the short batches always run by die
+(`die_schedule(split)`), the unit direct path keeps only about one wave of CTAs
+(`schedule_sm107.split_direct`, else the grouped path; the per-token direct
+path of 512 <= I <= 768 has no such limit: with split weights, H >= 3840 at
+I = 768, it stays direct through M = 4 whatever its CTA count), and experts
+under 4 MiB keep the ordinary layout (`split_layout`; theirs would be 2-19%
+slower at M = 4-32). On the test set's six shapes with experts of at least 4 MiB, `"split"`
+is 0.894-0.896x the time of the ordinary weights (geometric mean over M = 1-16384;
+per-token and per-tensor, both finalize settings), at most 1.021x. Elsewhere
+`localize` is ignored; the default is `False`.
+
+A requested layout is not guaranteed on SM107 either: where the SM-to-die
+probe fails (`locality.sm_table` returns None) the view keeps the ordinary
+layout, and a projection (gate/up or down) whose split tensors cannot be
+allocated in the dies' memory, or do not read back there
+(`locality.split_empty`), keeps its ordinary tensors. A 4-D `view["w1"]` /
+`view["w2"]` (`"split"`) or a `"w1d"` / `"w2d"` key (`"copy"`) shows what was
+placed. The split tensors are driver memory: once they are freed it stays
+mapped until the next weight preparation or localization on that device
+(which releases it before quantizing), or a call of
+`flashinfer.experimental.firefly.locality.release_deferred(device)` (no
+argument: every device) outside any CUDA graph capture on the device (the
+release synchronizes the device, which would break a capture on any of its
+streams, so it does not happen at garbage collection).
 
 ## Usage
 
@@ -92,7 +153,9 @@ before any capture, or it raises `RuntimeError`.
 
 | Module | Content |
 | --- | --- |
-| `moe.py` | `CuteMoE`: the per-batch-size schedule (`select_schedule`), plans, workspace and launch sequence |
+| `moe.py` | `CuteMoE`: plans, workspace and launch sequence |
+| `schedule.py` | the schedule rules (tuned on SM100): path and tiles per batch size (`select_schedule`), CTA pairs, L2 hints, tile claiming |
+| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits, the die schedule |
 | `router.py` | `SelectExperts`: reads the routing, counts and ranks the routes per expert |
 | `placement.py` | `ScanCounts` (long batches), L2 prefetch |
 | `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies |
@@ -101,7 +164,8 @@ before any capture, or it raises `RuntimeError`.
 | `quantize.py` | `RouteInput` (M <= 4) |
 | `reduce.py` | `ReduceRoutes`: the unfused finalize |
 | `activation.py` | the activations, accepting FlashInfer's `ActivationConfig` objects |
-| `weights.py` | weight quantization and the weight view |
+| `weights.py` | weight quantization and the weight view (`localize_weights`: SM107 split copies) |
+| `locality.py`, `probe.py` | SM107 locality domains: the split allocation, its placement check, the SM-to-die probe |
 | `HANDWRITTEN_PTX.md` | where the kernels use inline PTX and why |
 
 `gemm.py` sets `.maxnreg` on the grouped GEMM through CuTe DSL's private

@@ -34,8 +34,12 @@ def preprocess_mega_weights(
     *,
     intermediate_size: int,
     hidden_size: int,
+    fc1_weight_layout: str = "interleaved",
 ) -> TransformedMegaWeights:
     """bf16 canonical weights → kernel-ready SM90 BF16 mega layout.
+
+    ``fc1_weight_layout="canonical_tma"`` keeps FC1 in canonical gate || up
+    row order; the kernel's TMA gathers the 8-row interleave on load.
 
     Accepts canonical bf16 weights only: this backend never quantizes, so a
     :class:`PrequantizedMoEWeights` pack (or one carrying scale planes) is
@@ -94,8 +98,16 @@ def preprocess_mega_weights(
     # transpose keeps K stride-1 WITHOUT a .contiguous() re-pack (which would
     # silently break the K-major invariant the SM90 GEMM's TMA descriptors
     # depend on).
-    w13_interleaved = _interleave_gate_up_8(weights.w13, intermediate_size=fc1_out)
-    fc1_weight = w13_interleaved.transpose(1, 2)
+    if fc1_weight_layout == "canonical_tma":
+        fc1_weight = weights.w13.contiguous().transpose(1, 2)
+    elif fc1_weight_layout == "interleaved":
+        w13_interleaved = _interleave_gate_up_8(weights.w13, intermediate_size=fc1_out)
+        fc1_weight = w13_interleaved.transpose(1, 2)
+    else:
+        raise ValueError(
+            "fc1_weight_layout must be 'interleaved' or 'canonical_tma'; "
+            f"got {fc1_weight_layout!r}."
+        )
     # FC2: canonical (E, H, I) row-major -> K-major (E, I, H) with I stride-1.
     fc2_weight = weights.w2.contiguous().transpose(1, 2)
     return fc1_weight, fc2_weight

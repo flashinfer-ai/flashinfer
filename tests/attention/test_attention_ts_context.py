@@ -27,10 +27,11 @@ import warnings
 import pytest
 import torch
 
+# Version strings are unreliable (internal builds report 0.x), so detect the
+# task-scheduling API the PrimTS kernels need instead.
 pytest.importorskip(
-    "cutlass",
-    minversion="4.7.0a0",
-    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0a0",
+    "cutlass.experimental.task_scheduling",
+    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0",
 )
 
 from cutlass import BFloat16, Float16, Float32, Float8E4M3FN
@@ -50,6 +51,7 @@ from flashinfer.attention.prims_ts import (
 from flashinfer.attention.prims_ts.variants.context.kernel.kernel import (
     FmhaTs,
     build_fmha_task_manager,
+    validate_mxfp8_qk,
 )
 from flashinfer.attention.prims_ts.variants.context.kernel.config import FmhaConfig
 from flashinfer.quantization import mxfp8_quantize_bshd
@@ -931,6 +933,7 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
         "lse_mode",
         "use_attention_sinks",
         "sage",
+        "has_q_offset",
     )
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -963,6 +966,7 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
     )
     assert plan_parameters["head_dim_vo"].default is None
     assert plan_parameters["sage"].default is None
+    assert plan_parameters["has_q_offset"].default is True
     assert run_parameters["sage"].default is None
     assert run_parameters["qo_indptr"].default is None
     assert run_parameters["kv_indptr"].default is None
@@ -1989,6 +1993,429 @@ def test_attention_ts_context_sm107_defaults_follow_the_path():
     assert context_geometry.default_kv_ring_stages(device_index, 16, 16) == 0
     if sm107:
         assert context_geometry.default_uses_ldtm_stat(device_index, 16, 8) is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("head_dim", "head_dim_vo", "out_bits", "mask_type", "causal_single_kv_tile"),
+    (
+        pytest.param(192, 128, 16, "dense", False, id="mla-dense"),
+        pytest.param(192, 128, 16, "causal", False, id="mla-causal"),
+        pytest.param(128, 128, 16, "causal", False, id="d128"),
+        pytest.param(192, 192, 16, "causal", False, id="d192-symmetric"),
+        pytest.param(192, 128, 8, "causal", False, id="fp8-out"),
+        pytest.param(192, 128, 16, "variable_window", False, id="variable-window"),
+        pytest.param(192, 128, 16, "causal", True, id="single-kv-tile"),
+    ),
+)
+def test_attention_ts_context_sm107_fp8_mla_defaults(
+    head_dim: int,
+    head_dim_vo: int,
+    out_bits: int,
+    mask_type: str,
+    causal_single_kv_tile: bool,
+):
+    """The SM107 E4M3 MLA route admits only the plans that stage P in SMEM:
+    E4M3 Q/K/V at 192/128 with a 16-bit output, a dense or causal mask and more
+    than one causal K/V tile. It then takes K=64 UMMA for QK and PV, the early
+    S0/S1 token and 8 K/V stages when causal. Other plans and GPUs keep their
+    defaults."""
+    device_index = torch.cuda.current_device()
+    capability = torch.cuda.get_device_capability()
+    route = (
+        capability == (10, 7)
+        and (head_dim, head_dim_vo, out_bits) == (192, 128, 16)
+        and mask_type in ("dense", "causal")
+        and not causal_single_kv_tile
+    )
+
+    def mla(**overrides) -> bool:
+        kwargs = {
+            "qk_e4m3": True,
+            "v_e4m3": True,
+            "out_bits": out_bits,
+            "head_dim": head_dim,
+            "head_dim_vo": head_dim_vo,
+            "mask_type": mask_type,
+            "causal_single_kv_tile": causal_single_kv_tile,
+        }
+        kwargs.update(overrides)
+        return context_geometry.is_sm107_fp8_mla_context(device_index, **kwargs)
+
+    assert mla() is route
+    # BF16, MXFP8 or INT8 Q/K, or a 16-bit V.
+    assert mla(qk_e4m3=False) is False
+    assert mla(v_e4m3=False) is False
+    assert (
+        context_geometry.default_umma_fp8_k64(device_index, 8, fp8_mla=route) is route
+    )
+    assert context_geometry.default_fp8_psmem_early_token(
+        device_index, fp8_mla=route
+    ) is (route or capability == (10, 3))
+    dense_stages = 6 if capability == (10, 7) else 0
+    assert context_geometry.default_kv_ring_stages(
+        device_index, 8, 8, fp8_mla=route, causal=True
+    ) == (8 if route else dense_stages)
+    assert (
+        context_geometry.default_kv_ring_stages(
+            device_index, 8, 8, fp8_mla=route, causal=False
+        )
+        == dense_stages
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("d192_p_in_smem", (False, True))
+@pytest.mark.parametrize("p_in_smem", (False, True))
+def test_attention_ts_context_sm107_scalar_exp2_is_scoped_to_the_mla_profile(
+    d192_p_in_smem: bool, p_in_smem: bool
+):
+    """Only the E4M3 192/128 plans that stage P in SMEM drop the SM107 packed
+    f16x2 exp2. Other 8-bit-V plans keep it: BF16 Q/K with E4M3 V at 192/128, and
+    192/128 plans that keep P in TMEM."""
+    cfg = SimpleNamespace(
+        v_dtype=SimpleNamespace(width=8),
+        d192_p_in_smem=d192_p_in_smem,
+        p_in_smem=p_in_smem,
+    )
+    sm107 = torch.cuda.get_device_capability() == (10, 7)
+    assert context_geometry.default_exp2_packed_f16x2(
+        torch.cuda.current_device(), cfg
+    ) is (sm107 and not (d192_p_in_smem and p_in_smem))
+
+
+def test_attention_ts_context_mxfp8_qk_requires_d128():
+    """The MXFP8 scale atoms cover 128 channels, so a D192 MXFP8 plan is rejected
+    even where the D192 schedule stages P in SMEM."""
+    cfg = SimpleNamespace(
+        p_in_smem=True,
+        two_cta_umma=False,
+        use_paged_kv=False,
+        use_sage_attention=False,
+        logical_head_dim_qk=128,
+    )
+    validate_mxfp8_qk(cfg)
+    cfg.logical_head_dim_qk = 192
+    with pytest.raises(ValueError, match="MXFP8 Q/K requires"):
+        validate_mxfp8_qk(cfg)
+
+
+_REQUIRES_SM107 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="the E4M3 192/128 MLA context route is specific to SM107",
+)
+
+
+@pytest.mark.parametrize(
+    ("mask_type", "has_q_offset"),
+    (("dense", True), ("causal", True), ("causal", False)),
+    ids=("dense", "causal", "causal-zero-offset"),
+)
+@_REQUIRES_SM107
+def test_attention_ts_context_sm107_fp8_mla_default_route(
+    monkeypatch, mask_type: str, has_q_offset: bool
+):
+    """The public planner takes the SM107 E4M3 192/128 route with its default
+    policies. 2048 K/V rows are 16 tiles, which wrap the 6-stage dense and the
+    8-stage causal K/V rings."""
+    built = []
+    make_context_kernel = context_compile.make_context_kernel
+
+    def recording_make_context_kernel(**kwargs):
+        built.append(kwargs)
+        return make_context_kernel(**kwargs)
+
+    monkeypatch.setattr(
+        context_compile, "make_context_kernel", recording_make_context_kernel
+    )
+    context_compile.get_compiled_context.cache_clear()
+    case = _make_context_case(
+        q_lengths=(2048, 1100),
+        k_lengths=(2048, 1100),
+        num_qo_heads=4,
+        num_kv_heads=4,
+        qkv_dtype=_FP8,
+        packed_query=True,
+        mask_type=mask_type,
+        head_dim=192,
+        out_dtype=torch.bfloat16,
+        seed=20261203,
+    )
+    case = replace(case, v=case.v[..., :128].contiguous())
+    wrapper = BatchPrefillTSWrapper()
+    wrapper.plan(
+        device=case.q.device,
+        batch_size=2,
+        max_q_len=2048,
+        max_kv_len=2048,
+        num_qo_heads=4,
+        num_kv_heads=4,
+        head_dim=192,
+        head_dim_vo=128,
+        q_dtype=_FP8,
+        k_dtype=_FP8,
+        v_dtype=_FP8,
+        out_dtype=torch.bfloat16,
+        packed_query=True,
+        mask_type=mask_type,
+        softmax_scale=case.softmax_scale,
+        output_scale=case.output_scale,
+        has_q_offset=has_q_offset,
+    )
+    assert dict(wrapper.plan_state.policy)["scheduler"] == "static_persistent"
+    (kernel_kwargs,) = [kwargs for kwargs in built if "d192_p_in_smem" in kwargs]
+    for flag in (
+        "d192_p_in_smem",
+        "umma_fp8_k64",
+        "umma_fp8_k64_qk",
+        "ldtm_stat_scalar_chunks",
+        "p_smem_fp8_cadence",
+        "fp8_psmem_early_token",
+    ):
+        assert kernel_kwargs[flag] is True, flag
+    assert kernel_kwargs["kv_ring_stages"] == (8 if mask_type == "causal" else 6)
+    output = _run_wrapper(wrapper, case).float()
+    expected = _context_reference(case)
+    assert torch.isfinite(output).all()
+    # The FP8 budget of _assert_context_correct, whose shape check assumes
+    # head_dim_vo == head_dim.
+    torch.testing.assert_close(output, expected, atol=1.3e-1, rtol=5e-2)
+    rel_l2 = torch.linalg.vector_norm(output - expected) / torch.linalg.vector_norm(
+        expected
+    ).clamp_min(1e-6)
+    assert rel_l2 <= 1e-1
+
+
+@pytest.mark.parametrize(
+    "large_masked_scores", (False, True), ids=("random", "large-masked-scores")
+)
+@_REQUIRES_SM107
+def test_attention_ts_context_sm107_fp8_mla_bottom_right_causal(
+    large_masked_scores: bool,
+):
+    """The SM107 E4M3 192/128 route masks bottom-right causal requests with
+    Sq < Sk at offsets that are not K/V-tile multiples. Large positive scores of
+    masked future keys must not reach the LDTM.STAT row maximum."""
+    torch.manual_seed(1234)
+    # Offsets 343, 135 and 1025 rows; 2125 K/V rows wrap the 8-stage ring.
+    q_lens, k_lens = (257, 65, 1100), (600, 200, 2125)
+    heads = 4
+    q = torch.randn(sum(q_lens), heads, 192, device="cuda")
+    k = torch.randn(sum(k_lens), heads, 192, device="cuda")
+    v = torch.randn(sum(k_lens), heads, 128, device="cuda")
+    if large_masked_scores:
+        # The first request's earliest keys score strongly negative and its
+        # later keys strongly positive, so a masked maximum would underflow
+        # every probability of its first query rows.
+        q.zero_()
+        k.zero_()
+        q[..., 128:] = 16
+        k[..., 128:] = 16
+        k[: k_lens[0] - q_lens[0] + 1, :, 128:] = -16
+    operand_scale = 16
+    q = (q * operand_scale).to(_FP8)
+    k = (k * operand_scale).to(_FP8)
+    v = (v * operand_scale).to(_FP8)
+    softmax_scale = 1 / (math.sqrt(192) * operand_scale**2)
+    output_scale = 0.75 / operand_scale
+    expected = []
+    q_offset = k_offset = 0
+    for nq, nk in zip(q_lens, k_lens, strict=True):
+        qr = q[q_offset : q_offset + nq].float().transpose(0, 1)
+        kr = k[k_offset : k_offset + nk].float().transpose(0, 1)
+        vr = v[k_offset : k_offset + nk].float().transpose(0, 1)
+        scores = (qr @ kr.transpose(-1, -2)) * softmax_scale
+        future = torch.arange(nk, device="cuda")[None, :] > (
+            nk - nq + torch.arange(nq, device="cuda")[:, None]
+        )
+        scores.masked_fill_(future, -torch.inf)
+        expected.append((scores.softmax(-1) @ vr).transpose(0, 1) * output_scale)
+        q_offset += nq
+        k_offset += nk
+    expected = torch.cat(expected)
+    wrapper = BatchPrefillTSWrapper()
+    wrapper.plan(
+        device=q.device,
+        batch_size=len(q_lens),
+        max_q_len=max(q_lens),
+        max_kv_len=max(k_lens),
+        num_qo_heads=heads,
+        num_kv_heads=heads,
+        head_dim=192,
+        head_dim_vo=128,
+        q_dtype=_FP8,
+        k_dtype=_FP8,
+        v_dtype=_FP8,
+        out_dtype=torch.bfloat16,
+        packed_query=True,
+        mask_type="causal",
+        softmax_scale=softmax_scale,
+        output_scale=output_scale,
+    )
+    assert wrapper.plan_state.geometry.has_q_offset
+    assert dict(wrapper.plan_state.policy)["scheduler"] == "static_persistent"
+    qo = torch.tensor(_cumulative(q_lens), device="cuda", dtype=torch.int32)
+    ko = torch.tensor(_cumulative(k_lens), device="cuda", dtype=torch.int32)
+    actual = wrapper.run(q, k, v, qo, ko).float()
+    torch.testing.assert_close(actual, expected, atol=0.13, rtol=0.05)
+    relative_l2 = torch.linalg.vector_norm(
+        actual - expected
+    ) / torch.linalg.vector_norm(expected)
+    assert relative_l2.item() < 0.05
+
+
+def _plan_packed_causal(
+    case: _ContextCase, *, head_dim_vo: int, has_q_offset: bool
+) -> BatchPrefillTSWrapper:
+    wrapper = BatchPrefillTSWrapper()
+    wrapper.plan(
+        device=case.q.device,
+        batch_size=len(case.q_lengths),
+        max_q_len=max(case.q_lengths),
+        max_kv_len=max(case.k_lengths),
+        num_qo_heads=int(case.q.shape[-2]),
+        num_kv_heads=int(case.k.shape[-2]),
+        head_dim=int(case.q.shape[-1]),
+        head_dim_vo=head_dim_vo,
+        q_dtype=case.q.dtype,
+        k_dtype=case.k.dtype,
+        v_dtype=case.v.dtype,
+        out_dtype=case.out_dtype,
+        packed_query=True,
+        mask_type="causal",
+        softmax_scale=case.softmax_scale,
+        output_scale=case.output_scale,
+        has_q_offset=has_q_offset,
+    )
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "qkv_dtype"),
+    ((128, torch.bfloat16), (192, _FP8)),
+    ids=("d128", "d192"),
+)
+@_REQUIRES_CONTEXT_STATS_GPU
+def test_attention_ts_context_packed_causal_without_q_offset(head_dim, qkv_dtype):
+    """has_q_offset=False runs packed Sq == Sk requests on the zero-offset schedule."""
+    head_dim_vo = 128
+    case = _make_context_case(
+        # The 65-row request has one K/V tile, the shortest packed causal domain.
+        q_lengths=(384, 129, 256, 65),
+        k_lengths=(384, 129, 256, 65),
+        num_qo_heads=4,
+        num_kv_heads=4,
+        qkv_dtype=qkv_dtype,
+        packed_query=True,
+        mask_type="causal",
+        head_dim=head_dim,
+        out_dtype=torch.bfloat16,
+        seed=20261202,
+    )
+    case = replace(case, v=case.v[..., :head_dim_vo].contiguous())
+    outputs = {}
+    for has_q_offset in (True, False):
+        wrapper = _plan_packed_causal(
+            case, head_dim_vo=head_dim_vo, has_q_offset=has_q_offset
+        )
+        assert wrapper.plan_state.geometry.has_q_offset is has_q_offset
+        outputs[has_q_offset] = _run_wrapper(wrapper, case).float()
+    expected = _context_reference(case)
+    atol, rtol = (1.3e-1, 5e-2) if qkv_dtype == _FP8 else (2e-2, 2e-2)
+    torch.testing.assert_close(outputs[False], expected, atol=atol, rtol=rtol)
+    # The two schedules differ only in a fully masked tile and in where the
+    # diagonal mask is applied, neither of which changes any probability.
+    torch.testing.assert_close(outputs[False], outputs[True], atol=2e-3, rtol=1e-2)
+
+
+@_REQUIRES_CONTEXT_STATS_GPU
+def test_attention_ts_context_packed_without_q_offset_rejects_offset_requests():
+    case = _make_context_case(
+        q_lengths=(128, 64),
+        k_lengths=(128, 96),
+        num_qo_heads=2,
+        num_kv_heads=2,
+        qkv_dtype=torch.bfloat16,
+        packed_query=True,
+        mask_type="causal",
+        head_dim=_HEAD_DIM,
+        out_dtype=torch.bfloat16,
+        seed=7,
+    )
+    wrapper = _plan_packed_causal(case, head_dim_vo=_HEAD_DIM, has_q_offset=False)
+    with pytest.raises(ValueError, match="has_q_offset=False requires Sq == Sk"):
+        _run_wrapper(wrapper, case)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_attention_ts_context_fixed_causal_without_q_offset_requires_equal_lengths():
+    with pytest.raises(ValueError, match="max_q_len == max_kv_len"):
+        BatchPrefillTSWrapper().plan(
+            device="cuda",
+            batch_size=1,
+            max_q_len=64,
+            max_kv_len=128,
+            num_qo_heads=2,
+            num_kv_heads=2,
+            head_dim=_HEAD_DIM,
+            q_dtype=torch.bfloat16,
+            k_dtype=torch.bfloat16,
+            mask_type="causal",
+            has_q_offset=False,
+        )
+
+
+@pytest.mark.parametrize("is_causal", (False, True), ids=("dense", "causal"))
+def test_attention_ts_context_d192_fp8_smem_p_schedule_builds(is_causal: bool):
+    """The paired 192/128 E4M3 schedule with P in SMEM keeps its 128-wide K/V
+    slices and O tile, and its task graph builds deadlock- and race-free. The
+    3-stage K/V ring (one K/K/V cadence) fits the capacity the checker assumes;
+    deeper SM107 rings only add buffering."""
+    kernel = FmhaTs(
+        in_qk_dtype=Float8E4M3FN,
+        in_pv_dtype=Float8E4M3FN,
+        qk_acc_dtype=Float32,
+        pv_acc_dtype=Float32,
+        d=192,
+        d_v=128,
+        is_persistent=True,
+        is_causal=is_causal,
+        is_clc_dynamic=False,
+        uses_ldtm_stat=True,
+        fp8_psmem_early_token=True,
+        d192_p_in_smem=True,
+        kv_ring_stages=3,
+        umma_fp8_k64=True,
+    )
+    cfg = kernel.cfg
+    cfg.umma_fp8_k64_qk = True
+    cfg.ldtm_stat_scalar_chunks = True
+    cfg.p_smem_fp8_cadence = True
+    assert cfg.p_in_smem
+    assert not cfg.uses_d128_fp8_softmax_cadence
+    assert cfg.stage_kv_by_head_dim and cfg.num_head_dim_stages_k == 2
+    assert cfg.head_dim_per_stage_o == 128 and not cfg.stage_o_by_head_dim
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        task_manager, *_ = build_fmha_task_manager(
+            cfg,
+            tile_sched_params=None,
+            tma_q_desc=None,
+            tma_k_desc=None,
+            tma_v_desc=None,
+            tma_o_desc=None,
+            cum_seqlen_q=None,
+            cum_seqlen_k=None,
+            num_kv_tiles=2,
+            q_offset=0,
+            g_block_tables=None,
+            g_seq_lens_kv=None,
+            max_seq_len_kv=256,
+            is_persistent=True,
+            is_clc_dynamic=False,
+            exhaustive_deadlock_race_check=True,
+        )
+    assert task_manager is not None
 
 
 @pytest.mark.parametrize("uses_ldtm_stat", (False, True))

@@ -64,8 +64,13 @@ def isolated_deep_gemm_cache():
 # parent and child conftests. Keep the shared fixtures below in this file.
 
 
+@pytest.fixture(scope="session")
+def require_ep_cuda13():
+    """Declare CUDA 13 EP runtime eligibility, enforced during collection."""
+
+
 @pytest.fixture
-def require_split_backend(request):
+def require_split_backend(request, require_ep_cuda13):
     """Gate split regressions before their first collective.
 
     The graph tests parametrize ``backend``; unparametrized guard and memo

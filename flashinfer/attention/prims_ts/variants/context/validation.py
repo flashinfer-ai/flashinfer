@@ -816,6 +816,12 @@ def validate_runtime_inputs(
                         f"request; got batch {batch_idx}: Sq={q_length}, "
                         f"Sk={k_length}"
                     )
+                if not geometry.has_q_offset and q_length != k_length:
+                    raise ValueError(
+                        "has_q_offset=False requires Sq == Sk for every causal "
+                        f"request; got batch {batch_idx}: Sq={q_length}, "
+                        f"Sk={k_length}"
+                    )
         validate_compact(q, "q", "[total_q, Hq, D]")
         validate_compact(k, "k", "[total_k, Hkv, D]")
         validate_value_layout(v)

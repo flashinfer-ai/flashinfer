@@ -1687,7 +1687,7 @@ def test_prims_ts_ops_forward_routing_mode_to_tuning():
             and node.func.attr == "_make_tuning_config"
         )
 
-    assert len(calls) == 5
+    assert len(calls) == 4  # bf16 1, fp4 1 (_fp4_moe_setup), fp8 2
     assert all(
         any(keyword.arg == "routing_input_mode" for keyword in call.keywords)
         for call in calls

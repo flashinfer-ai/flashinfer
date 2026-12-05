@@ -191,7 +191,7 @@ class PytestTargetSelectorTests(unittest.TestCase):
         chosen = result.targets[0]
         for value in (chosen.reason, chosen.gpu_requirement, chosen.ci_evidence):
             self.assertEqual(
-                "flashinfer-bot &lt;!-- ci-bot-notification:copied --&gt; [redacted]",
+                "FlashInfer-bot &lt;!-- ci-bot-notification:copied --&gt; [redacted]",
                 value,
             )
         self.assertIn(

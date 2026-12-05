@@ -97,7 +97,10 @@ def mm_mxfp8_mxfp4(
     ``k`` is a multiple of 32 and ``n`` of 8 on every part; on SM100 / SM103 ``k``
     is a multiple of 128 (the instruction reads the e2m1 weight through the TMA's
     unpacking format in 128-element runs of the row; a smaller ``k`` raises, it is
-    not padded). Where ``k`` is not a multiple of the class's step (128 on SM107) the
+    not padded), and ``b`` starts at a 32-byte-aligned address (the unpacking
+    format's alignment; 16 bytes on SM107). A fresh tensor does; a view at an
+    offset into a larger buffer may not, and raises. Where ``k`` is not a
+    multiple of the class's step (128 on SM107) the
     last step is partial and its scales are read from the scale buffers' padding:
     the buffers must come from the quantizers (which write zeros there) or carry
     finite padding; a NaN or Inf in those bytes poisons the row. Supported on

@@ -123,6 +123,13 @@ Common architecture checks for specific kernel paths:
 These checks do not replace an API's backend-support checks or its dtype and
 shape requirements.
 
+The H100 CI lane requires external FlashAttention-3. Its x86-64 CUDA 12.9 image
+builds the Hopper package from upstream commit `203b9b3` (FA3 PR #1851), which
+provides the public `return_attn_probs`/LSE API used by parallel attention.
+The v2.8.3 release tags lack that API. Image validation checks both entrypoints;
+GPU parallel-attention tests validate their output and LSE behavior. Missing FA3
+remains a test failure on supported hardware, including with older images.
+
 For example, guard a Hopper-specific test with:
 
 ```python

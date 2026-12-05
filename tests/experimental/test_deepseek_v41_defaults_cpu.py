@@ -1093,6 +1093,9 @@ def native_task():
             assert self.initialized
             self.body_calls.append(kwargs)
 
+    class TaskCacheStageInfoMixin:
+        """Host stand-in for device/task.py's mixin, which adds no host state."""
+
     context_kwargs = extract(
         prims_ts / "device/task.py",
         "task_context_kwargs",
@@ -1101,6 +1104,7 @@ def native_task():
     )
     namespace = dict(
         Task=HostTask,
+        TaskCacheStageInfoMixin=TaskCacheStageInfoMixin,
         Int32=int,
         cutlass=SimpleNamespace(const_expr=bool),
         cute=SimpleNamespace(

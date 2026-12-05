@@ -126,6 +126,9 @@ class MegaMoEHopperBf16Config:
     # epi_flag_batch=(2, 4).
     flag_batch: int = 1
     epi_flag_batch: Tuple[int, int] = (2, 4)
+    # Fraction of the occupancy-limited cluster count launched (the workload
+    # policy's ``cluster_scale``).  Output-invariant.
+    cluster_scale: float = 1.0
     in_kernel_fc2_reduce: bool = False
     # Legacy alias: True maps to token_back_mode="reuse_dispatch_warps",
     # False to "epi_warps".
@@ -156,6 +159,23 @@ class MegaMoEHopperBf16Config:
     # 2-CTA token cluster: swap-AB cga (1, 2, 1) or non-swap cga (2, 1, 1).
     # Output-invariant; the heuristic table turns it on per bucket.
     tail_split_pairs: bool = False
+    # Bitwise-reproducible dispatch pool: slots are assigned by (token, topk)
+    # rank instead of arrival-order atomics, so the expert-major pool row
+    # order (and ``fc1_c`` under generate_c) is identical on every launch.
+    # The output is already reproducible without it unless the in-kernel
+    # topk reduce is on, which this rejects.
+    deterministic: bool = False
+    # Provider rank deduplication: "dispatch" sends each source token once
+    # per expert rank; "both" also returns one rank partial per token and
+    # rank (reuse_dispatch_warps token-back, separate top-k reduction,
+    # 128-aligned hidden).  rank_source_stripe_rows interleaves a rank's
+    # source rows under dispatch-only inference dedup.
+    rank_dedup: str = "off"
+    rank_return_dtype: str = "bf16"
+    rank_source_stripe_rows: int = 0
+    # FC1 weight storage: "interleaved" (offline 8-row gate/up interleave)
+    # or "canonical_tma" (online TMA gather of canonical gate || up rows).
+    fc1_weight_layout: str = "interleaved"
     # deepgemm compute graph: routing weights folded into the SwiGLU output
     # before the BF16 FC1-output store.  False leaves the staged FC2 terms
     # unweighted and applies scores in the standalone TopkReduce; Form B
@@ -178,6 +198,34 @@ class MegaMoEHopperBf16Config:
             )
         if self.num_topk <= 0:
             raise ValueError(f"num_topk must be positive, got {self.num_topk}.")
+        if self.rank_dedup not in ("off", "dispatch", "both"):
+            raise ValueError(
+                f"rank_dedup must be 'off', 'dispatch' or 'both'; got {self.rank_dedup!r}."
+            )
+        if self.rank_return_dtype not in ("bf16", "fp32"):
+            raise ValueError(
+                f"rank_return_dtype must be 'bf16' or 'fp32'; got {self.rank_return_dtype!r}."
+            )
+        if self.fc1_weight_layout not in ("interleaved", "canonical_tma"):
+            raise ValueError(
+                "fc1_weight_layout must be 'interleaved' or 'canonical_tma'; "
+                f"got {self.fc1_weight_layout!r}."
+            )
+        if self.rank_dedup != "off" and self.in_kernel_fc2_reduce:
+            raise ValueError("rank_dedup needs the separate top-k reduction.")
+        if self.rank_dedup == "both" and (
+            self.resolved_token_back_mode != "reuse_dispatch_warps" or self.hidden % 128
+        ):
+            raise ValueError(
+                "rank_dedup='both' needs token_back_mode='reuse_dispatch_warps' "
+                "and a 128-aligned hidden."
+            )
+        if self.rank_source_stripe_rows and (
+            self.rank_dedup != "dispatch" or self.deterministic or self.generate_c
+        ):
+            raise ValueError(
+                "rank_source_stripe_rows needs dispatch-only rank dedup inference."
+            )
         if self.num_total_experts % self.world_size != 0:
             raise ValueError(
                 "num_total_experts must be divisible by world_size "
@@ -213,6 +261,11 @@ class MegaMoEHopperBf16Config:
             # Kernel invariant: the Form B REDG path collapses topk before a
             # separate reducer could apply routing weights.
             raise ValueError("in_kernel_fc2_reduce requires apply_topk_in_fc1=True.")
+        if self.deterministic and self.in_kernel_fc2_reduce:
+            raise ValueError(
+                "deterministic requires the separate TopkReduce: the in-kernel "
+                "reduce adds the topk terms in arrival order."
+            )
         if not self.force_static_sched:
             raise ValueError(
                 "The Hopper BF16 kernel only implements "
@@ -533,6 +586,12 @@ class MegaMoEHopperBf16Frontend:
             c.apply_topk_in_fc1,
             self._gate_up_clamp,
             c.enable_iket,
+            c.deterministic,
+            c.rank_dedup,
+            c.rank_return_dtype,
+            c.rank_source_stripe_rows,
+            c.fc1_weight_layout,
+            c.cluster_scale,
         )
 
     def _ensure_mega_compiled(self, inputs: MegaMoEHopperBf16Inputs) -> _CompiledMega:
@@ -607,7 +666,12 @@ class MegaMoEHopperBf16Frontend:
             fold_producer_warps=c.fold_producer_warps,
             generate_c=c.generate_c,
             tail_split_pairs=c.tail_split_pairs,
+            deterministic=c.deterministic,
+            rank_dedup=c.rank_dedup,
+            rank_return_dtype=c.rank_return_dtype,
+            rank_source_stripe_rows=c.rank_source_stripe_rows,
         )
+        kernel.set_fc1_weight_layout(c.fc1_weight_layout)
 
         local_ws_bytes, shared_ws_bytes = kernel.get_workspace_sizes()
         local_workspace = torch.zeros(
@@ -640,7 +704,11 @@ class MegaMoEHopperBf16Frontend:
                 device="cuda",
             )
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
-        compile_kwargs["max_active_clusters"] = max_active_clusters
+        # cluster_scale launches a fraction of the occupancy-limited grid; the
+        # default group_hint keeps the full count (provider runner).
+        compile_kwargs["max_active_clusters"] = max(
+            1, int(max_active_clusters * self.config.cluster_scale)
+        )
         if c.enable_iket:
             compile_kwargs["options"] = "iket"
 
@@ -1024,6 +1092,11 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
     fc1_early_done_publish: bool = False,
     fold_producer_warps: bool = True,
     generate_c: bool = False,
+    deterministic: bool = False,
+    rank_dedup: str = "off",
+    rank_return_dtype: str = "bf16",
+    rank_source_stripe_rows: int = 0,
+    fc1_weight_layout: str = "interleaved",
     apply_topk_in_fc1: bool = True,
     load_balance_mode: Literal["static", "atomic_counter"] = "static",
     # None = the heuristic table's per-bucket value (manual geometry: the
@@ -1092,6 +1165,13 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             pingpong=pingpong,
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mnk=cluster_shape_mnk,
+            hidden=hidden,
+            intermediate=2 * intermediate,
+            world_size=world_size,
+            num_total_experts=num_total_experts,
+            num_topk=num_topk,
+            generate_c=generate_c,
+            deterministic=deterministic,
         )
         launch = selection.config
         swap_ab = launch.swap_ab
@@ -1111,7 +1191,16 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             resolve_knobs,
         )
 
-        geometry = default_knobs(num_max_tokens)
+        geometry = default_knobs(
+            num_max_tokens,
+            world_size=world_size,
+            num_experts=num_total_experts,
+            num_topk=num_topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            generate_c=generate_c,
+            deterministic=deterministic,
+        )
         if isinstance(knobs, dict):
             resolved = dict(knobs)
         else:
@@ -1131,6 +1220,10 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             "group_hint": geometry.pop("group_hint"),
             "tail_split_pairs": geometry.pop("tail_split_pairs"),
         }
+        # The workload policy's scheduling companions travel the same way.
+        for name in ("epi_flag_batch", "cluster_scale"):
+            if name in geometry:
+                table_defaults[name] = geometry.pop(name)
         cached_geometry = {k: resolved[k] for k in GEOMETRY_KNOBS if k in resolved}
         if any(geometry[k] != v for k, v in cached_geometry.items()):
             table_defaults = {}
@@ -1173,6 +1266,11 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
         fc1_early_done_publish=fc1_early_done_publish,
         fold_producer_warps=fold_producer_warps,
         generate_c=generate_c,
+        deterministic=deterministic,
+        rank_dedup=rank_dedup,
+        rank_return_dtype=rank_return_dtype,
+        rank_source_stripe_rows=rank_source_stripe_rows,
+        fc1_weight_layout=fc1_weight_layout,
         apply_topk_in_fc1=apply_topk_in_fc1,
         load_balance_mode=load_balance_mode,
         group_hint=group_hint,

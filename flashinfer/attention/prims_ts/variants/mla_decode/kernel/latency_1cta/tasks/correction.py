@@ -18,6 +18,7 @@ from cutlass.experimental.task_scheduling.resources import WorkQueue
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
 from cutlass.experimental.task_scheduling.task import Task
 from ...device.schedule import runtime_work_tile_skip_if, work_tile_schedule_loop
+from ......device.task import runtime_domain_end
 from .common import MlaDecodeTask
 
 
@@ -250,7 +251,7 @@ def create_keeps_mma_ab_correction_task(
             # Tail-only global inputs load before the first stats wait.
             tmem_corr.prefetch_tail_inputs()
             local_state = load_initial_local_stats(local_state)
-            with domain_loop(0, domain, 1):
+            with domain_loop(0, runtime_domain_end(domain), 1):
                 (
                     local_state,
                     tail_o_stage_idx_0,
@@ -490,7 +491,7 @@ def create_throughput_latency_correction_task(
                     tmem_softmax_local1, local1_state
                 )
 
-            with domain_loop(0, domain, 1):
+            with domain_loop(0, runtime_domain_end(domain), 1):
                 (
                     local0_state,
                     tail_o_stage_idx_0,

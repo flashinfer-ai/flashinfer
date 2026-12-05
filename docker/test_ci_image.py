@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.metadata
+import inspect
 import json
 import os
 import platform
@@ -207,11 +208,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     cuda_major = expected_cuda.split(".")[0]
     cudnn_package = f"nvidia-cudnn-cu{cuda_major}"
 
+    # Load PyTorch's libgomp before other libraries consume static TLS on ARM64.
+    torch = importlib.import_module("torch")
     cudnn = importlib.import_module("cudnn")
     importlib.import_module("cutlass")
-    torch = importlib.import_module("torch")
     importlib.import_module("tvm_ffi")
     importlib.import_module("cuda.bindings.runtime")
+    if expected_machine == "x86_64" and expected_cuda == "12.9":
+        fa3 = importlib.import_module("flash_attn_interface")
+        for name in ("flash_attn_func", "flash_attn_varlen_func"):
+            if (
+                "return_attn_probs"
+                not in inspect.signature(getattr(fa3, name)).parameters
+            ):
+                _fail(f"FA3 {name} lacks return_attn_probs required by ring attention")
 
     if torch.version.cuda != expected_cuda:
         _fail(f"PyTorch targets CUDA {torch.version.cuda}; expected {expected_cuda}")

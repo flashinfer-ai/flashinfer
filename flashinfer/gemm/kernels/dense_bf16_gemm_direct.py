@@ -20,7 +20,7 @@ import cutlass.cute as cute
 import torch as _torch
 from cutlass import const_expr
 from cutlass.cute import experimental as cute_ext
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fake_stream
 
 _VECTOR_WIDTH = 8
 _SUPPORTED_BLOCK_SIZES = (32, 64, 96, 128, 192, 256, 384)
@@ -322,17 +322,64 @@ def _from_dlpack(tensor: _torch.Tensor, *, dynamic_m: bool = False):
     return tensor
 
 
-def _make_compile_repr_tensors(dtype, rows_per_block: int, n: int, k: int):
-    return tuple(
-        _from_dlpack(
-            _torch.empty(shape, dtype=dtype, device="cuda"), dynamic_m=dynamic_m
+def _make_compile_repr_tensors(n: int, k: int):
+    """Fake BF16 ``A``, ``B`` and ``out`` with the runtime layouts (dynamic M).
+
+    They match what ``_from_dlpack`` builds from the runtime tensors (row-major,
+    32-byte aligned, M dynamic) without allocating device memory.
+    """
+
+    def fake(shape):
+        return make_fake_compact_tensor(
+            cutlass.BFloat16, shape, stride_order=(1, 0), assumed_align=32
         )
-        for shape, dynamic_m in (
-            ((rows_per_block, k), True),
-            ((n, k), False),
-            ((rows_per_block, n), True),
-        )
+
+    return (
+        fake((cute.sym_int(divisibility=1), k)),
+        fake((n, k)),
+        fake((cute.sym_int(divisibility=1), n)),
     )
+
+
+#: On-disk module of the compiled kernels (see ``flashinfer.jit.cute_dsl_core``).
+_DISK_MODULE = "bf16_gemm_direct"
+
+
+def _disk_kernel_name(
+    dtype, n: int, k: int, tactic: DirectTactic, use_pdl: bool
+) -> str:
+    """On-disk name covering every compile parameter; M is dynamic."""
+    return (
+        f"{str(dtype).removeprefix('torch.')}_n{n}_k{k}_bs{tactic.block_size}"
+        f"_opb{tactic.outputs_per_block}_rpb{tactic.rows_per_block}_pdl{int(use_pdl)}"
+    )
+
+
+def _make_compile_fn(dtype, n: int, k: int, tactic: DirectTactic, use_pdl: bool):
+    def compile_fn():
+        if dtype != _torch.bfloat16:
+            raise ValueError(f"direct GEMM supports BF16; got {dtype}")
+        return cute_ext.compile(
+            DirectDenseGemmKernel(
+                element_type=cutlass.BFloat16,
+                k_extent=k,
+                tactic=tactic,
+                use_pdl=use_pdl,
+            ),
+            *_make_compile_repr_tensors(n, k),
+            make_fake_stream(),
+            options=_COMPILE_OPTIONS,
+        )
+
+    return compile_fn
+
+
+def _cache_key_files() -> tuple[str, ...]:
+    # The precompile module sets the target of the kernels its workers build
+    # (they have no GPU), so it is part of what an artifact depends on.
+    from .. import gemm_bf16_cute_dsl_precompile
+
+    return (__file__, gemm_bf16_cute_dsl_precompile.__file__)
 
 
 @functools.cache
@@ -347,17 +394,16 @@ def _get_compiled_direct_kernel(
     if dtype != _torch.bfloat16:
         raise ValueError(f"direct GEMM supports BF16; got {dtype}")
 
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # The on-disk module directory and its metadata name the current device's arch.
     with _torch.cuda.device(device_index):
-        return cute_ext.compile(
-            DirectDenseGemmKernel(
-                element_type=cutlass.BFloat16,
-                k_extent=k,
-                tactic=tactic,
-                use_pdl=use_pdl,
-            ),
-            *_make_compile_repr_tensors(dtype, tactic.rows_per_block, n, k),
-            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
-            options=_COMPILE_OPTIONS,
+        return build_and_load_cute_dsl_kernel(
+            _DISK_MODULE,
+            _disk_kernel_name(dtype, n, k, tactic, use_pdl),
+            _make_compile_fn(dtype, n, k, tactic, use_pdl),
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
         )
 
 

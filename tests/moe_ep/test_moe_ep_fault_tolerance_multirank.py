@@ -26,6 +26,8 @@ from datetime import timedelta
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
+
 _PG_TIMEOUT = timedelta(minutes=60)
 
 # Deliberately short so a stalled rank is detected in seconds rather than the

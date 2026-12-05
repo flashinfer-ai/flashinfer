@@ -274,6 +274,7 @@ def pytest_generate_tests(metafunc):
 
 @pytest.mark.nvep
 @pytest.mark.gpu_4
+@pytest.mark.usefixtures("require_ep_cuda13")
 def test_identity_split_kernel_multirank_roundtrip(comm_backend):
     """SplitConfig + IdentityConfig roundtrips hidden_states on 4+ GPUs."""
     import torch

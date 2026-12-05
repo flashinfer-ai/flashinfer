@@ -131,14 +131,58 @@ def _check_tuning_result(monkeypatch, config_name, package, dtype):
     monkeypatch.setattr(shim, f"{dtype}_mega_moe", mock.Mock())
     workspace = mock.MagicMock()
     workspace._frontend.config.use_custom_finalize = False
+    retained = not dtype.startswith("hopper_")
+    if retained:
+        from flashinfer import autotune_v2
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.retained_automatic import (
+            tuning_context,
+            tuning_identity,
+        )
+        from flashinfer.moe_ep.core.tuning_state import AutoTuningState
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        config_type = {
+            "nvfp4": "MegaMoENvfp4Config",
+            "bf16": "MegaMoEBf16Config",
+            "bf16_mxfp8": "MegaMoEBf16Mxfp8Config",
+            "bf16_nvfp4": "MegaMoEBf16Nvfp4Config",
+        }[dtype]
+        workspace._frontend.config = getattr(shim, config_type)(
+            rank=0,
+            world_size=1,
+            num_tokens_per_rank=2,
+            num_topk=2,
+            num_total_experts=4,
+            hidden=128,
+            intermediate=128,
+        )
+        workspace._tuning_state = AutoTuningState()
+        backend._ep_comm_group = mock.sentinel.ep_group
+
+        def complete_selection(*args, **kwargs):
+            context = tuning_context()
+            workspace._tuning_state.record_selection(
+                winner, context.cache_identity, tuning_identity(context, workspace)
+            )
+            return winner
+
+        tune.side_effect = complete_selection
     output = torch.zeros(2, 128, dtype=torch.bfloat16)
     if hasattr(backend, "_prepared_thunk_state"):
         monkeypatch.setattr(
             backend, "_prepared_thunk_state", lambda *args: ((), lambda: None, output)
         )
 
-    backend.compute(workspace, (None, None), output=output)
-    assert backend.get_tuned_knobs() == winner
+    if retained:
+        with autotune_v2(persistent_cache=False):
+            backend.compute(workspace, (None, None), output=output)
+        assert backend.get_tuned_knobs(workspace) == winner
+        tune.assert_called_once()
+        assert tune.call_args.kwargs["force_tune"] is False
+        assert tune.call_args.kwargs["process_group"] is mock.sentinel.ep_group
+    else:
+        backend.compute(workspace, (None, None), output=output)
+        assert backend.get_tuned_knobs() == winner
 
 
 @pytest.mark.cpu_only

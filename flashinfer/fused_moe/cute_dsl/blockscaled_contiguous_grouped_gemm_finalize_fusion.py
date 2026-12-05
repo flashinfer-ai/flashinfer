@@ -223,6 +223,12 @@ def _get_compiled_finalize_kernel(
     enable_pdl: bool = True,
     use_a_per_token_scale: bool = False,
     use_fused_finalize: bool = True,
+    # Blackwell store-warp epilogue
+    num_c_stage: int = 1,
+    num_store_warps: int = 0,
+    swizzle_size: int = 1,
+    use_l2_hints: bool = False,
+    unit_token_scales: bool = False,
 ):
     """Get or compile the grouped GEMM with finalize fusion kernel.
 
@@ -260,10 +266,24 @@ def _get_compiled_finalize_kernel(
         enable_pdl,
         use_a_per_token_scale,
         use_fused_finalize,
+        num_c_stage,
+        num_store_warps,
+        swizzle_size,
+        use_l2_hints,
+        # Constant router scale 1.0 (default False builds the unchanged kernel).
+        bool(unit_token_scales),
     )
 
     if cache_key not in _finalize_kernel_cache:
         if is_rubin:
+            if (num_c_stage, num_store_warps, swizzle_size) != (1, 0, 1) or (
+                use_l2_hints
+            ):
+                raise NotImplementedError(
+                    "num_c_stage / num_store_warps / swizzle_size / use_l2_hints "
+                    "are only supported by the Blackwell finalize grouped GEMM "
+                    "kernel."
+                )
             if use_a_per_token_scale:
                 raise NotImplementedError(
                     "use_a_per_token_scale (per-token activation scale) is "
@@ -299,6 +319,11 @@ def _get_compiled_finalize_kernel(
                 enable_pdl=enable_pdl,
                 use_a_per_token_scale=use_a_per_token_scale,
                 use_fused_finalize=use_fused_finalize,
+                num_c_stage=num_c_stage,
+                num_store_warps=num_store_warps,
+                swizzle_size=swizzle_size,
+                use_l2_hints=use_l2_hints,
+                unit_token_scales=unit_token_scales,
             )
             wrapper_fn = gemm_bw.wrapper
 
@@ -376,6 +401,11 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     mma_inst_shape: Optional[Tuple[int, int, int]] = None,
     enable_pdl: bool = True,
     use_fused_finalize: bool = True,
+    num_c_stage: int = 1,
+    num_store_warps: int = 0,
+    swizzle_size: int = 1,
+    use_l2_hints: bool = False,
+    unit_token_scales: bool = False,
 ) -> torch.Tensor:
     """Blockscaled contiguous grouped GEMM for MoE GEMM2 workloads.
 
@@ -416,6 +446,10 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
              a caller-provided output with twice the shard's output width.
         use_fused_finalize: Use atomic fused finalize; otherwise write expanded
              rows for deterministic reduction. Default: True.
+        unit_token_scales: All router scales are 1 (pre-FC2 routing): the
+             kernel uses the constant 1.0 and never reads
+             ``token_final_scales`` (any float32 tensor of the right shape may
+             be passed). Blackwell only. Default: False.
 
     Returns:
         out: Output tensor with dtype out_dtype. The shape is ``(seq_len, n)``
@@ -499,6 +533,8 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     # Check compute capability
     major, minor = get_compute_capability(a.device)
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    if is_rubin and unit_token_scales:
+        raise NotImplementedError("unit_token_scales is Blackwell (SM100/SM103) only")
     if major != 10:
         raise ValueError(
             f"Blockscaled contiguous grouped GEMM with finalize fusion requires SM10x family. "
@@ -571,6 +607,13 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
             f"final_scale_dtype={token_final_scales.dtype}, "
             f"mma_tiler_mn={mma_tiler_mn}, mma_tiler={mma_tiler}, mma_inst_shape={mma_inst_shape}, "
             f"cluster_shape_mn={cluster_shape_mn}, shape=({permuted_m}, {n}, {k}, {num_experts})"
+        )
+    if use_l2_hints and not (
+        use_fused_finalize and out_dtype_cutlass == cutlass.BFloat16
+    ):
+        raise ValueError(
+            "use_l2_hints requires use_fused_finalize and a bfloat16 output, got "
+            f"use_fused_finalize={use_fused_finalize}, out_dtype={out_dtype}"
         )
 
     output_rows = seq_len if use_fused_finalize else seq_len * topk
@@ -727,6 +770,11 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         enable_pdl=enable_pdl,
         use_fused_finalize=use_fused_finalize,
         use_a_per_token_scale=use_a_per_token_scale,
+        num_c_stage=num_c_stage,
+        num_store_warps=num_store_warps,
+        swizzle_size=swizzle_size,
+        use_l2_hints=use_l2_hints,
+        unit_token_scales=unit_token_scales,
     )
 
     # Execute kernel with runtime parameters.

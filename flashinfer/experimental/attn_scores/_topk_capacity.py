@@ -14,6 +14,7 @@
 """Address-stable step inputs and pool ownership for MQA TopK."""
 
 from __future__ import annotations
+from bisect import bisect_left
 from dataclasses import dataclass
 import logging
 from threading import RLock
@@ -58,17 +59,24 @@ def _drain_deferred_metadata_modules():
 
 
 def _bind_metadata_module_lifetime(compiled):
-    """Retire private metadata libraries with their callable owner.
+    """Defer JIT module unloading to an eager boundary.
 
-    CuTe 4.7 can leave the JIT module in a reference cycle after its compiled
-    callable is gone. Letting cyclic GC unload that library during an unrelated
-    caller capture invalidates the capture. The finalizer owns only the module,
-    not the callable or plan, and queues it for a later eager boundary.
+    A finalizer may run during CUDA graph capture on another thread.
     """
     module = getattr(compiled, "jit_module", None)
     if module is not None:
         weakref.finalize(compiled, _retire_metadata_module, module)
     return compiled
+
+
+class _BoundPlanTensors(tuple):
+    """Keep CuTe launch descriptors for address-stable metadata tensors."""
+
+    def __init__(self, tensors):
+        self._pointers = [p for tensor in self for p in tensor.__c_pointers__()]
+
+    def __c_pointers__(self):
+        return self._pointers
 
 
 def _validate_step_shape(capacity, num_query_rows, next_n):
@@ -83,14 +91,8 @@ def _validate_step_shape(capacity, num_query_rows, next_n):
 
 @dataclass(frozen=True)
 class _TopKCapacity:
-    """Immutable host-side storage bounds for one TopK planning bucket.
-
-    Context lengths count original tokens; physical lengths are computed by
-    flooring each request separately at the selected compression ratio.
-    ``max_chunk_size`` bounds supplied Q storage across the entire step, while
-    ``max_batch_size`` bounds the number of requests. Fields are positive int32
-    values, with compression ratio 1/4; bools are rejected.
-    Scorer specialization and device resource checks occur when building the chain.
+    """Host-side bounds for one planning bucket. Context lengths count original
+    tokens. Floor physical lengths per request. The chunk bounds all supplied Q rows.
     """
 
     num_heads: int
@@ -115,27 +117,16 @@ class _TopKCapacity:
             raise ValueError("head_dim must be divisible by 32")
         if type(self.compression_ratio) is not int or self.compression_ratio not in (
             1,
+            2,
             4,
         ):
-            raise ValueError("compression_ratio must be 1 or 4")
+            raise ValueError("compression_ratio must be 1, 2 or 4")
 
 
 class _CapacityStepInputs:
-    """Own stable payload/prefix buffers and sanitized per-step row metadata.
-
-    ``stage_step`` and ``stage_payload`` check tensor metadata and aliases, then enqueue copies without
-    reading device values or synchronizing. It is capturable: the external
-    source addresses and supplied extents then belong to the caller's graph.
-    ``input_buffers`` exposes Q/weights/prefix storage for zero-copy staging;
-    callers still pass those views to plan/run
-    to publish their row/batch extents. The supplied Q extent is an upper bound,
-    not an equality constraint on the last query prefix; inactive rows remain -1
-    in the owning chain's output.
-
-    ``refresh`` validates prefixes and capacity before publishing sanitized
-    physical prefixes, row ends and owners. Metadata addresses remain stable.
-    Error bits 1, 2 and 4 identify invalid extents, prefixes and capacity.
-    Errors publish zero active rows and owner -1.
+    """Stage copies or bind caller inputs at stable addresses for graph replay.
+    The supplied Q extent bounds live rows. Refresh validates extents, prefixes
+    and capacity (bits 1, 2 and 4). Errors publish zero active rows and owner -1.
     """
 
     def __init__(
@@ -147,6 +138,7 @@ class _CapacityStepInputs:
         qkv_dtype,
         weights_dtype,
         refresh_type,
+        max_query_rows=None,
     ):
         from ._topk_runtime import _require_cute
 
@@ -195,6 +187,7 @@ class _CapacityStepInputs:
         )
         self.row_requests = torch.full_like(self.row_ends, -1)
         self.error = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self.repair_error = torch.zeros_like(self.error)
         tensors = (
             self.qo_indptr,
             self.kv_indptr,
@@ -205,6 +198,7 @@ class _CapacityStepInputs:
             self.row_ends,
             self.row_requests,
             self.error,
+            self.repair_error,
         )
         self._args = tuple(from_dlpack(tensor, assumed_align=4) for tensor in tensors)
         self._refresh_kernel = refresh_type(
@@ -213,23 +207,41 @@ class _CapacityStepInputs:
             capacity.max_batch_size,
             capacity.compression_ratio,
             num_keys,
+            max_query_rows=max_query_rows,
         )
+        self.score_windows = ()
+        self._stage_prefixes = None
         self._compiled = None
+        self._ranges_compiled = None
+        self._range_args = None
+        self._range_shape: tuple[int, int] | None = None
+        self._staging_bounds: tuple[tuple[int, int], ...] | None = None
+        self._using_ranges = False
         self._next_n = 0
         from ._topk_host_hints import _HostHintValidation
 
         self._host_hint_validation = _HostHintValidation(capacity, self.device)
 
+    def bind_score_windows(self, top_k, starts, ends, score_ends):
+        from cutlass.cute.runtime import from_dlpack
+
+        self._refresh_kernel.score_top_k = top_k
+        self.score_windows = (starts, ends, score_ends)
+        self._args += tuple(from_dlpack(t, assumed_align=4) for t in self.score_windows)
+
     def input_buffers(self) -> dict[str, torch.Tensor]:
-        return dict(
+        result = dict(
             q=self.q,
             weights=self.weights,
             qo_indptr=self.qo_indptr,
             kv_indptr=self.kv_indptr,
         )
 
-    def _payload_copies(self, q, weights):
-        """Validate layer payload layouts without enqueuing any copies."""
+        if self._range_args is not None:
+            result.update(starts=self._range_starts, ends=self._range_ends)
+        return result
+
+    def _validate_payload(self, q, weights):
         c = self.capacity
         if not all(isinstance(t, torch.Tensor) for t in (q, weights)):
             raise ValueError("step inputs must be tensors")
@@ -248,12 +260,17 @@ class _CapacityStepInputs:
             or (weights.dtype == torch.float32 and not weights.is_contiguous())
         ):
             raise ValueError("Q and weights must match the planned shapes and dtypes")
+
+    def _payload_copies(self, q, weights):
+        self._validate_payload(q, weights)
+        if q is self.q and weights is self.weights:
+            return ()
         return (
             (self.q[: q.shape[0]], q),
             (self.weights[: q.shape[0]], weights),
         )
 
-    def _prefix_copies(self, qo_indptr, kv_indptr):
+    def _prefix_copies(self, qo_indptr, kv_indptr, *, full_destination=False):
         """Validate step prefix layouts without reading their device values."""
         if not all(isinstance(t, torch.Tensor) for t in (qo_indptr, kv_indptr)):
             raise ValueError("step inputs must be tensors")
@@ -269,23 +286,40 @@ class _CapacityStepInputs:
             or not kv_indptr.is_contiguous()
         ):
             raise ValueError("indptrs must be matching contiguous CUDA int32 [B+1]")
+        if full_destination or qo_indptr.numel() == self.qo_indptr.numel():
+            return ((self.qo_indptr, qo_indptr), (self.kv_indptr, kv_indptr))
         return (
             (self.qo_indptr[: qo_indptr.numel()], qo_indptr),
             (self.kv_indptr[: kv_indptr.numel()], kv_indptr),
         )
 
-    def _copy_inputs(self, copies) -> None:
+    def _check_staging_aliases(self, copies) -> None:
         """Reject all cross-aliases before enqueuing the first staging copy."""
-        from ._topk_runtime import _byte_range, _overlap
+        from ._topk_runtime import _byte_range
 
-        # A staging copy cannot overwrite another source before it is consumed.
+        if self._staging_bounds is None:
+            self._staging_bounds = tuple(
+                sorted(
+                    _byte_range(t) for t in self.input_buffers().values() if t.numel()
+                )
+            )
+        owners = self._staging_bounds
         for destination, source in copies:
-            for owner in self.input_buffers().values():
-                if _overlap(_byte_range(source), _byte_range(owner)) and not (
-                    owner.data_ptr() == destination.data_ptr() == source.data_ptr()
-                ):
+            if not source.numel():
+                continue
+            if source.is_contiguous():
+                begin = source.data_ptr()
+                end = begin + source.numel() * source.element_size()
+            else:
+                begin, end = _byte_range(source)
+            # The independently allocated staging buffers have disjoint ranges.
+            index = bisect_left(owners, (end,))
+            if index and begin < owners[index - 1][1]:
+                if begin != owners[index - 1][0] or begin != destination.data_ptr():
                     raise ValueError("step inputs must not cross-alias staging buffers")
-        # All host metadata/alias checks precede every copy.
+
+    def _copy_inputs(self, copies) -> None:
+        self._check_staging_aliases(copies)
         for destination, source in copies:
             if destination.data_ptr() != source.data_ptr():
                 destination.copy_(source)
@@ -294,6 +328,82 @@ class _CapacityStepInputs:
         """Stage one layer without changing step metadata."""
         self._copy_inputs(self._payload_copies(q, weights))
 
+    def refresh_ranges(self, ranges, copies, capturing):
+        num_query_rows = ranges[0].numel()
+        _validate_step_shape(self.capacity, num_query_rows, None)
+        if self._range_args is None:
+            if capturing:
+                raise RuntimeError("plan_ranges must be warmed up before capture")
+            from cutlass.cute.runtime import from_dlpack
+
+            self._range_starts = torch.empty_like(self.row_ends)
+            self._range_ends = torch.empty_like(self.row_ends)
+            self._staging_bounds = None
+            self._range_flags = self.qo_indptr.new_empty(
+                self.capacity.max_batch_size * self._refresh_kernel.validation_ctas
+            )
+            self._range_args = tuple(
+                from_dlpack(t, assumed_align=4)
+                for t in (
+                    self._range_starts,
+                    self._range_ends,
+                    self._range_flags,
+                )
+            )
+            self._bound_range_args = _BoundPlanTensors(self._args + self._range_args)
+        import cutlass
+        from ._topk_runtime import _current_stream
+
+        self._check_staging_aliases(
+            copies
+            + (
+                (self._range_starts, ranges[0]),
+                (self._range_ends, ranges[1]),
+            )
+        )
+        batches = copies[0][1].numel() - 1 if copies else 1
+        shape = (num_query_rows, batches)
+        if shape != self._range_shape:
+            self._range_extents = (
+                cutlass.Int32(num_query_rows),
+                cutlass.Int32(batches),
+            )
+            self._range_shape = shape
+        args = (
+            self._bound_range_args,
+            cutlass.Int64(copies[0][1].data_ptr() if copies else 0),
+            cutlass.Int64(copies[1][1].data_ptr() if copies else 0),
+            cutlass.Int64(ranges[0].data_ptr()),
+            cutlass.Int64(ranges[1].data_ptr()),
+            *self._range_extents,
+            _current_stream(self.device),
+        )
+        if self._ranges_compiled is None:
+            from ._topk_runtime import _compile_for_device
+            from .kernels.continuous_topk_metadata import RefreshRangeInputs
+
+            self._ranges_compiled = _bind_metadata_module_lifetime(
+                _compile_for_device(
+                    self.device,
+                    RefreshRangeInputs(self._refresh_kernel),
+                    tuple(args[0]),
+                    *args[1:],
+                )
+            )
+        if not capturing:
+            stream = torch.cuda.current_stream(self.device)
+            for tensor in ranges:
+                tensor.record_stream(stream)
+            for _, tensor in copies:
+                tensor.record_stream(stream)
+        self._ranges_compiled(*args)
+        self._using_ranges = True
+        self._next_n = 0
+        # An explicit-range replay can overwrite step_shape after any eager plan.
+        self._written_step_shape = None
+        if capturing:
+            self._skip_repeated_step_shape = False
+
     def stage_step(
         self,
         qo_indptr,
@@ -301,42 +411,76 @@ class _CapacityStepInputs:
         *,
         num_query_rows,
         next_n=None,
+        prefix_copies=None,
         _shape_validated=False,
     ):
         """Stage shared prefixes/map and publish the supplied Q extent."""
         if not _shape_validated:
             _validate_step_shape(self.capacity, num_query_rows, next_n)
-        copies = self._prefix_copies(qo_indptr, kv_indptr)
-        self._copy_inputs(copies)
+        copies = (
+            prefix_copies
+            if prefix_copies is not None
+            else self._prefix_copies(qo_indptr, kv_indptr)
+        )
         step_shape = (num_query_rows, qo_indptr.numel() - 1)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if (
+            capturing
+            and self._stage_prefixes is not None
+            and not (qo_indptr.is_neg() or kv_indptr.is_neg())
+            and (
+                qo_indptr.data_ptr() != self.qo_indptr.data_ptr()
+                or kv_indptr.data_ptr() != self.kv_indptr.data_ptr()
+            )
+        ):
+            from ._topk_runtime import _current_stream
+
+            self._check_staging_aliases(copies)
+            self._stage_prefixes(
+                self._prefix_args,
+                qo_indptr.data_ptr(),
+                kv_indptr.data_ptr(),
+                *step_shape,
+                _current_stream(self.device),
+            )
+        else:
+            self._copy_inputs(copies)
+            if (
+                capturing
+                or not self._skip_repeated_step_shape
+                or step_shape != self._written_step_shape
+            ):
+                self.step_shape.view(torch.int64).fill_(
+                    step_shape[0] | step_shape[1] << 32
+                )
+        self._using_ranges = False
         self._next_n = 0 if next_n is None else next_n
-        # Replayed captures can write a shape without updating the host cache.
-        # Once captured, always publish it, including on repeated eager steps.
-        if torch.cuda.is_current_stream_capturing():
+        self._written_step_shape = step_shape
+        if capturing:
             self._skip_repeated_step_shape = False
-        if not self._skip_repeated_step_shape or step_shape != self._written_step_shape:
-            # CUDA is little-endian: one int64 fill publishes both int32 fields.
-            self.step_shape.view(torch.int64).fill_(step_shape[0] | step_shape[1] << 32)
-            self._written_step_shape = step_shape
 
     def refresh(self) -> None:
         from ._topk_runtime import _current_stream
 
         self.prepare()
-        assert self._compiled is not None
         with torch.cuda.device(self.device):
-            self._compiled(*self._args, self._next_n, _current_stream(self.device))
+            args = (self._bound_args, self._next_n, _current_stream(self.device))
+            assert self._compiled is not None
+            self._compiled(*args)
             self._host_hint_validation.check(self)
+
+    def prepared_for(self, ranges):
+        return (self._ranges_compiled if ranges else self._compiled) is not None
 
     @property
     def is_prepared(self):
-        return self._compiled is not None
+        return self.prepared_for(self._using_ranges)
 
     def prepare(self) -> None:
         """Compile metadata consumers outside capture without moving their buffers."""
         from ._topk_runtime import _compile_for_device, _current_stream
 
-        if self.is_prepared:
+        if self._compiled is not None:
             return
         with torch.cuda.device(self.device):
             if torch.cuda.is_current_stream_capturing():
@@ -345,7 +489,23 @@ class _CapacityStepInputs:
                 _compile_for_device(
                     self.device,
                     self._refresh_kernel,
-                    *self._args,
+                    tuple(self._args),
+                    0,
+                    _current_stream(self.device),
+                )
+            )
+            from .kernels.continuous_topk_metadata import StagePrefixes
+
+            self._bound_args = _BoundPlanTensors(self._args)
+            self._prefix_args = _BoundPlanTensors(self._args[:3])
+            self._stage_prefixes = _bind_metadata_module_lifetime(
+                _compile_for_device(
+                    self.device,
+                    StagePrefixes(),
+                    tuple(self._prefix_args),
+                    self.qo_indptr.data_ptr(),
+                    self.kv_indptr.data_ptr(),
+                    0,
                     0,
                     _current_stream(self.device),
                 )

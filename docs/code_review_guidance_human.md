@@ -77,7 +77,10 @@ no target starts the full suite, which is expensive — reserve it for a final p
 of a cross-cutting change. The PR template has an optional "suggested CI test targets" field;
 treat it as a starting point, not an obligation on either side — derive the scope from the
 diff (the touched test files, or the test directories covering touched source, as real paths
-relative to the repo root such as `tests/gemm/`) rather than defaulting to a full run.
+relative to the repo root such as `tests/gemm/`) rather than defaulting to a full run. The
+template's "Test Coverage Requirements" subsection lists what a lane needs (GPU architecture,
+CUDA Toolkit, environment variables, optional packages) for those targets to run rather than
+skip; check the run against it before treating a green result as coverage.
 
 ## Non-focus
 

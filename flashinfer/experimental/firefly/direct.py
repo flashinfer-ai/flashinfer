@@ -292,7 +292,12 @@ class DirectGemm:
         activation=None,
         num_experts=1,
         base=0,
+        wsplit=False,
     ):
+        # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
+        # [2, E, N / 2, ...]: the CTA's 128-row weight tile (expert x, N tile nb) is tile locality.split_tile(x NT + nb)
+        # of the split rows
+        self.wsplit = wsplit
         # num_experts = E: a route whose id is outside [0, E) is computed with expert 0; the down GEMM stores a zero
         # row for it (ReduceRoutes then adds 0 times its zeroed weight) or, with fused_out, adds nothing
         self.E = num_experts
@@ -327,7 +332,7 @@ class DirectGemm:
         assert not x_quant or k <= 768, (
             f"intermediate size {k} > 768: the direct down GEMM stages the whole quantized row and its block scales "
             "in a 512-byte shared-memory scratch (row at 0, scales at 384), which a longer row overflows; "
-            "moe.select_schedule uses the grouped path instead"
+            "schedule.select_schedule uses the grouped path instead"
         )
         assert not x_quant or stages == k // bk
         self.rpr = routes_per_row
@@ -405,6 +410,13 @@ class DirectGemm:
             stream=stream,
             use_pdl=use_pdl(self, True),
         )
+
+    def _w_row(self, expert, nb):
+        """The first row of the CTA's 128-row weight tile (wsplit: in the split layout)."""
+        if not self.wsplit:
+            return expert * self.n + nb * 128
+        h = self.n // 256
+        return (((nb // h) * self.E + expert) * h + nb % h) * 128
 
     @cute.jit
     def _load(
@@ -509,7 +521,7 @@ class DirectGemm:
                     cute.arch.mbarrier_init(mma_done + s, 1)
         for s in cutlass.range_constexpr(S):
             self._load(
-                st, desc, s, s * BK, expert * self.n + nb * 128, row, ready, part="w"
+                st, desc, s, s * BK, self._w_row(expert, nb), row, ready, part="w"
             )
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.trigger_late):
@@ -521,7 +533,7 @@ class DirectGemm:
             a_scale = Float32(1.0)
         else:
             a_scale = a_gs[row]
-        w_row = expert * self.n + nb * 128
+        w_row = self._w_row(expert, nb)
         if cutlass.const_expr(not self.x_quant):
             for s in cutlass.range_constexpr(S):
                 self._load(st, desc, s, s * BK, w_row, row, ready, part="a")

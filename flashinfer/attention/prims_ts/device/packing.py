@@ -21,6 +21,10 @@ from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 from ....cute_dsl.availability import is_rubin_cute_dsl_available
 
+# Probed once at import: the NVFP4 converter selection is traced inside task
+# bodies, where CuTe DSL 4.9 rejects calls to memoized functions.
+RUBIN_CUTE_DSL_AVAILABLE = is_rubin_cute_dsl_available()
+
 
 @cute.jit
 def cvt_e2m1_word_to_e4m3_words(
@@ -78,7 +82,7 @@ def has_packed_e4m3_e2m1_mul() -> bool:
     """
     if not cutlass.target_version(min_version="13.4"):
         return False
-    if not is_rubin_cute_dsl_available():
+    if not RUBIN_CUTE_DSL_AVAILABLE:
         return True
     arch = BaseDSL._get_dsl().get_arch_enum()
     return not (Arch.sm_107 <= arch <= Arch.sm_107f)

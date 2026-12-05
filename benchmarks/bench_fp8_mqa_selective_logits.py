@@ -12,36 +12,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Compare full/public-GVR2 and selective QK-to-TopK graph replay.
+"""Compare full scoring plus GVR2 with selective TopK on identical seeded inputs.
 
-Examples (original-token contexts; ratio4 consumes synthetic precompressed KV)::
+Time step setup and per-layer CUDA graph replay separately. For L layers the cost
+is setup + L × layer. Each route settles before its timed block, with a five-second
+pause after each block. KV lengths count original tokens, including Q.
 
-    python benchmarks/bench_fp8_mqa_selective_logits.py --q 8192 --kv 8192 \
-        --num-heads 64 --top-k 512 --compression-ratio 4
+Examples::
+
+    python benchmarks/bench_fp8_mqa_selective_logits.py --q 8192 --kv 8192 --num-heads 64 --top-k 512 --compression-ratio 4
+    python benchmarks/bench_fp8_mqa_selective_logits.py --total-q 8192 --batch-size 4 --kv 32768 --num-heads 64 --top-k 2048
     python benchmarks/bench_fp8_mqa_selective_logits.py --summarize results/*.json
 
-Per-step setup runs once per forward pass and is shared by all indexer layers.
-Full builds row/group metadata and request IDs, gathers the page table, and
-computes the scorer schedule. Selective binds continuous K/scales and calls
-plan(): prefix copy, validation,
-row metadata, scorer schedules, and sampling-metadata refresh.
-
-Layer is one indexer TopK operation for one layer. Full calls
-fp8_paged_mqa_logits followed by top_k_varlen(backend="gvr_2"); selective calls
-run(), including sampling, candidate publication, selection, and exact repair.
-For L indexer layers, model cost per forward pass is per-step setup + L * layer;
-a standalone single call costs per-step setup + layer.
-
-This benchmark generates seeded inputs and measures separate per-step setup
-and layer CUDA graph pairs in an AxN-5s-BxN-5s sequence. Immediately before
-each timed block, its own route runs continuously for --settle-seconds (2s
-by default), so both orders measure sustained load after the idle pauses.
-Successful runs also print a validated Markdown report; --output
-remains raw JSON. The --summarize mode regenerates that report without importing
-Torch or using CUDA. Inputs must share one environment, GPU and schema;
-partial successful prefixes are labeled and duplicate cells are rejected.
-Use --max-context-length to reserve a fixed original-token capacity while
---kv sets the live context; omission sizes each route to its live context.
+Use --output to save raw JSON. The summary runs without PyTorch or CUDA.
 """
 
 from __future__ import annotations
@@ -167,6 +150,11 @@ def _render_results(results):
         if result["status"] != "complete":
             partial.append(str(path))
         for row in result["rows"]:
+            flags = ("deterministic", "sort")
+            if not any(flag in row for flag in flags):
+                row = {**row, "deterministic": "unrecorded", "sort": "unrecorded"}
+            elif any(type(row.get(flag)) is not bool for flag in flags):
+                raise ValueError(f"invalid deterministic/sort flags: {path}")
             key = tuple(
                 row[field]
                 for field in (
@@ -176,6 +164,8 @@ def _render_results(results):
                     "top_k",
                     "compression_ratio",
                     "kv",
+                    "deterministic",
+                    "sort",
                 )
             )
             if key in seen:
@@ -240,16 +230,16 @@ def _render_results(results):
         f"Latency in ms: {median_scope}.",
         f"Same-route settling warmup immediately before each timed block: {settling_seconds:g} seconds; five-second pauses remain after each block.",
         "",
-        "Per-step setup runs once per forward pass and is shared across indexer layers: full builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule; selective calls plan() for "
-        + "prefix copy"
-        + ", validation, metadata, schedules and sampling-metadata refresh.",
-        "Layer is one indexer TopK operation: FP8 full calls fp8_paged_mqa_logits + top_k_varlen(gvr_2); block-scaled full uses a PyTorch FP32 dense fallback; selective calls run().",
+        "Per-step setup runs once per forward pass and is shared across indexer layers: paged FP8 builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule; the MXFP4/MXFP8 dense fallback has no setup work; selective calls plan() with pre-staged prefixes to validate and publish step metadata.",
+        "Layer is one indexer TopK operation: FP8 full calls fp8_paged_mqa_logits + top_k_varlen(gvr_2); block-scaled full uses a PyTorch FP32 dense fallback; selective calls run_scaled().",
         "For L indexer layers, model cost per forward pass is per-step setup + L * layer; a standalone single call costs per-step setup + layer.",
     ]
     rows.sort(
         key=lambda item: (
             -item[0]["q"],
             item[0]["bs"],
+            str(item[0]["deterministic"]),
+            str(item[0]["sort"]),
             item[0]["num_heads"],
             item[0]["top_k"],
             item[0]["compression_ratio"],
@@ -259,8 +249,16 @@ def _render_results(results):
     groups = {}
     for item in rows:
         row = item[0]
-        groups.setdefault((row["bs"], row["q"]), []).append(item)
-    for (batch, query), group in groups.items():
+        groups.setdefault(
+            (
+                row["bs"],
+                row["q"],
+                row["deterministic"],
+                row["sort"],
+            ),
+            [],
+        ).append(item)
+    for (batch, query, deterministic, sort), group in groups.items():
         mode = "Decode" if query == 1 else "Prefill"
         dimension = "MTP (Q/request)" if query == 1 else "Chunk Size"
         profiles = sorted(
@@ -279,7 +277,7 @@ def _render_results(results):
         lines.extend(
             [
                 "",
-                f"#### {mode} (B{batch}/Q{query})",
+                f"#### {mode} (B{batch}/Q{query}, deterministic={deterministic}, sort={sort})",
                 "",
                 "Profiles: " + profile_text + ".",
                 "",
@@ -318,8 +316,8 @@ def _render_results(results):
                 "",
                 "Selective includes device validation and table copy; full does not provide equivalent validation.",
                 "",
-                "| B / Q / H / K / ratio / KV | Full indexer + GVRv2 per-step setup | Indexer-throwaway + TopK per-step setup |",
-                "| --- | --- | --- |",
+                "| B / Q / H / K / ratio / KV | Deterministic | Sort | Full indexer + GVRv2 per-step setup | Indexer-throwaway + TopK per-step setup |",
+                "| --- | --- | --- | --- | --- |",
             ]
         )
         for row, _, steps in rows:
@@ -328,7 +326,8 @@ def _render_results(results):
                 for k in ("bs", "q", "num_heads", "top_k", "compression_ratio", "kv")
             )
             lines.append(
-                f"| {label} | {steps[0][0] / 1000:.6f} | {steps[1][0] / 1000:.6f} |"
+                f"| {label} | {row['deterministic']} | {row['sort']} | "
+                f"{steps[0][0] / 1000:.6f} | {steps[1][0] / 1000:.6f} |"
             )
     if partial:
         lines.extend(["", "Partial successful prefixes only: " + ", ".join(partial)])
@@ -348,14 +347,8 @@ def _record_event(call) -> float:
 def _paired_events(
     call_a, call_b, warmups: int, repeats: int, *, reverse=False, settle_seconds=2.0
 ):
-    """After warmup, run A×N, sleep 5s, B×N, sleep 5s on identical inputs.
-
-    Before each block, replay that block's route for the requested settling
-    duration and synchronize it. Each sample times one graph replay with its
-    own completed CUDA end event.
-    There is no deliberate sleep between samples in an arm. Synchronize before
-    each arm's pause, including the final B pause, and return both durations
-    separately from GPU latency. Host event/enqueue overhead remains between replays.
+    """Time one graph replay per CUDA event after settling each route.
+    Return host pause durations separately from the GPU timings.
     """
     if repeats <= 0:
         raise ValueError("paired measurement requires a positive repeat count")
@@ -506,22 +499,9 @@ def _model_quantize(rows, columns, *, generator, fp4):
 
 @dataclass(frozen=True)
 class _ReferenceGroups:
-    """Immutable host metadata for request-local full-score query grouping.
-
-    Use :meth:`build` to validate prefixes and construct the fields. Query
-    prefixes count real rows; token prefixes count original, uncompressed
-    tokens. All stored KV ends and ``physical_prefix`` use physical KV slots.
-    No device tensors, query payloads or page tables are allocated here.
-
-    ``rows`` contains ``(output_base, valid_queries, *physical_ends)`` for each
-    group, with zero ends in padded slots. ``group_ends`` and ``request_ids``
-    give each group's maximum physical end and originating request.
-    ``gather_rows`` maps flattened group slots to real input query rows;
-    padded slots repeat a valid row in that group and are identified by
-    ``invalid_queries`` so callers can zero their gathered Q/weights.
-    ``real_ends`` contains one physical end per real output row.
-    ``physical_prefix`` accumulates each request's floored physical length.
-    Empty-query requests produce no groups. Grouping never crosses a request.
+    """Group query rows within each request. KV ends and offsets count physical keys.
+    Each row descriptor holds the output base, valid query count and per-slot ends.
+    Padded slots gather a valid row with a zero end and are masked before scoring.
     """
 
     query_tile: int
@@ -538,22 +518,11 @@ class _ReferenceGroups:
 
     @classmethod
     def build(cls, q_prefix, token_prefix, ratio, query_tile):
-        """Build grouping metadata from cumulative host integer prefixes.
-
-        ``q_prefix`` and ``token_prefix`` must have the same batch-plus-one
-        length, start at zero and be nondecreasing. A request with Q queries
-        and L original KV tokens requires ``L >= Q``. For ratio 1 or 4, query
-        i's exclusive physical end is ``(L - Q + i + 1) // ratio``; physical
-        request lengths are floored before forming their cumulative prefix.
-
-        ``query_tile`` is a positive integer number of queries per group.
-        The last group of a request may contain padded slots, but output
-        bases and valid counts cover only real rows. Return an _ReferenceGroups
-        containing tuples independent of the input sequences; raise ValueError
-        for invalid prefix, ratio, grouping or row-encoding contracts.
+        """Build groups from query and original-token prefixes, padding each request separately.
+        Query i sees (L - Q + i + 1) // ratio physical keys for a request of L tokens.
         """
-        if type(ratio) is not int or ratio not in (1, 4):
-            raise ValueError("ratio must be 1 or 4")
+        if type(ratio) is not int or ratio not in (1, 2, 4):
+            raise ValueError("ratio must be 1, 2 or 4")
         if type(query_tile) is not int or query_tile <= 0:
             raise ValueError("positive integer query tile required")
         q_prefix, token_prefix = tuple(q_prefix), tuple(token_prefix)
@@ -607,16 +576,8 @@ class _ReferenceGroups:
 
 
 class _FullGVR:
-    """Public scorer/GVR composition with separate step and layer callables.
-
-    Uniform requests must divide evenly into the configured query tile. Q and
-    weights then use address-stable views, without cross-request grouping.
-    Query topology is fixed; every step derives physical row/group bounds and
-    request IDs from device prefixes, gathers the live map and refreshes the
-    public scorer schedule. Layer replay consumes those address-stable owners.
-
-    FP8 uses the public paged scorer and GVR. Block-scaled encodings use
-    a PyTorch FP32 dense scorer followed by GVR.
+    """Prepare page maps, row bounds and the schedule once per step.
+    Each layer replays the public paged FP8 scorer followed by GVR.
     """
 
     def __init__(
@@ -787,9 +748,7 @@ class _DenseGVR:
         from flashinfer import top_k_varlen
         from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
 
-        if len(keys) != 1:
-            raise ValueError("dense fallback supports one request")
-        rows, width = q.shape[0], keys[0].shape[0]
+        rows, width = q.shape[0], max(key.shape[0] for key in keys)
         self.output = torch.empty((rows, top_k), device=q.device, dtype=torch.int32)
         self.scores = torch.empty((rows, max(width, top_k, 8192)), device=q.device)
         self.scorer_chunks = []
@@ -802,17 +761,20 @@ class _DenseGVR:
             ).view(torch.int32)
         }
         query = q.float()
-        key = keys[0].float()
-        self.workspace_owners = (ends, workspace, query, key)
+        key_views = [key.float() for key in keys]
+        self.workspace_owners = (ends, workspace, query, key_views)
         self.step = lambda: None
 
         def layer():
             scores = self.scores[:, :width]
             scores.zero_()
-            for head in range(query.shape[1]):
-                dots = query[:, head, :] @ key.T
-                scores.add_(dots.relu() * weights[:, head, None])
-            scores.mul_(scales[0][None, :])
+            for i, (key, scale) in enumerate(zip(key_views, scales, strict=True)):
+                first, stop = groups.q_prefix[i : i + 2]
+                local = scores[first:stop, : key.shape[0]]
+                for head in range(query.shape[1]):
+                    dots = query[first:stop, head, :] @ key.T
+                    local.add_(dots.relu() * weights[first:stop, head, None])
+                local.mul_(scale[None, :])
             top_k_varlen(
                 self.scores[:, :width],
                 ends,
@@ -844,6 +806,8 @@ def _check_reference(
     native_scores=None,
     math_mode=None,
     encoding="fp8",
+    deterministic=False,
+    sort=False,
 ):
     """Check independent FP32 math and exact native-rounded selection per row.
 
@@ -852,6 +816,9 @@ def _check_reference(
     rounded scores as the exact lower-precision selection reference.
     """
     maximum_error = {name: 0.0 for name in outputs}
+    native_dtype = {"native_fp16": torch.float16, "native_bf16": torch.bfloat16}.get(
+        math_mode
+    )
     rounded_native = logits_dtype not in (None, torch.float32)
     if rounded_native and native_scores is not None:
         if native_scores.dtype != torch.float32:
@@ -874,9 +841,7 @@ def _check_reference(
                     (stop - first, key.shape[0]), device=q.device, dtype=torch.float32
                 )
                 native_reference = (
-                    torch.empty_like(reference)
-                    if math_mode in ("native_bf16", "native_fp16")
-                    else None
+                    torch.empty_like(reference) if native_dtype is not None else None
                 )
                 for kb in range(0, key.shape[0], 4096):
                     ke = min(kb + 4096, key.shape[0])
@@ -888,8 +853,8 @@ def _check_reference(
                             if math_mode == "native_fp16" and encoding == "fp8"
                             else 1
                         )
-                        rounded = (dots / factor).to(logits_dtype).double()
-                        w = (weight.float() * factor).to(logits_dtype).double()
+                        rounded = (dots / factor).to(native_dtype).double()
+                        w = (weight.float() * factor).to(native_dtype).double()
                         chains = [
                             torch.zeros(
                                 (stop - first, ke - kb),
@@ -902,16 +867,16 @@ def _check_reference(
                             i = h % 4
                             chains[i] = (
                                 (chains[i] + rounded[:, h, :] * w[:, h, None])
-                                .to(logits_dtype)
+                                .to(native_dtype)
                                 .double()
                             )
-                        left = (chains[0] + chains[2]).to(logits_dtype).double()
-                        right = (chains[1] + chains[3]).to(logits_dtype).double()
+                        left = (chains[0] + chains[2]).to(native_dtype).double()
+                        right = (chains[1] + chains[3]).to(native_dtype).double()
                         native_reference[:, kb:ke] = (
                             (
-                                (left + right).to(logits_dtype).float()
+                                (left + right).to(native_dtype).float()
                                 * scale[None, kb:ke]
-                            ).to(logits_dtype)
+                            ).to(logits_dtype or torch.float32)
                         ).float()
                     dots.mul_(weight.float()[:, :, None])
                     reference[:, kb:ke] = dots.sum(dim=1) * scale[None, kb:ke]
@@ -936,11 +901,7 @@ def _check_reference(
                         )
                 for local, end in enumerate(ends):
                     count = min(top_k, end)
-                    expected_fp32 = (
-                        reference[local, :end].topk(count).values.sort().values
-                    )
                     for name, output in outputs.items():
-                        expected = expected_fp32
                         indices = output[first + local, :count].long()
                         if not bool(((indices >= 0) & (indices < end)).all()):
                             raise AssertionError(
@@ -954,19 +915,39 @@ def _check_reference(
                             raise AssertionError(
                                 f"{name}: invalid suffix in row {first + local}"
                             )
-                        actual = reference[local, indices].sort().values
+                        if (
+                            name == "selective"
+                            and sort
+                            and (indices[1:] <= indices[:-1]).any()
+                        ):
+                            raise AssertionError(
+                                f"selective: unsorted indices in row {first + local}"
+                            )
+                        values = reference[local, :end]
                         if name != "full_gvr2" and native_reference is not None:
                             values = native_reference[local, :end]
-                            expected = values.topk(count).values.sort().values
-                            actual = values[indices].sort().values
                         elif name != "full_gvr2" and rounded_native:
                             values = (
                                 native_scores[first + local, :end]
                                 if native_scores is not None
                                 else reference[local, :end]
                             ).to(logits_dtype)
-                            expected = values.topk(count).values.sort().values.float()
-                            actual = values[indices].sort().values.float()
+                        if name == "selective":
+                            values = values.masked_fill(values.isnan(), -torch.inf)
+                        expected = values.topk(count).values.sort().values.float()
+                        actual = values[indices].sort().values.float()
+                        if name == "selective" and deterministic and 0 < count < end:
+                            cutoff = expected[0]
+                            ties = (values == cutoff).nonzero().flatten()
+                            needed = (expected == cutoff).sum().item()
+                            if needed < ties.numel():
+                                selected = (
+                                    indices[values[indices] == cutoff].sort().values
+                                )
+                                if not torch.equal(selected, ties[:needed]):
+                                    raise AssertionError(
+                                        f"selective: wrong cutoff tie indices in row {first + local}"
+                                    )
                         exact_native = (
                             name != "full_gvr2"
                             and rounded_native
@@ -1004,6 +985,16 @@ def _check_reference(
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
     return maximum_error
+
+
+def _compression_ratio(model_config, explicit_ratio):
+    if explicit_ratio is not None:
+        return explicit_ratio
+    if model_config is None:
+        return 1
+    from flashinfer.experimental.attn_scores.indexer_config import MODEL_CONFIGS
+
+    return MODEL_CONFIGS[model_config][3]
 
 
 def _context_capacity(kv_len, max_context_length, compression_ratio):
@@ -1203,6 +1194,8 @@ def run_row(kv_len: int, args) -> dict:
     weights = weights.to(getattr(torch, getattr(args, "weights_dtype", "float32")))
     cu_q = torch.tensor(groups.q_prefix, device="cuda", dtype=torch.int32)
     cu_tokens = torch.tensor(groups.token_prefix, device="cuda", dtype=torch.int32)
+    deterministic = getattr(args, "deterministic", False)
+    sort = getattr(args, "sort", False)
     selective = FP8MQATopKWrapper(
         backend="cutedsl",
         num_heads=args.num_heads,
@@ -1219,6 +1212,8 @@ def run_row(kv_len: int, args) -> dict:
         qkv_dtype=encoding,
         logits_dtype=logits_dtype,
         model_config=model,
+        deterministic=deterministic,
+        sort=sort,
     )
     staged = selective.input_buffers()
     staged["q"].copy_(q)
@@ -1246,22 +1241,15 @@ def run_row(kv_len: int, args) -> dict:
     full.step()
     full.layer()
     selective.plan(staged["qo_indptr"], staged["kv_indptr"])
-    run_options = dict(q_scale=staged["q_scale"]) if fp4 or mxfp8 else {}
-    selective.run(
-        staged["q"], staged["weights"], dense_keys, k_scale=dense_scales, **run_options
-    )
+    q_input = (staged["q"], staged["q_scale"]) if fp4 or mxfp8 else staged["q"]
+    kv_input = (dense_keys, dense_scales)
+    selective.run_scaled(q_input, kv_input, staged["weights"])
     torch.cuda.synchronize()
     full_graph, selective_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
     with torch.cuda.graph(full_graph):
         full.layer()
     with torch.cuda.graph(selective_graph):
-        selective_output = selective.run(
-            staged["q"],
-            staged["weights"],
-            dense_keys,
-            k_scale=dense_scales,
-            **run_options,
-        )
+        selective_output = selective.run_scaled(q_input, kv_input, staged["weights"])
     full_step_graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(full_step_graph):
         full.step()
@@ -1288,6 +1276,8 @@ def run_row(kv_len: int, args) -> dict:
         native_scores=full.scores,
         math_mode=getattr(args, "math_mode", None),
         encoding=encoding,
+        deterministic=deterministic,
+        sort=sort,
     )
     if int(selective.error.item()) or int(selective.repair_error.item()):
         raise AssertionError("selective exact completion failed before timing")
@@ -1332,6 +1322,8 @@ def run_row(kv_len: int, args) -> dict:
         native_scores=full.scores,
         math_mode=getattr(args, "math_mode", None),
         encoding=encoding,
+        deterministic=deterministic,
+        sort=sort,
     )
     exact_error = int(selective.repair_error.item())
     if int(selective.error.item()):
@@ -1344,11 +1336,14 @@ def run_row(kv_len: int, args) -> dict:
         "qkv_dtype": encoding,
         "model_config": model,
         "model_profile": input_model,
+        "deterministic": deterministic,
+        "sort": sort,
         "input_distribution": distribution,
         "math_mode": selective.math_mode,
         "weights_dtype": getattr(args, "weights_dtype", "float32"),
         "logits_dtype": logits_name,
         "q": args.q,
+        "total_q": total_rows,
         "kv": kv_len,
         "physical_kv": physical_length,
         "max_context_length": max_context,
@@ -1372,7 +1367,9 @@ def run_row(kv_len: int, args) -> dict:
             "config_scope": "PyTorch FP32 dense fallback"
             if fp4 or mxfp8
             else "public FP8 paged scorer",
-            "logical_score_width": physical_capacity,
+            "logical_score_width": physical_length
+            if fp4 or mxfp8
+            else physical_capacity,
             "scorer_max_seq_len": full.scorer_width,
             "query_materialization": "head padding when required"
             if not (fp4 or mxfp8)
@@ -1442,11 +1439,17 @@ def run_row(kv_len: int, args) -> dict:
                 else "one layer graph replay; separate per-step setup graph pair"
             ),
             "selective_inputs": "Q/weights/indptr staging outside timing; "
-            "continuous K/scales bound directly",
+            "continuous K/scales bound directly"
+            if args.batch_size == 1
+            else "packed Q/weights/prefix staging outside timing; continuous K/scales bound directly for token selection",
             "layer_work": "full logits+GVR2; selective run including resets, "
             "publication, selection, repair and output",
-            "step_work": "per-step setup: full row/group metadata and request IDs, "
-            "table gather and scorer schedule; selective plan with prefix copies, "
+            "step_work": (
+                "dense fallback setup is a no-op"
+                if fp4 or mxfp8
+                else "paged FP8 builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule"
+            )
+            + "; selective plan with staged prefixes, "
             "validation, metadata, schedules and sampling-metadata refresh",
             "step_order": "prepared once outside timing; no per-step setup measurements"
             if layer_only
@@ -1476,7 +1479,11 @@ def main() -> None:
         metavar="JSON",
         help="Validate existing result JSON and print Markdown without Torch/CUDA.",
     )
-    parser.add_argument("--q", type=int, default=4096)
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument("--q", type=int, default=4096, help="Query rows per request.")
+    query.add_argument(
+        "--total-q", type=int, help="Split this total equally across requests."
+    )
     parser.add_argument(
         "--math-mode",
         choices=("relu_strict", "relu_fast", "native_bf16", "native_fp16"),
@@ -1490,6 +1497,16 @@ def main() -> None:
         "--logits-dtype", choices=("float32", "float16", "bfloat16"), default="float32"
     )
     parser.add_argument("--exact-oracle", action="store_true")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Break cutoff ties toward smaller token indices.",
+    )
+    parser.add_argument(
+        "--sort",
+        action="store_true",
+        help="Return each row's indices in ascending token order.",
+    )
     parser.add_argument(
         "--input-distribution",
         choices=("signed", "model"),
@@ -1505,6 +1522,8 @@ def main() -> None:
             "GLM-5.3-Flash",
             "GLM-5.3",
             "Qwen3.8-Flash-Next",
+            "Kimi-K3.1-Pro",
+            "DS-V4.1-Flash",
         ),
         help="Synthetic model input contract, independent of the optional model configuration.",
     )
@@ -1517,6 +1536,8 @@ def main() -> None:
             "GLM-5.3-Flash",
             "GLM-5.3",
             "Qwen3.8-Flash-Next",
+            "Kimi-K3.1-Pro",
+            "DS-V4.1-Flash",
         ),
     )
     parser.add_argument(
@@ -1526,7 +1547,12 @@ def main() -> None:
     )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--top-k", type=int, choices=(512, 1024, 2048), default=512)
-    parser.add_argument("--compression-ratio", type=int, choices=(1, 4), default=1)
+    parser.add_argument(
+        "--compression-ratio",
+        type=int,
+        choices=(1, 2, 4),
+        help="Physical KV compression ratio. Defaults to the model-config ratio, or 1 without a model-config.",
+    )
     parser.add_argument("--full-query-tile", type=int)
     parser.add_argument("--kv", type=int, nargs="*", default=ROWS)
     parser.add_argument(
@@ -1556,12 +1582,17 @@ def main() -> None:
     if args.summarize is not None:
         print(render_summary(args.summarize))
         return
+    args.compression_ratio = _compression_ratio(
+        args.model_config, args.compression_ratio
+    )
+    if args.total_q is not None:
+        if args.batch_size <= 0 or args.total_q % args.batch_size:
+            parser.error("--total-q must be divisible by a positive --batch-size")
+        args.q = args.total_q // args.batch_size
     if args.q <= 0 or args.batch_size <= 0 or args.warmups < 0:
         raise ValueError("q and batch-size must be positive; warmups nonnegative")
-    if args.qkv_dtype == "mxfp4" and args.num_heads != 64:
-        raise ValueError("MXFP4 Full comparison requires H64")
-    if args.batch_size != 1 or args.num_heads not in (4, 32, 64):
-        raise ValueError("selective prefill requires batch size 1 and H4/H32/H64")
+    if args.num_heads not in (4, 32, 64):
+        raise ValueError("selective prefill requires H4/H32/H64")
     if args.full_query_tile is not None and args.full_query_tile <= 0:
         raise ValueError("full-query-tile must be positive")
     if not args.kv or any(length < args.q for length in args.kv):

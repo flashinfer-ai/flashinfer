@@ -9,6 +9,17 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+# Reserve static TLS for PyTorch's OpenMP runtime before pytest plugins load.
+# Exporting also protects the separate collection and test-worker processes.
+if [ "$(uname -m)" = "aarch64" ]; then
+  _torch_libgomp=$(python -c \
+    'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib/libgomp.so.1")')
+  if [ -f "${_torch_libgomp}" ]; then
+    export LD_PRELOAD="${_torch_libgomp}${LD_PRELOAD:+:${LD_PRELOAD}}"
+  fi
+  unset _torch_libgomp
+fi
+
 # Pin the preinstalled CUDA torch for every job-time pip install (same guard as
 # test_utils.sh; idempotent — whichever is sourced first wins). Branch
 # requirement synchronization below uses --no-deps to preserve the image's
@@ -124,8 +135,9 @@ if [ "${SM_CAP}" = "10.0" ] || [ "${SM_CAP}" = "10.3" ]; then
   echo "Detected SM${SM_CAP} (SM100/SM103); installing quack-kernels for VSA blk128 tests"
   echo "========================================"
   pip install --no-deps "quack-kernels==0.6.5" "torch-c-dlpack-ext==0.1.5"
+  # Load PyTorch's libgomp first to avoid static TLS exhaustion on ARM64.
   # Fail here rather than as a confusing test error if --no-deps left a gap.
-  python -c "import quack"
+  python -c "import torch; import quack"
   echo "quack-kernels install complete."
   echo ""
 fi

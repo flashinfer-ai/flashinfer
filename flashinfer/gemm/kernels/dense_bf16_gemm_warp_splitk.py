@@ -19,7 +19,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import warp
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fake_stream
 from cutlass.utils.distributed import multimem_st_4xb32
 
 _MMA_SHAPE = (16, 8, 16)
@@ -1212,6 +1212,63 @@ def _from_dlpack(tensor: _torch.Tensor, *, dynamic_m: bool = False):
     return tensor
 
 
+#: On-disk module of the compiled kernels (see ``flashinfer.jit.cute_dsl_core``).
+_DISK_MODULE = "bf16_gemm_warp_splitk"
+
+
+def _disk_kernel_name(
+    dtype, n: int, k: int, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool
+) -> str:
+    """On-disk name covering every compile parameter; M is dynamic."""
+    return (
+        f"{str(dtype).removeprefix('torch.')}_n{n}_k{k}_ot{tactic.output_tile}"
+        f"_tt{tactic.token_tile}_kt{tactic.k_tile}_st{tactic.stages}"
+        f"_bl{tactic.b_loader_warps}_pdl{int(use_pdl)}_bias{int(has_bias)}"
+    )
+
+
+_CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Float16}
+
+
+def _make_compile_fn(
+    dtype,
+    n: int,
+    k: int,
+    tactic: WarpSplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+):
+    def compile_fn():
+        # Fake operands with the layouts ``_from_dlpack`` gives the runtime
+        # tensors (row-major, 32-byte aligned, M dynamic): no device memory.
+        def fake(shape):
+            return make_fake_compact_tensor(
+                _CUTLASS_DTYPES[dtype],
+                shape,
+                stride_order=tuple(reversed(range(len(shape)))),
+                assumed_align=32,
+            )
+
+        return cute_ext.compile(
+            CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
+            fake((n, k)),
+            fake((cute.sym_int(divisibility=1), k)),
+            fake((n,)),
+            fake((cute.sym_int(divisibility=1), n)),
+            make_fake_stream(),
+        )
+
+    return compile_fn
+
+
+def _cache_key_files() -> tuple[str, ...]:
+    # The precompile module sets the target of the kernels its workers build
+    # (they have no GPU), so it is part of what an artifact depends on.
+    from .. import gemm_bf16_cute_dsl_precompile
+
+    return (__file__, gemm_bf16_cute_dsl_precompile.__file__)
+
+
 @functools.cache
 def _compile(
     device_index: int,
@@ -1222,22 +1279,16 @@ def _compile(
     use_pdl: bool,
     has_bias: bool,
 ):
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # The on-disk module directory and its metadata name the current device's arch.
     with _torch.cuda.device(device_index):
-        return cute_ext.compile(
-            CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
-            *(
-                _from_dlpack(
-                    _torch.empty(shape, device="cuda", dtype=dtype),
-                    dynamic_m=dynamic_m,
-                )
-                for shape, dynamic_m in (
-                    ((n, k), False),
-                    ((_MAX_M, k), True),
-                    ((n,), False),
-                    ((_MAX_M, n), True),
-                )
-            ),
-            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+        return build_and_load_cute_dsl_kernel(
+            _DISK_MODULE,
+            _disk_kernel_name(dtype, n, k, tactic, use_pdl, has_bias),
+            _make_compile_fn(dtype, n, k, tactic, use_pdl, has_bias),
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
         )
 
 

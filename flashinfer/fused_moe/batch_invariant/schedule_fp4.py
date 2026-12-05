@@ -22,6 +22,7 @@ from ...gemm.batch_invariant.generator import (
     Knobs,
     knob_product,
 )
+from ...gemm.batch_invariant.heuristic import on_rank_cache_clear
 from .blocks.epilogue import GroupedEpilogueBlock, Mxfp4Chain
 from .blocks.swap import swapped_knobs
 from .schedule import (  # noqa: F401  (re-exported)
@@ -439,3 +440,7 @@ def default_configs_fp4(
             f"no grouped block-scaled record implements (H={H}, I={I}, E={E}, {in_fmts})"
         )
     return c1[0], c2[0]
+
+
+# the ranking memo is built on the part's registered numbers: it is forgotten with the dense rankings
+on_rank_cache_clear(_rank_grouped_fp4.cache_clear)

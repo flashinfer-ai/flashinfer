@@ -1,0 +1,22 @@
+{
+  "comment": "Dispatch surface of the specialized SM90 serve-shape RMSNorm kernel behind flashinfer.norm.rmsnorm's 'specialized' backend. 'backends' lists the backend strings; the op entry carries the auto-routing keys backend='auto' matches a call against (the compiled-in guards in flashinfer/norm/kernels/rmsnorm_serve_sm90.py stay authoritative) plus the measured envelope: auto_max_tokens_by_hidden lists the hidden sizes backend='auto' admits, each with its token cap (only measured widths are listed; up to the cap the default call measured not slower than the incumbent in eager wall time, eager device time and CUDA-graph replay, and it returns the incumbent CuTe DSL kernel's bits), while max_tokens and hidden_band are the correctness-validated envelope explicit backend='specialized' keeps. FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 disables the specialized kernel regardless of this file: backend='auto' keeps the incumbent (cuda/cute-dsl) path, explicit backend='specialized' raises.",
+  "backends": ["auto", "specialized", "cuda", "cute-dsl"],
+  "kill_switch": "FLASHINFER_SPECIALIZED_KERNEL_DISABLE",
+  "ops": {
+    "rmsnorm_serve": {
+      "dtype": "bfloat16",
+      "input_dim": 2,
+      "compute_capability": [9, 0],
+      "envelope": {
+        "max_tokens": 8192,
+        "auto_max_tokens_by_hidden": {
+          "512": 64, "2048": 512, "2056": 256, "2560": 512, "2816": 512,
+          "3072": 512, "3080": 256, "3584": 512, "3840": 256, "4352": 512,
+          "4608": 256, "4864": 512, "5120": 512, "5888": 256, "6136": 256,
+          "6144": 512
+        },
+        "hidden_band": {"min": 512, "max": 6144, "multiple_of": 8}
+      }
+    }
+  }
+}

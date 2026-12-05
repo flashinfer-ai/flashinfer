@@ -23,6 +23,7 @@ from ..resources.smem_mu import SmemMuResource
 from ..resources.smem_q import SmemQResource
 from ..resources.smem_sage_k_scales import SmemSageKScalesResource
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -38,7 +39,7 @@ def create_load_task(
     smem_k_or_kv: SmemKVResource,
     smem_v: SmemKVResource | None,
     work_queue: WorkQueue | None,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     smem_page_offsets_kv: SmemPageOffsetsKvResource | None = None,
     smem_page_offsets_v: SmemPageOffsetsKvResource | None = None,
     smem_mu: SmemMuResource | None = None,

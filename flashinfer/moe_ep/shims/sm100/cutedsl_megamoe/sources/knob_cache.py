@@ -1,10 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Exact-workload cache for Blackwell performance knobs.
+"""Cache for Blackwell performance knobs.
 
 Entries share the MoE EP cache file but use a distinct device namespace.
-Capacity, live-token bucket, operation attributes, hardware and compiler must
-match. Missing or invalid entries fall back to the geometry estimate.
+Operation attributes, hardware and compiler must match. Serving replay can
+reuse compatible live-token buckets and full-capacity records from other capacities.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from flashinfer.moe_ep.core.tuning import select_token_entries, token_bucket_sort_key
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
     knob_keys,
     is_valid_sm100_knobs,
@@ -123,8 +124,32 @@ def _read(path: str) -> dict:
     return data
 
 
-def _entries(config, device=None) -> list[dict]:
-    """Find exact workload entries; warn and ignore unreadable cache files."""
+def _without_capacity(key):
+    """Compare replay contracts without changing the recorded workload."""
+    if not isinstance(key, dict):
+        return key
+    result = dict(key)
+    if "kernel" in result:
+        result["kernel"] = _without_capacity(result["kernel"])
+    if isinstance(result.get("problem"), dict):
+        result["problem"] = {
+            name: value
+            for name, value in result["problem"].items()
+            if name != "max_tokens_per_rank"
+        }
+    return result
+
+
+def _matches(entry, key, *, allow_capacity_fallback=False):
+    if not isinstance(entry, dict):
+        return False
+    if allow_capacity_fallback:
+        entry, key = _without_capacity(entry), _without_capacity(key)
+    return all(entry.get(name) == value for name, value in key.items())
+
+
+def _entries(config, device=None, *, allow_capacity_fallback=False) -> list[dict]:
+    """Find compatible entries; warn and ignore unreadable cache files."""
     path = knob_cache_path()
     if path is None:
         return []
@@ -141,7 +166,7 @@ def _entries(config, device=None) -> list[dict]:
     return [
         e
         for e in data["entries"]
-        if isinstance(e, dict) and all(e.get(k) == v for k, v in key.items())
+        if _matches(e, key, allow_capacity_fallback=allow_capacity_fallback)
     ]
 
 
@@ -172,12 +197,64 @@ def live_token_buckets(config, *, constraints=None, device=None) -> list[int]:
     )
 
 
-def lookup_knobs(config, *, live_tokens=None, constraints=None, device=None):
-    """Return an exact profile for this workload, or None on a cache miss."""
-    tokens = config.max_tokens_per_rank if live_tokens is None else live_tokens
-    for entry in reversed(_entries(config, device)):
-        if type(entry.get("live_tokens")) is not int or entry["live_tokens"] != tokens:
-            continue
+def _replay_sort_key(entry, live_tokens, capacity):
+    return (
+        token_bucket_sort_key(entry["problem"]["max_tokens_per_rank"], capacity),
+        token_bucket_sort_key(entry["live_tokens"], live_tokens),
+    )
+
+
+def _replay_entries(entries, live_tokens, capacity):
+    profiles = []
+    for entry in entries:
+        saved_capacity = entry.get("problem", {}).get("max_tokens_per_rank")
+        count = entry.get("live_tokens")
+        if (
+            type(saved_capacity) is int
+            and saved_capacity > 0
+            and type(count) is int
+            and 0 <= count <= saved_capacity
+        ):
+            profiles.append(
+                {"max_tokens": saved_capacity, "live_tokens": count, "record": entry}
+            )
+    # Match Rubin: live buckets at exact capacity take precedence. Only
+    # full-capacity records participate in the cross-capacity fallback.
+    matches = select_token_entries(profiles, capacity, live_tokens)
+    return sorted(
+        (profile["record"] for profile in matches),
+        key=lambda entry: _replay_sort_key(entry, live_tokens, capacity),
+    )
+
+
+def lookup_knobs(
+    config,
+    *,
+    live_tokens=None,
+    constraints=None,
+    device=None,
+    allow_replay_fallback=False,
+):
+    """Return exact knobs, optionally applying live-token and capacity replay fallback."""
+    capacity = config.max_tokens_per_rank
+    tokens = capacity if live_tokens is None else live_tokens
+    entries = [
+        entry
+        for entry in reversed(
+            _entries(config, device, allow_capacity_fallback=allow_replay_fallback)
+        )
+        if _decode(entry, config, constraints) is not None
+    ]
+    matches = (
+        _replay_entries(entries, tokens, capacity)
+        if allow_replay_fallback
+        else (
+            entry
+            for entry in entries
+            if type(entry.get("live_tokens")) is int and entry["live_tokens"] == tokens
+        )
+    )
+    for entry in matches:
         knobs = _decode(entry, config, constraints)
         if knobs is not None:
             return knobs
@@ -192,10 +269,11 @@ def resolve_knobs(
     constraints=None,
     device=None,
     use_cache=True,
+    allow_replay_fallback=False,
 ) -> tuple[dict[str, Any], str]:
-    """Return exact cached knobs or a heuristic, together with their source.
+    """Return cached knobs or a heuristic, together with their source.
 
-    Cache hits must match the live-token count and explicit constraints.
+    Cache hits match capacity and live count unless replay fallback is enabled.
     ``use_cache=False`` starts from the heuristic for a fresh tuning sweep.
     """
     candidates = (
@@ -209,7 +287,11 @@ def resolve_knobs(
     )
     if use_cache:
         knobs = lookup_knobs(
-            config, live_tokens=live_tokens, constraints=constraints, device=device
+            config,
+            live_tokens=live_tokens,
+            constraints=constraints,
+            device=device,
+            allow_replay_fallback=allow_replay_fallback,
         )
         if knobs is not None:
             return knobs, "cache"
@@ -227,7 +309,17 @@ def record_knobs(
     )
 
 
-def make_record(knobs, config, *, live_tokens, p50_us, device=None):
+def allows_nondeterministic(entry) -> bool:
+    """Read the search permission, including older records with an IKR winner."""
+    if "allow_nondeterministic" in entry:
+        return entry["allow_nondeterministic"] is True
+    knobs = entry.get("knobs")
+    return isinstance(knobs, dict) and knobs.get("reduce_topk_in_kernel") is True
+
+
+def make_record(
+    knobs, config, *, live_tokens, p50_us, device=None, allow_nondeterministic=None
+):
     if set(knobs) != set(knob_keys(config)) or not is_valid_sm100_knobs(knobs, config):
         raise ValueError("cannot cache invalid Blackwell knobs")
     if (
@@ -237,8 +329,14 @@ def make_record(knobs, config, *, live_tokens, p50_us, device=None):
         raise ValueError("live_tokens must be within workspace capacity")
     if not math.isfinite(p50_us) or p50_us <= 0:
         raise ValueError("p50_us must be finite and positive")
+    uses_ikr = knobs.get("reduce_topk_in_kernel", False)
+    if allow_nondeterministic is None:
+        allow_nondeterministic = uses_ikr
+    if uses_ikr and not allow_nondeterministic:
+        raise ValueError("cannot cache in-kernel reduction without search permission")
     return dict(
         **_key(config, device),
+        **({"allow_nondeterministic": True} if allow_nondeterministic else {}),
         live_tokens=live_tokens,
         knobs=knobs,
         p50_us=p50_us,
@@ -246,7 +344,7 @@ def make_record(knobs, config, *, live_tokens, p50_us, device=None):
     )
 
 
-def write_record(entry):
+def write_record(entry, *, overwrite=True):
     """Publish the selected managed record to the compatibility file."""
     path = knob_cache_path()
     if path is None:
@@ -260,15 +358,20 @@ def write_record(entry):
         with open(path + ".lock", "a") as lock:
             filelock.lock(lock.fileno())
             data = _read(path)
-            data["entries"] = [
-                e
-                for e in data["entries"]
-                if not isinstance(e, dict)
-                or not (
-                    all(e.get(k) == entry[k] for k in identity)
-                    and e.get("timing_boundary", "kernel")
+
+            def same_profile(saved):
+                return (
+                    isinstance(saved, dict)
+                    and all(saved.get(k) == entry[k] for k in identity)
+                    and allows_nondeterministic(saved) == allows_nondeterministic(entry)
+                    and saved.get("timing_boundary", "kernel")
                     == entry.get("timing_boundary", "kernel")
                 )
+
+            if not overwrite and any(same_profile(saved) for saved in data["entries"]):
+                return True
+            data["entries"] = [
+                saved for saved in data["entries"] if not same_profile(saved)
             ]
             data["entries"].append(entry)
             with tempfile.NamedTemporaryFile(

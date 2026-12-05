@@ -1236,7 +1236,7 @@ def test_blackwell_genphase_auto_warmup_cache_and_graph(monkeypatch):
             for n in ("x", "x_sf", "topk_idx", "topk_weights", "output_activation")
         ]
         selected = layer.forward(inputs, return_workspace_view=True).clone()
-        cached = create(None)
+        cached = create("cache")
         assert cached.live_token_buckets(capacity) == [tokens]
         handle = cached.create_workspace(capacity, live_tokens=tokens)
         cached.warmup(inputs, workspace=handle)

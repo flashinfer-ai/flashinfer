@@ -61,6 +61,10 @@ __device__ __forceinline__ uint32_t ld32(const uint16_t* p) {
   return *reinterpret_cast<const uint32_t*>(p);
 }
 
+// open rows in the low four bits; the bits above number the writes of a (slot, head)
+__device__ __forceinline__ int next_count(int c0, int p) {
+  return ((((c0 < 0 ? 0 : c0 >> 4) + 1) & 0x7ffffff) << 4) | p;
+}
 __device__ __forceinline__ float bf2f(uint32_t x) { return __uint_as_float((x & 0xffffu) << 16); }
 __device__ __forceinline__ uint32_t f2bf_x2(float lo, float hi) {
   uint32_t d;
@@ -197,9 +201,9 @@ __global__ void __launch_bounds__(NTHR, MINB)
                  const uint16_t* __restrict__ bt, const int* __restrict__ idx,
                  const int* __restrict__ starts, const int* __restrict__ lens, int stride,
                  uint16_t* __restrict__ out, float* state, uint16_t* state16, int* cnt, float* pref,
-                 uint16_t* Kc, float* Kf, uint16_t* Rc, uint16_t* Uc, uint16_t* Lc, float* stamp,
-                 const float* __restrict__ a_log, const float* __restrict__ dt_bias, float scale,
-                 float half_scale, int H, int S) {
+                 float* phist, int hist_cap, uint16_t* Kc, float* Kf, uint16_t* Rc, uint16_t* Uc,
+                 uint16_t* Lc, float* stamp, const float* __restrict__ a_log,
+                 const float* __restrict__ dt_bias, float scale, float half_scale, int H, int S) {
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
   const int h = blockIdx.x % H, b = blockIdx.x / H;
@@ -351,6 +355,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
       const float pv = (p ? pprev : 0.0f) + inc;
       egsm[tid] = ex2a(pv);
       Ppool[tid] = pv;
+      // a verify keeps the prefix after each of its rows
+      if (SPAN && phist && j < hist_cap) phist[(sh * hist_cap + j) * D + tid] = pv;
       pprev = pv;
     }
     if (tid == D) misc[0] = tanha(bf2f(braw) * 0.5f) * 0.5f + 0.5f;
@@ -681,7 +687,7 @@ __global__ void __launch_bounds__(NTHR, MINB)
       }
     }
   }
-  if (tid == 0) *cnt_cell = p;
+  if (tid == 0) *cnt_cell = next_count(c0, p);
 }
 
 // The slots' fp32 states become chunk boundaries (bf16 copy, stamp, count); CTA = (slot, head).
@@ -708,7 +714,7 @@ __global__ void BeginKernel(const int* __restrict__ idx, const float* __restrict
                      f2bf_x2(y[i].z, y[i].w));
   }
   if (tid < STAMP) stamp[sh * STAMP + tid] = S32[tid];
-  if (tid == 0) cnt[sh] = 0;
+  if (tid == 0) cnt[sh] = next_count(cnt[sh], 0);
 }
 
 inline cudaError_t Begin(const int* slots, const float* state, uint16_t* state_bf16, int* cnt,
@@ -732,8 +738,8 @@ inline cudaError_t DecodeStep(const uint16_t* q, const uint16_t* k, const uint16
                            static_cast<int>(kSmemBytes));
   if (status != cudaSuccess) return status;
   DecodeKernel<false><<<batch * num_heads, NTHR, kSmemBytes, stream>>>(
-      q, k, v, g, beta, slots, nullptr, nullptr, 0, out, state, state_bf16, cnt, prefix, k_inv_rows,
-      k_inv_f32_rows, rhs_rows, update_rows, l_rows, stamp, a_log, dt_bias, scale,
+      q, k, v, g, beta, slots, nullptr, nullptr, 0, out, state, state_bf16, cnt, prefix, nullptr, 0,
+      k_inv_rows, k_inv_f32_rows, rhs_rows, update_rows, l_rows, stamp, a_log, dt_bias, scale,
       half_gate_scale_log2, num_heads, num_slots);
   return cudaGetLastError();
 }
@@ -743,19 +749,19 @@ inline cudaError_t DecodeSpan(const uint16_t* q, const uint16_t* k, const uint16
                               const uint16_t* g, const uint16_t* beta, const int* slots,
                               const int* starts, const int* lens, int stride, uint16_t* out,
                               float* state, uint16_t* state_bf16, int* cnt, float* prefix,
-                              uint16_t* k_inv_rows, float* k_inv_f32_rows, uint16_t* rhs_rows,
-                              uint16_t* update_rows, uint16_t* l_rows, float* stamp,
-                              const float* a_log, const float* dt_bias, float scale,
-                              float half_gate_scale_log2, int batch, int num_heads, int num_slots,
-                              cudaStream_t stream) {
+                              float* prefix_rows, int prefix_cap, uint16_t* k_inv_rows,
+                              float* k_inv_f32_rows, uint16_t* rhs_rows, uint16_t* update_rows,
+                              uint16_t* l_rows, float* stamp, const float* a_log,
+                              const float* dt_bias, float scale, float half_gate_scale_log2,
+                              int batch, int num_heads, int num_slots, cudaStream_t stream) {
   cudaError_t status =
       cudaFuncSetAttribute(DecodeKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            static_cast<int>(kSpanSmemBytes));
   if (status != cudaSuccess) return status;
   DecodeKernel<true><<<batch * num_heads, NTHR, kSpanSmemBytes, stream>>>(
       q, k, v, g, beta, slots, starts, lens, stride, out, state, state_bf16, cnt, prefix,
-      k_inv_rows, k_inv_f32_rows, rhs_rows, update_rows, l_rows, stamp, a_log, dt_bias, scale,
-      half_gate_scale_log2, num_heads, num_slots);
+      prefix_rows, prefix_cap, k_inv_rows, k_inv_f32_rows, rhs_rows, update_rows, l_rows, stamp,
+      a_log, dt_bias, scale, half_gate_scale_log2, num_heads, num_slots);
   return cudaGetLastError();
 }
 

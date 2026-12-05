@@ -221,6 +221,7 @@ class BatchPrefillTSWrapper:
         lse_mode: Literal["none", "base2"] = "none",
         use_attention_sinks: bool = False,
         sage: Optional[SageAttentionConfig] = None,
+        has_q_offset: bool = True,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -244,6 +245,9 @@ class BatchPrefillTSWrapper:
         do not. Softmax scales use natural-exponential units for either type.
         Sage plans use BF16 output by default and require per-run Sage scales.
         Sage V-mean restoration cannot be combined with attention sinks.
+        has_q_offset=False promises that every causal request of every run has
+        Sq == Sk, which selects the zero-offset causal schedule for packed
+        queries; validated runs reject a request that breaks it.
         Equivalent plans reuse policy and compiled-kernel caches.
         VC runs sharing a plan must not overlap.
         q_dtype=k_dtype=torch.float8_e8m0fnu selects MXFP8 Q/K: float8_e4m3fn data
@@ -296,6 +300,7 @@ class BatchPrefillTSWrapper:
             window_left=window_left,
             out_dtype=resolved_out_dtype,
             sage=sage,
+            has_q_offset=has_q_offset,
         )
         if sage is not None and sage.v_mean and use_attention_sinks:
             raise NotImplementedError(
@@ -1090,6 +1095,7 @@ def batch_prefill(
         lse_mode=validate_lse_mode(lse_mode)
         if return_lse or lse is not None
         else "none",
+        has_q_offset=geometry.has_q_offset,
     )
     return wrapper.run(
         q,

@@ -45,7 +45,13 @@ _SCALE_FORMS = (
     "CUDA-graph capture its value must already be known: pass a Python number or a CPU tensor, or call once before the capture)"
 )
 # device scale tensors already read: id(tensor) -> (weak reference to the tensor, its version when read, the value)
-_DEVICE_SCALES: Dict[int, Tuple[weakref.ref, int, float]] = {}
+_DEVICE_SCALES: Dict[int, Tuple[weakref.ref, Optional[int], float]] = {}
+
+
+def _scale_version(value: torch.Tensor) -> Optional[int]:
+    """The version a remembered scale is keyed on: the tensor's version counter, or ``None`` for an inference tensor,
+    which has none (reading ``_version`` on it raises)."""
+    return None if value.is_inference() else value._version
 
 
 def _read_device_scale(value: torch.Tensor) -> float:
@@ -62,8 +68,9 @@ def resolve_scale(class_name: str, name: str, value, limit: str = _UNIT_SCALES):
     * a one-element floating-point device tensor is read back at most once per tensor version: the value is remembered
       for the tensor object (held through a weak reference, so a recycled ``id`` cannot alias it) and its ``_version``,
       and later calls with the same unmodified tensor issue no readback and no synchronisation. An in-place write bumps
-      the version and the next call reads again. Storage changed without a version bump (``set_``, writes through a raw
-      pointer or another framework's view) is the caller's responsibility. A CUDA-graph capture cannot read the device:
+      the version and the next call reads again. A tensor created under ``torch.inference_mode()`` has no version
+      counter: it is read once for the tensor object. Storage changed without a version bump (``set_``, writes through a
+      raw pointer or another framework's view, an in-place write to an inference tensor) is the caller's responsibility. A CUDA-graph capture cannot read the device:
       a tensor whose value is not known when ``run()`` executes inside a capture raises, so it is resolved by a call
       before the capture (the warm-up ``run()``).
 
@@ -87,7 +94,8 @@ def resolve_scale(class_name: str, name: str, value, limit: str = _UNIT_SCALES):
             return value.item()
         key = id(value)
         known = _DEVICE_SCALES.get(key)
-        if known is not None and known[0]() is value and known[1] == value._version:
+        version = _scale_version(value)
+        if known is not None and known[0]() is value and known[1] == version:
             return known[2]
         if value.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
             raise unsupported(
@@ -103,7 +111,7 @@ def resolve_scale(class_name: str, name: str, value, limit: str = _UNIT_SCALES):
             if entry is not None and entry[0] is ref:
                 del _DEVICE_SCALES[key]
 
-        _DEVICE_SCALES[key] = (weakref.ref(value, forget), value._version, number)
+        _DEVICE_SCALES[key] = (weakref.ref(value, forget), version, number)
         return number
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise unsupported(
@@ -257,4 +265,21 @@ def block_table_mismatch_error(class_name: str, count: int):
         class_name,
         f"block_tables that differ from kv_indices at {count} page entries",
         _BLOCK_TABLE,
+    )
+
+
+def scale_value(x, name: str, class_name: str) -> float:
+    """A per-tensor scale a class takes as an operand (the ``k_scale`` / ``v_scale`` of a per-tensor low-bit KV class): ``None``
+    (1.0), or the host number of ``resolve_scale`` -- so a one-element device tensor is read back once per tensor version, not
+    at every ``run()``, and its value is on the host when the class folds it into its constants. A form that is not a scale
+    raises the class's typed error, quoting the forms an operand takes (not the unit-scale rule)."""
+    if x is None:
+        return 1.0
+    return float(
+        resolve_scale(
+            class_name,
+            name,
+            x,
+            f"{name} as the class's per-tensor scale: {_SCALE_FORMS}",
+        )
     )

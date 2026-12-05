@@ -355,6 +355,25 @@ def test_allreduce_trtllm_multicast_free(
         is_confidential_compute.cache_clear()
 
 
+def test_allreduce_trtllm_multicast_free_recreated_world(monkeypatch):
+    """Changing workspace sizes after WORLD teardown must use fresh handles."""
+    monkeypatch.setenv("FLASHINFER_CONFIDENTIAL_COMPUTE", "1")
+    is_confidential_compute.cache_clear()
+    try:
+        for seq_len in (64, 256, 64):
+            run_allreduce_test(
+                monkeypatch,
+                [seq_len],
+                fusion=False,
+                dtype=torch.float16,
+                hidden_size=4096,
+                backend="trtllm",
+                use_oneshot=True,
+            )
+    finally:
+        is_confidential_compute.cache_clear()
+
+
 def test_mnnvl_raises_under_cc(monkeypatch):
     """Under CC, requesting the mnnvl backend must raise: it needs NVLink
     multicast, which is unavailable under Confidential Computing."""

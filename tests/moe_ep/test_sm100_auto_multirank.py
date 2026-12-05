@@ -55,17 +55,18 @@ def blackwell_bootstrap(request):
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires SM100/SM103")
     bootstrap = moe_ep.BootstrapConfig(rank=rank, world_size=world)
-    if world == 1:
-        os.environ["MEGA_NO_DIST"] = "1"
-    runtime = moe_ep.bootstrap_moe_ep_runtime(
-        bootstrap,
-        create_mega_kernel(config("nvfp4", "inference")).runtime_requirements(
-            bootstrap
-        ),
-    )
-    yield dataclasses.replace(bootstrap, auto_bootstrap=False)
-    if not request.session.testsfailed:
-        moe_ep.finalize_moe_ep_runtime(runtime)
+    with pytest.MonkeyPatch.context() as patch:
+        if world == 1:
+            patch.setenv("MEGA_NO_DIST", "1")
+        runtime = moe_ep.bootstrap_moe_ep_runtime(
+            bootstrap,
+            create_mega_kernel(config("nvfp4", "inference")).runtime_requirements(
+                bootstrap
+            ),
+        )
+        yield dataclasses.replace(bootstrap, auto_bootstrap=False)
+        if not request.session.testsfailed:
+            moe_ep.finalize_moe_ep_runtime(runtime)
 
 
 @pytest.mark.arch_blackwell
@@ -565,3 +566,349 @@ def test_auto_nvfp4_n64_persistence_and_capture(
     test_auto_persistence_and_capture(
         "nvfp4", "inference", "native", blackwell_bootstrap, monkeypatch, tmp_path
     )
+
+
+def _check_auto_variant(kind, requested, bootstrap, monkeypatch, tmp_path):
+    from flashinfer.moe_ep.backends.mega.kernel.sm100 import variant_selection
+
+    rank, world = bootstrap.rank, bootstrap.world_size
+    hidden, intermediate, capacity, live = 512, 256, 128, 65 - rank
+    generator = torch.Generator(device="cuda").manual_seed(433 + rank)
+
+    def randn(*shape):
+        return torch.randn(*shape, device="cuda", generator=generator)
+
+    weights = moe_ep.MoEWeightPack(
+        (randn(4, 2 * intermediate, hidden) / hidden**0.5).bfloat16(),
+        (randn(4, hidden, intermediate) / intermediate**0.5).bfloat16(),
+    )
+    ids = (
+        torch.rand(live, 4 * world, device="cuda", generator=generator)
+        .topk(3, dim=-1)
+        .indices.int()
+    )
+    ids[0].fill_(-1)
+    scores = torch.full((live, 3), 1 / 3, device="cuda")
+    tensors = moe_ep.MoEEpTensors(randn(live, hidden).bfloat16(), ids, scores)
+    if kind == "nvfp4":
+        config_type = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+        options = {}
+    elif kind == "mxfp4_mxfp8":
+        config_type = moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+        options = {}
+    else:
+        config_type = moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
+        options = {"kind": kind}
+    if requested == "inference":
+        options.update(swiglu_alpha=1.702, swiglu_beta=1.0)
+    config = config_type(
+        intermediate_size=intermediate,
+        top_k=3,
+        kernel_variant="auto",
+        knobs="auto",
+        finalize_mode=moe_ep.FinalizeMode.DEFAULT,
+        **options,
+    )
+    fleet = moe_ep.FleetParams(4 * world, capacity, hidden)
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    cache_root = str(tmp_path / "managed")
+    calls = []
+    sweep = native._sweep_sm100_mega_moe
+
+    def sample(*args, **kwargs):
+        variant = args[3].config.kernel_variant
+        assert kwargs["make_trial"] is not None
+        kwargs.update(warmup_iters=1, timed_iters=2, calls_per_sample=1)
+        kwargs["candidates"] = kwargs["candidates"][:1]
+        knobs, score, count = sweep(*args, **kwargs)
+        assert count > 0
+        calls.append(variant)
+        # Use the real trial and oracle, then fix the ranking to cover handoff.
+        return knobs, 1.0 if variant == requested else max(2.0, score), count
+
+    monkeypatch.setattr(native, "_sweep_sm100_mega_moe", sample)
+    tuner = AutoTuner.get()
+
+    def clear_cache():
+        tuner.clear_cache()
+        tuner._managed_cache = None
+        tuner._managed_stores.clear()
+
+    def make_layer(options=config, transformed=None):
+        layer = MoEEpMegaLayer(
+            bootstrap,
+            fleet,
+            weights,
+            moe_ep.MegaConfig(megakernel=options, transformed_weights=transformed),
+        )
+        layers.append(layer)
+        return layer
+
+    def check(layer, output, workspace):
+        indices, expected = pkg.sampled_reference(
+            workspace, *layer.get_transformed_weights(), live
+        )
+        error = torch.tensor(pkg.output_error(output, indices, expected), device="cuda")
+        if world > 1:
+            dist.all_reduce(error, op=dist.ReduceOp.MAX)
+        assert error.item() < 0.02
+
+    clear_cache()
+    layers = []
+    graph = torch.cuda.CUDAGraph()
+    try:
+        layer = make_layer()
+        if world == 1 and kind == "nvfp4":
+            with autotune_v2(
+                mode="replay",
+                skip_ops={variant_selection.NAMESPACE},
+                tuning_buckets=(64,),
+                cache_root=cache_root,
+            ):
+                layer.warmup(tensors)
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            layer.warmup(tensors)
+            fallback = layer._workspace
+            assert fallback.workspace.config.kernel_variant == "inference"
+            with torch.cuda.graph(graph):
+                fallback_output = layer.forward(tensors)
+        assert not calls
+        tune_input = tensors
+        if world == 1 and kind == "nvfp4":
+            aliased = tensors.hidden_states.clone()
+            tune_input = dataclasses.replace(
+                tensors, hidden_states=aliased, output=aliased
+            )
+        with autotune_v2(cache_root=cache_root):
+            layer.warmup(tune_input)
+        assert calls == (
+            ["inference", "genphase"] if requested == "genphase" else ["inference"]
+        )
+        assert fallback in layer._retired_tuning_workspaces
+        selected = layer.get_tuned_config()
+        assert selected.kernel_variant == requested
+        assert selected.knobs == layer.get_tuned_knobs()
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            expected = layer.forward(tensors)
+            check(layer, expected, layer._workspace.workspace)
+            if tune_input is not tensors:
+                torch.testing.assert_close(tune_input.output, expected, rtol=0, atol=0)
+                padded = torch.full(
+                    (capacity + 1, hidden), -17, dtype=torch.bfloat16, device="cuda"
+                )
+                assert (
+                    layer.forward(dataclasses.replace(tensors, output=padded)) is padded
+                )
+                torch.testing.assert_close(padded[:live], expected, rtol=0, atol=0)
+                assert (padded[live:] == -17).all()
+        graph.replay()
+        torch.cuda.synchronize()
+        check(layer, fallback_output, fallback.workspace)
+        graph.reset()
+
+        transformed = layer.get_transformed_weights()
+        fixed = make_layer(selected, transformed)
+        fixed.warmup(tensors)
+        check(fixed, fixed.forward(tensors), fixed._workspace)
+        clear_cache()
+        if rank == 0:
+            native_file = tmp_path / "restored-knobs.json"
+            monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(native_file))
+        replay = make_layer(transformed=transformed)
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            replay.warmup(tensors)
+            assert replay.get_tuned_config() == selected
+            assert replay.get_tuned_knobs() == selected.knobs
+            assert len(calls) == (2 if requested == "genphase" else 1)
+            if rank == 0:
+                records = tuner.get_protocol_records(variant_selection.NAMESPACE)
+                assert records
+                entry = json.loads(native_file.read_text())["entries"][0]
+                assert entry["timing_boundary"] == "complete_forward"
+                assert entry["problem"]["kernel_variant"] == requested
+                assert (
+                    knob_cache._decode(entry, replay._workspace.workspace.config)
+                    == selected.knobs
+                )
+            with torch.cuda.graph(graph):
+                replay_output = replay.forward(tensors)
+            tensors.hidden_states.mul_(0.75)
+            graph.replay()
+            torch.cuda.synchronize()
+            check(replay, replay_output, replay._workspace.workspace)
+        graph.reset()
+    except BaseException:
+        if world > 1:
+            # A rank-local failure can leave a peer inside a collective launch.
+            layers.clear()
+        raise
+    finally:
+        for layer in reversed(layers):
+            layer.destroy()
+        clear_cache()
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize(
+    "kind,requested",
+    [
+        ("nvfp4", "genphase"),
+        ("mxfp8_e4m3", "genphase"),
+        ("mxfp8_e5m2", "genphase"),
+        ("mxfp4_mxfp8", "genphase"),
+        ("mxfp8_e4m3", "inference"),
+    ],
+)
+def test_auto_variant_single_rank(
+    kind, requested, blackwell_bootstrap, monkeypatch, tmp_path
+):
+    if blackwell_bootstrap.world_size != 1:
+        pytest.skip("requires one rank")
+    _check_auto_variant(kind, requested, blackwell_bootstrap, monkeypatch, tmp_path)
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp4_mxfp8"])
+def test_auto_variant_multirank(kind, blackwell_bootstrap, monkeypatch, tmp_path):
+    if blackwell_bootstrap.world_size < 2:
+        pytest.skip("requires at least two ranks")
+    _check_auto_variant(kind, "genphase", blackwell_bootstrap, monkeypatch, tmp_path)
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"])
+@pytest.mark.parametrize("variant", ["inference", "genphase"])
+def test_fixed_variant_capacity_replay(
+    kind, variant, blackwell_bootstrap, monkeypatch, tmp_path
+):
+    bootstrap = blackwell_bootstrap
+    if bootstrap.world_size < 2:
+        pytest.skip("requires at least two ranks")
+    rank, world = bootstrap.rank, bootstrap.world_size
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    tuner._managed_cache = None
+    tuner._managed_stores.clear()
+    generator = torch.Generator(device="cuda").manual_seed(913 + rank)
+    hidden, intermediate = 512, 256
+    weights = moe_ep.MoEWeightPack(
+        (
+            torch.randn(4, 2 * intermediate, hidden, device="cuda", generator=generator)
+            / hidden**0.5
+        ).bfloat16(),
+        (
+            torch.randn(4, hidden, intermediate, device="cuda", generator=generator)
+            / intermediate**0.5
+        ).bfloat16(),
+    )
+    ids = (
+        torch.rand(64 - rank, 4 * world, device="cuda", generator=generator)
+        .topk(3, dim=-1)
+        .indices
+    )
+    tensors = moe_ep.MoEEpTensors(
+        torch.randn(64 - rank, hidden, device="cuda", generator=generator).bfloat16(),
+        ids.int(),
+        torch.full_like(ids, 1 / 3, dtype=torch.float32),
+    )
+    sweep = native._sweep_sm100_mega_moe
+    calls = []
+
+    def measure(*args, **kwargs):
+        assert kwargs["make_trial"] is not None
+        kwargs.update(warmup_iters=1, timed_iters=2, calls_per_sample=1)
+        kwargs["candidates"] = kwargs["candidates"][:1]
+        calls.append(args[3].config.max_tokens_per_rank)
+        return sweep(*args, **kwargs)
+
+    monkeypatch.setattr(native, "_sweep_sm100_mega_moe", measure)
+    layers = []
+    graph = torch.cuda.CUDAGraph()
+    root = str(tmp_path / "managed")
+
+    def check(output, indices, expected):
+        error = torch.tensor(pkg.output_error(output, indices, expected), device="cuda")
+        dist.all_reduce(error, op=dist.ReduceOp.MAX)
+        assert error.item() < 0.02
+
+    try:
+        for capacity in (64, 128):
+            layer = MoEEpMegaLayer(
+                bootstrap,
+                moe_ep.FleetParams(4 * world, capacity, hidden),
+                weights,
+                moe_ep.MegaConfig(
+                    megakernel=config(kind, variant),
+                    transformed_weights=layers[0].get_transformed_weights()
+                    if layers
+                    else None,
+                ),
+            )
+            layers.append(layer)
+            with autotune_v2(
+                mode="tune" if capacity == 64 else "replay", cache_root=root
+            ):
+                layer.warmup(tensors)
+            assert calls == [64]
+            assert layer.get_tuned_knobs() == layers[0].get_tuned_knobs()
+            indices, expected = pkg.sampled_reference(
+                layer._workspace, *layer.get_transformed_weights(), tensors.num_tokens
+            )
+            output = layer.forward(tensors)
+            check(output, indices, expected)
+        layer = layers[-1]
+        previous = layer._workspace
+        with torch.cuda.graph(graph):
+            captured = layer.forward(tensors)
+        with autotune_v2(cache_root=root):
+            layer.warmup(tensors)
+        assert calls == [64, 128]
+        assert layer._workspace is not previous
+        assert previous in layer._retired_tuning_workspaces
+        graph.replay()
+        torch.cuda.synchronize()
+        check(captured, indices, expected)
+        records = tuner.get_protocol_records(tuning_protocol.NAMESPACE).values()
+        capacities = [{r["problem"]["max_tokens_per_rank"] for r in records}]
+        dist.broadcast_object_list(capacities, src=0)
+        assert capacities == [{64, 128}]
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
+        fixed_knobs = {**layer.get_tuned_knobs(), "schedule_policy": ("grouped", 1)}
+        assert knob_cache.record_knobs(
+            fixed_knobs, layer._workspace.config, live_tokens=64, p50_us=1.0
+        )
+        for mode in (None, "cache"):
+            fixed = MoEEpMegaLayer(
+                bootstrap,
+                moe_ep.FleetParams(4 * world, 128, hidden),
+                None,
+                moe_ep.MegaConfig(
+                    megakernel=config(kind, variant, knobs=mode),
+                    transformed_weights=layer.get_transformed_weights(),
+                ),
+            )
+            layers.append(fixed)
+            with autotune_v2(cache_root=root):
+                fixed.warmup(tensors)
+            assert (fixed._workspace.config.schedule_policy == ("grouped", 1)) == (
+                mode == "cache"
+            )
+            assert fixed.live_token_buckets(128) == ([64] if mode == "cache" else [])
+            check(fixed.forward(tensors), indices, expected)
+        assert calls == [64, 128]
+        graph.replay()
+        torch.cuda.synchronize()
+        check(captured, indices, expected)
+        graph.reset()
+    except BaseException:
+        layers.clear()
+        raise
+    finally:
+        for layer in reversed(layers):
+            layer.destroy()
+        tuner.clear_cache()
+        tuner._managed_cache = None
+        tuner._managed_stores.clear()

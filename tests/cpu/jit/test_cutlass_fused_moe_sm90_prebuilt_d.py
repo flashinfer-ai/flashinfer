@@ -138,11 +138,25 @@ def test_other_devices_keep_generic_module(host, device):
         ),
         pytest.param({H100_MODULE}, set(), None, H100_MODULE, id="h100-aot-artifact"),
         pytest.param(
-            {GENERIC_MODULE, H20_MODULE},
-            set(),
+            {GENERIC_MODULE},
+            {"/usr/local/cuda/bin/nvcc", "ninja", "c++"},
             None,
             GENERIC_MODULE,
-            id="only-other-aot-artifacts",
+            id="generic-aot-with-toolchain",
+        ),
+        pytest.param(
+            {H100_MODULE, GENERIC_MODULE},
+            {"/usr/local/cuda/bin/nvcc", "ninja", "c++"},
+            None,
+            H100_MODULE,
+            id="h100-aot-over-generic",
+        ),
+        pytest.param(
+            {H20_MODULE},
+            {"/usr/local/cuda/bin/nvcc", "ninja", "c++"},
+            None,
+            H100_MODULE,
+            id="unrelated-h20-aot-still-jits-h100",
         ),
     ],
 )
@@ -158,24 +172,51 @@ def test_h100_requires_aot_artifact_or_compiler(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("cxx", "compilers", "expected"),
+    ("cxx", "compilers", "aot_modules", "expected"),
     [
-        pytest.param(None, set(), GENERIC_MODULE, id="missing-default-cxx"),
+        pytest.param(None, set(), set(), GENERIC_MODULE, id="missing-default-cxx"),
         pytest.param(
-            "/missing/c++", {"c++"}, GENERIC_MODULE, id="invalid-cxx-override"
+            "/missing/c++",
+            {"c++"},
+            set(),
+            GENERIC_MODULE,
+            id="invalid-cxx-override",
         ),
-        pytest.param("", {"c++"}, GENERIC_MODULE, id="empty-cxx-override"),
-        pytest.param("/opt/clang++", {"/opt/clang++"}, H100_MODULE, id="custom-cxx"),
+        pytest.param("", {"c++"}, set(), GENERIC_MODULE, id="empty-cxx-override"),
+        pytest.param(
+            "/opt/clang++",
+            {"/opt/clang++"},
+            set(),
+            H100_MODULE,
+            id="custom-cxx-without-aot",
+        ),
         pytest.param(
             "/opt/clang++ -fPIC",
             {"/opt/clang++"},
+            set(),
             H100_MODULE,
+            id="cxx-with-arguments-without-aot",
+        ),
+        pytest.param(
+            "/opt/clang++",
+            {"/opt/clang++"},
+            {GENERIC_MODULE},
+            GENERIC_MODULE,
+            id="custom-cxx",
+        ),
+        pytest.param(
+            "/opt/clang++ -fPIC",
+            {"/opt/clang++"},
+            {GENERIC_MODULE},
+            GENERIC_MODULE,
             id="cxx-with-arguments",
         ),
     ],
 )
-def test_h100_requires_host_compiler(monkeypatch, host, cxx, compilers, expected):
-    host.aot_modules = {GENERIC_MODULE}
+def test_h100_requires_host_compiler(
+    monkeypatch, host, cxx, compilers, aot_modules, expected
+):
+    host.aot_modules = aot_modules
     host.tools = {"/usr/local/cuda/bin/nvcc", "ninja"} | compilers
     if cxx is not None:
         monkeypatch.setenv("CXX", cxx)

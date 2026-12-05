@@ -92,6 +92,21 @@ V6_SPLIT_POOL_NAMES = (
     "cake_gdp_334cfa42025043287dfa",
     "cake_gdp_1e2a7c403e001992a9ab",
 )
+# The ``long_seq`` twin of each V6 program above (V6, V6 split, V6 pool, V6 split pool), in route order after them.
+V6_LONG_NAMES = (
+    "cake_gdp_211b8da4524ef7521831",
+    "cake_gdp_ed0fe549c29bfea0e630",
+    "cake_gdp_71f8debab3ae18406d42",
+    "cake_gdp_37c6028c95caba45b1b7",
+    "cake_gdp_049e6951574f25e23970",
+    "cake_gdp_7958bd9bd60ebbb84526",
+    "cake_gdp_476a8a776a1aee990a17",
+    "cake_gdp_62174fddd803bf9242d3",
+    "cake_gdp_560933fb0b3a7443d5f7",
+    "cake_gdp_96833a5d77fc47949c3f",
+    "cake_gdp_81b7da5769816dc00860",
+    "cake_gdp_d0e6f84f8cc635c32632",
+)
 # (use_initial_state, use_state_indices, store_final_state, unit_gates, unit_beta) per program group.
 V6_FLAGS = (
     (False, False, True, False, False),
@@ -579,7 +594,7 @@ def test_v6_split_plan_rules() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sm90_prefill_route_lists_the_seventeen_programs() -> None:
+def test_sm90_prefill_route_lists_the_twenty_nine_programs() -> None:
     route = loader.ROUTES[ARCH][loader.PREFILL_ROUTE]
     assert route == [
         *V6_NAMES,
@@ -588,6 +603,7 @@ def test_sm90_prefill_route_lists_the_seventeen_programs() -> None:
         *V6_SPLIT_NAMES,
         *V6_POOL_NAMES,
         *V6_SPLIT_POOL_NAMES,
+        *V6_LONG_NAMES,
     ]
     assert loader.prefill_route_modules(ARCH) == tuple(route)
     for name in V6_NAMES:
@@ -616,12 +632,96 @@ def test_sm90_prefill_route_lists_the_seventeen_programs() -> None:
             )
             assert record["build"].get("state_dtype", "f32") == dtype
             assert bool(record["build"].get(loader.PREFILL_SPLIT_FLAG)) is split
+    shipped = (*V6_NAMES, *V6_SPLIT_NAMES, *V6_POOL_NAMES, *V6_SPLIT_POOL_NAMES)
+    for name, twin in zip(shipped, V6_LONG_NAMES, strict=True):
+        record = loader.MODULES[name]
+        assert loader.MODULES[twin]["build"] == {**record["build"], "long_seq": True}
+        assert loader.MODULES[twin]["select_rule"] == {
+            **record["select_rule"],
+            "long_seq": True,
+        }
+    assert loader.PREFILL_LONG_FLAG == "long_seq"
     # no other record of the prefill role is delivered for sm_90a
     assert {
         name
         for name, record in loader.MODULES.items()
         if record["role"] == "prefill" and ARCH in record["arches"]
     } == set(route)
+
+
+def _scanned_prefill_module(
+    arch: str, body: str | None, state_dtype: str, wanted: dict[str, bool]
+) -> list[str]:
+    """The programs a walk of the whole ``prefill`` route selects (the rule before the static index): a rule matches
+    when each wanted flag equals what it spells (a flag it does not spell is off) and it spells no other flag on."""
+    found = []
+    for name in loader.prefill_route_modules(arch):
+        record = loader.MODULES[name]
+        rule = record["select_rule"]
+        if rule.get("kind") != "prefill_flags" or (
+            body is not None and record["body"] != body
+        ):
+            continue
+        if str(record["build"].get("state_dtype", "f32")) != state_dtype:
+            continue
+        spelled = {flag: bool(value) for flag, value in rule.items() if flag != "kind"}
+        if all(spelled.get(f, False) == v for f, v in wanted.items()) and not any(
+            v for f, v in spelled.items() if f not in wanted
+        ):
+            found.append(name)
+    return found
+
+
+def test_selected_prefill_module_equals_a_walk_of_the_route() -> None:
+    """On every architecture with a ``prefill`` route, for every body filter, state dtype and combination of the
+    six flags and the further flags the records spell (``split_items``, ``use_output_state_indices``, ``long_seq``,
+    each asked on, asked off or not asked), the indexed selection returns the one program a walk of the route
+    finds, and refuses where the walk finds none or several."""
+    further = ("split_items", "use_output_state_indices", loader.PREFILL_LONG_FLAG)
+    checked = 0
+    for arch, routes in loader.ROUTES.items():
+        if not routes.get(loader.PREFILL_ROUTE):
+            continue
+        names = loader.prefill_route_modules(arch)
+        bodies = (None, *sorted({loader.MODULES[n]["body"] for n in names}))
+        for body, dtype, base, extra in itertools.product(
+            bodies,
+            ("f32", "bf16", "f16"),
+            itertools.product((False, True), repeat=5),
+            itertools.product((None, False, True), repeat=len(further)),
+        ):
+            flags = dict(
+                zip(
+                    (
+                        "use_initial_state",
+                        "use_state_indices",
+                        "store_final_state",
+                        "unit_gates",
+                        "unit_beta",
+                    ),
+                    base,
+                    strict=True,
+                )
+            )
+            flags.update(
+                {f: v for f, v in zip(further, extra, strict=True) if v is not None}
+            )
+            wanted = {**flags, "segment_pass": False}
+            expected = _scanned_prefill_module(arch, body, dtype, wanted)
+            if len(expected) == 1:
+                assert (
+                    loader.selected_prefill_module(
+                        arch, body=body, state_dtype=dtype, **flags
+                    )
+                    == expected[0]
+                )
+                checked += 1
+            else:
+                with pytest.raises(ValueError, match=f"{len(expected)} programs of"):
+                    loader.selected_prefill_module(
+                        arch, body=body, state_dtype=dtype, **flags
+                    )
+    assert checked >= len(loader.ROUTES[ARCH][loader.PREFILL_ROUTE])
 
 
 def test_selected_prefill_module_filters_by_body() -> None:

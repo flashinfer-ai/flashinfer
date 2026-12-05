@@ -334,6 +334,11 @@ def test_moe_finalize_allreduce_unified_api_cake() -> None:
     dtype = torch.float16
     if world_size > torch.cuda.device_count():
         pytest.skip(f"world_size {world_size} > available GPUs")
+    if any(
+        torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3))
+        for rank in range(world_size)
+    ):
+        pytest.skip("Cake MoE finalize requires SM100 or SM103 on every rank")
 
     np.random.seed(42)
     torch.manual_seed(42)

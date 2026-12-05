@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 
 import torch
 
@@ -24,6 +24,9 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import
     Nvfp4BlockSize,
     swizzled_flat_sf_size,
 )
+
+if TYPE_CHECKING:
+    from flashinfer.moe_ep.tensors import MoEEpTensors
 
 BlockScaledQuantKind = Literal["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"]
 BlockScaledTokenBackMode = Literal[
@@ -565,6 +568,7 @@ class BlockScaledSymmBuffer:
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None
         self._staged_tokens: Optional[int] = None
+        self._tuning_inputs: tuple[MoEEpTensors, bool] | None = None
         self._destroyed = False
 
         self._validate_batch_invariant_scalars()

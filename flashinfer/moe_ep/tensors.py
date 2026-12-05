@@ -29,8 +29,10 @@ class EplbRouting:
     ``local_token_row * 2654435769`` modulo its replica count. Negative or
     out-of-range IDs and invalid replica counts produce masked routes.
     Counts accumulate in ``expert_load`` only when enabled and for rows below
-    ``num_unpadded_tokens``. Mark any padding that should skip dispatch with
-    ``-1`` in the input IDs.
+    ``num_unpadded_tokens``. Unmasked logical IDs must be unique within each
+    row, and active physical replicas must be disjoint across logical experts,
+    including during map updates. Mark any padding that should skip dispatch
+    with ``-1`` in the input IDs.
 
     Keep the tensors and their addresses alive until all CUDA graphs that
     reference them are retired. Update tensor contents in place with stream

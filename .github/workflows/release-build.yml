@@ -1,6 +1,8 @@
 name: Release Build
 
-# Shared build pipeline of release.yml and nightly-release.yml: the
+# Keep this workflow pinned to main in the runner-group workflow allowlist.
+
+# Shared build pipeline of release.yml and nightly-release-dispatch.yml: the
 # flashinfer-python sdist/wheel, the flashinfer-cubin wheel, the JIT-cache
 # provider and shim wheels, and the provider-set validation. It uploads
 # artifacts to the calling run (flashinfer-python-dist, flashinfer-cubin-wheel,
@@ -11,11 +13,11 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: 'Ref to check out (empty: the calling workflow commit)'
+        description: 'Source ref to verify (empty: the approved triggering source)'
         type: string
         default: ''
       repository:
-        description: 'Repository to check out (empty: the calling repository)'
+        description: 'Source repository to verify (empty: the approved repository)'
         type: string
         default: ''
       dev_suffix:
@@ -52,9 +54,19 @@ permissions:
   contents: read
 
 jobs:
+  authorize:
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-authorize.yml@main
+    with:
+      kind: wheel
+      ref: ${{ inputs.ref }}
+      repository: ${{ inputs.repository }}
+
   setup:
+    needs: authorize
     runs-on: ubuntu-latest
     outputs:
+      ref: ${{ needs.authorize.outputs.ref }}
+      repository: ${{ needs.authorize.outputs.repository }}
       jit_cache_provider_matrix: ${{ steps.cuda-versions.outputs.providers }}
       jit_cache_shim_matrix: ${{ steps.cuda-versions.outputs.shims }}
       runtime_cuda_matrix: ${{ steps.cuda-versions.outputs.runtime }}
@@ -62,8 +74,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.authorize.outputs.ref }}
+          repository: ${{ needs.authorize.outputs.repository }}
 
       - name: Validate CUDA configuration
         run: python3 ci/validate_cuda_versions.py
@@ -82,8 +94,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
           submodules: true
 
       - name: Set up Python
@@ -121,8 +133,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
           submodules: true
 
       - name: Set up Python
@@ -227,8 +239,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
           submodules: true
 
       - name: Build and validate provider wheel
@@ -289,8 +301,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
 
       # The shim is a metadata-only wheel: it needs no torch, CUDA toolkit or
       # builder image, so it builds on the runner's own Python.
@@ -330,8 +342,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
 
       - name: Set up Python
         uses: actions/setup-python@v5

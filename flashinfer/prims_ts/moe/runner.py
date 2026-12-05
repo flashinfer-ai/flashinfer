@@ -585,16 +585,19 @@ class _PrimsTsMoERunnerMixin:
             routing_logits=None,
         )
         enable_pdl = bool(kwargs.get("enable_pdl", False))
+        do_finalize = bool(kwargs.get("do_finalize", True))
         self._cache_key_static_extras = (
             ("enable_pdl", enable_pdl),
-            ("do_finalize", bool(kwargs.get("do_finalize", True))),
+            ("do_finalize", do_finalize),
             (
                 "zero_rows_without_local_expert",
                 bool(kwargs.get("zero_rows_without_local_expert", True)),
             ),
             (
+                # Key the effective flag: without do_finalize nothing is fused.
                 "use_fused_finalize",
-                bool(
+                do_finalize
+                and bool(
                     kwargs.get(
                         "use_fused_finalize", getattr(self, "use_fused_finalize", False)
                     )
@@ -1843,6 +1846,12 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 f"Config not supported by Prims-TS NVFP4 kernel ({reason})"
             )
 
+        routing_metadata = kwargs.get("routing_metadata")
+        if routing_metadata is not None and routing_metadata.tile_n != pair.tile_n:
+            raise ValueError(
+                f"routing_metadata tile_n={routing_metadata.tile_n} does not match "
+                f"the tactic's tile_n={pair.tile_n}"
+            )
         fc1_cfg = pair.fc1.cfg.build()
         fc2_cfg = pair.fc2.cfg.build()
         # Routing and finalization use the PDL mode resolved for both GEMMs.
@@ -1851,6 +1860,11 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         if fused_finalize_requested(self, kwargs) and supports_fused_finalize(fc2_cfg):
             fc2_cfg = _fused_finalize_config(fc2_cfg)
             fuse_finalize = bool(fc2_cfg.fuse_moe_finalize)
+        if fuse_finalize and routing_metadata is not None:
+            raise ValueError(
+                "routing_metadata requires use_fused_finalize=False: fused finalize "
+                "reads a route map only the routing kernel writes"
+            )
 
         # Reject unsupported views before routing or zeroing can modify output.
         if fuse_finalize:
@@ -1911,6 +1925,8 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             int(kwargs.get("weight_layout", self.weight_layout)),
             int(self.activation_type),
             kwargs.get("norm_topk_prob", True),
+            # Prebuilt metadata for the tactic's tile replaces the routing kernel.
+            [] if routing_metadata is None else list(routing_metadata.tensors()),
             kwargs.get("routing_replay_out"),
         )
         routing_tensors = _torch_views_of_ffi_tensors(routing_out)

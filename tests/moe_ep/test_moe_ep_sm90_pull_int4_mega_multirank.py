@@ -76,7 +76,7 @@ def _inputs(rank, world, hidden, tokens, pattern, launch):
     )
 
 
-def _reference(raw, hidden, ids, weights, intermediate):
+def _reference(raw, hidden, ids, weights, intermediate, fc2_scale_k=64):
     """Independent raw-weight and BF16-input oracle for every source rank."""
     import torch
 
@@ -100,9 +100,9 @@ def _reference(raw, hidden, ids, weights, intermediate):
         _decode(raw[0].flatten(0, 1), raw[2].flatten(0, 1)),
         _decode(raw[1].flatten(0, 1), raw[3].flatten(0, 1)),
     )
-    return reference(operands, legs, world * tokens, intermediate, CLAMP).reshape(
-        world, tokens, width
-    )
+    return reference(
+        operands, legs, world * tokens, intermediate, CLAMP, fc2_scale_k
+    ).reshape(world, tokens, width)
 
 
 @pytest.mark.parametrize(
@@ -110,8 +110,9 @@ def _reference(raw, hidden, ids, weights, intermediate):
     [(384, 384, 128, False), (768, 512, 256, True)],
     ids=["k128-raw", "k256-prepared-graph"],
 )
+@pytest.mark.parametrize("fc2_act_scale_k", (64, 128), ids=("h64", "h128"))
 def test_int4_public_multirank_reference_reuse_and_graph(
-    hidden, intermediate, tile_k, prepared
+    hidden, intermediate, tile_k, prepared, fc2_act_scale_k
 ):
     import torch
     import torch.distributed as dist
@@ -165,6 +166,7 @@ def test_int4_public_multirank_reference_reuse_and_graph(
                 top_k=world,
                 gate_up_clamp=CLAMP,
                 knobs=tactic,
+                fc2_act_scale_k=fc2_act_scale_k,
             ),
             quantize_input=True,
             preprocess_weights=not prepared,
@@ -212,7 +214,7 @@ def test_int4_public_multirank_reference_reuse_and_graph(
             if workspace is None:
                 workspace = layer._workspace
             assert layer._workspace is workspace
-            expected = _reference(global_raw, *gathered, intermediate)
+            expected = _reference(global_raw, *gathered, intermediate, fc2_act_scale_k)
             global_actual = _gather(actual)
             assert torch.isfinite(global_actual).all()
             torch.testing.assert_close(global_actual, expected, atol=0.02, rtol=0.02)

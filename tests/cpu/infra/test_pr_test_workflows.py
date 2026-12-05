@@ -353,6 +353,33 @@ def test_admission_accepts_approved_no_snapshot_events(admit, event, ref):
     assert admit(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)["checkout_sha"] == MERGE
 
 
+@pytest.mark.parametrize("position", [2, 3], ids=["middle", "top"])
+def test_admission_accepts_stack_targeting_main(admit, position):
+    """Authorize middle and top PRs whose stack targets main indirectly."""
+
+    def update(event):
+        pr = event["pull_request"]
+        pr["base"]["ref"] = "lower-pr-branch"
+        pr["stack"] = {"base": {"ref": "main"}, "position": position, "size": 3}
+
+    assert admit(event_update=update)["checkout_sha"] == MERGE
+
+
+@pytest.mark.parametrize(
+    "trunk,repository", [("release", REPO), ("main", "outsider/repo")]
+)
+def test_stack_metadata_does_not_bypass_target_restrictions(admit, trunk, repository):
+    """Reject stacks targeting another trunk or based in another repository."""
+
+    def update(event):
+        pr = event["pull_request"]
+        pr["base"] = {"ref": "lower-pr-branch", "repo": {"full_name": repository}}
+        pr["stack"] = {"base": {"ref": trunk}, "position": 2, "size": 3}
+
+    with pytest.raises(SystemExit, match="Self-hosted CI requires"):
+        admit(event_update=update)
+
+
 @pytest.mark.parametrize("parents", [[BASE], [BASE, "f" * 40]])
 def test_ordinary_run_rejects_merge_not_containing_event_head(admit, parents):
     with pytest.raises(SystemExit, match="merge does not match"):
@@ -399,11 +426,24 @@ def test_admission_rejects_unapproved_events(admit, event_update, env):
 @pytest.mark.parametrize(
     "label,paginated", [("run-ci-focused", True), ("run-ci", False)]
 )
-def test_snapshot_admission_returns_verified_source(admit, label, paginated):
+@pytest.mark.parametrize("stacked", [False, True], ids=["direct", "stacked"])
+def test_snapshot_admission_returns_verified_source(admit, label, paginated, stacked):
+    """Verify snapshot source outputs for direct and stacked PRs with either label."""
+
+    def update(event):
+        event["label"]["name"] = label
+        if stacked:
+            event["pull_request"]["base"]["ref"] = "lower-pr-branch"
+            event["pull_request"]["stack"] = {
+                "base": {"ref": "main"},
+                "position": 2,
+                "size": 3,
+            }
+
     statuses = published_snapshot()
     pages = [[status] for status in statuses] if paginated else [statuses]
     outputs = admit(
-        event_update=lambda event: event["label"].update(name=label),
+        event_update=update,
         statuses=pages,
         INPUT_CHECKOUT=HEAD,
         INPUT_BASE=BASE,
