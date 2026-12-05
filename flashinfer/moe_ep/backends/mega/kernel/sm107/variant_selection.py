@@ -260,6 +260,10 @@ class _VariantProtocol:
             self.warmup_iters,
             self.timed_iters,
             self.install_winner,
+            # Agree on the actual scalar independently of its timing key.
+            None
+            if context.skipped
+            else getattr(owner.workspace.config, "input_norm_const", 1.0),
         )
         if any(value != controls for value in backend._gather(controls)):
             raise ValueError("EP ranks disagree on variant tuning controls")

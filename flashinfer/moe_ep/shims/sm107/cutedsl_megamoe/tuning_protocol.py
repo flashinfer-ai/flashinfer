@@ -187,6 +187,8 @@ class RubinTuningProtocol:
             config["batch_invariant_fingerprint"] = (
                 block_scaled_batch_invariant_fingerprint(self.cfg, arch="sm_107")
             )
+        elif self.make_trial is not None and "input_norm_const" in config:
+            config["input_norm_const"] = 1.0
         device = None
         if torch.cuda.is_available():
             props = torch.cuda.get_device_properties(torch.cuda.current_device())
