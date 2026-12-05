@@ -12,24 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM90 (Hopper) experimental backend for :class:`flashinfer.mamba.SSDCombined`
-and :func:`flashinfer.mamba.ssd_combined_fwd`: Mamba2 SSD chunked prefill.
-See README.md; tracking issue flashinfer-ai/flashinfer#9563."""
+"""SM90 (Hopper) experimental backend for :func:`flashinfer.mamba.ssd_combined_fwd`:
+Mamba2 SSD chunked prefill. See README.md; tracking issue
+flashinfer-ai/flashinfer#9563.
 
-from .runtime import (
-    bmm_cb,
-    chunk_cumsum,
-    chunk_scan,
-    chunk_state,
-    pass_state,
-    sm90_ssd_combined_fwd,
-)
+This package init stays import-light (no JIT or kernel imports at load time) so
+that probing :mod:`.support` never imports :mod:`.runtime` or :mod:`.jit`.
+"""
 
-__all__ = [
+from __future__ import annotations
+
+import importlib
+
+_RUNTIME_EXPORTS = (
     "bmm_cb",
     "chunk_cumsum",
     "chunk_scan",
     "chunk_state",
     "pass_state",
     "sm90_ssd_combined_fwd",
-]
+)
+
+__all__ = [*_RUNTIME_EXPORTS]
+
+
+def __getattr__(name: str):
+    if name in _RUNTIME_EXPORTS:
+        runtime = importlib.import_module(".runtime", __name__)
+        value = getattr(runtime, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_RUNTIME_EXPORTS))

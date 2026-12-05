@@ -16,12 +16,17 @@
 experimental SM90 Mamba2 SSD prefill backend (Issue #9563)."""
 
 import math
+import os
+import subprocess
+import sys
+import warnings
 from typing import Optional, Tuple
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from flashinfer.api_logging import ExperimentalWarning
 from flashinfer.experimental.sm90_ssd_combined import (
     bmm_cb,
     chunk_cumsum,
@@ -30,19 +35,21 @@ from flashinfer.experimental.sm90_ssd_combined import (
     pass_state,
     sm90_ssd_combined_fwd,
 )
-from flashinfer.utils import get_compute_capability
+from flashinfer.experimental.sm90_ssd_combined.support import (
+    sm90_ssd_combined_requirement,
+)
+from flashinfer.utils import is_sm90a_supported
 
 
 def _is_sm90() -> bool:
     if not torch.cuda.is_available():
         return False
-    major, _ = get_compute_capability(torch.device("cuda"))
-    return major == 9
+    return is_sm90a_supported(torch.device("cuda"))
 
 
 _requires_sm90 = pytest.mark.skipif(
     not _is_sm90(),
-    reason="SM90 Mamba2 SSD prefill tests require an SM90 (Hopper) GPU",
+    reason="SM90 Mamba2 SSD prefill tests require an SM90a (Hopper) GPU with CUDA >= 12.3",
 )
 
 
@@ -1886,3 +1893,261 @@ def test_multi_sku_sm_count_routing(monkeypatch, sm_count):
         **inputs, cu_seqlens=cu_seqlens, dt_softplus=True
     )
     _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+
+# ==============================================================================
+# Section J: Support Checker, Public Dispatch, Warning & Feature-Gate Tests
+# ==============================================================================
+
+
+def _make_cpu_dummy_inputs():
+    x = torch.empty((1, 128, 4, 64), dtype=torch.bfloat16)
+    dt = torch.empty((1, 128, 4), dtype=torch.float32)
+    A = torch.empty((4,), dtype=torch.float32)
+    B = torch.empty((1, 128, 1, 128), dtype=torch.bfloat16)
+    C = torch.empty((1, 128, 1, 128), dtype=torch.bfloat16)
+    return dict(x=x, dt=dt, A=A, B=B, C=C)
+
+
+def test_support_metadata_and_lazy_import_cpu():
+    """CPU-only: support checker carries experimental/SM90 metadata and stays import-light."""
+    assert getattr(sm90_ssd_combined_requirement, "is_experimental", False)
+    assert sm90_ssd_combined_requirement.is_compute_capability_supported(90)
+    assert not sm90_ssd_combined_requirement.is_compute_capability_supported(80)
+    assert not sm90_ssd_combined_requirement.is_compute_capability_supported(100)
+
+    # Importing support in a fresh interpreter must NOT pull in runtime or jit.
+    code = (
+        "import json, sys\n"
+        "from flashinfer.experimental.sm90_ssd_combined.support import "
+        "sm90_ssd_combined_requirement\n"
+        "loaded = [m for m in sys.modules if m.startswith("
+        "'flashinfer.experimental.sm90_ssd_combined')]\n"
+        "print(json.dumps(sorted(loaded)))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    loaded = proc.stdout.strip().splitlines()[-1]
+    assert "runtime" not in loaded
+    assert "jit" not in loaded
+
+
+def test_support_rejects_cpu_and_deferred_features():
+    """CPU-only: support checker fails closed on CPU tensors and deferred Cake features."""
+    dummy = _make_cpu_dummy_inputs()
+
+    assert sm90_ssd_combined_requirement(**dummy, backend="auto") is False
+    with pytest.raises(ValueError, match="CUDA"):
+        sm90_ssd_combined_requirement(**dummy, backend="sm90_cuda")
+
+    # Deferred Cake-specific features reject before device checks
+    deferred_cases = [
+        dict(checkpoint_token_indices=torch.zeros(1, dtype=torch.int32)),
+        dict(checkpoint_state_slots=torch.zeros(1, dtype=torch.int32)),
+        dict(
+            checkpoint_states=torch.zeros(1, 4, 64, 128, dtype=torch.bfloat16),
+        ),
+        dict(initial_state_slots=torch.zeros(1, dtype=torch.int32)),
+        dict(final_state_slots=torch.zeros(1, dtype=torch.int32)),
+        dict(initial_state_flags=torch.ones(1, dtype=torch.bool)),
+        dict(null_slot_id=0),
+        dict(chunk_indices=torch.zeros(1, dtype=torch.int32)),
+        dict(chunk_offsets=torch.zeros(1, dtype=torch.int32)),
+        dict(seq_chunk_cumsum=torch.zeros(2, dtype=torch.int32)),
+        dict(update_seq_chunk_cumsum=True),
+    ]
+    for extra in deferred_cases:
+        assert sm90_ssd_combined_requirement(**dummy, **extra, backend="auto") is False
+        with pytest.raises(ValueError):
+            sm90_ssd_combined_requirement(**dummy, **extra, backend="sm90_cuda")
+
+
+@_requires_sm90
+@pytest.mark.parametrize("varlen", [False, True], ids=["batched", "varlen"])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_public_ssd_combined_fwd_explicit_sm90_cuda(varlen, state_dtype):
+    """Public flashinfer.mamba.ssd_combined_fwd(..., backend='sm90_cuda') matches FP64."""
+    mamba = pytest.importorskip("flashinfer.mamba.ssd_combined")
+    ssd_combined_fwd = mamba.ssd_combined_fwd
+
+    if varlen:
+        lengths = (170, 0, 210)
+        inputs = _make_varlen_inputs(
+            lengths,
+            nheads=8,
+            ngroups=2,
+            headdim=64,
+            dstate=128,
+            use_z=True,
+            use_initial_states=True,
+            state_dtype=state_dtype,
+            seed=401,
+        )
+        cu_seqlens, _ = _make_varlen_metadata(lengths)
+        extra = dict(cu_seqlens=cu_seqlens)
+    else:
+        inputs = _make_inputs(
+            batch=2,
+            seqlen=300,
+            nheads=8,
+            ngroups=2,
+            headdim=64,
+            dstate=128,
+            use_z=True,
+            use_initial_states=True,
+            state_dtype=state_dtype,
+            seed=409,
+        )
+        extra = {}
+
+    ref_out, ref_fs = _fp64_reference(**inputs, **extra, dt_softplus=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ExperimentalWarning)
+        got_out, got_fs = ssd_combined_fwd(
+            **inputs,
+            **extra,
+            dt_softplus=True,
+            state_dtype=state_dtype,
+            backend="sm90_cuda",
+        )
+    assert got_fs is not None and got_fs.dtype == state_dtype
+    fs_tol = (
+        1e-2
+        if state_dtype == torch.bfloat16
+        else (2e-3 if state_dtype == torch.float16 else 1e-3)
+    )
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs, fs_rel_l2_tol=fs_tol)
+
+
+@_requires_sm90
+def test_public_ssd_combined_fwd_rejects_invalid_and_deferred():
+    """Public ssd_combined_fwd rejects unknown backends and deferred features on sm90_cuda."""
+    mamba = pytest.importorskip("flashinfer.mamba.ssd_combined")
+    ssd_combined_fwd = mamba.ssd_combined_fwd
+
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=128,
+        nheads=4,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=False,
+        seed=419,
+    )
+
+    with pytest.raises(ValueError, match="backend must be"):
+        ssd_combined_fwd(**inputs, backend="nonexistent")
+
+    with pytest.raises(ValueError, match="checkpoint"):
+        ssd_combined_fwd(
+            **inputs,
+            checkpoint_token_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            backend="sm90_cuda",
+        )
+
+    with pytest.raises(ValueError, match="state-pool"):
+        ssd_combined_fwd(
+            **inputs,
+            initial_state_slots=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            backend="sm90_cuda",
+        )
+
+    with pytest.raises(ValueError, match="chunk_indices"):
+        ssd_combined_fwd(
+            **inputs,
+            chunk_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            backend="sm90_cuda",
+        )
+
+    non_contig_x = inputs["x"].transpose(1, 2).contiguous().transpose(1, 2)
+    with pytest.raises(ValueError, match="contiguous"):
+        ssd_combined_fwd(
+            **{**inputs, "x": non_contig_x},
+            backend="sm90_cuda",
+        )
+
+
+@_requires_sm90
+def test_public_ssd_combined_fwd_warning_and_auto_gate_subprocess():
+    """Verify ExperimentalWarning-once and FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS gate."""
+    pytest.importorskip("flashinfer.mamba.ssd_combined")
+
+    common_setup = (
+        "import warnings, torch\n"
+        "from flashinfer.api_logging import ExperimentalWarning\n"
+        "from flashinfer.mamba.ssd_combined import ssd_combined_fwd\n"
+        "dev = torch.device('cuda')\n"
+        "x = torch.randn(1, 128, 4, 64, dtype=torch.bfloat16, device=dev)\n"
+        "dt = torch.randn(1, 128, 4, dtype=torch.float32, device=dev)\n"
+        "A = -torch.ones(4, dtype=torch.float32, device=dev)\n"
+        "B = torch.randn(1, 128, 1, 128, dtype=torch.bfloat16, device=dev)\n"
+        "C = torch.randn(1, 128, 1, 128, dtype=torch.bfloat16, device=dev)\n"
+    )
+
+    env_off = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS"
+    }
+
+    # 1. Explicit backend="sm90_cuda" works without env var and warns exactly once.
+    explicit_code = (
+        common_setup
+        + "with warnings.catch_warnings(record=True) as caught:\n"
+        + "    warnings.simplefilter('always', ExperimentalWarning)\n"
+        + "    out1, fs1 = ssd_combined_fwd(x, dt, A, B, C, backend='sm90_cuda')\n"
+        + "    out2, fs2 = ssd_combined_fwd(x, dt, A, B, C, backend='sm90_cuda')\n"
+        + "hits = [w for w in caught if issubclass(w.category, ExperimentalWarning)]\n"
+        + "assert len(hits) == 1, f'expected 1 ExperimentalWarning, got {len(hits)}'\n"
+        + "assert fs1 is not None and fs1.dtype == torch.bfloat16\n"
+        + "assert torch.equal(out1, out2)\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", explicit_code],
+        env=env_off,
+        check=True,
+        timeout=300,
+    )
+
+    # 2. backend="auto" without env var refuses to silently pick sm90_cuda.
+    auto_off_code = (
+        common_setup
+        + "try:\n"
+        + "    ssd_combined_fwd(x, dt, A, B, C, backend='auto')\n"
+        + "except RuntimeError as exc:\n"
+        + "    assert 'FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1' in str(exc), str(exc)\n"
+        + "else:\n"
+        + "    raise AssertionError('expected RuntimeError without opt-in env var')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", auto_off_code],
+        env=env_off,
+        check=True,
+        timeout=300,
+    )
+
+    # 3. backend="auto" WITH env var selects sm90_cuda and warns once.
+    env_on = {**env_off, "FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS": "1"}
+    auto_on_code = (
+        common_setup
+        + "with warnings.catch_warnings(record=True) as caught:\n"
+        + "    warnings.simplefilter('always', ExperimentalWarning)\n"
+        + "    out, fs = ssd_combined_fwd(x, dt, A, B, C, backend='auto')\n"
+        + "    ssd_combined_fwd(x, dt, A, B, C, backend='auto')\n"
+        + "hits = [w for w in caught if issubclass(w.category, ExperimentalWarning)]\n"
+        + "assert len(hits) == 1, f'expected 1 ExperimentalWarning, got {len(hits)}'\n"
+        + "assert torch.isfinite(out).all() and fs is not None and fs.dtype == torch.bfloat16\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", auto_on_code],
+        env=env_on,
+        check=True,
+        timeout=300,
+    )
