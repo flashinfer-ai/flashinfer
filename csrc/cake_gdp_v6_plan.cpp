@@ -2989,6 +2989,135 @@ CAKE_ZX_NO_CONTRACT void ZxListAssign(double* T, i64 grid, i64 run, double tau, 
   }
 }
 
+// The list schedule of the correction tile groups (``_zx_tiles`` sg / ls, ``_zx_table_mi``) of a run
+// word R: group g (in this order: ready time rd[g], nbs[g] tiles) to the CTA that can start it
+// first, the lowest-index CTA free by rd[g] (a bit set), else the earliest free one (then the
+// lowest index); that CTA's time then its start plus tau nbs[g]. ``T``: the CTAs' first free times
+// (updated, all >= 0); gcta[g] the group's CTA, cnt[c] += nbs[g]. The ready times never decrease
+// along the groups. The waiting CTAs are in (time, index) order: the CTAs not yet given a group
+// sorted once (queue R, taken from the front only) and per tile count nb a FIFO (queue nb - 1) of
+// the CTAs that took a group of nb tiles (pushed in (time, index) order: a push that rounds onto an
+// equal time with a lower index is sorted in place). Each queue's head is kept as (time bits,
+// index): a non-negative double's bits order as the double, so the earliest waiting CTA is an
+// integer minimum of R + 1 keys, without branches. ``qs``: room for R ngroups + grid indices.
+template <int R>
+CAKE_ZX_NO_CONTRACT void ZxListAssignB(double* T, i64 grid, double tau, const double* rd,
+                                       const uint8_t* nbs, i64 ngroups, uint16_t* gcta,
+                                       int32_t* cnt, uint16_t* qs) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  constexpr int NQ = R + 1;
+  auto bits = [](double v) {  // v + 0.0: a -0.0 keys as +0.0
+    const double w = v + 0.0;
+    uint64_t b;
+    std::memcpy(&b, &w, sizeof b);
+    return b;
+  };
+  auto before = [T](uint16_t a, uint16_t b) { return T[a] < T[b] || (T[a] == T[b] && a < b); };
+  i64 head[NQ], tail[NQ], base[NQ];
+  uint64_t hk[NQ];
+  uint32_t hc[NQ];
+  for (int k = 0; k < NQ; ++k) {
+    head[k] = tail[k] = 0;
+    base[k] = k * ngroups;
+    hk[k] = ~uint64_t{0};
+    hc[k] = 0xffff;
+  }
+  uint16_t* init = qs + base[R];
+  for (i64 c = 0; c < grid; ++c) init[c] = static_cast<uint16_t>(c);
+  std::sort(init, init + grid, before);
+  tail[R] = grid;
+  hk[R] = bits(T[init[0]]);
+  hc[R] = init[0];
+  auto least = [&]() -> int {
+    int at = 0;
+    uint64_t bk = hk[0];
+    uint32_t bc = hc[0];
+    for (int k = 1; k < NQ; ++k) {
+      const bool lt = (hk[k] < bk) | ((hk[k] == bk) & (hc[k] < bc));
+      at = lt ? k : at;
+      bk = lt ? hk[k] : bk;
+      bc = lt ? hc[k] : bc;
+    }
+    return at;
+  };
+  // pop queue k's head (its next index, else the empty key)
+  auto advance = [&](int k) {
+    const i64 h = ++head[k];
+    const bool more = h < tail[k];
+    const uint16_t n = qs[base[k] + (more ? h : 0)];
+    hc[k] = more ? n : 0xffffu;
+    hk[k] = more ? bits(T[n]) : ~uint64_t{0};
+  };
+  // a push of CTA c (its time set) to FIFO nb - 1
+  auto push = [&](i64 nb, uint16_t c) {
+    const int k = static_cast<int>(nb - 1);
+    uint16_t* f = qs + base[k];
+    const i64 h = head[k];
+    i64 i = tail[k]++;
+    f[i] = c;
+    for (; i > h && before(f[i], f[i - 1]); --i) std::swap(f[i], f[i - 1]);
+    if (i == h) {
+      hc[k] = f[h];
+      hk[k] = bits(T[f[h]]);
+    }
+  };
+  uint64_t ready[16];
+  const i64 nw = (grid + 63) / 64;
+  for (i64 w = 0; w < nw; ++w) ready[w] = 0;
+  i64 nready = 0;
+  int lat = least();
+  for (i64 g = 0; g < ngroups; ++g) {
+    const double r = rd[g];
+    const uint64_t rb = bits(r);
+    const i64 nb = nbs[g];
+    while (hk[lat] <= rb) {
+      const uint16_t c = static_cast<uint16_t>(hc[lat]);
+      ready[c >> 6] |= uint64_t{1} << (c & 63);
+      ++nready;
+      advance(lat);
+      lat = least();
+    }
+    uint16_t c;
+    if (nready > 0) {
+      i64 wi = 0;
+      while (ready[wi] == 0) ++wi;
+      c = static_cast<uint16_t>(wi * 64 + __builtin_ctzll(ready[wi]));
+      ready[wi] &= ready[wi] - 1;
+      --nready;
+      T[c] = r + tau * static_cast<double>(nb);
+    } else {
+      c = static_cast<uint16_t>(hc[lat]);
+      advance(lat);
+      T[c] = T[c] + tau * static_cast<double>(nb);
+    }
+    push(nb, c);
+    lat = least();
+    gcta[g] = c;
+    cnt[c] += static_cast<int32_t>(nb);
+  }
+}
+
+// ``ZxListAssignB`` for run words 1, 2 and 4; false for another run word (the caller's general
+// schedule then runs).
+CAKE_ZX_NO_CONTRACT bool ZxListAssignFast(double* T, i64 grid, i64 run, double tau, const double* rd,
+                                          const uint8_t* nbs, i64 ngroups, uint16_t* gcta,
+                                          int32_t* cnt) {
+  if ((run != 1 && run != 2 && run != 4) || grid <= 0 || grid > 1024) return false;
+  for (i64 c = 0; c < grid; ++c)
+    if (!(T[c] >= 0.0)) return false;
+  if (ngroups > 0 && !(rd[0] >= 0.0)) return false;  // the ready times never decrease
+  Vec<uint16_t> qs(static_cast<size_t>(run * ngroups + grid));
+  if (run == 1)
+    ZxListAssignB<1>(T, grid, tau, rd, nbs, ngroups, gcta, cnt, qs.data());
+  else if (run == 2)
+    ZxListAssignB<2>(T, grid, tau, rd, nbs, ngroups, gcta, cnt, qs.data());
+  else
+    ZxListAssignB<4>(T, grid, tau, rd, nbs, ngroups, gcta, cnt, qs.data());
+  return true;
+}
+
 // A piece of the multi-item fill: its double CTA, start and end (us) and blocks.
 struct ZxMiPiece {
   i64 cta;
@@ -3329,7 +3458,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   }
   Vec<uint16_t> gcta(ngroups);
   Vec<int32_t> cnt(grid, 0);
-  ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data());
+  if (!ZxListAssignFast(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data()))
+    ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data());
   const i64 tcap = 3 * mx;
   const i64 ncu = static_cast<i64>(cu.size());
   const i64 total_words =
