@@ -26055,6 +26055,46 @@ ZX_MI_MIN_SPAN = 4  # the least blocks of a multi-item layout's ZI segment
 ZX_MI_PHI = 0.45  # the model's share of a double CTA's second row before its first row is done (pass 0 of both first)
 ZX_MI_BRACKET = 32.0  # the end time search's bracket (us) below the end time of the layout without double CTAs
 ZX_MI_BISECT = 16  # its bisection steps (the end time within 32 / 2^16 us)
+# the multi-item end time of each block count of a ZX_MI class at one SM count, (arch, heads, least / most length,
+# least 1-token count, SM count) -> (first block count, end times): ``_zx_mi_end`` of the class, kept here so that a
+# call reads its end time instead of searching it (a call of another SM count searches; test_cake_gdp_zx_route checks
+# every entry against the search)
+ZX_MI_ENDS: dict[tuple, tuple[int, tuple[float, ...]]] = {
+    ('sm_100a', 10, 24577, 32768, 0, 148): (385, (
+        282.0674415808575, 282.7052102172885, 283.34297885371944, 283.98074749015035,
+        284.6190044078313, 285.2567730442623, 285.8945416806932, 286.53231031712414,
+        287.17007895355505, 287.808335871236, 288.446104507667, 289.0838731440979,
+        289.72164178052884, 290.3594104169598, 290.9976673346407, 291.6354359710717,
+        292.27320460750263, 292.91097324393354, 293.5487418803645, 294.1869987980454,
+        294.82476743447637, 295.46253607090733, 296.10030470733824, 296.7380733437692,
+        297.37584198020016, 298.01409889788107, 298.65186753431203, 299.28963617074294,
+        299.9274048071739, 300.56517344360486, 301.20343036128577, 301.84119899771673,
+        302.4789676341477, 303.1167362705786, 303.75450490700956, 304.3927618246905,
+        305.03053046112143, 305.6682990975524, 306.3060677339833, 306.94383637041426,
+        307.5820932880952, 308.2198619245261, 308.8576305609571, 309.49539919738805,
+        310.13316783381896, 310.7714247514999, 311.4091933879308, 312.0469620243618,
+        312.68473066079275, 313.32249929722366, 313.9607562149046, 314.5985248513356,
+        315.2362934877665, 315.87406212419745, 316.5118307606284, 317.1500876783093,
+        317.7878563147403, 318.4256249511712, 319.06339358760215, 319.7011622240331,
+        320.339419141714, 320.977187778145, 321.61495641457594, 322.25272505100685,
+        322.8904936874378, 323.5282623238688, 324.1665192415497, 324.80428787798064,
+        325.44205651441155, 326.0798251508425, 326.7175937872735, 327.3558507049544,
+        327.99361934138534, 328.6313879778163, 329.2691566142472, 329.90692525067817,
+        330.54518216835913, 331.1829508047901, 331.82071944122094, 332.4584880776519,
+        333.0962567140828, 333.7345136317638, 334.37228226819474, 335.01005090462576,
+        335.64781954105666, 336.2855881774876, 336.92384509516853, 337.5616137315995,
+        338.19938236803046, 338.83715100446136, 339.4749196408923, 340.1131765585733,
+        340.7509451950042, 341.38871383143515, 342.02648246786606, 342.664251104297,
+        343.302508021978, 343.9402766584089, 344.57804529483985, 345.2158139312708,
+        345.8535825677017, 346.4918394853827, 347.12960812181365, 347.76737675824455,
+        348.4051453946755, 349.0429140311064, 349.6806826675374, 350.31893958521835,
+        350.95670822164925, 351.5944768580802, 352.2322454945112, 352.8700141309421,
+        353.50827104862304, 354.146039685054, 354.7838083214849, 355.4215769579159,
+        356.0593455943468, 356.69760251202774, 357.3353711484587, 357.9731397848896,
+        358.6109084213206, 359.24867705775154, 359.88693397543244, 360.5247026118634,
+        361.1624712482943, 361.8002398847253, 362.43800852115623, 363.07626543883714,
+    )),
+}
 # the layout of a class without a stagger (sg 0): seg0 and ZI segment costs of one chunk (us), seg0's scaled by bal
 ZX_K_T0, ZX_K_T1 = 1.408, 3.39
 # per arch: the classes, each (heads, least length, most length, least / most 1-token sequences, zx_ns, bal (milli),
@@ -26566,10 +26606,17 @@ def zx_launch(
 
 
 _ZX_CLASS_WORDS = struct.Struct("<12q")
-_ZX_RATE_WORDS = {
-    arch: struct.pack("<6q", *ZX_RATES[arch], ZX_MLOAD_MILLI, ZX_PUB_MILLI)
-    for arch in ZX_RATES
-}
+def _zx_rate_words(arch: str) -> bytes:
+    """The native zx words of ``arch``: the 6 rate words, then per ZX_MI_ENDS entry of the arch [heads, least length,
+    most length, least 1-token count, SM count, first block count, n, the n end times' float64 bits]."""
+    words = struct.pack("<6q", *ZX_RATES[arch], ZX_MLOAD_MILLI, ZX_PUB_MILLI)
+    for (a, *key), (b0, ends) in ZX_MI_ENDS.items():
+        if a == arch:
+            words += struct.pack(f"<7q{len(ends)}d", *key, b0, len(ends), *ends)
+    return words
+
+
+_ZX_RATE_WORDS = {arch: _zx_rate_words(arch) for arch in ZX_RATES}
 
 
 def _zx_tiles(ub, grid: int, roles, P: int, cls, sg_free=None, ready=None):
@@ -26719,7 +26766,11 @@ def _zx_table_mi(
     D = K - H * m
     if D == 0 or m < ns + 1:
         return None
-    hi = _zx_mi_end(D, H, m, blocks, cls, arch)
+    b0, ends = ZX_MI_ENDS.get((arch, *cls[:4], sm), (0, ()))
+    if b0 <= blocks < b0 + len(ends):
+        hi = ends[blocks - b0]
+    else:
+        hi = _zx_mi_end(D, H, m, blocks, cls, arch)
     if hi is None:
         return None
     fill = _zx_mi_fill(hi, D, H, m, blocks, cls, arch)

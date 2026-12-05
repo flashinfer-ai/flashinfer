@@ -3097,24 +3097,41 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   auto fits = [&](double E) {
     return ZxMiFill(E, D, H, m, blocks, B1, C1, B0, C0, sg, false, s0v, singles, pieces);
   };
-  double num = static_cast<double>(blocks) + (static_cast<double>(m) * sg + C0) / B0;
-  for (i64 p = 1; p <= m; ++p) num += (static_cast<double>(m + 1 - p) * sg + C1) / B1;
-  double hi = num / (1.0 / B0 + static_cast<double>(m) / B1) + 1.0;
-  for (int k = 0; !fits(hi); ++k) {
-    if (k >= 64) return false;
-    hi += kZxMiBracket;
+  // the registry's end time of this block count (``ZX_MI_ENDS``, after the 6 rate words: per entry
+  // [heads, least, most, ones, sm, first block count, n, n end times' float64 bits]), else the search
+  double hi = 0.0;
+  bool known = false;
+  for (size_t i = 6; i + 7 <= rt.size();) {
+    const i64* e = rt.data() + i;
+    const i64 n = e[6];
+    TVM_FFI_ICHECK(n >= 0 && i + 7 + static_cast<size_t>(n) <= rt.size()) << "cake_gdp_v6_plan: zx mi ends";
+    if (!known && e[0] == H && e[1] == cls[1] && e[2] == cls[2] && e[3] == cls[3] && e[4] == sm &&
+        blocks >= e[5] && blocks < e[5] + n) {
+      std::memcpy(&hi, e + 7 + (blocks - e[5]), sizeof(double));
+      known = true;
+    }
+    i += 7 + static_cast<size_t>(n);
   }
-  double lo = hi - kZxMiBracket;
-  while (lo > 1.0 && fits(lo)) {
-    hi = lo;
-    lo = lo - kZxMiBracket;
-  }
-  for (int it = 0; it < kZxMiBisect; ++it) {
-    const double mid = (lo + hi) / 2;
-    if (fits(mid))
-      hi = mid;
-    else
-      lo = mid;
+  if (!known) {
+    double num = static_cast<double>(blocks) + (static_cast<double>(m) * sg + C0) / B0;
+    for (i64 p = 1; p <= m; ++p) num += (static_cast<double>(m + 1 - p) * sg + C1) / B1;
+    hi = num / (1.0 / B0 + static_cast<double>(m) / B1) + 1.0;
+    for (int k = 0; !fits(hi); ++k) {
+      if (k >= 64) return false;
+      hi += kZxMiBracket;
+    }
+    double lo = hi - kZxMiBracket;
+    while (lo > 1.0 && fits(lo)) {
+      hi = lo;
+      lo = lo - kZxMiBracket;
+    }
+    for (int it = 0; it < kZxMiBisect; ++it) {
+      const double mid = (lo + hi) / 2;
+      if (fits(mid))
+        hi = mid;
+      else
+        lo = mid;
+    }
   }
   if (!ZxMiFill(hi, D, H, m, blocks, B1, C1, B0, C0, sg, true, s0v, singles, pieces)) return false;
   i64 maxcta = -1;
@@ -3655,7 +3672,7 @@ tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t width, int64_t q, int64
   const Vec<i64> cu = ReadInts(offsets, width, "offsets");
   const Vec<i64> cls = ReadInts(cls_words, 8, "zx class");
   const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
-  TVM_FFI_ICHECK(cls.size() == 12 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  TVM_FFI_ICHECK(cls.size() == 12 && rt.size() >= 6) << "cake_gdp_v6_plan: zx words";
   Vec<int32_t> out;
   if (!ZxTableInto(out, 0, cu, q, H, sm, total, cls.data(), rt)) return tvm::ffi::Bytes();
   return Words(out);
@@ -3704,7 +3721,7 @@ tvm::ffi::Bytes ZxRoute(tvm::ffi::Bytes offsets, int64_t width, int64_t H, int64
   const Vec<i64> cu = ReadInts(offsets, width, "offsets");
   const Vec<i64> cls = ReadInts(class_words, 8, "zx classes");
   const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
-  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() >= 6) << "cake_gdp_v6_plan: zx words";
   Vec<int32_t> out(2, -1);
   const auto [q, k] = ZxClass(cu, H, total, cls);
   if (q < 0) return Words(out);
@@ -3736,7 +3753,7 @@ tvm::ffi::Bytes V6ZxLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_h
       << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
   const Vec<i64> cls = ReadInts(class_words, 8, "zx classes");
   const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
-  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() >= 6) << "cake_gdp_v6_plan: zx words";
   Vec<int32_t> out(2, -1);
   const auto [q, k] = ZxClass(cu, num_heads, total_tokens, cls);
   if (q < 0) return Words(out);

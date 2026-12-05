@@ -130,6 +130,23 @@ def test_every_class_names_a_routed_zx_program(arch):
     assert not set(programs.values()) & set(loader.v6_route_builds(arch).values())
 
 
+def test_the_multi_item_end_times_are_the_search():
+    """Every ZX_MI_ENDS entry is ``_zx_mi_end`` of its class, SM count and block count (bit for bit), and every
+    ZX_MI class has its entry at the device SM count."""
+    for (arch, *key, sm), (b0, ends) in loader.ZX_MI_ENDS.items():
+        cls = next(c for c in loader.ZX_CLASSES[arch] if list(c[:4]) == key)
+        assert cls[11] & loader.ZX_MI and sm == SMS[arch], (arch, key, sm)
+        H = cls[0]
+        m, D = divmod(sm - H, H)
+        assert b0 == -(-cls[1] // 64) and b0 + len(ends) - 1 == -(-cls[2] // 64), (arch, key)
+        for i, e in enumerate(ends):
+            assert loader._zx_mi_end(D, H, m, b0 + i, cls, arch) == e, (arch, key, b0 + i)
+    for arch, classes in loader.ZX_CLASSES.items():
+        for c in classes:
+            if c[11] & loader.ZX_MI:
+                assert (arch, *c[:4], SMS[arch]) in loader.ZX_MI_ENDS, (arch, c)
+
+
 @pytest.mark.parametrize("arch", ARCHES)
 def test_the_classes_cover_the_slow_gate_rows(arch):
     """Each slow-gate row (its 1-token sequences first or last) is in one class whose layout fits the device."""
