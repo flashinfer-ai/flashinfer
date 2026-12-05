@@ -32,6 +32,7 @@ Timing methodology:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import sys
 import warnings
 from pathlib import Path
@@ -229,6 +230,8 @@ def main() -> None:
 
     entry_name, sm90_fn = _load_sm90_runner()
     triton_fn = None if args.no_triton else _load_triton_runner()
+    has_cupti = importlib.util.find_spec("cupti") is not None
+    eager_timer = "CUPTI" if has_cupti else "Event"
 
     gpu_name = torch.cuda.get_device_name(0)
     print(
@@ -236,7 +239,8 @@ def main() -> None:
     )
     print(
         f"Entry: {entry_name} | state_dtype={args.state_dtype} | "
-        f"warm cache, dry_run={args.dry_run_iters}, repeat={args.repeat_iters}\n"
+        f"eager_timer={eager_timer} | warm cache, "
+        f"dry_run={args.dry_run_iters}, repeat={args.repeat_iters}\n"
     )
 
     warnings.simplefilter("ignore", ExperimentalWarning)
@@ -246,10 +250,11 @@ def main() -> None:
     sm90_fn(**warm)
     torch.cuda.synchronize()
 
+    eager_col = f"SM90 {eager_timer} (us)"
     header = (
         f"{'Case':<24s} {'H':>3s} {'G':>2s} {'T':>5s} | "
-        f"{'SM90 CUPTI (us)':>15s} | {'SM90 Graph (us)':>15s} | "
-        f"{'Triton Graph (us)':>17s} | {'Speedup':>8s}"
+        f"{eager_col:>15s} | {'SM90 Graph (us)':>15s} | "
+        f"{'Triton (us) [mode]':>21s} | {'Speedup':>8s}"
     )
     print(header)
     print("-" * len(header))
@@ -268,13 +273,13 @@ def main() -> None:
         chunk_indices_triton = raw.pop("_chunk_indices_for_triton", None)
         chunk_offsets_triton = raw.pop("_chunk_offsets_for_triton", None)
 
-        sm90_cupti_us, sm90_graph_us = _bench_pair(
+        sm90_eager_us, sm90_graph_us = _bench_pair(
             lambda: sm90_fn(**raw),
             args.dry_run_iters,
             args.repeat_iters,
         )
 
-        triton_s = f"{'—':>17s}"
+        triton_s = f"{'—':>21s}"
         speedup_s = f"{'—':>8s}"
         if triton_fn is not None:
             triton_kwargs = dict(
@@ -304,7 +309,7 @@ def main() -> None:
                     cold_l2_cache=False,
                 )
                 triton_us = float(np.median(triton_ms)) * 1000.0
-                triton_s = f"{triton_us:17.2f}"
+                triton_s = f"{triton_us:12.2f} [Graph] "
                 speedup_s = f"{triton_us / sm90_graph_us:7.2f}x"
             except Exception:
                 triton_ms = bench_gpu_time(
@@ -315,12 +320,12 @@ def main() -> None:
                     cold_l2_cache=False,
                 )
                 triton_us = float(np.median(triton_ms)) * 1000.0
-                triton_s = f"{triton_us:14.2f}*"
-                speedup_s = f"{triton_us / sm90_cupti_us:7.2f}x"
+                triton_s = f"{triton_us:12.2f} [{eager_timer:<5s}] "
+                speedup_s = f"{triton_us / sm90_eager_us:7.2f}x"
 
         print(
             f"{label:<24s} {H:3d} {G:2d} {T:5d} | "
-            f"{sm90_cupti_us:15.2f} | {sm90_graph_us:15.2f} | "
+            f"{sm90_eager_us:15.2f} | {sm90_graph_us:15.2f} | "
             f"{triton_s} | {speedup_s}"
         )
 

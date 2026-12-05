@@ -18,6 +18,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from .jit import get_sm90_ssd_module
+from .support import _tensors_overlap
 
 _SM_COUNT_CACHE: Dict[int, int] = {}
 _VALID_DT_DTYPES = (torch.float32, torch.bfloat16)
@@ -100,11 +101,6 @@ def chunk_cumsum(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
-    if not dt_softplus and dt_min < 0.0:
-        raise ValueError(
-            f"dt_limit[0] must be >= 0 when dt_softplus=False (non-negative step sizes "
-            f"required for causal decay), got dt_limit=({dt_min}, {dt_max})"
-        )
 
     nchunks = (seq_len + chunk_size - 1) // chunk_size
 
@@ -289,9 +285,10 @@ def bmm_cb(
 ) -> torch.Tensor:
     """Compute per-chunk causal ``CB = C @ B^T`` of shape ``[batch, nchunks, ngroups, 128, 128]``.
 
-    Only the causal lower-triangular entries (``row >= col``) are defined; the
-    strictly upper-triangular 64x64 block (``row < 64, col >= 64``) is left
-    unwritten because ``chunk_scan`` never reads ``row < col``.
+    The kernel writes the lower-triangular causal entries (``row >= col``) and
+    zeros the upper triangle of the diagonal 64x64 tiles; this standalone helper
+    zero-initializes the returned buffer so the unused strictly upper-triangular
+    64x64 quadrant (``row < 64, col >= 64``) is deterministically zero.
     """
     if chunk_size != 128:
         raise ValueError(f"chunk_size must be 128, got {chunk_size}")
@@ -327,7 +324,7 @@ def bmm_cb(
 
     nchunks = (seq_len + chunk_size - 1) // chunk_size
 
-    CB = torch.empty(
+    CB = torch.zeros(
         (batch, nchunks, ngroups, chunk_size, chunk_size),
         dtype=torch.float32,
         device=B.device,
@@ -478,17 +475,6 @@ def chunk_scan(
     return out
 
 
-def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return True if two contiguous tensors on the same device share any bytes."""
-    if a.device != b.device:
-        return False
-    a_start = a.data_ptr()
-    a_end = a_start + a.numel() * a.element_size()
-    b_start = b.data_ptr()
-    b_end = b_start + b.numel() * b.element_size()
-    return a_start < b_end and b_start < a_end
-
-
 def sm90_ssd_combined_fwd(
     x: torch.Tensor,  # [batch, seq_len, nheads, dDim] (bf16)
     dt: torch.Tensor,  # [batch, seq_len, nheads] (fp32 or bf16)
@@ -624,11 +610,6 @@ def sm90_ssd_combined_fwd(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
-    if not dt_softplus and dt_min < 0.0:
-        raise ValueError(
-            f"dt_limit[0] must be >= 0 when dt_softplus=False (non-negative step sizes "
-            f"required for causal decay), got dt_limit=({dt_min}, {dt_max})"
-        )
 
     if state_dtype is None:
         if initial_states is not None:

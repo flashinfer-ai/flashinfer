@@ -234,9 +234,8 @@ inline cudaError_t launch_varlen_preprocess_seq_idx(const void* seq_idx_in, bool
   return cudaGetLastError();
 }
 
-// Fast base-2 exponential helper for non-positive exponents (1 MUFU ex2.approx vs ~15-op IEEE
-// expf).
-__device__ __forceinline__ float exp2_neg(float x) { return exp2f(fminf(x, 0.0f) * kLog2E); }
+// Fast base-2 exponential helper (1 MUFU ex2.approx vs ~15-op IEEE expf).
+__device__ __forceinline__ float exp2_fast(float x) { return exp2f(x * kLog2E); }
 
 template <auto Kernel>
 inline cudaError_t ensure_dynamic_smem(int smem_bytes, int static_smem_bytes = 0) {
@@ -466,7 +465,7 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
       }
       __syncthreads();
       const int seq_last = s_warp_last_key[3];
-      sw[tid] = (my_seq == seq_last) ? (expf(fminf(s_dA_end - dA, 0.0f)) * dt_val) : 0.0f;
+      sw[tid] = (my_seq == seq_last) ? (expf(s_dA_end - dA) * dt_val) : 0.0f;
     } else {
       dA = warp_prefix_sum(dA);
       if (lane == kWarpSize - 1) {
@@ -494,11 +493,11 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
         s_dA_end = dA;
       }
       __syncthreads();
-      sw[tid] = expf(fminf(s_dA_end - dA, 0.0f)) * dt_val;
+      sw[tid] = expf(s_dA_end - dA) * dt_val;
     }
   } else {
     const float dA_end = dA_cs[delta_idx + kChunkSize - 1];
-    sw[tid] = expf(fminf(dA_end - dA_cs[delta_idx + tid], 0.0f)) * dt_proc[delta_idx + tid];
+    sw[tid] = expf(dA_end - dA_cs[delta_idx + tid]) * dt_proc[delta_idx + tid];
   }
   __syncthreads();
 
@@ -784,8 +783,8 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
       const float dA_end =
           s_warp_cs[3] + ((s_warp_first_key[3] == s_warp_last_key[3]) ? s_warp_carry[3] : 0.0f);
       const int seq_last = s_warp_last_key[3];
-      sw[tid] = (my_seq == seq_last) ? (exp2_neg(dA_end - dA) * dt_val) : 0.0f;
-      return fminf(dA_end, 0.0f);
+      sw[tid] = (my_seq == seq_last) ? (exp2_fast(dA_end - dA) * dt_val) : 0.0f;
+      return dA_end;
     } else {
       dA = warp_prefix_sum(dA);
       if (lane == kWarpSize - 1) s_warp_cs[warp] = dA;
@@ -801,8 +800,8 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
       }
 
       const float dA_end = s_warp_cs[3];
-      sw[tid] = exp2_neg(dA_end - dA) * dt_val;
-      return fminf(dA_end, 0.0f);
+      sw[tid] = exp2_fast(dA_end - dA) * dt_val;
+      return dA_end;
     }
   };
 
@@ -835,7 +834,7 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
         for (int i = 0; i < 64; ++i) acc[i] = 0.0f;
         dA_sc = pending_chunk_dA;
       } else {
-        const float decay = exp2_neg(pending_chunk_dA);
+        const float decay = exp2_fast(pending_chunk_dA);
 #pragma unroll
         for (int i = 0; i < 64; ++i) acc[i] *= decay;
         dA_sc += pending_chunk_dA;
@@ -1098,7 +1097,7 @@ __global__ void pass_state_kernel(
   const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
   for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
     const int64_t da_idx = (da_head_base + c) * dA_stride + (dA_stride - 1);
-    s_decay[c] = exp2_neg(dA_cs[da_idx]);
+    s_decay[c] = exp2_fast(dA_cs[da_idx]);
   }
   __syncthreads();
 
@@ -1121,7 +1120,7 @@ __global__ void pass_state_kernel(
 
     const float decay = (ch < kMaxCachedChunks)
                             ? s_decay[ch]
-                            : exp2_neg(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)]);
+                            : exp2_fast(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)]);
     running = decay * running + cur_local;
 
     cur_local = next_local;
@@ -1134,7 +1133,7 @@ __global__ void pass_state_kernel(
       const float decay =
           (last_ch < kMaxCachedChunks)
               ? s_decay[last_ch]
-              : exp2_neg(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)]);
+              : exp2_fast(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)]);
       running = decay * running + cur_local;
       store_float_as_state(final_state, e_idx, running);
     }
@@ -1160,7 +1159,7 @@ __global__ void pass_state_vec4_kernel(
   const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
   for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
     const int64_t da_idx = (da_head_base + c) * dA_stride + (dA_stride - 1);
-    s_decay[c] = exp2_neg(dA_cs[da_idx]);
+    s_decay[c] = exp2_fast(dA_cs[da_idx]);
   }
   __syncthreads();
 
@@ -1187,7 +1186,7 @@ __global__ void pass_state_vec4_kernel(
 
     const float decay = (ch < kMaxCachedChunks)
                             ? s_decay[ch]
-                            : exp2_neg(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)]);
+                            : exp2_fast(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)]);
     running.x = decay * running.x + cur_local.x;
     running.y = decay * running.y + cur_local.y;
     running.z = decay * running.z + cur_local.z;
@@ -1288,7 +1287,7 @@ __global__ void pass_state_varlen_kernel(
   const int cached_units = (num_units < kMaxCachedUnits) ? num_units : kMaxCachedUnits;
   for (int u = threadIdx.x; u < cached_units; u += blockDim.x) {
     const int64_t da_idx = (da_head_base + u) * dA_stride + (dA_stride - 1);
-    s_decay[u] = exp2_neg(dA_cs[da_idx]);
+    s_decay[u] = exp2_fast(dA_cs[da_idx]);
     int ch_s, ch_e;
     super_chunk_range(u, nchunks, num_units, ch_s, ch_e);
     const int t_first = ch_s * kChunkSize;
@@ -1331,7 +1330,7 @@ __global__ void pass_state_varlen_kernel(
       sl = s_last_arr[u];
       ends_here = s_ends_arr[u];
     } else {
-      decay = exp2_neg(dA_cs[(da_head_base + u) * dA_stride + (dA_stride - 1)]);
+      decay = exp2_fast(dA_cs[(da_head_base + u) * dA_stride + (dA_stride - 1)]);
       int ch_s, ch_e;
       super_chunk_range(u, nchunks, num_units, ch_s, ch_e);
       const int t_first = ch_s * kChunkSize;
@@ -1398,7 +1397,7 @@ __global__ void pass_state_varlen_vec4_kernel(
   const int cached_units = (num_units < kMaxCachedUnits) ? num_units : kMaxCachedUnits;
   for (int u = threadIdx.x; u < cached_units; u += blockDim.x) {
     const int64_t da_idx = (da_head_base + u) * dA_stride + (dA_stride - 1);
-    s_decay[u] = exp2_neg(dA_cs[da_idx]);
+    s_decay[u] = exp2_fast(dA_cs[da_idx]);
     int ch_s, ch_e;
     super_chunk_range(u, nchunks, num_units, ch_s, ch_e);
     const int t_first = ch_s * kChunkSize;
@@ -1441,7 +1440,7 @@ __global__ void pass_state_varlen_vec4_kernel(
       sl = s_last_arr[u];
       ends_here = s_ends_arr[u];
     } else {
-      decay = exp2_neg(dA_cs[(da_head_base + u) * dA_stride + (dA_stride - 1)]);
+      decay = exp2_fast(dA_cs[(da_head_base + u) * dA_stride + (dA_stride - 1)]);
       int ch_s, ch_e;
       super_chunk_range(u, nchunks, num_units, ch_s, ch_e);
       const int t_first = ch_s * kChunkSize;
@@ -1605,7 +1604,7 @@ __global__ void varlen_boundary_final_state_kernel(
 
   if (threadIdx.x < seg_len) {
     const int k = (seg_start - ch_start_t) + threadIdx.x;
-    sw_seg[threadIdx.x] = exp2_neg(dA_end - dA_cs[dtA_base + k]) * dt_proc[dtA_base + k];
+    sw_seg[threadIdx.x] = exp2_fast(dA_end - dA_cs[dtA_base + k]) * dt_proc[dtA_base + k];
   }
   __syncthreads();
 
@@ -1614,7 +1613,7 @@ __global__ void varlen_boundary_final_state_kernel(
   const int d_idx = local_e / nDim;
   const int n_idx = local_e % nDim;
   const int g = h / (nheads / ngroups);
-  const float seg_decay = exp2_neg(dA_end);
+  const float seg_decay = exp2_fast(dA_end);
 
   float acc = 0.0f;
   if (seg_lo_seq < ch_start_t) {
@@ -1967,8 +1966,8 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
   for (int m_blk = 0; m_blk < 2; ++m_blk) {
     const int r0 = row_band[m_blk] + (lane >> 2);
     const int r1 = r0 + 8;
-    float w0 = expf(fminf(sdA[r0], 0.0f));
-    float w1 = expf(fminf(sdA[r1], 0.0f));
+    float w0 = expf(sdA[r0]);
+    float w1 = expf(sdA[r1]);
     if constexpr (kVarlen) {
       if (has_boundary) {
         if (s_seq_idx[r0] != seq_first) w0 = 0.0f;
@@ -2005,7 +2004,7 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
               dot += __bfloat162float(c_row[k]) *
                      load_state_any(init_state, init_off + k, state_dtype);
             }
-            val = expf(fminf(sdA[row_idx], 0.0f)) * dot;
+            val = expf(sdA[row_idx]) * dot;
           }
           sInitY[idx] = val;
         }
@@ -2054,8 +2053,8 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
   auto pack_m_pair_full = [&](int r, float da_r, int c, float da_c0, float da_c1, float dt_c0,
                               float dt_c1, uint32_t& hi_out, uint32_t& lo_out) {
     const float2 cb2 = *reinterpret_cast<const float2*>(&CB_base[r * kChunkSize + c]);
-    float m0 = expf(fminf(da_r - da_c0, 0.0f)) * dt_c0 * cb2.x;
-    float m1 = expf(fminf(da_r - da_c1, 0.0f)) * dt_c1 * cb2.y;
+    float m0 = expf(da_r - da_c0) * dt_c0 * cb2.x;
+    float m1 = expf(da_r - da_c1) * dt_c1 * cb2.y;
     if constexpr (kVarlen) {
       if (has_boundary) {
         const int32_t sr = s_seq_idx[r];
@@ -2078,15 +2077,15 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
       if constexpr (kVarlen) {
         const int32_t sr = s_seq_idx[r];
         if (!has_boundary || sr == s_seq_idx[c]) {
-          m0 = expf(fminf(da_r - da_c0, 0.0f)) * dt_c0 * cb2.x;
+          m0 = expf(da_r - da_c0) * dt_c0 * cb2.x;
         }
         if (r >= c + 1 && (!has_boundary || sr == s_seq_idx[c + 1])) {
-          m1 = expf(fminf(da_r - da_c1, 0.0f)) * dt_c1 * cb2.y;
+          m1 = expf(da_r - da_c1) * dt_c1 * cb2.y;
         }
       } else {
-        m0 = expf(fminf(da_r - da_c0, 0.0f)) * dt_c0 * cb2.x;
+        m0 = expf(da_r - da_c0) * dt_c0 * cb2.x;
         if (r >= c + 1) {
-          m1 = expf(fminf(da_r - da_c1, 0.0f)) * dt_c1 * cb2.y;
+          m1 = expf(da_r - da_c1) * dt_c1 * cb2.y;
         }
       }
     }
@@ -2253,7 +2252,7 @@ inline cudaError_t launch_chunk_scan(
 //             otherwise 1-thread TMA C[ch_start, n=0] -> sCx (16 KB, SWIZZLE_128B) +
 //             cp.async S_sc[b, sc, h] -> sS_fp32 (32 KB), overlapped with ch_start scalars.
 //   Per chunk ch in [ch_start, ch_end):
-//     Phase 1: Y_inter = exp2_neg(dA) * (C @ sS_fp32^T) (1-thread TMA C, WGMMA SS m64n64k16,
+//     Phase 1: Y_inter = exp2_fast(dA) * (C @ sS_fp32^T) (1-thread TMA C, WGMMA SS m64n64k16,
 //                                                        split-BF16 S directly from SMEM; skipped
 //                                                        on ch == 0 when !has_init_state)
 //     P1->2:   Split-X TMA X[0..63] (8 KB, waited before Strip 0 WGMMA) + X[64..127] (8 KB,
@@ -2419,12 +2418,12 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch_s) * kChunkSize + tid;
     const float dt_v = dt_proc[dtA_idx];
     const float dA_v = dA_cs[dtA_idx];
-    const float dA_clamped = fminf(dA_v, 0.0f);
     sdt[tid] = dt_v;
     sdA[tid] = dA_v;
-    s_exp_dA[tid] = exp2f(dA_clamped * kLog2E);
-    // -55.0f half-range: exp(+55) = 7.69e23 -> overflow-free even with extreme dt = 2^30.
-    s_inv_exp_dt[tid] = (dA_clamped >= -55.0f) ? (exp2f(-dA_clamped * kLog2E) * dt_v) : 0.0f;
+    s_exp_dA[tid] = exp2f(dA_v * kLog2E);
+    // [-55, +55] half-range: exp(55) = 7.69e23; store +inf outside so __syncthreads_and(isfinite)
+    // disables factored path on out-of-range dA or extreme-dt overflow.
+    s_inv_exp_dt[tid] = (fabsf(dA_v) <= 55.0f) ? (exp2f(-dA_v * kLog2E) * dt_v) : INFINITY;
     if constexpr (kVarlen) {
       const int t_tok = ch_s * kChunkSize + tid;
       s_seq_idx[tid] = seq_idx[(t_tok < seq_len) ? t_tok : (seq_len - 1)];
@@ -2657,14 +2656,15 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         const float dA_end_val = sdA[kChunkSize - 1];
         bool chunk_factored = false;
         if (!has_boundary) {
-          if (dA_end_val >= -55.0f) {
-            chunk_factored = (__syncthreads_and(isfinite(s_inv_exp_dt[tid])) != 0);
-          } else if (dA_end_val >= -110.0f && dA_end_val <= sdA[0]) {
+          if (__syncthreads_and(isfinite(s_inv_exp_dt[tid])) != 0) {
+            chunk_factored = true;
+          } else if (dA_end_val >= -110.0f && dA_end_val < -55.0f && dA_end_val <= sdA[0]) {
             // One-shot in-place shifted pivot reuses s_exp_dA / s_inv_exp_dt (s_exp_dA was already
             // consumed by Phase 1 decay scaling above; chunk_decay was saved before Phase 1).
             const float piv = 0.5f * dA_end_val;
-            const float dA_t = fminf(sdA[tid], 0.0f);
-            const float e_col = exp2f((piv - dA_t) * kLog2E) * sdt[tid];
+            const float dA_t = sdA[tid];
+            const float e_col =
+                (fabsf(piv - dA_t) <= 55.0f) ? (exp2f((piv - dA_t) * kLog2E) * sdt[tid]) : INFINITY;
             if (__syncthreads_and(isfinite(e_col)) != 0) {
               s_exp_dA[tid] = exp2f((dA_t - piv) * kLog2E);
               s_inv_exp_dt[tid] = e_col;
@@ -2742,8 +2742,8 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                            f_lo[3]);
               } else {
                 auto make_full = [&](int row, float dA_r, int c_g, float2 cb) -> float2 {
-                  float m0 = cb.x * exp2_neg(dA_r - sdA[c_g]) * sdt[c_g];
-                  float m1 = cb.y * exp2_neg(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                  float m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
+                  float m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
                   if constexpr (kVarlen) {
                     if (has_boundary) {
                       const int32_t sr = s_seq_idx[row];
@@ -2784,14 +2784,14 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                   if constexpr (kVarlen) {
                     const int32_t sr = s_seq_idx[row];
                     if (c_g <= row && (!has_boundary || sr == s_seq_idx[c_g])) {
-                      m0 = cb.x * exp2_neg(dA_r - sdA[c_g]) * sdt[c_g];
+                      m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
                     }
                     if (c_g + 1 <= row && (!has_boundary || sr == s_seq_idx[c_g + 1])) {
-                      m1 = cb.y * exp2_neg(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                      m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
                     }
                   } else {
-                    if (c_g <= row) m0 = cb.x * exp2_neg(dA_r - sdA[c_g]) * sdt[c_g];
-                    if (c_g + 1 <= row) m1 = cb.y * exp2_neg(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                    if (c_g <= row) m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
+                    if (c_g + 1 <= row) m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
                   }
                   return make_float2(m0, m1);
                 };
@@ -3019,11 +3019,12 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
 
           if (need_emit_final || need_update_smem) {
             const float dA_seg_end = sdA[seg_hi - 1];
-            const float seg_decay = exp2_neg(dA_seg_end);
+            const float seg_decay = exp2_fast(dA_seg_end);
             const bool use_prev_smem = (seg_lo == 0);
 
-            sw[tid] = (tid >= seg_lo && tid < seg_hi) ? (exp2_neg(dA_seg_end - sdA[tid]) * sdt[tid])
-                                                      : 0.0f;
+            sw[tid] = (tid >= seg_lo && tid < seg_hi)
+                          ? (exp2_fast(dA_seg_end - sdA[tid]) * sdt[tid])
+                          : 0.0f;
             __syncthreads();
 
             const int step_lo = seg_lo >> 5;
@@ -3174,7 +3175,7 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
 
     if (ch + 1 < ch_end) {
       const float dA_end = sdA[kChunkSize - 1];
-      sw[tid] = exp2_neg(dA_end - sdA[tid]) * sdt[tid];
+      sw[tid] = exp2_fast(dA_end - sdA[tid]) * sdt[tid];
       if constexpr (!kHasZ) {
         // Ensure acc0 TMA store finished reading sBuf1 before step=0 writes sx_hi/sx_lo.
         if (tid == 0) tma_store_wait_group<1>();
@@ -3228,8 +3229,8 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         }
 
         if (step == 0) {
-          // acc1 TMA store drained during sw exp2_neg + step=0 sx_hi/lo; now safe to load B[32..63]
-          // into sBuf0[1] ([24KB..32KB)).
+          // acc1 TMA store drained during sw exp2_fast + step=0 sx_hi/lo; now safe to load
+          // B[32..63] into sBuf0[1] ([24KB..32KB)).
           if constexpr (!kHasZ) {
             if (tid == 0) tma_store_wait_group<0>();
           }

@@ -331,6 +331,9 @@ def test_combined_matches_five_stage_pipeline_bitwise():
     S_local = chunk_state(inputs["x"], inputs["B"], dt_proc, dA_cs)
     S_in, fs_5stage = pass_state(S_local, dA_cs, init_state=inputs["initial_states"])
     CB = bmm_cb(inputs["B"], inputs["C"], chunk_size=128)
+    assert torch.all(CB[..., :64, 64:] == 0), (
+        "standalone bmm_cb must zero-initialize the strictly upper 64x64 quadrant"
+    )
     out_5stage = chunk_scan(
         inputs["x"],
         inputs["C"],
@@ -1082,13 +1085,17 @@ def test_super_chunk_combined_fwd_and_cuda_graph(use_z, use_init):
         sm90_ssd_combined_fwd(
             **inputs, dt_softplus=True, out=out_buf, final_states=fs_buf
         )
-    # Overwrite output buffers with sentinels so assertions prove replay writes them.
+    # Mutate input in place and poison output buffers so assertions prove replay
+    # computes fresh outputs from the updated inputs rather than reusing warmup values.
+    inputs["x"].mul_(0.75)
+    expected_out, expected_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    assert not torch.equal(expected_out, got_out)
     out_buf.fill_(float("nan"))
     fs_buf.fill_(float("nan"))
     g.replay()
     torch.cuda.synchronize()
-    assert torch.equal(out_buf, got_out)
-    assert torch.equal(fs_buf, got_fs)
+    assert torch.equal(out_buf, expected_out)
+    assert expected_fs is not None and torch.equal(fs_buf, expected_fs)
 
 
 @_requires_sm90
@@ -2085,6 +2092,32 @@ def test_public_ssd_combined_fwd_rejects_invalid_and_deferred():
             backend="sm90_cuda",
         )
 
+    # Support probe rejects overlapping output/input and final_states/initial_states buffers.
+    assert (
+        sm90_ssd_combined_requirement(**inputs, out=inputs["x"], backend="auto")
+        is False
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        sm90_ssd_combined_requirement(**inputs, out=inputs["x"], backend="sm90_cuda")
+
+    init_s = torch.randn(1, 4, 64, 128, dtype=torch.bfloat16, device="cuda")
+    assert (
+        sm90_ssd_combined_requirement(
+            **{**inputs, "initial_states": init_s},
+            final_states=init_s,
+            state_dtype=torch.bfloat16,
+            backend="auto",
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        sm90_ssd_combined_requirement(
+            **{**inputs, "initial_states": init_s},
+            final_states=init_s,
+            state_dtype=torch.bfloat16,
+            backend="sm90_cuda",
+        )
+
 
 @_requires_sm90
 def test_public_ssd_combined_fwd_warning_and_auto_gate_subprocess():
@@ -2166,44 +2199,69 @@ def test_public_ssd_combined_fwd_warning_and_auto_gate_subprocess():
 
 
 @_requires_sm90
-def test_negative_dt_limit_rejected_without_softplus():
-    """Negative dt_limit[0] is rejected when dt_softplus=False (causal decay contract)."""
+@pytest.mark.parametrize(
+    "seqlen,nheads,varlen",
+    [
+        (1, 4, False),  # 4-kernel single-token growth
+        (160, 8, True),  # 4-kernel packed varlen growth
+        (4240, 32, False),  # super-chunk batched growth
+    ],
+    ids=["4k-T1", "4k-varlen", "sc-T4240"],
+)
+def test_positive_log_transitions_match_fp64(seqlen, nheads, varlen):
+    """Positive dt * A > 0 transitions (positive A or negative dt) match FP64 oracle."""
     inputs = _make_inputs(
         batch=1,
-        seqlen=128,
-        nheads=4,
+        seqlen=seqlen,
+        nheads=nheads,
         ngroups=1,
         headdim=64,
         dstate=128,
         use_z=False,
-        use_initial_states=False,
+        use_initial_states=True,
         seed=431,
     )
-    assert (
-        sm90_ssd_combined_requirement(
-            **inputs, dt_softplus=False, dt_limit=(-1.0, 1.0), backend="auto"
-        )
-        is False
-    )
-    with pytest.raises(ValueError, match="dt_limit"):
-        sm90_ssd_combined_requirement(
-            **inputs, dt_softplus=False, dt_limit=(-1.0, 1.0), backend="sm90_cuda"
-        )
-    with pytest.raises(ValueError, match="dt_limit"):
-        sm90_ssd_combined_fwd(**inputs, dt_softplus=False, dt_limit=(-1.0, 1.0))
+    extra = {}
+    if varlen:
+        lengths = (70, 90)
+        cu_seqlens, _ = _make_varlen_metadata(lengths)
+        inputs["initial_states"] = (
+            torch.randn((len(lengths), nheads, 64, 128), device="cuda") * 0.25
+        ).to(torch.float32)
+        extra = dict(cu_seqlens=cu_seqlens)
 
-    # With dt_softplus=True, softplus guarantees dt >= 0 even if dt_limit[0] < 0.
-    assert (
-        sm90_ssd_combined_requirement(
-            **inputs, dt_softplus=True, dt_limit=(-1.0, 10.0), backend="sm90_cuda"
+    if seqlen == 1:
+        # Exact Codex P1 reproducer: dt=1, A=+1, zero B -> final_state = exp(1) * initial_state.
+        inputs["dt"].fill_(1.0)
+        inputs["dt_bias"].zero_()
+        inputs["A"].fill_(1.0)
+        inputs["B"].zero_()
+    else:
+        # Small positive A so cumulative growth stays well within bf16/fp32 range.
+        inputs["A"].fill_(0.002 if seqlen == 4240 else 0.01)
+        inputs["dt"].fill_(0.5)
+        inputs["dt_bias"].zero_()
+
+    ref_out, ref_fs = _fp64_reference(**inputs, **extra, dt_softplus=False)
+    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, **extra, dt_softplus=False)
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+    # Also verify negative processed dt (dt_softplus=False, dt_limit=(-0.5, 0.5)) with A < 0.
+    if seqlen == 160 and varlen:
+        inputs["A"].fill_(-0.02)
+        inputs["dt"].uniform_(-0.4, 0.4)
+        ref_out2, ref_fs2 = _fp64_reference(
+            **inputs, **extra, dt_softplus=False, dt_limit=(-0.5, 0.5)
         )
-        is True
-    )
+        got_out2, got_fs2 = sm90_ssd_combined_fwd(
+            **inputs, **extra, dt_softplus=False, dt_limit=(-0.5, 0.5)
+        )
+        _assert_ssd_close(got_out2, got_fs2, ref_out2, ref_fs2)
 
 
 @_requires_sm90
 def test_super_chunk_extreme_dt_factored_overflow_fallback():
-    """Super-chunk factored weight overflow (dt ~ 2^52 with dA >= -55) falls back cleanly."""
+    """Super-chunk factored weight overflow (dt=2^60, A=-50/2^60) matches FP64 oracle."""
     inputs = _make_inputs(
         batch=1,
         seqlen=4240,
@@ -2211,17 +2269,22 @@ def test_super_chunk_extreme_dt_factored_overflow_fallback():
         ngroups=1,
         headdim=64,
         dstate=128,
+        d_mode=None,
         use_z=False,
         use_initial_states=False,
         seed=433,
     )
-    # Set tiny A so dA = dt * A stays inside [-55, 0], while exp(-dA) * dt overflows fp32
-    # when dt ~ 2^52 (scale x down correspondingly so true output stays finite in bf16).
-    inputs["A"].fill_(-1e-16)
-    inputs["dt"].fill_(float(2**52))
-    inputs["x"].mul_(float(2**-52))
+    # Exact Codex P2 reproducer: one step with dt=2^60, A=-50/2^60 (passes -55 check,
+    # but exp(+50) * 2^60 overflows FP32) and all other steps 0; x scaled by 2^-60 so
+    # true output and state remain finite and match the FP64 recurrence oracle.
+    inputs["dt"].zero_()
+    inputs["dt"][:, 10, :] = float(2**60)
     inputs["dt_bias"].zero_()
+    inputs["A"].fill_(-50.0 / float(2**60))
+    inputs["x"].fill_(float(2**-60))
+    inputs["B"].fill_(1.0)
+    inputs["C"].fill_(1.0)
 
+    ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=False)
     got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=False)
-    assert torch.isfinite(got_out).all(), "out overflowed to NaN/Inf on extreme dt"
-    assert got_fs is not None and torch.isfinite(got_fs).all()
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)

@@ -36,6 +36,17 @@ _VALID_DT_DTYPES = (torch.float32, torch.bfloat16)
 _VALID_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if two contiguous tensors on the same device share any bytes."""
+    if a.device != b.device:
+        return False
+    a_start = a.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_start = b.data_ptr()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
+
+
 @experimental_backend
 @supported_compute_capability([90])
 def sm90_ssd_combined_requirement(
@@ -76,6 +87,7 @@ def sm90_ssd_combined_requirement(
     deferred features raise ``ValueError`` with a clear explanation. When
     ``backend == "auto"``, unsupported cases return ``False``.
     """
+    del dt_softplus  # both True and False are supported
     explicit = backend == "sm90_cuda"
 
     def reject(message: str) -> bool:
@@ -237,11 +249,6 @@ def sm90_ssd_combined_requirement(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         return reject(f"Invalid dt_limit=({dt_min}, {dt_max})")
-    if not dt_softplus and dt_min < 0.0:
-        return reject(
-            f"dt_limit[0] must be >= 0 when dt_softplus=False (non-negative step sizes "
-            f"required for causal decay), got dt_limit=({dt_min}, {dt_max})"
-        )
 
     if state_dtype is None:
         if initial_states is not None:
@@ -354,6 +361,12 @@ def sm90_ssd_combined_requirement(
         if not initial_states.is_contiguous():
             return reject("initial_states must be contiguous")
 
+    input_tensors = [
+        t
+        for t in (x, dt, A, B, C, D, z, dt_bias, initial_states, cu_seqlens, seq_idx)
+        if t is not None
+    ]
+
     if out is not None:
         if not out.is_cuda or out.device != dev or out.shape != x.shape:
             return reject(
@@ -365,6 +378,8 @@ def sm90_ssd_combined_requirement(
             return reject(
                 f"out data pointer must be 4-byte aligned, got {hex(out.data_ptr())}"
             )
+        if any(_tensors_overlap(out, inp) for inp in input_tensors):
+            return reject("out must not overlap input tensors")
 
     if final_states is not None:
         if not return_final_states:
@@ -385,5 +400,9 @@ def sm90_ssd_combined_requirement(
             )
         if not final_states.is_contiguous():
             return reject("final_states must be contiguous")
+        if (out is not None and _tensors_overlap(final_states, out)) or any(
+            _tensors_overlap(final_states, inp) for inp in input_tensors
+        ):
+            return reject("final_states must not overlap out or input tensors")
 
     return True

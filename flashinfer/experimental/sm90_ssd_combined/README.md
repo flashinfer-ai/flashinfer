@@ -62,8 +62,8 @@ from flashinfer.experimental.sm90_ssd_combined import sm90_ssd_combined_fwd
   - `B`, `C`: `[batch, seq_len, ngroups, dstate]` (`bfloat16`, 16B aligned).
   - `dt`: `[batch, seq_len, nheads]` (`float32` or `bfloat16`).
   - `dt_bias`: optional `[nheads]` (`float32` or `bfloat16`, independent of `dt`).
-  - `A`: `[nheads]` (`float32`, non-positive decay coefficients `A <= 0`).
-  - `dt_limit`: `(dt_min, dt_max)` with `dt_min <= dt_max`; when `dt_softplus=False`, `dt_min >= 0.0` is required so processed step sizes remain non-negative for causal decay.
+  - `A`: `[nheads]` (`float32`).
+  - `dt_limit`: `(dt_min, dt_max)` with finite/non-NaN bounds and `dt_min <= dt_max`.
   - `D`: optional `[nheads]` or `[nheads, headdim]` (`bfloat16`).
   - `initial_states`, `final_states`: optional `[batch, nheads, headdim, dstate]` (batched) or `[num_seqs, nheads, headdim, dstate]` (packed varlen), in `float32`, `bfloat16`, or `float16`.
 - **Shapes:** Any positive `seq_len` (including partial trailing chunks and `seq_len < 128`), `headdim % 8 == 0`, `dstate % 8 == 0`, `nheads % ngroups == 0`.
