@@ -317,3 +317,64 @@ def test_owned_block_table_budget():
     wrapper.plan(*args, **kwargs)
     assert wrapper._backend == "fa2"
     assert wrapper._cudnn_block_tables is None
+
+
+@pytest.mark.parametrize(
+    "batch,q_bound,hq,hk,sms,declared",
+    [
+        (1, 64, 32, 8, 148, 1),  # batch one keeps its own graph
+        (3, 64, 32, 8, 148, 16),  # packed short chunk
+        (16, 64, 32, 8, 148, 16),
+        (17, 64, 32, 8, 148, 17),  # past the class
+        (3, 128, 32, 8, 148, 4),  # unpacked: one wave of units
+        (5, 128, 32, 8, 148, 5),
+        (3, 64, 8, 8, 148, 18),  # MHA never packs
+        (2, 256, 32, 8, 148, 2),  # longer chunks stay exact
+    ],
+)
+def test_cudnn_class_batch(batch, q_bound, hq, hk, sms, declared):
+    assert cudnn_prefill.cudnn_class_batch(batch, q_bound, hq, hk, sms) == declared
+
+
+def test_short_chunk_class_shares_one_graph():
+    """Batches of one short-chunk class plan one cuDNN graph at the class batch."""
+    if (
+        not cudnn_prefill.CUDNN_AVAILABLE
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        or not cudnn_prefill._cudnn_supports_device_split_count()
+    ):
+        pytest.skip("requires SM100/SM103 and cuDNN-FE with SPLIT_KV_RUNTIME")
+    torch.manual_seed(1783)
+    dtype, hq, hk, dim, page = torch.bfloat16, 32, 8, 128, 16
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    auto = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="auto")
+    native = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty_like(ws), "HND", backend="fa2"
+    )
+    keys = []
+    for qs, ks in (
+        ([48, 17, 64], [9000, 12000, 8200]),
+        ([64] * 7, [8192 + 97 * i for i in range(7)]),
+    ):
+        qptr = torch.tensor(
+            [0] + torch.tensor(qs).cumsum(0).tolist(), dtype=torch.int32
+        )
+        pages = [(n + page - 1) // page for n in ks]
+        pptr = torch.tensor(
+            [0] + torch.tensor(pages).cumsum(0).tolist(), dtype=torch.int32
+        )
+        indices = torch.randperm(sum(pages), device="cuda", dtype=torch.int32)
+        last = torch.tensor([(n - 1) % page + 1 for n in ks], dtype=torch.int32)
+        q = torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype)
+        kv = torch.randn(sum(pages), 2, hk, page, dim, device="cuda", dtype=dtype)
+        args = (qptr, pptr, indices, last, hq, hk, dim, page)
+        kwargs = dict(causal=True, q_data_type=dtype, kv_data_type=dtype)
+        auto.plan(*args, **kwargs)
+        native.plan(*args, **kwargs)
+        assert auto._backend == "cudnn"
+        assert auto._cudnn_plan.metadata.actual_seq_lens_q.shape[0] == 16
+        keys.append(auto._cudnn_plan.exact_keys[True])
+        torch.testing.assert_close(
+            auto.run(q, kv), native.run(q, kv), atol=0.02, rtol=0.02
+        )
+    assert keys[0] == keys[1]

@@ -49,6 +49,8 @@ from .cudnn.prefill import (
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
+    _cudnn_supports_device_split_count,
+    cudnn_class_batch,
     _cudnn_supports_paged_auto,
     _cudnn_supports_paged_auto_head_dim,
     CudnnPrefillGraph,
@@ -5882,6 +5884,23 @@ class BatchPrefillWithPagedKVCacheWrapper:
             )
             if block_tables is None or block_tables.shape[1] * page_size >= bounds[1]:
                 self._cudnn_paged_bounds = bounds
+        # Short-chunk classes share one graph per class batch (padded rows are
+        # empty). CUDA-graph plans and caller-owned tables keep exact batches.
+        cudnn_batch = batch_size
+        if (
+            self._cudnn_paged_bounds is not None
+            and block_tables is None
+            and not self.is_cuda_graph_enabled
+            and head_dim_qk == head_dim_vo == 128
+            and _cudnn_supports_device_split_count()
+        ):
+            cudnn_batch = cudnn_class_batch(
+                batch_size,
+                self._cudnn_paged_bounds[0],
+                num_qo_heads,
+                num_kv_heads,
+                get_device_sm_count(self.device),
+            )
 
         # Resolve auto before staging backend-specific metadata. A cuDNN call
         # with explicit maxima and device lengths retains its no-readback path.
@@ -6453,15 +6472,20 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 self._kv_lens_buffer[:batch_size].copy_(
                     kv_lengths, non_blocking=non_blocking
                 )
-            self._seq_lens_kv = self._kv_lens_buffer[:batch_size].view(
-                batch_size, 1, 1, 1
+            if cudnn_batch > self._kv_lens_buffer.shape[0]:
+                grown = torch.empty(cudnn_batch, dtype=torch.int32, device=self.device)
+                grown[:batch_size].copy_(self._kv_lens_buffer[:batch_size])
+                self._kv_lens_buffer = grown
+            self._kv_lens_buffer[batch_size:cudnn_batch].zero_()
+            self._seq_lens_kv = self._kv_lens_buffer[:cudnn_batch].view(
+                cudnn_batch, 1, 1, 1
             )
             if (
                 self._cudnn_q_lens_buffer is None
-                or self._cudnn_q_lens_buffer.shape[0] < batch_size
+                or self._cudnn_q_lens_buffer.shape[0] < cudnn_batch
             ):
                 self._cudnn_q_lens_buffer = torch.empty(
-                    batch_size, dtype=torch.int32, device=self.device
+                    cudnn_batch, dtype=torch.int32, device=self.device
                 )
             q_lengths = (
                 seq_lens_q.flatten()
@@ -6471,8 +6495,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._cudnn_q_lens_buffer[:batch_size].copy_(
                 q_lengths, non_blocking=non_blocking
             )
-            self._seq_lens_q = self._cudnn_q_lens_buffer[:batch_size].view(
-                batch_size, 1, 1, 1
+            self._cudnn_q_lens_buffer[batch_size:cudnn_batch].zero_()
+            self._seq_lens_q = self._cudnn_q_lens_buffer[:cudnn_batch].view(
+                cudnn_batch, 1, 1, 1
             )
             # Retained-metadata maintenance refreshes an owned table that an
             # earlier capture may hold, but only a cuDNN plan creates one.
@@ -6503,7 +6528,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 old_table = self._cudnn_block_tables
                 if (
                     old_table is None
-                    or old_table.shape[0] != batch_size
+                    or old_table.shape[0] != cudnn_batch
                     or old_table.shape[1] < max_pages
                 ):
                     if self.is_cuda_graph_enabled and old_table is not None:
@@ -6511,7 +6536,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                             "captured cuDNN block table cannot grow; supply a fixed block_tables buffer"
                         )
                     self._cudnn_block_tables = torch.empty(
-                        (batch_size, max_pages), dtype=torch.int32, device=self.device
+                        (cudnn_batch, max_pages), dtype=torch.int32, device=self.device
                     )
                 self._block_tables = _build_block_tables_from_paged_kv_indices(
                     page_indptr_host,
@@ -6542,6 +6567,20 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         self._max_q_len,
                         self._max_kv_len,
                     )
+                    qo_offsets = self._qo_indptr_buf
+                    if cudnn_batch > batch_size:
+                        # Padded rows start and end at the live total.
+                        qo_offsets = torch.empty(
+                            cudnn_batch + 1, dtype=torch.int32, device=self.device
+                        )
+                        qo_offsets[: batch_size + 1].copy_(
+                            self._qo_indptr_buf[: batch_size + 1]
+                        )
+                        qo_offsets[batch_size + 1 :].copy_(
+                            self._qo_indptr_buf[batch_size].expand(
+                                cudnn_batch - batch_size
+                            )
+                        )
                     metadata = _PrefillMetadata(
                         graph_q,
                         graph_kv,
@@ -6552,9 +6591,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         actual_seq_lens_q=self._seq_lens_q,
                         actual_seq_lens_kv=self._seq_lens_kv,
                         block_tables=self._block_tables,
-                        batch_offsets_q=self._qo_indptr_buf,
-                        batch_offsets_o=self._qo_indptr_buf,
-                        batch_offsets_stats=self._qo_indptr_buf,
+                        batch_offsets_q=qo_offsets,
+                        batch_offsets_o=qo_offsets,
+                        batch_offsets_stats=qo_offsets,
                         max_total_num_rows=self._max_total_num_rows,
                         _bounded_paged=self._cudnn_paged_bounds is not None,
                     ).resolve_from_plan(
