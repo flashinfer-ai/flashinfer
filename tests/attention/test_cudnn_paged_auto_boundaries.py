@@ -431,6 +431,9 @@ def test_captured_class_graph_replans_within_retained_buffers():
     )
     out = torch.empty_like(q)
     static_q = q.clone()
+    # Warm eagerly before capture (handles and plans are created outside the capture).
+    wrapper.run(static_q, kv, out=out)
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
     capture = torch.cuda.CUDAGraph()
     with torch.cuda.graph(capture):
         wrapper.run(static_q, kv, out=out)
@@ -443,15 +446,19 @@ def test_captured_class_graph_replans_within_retained_buffers():
     out.fill_(torch.nan)
     capture.replay()
     torch.testing.assert_close(out[: q2.shape[0]], expected, atol=0.02, rtol=0.02)
-    # Another class (unpacked Q128 at capacity 4): a new declaration, same owned pointers.
+    # Another class (unpacked Q128: one wave of units, 4 on 148 SMs): a new declaration, same owned pointers.
     q3, expected = plan(wrapper, [100, 128, 65], [9000, 16000, 8200])
-    assert wrapper._cudnn_plan.metadata.actual_seq_lens_q.shape[0] == 4
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = cudnn_prefill.cudnn_class_batch(3, 128, hq, hk, sms)
+    assert wrapper._cudnn_plan.metadata.actual_seq_lens_q.shape[0] == rows
     assert pointers == (
         wrapper._cudnn_block_tables.data_ptr(),
         wrapper._cudnn_q_lens_buffer.data_ptr(),
         wrapper._cudnn_class_qo_indptr.data_ptr(),
     )
     out3 = torch.empty_like(q3)
+    wrapper.run(q3, kv, out=out3)
+    torch.testing.assert_close(out3, expected, atol=0.02, rtol=0.02)
     capture = torch.cuda.CUDAGraph()
     with torch.cuda.graph(capture):
         wrapper.run(q3, kv, out=out3)
