@@ -1353,7 +1353,7 @@ def cake_chunk_gated_delta_product(
 
     # -- the model inputs
     normalized = None
-    if use_qk_l2norm_in_kernel and T and blackwell:
+    if use_qk_l2norm_in_kernel and T:
         # One launch normalizes q and k from the caller's tensors (BF16 or FP16, strided rows read in place) into
         # dense BF16 rows, the operands the kernel reads (without FlashInfer's JIT: the FP32 torch form below).
         _check_tensor(q, "q", shape=(T, H, K), device=device, dtypes=(io_dtype,))
