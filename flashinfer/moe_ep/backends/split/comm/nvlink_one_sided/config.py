@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal, Optional
 
@@ -14,14 +13,6 @@ SYNC_PROTOCOLS = ("auto", "fence", "sentinel")
 # Under sync_protocol="auto", steps whose busiest rank sends at most this many
 # tokens take the sentinel protocol and larger steps the fence protocol.
 AUTO_SENTINEL_MAX_TOKENS = 256
-
-# Deprecated fields and what each one does now.
-_DEPRECATED_FIELDS = {
-    "cft": "CFT counted writes are not available; cft=True selects "
-    'sync_protocol="fence" and cft=False has no effect',
-    "cft_max_tokens_for_dispatch": "it has no effect",
-    "cft_max_tokens_for_combine": "it has no effect",
-}
 
 
 @dataclass(kw_only=True)
@@ -76,11 +67,6 @@ class NVLinkOneSidedConfig:
     enable_rank_mask : bool
         Let dispatch and combine take an ``active_rank_mask``, for the
         experimental fault tolerance (see Notes). Default ``False``.
-    cft, cft_max_tokens_for_dispatch, cft_max_tokens_for_combine : optional
-        Deprecated, with a ``DeprecationWarning`` when set: CFT counted writes
-        are not available. ``cft=True`` selects ``sync_protocol="fence"``;
-        ``cft`` cannot be combined with a ``sync_protocol`` other than
-        ``"auto"``. The other two have no effect.
 
     Notes
     -----
@@ -149,9 +135,6 @@ class NVLinkOneSidedConfig:
     extra_payload_bytes_per_token: int = 0
     eplb_stats_num_experts: int = 0
     enable_rank_mask: bool = False
-    cft: Optional[bool] = None
-    cft_max_tokens_for_dispatch: Optional[int] = None
-    cft_max_tokens_for_combine: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.sync_protocol not in SYNC_PROTOCOLS:
@@ -159,20 +142,3 @@ class NVLinkOneSidedConfig:
                 f"sync_protocol must be one of {SYNC_PROTOCOLS}, "
                 f"got {self.sync_protocol!r}"
             )
-        for name, note in _DEPRECATED_FIELDS.items():
-            if getattr(self, name) is not None:
-                warnings.warn(
-                    f"NVLinkOneSidedConfig.{name} is deprecated: {note}.",
-                    DeprecationWarning,
-                    stacklevel=3,
-                )
-        if self.sync_protocol != "auto" and self.cft is not None:
-            raise ValueError(
-                f"cft cannot be combined with sync_protocol={self.sync_protocol!r}"
-            )
-
-    def _effective_sync_protocol(self) -> SyncProtocol:
-        """``sync_protocol`` with the deprecated ``cft`` applied."""
-        if self.cft is True:
-            return "fence"
-        return self.sync_protocol
