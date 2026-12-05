@@ -356,6 +356,9 @@ The HC sum-state backend's `binding.cu` and `kernels.cuh` are retained for JIT
 by an exact-path allowlist. The API remains experimental and JIT-only; including
 these sources does not enable it by default or register it in AOT.
 
+Release wheels also keep all sources under `flashinfer/experimental/cake_qsa_nvfp4/csrc/`
+so `qsa_sparse_paged_attention` can JIT compile its CAKE backend.
+
 ## Graduation checklist
 
 To graduate a feature to stable:
