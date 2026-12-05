@@ -1,5 +1,5 @@
 {
-  "note": "Dispatch surface of the specialized top-p renorm kernel (flashinfer._top_p_renorm_specialized, behind flashinfer.sampling.top_p_renorm_probs): exact (batch_size, vocab_size) rows of float32 probabilities with a per-row float32 top_p tensor and is_deterministic=False, on compute capability 10.3. Every other call takes the stock AIR top-p path. The kernel itself is parametric in batch_size and vocab_size (one module, no per-shape compilation); this list only bounds where it is dispatched. Peaked rows whose nucleus lies entirely in entries >= 2^-8 can take the head-entry fast path. Rows whose nucleus extends below that threshold take the radix path.",
+  "note": "Dispatch surface of the specialized top-p renorm kernel (flashinfer._top_p_renorm_specialized, behind flashinfer.sampling.top_p_renorm_probs): exact (batch_size, vocab_size) rows of float32 probabilities with a per-row float32 top_p tensor and is_deterministic=False. workloads applies to compute capability 10.3; sm90_workloads is the independently measured compute capability 9.0 list. Every other call takes the stock AIR top-p path. The kernel is parametric in batch_size and vocab_size (one module, no per-shape compilation); these lists only bound dispatch. Peaked rows whose nucleus lies entirely in entries >= 2^-8 can take the head-entry fast path. Rows whose nucleus extends below that threshold take the radix path.",
   "fields": ["batch_size", "vocab_size"],
   "compute_capability": [10, 3],
   "workloads": [
@@ -20,5 +20,38 @@
     [28, 248320],
     [32, 248320],
     [68, 248320]
+  ],
+  "sm90_compute_capability": [9, 0],
+  "sm90_workloads": [
+    [4, 154880],
+    [5, 154880],
+    [6, 154880],
+    [7, 154880],
+    [10, 154880],
+    [11, 154880],
+    [12, 154880],
+    [13, 154880],
+    [14, 154880],
+    [15, 154880],
+    [16, 154880],
+    [17, 154880],
+    [18, 154880],
+    [19, 154880],
+    [20, 154880],
+    [4, 248320],
+    [5, 248320],
+    [6, 248320],
+    [7, 248320],
+    [10, 248320],
+    [11, 248320],
+    [12, 248320],
+    [13, 248320],
+    [14, 248320],
+    [15, 248320],
+    [18, 248320],
+    [19, 248320],
+    [20, 248320],
+    [46, 248320],
+    [47, 248320]
   ]
 }
