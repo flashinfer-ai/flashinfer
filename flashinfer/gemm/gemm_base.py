@@ -181,6 +181,7 @@ except ImportError:
 
 from ..jit.cubin_loader import setup_cubin_loader
 from ..utils import (
+    configure_cudnn_compiled_cache,
     _get_stream_cache_buf,
     determine_gemm_backend,
     get_indptr,
@@ -5515,6 +5516,7 @@ def _get_cudnn_handle(device, stream: torch.cuda.Stream):
 
     if _cudnn_handles.get(device_id) is None:
         _check_cudnn_availability()
+        configure_cudnn_compiled_cache()
         _cudnn_handles[device_id] = cudnn.create_handle()
         logger.debug("created cuDNN handle for device_id %s", device_id)
     handle = _cudnn_handles[device_id]
