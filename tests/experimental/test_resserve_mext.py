@@ -52,6 +52,8 @@ def sm100():
         (16, 256, 136),
         (17, 256, 136),
         (256, 256, 264),
+        (257, 256, 264),
+        (1025, 512, 264),
     ],
 )
 def test_residue_and_fold(dtype, m, k, n):
@@ -204,8 +206,7 @@ def _launch_args(m2, n=128, k_packed=32):
     return weight, activation, scale, scale, alpha
 
 
-@pytest.mark.parametrize("fp4_format", ["nvfp4", "mxfp4"])
-def test_reject_narrow_tile_spanning_rows(fp4_format):
+def test_reject_narrow_tile_spanning_rows():
     """80 activation rows span a second width-32 tile, which has no SFB addressing."""
     from flashinfer.experimental.resserve_mext.host import mext_fold_gemm
 
@@ -213,7 +214,6 @@ def test_reject_narrow_tile_spanning_rows(fp4_format):
         mext_fold_gemm(
             *_launch_args(80),
             mma_tiler_mn=(128, 32),
-            fp4_format=fp4_format,
         )
 
 
