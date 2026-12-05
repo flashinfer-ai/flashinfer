@@ -385,6 +385,21 @@ jobs:
                   timeout: 480
                 }'
               fi
+
+              # One RTX PRO 6000 (SM120) per g7e instance, so unlike H100 the
+              # runner owns the whole host. cu130 only: the SM120 pool's driver
+              # (595) cannot start cu134 images, and cu129 runs on the other
+              # GPU lanes. The pool launches in us-east-2 (see ci-infra's
+              # g7e-runners.tf).
+              jq -nc '{
+                name: "JIT Unittest (RTX PRO 6000)",
+                kind: "rtx-pro-6000",
+                gpu_name: "RTX PRO 6000",
+                runner: ["self-hosted", "linux", "x64", "gpu", "rtx-pro-6000", "on-demand"],
+                cuda: "cu130",
+                script: "task_run_unit_tests.sh",
+                timeout: 480
+              }'
             elif [ "$SKIP_GPU" != "true" ]; then
               # A `@flashinfer-bot run <paths>` comment retargets the GPU lanes at those
               # paths. There is deliberately no arch selection: tests carry their own
@@ -394,8 +409,9 @@ jobs:
               # brace group, which is piped into jq and so runs in a subshell.
               #
               # A10G runs its bare-run shard scripts, restricted to the scope through
-              # JIT_TEST_SCOPE (see scripts/infra/jit_test_logging.sh). T4 and H100 use
-              # task_run_unit_tests.sh, the script that forwards "$@" into TEST_PATH.
+              # JIT_TEST_SCOPE (see scripts/infra/jit_test_logging.sh). T4, H100 and RTX
+              # PRO 6000 use task_run_unit_tests.sh, the script that forwards "$@" into
+              # TEST_PATH.
               #
               # This step does NOT parse the PR body. Turning a declared scope into paths
               # happens once, in whoever issues the trigger (a reviewer, or the screening
@@ -433,6 +449,20 @@ jobs:
                   gpu_name: "H100",
                   runner: ["self-hosted", "linux", "x64", "gpu", "h100"],
                   cuda: "cu129",
+                  script: "task_run_unit_tests.sh",
+                  test_path: $test_path,
+                  timeout: 480
+                }'
+              fi
+              # RTX PRO 6000 takes the H100 scope: both lanes' bare runs cover
+              # tests/ minus tests/cpu.
+              if [ -n "${H100_SCOPE}" ]; then
+                jq -nc --arg test_path "${H100_SCOPE}" '{
+                  name: "Targeted Unittest (RTX PRO 6000)",
+                  kind: "rtx-pro-6000",
+                  gpu_name: "RTX PRO 6000",
+                  runner: ["self-hosted", "linux", "x64", "gpu", "rtx-pro-6000", "on-demand"],
+                  cuda: "cu130",
                   script: "task_run_unit_tests.sh",
                   test_path: $test_path,
                   timeout: 480
@@ -577,6 +607,18 @@ jobs:
           merge-multiple: true
         continue-on-error: true
 
+      # The runner workflow names RTX artifacts junit-rtx-pro-6000-* once its
+      # kind-based naming is on main, and junit-<script>-rtx-pro-6000-* before;
+      # this pattern takes either.
+      - name: Download RTX PRO 6000 JUnit artifacts
+        if: needs.gate.outputs.authorized == 'true' && needs.test.result != 'cancelled'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*rtx-pro-6000-*
+          path: junit-rtx-pro-6000
+          merge-multiple: true
+        continue-on-error: true
+
       - name: Download shard JUnit artifacts (A10G/T4)
         if: needs.gate.outputs.authorized == 'true' && needs.test.result != 'cancelled'
         uses: actions/download-artifact@v4
@@ -600,6 +642,10 @@ jobs:
           # The CPU lane runs the same sharded runner, so it has a run summary.
           if [ -f junit-cpu/run-summary.json ]; then
             SUMMARY_ARGS="$SUMMARY_ARGS --summary junit-cpu/run-summary.json --junit-dir junit-cpu"
+          fi
+          # RTX PRO 6000 runs task_run_unit_tests.sh too.
+          if [ -f junit-rtx-pro-6000/run-summary.json ]; then
+            SUMMARY_ARGS="$SUMMARY_ARGS --summary junit-rtx-pro-6000/run-summary.json --junit-dir junit-rtx-pro-6000"
           fi
 
           # A10G/T4 shard lanes produce raw JUnit XML (no run-summary.json).
