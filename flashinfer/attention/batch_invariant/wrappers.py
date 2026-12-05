@@ -214,7 +214,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
-from ...batch_invariant.support import check_device, unsupported
+from ...batch_invariant.support import check_device, compute_capability, unsupported
 from . import engine, neutral
 from .spec import (
     HEAD_DIMS,
@@ -2462,3 +2462,48 @@ class BatchInvariantAttention:
         (a device tensor is read back once per tensor version and must be known before a CUDA-graph capture:
         ``neutral.resolve_scale``)."""
         return neutral.scale_value(x, name, cls)
+
+
+def routes_to_cudnn(backend: Optional[str], device) -> bool:
+    """Whether the decode / paged prefill / ragged prefill wrappers' ``batch_invariant=True`` delegate on ``device`` is
+    cuDNN's class: ``backend="cudnn"``, or ``"auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
+    (``ATTENTION_ARCHS``) where cuDNN-FE provides one. ``fingerprint()`` names the class by the same rule."""
+    from . import cudnn as cudnn_class
+
+    if backend == "cudnn":
+        return True
+    device = torch.device(device)
+    return (
+        backend in ("auto", None)
+        and device.type == "cuda"
+        and compute_capability(device) not in ATTENTION_ARCHS
+        and cudnn_class.available(device)
+    )
+
+
+def make_batch_invariant_attention(
+    float_workspace_buffer: torch.Tensor,
+    kv_layout: str,
+    kind: str,
+    backend: str,
+    jit_args,
+    use_cuda_graph: bool = False,
+):
+    """The wrappers' ``batch_invariant=True`` delegate. ``backend="cudnn"`` selects cuDNN's class (``cudnn.py``);
+    ``backend="auto"`` selects FlashInfer's class on the architectures it serves (``ATTENTION_ARCHS``) and cuDNN's class
+    elsewhere when cuDNN-FE provides one. The choice depends on the backend argument and the device alone, so every wrapper
+    of a process computes one class."""
+    from . import cudnn as cudnn_class
+
+    if kind != "ranges" and routes_to_cudnn(backend, float_workspace_buffer.device):
+        return cudnn_class.CudnnBatchInvariantAttention(
+            float_workspace_buffer, kv_layout, kind, backend, jit_args, use_cuda_graph
+        )
+    return BatchInvariantAttention(
+        float_workspace_buffer,
+        kv_layout,
+        kind,
+        backend,
+        jit_args,
+        use_cuda_graph=use_cuda_graph,
+    )
