@@ -2989,8 +2989,8 @@ CAKE_ZX_NO_CONTRACT void ZxListAssign(double* T, i64 grid, i64 run, double tau, 
   }
 }
 
-// The list schedule of the correction tile groups (``_zx_tiles`` sg / ls, ``_zx_table_mi``) of a run
-// word R: group g (in this order: ready time rd[g], nbs[g] tiles) to the CTA that can start it
+// The list schedule of the correction tile groups (``_zx_tiles`` sg / ls, ``_zx_table_mi``) of a
+// run word R: group g (in this order: ready time rd[g], nbs[g] tiles) to the CTA that can start it
 // first, the lowest-index CTA free by rd[g] (a bit set), else the earliest free one (then the
 // lowest index); that CTA's time then its start plus tau nbs[g]. ``T``: the CTAs' first free times
 // (updated, all >= 0); gcta[g] the group's CTA, cnt[c] += nbs[g]. The ready times never decrease
@@ -3101,9 +3101,9 @@ CAKE_ZX_NO_CONTRACT void ZxListAssignB(double* T, i64 grid, double tau, const do
 
 // ``ZxListAssignB`` for run words 1, 2 and 4; false for another run word (the caller's general
 // schedule then runs).
-CAKE_ZX_NO_CONTRACT bool ZxListAssignFast(double* T, i64 grid, i64 run, double tau, const double* rd,
-                                          const uint8_t* nbs, i64 ngroups, uint16_t* gcta,
-                                          int32_t* cnt) {
+CAKE_ZX_NO_CONTRACT bool ZxListAssignFast(double* T, i64 grid, i64 run, double tau,
+                                          const double* rd, const uint8_t* nbs, i64 ngroups,
+                                          uint16_t* gcta, int32_t* cnt) {
   if ((run != 1 && run != 2 && run != 4) || grid <= 0 || grid > 1024) return false;
   for (i64 c = 0; c < grid; ++c)
     if (!(T[c] >= 0.0)) return false;
@@ -3158,7 +3158,8 @@ void ZxMiSchedule(tvm::ffi::Bytes key, tvm::ffi::Bytes records) {
     for (const auto& x : *cur)
       if (!std::equal(x.key, x.key + kZxMiKey - 2, e.key)) next->push_back(x);
   next->push_back(std::move(e));
-  std::atomic_store(&zx_mi_sets, std::shared_ptr<const std::vector<ZxMiScheduleSet>>(std::move(next)));
+  std::atomic_store(&zx_mi_sets,
+                    std::shared_ptr<const std::vector<ZxMiScheduleSet>>(std::move(next)));
 }
 
 // A piece of the multi-item fill: its double CTA, start and end (us) and blocks.
@@ -3268,13 +3269,15 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
     return ZxMiFill(E, D, H, m, blocks, B1, C1, B0, C0, sg, false, s0v, singles, pieces);
   };
   // the registry's end time of this block count (``ZX_MI_ENDS``, after the 6 rate words: per entry
-  // [heads, least, most, ones, sm, first block count, n, n end times' float64 bits]), else the search
+  // [heads, least, most, ones, sm, first block count, n, n end times' float64 bits]), else the
+  // search
   double hi = 0.0;
   bool known = false;
   for (size_t i = 6; i + 7 <= rt.size();) {
     const i64* e = rt.data() + i;
     const i64 n = e[6];
-    TVM_FFI_ICHECK(n >= 0 && i + 7 + static_cast<size_t>(n) <= rt.size()) << "cake_gdp_v6_plan: zx mi ends";
+    TVM_FFI_ICHECK(n >= 0 && i + 7 + static_cast<size_t>(n) <= rt.size())
+        << "cake_gdp_v6_plan: zx mi ends";
     if (!known && e[0] == H && e[1] == cls[1] && e[2] == cls[2] && e[3] == cls[3] && e[4] == sm &&
         blocks >= e[5] && blocks < e[5] + n) {
       std::memcpy(&hi, e + 7 + (blocks - e[5]), sizeof(double));
@@ -3369,7 +3372,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   TVM_FFI_ICHECK(grid < 65536) << "cake_gdp_v6_plan: zx grid";
   auto rnd = [](double v) { return static_cast<i64>(std::nearbyint(v)); };
   // per unit (flat, unit h's segments at off[h] ..): seg0, the singles, the pieces (first pieces,
-  // then second pieces, each in CTA order: the fill's order is the CTA order); integer spans and cuts
+  // then second pieces, each in CTA order: the fill's order is the CTA order); integer spans and
+  // cuts
   Vec<i64> off(H + 1, 0), Ps(H);
   i64 P = 0;
   for (i64 h = 0; h < H; ++h) {
@@ -3434,7 +3438,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   const i64 n_items = grid + nd;
   Vec<int32_t> roles(grid, -1);
   for (i64 h = 0; h < H; ++h)
-    for (i64 js = 0; js < ns; ++js) roles[seg[off[h] + 1 + js]] = static_cast<int32_t>((h << 8) | js);
+    for (i64 js = 0; js < ns; ++js)
+      roles[seg[off[h] + 1 + js]] = static_cast<int32_t>((h << 8) | js);
   const i64 run = std::max<i64>(1, cls[11] % kZxMi);
   Vec<int32_t> order, cnt(grid, 0);
   Vec<uint16_t> gcta;
@@ -3445,8 +3450,9 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   if (auto sets = std::atomic_load(&zx_mi_sets)) {
     for (const auto& x : *sets) {
       const int64_t b0 = x.key[kZxMiKey - 2], nb = x.key[kZxMiKey - 1];
-      if (!(std::equal(cls, cls + 12, x.key) && std::equal(rt.begin(), rt.begin() + 6, x.key + 12) &&
-            x.key[18] == sm && blocks >= b0 && blocks < b0 + nb && x.key[0] == H))
+      if (!(std::equal(cls, cls + 12, x.key) &&
+            std::equal(rt.begin(), rt.begin() + 6, x.key + 12) && x.key[18] == sm && blocks >= b0 &&
+            blocks < b0 + nb && x.key[0] == H))
         continue;
       const uint8_t* r = reinterpret_cast<const uint8_t*>(x.data.data()) + x.at[blocks - b0];
       uint16_t hd[2];
@@ -3498,7 +3504,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
     Vec<double> done(nseg);
     for (i64 h = 0; h < H; ++h) {
       done[off[h]] = C0 + static_cast<double>(span[off[h]]) * B0;
-      for (i64 s = off[h] + 1; s < off[h + 1]; ++s) done[s] = C1 + static_cast<double>(span[s]) * B1;
+      for (i64 s = off[h] + 1; s < off[h + 1]; ++s)
+        done[s] = C1 + static_cast<double>(span[s]) * B1;
     }
     for (i64 j = 0; j < nd; ++j) {
       const i64 a = key[j], b = key[grid + j];
@@ -3526,8 +3533,9 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
     }
     for (i64 c = 0; c < grid; ++c)
       if (roles[c] >= 0) T[c] = std::max(T[c], chain_end[roles[c] >> 8] + 1.0);
-    // the ZI segments in readiness order (ready, segment, unit): built in (segment, unit) order, then
-    // a stable insertion sort by the ready time (each unit's ready times increase with the segment)
+    // the ZI segments in readiness order (ready, segment, unit): built in (segment, unit) order,
+    // then a stable insertion sort by the ready time (each unit's ready times increase with the
+    // segment)
     for (i64 p = 1; p < P; ++p)
       for (i64 h = 0; h < H; ++h)
         if (p < Ps[h]) order.push_back(static_cast<int32_t>(off[h] + p));
@@ -3554,8 +3562,10 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
       }
     }
     gcta.resize(ngroups);
-    if (!ZxListAssignFast(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data()))
-      ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data());
+    if (!ZxListAssignFast(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(),
+                          cnt.data()))
+      ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(),
+                   cnt.data());
   }
   const i64 tcap = 3 * mx;
   const i64 ncu = static_cast<i64>(cu.size());

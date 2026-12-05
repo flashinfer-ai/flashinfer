@@ -138,9 +138,16 @@ def test_the_multi_item_end_times_are_the_search():
         assert cls[11] & loader.ZX_MI and sm == SMS[arch], (arch, key, sm)
         H = cls[0]
         m, D = divmod(sm - H, H)
-        assert b0 == -(-cls[1] // 64) and b0 + len(ends) - 1 == -(-cls[2] // 64), (arch, key)
+        assert b0 == -(-cls[1] // 64) and b0 + len(ends) - 1 == -(-cls[2] // 64), (
+            arch,
+            key,
+        )
         for i, e in enumerate(ends):
-            assert loader._zx_mi_end(D, H, m, b0 + i, cls, arch) == e, (arch, key, b0 + i)
+            assert loader._zx_mi_end(D, H, m, b0 + i, cls, arch) == e, (
+                arch,
+                key,
+                b0 + i,
+            )
     for arch, classes in loader.ZX_CLASSES.items():
         for c in classes:
             if c[11] & loader.ZX_MI:
@@ -253,7 +260,11 @@ def test_the_multi_item_schedules_are_the_list_schedule():
             grid, n_items, tcap, P, _n = loader._ZX_NATIVE_HEADER.unpack_from(out)
             got = loader._zx_result(name, H, 0, grid, n_items, tcap, P, bytes(out[20:]))
             assert got == want, (arch, cls, L)
-            assert array.array("i", bytes(want.words))[1] & loader.ZX_ZI_BIT, (arch, cls, L)
+            assert array.array("i", bytes(want.words))[1] & loader.ZX_ZI_BIT, (
+                arch,
+                cls,
+                L,
+            )
 
 
 @pytest.mark.parametrize("arch", ARCHES)
