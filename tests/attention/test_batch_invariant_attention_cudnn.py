@@ -779,6 +779,69 @@ def test_custom_mask_rows_are_batch_invariant_and_match_reference():
         torch.testing.assert_close(o[rows].float(), ref, atol=2e-2, rtol=2e-2)
 
 
+def test_cuda_graph_verify_with_a_custom_mask_follows_replans():
+    """Speculative verify under use_cuda_graph=True, as SGLang captures it: fixed request slots, one verify width,
+    custom_mask_buf of max_num_tokens * max_kv_len bytes and a mask indptr buffer; every step replans with new KV lengths
+    and a new tree mask (the bool form or the packed form). Each replay has the bits of an eager masked wrapper."""
+    if torch.cuda.get_device_capability()[0] != 10 or not cudnn_class.sm100_key_mask():
+        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+    d, dtype, B, width, max_kv = 128, torch.bfloat16, 3, 4, 4096
+    cache, perm, q = _graph_pool(d, dtype, B * width)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        custom_mask_buf=torch.zeros(
+            B * width * max_kv, dtype=torch.uint8, device="cuda"
+        ),
+        mask_indptr_buf=torch.zeros(B + 1, **i32),
+        backend="cudnn",
+        batch_invariant=True,
+    )
+    out = torch.empty_like(q)
+    lse = torch.empty(B * width, H_Q, dtype=torch.float32, device="cuda")
+    qo = torch.arange(B + 1, **i32) * width
+    graph = None
+    for step, kv_lens in enumerate(([300, 1000, 129], [3000, 64, 700], [8, 4096, 77])):
+        masks = _tree_masks(width, kv_lens, seed=step)
+        mask = (
+            dict(custom_mask=torch.cat([m.flatten() for m in masks]).cuda())
+            if step % 2 == 0
+            else dict(packed_custom_mask=_pack_little(masks))
+        )
+        args = (qo, *_graph_tables(kv_lens, perm), H_Q, H_KV, d, _GRAPH_PAGE)
+        w.plan(*args, q_data_type=dtype, **mask)
+        if graph is None:
+            graph = _capture(lambda: w.run(q, cache, out=out, lse=lse, return_lse=True))
+        out.fill_(3.0)
+        lse.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_out, ref_lse = _masked_prefill(
+            q, cache, perm, width, kv_lens, d, dtype, **mask
+        )
+        assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16)), step
+        assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32)), step
+    # the captured launch reads the mask of every plan: a plan without one is refused, as is another verify width
+    with pytest.raises(BatchInvariantUnsupportedError):
+        w.plan(*args, q_data_type=dtype)
+    with pytest.raises(BatchInvariantUnsupportedError):
+        qo2 = torch.tensor([0, 2, 4, 9], **i32)
+        w.plan(
+            qo2,
+            *args[1:],
+            q_data_type=dtype,
+            custom_mask=torch.ones(
+                2 * 300 + 2 * 1000 + 5 * 129, dtype=torch.bool, device="cuda"
+            ),
+        )
+
+
 def test_custom_mask_on_an_older_frontend_raises(monkeypatch):
     """A cuDNN-FE without the key_mask input ignores the keyword, so the class refuses the mask before building."""
     if torch.cuda.get_device_capability()[0] != 10:

@@ -429,12 +429,8 @@ class CudnnBatchInvariantAttention:
         page table the captured launch reads). The captured launch reads the delegate's own tables, which every
         ``plan()`` rewrites in place; the caller's buffers are not read."""
         assert self.graph
-        if custom_mask_buffer is not None:
-            raise unsupported(
-                CLASS,
-                "custom_mask_buf",
-                "the causal mask with an optional left window, or the non-causal class",
-            )
+        # a wrapper built with custom_mask_buf plans with a mask every time; the delegate keeps its own key_mask words
+        self._graph_masked = custom_mask_buffer is not None
         self._caps = {
             "slots": int(paged_kv_indptr_buffer.numel()) - 1,
             "pages": int(paged_kv_indices_buffer.numel()),
@@ -626,11 +622,19 @@ class CudnnBatchInvariantAttention:
                 f"a custom mask with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
                 "nvidia-cudnn-frontend with the batch-invariant key_mask (cuDNN-FE #3212)",
             )
-        if masked and self.graph:
+        if (
+            self.graph
+            and not sizing
+            and masked != getattr(self, "_graph_masked", False)
+        ):
             raise unsupported(
                 CLASS,
-                "a custom mask with use_cuda_graph=True",
-                "a custom mask on an eager wrapper",
+                "a plan "
+                + ("with" if masked else "without")
+                + " a custom mask on a use_cuda_graph=True wrapper built "
+                + ("without" if masked else "with")
+                + " custom_mask_buf",
+                "a mask in every plan of a wrapper built with custom_mask_buf, and in none otherwise",
             )
         if masked and window_left not in (None, -1):
             raise unsupported(
@@ -819,6 +823,7 @@ class CudnnBatchInvariantAttention:
                     window=window_left,
                     scale=scale,
                     has_sinks=has_sinks,
+                    masked=masked,
                 ),
                 B,
                 q_lens,
@@ -828,6 +833,7 @@ class CudnnBatchInvariantAttention:
                 null,
                 kv_indices,
                 max_page,
+                (custom_mask, packed_custom_mask) if masked else None,
             )
             return
         # Capacities are powers of two so that a serving loop reuses a handful of cuDNN graphs; padded slots have no rows.
@@ -943,7 +949,17 @@ class CudnnBatchInvariantAttention:
         self._total_q = int(qo_host[-1])
 
     def _plan_graph(
-        self, fixed, B, q_lens, kv_lens, kv_host, qo_host, null, kv_indices, max_page
+        self,
+        fixed,
+        B,
+        q_lens,
+        kv_lens,
+        kv_host,
+        qo_host,
+        null,
+        kv_indices,
+        max_page,
+        mask=None,
     ) -> None:
         """``plan()`` of a ``use_cuda_graph=True`` wrapper: the first plan fixes the geometry (decode: dense-Q over the
         batch and ``q_len_per_req``; prefill: THD over the slots and the row capacity; both: a page table as wide as the
@@ -970,11 +986,18 @@ class CudnnBatchInvariantAttention:
                 f"{int(kv_host[-1])} pages over a page-index buffer of {caps['pages']}",
                 "the capacity of paged_kv_indices_buffer",
             )
-        if self.kind == "decode":
+        if self.kind == "decode" or mask is not None:
+            # a masked prefill runs dense-Q (cuDNN-FE's key_mask): one query length per request, fixed at the first plan
+            if B and int(q_lens.min()) != int(q_lens.max()):
+                raise unsupported(
+                    CLASS,
+                    "a custom mask over requests of different query lengths",
+                    "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
+                )
             fixed["Sq"] = int(q_lens[0]) if B else 1
         if self._fixed is None:
             Pmax = max(caps["pages"], 1)
-            if self.kind == "decode":
+            if self.kind == "decode" or mask is not None:
                 Bc, Sq, rows, dense = B, fixed["Sq"], B * fixed["Sq"], True
             else:
                 rows = caps["rows"] if caps["rows"] is not None else total
@@ -986,6 +1009,10 @@ class CudnnBatchInvariantAttention:
                 "q_off": torch.zeros(Bc + 1, 1, 1, 1, dtype=torch.int64, device=dev),
                 "table": torch.zeros(Bc, 1, Pmax, 1, **i32),
             }
+            if mask is not None:
+                g["key_mask"] = torch.zeros(
+                    Bc, 1, Sq, -(-Pmax * fixed["page"] // 128) * 4, **i32
+                )
             self._fixed = dict(
                 fixed,
                 Bc=Bc,
@@ -1037,6 +1064,12 @@ class CudnnBatchInvariantAttention:
         rows_null = torch.zeros(f["rows"], dtype=torch.bool)
         for i in torch.nonzero(null).flatten().tolist():
             rows_null[int(qo_host[i]) : int(qo_host[i + 1])] = True
+        if mask is not None:
+            g["key_mask"].copy_(
+                _key_mask_words(
+                    mask[0], mask[1], q_lens, kv_lens, f["Bc"], f["Sq"], f["Skv"], dev
+                )
+            )
         f["null_mask"].copy_(rows_null, **nb)
         f["row_valid"].copy_(torch.arange(f["rows"]) < total, **nb)
         self._planned = dict(
@@ -1044,6 +1077,7 @@ class CudnnBatchInvariantAttention:
             Bc=f["Bc"],
             Sq=f["Sq"],
             dense=f["dense"],
+            masked=f["masked"],
             Skv=f["Skv"],
             dev=g,
             null_rows=None,
