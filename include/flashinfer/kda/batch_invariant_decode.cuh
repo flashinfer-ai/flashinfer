@@ -242,10 +242,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
   off += CH * 2;
   float* egsm = reinterpret_cast<float*>(smem + off);
   off += D * 4;
-  float* SKsm = reinterpret_cast<float*>(smem + off);
-  off += D * 4;
   float* SQsm = reinterpret_cast<float*>(smem + off);
-  off += D * 4;
+  off += 2 * D * 4;
   float* kfrow = reinterpret_cast<float*>(smem + off);
   off += D * 4;
   float* misc = reinterpret_cast<float*>(smem + off);
@@ -268,7 +266,7 @@ __global__ void __launch_bounds__(NTHR, MINB)
   cp_async_commit();
   const int L = lane & 7, isq = (lane >> 3) & 1;
   uint4 r0 = make_uint4(0, 0, 0, 0), r1 = r0;
-  uint32_t vp = 0u;
+  uint16_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
   uint16_t braw = 0, bnext = 0;
   float gx = 0.0f, araw = 0.0f, gbias = 0.0f;
   if (SPAN) {
@@ -283,12 +281,19 @@ __global__ void __launch_bounds__(NTHR, MINB)
       gbias = dt_bias[(size_t)h * D + tid];
     }
   } else {
-    if (warp == 0 && lane < 16) {
+    if (warp == 0) {
       const uint16_t* src = (isq ? q : k) + bh * D;
-      r0 = *reinterpret_cast<const uint4*>(src + 8 * L);
+      if (lane < 16) r0 = *reinterpret_cast<const uint4*>(src + 8 * L);
       r1 = *reinterpret_cast<const uint4*>(src + 64 + 8 * L);
     }
-    if (tid < D / 2) vp = *reinterpret_cast<const uint32_t*>(v + bh * D + 2 * tid);
+    if (t4 == 0) {
+      v0 = v[bh * D + 16 * warp + g];
+      v1 = v[bh * D + 16 * warp + g + 8];
+      if (warp == 3) {
+        v2 = v[bh * D + 32 + g];
+        v3 = v[bh * D + 40 + g];
+      }
+    }
     // the uses stay behind the loads: a use would hold back the loads issued after it
     if (tid < D) {
       const float al = ex2a(a_log[h] * 1.4426950408889634f);
@@ -329,11 +334,10 @@ __global__ void __launch_bounds__(NTHR, MINB)
       cp_async_wait_all();
       __syncthreads();
       const uint16_t* cur = tok + (j & 1) * 4 * D;
-      if (warp == 0 && lane < 16) {
-        r0 = *reinterpret_cast<const uint4*>(cur + (isq ? 0 : D) + 8 * L);
+      if (warp == 0) {
+        if (lane < 16) r0 = *reinterpret_cast<const uint4*>(cur + (isq ? 0 : D) + 8 * L);
         r1 = *reinterpret_cast<const uint4*>(cur + (isq ? 0 : D) + 64 + 8 * L);
       }
-      if (tid < D / 2) vp = *reinterpret_cast<const uint32_t*>(cur + 2 * D + 2 * tid);
       if (tid < D) gx = ghalf * (bf2f(cur[3 * D + tid]) + gbias);
       bh = (row0 + j) * H + h;
       braw = bnext;
@@ -376,6 +380,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
       ss = ss + __shfl_xor_sync(0xffffffffu, ss, 2);
       ss = ss + __shfl_xor_sync(0xffffffffu, ss, 1);
       inv = rsqa(ss + 1e-6f);
+      // lanes 16-31 take the second half of the operands of lanes 0-15
+      inv = __shfl_sync(0xffffffffu, inv, lane & 15);
     }
     if (!SPAN && warp < NTHR / 32 - 1) cp_async_wait_all();
     __syncthreads();
@@ -403,9 +409,9 @@ __global__ void __launch_bounds__(NTHR, MINB)
       }
       if (tid < STAMP) Stamp[tid] = S32[tid];
     }
-    if (warp == 0 && lane < 16) {
-#pragma unroll
-      for (int hf = 0; hf < 2; ++hf) {
+    if (warp == 0) {
+      {
+        const int hf = lane >> 4;
         const int d0 = 64 * hf + 8 * L;
         uint32_t pd[4], pi[4];
         float kf[8];
@@ -441,88 +447,33 @@ __global__ void __launch_bounds__(NTHR, MINB)
     if (!SPAN && warp == NTHR / 32 - 1) cp_async_wait_all();
     __syncthreads();
 
-    // state_k / state_q = bf16(S) . [k_decay_p, q_decay_p]; key s ^ 8 at k-position s
-    {
-      uint32_t B[16];
-      {
-        const uint16_t* row =
-            ((lane & 7) == 0 ? kdrow : qdrow) + 8 * ((lane >> 3) & 1) + 16 * (lane >> 4);
-#pragma unroll
-        for (int x = 0; x < 4; ++x)
-          ldsm_x4(B[4 * x], B[4 * x + 1], B[4 * x + 2], B[4 * x + 3], row + 32 * x);
-      }
-      AReg A;
-      {
-        const uint16_t* pa =
-            Ssm + (size_t)(16 * warp + (lane & 7) + 8 * ((lane >> 3) & 1)) * SD + 8 * (lane >> 4);
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks)
-          ldsm_x4(A.a[4 * ks], A.a[4 * ks + 1], A.a[4 * ks + 2], A.a[4 * ks + 3], pa + 16 * ks);
-      }
-      Acc4 d = {{0.f, 0.f, 0.f, 0.f}};
-#pragma unroll
-      for (int ks = 0; ks < 8; ++ks)
-        mma_bf16(d, A.a[4 * ks + 2], A.a[4 * ks + 3], A.a[4 * ks], A.a[4 * ks + 1], B[2 * ks + 1],
-                 B[2 * ks]);
-      if (t4 == 0) {
-        const int r = 16 * warp + g;
-        SKsm[r] = d.c[0];
-        SQsm[r] = d.c[1];
-        SKsm[r + 8] = d.c[2];
-        SQsm[r + 8] = d.c[3];
-      }
-    }
-    // KK and QK row p with the prefill's operand sides (warp 0): L row p, causal QK row p
-    if (warp == 0) {
-      const uint16_t* pa = ((lane & 15) == 0 ? kdrow : qdrow) + 8 * (lane >> 4);
-      const uint16_t* pb =
-          Ksm + (size_t)((lane & 7) + 8 * (lane >> 4)) * SD + 8 * ((lane >> 3) & 1);
-      Acc4 n0 = {{0.f, 0.f, 0.f, 0.f}}, n1 = {{0.f, 0.f, 0.f, 0.f}};
+    // KK / QK row p, then the 16 x 16 inverse, on one warp: cached rows as A, decay rows as B
+    if (warp == 2) {
+      const uint16_t* pa =
+          Ksm + (size_t)((lane & 7) + 8 * ((lane >> 3) & 1)) * SD + 8 * (lane >> 4);
+      const uint16_t* pb = ((lane & 7) == 0 ? kdrow : qdrow) + 8 * ((lane >> 3) & 1);
+      Acc4 n = {{0.f, 0.f, 0.f, 0.f}};
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
         ldsm_x4(a0, a1, a2, a3, pa + 16 * ks);
         ldsm_x4(b0, b1, b2, b3, pb + 16 * ks);
-        mma_bf16(n0, a0, a1, a2, a3, b0, b1);
-        mma_bf16(n1, a0, a1, a2, a3, b2, b3);
+        mma_bf16(n, a0, a1, a2, a3, b0, b1);
       }
-      const float beta = misc[0];
-      const int j0 = 2 * t4, j1 = 8 + 2 * t4;
-      if (g == 0) {
-        const uint32_t l0 =
-            f2bf_x2((j0 < p ? n0.c[0] : 0.0f) * beta, (j0 + 1 < p ? n0.c[1] : 0.0f) * beta);
-        const uint32_t l1 =
-            f2bf_x2((j1 < p ? n1.c[0] : 0.0f) * beta, (j1 + 1 < p ? n1.c[1] : 0.0f) * beta);
-        *reinterpret_cast<uint32_t*>(Lsm + p * CH + j0) = l0;
-        *reinterpret_cast<uint32_t*>(Lsm + p * CH + j1) = l1;
-        *reinterpret_cast<uint32_t*>(Lpool + p * CH + j0) = l0;
-        *reinterpret_cast<uint32_t*>(Lpool + p * CH + j1) = l1;
+      if (t4 == 0) {
+        const float beta = misc[0];
+        const uint32_t lw =
+            f2bf_x2((g < p ? n.c[0] : 0.0f) * beta, (g + 8 < p ? n.c[2] : 0.0f) * beta);
+        const uint32_t qw = f2bf_x2(g <= p ? n.c[1] : 0.0f, g + 8 <= p ? n.c[3] : 0.0f);
+        const uint16_t l0 = (uint16_t)(lw & 0xffffu), l1 = (uint16_t)(lw >> 16);
+        Lsm[p * CH + g] = l0;
+        Lsm[p * CH + g + 8] = l1;
+        Lpool[p * CH + g] = l0;
+        Lpool[p * CH + g + 8] = l1;
+        qkrow[g] = (uint16_t)(qw & 0xffffu);
+        qkrow[g + 8] = (uint16_t)(qw >> 16);
       }
-      if (g == 1) {
-        *reinterpret_cast<uint32_t*>(qkrow + j0) =
-            f2bf_x2(j0 <= p ? n0.c[0] : 0.0f, j0 + 1 <= p ? n0.c[1] : 0.0f);
-        *reinterpret_cast<uint32_t*>(qkrow + j1) =
-            f2bf_x2(j1 <= p ? n1.c[0] : 0.0f, j1 + 1 <= p ? n1.c[1] : 0.0f);
-      }
-    }
-    __syncthreads();
-    // the state tile is done: on the 16th row its room takes the commit's first fp32 half-state
-    float* const blk = reinterpret_cast<float*>(Ssm) + (size_t)warp * 16 * FS;
-    const float* Srow = S32 + (size_t)(16 * warp) * D;
-    if (p == CH - 1) {
-      for (int u = lane; u < 256; u += 32)
-        cp_async16(blk + (u >> 4) * FS + (u & 15) * 4, Srow + (size_t)(u >> 4) * D + (u & 15) * 4);
-      cp_async_commit();
-    }
-
-    // rhs row p = bf16(beta) * (v - bf16(state_k)) in bf16 arithmetic; the 16 x 16 inverse (warp 2)
-    if (tid < D / 2) {
-      const uint32_t r =
-          mul_bf(f2bf_x2(misc[0], misc[0]), sub_bf(vp, f2bf_x2(SKsm[2 * tid], SKsm[2 * tid + 1])));
-      *reinterpret_cast<uint32_t*>(Rsm + (size_t)p * SD + 2 * tid) = r;
-      *reinterpret_cast<uint32_t*>(Rpool + (size_t)p * D + 2 * tid) = r;
-    }
-    if (warp == 2) {
+      __syncwarp();
       float l[8];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -574,7 +525,83 @@ __global__ void __launch_bounds__(NTHR, MINB)
         *reinterpret_cast<uint32_t*>(ainv + 8 + 2 * t4) = f2bf_x2(inv.n1.c[o], inv.n1.c[o + 1]);
       }
     }
+
+    // state_k / state_q = bf16(S) . [k_decay_p, q_decay_p]; key s ^ 8 at k-position s
+    float sq0 = 0.0f, sq1 = 0.0f;
+    if (warp != 2) {
+      // warp 2 runs the inverse: warp 3 takes its 16 state rows after its own
+#pragma unroll 1
+      for (int tw = warp; tw >= (warp == 3 ? 2 : warp); --tw) {
+        uint32_t B[16];
+        {
+          const uint16_t* row =
+              ((lane & 7) == 0 ? kdrow : qdrow) + 8 * ((lane >> 3) & 1) + 16 * (lane >> 4);
+#pragma unroll
+          for (int x = 0; x < 4; ++x)
+            ldsm_x4(B[4 * x], B[4 * x + 1], B[4 * x + 2], B[4 * x + 3], row + 32 * x);
+        }
+        AReg A;
+        {
+          const uint16_t* pa =
+              Ssm + (size_t)(16 * tw + (lane & 7) + 8 * ((lane >> 3) & 1)) * SD + 8 * (lane >> 4);
+#pragma unroll
+          for (int ks = 0; ks < 8; ++ks)
+            ldsm_x4(A.a[4 * ks], A.a[4 * ks + 1], A.a[4 * ks + 2], A.a[4 * ks + 3], pa + 16 * ks);
+        }
+        Acc4 d = {{0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks)
+          mma_bf16(d, A.a[4 * ks + 2], A.a[4 * ks + 3], A.a[4 * ks], A.a[4 * ks + 1], B[2 * ks + 1],
+                   B[2 * ks]);
+        if (t4 == 0) {
+          // rhs row p = bf16(beta) * (v - bf16(state_k)) in bf16 arithmetic
+          const int r = 16 * tw + g;
+          uint32_t vw;
+          if (SPAN) {
+            const uint16_t* vr = tok + (j & 1) * 4 * D + 2 * D + r;
+            vw = (uint32_t)vr[0] | ((uint32_t)vr[8] << 16);
+          } else {
+            vw = tw == warp ? (uint32_t)v0 | ((uint32_t)v1 << 16)
+                            : (uint32_t)v2 | ((uint32_t)v3 << 16);
+          }
+          const uint32_t rw =
+              mul_bf(f2bf_x2(misc[0], misc[0]), sub_bf(vw, f2bf_x2(d.c[0], d.c[2])));
+          const uint16_t r0w = (uint16_t)(rw & 0xffffu), r1w = (uint16_t)(rw >> 16);
+          Rsm[(size_t)p * SD + r] = r0w;
+          Rsm[(size_t)p * SD + r + 8] = r1w;
+          Rpool[(size_t)p * D + r] = r0w;
+          Rpool[(size_t)p * D + r + 8] = r1w;
+          if (tw == warp) {
+            sq0 = d.c[1];
+            sq1 = d.c[3];
+          } else {
+            SQsm[g] = d.c[1];
+            SQsm[g + 8] = d.c[3];
+          }
+        }
+      }
+    }
+    // a state tile part that is done takes the commit's first fp32 half-state on the 16th row
+    float* const blk = reinterpret_cast<float*>(Ssm) + (size_t)warp * 16 * FS;
+    const float* Srow = S32 + (size_t)(16 * warp) * D;
+    if (p == CH - 1 && warp != 2) {
+      for (int u = lane; u < 256; u += 32)
+        cp_async16(blk + (u >> 4) * FS + (u & 15) * 4, Srow + (size_t)(u >> 4) * D + (u & 15) * 4);
+      cp_async_commit();
+    }
     __syncthreads();
+    if (warp == 2) {
+      if (t4 == 0) {
+        sq0 = SQsm[g];
+        sq1 = SQsm[g + 8];
+      }
+      if (p == CH - 1) {
+        for (int u = lane; u < 256; u += 32)
+          cp_async16(blk + (u >> 4) * FS + (u & 15) * 4,
+                     Srow + (size_t)(u >> 4) * D + (u & 15) * 4);
+        cp_async_commit();
+      }
+    }
 
     // update column p = rhs . A_inv[p]; o = bf16((state_q + bf16(update) . QK[p]) * scale)
     {
@@ -598,8 +625,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
       ldsm_x4t(a0, a1, a2, a3, Usm + aoff);
       Acc4 e = {{0.f, 0.f, 0.f, 0.f}};
       if (t4 == 0) {
-        e.c[0] = SQsm[16 * warp + g];
-        e.c[2] = SQsm[16 * warp + g + 8];
+        e.c[0] = sq0;
+        e.c[2] = sq1;
       }
       mma_bf16(e, a2, a3, a0, a1, g == 0 ? ld32(qkrow + 8 + 2 * t4) : 0u,
                g == 0 ? ld32(qkrow + 2 * t4) : 0u);
