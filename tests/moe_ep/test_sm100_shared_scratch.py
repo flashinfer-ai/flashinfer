@@ -23,9 +23,16 @@ def _plan(capacity, *, scalar=None, variant="inference", knobs=None, **options):
     return backend, moe_ep.FleetParams(8, capacity, 512)
 
 
-def test_shared_scratch_pool_preserves_scalar_bindings(monkeypatch):
+@pytest.fixture
+def mock_blackwell_device(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(shared_scratch, "_resolve_local_device", lambda _: 0)
+
+
+def test_shared_scratch_pool_preserves_scalar_bindings(
+    monkeypatch, mock_blackwell_device
+):
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     allocated = []
 
@@ -62,9 +69,9 @@ def test_shared_scratch_pool_preserves_scalar_bindings(monkeypatch):
                 release_workspace(group)
 
 
-def test_shared_scratch_releases_members_after_output_binding_error(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(shared_scratch, "_resolve_local_device", lambda _: 0)
+def test_shared_scratch_releases_members_after_output_binding_error(
+    monkeypatch, mock_blackwell_device
+):
     built = []
     freed = []
 
@@ -108,10 +115,8 @@ def test_shared_scratch_releases_members_after_output_binding_error(monkeypatch)
     ],
 )
 def test_shared_scratch_rejects_nonfixed_or_unqualified_plans(
-    monkeypatch, options, message
+    mock_blackwell_device, options, message
 ):
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(shared_scratch, "_resolve_local_device", lambda _: 0)
     plans = (_plan(64), _plan(256, **options))
     with pytest.raises(MoEEpConfigError, match=message):
         shared_scratch.acquire_shared_scratch_group(
