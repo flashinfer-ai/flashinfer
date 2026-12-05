@@ -417,8 +417,9 @@ def xqa(
             and mask.numel() >= num_rows * row_len
         ), (
             f"mask must be a contiguous torch.uint16 tensor on {q.device} with one "
-            f"row of {row_len} per query token ({num_rows} rows), got "
-            f"{mask.dtype} {tuple(mask.shape)} on {mask.device}"
+            f"row of {row_len} per query token ({num_rows} rows, e.g. "
+            f"{[num_rows, row_len] if use_ragged_q else [batch_size, q_seq_len, row_len]}), "
+            f"got {mask.dtype} {tuple(mask.shape)} on {mask.device}"
         )
 
     xqa_module = get_xqa_module(
