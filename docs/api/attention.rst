@@ -208,6 +208,24 @@ single kernel launch.
     .. automethod:: __init__
 
 
+FP8 Keys and NVFP4 Values
+-------------------------
+
+.. currentmodule:: flashinfer.attention.mixed_kv
+
+.. autosummary::
+    :toctree: ../generated
+
+    paged_fp8_k_nvfp4_v_fmha
+
+This explicitly selected operation supports causal prefill and decode on
+SM100a and SM103a. It consumes rank-local cache views: sharded KV heads and
+replicated KV heads use the same interface. The caller supplies the physical
+page IDs and the four-token-interleaved NVFP4 V scales; a linear scale array
+of the same shape is not interchangeable. FP8-only and NVFP4-only attention
+continue to use their existing APIs.
+
+
 SM120 NVFP4 Attention
 ---------------------
 
