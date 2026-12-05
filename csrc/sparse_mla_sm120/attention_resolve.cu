@@ -85,6 +85,8 @@ void prefill_resources(ExecutionPlan& p) {
       if (p.implementation == Implementation::SwapAB) {
         p.shared_bytes = SmemLayoutSwapAB<MT>::TOTAL;
         p.block_threads = BLOCK_THREADS;
+      } else if constexpr (MT == ModelType::GLM53_NOPE) {
+        set_fp8_prefill_resources(p);
       } else if (p.metadata.variant == 2) {
         p.shared_bytes = SmemLayoutMG<MT, QkComputeMode::FP8>::TOTAL;
         p.block_threads = BLOCK_THREADS;
@@ -172,7 +174,9 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
       RES(DSV4_1_INLINE);
     }
 #undef RES
-    if (is_dsv41(mt) && p.implementation == Implementation::Ordinary) set_fp8_decode_resources(p);
+    if ((is_dsv41(mt) || mt == ModelType::GLM53_NOPE) &&
+        p.implementation == Implementation::Ordinary)
+      set_fp8_decode_resources(p);
   } else if (requested == NumericRoute::FullBF16) {
     p.implementation = Implementation::FullBF16;
     p.head_blocks = (m.heads + 15) / 16;
