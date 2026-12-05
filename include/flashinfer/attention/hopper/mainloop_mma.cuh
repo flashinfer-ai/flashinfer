@@ -172,7 +172,8 @@ CUTLASS_DEVICE void mma_f16(
   }
 
   attention_updater.update</*init=*/true>(tSrS);
-  Tensor tOrP = make_tensor(convert_type<DTypeKV>(tSrS).data(),
+  Tensor tOrP_owned = convert_type<DTypeKV>(tSrS);
+  Tensor tOrP = make_tensor(tOrP_owned.data(),
                             convert_layout_acc_Aregs<typename Ktraits::TiledMmaPV>(tSrS.layout()));
 
   constexpr int n_masking_steps = MULTIITEMSCORING ? (cute::ceil_div(CTA_Q, CTA_KV) + 1)
