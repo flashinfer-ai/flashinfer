@@ -52,6 +52,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
     )
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
     supports_live_token_tuning = True
     _workspace_mismatch = "Standard configuration differs across EP ranks"
     quant_kind: str | None = None

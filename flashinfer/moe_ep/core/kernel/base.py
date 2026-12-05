@@ -146,6 +146,7 @@ class MegaKernelBackend(ABC):
     # Opt-out adapters must support use_cache=False in their knob resolver.
     _default_knobs_from_cache: bool = True
     supports_auto_workspaces: bool = False
+    supports_variant_tuning: bool = False
     _knob_cache_module: str
 
     def __init__(self, config: object) -> None:

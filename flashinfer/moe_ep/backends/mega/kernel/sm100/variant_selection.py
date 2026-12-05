@@ -83,8 +83,10 @@ class BlackwellVariantBackend(VariantBackend):
             )
         super().__init__(config, backend_type)
 
-    def _protocol(self, workspace, weights, output):
-        return _VariantProtocol(self, workspace, weights, output)
+    def _protocol(self, workspace, weights, output, *, install_winner=True):
+        return _VariantProtocol(
+            self, workspace, weights, output, install_winner=install_winner
+        )
 
     def _eligible(self, fleet):
         configs = {}
@@ -397,8 +399,14 @@ class _VariantProtocol:
                 backend._cache_identity(context),
                 backend._identity(context) if context.tuning_enabled else None,
             )
-        self.collective.publish(context, key, record)
-        if cache_hit and context.disk_cache_enabled and "knob_record" in record:
+        if not cache_hit or owner.workspace is not None:
+            self.collective.publish(context, key, record)
+        if (
+            owner.workspace is not None
+            and cache_hit
+            and context.disk_cache_enabled
+            and "knob_record" in record
+        ):
 
             def restore_knob_record():
                 if self.collective.rank == 0:

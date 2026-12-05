@@ -750,6 +750,14 @@ v2 measurement policies select eager or graph execution, event or CUPTI timing,
 and hot or cold L2. Finalized forward timing includes staging and output
 handling. Weight preparation stays outside measurement.
 
+Frameworks that prepare fixed serving workspaces can call
+`layer.tune_workspace(tensors, capacity)` collectively in an `autotune_v2`
+context. Supply a representative batch for that capacity. FlashInfer reads a
+compatible variant and knobs before allocating workspace storage. On a miss,
+tune mode benchmarks candidates and replay mode returns `None`. When a result
+is available, bind its variant and knobs to the serving plan and warm that plan
+before capture.
+
 Automatic handles created by `create_workspace()` have independent selection
 state. Tune before capture in the normal flow. If later selection needs to change
 a captured default workspace, the layer allocates a replacement and retains the

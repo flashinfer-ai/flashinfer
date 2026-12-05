@@ -37,6 +37,7 @@ class VariantBackend(MegaKernelBackend):
 
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
     variant_namespace: str
     native_namespace: str
 
@@ -50,7 +51,7 @@ class VariantBackend(MegaKernelBackend):
         return measurement_settings(context)
 
     @abstractmethod
-    def _protocol(self, workspace, weights, output):
+    def _protocol(self, workspace, weights, output, *, install_winner=True):
         """Build the architecture's complete-forward selection protocol."""
 
     @classmethod
@@ -106,6 +107,21 @@ class VariantBackend(MegaKernelBackend):
             self.variant_namespace,
             self._protocol(workspace, weights, output),
             force_tune=True,
+        )
+
+    def tune_workspace(self, fleet, tensors, weights, *, quantize_input):
+        context = self._context()
+        owner = VariantWorkspace(
+            fleet, self._fallback, None, tensors=tensors, quantize_input=quantize_input
+        )
+        record = context.tuner.choose_with_protocol(
+            self.variant_namespace,
+            self._protocol(owner, weights, tensors.output, install_winner=False),
+        )
+        if record is None:
+            return None
+        return dataclasses.replace(
+            self._config, kernel_variant=record["variant"], knobs=record["knobs"]
         )
 
     def ep_tuning_contract(self, fleet_params):
