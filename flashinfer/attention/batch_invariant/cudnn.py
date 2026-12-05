@@ -611,7 +611,7 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS,
                 f"an fp8 KV cache with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
-                "nvidia-cudnn-frontend with fp8-KV batch-invariant SDPA",
+                "nvidia-cudnn-frontend with fp8-KV batch-invariant SDPA (cuDNN-FE #3209)",
             )
         masked = custom_mask is not None or packed_custom_mask is not None
         if masked and compute_capability(self.device)[0] != 10:
