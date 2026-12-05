@@ -190,6 +190,7 @@ def preprocess_mega_weights(
         fp4 = (w13[:, rows].contiguous(), w2.contiguous())
     alpha13 = alpha2 = None
     if activation == "nvfp4":
+        assert isinstance(weights, Nvfp4MoEWeights)  # _checked
         alpha13 = (weights.w13_global_scale.float() / input_scale).contiguous()
         alpha2 = (weights.w2_global_scale.float() / inter_scale).contiguous()
     return NosyncMegaWeights(

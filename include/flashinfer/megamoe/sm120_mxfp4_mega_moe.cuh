@@ -485,14 +485,13 @@ __device__ __forceinline__ void cp_async_arrive(uint64_t* bar) {
                : "memory");
 }
 
-// Activation ring of the widest items (W4A8 32 / 64 tokens, W4A4 64): their staged K steps go
+// Activation ring of the widest items (32 / 64 tokens): their staged K steps go
 // through kS buffers, each with a full barrier (every thread arrives once its cp.async copies of
 // the step landed) and an empty barrier (every warp arrives once its MMAs are done with it), so a
 // buffer is refilled as soon as all 8 warps have read it and a warp may run up to kS - 2 steps
 // ahead of the slowest, instead of the whole CTA meeting twice per step (__syncthreads around a
 // double buffer). seq: the buffer uses so far, the same in every thread (the barriers' phases).
-// Narrower items keep the double buffer: W4A4 32-token items (two CTAs per SM) measured ~2%
-// slower with the ring in the standalone kernel this one follows.
+// 16- and 24-token items keep the double buffer.
 struct XRing {
   uint64_t* full;
   uint64_t* empty;
@@ -501,7 +500,7 @@ struct XRing {
 constexpr int kMaxRing = 4;
 template <int NH>
 __host__ __device__ constexpr int ring_stages() {
-  return kA4 ? (NH >= 8 ? 4 : 0) : (NH >= 4 ? 3 : 0);
+  return NH >= 8 ? (kA4 ? 4 : 3) : NH >= 4 ? 3 : 0;
 }
 template <int NH>
 __host__ __device__ constexpr int stage_bufs() {
