@@ -235,7 +235,7 @@ __device__ __forceinline__ uint32_t make_warp_uniform(uint32_t val) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_cake_gdp_b7fd2bdb74c24273e2d1(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs, uint8_t* __restrict__ tws, uint8_t* __restrict__ cws, int tcap)
+kernel_cake_gdp_c425c245188446df87f1(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs, uint8_t* __restrict__ tws, uint8_t* __restrict__ cws, int tcap)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -5364,8 +5364,8 @@ kernel_cake_gdp_b7fd2bdb74c24273e2d1(const __grid_constant__ CUtensorMap Q, cons
             for (unsigned int it9 = zlo9; it9 < zhi9; it9 += zst9) {
                 int w9 = 0;
                 unsigned int zp9 = it9 & zk9;
-                unsigned int zv9 = ((zp9 != 0 || zk9 == 0) ? 1 : 0);
-                zv9 = ((zp9 == 0) ? 1 : 0);
+                unsigned int zv9 = ((zp9 != 0 || zk9 == 0) ? 1u : 0u);
+                zv9 = ((zp9 == 0) ? 1u : 0u);
                 if (zp9 != 0) {
                     asm volatile("barrier.sync 4, 384;" ::: "memory");
                 }
@@ -5409,6 +5409,15 @@ kernel_cake_gdp_b7fd2bdb74c24273e2d1(const __grid_constant__ CUtensorMap Q, cons
                             unsigned int q_dst9 = smem_kq_addr + kq_cur9 * 32768 + (unsigned int)(kh * 16384 + (1 - m9) * 8192);
                             tma_3d_gmem2smem(k_dst9, (&K), kh * 64, exp_row9, head_5, kq_full_addr + (kq_cur9) * 8);
                             tma_3d_gmem2smem(q_dst9, (&Q), kh * 64, tok_blk9, head_5, kq_full_addr + (kq_cur9) * 8);
+                            if (i9 + 1 < nch_5) {
+                                asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&K))), "r"((int)(kh * 64)), "r"((int)(exp_row9 + 64)), "r"((int)(head_5)) : "memory");
+                                if (x9 + 1 - (x9 + 1) / num_hh * num_hh == 0) {
+                                    asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&Q))), "r"((int)(kh * 64)), "r"((int)(start_tok_5 + (x9 + 1) / num_hh * 64)), "r"((int)(head_5)) : "memory");
+                                }
+                                if (kh == 0 && zv9 != 0) {
+                                    asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&V))), "r"((int)(0)), "r"((int)(exp_row9 + 64)), "r"((int)(head_5)) : "memory");
+                                }
+                            }
                         }
                     }
                     kq_cur9 += 1;

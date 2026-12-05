@@ -18390,7 +18390,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_e5df0141eb85dc564dca": {
+    "cake_gdp_670c41b3cce1445e0150": {
         "arches": [
             "sm_100a",
         ],
@@ -18453,6 +18453,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "zi": "exact",
             "zx_cv": 3,
             "zx_ns": 2,
+            "zx_pf": 1,
             "zx_route": True,
             "zx_z0": True,
             "zx_z0s": True,
@@ -18461,8 +18462,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_e5df0141eb85dc564dca",
-        "kernel_symbol": "kernel_cake_gdp_e5df0141eb85dc564dca",
+        "kernel": "cake_gdp_670c41b3cce1445e0150",
+        "kernel_symbol": "kernel_cake_gdp_670c41b3cce1445e0150",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18470,7 +18471,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 232448,
             "use_pdl": False,
         },
-        "library": "cake_gdp_e5df0141eb85dc564dca",
+        "library": "cake_gdp_670c41b3cce1445e0150",
         "logical": {
             "K": "k",
             "O": "o",
@@ -18503,7 +18504,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_234cff0b2f8cb26ccd3a": {
+    "cake_gdp_23c5a451c4db0d5dddff": {
         "arches": [
             "sm_100a",
         ],
@@ -18567,6 +18568,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "zx_cv": 3,
             "zx_mi": True,
             "zx_ns": 2,
+            "zx_pf": 1,
             "zx_route": True,
             "zx_z0": True,
             "zx_z0s": True,
@@ -18575,8 +18577,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_234cff0b2f8cb26ccd3a",
-        "kernel_symbol": "kernel_cake_gdp_234cff0b2f8cb26ccd3a",
+        "kernel": "cake_gdp_23c5a451c4db0d5dddff",
+        "kernel_symbol": "kernel_cake_gdp_23c5a451c4db0d5dddff",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18584,7 +18586,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 232448,
             "use_pdl": False,
         },
-        "library": "cake_gdp_234cff0b2f8cb26ccd3a",
+        "library": "cake_gdp_23c5a451c4db0d5dddff",
         "logical": {
             "K": "k",
             "O": "o",
@@ -18617,7 +18619,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_b7fd2bdb74c24273e2d1": {
+    "cake_gdp_bc0bb5892356c4610583": {
         "arches": [
             "sm_100a",
         ],
@@ -18680,6 +18682,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "zi": "exact",
             "zx_cv": 3,
             "zx_ns": 4,
+            "zx_pf": 1,
             "zx_route": True,
             "zx_z0": True,
             "zx_z0s": True,
@@ -18688,8 +18691,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_b7fd2bdb74c24273e2d1",
-        "kernel_symbol": "kernel_cake_gdp_b7fd2bdb74c24273e2d1",
+        "kernel": "cake_gdp_bc0bb5892356c4610583",
+        "kernel_symbol": "kernel_cake_gdp_bc0bb5892356c4610583",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18697,7 +18700,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 232448,
             "use_pdl": False,
         },
-        "library": "cake_gdp_b7fd2bdb74c24273e2d1",
+        "library": "cake_gdp_bc0bb5892356c4610583",
         "logical": {
             "K": "k",
             "O": "o",
@@ -19239,7 +19242,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_fd8357a2aa7fe77c8bbd": {
+    "cake_gdp_2e4d6ff04e091787f413": {
         "arches": [
             "sm_103a",
         ],
@@ -19302,6 +19305,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "zi": "exact",
             "zx_cv": 3,
             "zx_ns": 2,
+            "zx_pf": 1,
             "zx_route": True,
             "zx_z0": True,
             "zx_z0s": True,
@@ -19310,8 +19314,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_fd8357a2aa7fe77c8bbd",
-        "kernel_symbol": "kernel_cake_gdp_fd8357a2aa7fe77c8bbd",
+        "kernel": "cake_gdp_2e4d6ff04e091787f413",
+        "kernel_symbol": "kernel_cake_gdp_2e4d6ff04e091787f413",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19319,7 +19323,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 232448,
             "use_pdl": False,
         },
-        "library": "cake_gdp_fd8357a2aa7fe77c8bbd",
+        "library": "cake_gdp_2e4d6ff04e091787f413",
         "logical": {
             "K": "k",
             "O": "o",
@@ -19352,7 +19356,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_4656e9a9e523bfefb66a": {
+    "cake_gdp_c425c245188446df87f1": {
         "arches": [
             "sm_103a",
         ],
@@ -19415,6 +19419,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "zi": "exact",
             "zx_cv": 3,
             "zx_ns": 4,
+            "zx_pf": 1,
             "zx_route": True,
             "zx_z0": True,
             "zx_z0s": True,
@@ -19423,8 +19428,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_4656e9a9e523bfefb66a",
-        "kernel_symbol": "kernel_cake_gdp_4656e9a9e523bfefb66a",
+        "kernel": "cake_gdp_c425c245188446df87f1",
+        "kernel_symbol": "kernel_cake_gdp_c425c245188446df87f1",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19432,7 +19437,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 232448,
             "use_pdl": False,
         },
-        "library": "cake_gdp_4656e9a9e523bfefb66a",
+        "library": "cake_gdp_c425c245188446df87f1",
         "logical": {
             "K": "k",
             "O": "o",

@@ -135,19 +135,6 @@ __device__ __forceinline__ void mbarrier_arrive_expect_tx(int mbar_addr, uint32_
 
 
 
-__device__ __forceinline__ void tmem_ld_x16(float* dst, int tmem_addr) {
-    asm volatile(
-        "tcgen05.ld.sync.aligned.32x32b.x16.b32"
-        " {%0, %1, %2, %3, %4, %5, %6, %7,"
-        "  %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
-        : "=f"(dst[0]),  "=f"(dst[1]),  "=f"(dst[2]),  "=f"(dst[3]),
-          "=f"(dst[4]),  "=f"(dst[5]),  "=f"(dst[6]),  "=f"(dst[7]),
-          "=f"(dst[8]),  "=f"(dst[9]),  "=f"(dst[10]), "=f"(dst[11]),
-          "=f"(dst[12]), "=f"(dst[13]), "=f"(dst[14]), "=f"(dst[15])
-        : "r"(tmem_addr));
-}
-
-
 
 __device__ __forceinline__ float approx_exp2(float x) {
     float y;
@@ -235,7 +222,7 @@ __device__ __forceinline__ uint32_t make_warp_uniform(uint32_t val) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs, uint8_t* __restrict__ tws, uint8_t* __restrict__ cws, int tcap)
+kernel_cake_gdp_23c5a451c4db0d5dddff(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs, uint8_t* __restrict__ tws, uint8_t* __restrict__ cws, int tcap)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -350,8 +337,8 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
     const int smem_zt_il_addr = smem + 34816;
     __nv_bfloat16* smem_zt_xh = reinterpret_cast<__nv_bfloat16*>(smem_raw + 133120);
     const int smem_zt_xh_addr = smem + 133120;
-    __nv_bfloat16* smem_zt_xl = reinterpret_cast<__nv_bfloat16*>(smem_raw + 137216);
-    const int smem_zt_xl_addr = smem + 137216;
+    __nv_bfloat16* smem_zt_xl = reinterpret_cast<__nv_bfloat16*>(smem_raw + 141312);
+    const int smem_zt_xl_addr = smem + 141312;
     __nv_bfloat16* smem_zc_c = reinterpret_cast<__nv_bfloat16*>(smem_raw + 2048);
     const int smem_zc_c_addr = smem + 2048;
     __nv_bfloat16* smem_zc_xh = reinterpret_cast<__nv_bfloat16*>(smem_raw + 149504);
@@ -3106,15 +3093,16 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     int zh_P = items[zh_tt + 6 + 3 * (zt_role >> 8)];
                     int zh_seq = items[zh_s0 * 4];
                     int zh_head = items[zh_s0 * 4 + 1] & 65535;
-                    int zh_v0 = (zt_role & 255) * 16;
+                    int zh_v0 = (zt_role & 255) * 32;
                     long long zh_st = (long long)num_items * (long long)tcap * 4096ll;
                     float* zh_f = reinterpret_cast<float*>(cws);
                     long long zh_col = (long long)(zh_v0 * 128 + (tid - 128));
                     int zh_xf = num_items * tcap * 4096 + num_items * 24576 + num_items + (zt_role >> 8) * zh_pm;
+                    int zh_lb = zh_tt + 4 + 3 * items[zh_tt] + 4 * items[zh_tt + 2] + 2 * (int)num_bids + 1 + (zt_role >> 8) * zh_pm;
                     unsigned int it_cur = 0;
-                    alignas(8) float zh_x[16];
-                    alignas(8) float zh_za[16];
-                    alignas(8) float zh_zb[16];
+                    alignas(8) float zh_x[32];
+                    alignas(8) float zh_za[32];
+                    alignas(8) float zh_zb[32];
                     if (zh_w == 0) {
                         if (lane == 0) {
                             {
@@ -3155,7 +3143,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     long long zh_xw = zh_st + (long long)zh_s0 * 24576ll + zh_col;
                     long long zh_zw = zh_st + (long long)zh_z0 * 24576ll + zh_col;
                     #pragma unroll
-                    for (int zh_j0 = 0; zh_j0 < 16; zh_j0++) {
+                    for (int zh_j0 = 0; zh_j0 < 32; zh_j0++) {
                         {
                             zh_x[zh_j0] = *reinterpret_cast<const float*>(zh_f + (zh_xw + (long long)(zh_j0 * 128)));
                         }
@@ -3163,16 +3151,17 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                             zh_za[zh_j0] = *reinterpret_cast<const float*>(zh_f + (zh_zw + (long long)(zh_j0 * 128)));
                         }
                     }
-                    int zh_ka = (tid - 128 >> 6) * 2048 + (tid - 128 & 7) * 2;
+                    int zh_ka = (tid - 128 >> 6) * 4096 + (tid - 128 & 7) * 2;
                     int zh_kc = (tid - 128 & 63) >> 3;
                     #pragma unroll 1
                     for (int zh_p0 = 1; zh_p0 < zh_P; zh_p0 += 2) {
                         int zh_p_0 = zh_p0;
                         if (zh_p_0 < zh_P) {
                             int zh_it_0 = zh_z0 + zh_p_0 - 1;
+                            int zh_in_0 = items[zh_lb + zh_p_0];
                             unsigned int zh_xa_0 = smem_zt_xh_addr + (unsigned int)zh_ka;
                             #pragma unroll
-                            for (int zh_j_0 = 0; zh_j_0 < 16; zh_j_0++) {
+                            for (int zh_j_0 = 0; zh_j_0 < 32; zh_j_0++) {
                                 __nv_bfloat16 zh_hb_0 = zh_x[zh_j_0];
                                 __nv_bfloat16 zh_lb_0 = zh_x[zh_j_0] - (float)zh_hb_0;
                                 unsigned int zh_o_0 = zh_xa_0 + (unsigned int)(zh_j_0 * 128 + ((zh_kc ^ zh_j_0 & 7) << 4));
@@ -3185,7 +3174,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                 {
                                     __nv_bfloat16 _bval_28 = __float2bfloat16_rn(zh_lb_0);
                                     uint16_t _bits_28 = *(uint16_t*)&_bval_28;
-                                    uint32_t _addr_28 = static_cast<uint32_t>(zh_o_0 + 4096);
+                                    uint32_t _addr_28 = static_cast<uint32_t>(zh_o_0 + 8192);
                                     asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_28), "h"(_bits_28) : "memory");
                                 }
                             }
@@ -3199,10 +3188,10 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                 int zh_ah1_0 = make_warp_uniform(((((smem_zt_ih_addr + 8192) >> 4) & 0x3FFF) | 0x4000000) + (it_cur) * 4096);
                                 int zh_al0_0 = make_warp_uniform(((((smem_zt_il_addr) >> 4) & 0x3FFF) | 0x4000000) + (it_cur) * 4096);
                                 int zh_al1_0 = make_warp_uniform(((((smem_zt_il_addr + 8192) >> 4) & 0x3FFF) | 0x4000000) + (it_cur) * 4096);
-                                int zh_bh0_0 = make_warp_uniform((((smem_zt_xh_addr) >> 4) & 0x3FFF) + (0) * 512);
-                                int zh_bh1_0 = make_warp_uniform((((smem_zt_xh_addr + 2048) >> 4) & 0x3FFF) + (0) * 512);
-                                int zh_bl0_0 = make_warp_uniform((((smem_zt_xl_addr) >> 4) & 0x3FFF) + (0) * 512);
-                                int zh_bl1_0 = make_warp_uniform((((smem_zt_xl_addr + 2048) >> 4) & 0x3FFF) + (0) * 512);
+                                int zh_bh0_0 = make_warp_uniform((((smem_zt_xh_addr) >> 4) & 0x3FFF) + (0) * 1024);
+                                int zh_bh1_0 = make_warp_uniform((((smem_zt_xh_addr + 4096) >> 4) & 0x3FFF) + (0) * 1024);
+                                int zh_bl0_0 = make_warp_uniform((((smem_zt_xl_addr) >> 4) & 0x3FFF) + (0) * 1024);
+                                int zh_bl1_0 = make_warp_uniform((((smem_zt_xl_addr + 4096) >> 4) & 0x3FFF) + (0) * 1024);
                                 uint32_t _elected_29 = elect_sync();
                                 asm volatile(
                     "{\n\t"
@@ -3215,7 +3204,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3249,7 +3238,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3283,7 +3272,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3317,7 +3306,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3351,7 +3340,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3385,7 +3374,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3414,18 +3403,18 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                         {
                                             unsigned int _poll_v_30;
                                             const unsigned long long _poll_t0_30 = clock64();
-                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_30) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_0 + 1))) : "memory");
+                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_30) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_0))) : "memory");
                                             while (_poll_v_30 < static_cast<unsigned int>(4)) {
                                                 const unsigned long long _poll_now_30 = clock64();
                                                 if (_poll_now_30 - _poll_t0_30 > 17179869184ull) {
                                                     asm volatile("trap;" ::: "memory");
                                                 }
-                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_30) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_0 + 1))) : "memory");
+                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_30) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_0))) : "memory");
                                             }
                                         }
                                         asm volatile("fence.proxy.async.global;" ::: "memory");
                                         mbarrier_arrive_expect_tx(zt_ifull_addr + (((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0)) * 8, 65536);
-                                        cp_async_bulk_gmem2smem(smem_zt_ih_addr + ((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0) * 65536, reinterpret_cast<const void*>(cws + ((zh_st + (long long)(zh_it_0 + 1) * 24576ll) * 4ll + 32768ll)), 65536, zt_ifull_addr + (((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0)) * 8);
+                                        cp_async_bulk_gmem2smem(smem_zt_ih_addr + ((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0) * 65536, reinterpret_cast<const void*>(cws + ((zh_st + (long long)zh_in_0 * 24576ll) * 4ll + 32768ll)), 65536, zt_ifull_addr + (((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0)) * 8);
                                     }
                                 }
                             }
@@ -3436,28 +3425,28 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                         void* _cpbulk_dst_31 = reinterpret_cast<void*>(cws + (zh_xs_0 + (long long)(zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_31), "r"(smem_zt_xh_addr + 0), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_31), "r"(smem_zt_xh_addr + 0), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     {
                                         void* _cpbulk_dst_32 = reinterpret_cast<void*>(cws + (zh_xs_0 + (long long)(8192 + zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_32), "r"(smem_zt_xh_addr + 2048), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_32), "r"(smem_zt_xh_addr + 4096), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     {
                                         void* _cpbulk_dst_33 = reinterpret_cast<void*>(cws + (zh_xs_0 + (long long)(16384 + zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_33), "r"(smem_zt_xh_addr + 4096), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_33), "r"(smem_zt_xh_addr + 8192), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     {
                                         void* _cpbulk_dst_34 = reinterpret_cast<void*>(cws + (zh_xs_0 + (long long)(24576 + zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_34), "r"(smem_zt_xh_addr + 6144), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_34), "r"(smem_zt_xh_addr + 12288), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     asm volatile("cp.async.bulk.commit_group;");
@@ -3469,13 +3458,13 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                         {
                                             unsigned int _poll_v_35;
                                             const unsigned long long _poll_t0_35 = clock64();
-                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_35) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_0 + 1))) : "memory");
+                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_35) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_0))) : "memory");
                                             while (_poll_v_35 < static_cast<unsigned int>(4)) {
                                                 const unsigned long long _poll_now_35 = clock64();
                                                 if (_poll_now_35 - _poll_t0_35 > 17179869184ull) {
                                                     asm volatile("trap;" ::: "memory");
                                                 }
-                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_35) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_0 + 1))) : "memory");
+                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_35) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_0))) : "memory");
                                             }
                                         }
                                     }
@@ -3483,9 +3472,9 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                 __syncwarp();
                             }
                             if (zh_p_0 < zh_P - 1) {
-                                long long zh_zw1_0 = zh_st + (long long)(zh_it_0 + 1) * 24576ll + zh_col;
+                                long long zh_zw1_0 = zh_st + (long long)zh_in_0 * 24576ll + zh_col;
                                 #pragma unroll
-                                for (int zh_j1_0 = 0; zh_j1_0 < 16; zh_j1_0++) {
+                                for (int zh_j1_0 = 0; zh_j1_0 < 32; zh_j1_0++) {
                                     {
                                         zh_zb[zh_j1_0] = *reinterpret_cast<const float*>(zh_f + (zh_zw1_0 + (long long)(zh_j1_0 * 128)));
                                     }
@@ -3504,21 +3493,26 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                             it_cur += 1;
                             if (it_cur == 2) { it_cur = 0; _phase_zt_ifull ^= 1; }
                             asm volatile("tcgen05.fence::after_thread_sync;");
-                            alignas(8) float zh_acc_0[16];
-                            tmem_ld_x16(&zh_acc_0[0], taddr + (unsigned int)(zh_w * 32 << 16));
+                            alignas(8) float zh_acc_0[32];
+                            asm volatile(
+                                "tcgen05.ld.sync.aligned.32x32b.x32.b32"
+                                " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
+                                : "=f"(zh_acc_0[0]), "=f"(zh_acc_0[1]), "=f"(zh_acc_0[2]), "=f"(zh_acc_0[3]), "=f"(zh_acc_0[4]), "=f"(zh_acc_0[5]), "=f"(zh_acc_0[6]), "=f"(zh_acc_0[7]), "=f"(zh_acc_0[8]), "=f"(zh_acc_0[9]), "=f"(zh_acc_0[10]), "=f"(zh_acc_0[11]), "=f"(zh_acc_0[12]), "=f"(zh_acc_0[13]), "=f"(zh_acc_0[14]), "=f"(zh_acc_0[15]), "=f"(zh_acc_0[16]), "=f"(zh_acc_0[17]), "=f"(zh_acc_0[18]), "=f"(zh_acc_0[19]), "=f"(zh_acc_0[20]), "=f"(zh_acc_0[21]), "=f"(zh_acc_0[22]), "=f"(zh_acc_0[23]), "=f"(zh_acc_0[24]), "=f"(zh_acc_0[25]), "=f"(zh_acc_0[26]), "=f"(zh_acc_0[27]), "=f"(zh_acc_0[28]), "=f"(zh_acc_0[29]), "=f"(zh_acc_0[30]), "=f"(zh_acc_0[31])
+                                : "r"(taddr + (unsigned int)(zh_w * 32 << 16)));
                             asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                             asm volatile("tcgen05.fence::before_thread_sync;");
                             #pragma unroll
-                            for (int zh_j2_0 = 0; zh_j2_0 < 16; zh_j2_0++) {
+                            for (int zh_j2_0 = 0; zh_j2_0 < 32; zh_j2_0++) {
                                 zh_x[zh_j2_0] = zh_acc_0[zh_j2_0] + zh_za[zh_j2_0];
                             }
                         }
                         int zh_p_1 = zh_p0 + 1;
                         if (zh_p_1 < zh_P) {
                             int zh_it_1 = zh_z0 + zh_p_1 - 1;
-                            unsigned int zh_xa_1 = smem_zt_xh_addr + (unsigned int)(8192 + zh_ka);
+                            int zh_in_1 = items[zh_lb + zh_p_1];
+                            unsigned int zh_xa_1 = smem_zt_xh_addr + (unsigned int)(16384 + zh_ka);
                             #pragma unroll
-                            for (int zh_j_1 = 0; zh_j_1 < 16; zh_j_1++) {
+                            for (int zh_j_1 = 0; zh_j_1 < 32; zh_j_1++) {
                                 __nv_bfloat16 zh_hb_1 = zh_x[zh_j_1];
                                 __nv_bfloat16 zh_lb_1 = zh_x[zh_j_1] - (float)zh_hb_1;
                                 unsigned int zh_o_1 = zh_xa_1 + (unsigned int)(zh_j_1 * 128 + ((zh_kc ^ zh_j_1 & 7) << 4));
@@ -3531,7 +3525,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                 {
                                     __nv_bfloat16 _bval_37 = __float2bfloat16_rn(zh_lb_1);
                                     uint16_t _bits_37 = *(uint16_t*)&_bval_37;
-                                    uint32_t _addr_37 = static_cast<uint32_t>(zh_o_1 + 4096);
+                                    uint32_t _addr_37 = static_cast<uint32_t>(zh_o_1 + 8192);
                                     asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_37), "h"(_bits_37) : "memory");
                                 }
                             }
@@ -3545,10 +3539,10 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                 int zh_ah1_1 = make_warp_uniform(((((smem_zt_ih_addr + 8192) >> 4) & 0x3FFF) | 0x4000000) + (it_cur) * 4096);
                                 int zh_al0_1 = make_warp_uniform(((((smem_zt_il_addr) >> 4) & 0x3FFF) | 0x4000000) + (it_cur) * 4096);
                                 int zh_al1_1 = make_warp_uniform(((((smem_zt_il_addr + 8192) >> 4) & 0x3FFF) | 0x4000000) + (it_cur) * 4096);
-                                int zh_bh0_1 = make_warp_uniform((((smem_zt_xh_addr) >> 4) & 0x3FFF) + (1) * 512);
-                                int zh_bh1_1 = make_warp_uniform((((smem_zt_xh_addr + 2048) >> 4) & 0x3FFF) + (1) * 512);
-                                int zh_bl0_1 = make_warp_uniform((((smem_zt_xl_addr) >> 4) & 0x3FFF) + (1) * 512);
-                                int zh_bl1_1 = make_warp_uniform((((smem_zt_xl_addr + 2048) >> 4) & 0x3FFF) + (1) * 512);
+                                int zh_bh0_1 = make_warp_uniform((((smem_zt_xh_addr) >> 4) & 0x3FFF) + (1) * 1024);
+                                int zh_bh1_1 = make_warp_uniform((((smem_zt_xh_addr + 4096) >> 4) & 0x3FFF) + (1) * 1024);
+                                int zh_bl0_1 = make_warp_uniform((((smem_zt_xl_addr) >> 4) & 0x3FFF) + (1) * 1024);
+                                int zh_bl1_1 = make_warp_uniform((((smem_zt_xl_addr + 4096) >> 4) & 0x3FFF) + (1) * 1024);
                                 uint32_t _elected_38 = elect_sync();
                                 asm volatile(
                     "{\n\t"
@@ -3561,7 +3555,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3595,7 +3589,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3629,7 +3623,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3663,7 +3657,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3697,7 +3691,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3731,7 +3725,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     ""
                     "mov.b32 adhi, 0x40004040;\n\t"
                     "mov.b32 bdhi, 0x40004040;\n\t"
-                    "mov.b32 id, 134513808;\n\t"
+                    "mov.b32 id, 134775952;\n\t"
                     "mov.b32 alo, %0;\n\t"
                     "mov.b32 blo, %1;\n\t"
                     "mov.b64 da, {alo, adhi};\n\t"
@@ -3760,18 +3754,18 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                         {
                                             unsigned int _poll_v_39;
                                             const unsigned long long _poll_t0_39 = clock64();
-                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_39) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_1 + 1))) : "memory");
+                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_39) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_1))) : "memory");
                                             while (_poll_v_39 < static_cast<unsigned int>(4)) {
                                                 const unsigned long long _poll_now_39 = clock64();
                                                 if (_poll_now_39 - _poll_t0_39 > 17179869184ull) {
                                                     asm volatile("trap;" ::: "memory");
                                                 }
-                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_39) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_1 + 1))) : "memory");
+                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_39) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_1))) : "memory");
                                             }
                                         }
                                         asm volatile("fence.proxy.async.global;" ::: "memory");
                                         mbarrier_arrive_expect_tx(zt_ifull_addr + (((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0)) * 8, 65536);
-                                        cp_async_bulk_gmem2smem(smem_zt_ih_addr + ((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0) * 65536, reinterpret_cast<const void*>(cws + ((zh_st + (long long)(zh_it_1 + 1) * 24576ll) * 4ll + 32768ll)), 65536, zt_ifull_addr + (((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0)) * 8);
+                                        cp_async_bulk_gmem2smem(smem_zt_ih_addr + ((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0) * 65536, reinterpret_cast<const void*>(cws + ((zh_st + (long long)zh_in_1 * 24576ll) * 4ll + 32768ll)), 65536, zt_ifull_addr + (((it_cur + 1 < 2) ? it_cur + 1 : (unsigned int)0)) * 8);
                                     }
                                 }
                             }
@@ -3782,28 +3776,28 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                         void* _cpbulk_dst_40 = reinterpret_cast<void*>(cws + (zh_xs_1 + (long long)(zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_40), "r"(smem_zt_xh_addr + 8192), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_40), "r"(smem_zt_xh_addr + 16384), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     {
                                         void* _cpbulk_dst_41 = reinterpret_cast<void*>(cws + (zh_xs_1 + (long long)(8192 + zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_41), "r"(smem_zt_xh_addr + 10240), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_41), "r"(smem_zt_xh_addr + 20480), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     {
                                         void* _cpbulk_dst_42 = reinterpret_cast<void*>(cws + (zh_xs_1 + (long long)(16384 + zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_42), "r"(smem_zt_xh_addr + 12288), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_42), "r"(smem_zt_xh_addr + 24576), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     {
                                         void* _cpbulk_dst_43 = reinterpret_cast<void*>(cws + (zh_xs_1 + (long long)(24576 + zh_v0 * 128)));
                                         asm volatile(
                                             "cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
-                                            :: "l"(_cpbulk_dst_43), "r"(smem_zt_xh_addr + 14336), "r"((uint32_t)(2048))
+                                            :: "l"(_cpbulk_dst_43), "r"(smem_zt_xh_addr + 28672), "r"((uint32_t)(4096))
                                             : "memory");
                                     }
                                     asm volatile("cp.async.bulk.commit_group;");
@@ -3815,13 +3809,13 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                         {
                                             unsigned int _poll_v_44;
                                             const unsigned long long _poll_t0_44 = clock64();
-                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_44) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_1 + 1))) : "memory");
+                                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_44) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_1))) : "memory");
                                             while (_poll_v_44 < static_cast<unsigned int>(4)) {
                                                 const unsigned long long _poll_now_44 = clock64();
                                                 if (_poll_now_44 - _poll_t0_44 > 17179869184ull) {
                                                     asm volatile("trap;" ::: "memory");
                                                 }
-                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_44) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_it_1 + 1))) : "memory");
+                                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_44) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(cws)) + (num_items * tcap * 4096 + num_items * 24576 + zh_in_1))) : "memory");
                                             }
                                         }
                                     }
@@ -3829,9 +3823,9 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                                 __syncwarp();
                             }
                             if (zh_p_1 < zh_P - 1) {
-                                long long zh_zw1_1 = zh_st + (long long)(zh_it_1 + 1) * 24576ll + zh_col;
+                                long long zh_zw1_1 = zh_st + (long long)zh_in_1 * 24576ll + zh_col;
                                 #pragma unroll
-                                for (int zh_j1_1 = 0; zh_j1_1 < 16; zh_j1_1++) {
+                                for (int zh_j1_1 = 0; zh_j1_1 < 32; zh_j1_1++) {
                                     {
                                         zh_za[zh_j1_1] = *reinterpret_cast<const float*>(zh_f + (zh_zw1_1 + (long long)(zh_j1_1 * 128)));
                                     }
@@ -3850,12 +3844,16 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                             it_cur += 1;
                             if (it_cur == 2) { it_cur = 0; _phase_zt_ifull ^= 1; }
                             asm volatile("tcgen05.fence::after_thread_sync;");
-                            alignas(8) float zh_acc_1[16];
-                            tmem_ld_x16(&zh_acc_1[0], taddr + (unsigned int)(zh_w * 32 << 16));
+                            alignas(8) float zh_acc_1[32];
+                            asm volatile(
+                                "tcgen05.ld.sync.aligned.32x32b.x32.b32"
+                                " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
+                                : "=f"(zh_acc_1[0]), "=f"(zh_acc_1[1]), "=f"(zh_acc_1[2]), "=f"(zh_acc_1[3]), "=f"(zh_acc_1[4]), "=f"(zh_acc_1[5]), "=f"(zh_acc_1[6]), "=f"(zh_acc_1[7]), "=f"(zh_acc_1[8]), "=f"(zh_acc_1[9]), "=f"(zh_acc_1[10]), "=f"(zh_acc_1[11]), "=f"(zh_acc_1[12]), "=f"(zh_acc_1[13]), "=f"(zh_acc_1[14]), "=f"(zh_acc_1[15]), "=f"(zh_acc_1[16]), "=f"(zh_acc_1[17]), "=f"(zh_acc_1[18]), "=f"(zh_acc_1[19]), "=f"(zh_acc_1[20]), "=f"(zh_acc_1[21]), "=f"(zh_acc_1[22]), "=f"(zh_acc_1[23]), "=f"(zh_acc_1[24]), "=f"(zh_acc_1[25]), "=f"(zh_acc_1[26]), "=f"(zh_acc_1[27]), "=f"(zh_acc_1[28]), "=f"(zh_acc_1[29]), "=f"(zh_acc_1[30]), "=f"(zh_acc_1[31])
+                                : "r"(taddr + (unsigned int)(zh_w * 32 << 16)));
                             asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                             asm volatile("tcgen05.fence::before_thread_sync;");
                             #pragma unroll
-                            for (int zh_j2_1 = 0; zh_j2_1 < 16; zh_j2_1++) {
+                            for (int zh_j2_1 = 0; zh_j2_1 < 32; zh_j2_1++) {
                                 zh_x[zh_j2_1] = zh_acc_1[zh_j2_1] + zh_zb[zh_j2_1];
                             }
                         }
@@ -3863,7 +3861,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                     if ((flags & 2) != 0) {
                         long long zh_fo = (long long)zh_seq * state_stride_slot + (long long)zh_head * 8192ll + zh_col;
                         #pragma unroll
-                        for (int zh_j3 = 0; zh_j3 < 16; zh_j3++) {
+                        for (int zh_j3 = 0; zh_j3 < 32; zh_j3++) {
                             *(reinterpret_cast<float*>(output_state + (zh_fo + (long long)(zh_j3 * 128))) + (0)) = zh_x[zh_j3];
                         }
                     }
@@ -5199,21 +5197,24 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
             int ord8 = 0;
             asm volatile("barrier.sync 3, 384;" ::: "memory");
             unsigned int zkg8 = (unsigned int)((((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) < (unsigned int)num_items) ? smem_zx[0] : 0);
-            unsigned int zlog8 = ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) << zkg8;
-            unsigned int zhig8 = ((zkg8 != 0 && ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) < (unsigned int)num_items) ? (((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) + 1) * 2 : (unsigned int)num_items);
+            unsigned int zng8 = ((zkg8 != 0) ? ((unsigned int)num_items - 1 - ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items)) / (unsigned int)num_bids + 1 : 0);
+            unsigned int zlog8 = ((zkg8 != 0) ? 0 : ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items));
+            unsigned int zhig8 = ((zkg8 != 0) ? zng8 * 2 : (unsigned int)num_items);
             unsigned int zstg8 = ((zkg8 != 0) ? 1 : (unsigned int)num_bids);
             unsigned int _phase_gate_empty_cg0 = 1;
             #pragma unroll 1
             for (unsigned int it8 = zlog8; it8 < zhig8; it8 += zstg8) {
-                if ((it8 & zkg8) != 0) {
+                unsigned int zpg8 = ((zkg8 != 0 && it8 >= zng8) ? 1u : 0u);
+                if (zkg8 != 0 && it8 == zng8) {
                     asm volatile("barrier.sync 4, 384;" ::: "memory");
                 }
+                unsigned int zig8 = ((zkg8 != 0) ? ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) + (it8 - zpg8 * zng8) * (unsigned int)num_bids : it8);
                 int xh_4 = 0;
-                int seq_4 = items[(int)(it8 >> zkg8) * 4];
-                int head_4 = items[(int)(it8 >> zkg8) * 4 + 1];
+                int seq_4 = items[(int)zig8 * 4];
+                int head_4 = items[(int)zig8 * 4 + 1];
                 head_4 = head_4 & 65535;
-                int cut_4 = items[(int)(it8 >> zkg8) * 4 + 2];
-                int span_4 = items[(int)(it8 >> zkg8) * 4 + 3];
+                int cut_4 = items[(int)zig8 * 4 + 2];
+                int span_4 = items[(int)zig8 * 4 + 3];
                 int rs_4 = cu_seqlens[seq_4];
                 int re_4 = cu_seqlens[seq_4 + 1];
                 int start_4 = ((rs_4 < 0) ? 0 : ((rs_4 > total_tokens) ? total_tokens : rs_4));
@@ -5353,8 +5354,9 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
             unsigned int a_cur9 = 0;
             asm volatile("barrier.sync 3, 384;" ::: "memory");
             unsigned int zk9 = (unsigned int)((((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) < (unsigned int)num_items) ? smem_zx[0] : 0);
-            unsigned int zlo9 = ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) << zk9;
-            unsigned int zhi9 = ((zk9 != 0 && ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) < (unsigned int)num_items) ? (((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) + 1) * 2 : (unsigned int)num_items);
+            unsigned int zn9 = ((zk9 != 0) ? ((unsigned int)num_items - 1 - ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items)) / (unsigned int)num_bids + 1 : 0);
+            unsigned int zlo9 = ((zk9 != 0) ? 0 : ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items));
+            unsigned int zhi9 = ((zk9 != 0) ? zn9 * 2 : (unsigned int)num_items);
             unsigned int zst9 = ((zk9 != 0) ? 1 : (unsigned int)num_bids);
             unsigned int _phase_kq_empty = 1;
             unsigned int _phase_v_empty = 1;
@@ -5363,18 +5365,19 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
             #pragma unroll 1
             for (unsigned int it9 = zlo9; it9 < zhi9; it9 += zst9) {
                 int w9 = 0;
-                unsigned int zp9 = it9 & zk9;
-                unsigned int zv9 = ((zp9 != 0 || zk9 == 0) ? 1 : 0);
-                zv9 = ((zp9 == 0) ? 1 : 0);
-                if (zp9 != 0) {
+                unsigned int zp9 = ((zk9 != 0 && it9 >= zn9) ? 1u : 0u);
+                unsigned int zi9 = ((zk9 != 0) ? ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) + (it9 - zp9 * zn9) * (unsigned int)num_bids : it9);
+                unsigned int zv9 = ((zp9 != 0 || zk9 == 0) ? 1u : 0u);
+                zv9 = ((zp9 == 0) ? 1u : 0u);
+                if (zk9 != 0 && it9 == zn9) {
                     asm volatile("barrier.sync 4, 384;" ::: "memory");
                 }
                 int xh_5 = 0;
-                int seq_5 = items[(int)(it9 >> zk9) * 4];
-                int head_5 = items[(int)(it9 >> zk9) * 4 + 1];
+                int seq_5 = items[(int)zi9 * 4];
+                int head_5 = items[(int)zi9 * 4 + 1];
                 head_5 = head_5 & 65535;
-                int cut_5 = items[(int)(it9 >> zk9) * 4 + 2];
-                int span_5 = items[(int)(it9 >> zk9) * 4 + 3];
+                int cut_5 = items[(int)zi9 * 4 + 2];
+                int span_5 = items[(int)zi9 * 4 + 3];
                 int rs_5 = cu_seqlens[seq_5];
                 int re_5 = cu_seqlens[seq_5 + 1];
                 int start_5 = ((rs_5 < 0) ? 0 : ((rs_5 > total_tokens) ? total_tokens : rs_5));
@@ -5409,6 +5412,15 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                             unsigned int q_dst9 = smem_kq_addr + kq_cur9 * 32768 + (unsigned int)(kh * 16384 + (1 - m9) * 8192);
                             tma_3d_gmem2smem(k_dst9, (&K), kh * 64, exp_row9, head_5, kq_full_addr + (kq_cur9) * 8);
                             tma_3d_gmem2smem(q_dst9, (&Q), kh * 64, tok_blk9, head_5, kq_full_addr + (kq_cur9) * 8);
+                            if (i9 + 1 < nch_5) {
+                                asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&K))), "r"((int)(kh * 64)), "r"((int)(exp_row9 + 64)), "r"((int)(head_5)) : "memory");
+                                if (x9 + 1 - (x9 + 1) / num_hh * num_hh == 0) {
+                                    asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&Q))), "r"((int)(kh * 64)), "r"((int)(start_tok_5 + (x9 + 1) / num_hh * 64)), "r"((int)(head_5)) : "memory");
+                                }
+                                if (kh == 0 && zv9 != 0) {
+                                    asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" :: "l"((uint64_t)((&V))), "r"((int)(0)), "r"((int)(exp_row9 + 64)), "r"((int)(head_5)) : "memory");
+                                }
+                            }
                         }
                     }
                     kq_cur9 += 1;
@@ -5423,7 +5435,7 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
                         if (v_cur9 == 2) { v_cur9 = 0; _phase_v_empty ^= 1; }
                     }
                     if (zp9 != 0) {
-                        long long zt9 = ((long long)(it9 >> zk9) * (long long)tcap + (long long)i9) * 16384ll;
+                        long long zt9 = ((long long)zi9 * (long long)tcap + (long long)i9) * 16384ll;
                         mbarrier_wait_hint(tinv_empty_w_addr + (tinv_cur9) * 8, _phase_tinv_empty_w, 10000000);
                         if (elect_sync()) {
                             mbarrier_arrive_expect_tx(tinv_ready_w_addr + (tinv_cur9) * 8, 8192);
@@ -6617,18 +6629,19 @@ kernel_cake_gdp_4656e9a9e523bfefb66a(const __grid_constant__ CUtensorMap Q, cons
             asm volatile("barrier.sync 3, 384;" ::: "memory");
             int zk11 = ((((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) < (unsigned int)num_items) ? smem_zx[0] : 0);
             unsigned int zku11 = (unsigned int)zk11;
-            unsigned int zlo11 = ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) << zku11;
-            unsigned int zhi11 = ((zk11 != 0 && ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) < (unsigned int)num_items) ? (((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) + 1) * 2 : (unsigned int)num_items);
+            unsigned int zn11 = ((zk11 != 0) ? ((unsigned int)num_items - 1 - ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items)) / (unsigned int)num_bids + 1 : 0);
+            unsigned int zlo11 = ((zk11 != 0) ? 0 : ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items));
+            unsigned int zhi11 = ((zk11 != 0) ? zn11 * 2 : (unsigned int)num_items);
             unsigned int zst11 = ((zk11 != 0) ? 1 : (unsigned int)num_bids);
             unsigned int _phase_o_stage_ready_0 = 0;
             unsigned int _phase_zc_stage_ready_0 = 0;
             #pragma unroll 1
             for (unsigned int it11 = zlo11; it11 < zhi11; it11 += zst11) {
-                unsigned int zp11 = it11 & zku11;
-                if (zp11 != 0) {
+                unsigned int zp11 = ((zku11 != 0 && it11 >= zn11) ? 1u : 0u);
+                if (zku11 != 0 && it11 == zn11) {
                     asm volatile("barrier.sync 4, 384;" ::: "memory");
                 }
-                unsigned int iti11 = it11 >> zku11;
+                unsigned int iti11 = ((zku11 != 0) ? ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items) + (it11 - zp11 * zn11) * (unsigned int)num_bids : it11);
                 int w11 = 0;
                 int xh_8 = 0;
                 int seq_8 = items[(int)iti11 * 4];
