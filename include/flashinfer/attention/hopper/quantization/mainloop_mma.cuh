@@ -124,8 +124,8 @@ CUTLASS_DEVICE void mma_fp8(const Params& mainloop_params, AttentionVariant& var
   variant.PQuantize(tSrS);
 
   // Cast back to FP8
-  Tensor tOrP =
-      make_tensor(convert_type<DTypeKV>(tSrS).data(), convert_layout_acc_Aregs_fp8(tSrS.layout()));
+  Tensor tOrP_owned = convert_type<DTypeKV>(tSrS);
+  Tensor tOrP = make_tensor(tOrP_owned.data(), convert_layout_acc_Aregs_fp8(tSrS.layout()));
   permute_regs_A_to_C(tOrP);
 
   constexpr int n_masking_steps = CAUSAL ? cute::ceil_div(CTA_Q, CTA_KV) : 0;
