@@ -3734,22 +3734,101 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
       for (i64 p = 1; p < P; ++p) rv[p] = static_cast<double>(p) * sig;
       for (i64 c = 0; c < grid; ++c) T[c] = roles[c] >= 0 ? static_cast<double>(P - 1) * sig : 0.0;
     }
-    // each group (a unit's run tiles of segment p, in the segments' readiness order, units in
-    // order) to the CTA that can start it first (``ZxListAssign``)
-    Vec<double> grd(ngroups);
-    Vec<uint8_t> gnb(ngroups);
-    i64 g = 0;
+    // each group to the CTA that can start it first: the lowest-index CTA free by its readiness (a
+    // bit set), else the earliest free one (then the lowest index); readiness never decreases along
+    // the groups. The CTAs wait in (time, index) order: the CTAs not yet given a group sorted once
+    // (taken from the front only), and per tile count nb a FIFO (a ring of more than grid places: a
+    // CTA waits in one place at a time) of the CTAs that took a group of nb tiles (free at the
+    // group's start plus tau nb). The groups' starts never decrease, so each FIFO is pushed in
+    // (time, index) order (a push that rounds onto an equal time with a lower index is sorted in
+    // place), and the earliest waiting CTA is the least of the sorted CTAs' front and the FIFOs'
+    // heads, in O(run) per group. Every place holds a CTA index; its time is T (unchanged while it
+    // waits).
+    auto before = [&T](uint16_t a, uint16_t b) { return T[a] < T[b] || (T[a] == T[b] && a < b); };
+    Vec<uint16_t> init(grid);
+    for (i64 c = 0; c < grid; ++c) init[c] = static_cast<uint16_t>(c);
+    std::sort(init.begin(), init.end(), before);
+    size_t ih = 0;  // init[ih ..] wait
+    const size_t ninit = init.size();
+    const i64 nq = run;
+    i64 ring = 64;  // a power of two above grid (no division per place)
+    while (ring <= grid) ring *= 2;
+    const i64 rmask = ring - 1;
+    Vec<uint16_t> fifo(static_cast<size_t>(nq * ring));
+    Vec<i64> fhead(nq, 0), ftail(nq, 0);  // FIFO k holds places fhead[k] .. ftail[k] - 1 (mod ring)
+    // the queue of the earliest waiting CTA (nq: the sorted CTAs), or -1 when none waits
+    auto least = [&]() -> i64 {
+      i64 at = ih == ninit ? -1 : nq;
+      int best = ih == ninit ? -1 : init[ih];
+      for (i64 k = 0; k < nq; ++k) {
+        if (fhead[k] == ftail[k]) continue;
+        const uint16_t h = fifo[k * ring + (fhead[k] & rmask)];
+        if (best < 0 || before(h, static_cast<uint16_t>(best))) {
+          best = h;
+          at = k;
+        }
+      }
+      return at;
+    };
+    auto top = [&](i64 at) -> uint16_t {
+      return at == nq ? init[ih] : fifo[at * ring + (fhead[at] & rmask)];
+    };
+    auto pop = [&](i64 at) {
+      if (at == nq)
+        ++ih;
+      else
+        ++fhead[at];
+    };
+    // a push of CTA c (its time set) to FIFO nb: whether c is its head now (the earliest waiting
+    // CTA may change)
+    auto push = [&](i64 nb, uint16_t c) -> bool {
+      uint16_t* f = fifo.data() + (nb - 1) * ring;
+      const i64 h = fhead[nb - 1];
+      i64 i = ftail[nb - 1]++;
+      TVM_FFI_ICHECK(i - h < ring) << "cake_gdp_v6_plan: zx queue";
+      f[i & rmask] = c;
+      for (; i > h && before(f[i & rmask], f[(i - 1) & rmask]); --i)
+        std::swap(f[i & rmask], f[(i - 1) & rmask]);
+      return i == h;
+    };
+    Vec<uint64_t> ready((grid + 63) / 64, 0);
+    i64 nready = 0;
+    // the queue of the earliest waiting CTA, kept across groups: a pop or a push that becomes a
+    // FIFO's head may change it, nothing else does (after a group's pop and push, one look)
+    i64 lat = least();
     for (i64 p : porder) {
+      const double rd = rv[p];
       const i64 ntile = (spans[p] + 1) / 2;
       for (i64 u = 0; u < H; ++u)
-        for (i64 t = 0; t < ntile; t += run, ++g) {
-          grd[g] = rv[p];
-          gnb[g] = static_cast<uint8_t>(std::min(run, ntile - t));
+        for (i64 t = 0; t < ntile; t += run) {
+          const i64 nb = std::min(run, ntile - t);
+          while (lat >= 0 && T[top(lat)] <= rd) {
+            const uint16_t c = top(lat);
+            ready[c >> 6] |= uint64_t{1} << (c & 63);
+            ++nready;
+            pop(lat);
+            lat = least();
+          }
+          uint16_t c;
+          if (nready > 0) {
+            size_t wi = 0;
+            while (ready[wi] == 0) ++wi;
+            c = static_cast<uint16_t>(wi * 64 + __builtin_ctzll(ready[wi]));
+            ready[wi] &= ready[wi] - 1;
+            --nready;
+            T[c] = rd + tau * nb;
+            if (push(nb, c)) lat = least();
+          } else {
+            c = top(lat);
+            pop(lat);
+            T[c] = T[c] + tau * nb;
+            push(nb, c);
+            lat = least();
+          }
+          gcta.push_back(c);
+          cnt[c] += static_cast<int32_t>(nb);
         }
     }
-    TVM_FFI_ICHECK(g == ngroups) << "cake_gdp_v6_plan: zx group count";
-    gcta.resize(ngroups);
-    ZxListAssign(T.data(), grid, run, tau, grd.data(), gnb.data(), ngroups, gcta.data(), cnt.data());
   }
   // each CTA's tiles in assignment order: the CTAs' tile offsets, then the tiles at them (the
   // groups again, in the order above)
