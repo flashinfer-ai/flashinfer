@@ -18502,6 +18502,120 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
+    "cake_gdp_234cff0b2f8cb26ccd3a": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["buffer", "tws"],
+            ["buffer", "cws"],
+            ["parameter", "tcap"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": [232, 232, 40],
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+            "zi": "exact",
+            "zx_cv": 3,
+            "zx_mi": True,
+            "zx_ns": 2,
+            "zx_route": True,
+            "zx_z0": True,
+            "zx_z0s": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_234cff0b2f8cb26ccd3a",
+        "kernel_symbol": "kernel_cake_gdp_234cff0b2f8cb26ccd3a",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 232448,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_234cff0b2f8cb26ccd3a",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "cws": "zx_workspace",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tcap": "zx_tile_capacity",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+            "tws": "zx_tile_workspace",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
     "cake_gdp_b7fd2bdb74c24273e2d1": {
         "arches": [
             "sm_100a",
@@ -25537,7 +25651,7 @@ def prefill_v6_launch(
         if zx_out is not None:
             if len(zx_out) > _ZX_ROUTE_HEAD.size:
                 zx = _zx_routed(
-                    _ZX_PROGRAMS[arch][cls[5]],
+                    _ZX_PROGRAMS[arch][_zx_key(cls)],
                     H,
                     q,
                     zx_out,
@@ -25933,11 +26047,20 @@ ZX_PROBE_BOUND = _ZX_THR_Q - (
 # segment order (ls: X_p ready p sigma after the chain starts) and the list schedule over the staggered layout's model
 # (sg: tiles in readiness order)
 ZX_SCHED_RR, ZX_SCHED_LS, ZX_SCHED_SG = 0, 1, 2
+# the multi-item layout flag of a class's run word (``_zx_table_mi``): a call of one sequence (no 1-token rows) spreads
+# it over every SM: K = SM - H ZI CTAs give each unit m = K // H single ZI segments, and the D = K - H m CTAs left run
+# two ZI rows each (rows c and grid + c), the units' remaining blocks filled around them in unit order
+ZX_MI = 256
+ZX_MI_MIN_SPAN = 4  # the least blocks of a multi-item layout's ZI segment
+ZX_MI_PHI = 0.45  # the model's share of a double CTA's second row before its first row is done (pass 0 of both first)
+ZX_MI_BRACKET = 32.0  # the end time search's bracket (us) below the end time of the layout without double CTAs
+ZX_MI_BISECT = 16  # its bisection steps (the end time within 32 / 2^16 us)
 # the layout of a class without a stagger (sg 0): seg0 and ZI segment costs of one chunk (us), seg0's scaled by bal
 ZX_K_T0, ZX_K_T1 = 1.408, 3.39
 # per arch: the classes, each (heads, least length, most length, least / most 1-token sequences, zx_ns, bal (milli),
-# sg (milli: the stagger of the segment ends; 0 the even layout), schedule, tau (milli), sigma (milli), run). A
-# class is one row of the slow-gate set, its length range the quarter below the row's length.
+# sg (milli: the stagger of the segment ends; 0 the even layout), schedule, tau (milli), sigma (milli), run, plus
+# ZX_MI (256) in the run word for the multi-item layout). A class is one row of the slow-gate set, its length range
+# the quarter below the row's length.
 _RR, _LS, _SG = ZX_SCHED_RR, ZX_SCHED_LS, ZX_SCHED_SG
 _ZX_CLASSES_SM103 = (
     (10, 6145, 8192, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
@@ -25974,7 +26097,7 @@ _ZX_CLASSES_SM100 = (
     (10, 12289, 16384, 0, 0, 2, 1050, 3000, _SG, 2200, 2200, 2),
     (10, 12289, 16384, 1, 1, 2, 1050, 3000, _SG, 2200, 2200, 2),
     (10, 12289, 16384, 4, 4, 2, 1000, 2000, _RR, 0, 0, 1),
-    (10, 24577, 32768, 0, 0, 2, 1050, 2000, _SG, 2200, 2200, 2),
+    (10, 24577, 32768, 0, 0, 2, 1050, 2000, _SG, 2200, 2200, 2 | ZX_MI),
     (10, 24577, 32768, 1, 1, 2, 1050, 3000, _SG, 2000, 2000, 4),
     (20, 769, 1024, 0, 0, 4, 1100, 0, _RR, 0, 0, 1),
     (20, 1537, 2048, 0, 0, 4, 1100, 2000, _RR, 0, 0, 1),
@@ -26022,7 +26145,9 @@ ZX_TABLE_ALIGN_WORDS = 32  # the C program's items start this many words aligned
 
 
 def _zx_programs(arch: str) -> dict[int, str]:
-    """``zx_ns -> program`` of the routed ZX programs of ``arch`` (dense FP32 block builds with zi exact, zx_route)."""
+    """``key -> program`` of the routed ZX programs of ``arch`` (dense FP32 block builds with zi exact, zx_route): the
+    key zx_ns, plus ZX_MI for a program of the multi-item layout (zx_mi: a ZI CTA may run two ZI rows; the chain reads
+    the item list), the program of a class whose run word has ZX_MI (``_zx_key``)."""
     out = {}
     # the records (the route tables list the programs a select rule reaches; a ZX program is reached by ZX ROUTE)
     for name, record in MODULES.items():
@@ -26034,8 +26159,15 @@ def _zx_programs(arch: str) -> dict[int, str]:
             and build.get("zx_route")
             and v6_state_form(name) == ("f32", False)
         ):
-            out[int(build.get("zx_ns", 1))] = name
+            out[int(build.get("zx_ns", 1)) | (ZX_MI if build.get("zx_mi") else 0)] = (
+                name
+            )
     return out
+
+
+def _zx_key(cls) -> int:
+    """The ``_ZX_PROGRAMS`` key of a class: its zx_ns, plus ZX_MI when it takes the multi-item layout."""
+    return cls[5] | (cls[11] & ZX_MI)
 
 
 _ZX_PROGRAMS = {arch: _zx_programs(arch) for arch in V6_ARCHES}
@@ -26076,12 +26208,12 @@ def _zx_index(classes: dict[str, tuple[tuple[int, ...], ...]]):
         most[arch] = max((c[4] for c in cls), default=-1)
         table: dict[tuple[int, int], list] = {}
         for c in cls:
-            if c[5] not in progs:
+            if _zx_key(c) not in progs:
                 continue
             for d in range(c[3], c[4] + 1):
                 table.setdefault((c[0], d), []).append(c)
         by[arch] = {k: tuple(v) for k, v in table.items()}
-        shipped[arch] = tuple(c for c in cls if c[5] in progs)
+        shipped[arch] = tuple(c for c in cls if _zx_key(c) in progs)
     return most, by, shipped
 
 
@@ -26360,7 +26492,7 @@ def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):
     xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
     q_start, q_end = struct.unpack_from("<2q" if width == 8 else "<2i", data, q * width)
     zx = ZxLaunch(
-        _ZX_PROGRAMS[arch][cls[5]],
+        _ZX_PROGRAMS[arch][_zx_key(cls)],
         zgrid,
         n_items,
         joint[: 4 * nzx],
@@ -26403,7 +26535,7 @@ def zx_launch(
     if hit is not _ZX_TABLES:
         return hit
     res = None
-    name = _ZX_PROGRAMS.get(arch, {}).get(cls[5])
+    name = _ZX_PROGRAMS.get(arch, {}).get(_zx_key(cls))
     native = _v6_native_module()
     if name is not None and native is not None and hasattr(native, "zx_table"):
         out = native.zx_table(
@@ -26443,7 +26575,12 @@ _ZX_RATE_WORDS = {
 def _zx_tiles(ub, grid: int, roles, P: int, cls, sg_free=None, ready=None):
     """Each CTA's correction tile words (u << 21 | (nb - 1) << 20 | p << 12 | b: nb = 1 or 2 blocks of segment p from
     block b) of the class's schedule; ``ub`` the (p, u, blocks) of every unit's ZI segments in (p, u) order."""
-    sched, tau, sigma, run = cls[8], cls[9] / 1000, cls[10] / 1000, max(1, cls[11])
+    sched, tau, sigma, run = (
+        cls[8],
+        cls[9] / 1000,
+        cls[10] / 1000,
+        max(1, cls[11] % ZX_MI),
+    )
     per: list[list[int]] = [[] for _ in range(grid)]
     if sched == ZX_SCHED_RR:
         ctas = [c for c in range(grid) if roles[c] < 0] or list(range(grid))
@@ -26484,10 +26621,276 @@ def _zx_tiles(ub, grid: int, roles, P: int, cls, sg_free=None, ready=None):
     return per
 
 
+def _zx_mi_fill(E: float, D: int, H: int, m: int, blocks: int, cls, arch: str):
+    """The multi-item layout at end time ``E`` (us): per unit its seg0 span and single segments' spans (real), and its
+    pieces [cta, start, end, blocks] in the D double CTAs (each [0, E], at most two rows: a fill moves on after a
+    CTA's second piece), units in order, each unit's remaining blocks after its seg0 and m staggered single segments;
+    None when the pieces do not fit in D CTAs. The pieces' count per unit sets its segment count (m + pieces) and so
+    its stagger: up to four passes until the counts repeat."""
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * (cls[6] / 1000)
+    sg = cls[7] / 1000
+    npieces = [1] * H
+    for _ in range(4):
+        out: list[tuple[float, list[float]]] = []
+        need: list[float] = []
+        for h in range(H):
+            mh = m + npieces[h]
+            s0 = max(0.0, (E - (mh - 1) * sg - C0) / B0)
+            singles = [max(0.0, (E - (mh - p) * sg - C1) / B1) for p in range(1, m + 1)]
+            tot = s0
+            for v in singles:
+                tot += v
+            need.append(blocks - tot)
+            out.append((s0, singles))
+        pieces: list[list[list[float]]] = [[] for _ in range(H)]
+        j, t = 0, 0.0
+        for h in range(H):
+            rem = need[h]
+            while rem > 1e-9:
+                if j >= D:
+                    return None
+                avail = E - t - C1
+                if avail <= 0:
+                    j, t = j + 1, 0.0
+                    continue
+                take = min(rem, avail / B1)
+                end = t + C1 + take * B1
+                pieces[h].append([j, t, end, take])
+                rem -= take
+                second = t > 0
+                t = end
+                if second or E - t - C1 <= 1e-6:
+                    j, t = j + 1, 0.0
+        counts = [max(1, len(pc)) for pc in pieces]
+        if counts == npieces:
+            break
+        npieces = counts
+    return out, pieces
+
+
+def _zx_mi_end(D: int, H: int, m: int, blocks: int, cls, arch: str) -> float | None:
+    """The least end time (us) whose multi-item fill fits, within ZX_MI_BRACKET / 2^ZX_MI_BISECT: from hi, the end time
+    of seg0 and m single segments without double CTAs plus 1 us (raised by the bracket until the fill fits), lo a
+    bracket below it (lowered by the bracket while the fill fits), then ZX_MI_BISECT bisection steps; None when no
+    end time up to 64 brackets above fits."""
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * (cls[6] / 1000)
+    sg = cls[7] / 1000
+    num = blocks + (m * sg + C0) / B0
+    for p in range(1, m + 1):
+        num += ((m + 1 - p) * sg + C1) / B1
+    hi = num / (1.0 / B0 + m / B1) + 1.0
+    k = 0
+    while _zx_mi_fill(hi, D, H, m, blocks, cls, arch) is None:
+        hi += ZX_MI_BRACKET
+        k += 1
+        if k > 64:
+            return None
+    lo = hi - ZX_MI_BRACKET
+    while lo > 1.0 and _zx_mi_fill(lo, D, H, m, blocks, cls, arch) is not None:
+        hi, lo = lo, lo - ZX_MI_BRACKET
+    for _ in range(ZX_MI_BISECT):
+        mid = (lo + hi) / 2
+        if _zx_mi_fill(mid, D, H, m, blocks, cls, arch) is None:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _zx_table_mi(
+    name: str, arch: str, H: int, sm: int, q: int, cu: Sequence[int], total: int, cls
+) -> ZxLaunch | None:
+    """The multi-item layout (ZX_MI) of a call of one sequence: grid = SM count, CTAs 0 .. D-1 the doubles (rows c
+    and grid + c), then the seg0 rows, then each unit's m single ZI rows; unit u's segments: seg0, its singles
+    (staggered ends), then its pieces (first rows before second rows). The least end time E whose fill fits
+    (``_zx_mi_end``), spans rounded half to even (at least ZX_MI_MIN_SPAN blocks a ZI segment; the
+    rounding absorbed by the singles in turn), the correction tiles of each (unit, segment) in groups of ``run``
+    tiles in readiness order (the item done times and the chain's model), each to the CTA that can start it first.
+    None when the layout does not fit (the caller takes the one-row layout)."""
+    ns = cls[5]
+    clamp = [min(max(int(c), 0), total) for c in cu]
+    s0tok = clamp[q]
+    length = max(clamp[q + 1], s0tok) - s0tok
+    blocks = -(-length // 64)
+    K = sm - H
+    m = K // H
+    D = K - H * m
+    if D == 0 or m < ns + 1:
+        return None
+    hi = _zx_mi_end(D, H, m, blocks, cls, arch)
+    if hi is None:
+        return None
+    fill = _zx_mi_fill(hi, D, H, m, blocks, cls, arch)
+    if fill is None:
+        return None
+    out, pieces = fill
+    used = [pc[0] for ph in pieces for pc in ph]
+    if not used:
+        return None
+    D = 1 + max(used)
+    grid = D + H + H * m
+    if grid > sm:
+        return None
+    # integer spans per unit: seg0, the singles, the pieces (first pieces, then second pieces)
+    spans_u: list[list[int]] = []
+    cuts_u: list[list[int]] = []
+    pcs_u: list[list[list[float]]] = []
+    for h in range(H):
+        s0, singles = out[h]
+        pcs = sorted(pieces[h], key=lambda x: (x[1] > 0, x[0]))
+        spans = (
+            [max(1, round(s0))]
+            + [max(ZX_MI_MIN_SPAN, round(v)) for v in singles]
+            + [max(ZX_MI_MIN_SPAN, round(pc[3])) for pc in pcs]
+        )
+        diff = blocks - sum(spans)
+        k = 1
+        while diff != 0:
+            i = 1 + (k % m)
+            step = 1 if diff > 0 else -1
+            if spans[i] + step >= ZX_MI_MIN_SPAN:
+                spans[i] += step
+                diff -= step
+            k += 1
+            if k > 64 * blocks:
+                return None
+        cuts = [0]
+        for v in spans[:-1]:
+            cuts.append(cuts[-1] + v)
+        spans_u.append(spans)
+        cuts_u.append(cuts)
+        pcs_u.append(pcs)
+    # rows and each (unit, segment)'s row
+    rows: list[tuple[int, int, int, int] | None] = [None] * grid
+    extra: list[tuple[int, int, int, int] | None] = [None] * D
+    seg_row: dict[tuple[int, int], int] = {}
+    for h in range(H):
+        spans, cuts, pcs = spans_u[h], cuts_u[h], pcs_u[h]
+        rows[D + h] = (q, h | ZX_S0_BIT, 0, spans[0])
+        seg_row[(h, 0)] = D + h
+        for p in range(1, m + 1):
+            r = D + H + h * m + p - 1
+            rows[r] = (q, h | ZX_ZI_BIT, cuts[p], spans[p])
+            seg_row[(h, p)] = r
+        for k, pc in enumerate(pcs):
+            p = m + 1 + k
+            j = int(pc[0])
+            row = (q, h | ZX_ZI_BIT, cuts[p], spans[p])
+            if pc[1] <= 0:
+                if rows[j] is not None:
+                    return None
+                rows[j] = row
+                seg_row[(h, p)] = j
+            else:
+                if extra[j] is not None:
+                    return None
+                extra[j] = row
+                seg_row[(h, p)] = grid + j
+    if any(r is None for r in rows):
+        return None
+    nd = 0
+    while nd < D and extra[nd] is not None:
+        nd += 1
+    if any(extra[i] is not None for i in range(nd, D)):
+        return None
+    allrows = [r for r in rows + extra[:nd] if r is not None]  # all set (checked above)
+    n_items = len(allrows)
+    P = 1 + m + max(len(pc) for pc in pcs_u)
+    Ps = [1 + m + len(pcs_u[h]) for h in range(H)]
+    roles = [-1] * grid
+    for h in range(H):
+        for js in range(ns):
+            roles[seg_row[(h, 1 + js)]] = (h << 8) | js
+    # the model: item done times (a double CTA's first row: its own time and phi of the second's), the chain, X_p ready
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * (cls[6] / 1000)
+    done: dict[tuple[int, int], float] = {}
+    for h in range(H):
+        done[(h, 0)] = C0 + spans_u[h][0] * B0
+        for p in range(1, Ps[h]):
+            done[(h, p)] = C1 + spans_u[h][p] * B1
+    by_row = {r: k for k, r in seg_row.items()}
+    for j in range(nd):
+        a, b = by_row[j], by_row[grid + j]
+        da, db = done[a], done[b]
+        done[a] = da + ZX_MI_PHI * db
+        done[b] = da + db
+    ml, pub = ZX_MLOAD_MILLI / 1000, ZX_PUB_MILLI / 1000
+    sig = cls[10] / 1000
+    ready: dict[tuple[int, int], float] = {}
+    chain_end = []
+    for h in range(H):
+        a = max(done[(h, 0)], done[(h, 1)]) + ml
+        for p in range(1, Ps[h]):
+            nxt = done[(h, p + 1)] if p + 1 < Ps[h] else 0.0
+            ready[(h, p)] = max(a, nxt) + pub
+            a = max(a, nxt) + sig
+        chain_end.append(a)
+    free = [0.0] * grid
+    for (h, p), r in seg_row.items():
+        c = r % grid
+        free[c] = max(free[c], done[(h, p)])
+    for c in range(grid):
+        if roles[c] >= 0:
+            free[c] = max(free[c], chain_end[roles[c] >> 8] + 1.0)
+    tau, run = cls[9] / 1000, max(1, cls[11] % ZX_MI)
+    groups = []
+    for h in range(H):
+        for p in range(1, Ps[h]):
+            nblk = spans_u[h][p]
+            ntile = (nblk + 1) // 2
+            for t0 in range(0, ntile, run):
+                g = [
+                    (h << 21) | ((min(2, nblk - 2 * t) - 1) << 20) | (p << 12) | (2 * t)
+                    for t in range(t0, min(ntile, t0 + run))
+                ]
+                groups.append((ready[(h, p)], p, h, g))
+    groups.sort(key=lambda x: (x[0], x[1], x[2]))
+    per: list[list[int]] = [[] for _ in range(grid)]
+    for rd, _p, _u, g in groups:
+        best, c = None, 0
+        for k in range(grid):
+            v = free[k] if free[k] > rd else rd
+            if best is None or v < best:
+                best, c = v, k
+        free[c] = best + tau * len(g)
+        per[c] += g
+    tcap = 3 * max(max(spans_u[h][1:]) for h in range(H))
+    tiles, toffs = [], [0]
+    for c in range(grid):
+        for w in per[c]:
+            u, nb, p, b = w >> 21, ((w >> 20) & 1) + 1, (w >> 12) & 255, w & 4095
+            it = seg_row[(u, p)]
+            tok = (cuts_u[u][p] + b) * 64
+            nv = max(0, min(nb * 64, length - tok))
+            tiles += [w, it * tcap + b, s0tok + tok, (nv << 8) | u]
+        toffs.append(len(tiles) // 4)
+    tail = [H, ns, len(tiles) // 4, P]
+    for h in range(H):
+        tail += [seg_row[(h, 0)], seg_row[(h, 1)], Ps[h]]
+    tail += tiles + toffs + roles
+    for h in range(H):
+        tail += [seg_row[(h, p)] if p < Ps[h] else 0 for p in range(1, P + 1)]
+    words = (
+        [x for row in allrows for x in row]
+        + [len(cu) - 1, *(int(c) for c in cu)]
+        + tail
+    )
+    return _zx_result(
+        name, H, q, grid, n_items, tcap, P, array.array("i", words).tobytes()
+    )
+
+
 def _zx_table(
     name: str, arch: str, H: int, sm: int, q: int, cu: Sequence[int], total: int, cls
 ) -> ZxLaunch | None:
     """``zx_launch`` in Python (the reference of the native ``zx_table``)."""
+    if cls[11] & ZX_MI and len(cu) == 2:
+        res = _zx_table_mi(name, arch, H, sm, q, cu, total, cls)
+        if res is not None:
+            return res
     ns = cls[5]
     N = len(cu) - 1
     clamp = [min(max(int(c), 0), total) for c in cu]
@@ -26556,6 +26959,12 @@ def _zx_table(
         *tiles,
         *toffs,
         *roles,
+        # the item list: unit u's segment p item at u P + p - 1 (consecutive rows here)
+        *(
+            z0 + p - 1 if p < P else 0
+            for (_h, z0, _P) in units
+            for p in range(1, P + 1)
+        ),
     ]
     words = [x for row in rows for x in row] + [N, *(int(c) for c in cu)] + tail
     return _zx_result(
