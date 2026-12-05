@@ -2451,8 +2451,11 @@ class DSAFusedIndexerKernel:
                                     prev_out_base + slot_idx
                                 )
                     carry_count = carry_count + prev_valid
+                # Order deferred-reduce writes to s_c0_values/s_c0_gindex before
+                # downstream readers (final trim, single-CTA output write, or
+                # cross-CTA merge) consume carry0 across all threads.
+                cute.arch.sync_threads()
                 if carry_count > topk_static:
-                    cute.arch.sync_threads()
                     _fused_radix_select(
                         s_c0_values,
                         s_c0_gindex,
@@ -2929,14 +2932,14 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
         # so this keeps its historical key. The suffix keeps the key honest (no trace
         # collision) if a <16-SM device ever oversubscribes a direct-K build.
         variant = (
-            "fused_indexer_v10_directk64"
+            "fused_indexer_v11_deferred_sync_directk64"
             if kernel.coop_co_resident
-            else "fused_indexer_v10_directk64_oversub_serial"
+            else "fused_indexer_v11_deferred_sync_directk64_oversub_serial"
         )
     elif kernel.coop_co_resident:
-        variant = "fused_indexer_v8_coop"
+        variant = "fused_indexer_v9_deferred_sync_coop"
     else:
-        variant = "fused_indexer_v8_oversub_serial"
+        variant = "fused_indexer_v9_deferred_sync_oversub_serial"
     cache_key = tuple(_fused_indexer_tensor_key(name, t) for name, t in key_tensors) + (
         (variant,) + tuple(policy),
     )
