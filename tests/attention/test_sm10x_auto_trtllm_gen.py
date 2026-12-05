@@ -326,6 +326,50 @@ def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
     assert torch.equal(out, ref)
 
 
+def test_prefill_auto_with_independent_query_lengths_keeps_cudnn():
+    """trtllm-gen reads query lengths from qo_indptr; seq_lens_q shorter than the
+    physical rows must not narrow auto onto it."""
+    hq, hk, d, kv_lens = 32, 8, 128, [4096, 4096]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(128, hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(_ws(), "HND", backend="auto")
+    w.plan(
+        torch.tensor([0, 64, 128], dtype=torch.int32),
+        indptr,
+        indices,
+        last,
+        hq,
+        hk,
+        d,
+        PAGE,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        seq_lens=torch.tensor(kv_lens, dtype=torch.int32),
+        seq_lens_q=torch.tensor([32, 16], dtype=torch.int32),
+        block_tables=table,
+    )
+    assert w._backend != "trtllm-gen"
+    w.run(q, (kv[:, 0], kv[:, 1]))
+
+
+def test_ragged_mla_auto_with_logical_kv_lengths_skips_trtllm_gen():
+    """Logical KV lengths shorter than the physical offsets stay off trtllm-gen, which
+    would attend over the padding."""
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(_ws(), "NHD", backend="auto")
+    w.plan(
+        torch.tensor([0, 32], dtype=torch.int32),
+        torch.tensor([0, 64], dtype=torch.int32),
+        16,
+        16,
+        192,
+        head_dim_vo=128,
+        causal=False,
+        q_data_type=torch.bfloat16,
+        seq_lens=torch.tensor([32], dtype=torch.int32, device="cuda"),
+    )
+    assert w._backend != "trtllm-gen"
+
+
 @pytest.mark.parametrize("causal", [True, False])
 def test_ragged_mla_prefill_auto_runs_trtllm_gen(causal):
     """DeepSeek MLA prefill (192 / 128): auto equals the direct trtllm-gen call, O and

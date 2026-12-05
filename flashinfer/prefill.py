@@ -3801,6 +3801,7 @@ def _blackwell_ragged_auto_trtllm_gen(
     has_multi_item_scoring,
     has_sinks,
     cuda_graph_enabled,
+    has_independent_lengths=False,
     shape=None,
 ):
     """Ragged DeepSeek MLA prefill (192 / 128) on B200 / B300: trtllm-gen, the kernel
@@ -3835,6 +3836,9 @@ def _blackwell_ragged_auto_trtllm_gen(
         and not has_multi_item_scoring
         and not has_sinks
         and not cuda_graph_enabled
+        # trtllm-gen reads lengths from the indptrs; logical lengths or V / O
+        # offsets apart from them stay on the backends that bind them.
+        and not has_independent_lengths
     )
 
 
@@ -5824,6 +5828,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 and max_item_len_ptr is None
                 and fixed_split_size == -1
                 and not disable_split_kv
+                # trtllm-gen takes query lengths from qo_indptr only.
+                and seq_lens_q is None
                 and _blackwell_paged_auto_trtllm_gen(
                     self.device,
                     q_data_type,
@@ -9202,6 +9208,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     ),
                     has_sinks=getattr(self, "_sinks", None) is not None,
                     cuda_graph_enabled=self.is_cuda_graph_enabled,
+                    has_independent_lengths=any(
+                        t is not None
+                        for t in (seq_lens, seq_lens_q, v_indptr, o_indptr)
+                    ),
                     shape=(
                         batch_size,
                         int((qo_indptr_host[1:] - qo_indptr_host[:-1]).max().item()),
