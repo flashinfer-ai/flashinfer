@@ -28,6 +28,7 @@ Common utilities used by all norm kernels:
 import functools
 import math
 import operator
+import struct
 from typing import Callable, Optional
 
 import cutlass
@@ -42,6 +43,7 @@ from ..cute_dsl.utils import (
     get_num_sm,
     mbarrier_wait_acquire_cluster,
 )
+from ..cute_dsl import utils as _cute_dsl_utils
 
 
 # =============================================================================
@@ -1151,3 +1153,37 @@ __all__ = [
     "get_cutlass_dtype",
     "get_num_sm",
 ]
+
+
+def _norm_key_part(value) -> str:
+    """A filename-safe spelling of one kernel configuration value."""
+    if isinstance(value, bool):
+        return str(int(value))
+    if isinstance(value, float):
+        # Exact bits, so e.g. weight_bias 1.0 and 1.0000001 never share a kernel.
+        return struct.pack("!d", value).hex()
+    return str(value)
+
+
+# This file and the CuTe helpers its device code calls (e.g.
+# mbarrier_wait_acquire_cluster); every norm kernel is compiled against them.
+_NORM_SHARED_KEY_FILES = (__file__, _cute_dsl_utils.__file__)
+
+
+def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
+    """Compile a norm kernel through the CuTe-DSL disk cache.
+
+    ``config`` holds every argument the compiled kernel depends on; it names the
+    kernel on disk, so later processes reload it instead of recompiling.
+    ``key_files`` are the kernel's own sources; edits to them or to the shared
+    norm and CuTe helper sources invalidate the module.
+    """
+    from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    kernel_name = "_".join(f"{k}{_norm_key_part(v)}" for k, v in config.items())
+    return build_and_load_cute_dsl_kernel(
+        module_name,
+        kernel_name,
+        compile_fn,
+        extra_key_files=(*key_files, *_NORM_SHARED_KEY_FILES),
+    )
