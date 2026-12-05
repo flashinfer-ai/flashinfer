@@ -122,6 +122,60 @@ def split_runtime_batch() -> bool:
     return version >= _SPLIT_RUNTIME_BATCH_FE
 
 
+def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
+    """cuDNN-FE's key_mask from FlashInfer's custom mask: int32 words (Bc, 1, Sq, W), W = ceil(Skv / 128) * 4; row (b, s)
+    sees key k iff bit k % 32 of word k // 32 is set. ``custom_mask`` is the flat concatenation of each request's
+    (q_len, kv_len) boolean mask, ``packed`` its ``segment_packbits(..., bitorder="little")`` form (each request's bits
+    padded to whole bytes). Padded requests and keys past kv_len stay zero."""
+    W = -(-Skv // 128) * 4
+    B = q_lens.numel()
+    bits_per_req = q_lens * kv_lens
+    if packed is not None:
+        base = (
+            torch.cumsum(
+                torch.cat([bits_per_req.new_zeros(1), (bits_per_req + 7) // 8]), 0
+            )[:-1]
+            * 8
+        )
+        src = packed.view(torch.uint8).flatten()
+    else:
+        base = torch.cumsum(torch.cat([bits_per_req.new_zeros(1), bits_per_req]), 0)[
+            :-1
+        ]
+        src = custom_mask.flatten()
+    end = int(base[-1] + bits_per_req[-1]) if B else 0
+    have = src.numel() * (8 if packed is not None else 1)
+    if have < end:
+        raise unsupported(
+            CLASS,
+            f"a custom mask of {have} bits for {end} (q_len x kv_len per request)",
+            "the concatenated (q_len, kv_len) mask of every request",
+        )
+    req = torch.arange(Bc * Sq) // Sq
+    live = req < B
+    reqc = req.clamp(max=max(B - 1, 0))
+    row_base = torch.where(
+        live, base[reqc] + (torch.arange(Bc * Sq) % Sq) * kv_lens[reqc], 0
+    ).to(dev, non_blocking=True)
+    row_kv = torch.where(live, kv_lens[reqc], 0).to(dev, non_blocking=True)
+    k = torch.arange(W * 32, device=dev, dtype=torch.int64)
+    visible = k[None, :] < row_kv[:, None]
+    idx = torch.where(visible, row_base[:, None] + k[None, :], 0)
+    src = src.to(dev, non_blocking=True)
+    if packed is not None:
+        bit = (
+            src.to(torch.int64)[(idx >> 3).clamp(max=max(src.numel() - 1, 0))]
+            >> (idx & 7)
+        ) & 1
+    else:
+        bit = src[idx.clamp(max=max(src.numel() - 1, 0))].to(torch.int64)
+    bit = torch.where(visible, bit, 0)
+    shifts = torch.arange(32, device=dev, dtype=torch.int64)
+    words = (bit.view(Bc * Sq, W, 32) << shifts).sum(-1)
+    words = torch.where(words >= 2**31, words - 2**32, words).to(torch.int32)
+    return words.view(Bc, 1, Sq, W)
+
+
 @functools.lru_cache(maxsize=1)
 def sm100_fp8_kv() -> bool:
     """Whether the installed cuDNN-FE serves an fp8 KV cache under the note on SM100 / SM103: its batch-invariant row
@@ -139,6 +193,22 @@ def sm100_fp8_kv() -> bool:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def sm100_key_mask() -> bool:
+    """Whether the installed cuDNN-FE's SM100 batch-invariant row takes the per-row ``key_mask`` input (cuDNN-FE #3212).
+    A feature probe: an older cuDNN-FE accepts the ``key_mask`` keyword and ignores it, so no call-time error guards it."""
+    if _cudnn() is None:
+        return False
+    try:
+        from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 -- an FE without the module has no key_mask
+        return False
+    return any(
+        e.name == "sdpa_fwd_sm100_bi" and getattr(e.capabilities, "key_mask", False)
+        for e in ENGINE_SPECS
+    )
+
+
 def fingerprint(
     head_dim: int,
     causal: Optional[bool] = None,
@@ -150,7 +220,7 @@ def fingerprint(
     dtype=None,
     device=None,
 ) -> str:
-    """The receipt of cuDNN's class: ``attn-cudnn-<dtype>-d<D>[-kv-<fp8>][-nc][-sink][-lse-<base>]-sm<cc>-<digest>``. The digest covers
+    """The receipt of cuDNN's class: ``attn-cudnn-<dtype>-d<D>[-kv-<fp8>][-nc | -mask][-sink][-lse-<base>]-sm<cc>-<digest>``. The digest covers
     the class, its numerical note and engine family, the architecture, the head dim, the dtype, the mask mode, the members
     and the cuDNN-FE version; the batch, the lengths, the page size, the KV layout and the plan cuDNN picks do not enter it
     (they do not change the bits). ``causal=None`` is the causal class. ``dtype``: the Q / K / V / O dtype (bf16 by
@@ -168,11 +238,9 @@ def fingerprint(
             "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
             "nvidia-cudnn-frontend >= 1.35",
         )
-    if custom_mask or use_token_head_sf:
+    if use_token_head_sf:
         raise unsupported(
-            CLASS,
-            "custom_mask / use_token_head_sf",
-            "the causal or the non-causal class of an unscaled KV cache",
+            CLASS, "use_token_head_sf", "the class of an unscaled KV cache"
         )
     dt = torch.bfloat16 if dtype is None else canonicalize_torch_dtype(dtype)
     if dt not in _DTYPES:
@@ -207,6 +275,12 @@ def fingerprint(
         raise unsupported(
             CLASS, f"compute capability {major}.{minor}", "SM90, SM100 or SM103"
         )
+    if custom_mask and (D not in (64, 128) or major != 10 or kv_dt != dt):
+        raise unsupported(
+            CLASS,
+            f"a custom mask at head_dim {D} on SM{major}{minor} with kv_dtype {kv_dt}",
+            "a custom mask (cuDNN-FE's key_mask) at head dims 64 or 128 on SM100 / SM103 over an fp16 / bf16 KV cache",
+        )
     if kv_dt in _FP8_KV and (D not in _FP8_HEAD_DIMS or major != 10):
         raise unsupported(
             CLASS,
@@ -221,7 +295,7 @@ def fingerprint(
                 kv_dt, ""
             )
         )
-        + ("" if causal is None or causal else "-nc")
+        + ("-mask" if custom_mask else "" if causal is None or causal else "-nc")
         + ("-sink" if sinks else "")
     )
     tag += f"-lse-{lse_base}" if lse_base else ""
@@ -539,11 +613,30 @@ class CudnnBatchInvariantAttention:
                 f"an fp8 KV cache with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
                 "nvidia-cudnn-frontend with fp8-KV batch-invariant SDPA",
             )
-        if custom_mask is not None or packed_custom_mask is not None:
+        masked = custom_mask is not None or packed_custom_mask is not None
+        if masked and compute_capability(self.device)[0] != 10:
             raise unsupported(
                 CLASS,
-                "a custom mask",
-                "the causal mask with an optional left window, or the non-causal class",
+                "a custom mask on this architecture",
+                "SM100 / SM103 (cuDNN-FE's key_mask)",
+            )
+        if masked and not sm100_key_mask():
+            raise unsupported(
+                CLASS,
+                f"a custom mask with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "nvidia-cudnn-frontend with the batch-invariant key_mask (cuDNN-FE #3212)",
+            )
+        if masked and self.graph:
+            raise unsupported(
+                CLASS,
+                "a custom mask with use_cuda_graph=True",
+                "a custom mask on an eager wrapper",
+            )
+        if masked and window_left not in (None, -1):
+            raise unsupported(
+                CLASS,
+                f"window_left {window_left} with a custom mask",
+                "a custom mask without a window (the mask names every visible key)",
             )
         if use_token_head_sf or v_sf_swizzled:
             raise unsupported(
@@ -581,7 +674,8 @@ class CudnnBatchInvariantAttention:
             )
         if causal is None:  # fast_decode_plan keeps the mode of the wrapper's last plan
             causal = True if self._planned is None else self._planned["causal"]
-        causal = bool(causal)
+        # a custom mask replaces the causal mask: it names every visible key, prefix included
+        causal = bool(causal) and not masked
         if not causal and window_left >= 0:
             raise unsupported(
                 CLASS,
@@ -743,6 +837,12 @@ class CudnnBatchInvariantAttention:
         # Equal query lengths (decode, multi-token decode, uniform prefill) run dense-Q: the class's KV-split placements
         # serve dense queries, and every layout of the class stores the same bits.
         dense = B > 0 and int(q_lens.min()) == int(q_lens.max()) > 0
+        if masked and not dense:
+            raise unsupported(
+                CLASS,
+                "a custom mask over requests of different query lengths",
+                "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
+            )
         if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
             dense = (
                 dense
@@ -804,6 +904,10 @@ class CudnnBatchInvariantAttention:
                     torch.int32
                 )
             on_dev["table"] = t.view(Bc_, 1, Pmax, 1)
+        if masked:
+            on_dev["key_mask"] = _key_mask_words(
+                custom_mask, packed_custom_mask, q_lens, kv_lens, Bc, Sq, Skv, dev
+            )
         null_rows = None
         if bool(null.any()):
             null_rows = torch.cat(
@@ -826,6 +930,7 @@ class CudnnBatchInvariantAttention:
             "Bc": Bc,
             "Sq": Sq,
             "dense": dense,
+            "masked": masked,
             "override": override,
             "Skv": Skv,
             "dev": on_dev,
@@ -1281,6 +1386,7 @@ class CudnnBatchInvariantAttention:
             p["window"],
             p["scale"],
             p["dense"],
+            p.get("masked", False),
             p["Bc"],
             p["Sq"],
             p["Skv"],
@@ -1359,6 +1465,8 @@ class CudnnBatchInvariantAttention:
             nodes["seq_q"]: dev["seq_q"],
             nodes["seq_kv"]: dev["seq_kv"],
         }
+        if "key_mask" in nodes:
+            vp[nodes["key_mask"]] = dev["key_mask"]
         for name in ("q_off", "o_off", "st_off"):
             if name in nodes and (name != "st_off" or stats is not None):
                 vp[nodes[name]] = dev["q_off"]
@@ -1472,6 +1580,9 @@ class CudnnBatchInvariantAttention:
             nodes["sink"] = g.tensor(
                 dim=[1, Hq, 1, 1], stride=[Hq, 1, 1, 1], data_type=cudnn.data_type.FLOAT
             )
+        if p.get("masked", False):
+            nodes["key_mask"] = g.tensor_like(dev["key_mask"])
+            paging["key_mask"] = nodes["key_mask"]
         o, st = g.sdpa(
             q=nodes["q"],
             k=nodes["k"],

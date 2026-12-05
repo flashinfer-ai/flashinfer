@@ -664,6 +664,133 @@ def test_decode_bucket_binds_the_callers_buffers(monkeypatch):
     assert not padded._batch_invariant._staging
 
 
+_KEY_MASK_PROBE = cudnn_class.sm100_key_mask
+
+
+def _tree_masks(q_len, kv_lens, seed):
+    """Per request a (q_len, kv_len) speculative-verify mask: the prefix visible to every row, a random tree over the
+    trailing q_len keys (each row sees itself and a random subset of earlier draft rows)."""
+    g = torch.Generator().manual_seed(seed)
+    masks = []
+    for kv in kv_lens:
+        m = torch.zeros(q_len, kv, dtype=torch.bool)
+        m[:, : kv - q_len] = True
+        tail = torch.rand(q_len, q_len, generator=g) < 0.5
+        m[:, kv - q_len :] = torch.tril(tail, -1) | torch.eye(q_len, dtype=torch.bool)
+        masks.append(m)
+    return masks
+
+
+def _causal_masks(q_len, kv_lens):
+    return [torch.ones(q_len, kv, dtype=torch.bool).tril(kv - q_len) for kv in kv_lens]
+
+
+def _pack_little(masks):
+    """FlashInfer's segment_packbits(..., bitorder="little") of the flattened masks: each request padded to whole bytes."""
+    out = []
+    for m in masks:
+        x = m.flatten().to(torch.int64)
+        x = torch.cat([x, x.new_zeros(-x.numel() % 8)]).view(-1, 8)
+        out.append((x << torch.arange(8)).sum(-1).to(torch.uint8))
+    return torch.cat(out).cuda()
+
+
+def _masked_prefill(q, cache, perm, q_len, kv_lens, d, dtype, **mask):
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="cudnn", batch_invariant=True
+    )
+    indptr, idx, last = _graph_tables(kv_lens, perm)
+    qo = torch.arange(len(kv_lens) + 1, dtype=torch.int32, device="cuda") * q_len
+    try:
+        w.plan(
+            qo, indptr, idx, last, H_Q, H_KV, d, _GRAPH_PAGE, q_data_type=dtype, **mask
+        )
+    except BatchInvariantUnsupportedError as e:
+        if cudnn_class.sm100_key_mask is not _KEY_MASK_PROBE:
+            raise
+        if "key_mask" in str(e) or "architecture" in str(e):
+            pytest.skip(f"cuDNN-FE without the batch-invariant key_mask here: {e}")
+        raise
+    return w.run(q, cache, return_lse=True)
+
+
+def test_custom_mask_of_the_causal_pattern_keeps_the_causal_bits():
+    """A custom mask equal to the causal pattern stores the causal plan's bits (the mask only ANDs with the keys)."""
+    d, dtype, q_len, kv_lens = 128, torch.bfloat16, 4, [700, 33, 4096, 129]
+    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="cudnn", batch_invariant=True
+    )
+    indptr, idx, last = _graph_tables(kv_lens, perm)
+    qo = torch.arange(len(kv_lens) + 1, dtype=torch.int32, device="cuda") * q_len
+    w.plan(
+        qo, indptr, idx, last, H_Q, H_KV, d, _GRAPH_PAGE, q_data_type=dtype, causal=True
+    )
+    o_c, lse_c = w.run(q, cache, return_lse=True)
+    causal = torch.cat([m.flatten() for m in _causal_masks(q_len, kv_lens)]).cuda()
+    o_m, lse_m = _masked_prefill(
+        q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=causal
+    )
+    assert torch.equal(o_m.view(torch.int16), o_c.view(torch.int16))
+    assert torch.equal(lse_m.view(torch.int32), lse_c.view(torch.int32))
+    # the mask mode has its own receipt (the bits equal the causal class's only for the causal pattern)
+    receipt = cudnn_class.fingerprint(d, custom_mask=True)
+    assert "-mask-" in receipt and receipt != cudnn_class.fingerprint(d)
+
+
+def test_custom_mask_rows_are_batch_invariant_and_match_reference():
+    """Tree masks (speculative verify): a request's rows keep their bits alone, in another batch and from the packed
+    mask; they match an fp32 reference."""
+    d, dtype, q_len, kv_lens = 128, torch.bfloat16, 6, [700, 33, 4096, 129, 2048]
+    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
+    masks = _tree_masks(q_len, kv_lens, seed=3)
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    o, lse = _masked_prefill(q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=flat)
+    o_p, lse_p = _masked_prefill(
+        q, cache, perm, q_len, kv_lens, d, dtype, packed_custom_mask=_pack_little(masks)
+    )
+    assert torch.equal(o_p.view(torch.int16), o.view(torch.int16))
+    assert torch.equal(lse_p.view(torch.int32), lse.view(torch.int32))
+    # each request alone, through its own slice of the page permutation
+    indptr, idx, _ = _graph_tables(kv_lens, perm)
+    for r, kv in enumerate(kv_lens):
+        rows = slice(r * q_len, (r + 1) * q_len)
+        sub = perm[int(indptr[r]) :]
+        o1, lse1 = _masked_prefill(
+            q[rows].contiguous(),
+            cache,
+            sub,
+            q_len,
+            [kv],
+            d,
+            dtype,
+            custom_mask=masks[r].flatten().cuda(),
+        )
+        assert torch.equal(o1.view(torch.int16), o[rows].view(torch.int16)), r
+        assert torch.equal(lse1.view(torch.int32), lse[rows].view(torch.int32)), r
+        # fp32 reference
+        pages = idx[int(indptr[r]) : int(indptr[r + 1])].long()
+        k = cache[pages, 0].reshape(-1, H_KV, d)[:kv].float()
+        v = cache[pages, 1].reshape(-1, H_KV, d)[:kv].float()
+        k, v = (x.repeat_interleave(H_Q // H_KV, dim=1) for x in (k, v))
+        s_ = torch.einsum("qhd,khd->hqk", q[rows].float(), k) / math.sqrt(d)
+        s_ = s_.masked_fill(~masks[r].cuda()[None], float("-inf"))
+        ref = torch.einsum("hqk,khd->qhd", s_.softmax(-1), v)
+        torch.testing.assert_close(o[rows].float(), ref, atol=2e-2, rtol=2e-2)
+
+
+def test_custom_mask_on_an_older_frontend_raises(monkeypatch):
+    """A cuDNN-FE without the key_mask input ignores the keyword, so the class refuses the mask before building."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("key_mask is served on SM100 / SM103")
+    monkeypatch.setattr(cudnn_class, "sm100_key_mask", lambda: False)
+    d, dtype, q_len, kv_lens = 128, torch.bfloat16, 4, [64, 40]
+    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
+    flat = torch.cat([m.flatten() for m in _causal_masks(q_len, kv_lens)]).cuda()
+    with pytest.raises(BatchInvariantUnsupportedError, match="key_mask"):
+        _masked_prefill(q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=flat)
+
+
 def test_fingerprint_names_the_class_the_wrappers_run():
     """fingerprint() follows the wrappers' routing: backend="cudnn" (and "auto" where FlashInfer's class has no kernel)
     names cuDNN's class, a stable receipt per head dim, mode, member, dtype and architecture."""
@@ -766,8 +893,15 @@ def test_outside_the_class_raises(case):
             num_kv_heads=H_KV,
             q_data_type=dtype,
         )
-        if case == "custom_mask":
-            kw["custom_mask"] = torch.ones(16, dtype=torch.bool, device="cuda")
+        if (
+            case == "custom_mask"
+        ):  # over requests of different query lengths (THD queries)
+            kw["custom_mask"] = torch.ones(
+                4 * 4 + 2 * 20, dtype=torch.bool, device="cuda"
+            )
+            qo, kv = torch.tensor([0, 4, 6], **i32), torch.tensor([0, 1, 3], **i32)
+            w.plan(qo, kv, torch.arange(3, **i32), torch.tensor([4, 4], **i32), **kw)
+            return
         elif case == "nvfp4_kv":
             kw["kv_data_type"] = torch.uint8
         elif case == "fp8_kv_d256":
