@@ -510,3 +510,53 @@ def test_precompile_covers_later_requests():
         )
         w.run(torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype), kv)
     assert compiled_cache.stats()["misses"] == misses
+
+
+def test_shipped_bundle_seeds_an_empty_compiled_cache(tmp_path, monkeypatch):
+    """A cuDNN-FE bundle in a jit-cache directory serves a fresh compiled cache: the first request compiles nothing."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    from cudnn.frost import compiled_cache
+
+    from flashinfer.cudnn import aot_bundle
+    from flashinfer.jit import env as jit_env
+
+    config = (32, 8, 128, 16)
+    assert (
+        aot_bundle.build_cudnn_frontend_bundle(tmp_path / "aot", configs=(config,)) > 0
+    )
+    previous = compiled_cache.get_cache_dir()
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_DIRS", (tmp_path / "aot",))
+    aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
+    compiled_cache.set_cache_dir(tmp_path / "fresh")
+    compiled_cache.clear_memo()
+    try:
+        assert aot_bundle.seed_cudnn_frontend_bundles() > 0
+        misses = compiled_cache.stats()["misses"]
+        hq, hk, dim, page = config
+        dtype = torch.bfloat16
+        kv = torch.randn(1024, 2, hk, page, dim, device="cuda", dtype=dtype)
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            torch.empty(256 << 20, dtype=torch.uint8, device="cuda"),
+            "HND",
+            backend="auto",
+        )
+        w.plan(
+            torch.tensor([0, 40, 104], dtype=torch.int32),
+            torch.tensor([0, 600, 1000], dtype=torch.int32),
+            torch.arange(1000, device="cuda", dtype=torch.int32),
+            torch.tensor([7, 16], dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+            causal=True,
+            q_data_type=dtype,
+        )
+        w.run(torch.randn(104, hq, dim, device="cuda", dtype=dtype), kv)
+        assert compiled_cache.stats()["misses"] == misses
+    finally:
+        compiled_cache.set_cache_dir(previous)
+        compiled_cache.clear_memo()
+        aot_bundle.seed_cudnn_frontend_bundles.cache_clear()

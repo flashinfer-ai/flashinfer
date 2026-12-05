@@ -20,6 +20,8 @@ from .utils import (
     cudnn_frontend_frost_runtime_available,
 )
 
+from .aot_bundle import seed_cudnn_frontend_bundles
+
 try:
     import cudnn
 
@@ -297,6 +299,8 @@ def _get_dummy_scale_tensor(device: torch.device):
 
 
 def _create_cudnn_handle(stream=None, *, device=None):
+    # Kernels shipped with a jit-cache provider reach cuDNN-FE's compiled cache before the first build.
+    seed_cudnn_frontend_bundles()
     return get_cudnn_attention_handle(cudnn, stream, device=device)
 
 
