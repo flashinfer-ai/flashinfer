@@ -354,15 +354,20 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
                       Optional<TensorView> D,           // [nheads] or [nheads, dDim] or nullptr
                       Optional<TensorView> z,           // [batch, seq_len, nheads, dDim] or nullptr
                       Optional<TensorView> dt_bias,     // [nheads] or nullptr
-                      Optional<TensorView> init_state,  // [batch, nheads, dDim, nDim] or nullptr
+                      Optional<TensorView> init_state,  // [B|num_seqs, nheads, dDim, nDim] or null
                       bool d_has_dDim, bool dt_softplus, double dt_min, double dt_max,
                       TensorView dt_proc,  // [batch, nheads, nchunks, 128]
                       TensorView dA_cs,    // [batch, nheads, nchunks, 128]
                       TensorView states,   // [batch, nchunks|num_sc, nheads, dDim, nDim]
-                      Optional<TensorView> dA_sc_end,   // [batch, nheads, num_sc] or nullptr
-                      TensorView CB,                    // [batch, nchunks, ngroups, 128, 128]
-                      TensorView out,                   // [batch, seq_len, nheads, dDim]
-                      Optional<TensorView> final_state  // [batch, nheads, dDim, nDim] or nullptr
+                      Optional<TensorView> dA_sc_end,    // [batch, nheads, num_sc] or nullptr
+                      TensorView CB,                     // [batch, nchunks, ngroups, 128, 128]
+                      TensorView out,                    // [batch, seq_len, nheads, dDim]
+                      Optional<TensorView> final_state,  // [B|num_seqs, nheads, dDim, nDim] or null
+                      Optional<TensorView> cu_seqlens,   // [num_seqs + 1] int32 or nullptr
+                      Optional<TensorView> seq_idx,      // [1, seq_len] int32/int64 or nullptr
+                      Optional<TensorView> seq_idx_buf,  // [seq_len] int32 scratch or nullptr
+                      Optional<TensorView> seq_bounds_buf,  // [num_seqs * 2] int32 scratch or null
+                      int num_seqs                          // 0 for batched, >= 1 for varlen
 ) {
   CHECK_INPUT(x);
   CHECK_INPUT(dt);
@@ -428,6 +433,40 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
   cudaStream_t stream = get_stream(x.device());
   cudaError_t status;
 
+  const bool is_varlen = cu_seqlens.has_value() || seq_idx.has_value();
+  int32_t* seq_idx_i32_ptr = nullptr;
+  int32_t* seq_bounds_ptr = nullptr;
+
+  if (is_varlen) {
+    TVM_FFI_ICHECK_EQ(batch, 1) << "packed varlen mode requires batch == 1";
+    TVM_FFI_ICHECK_GT(num_seqs, 0) << "packed varlen mode requires num_seqs > 0";
+    TVM_FFI_ICHECK(seq_idx_buf.has_value() && seq_bounds_buf.has_value())
+        << "varlen scratch buffers must be provided";
+    CHECK_INPUT(seq_idx_buf.value());
+    CHECK_INPUT(seq_bounds_buf.value());
+    seq_idx_i32_ptr = static_cast<int32_t*>(seq_idx_buf.value().data_ptr());
+    seq_bounds_ptr = static_cast<int32_t*>(seq_bounds_buf.value().data_ptr());
+
+    if (cu_seqlens.has_value()) {
+      CHECK_INPUT(cu_seqlens.value());
+      TVM_FFI_ICHECK(cu_seqlens.value().dtype() == dl_int32) << "cu_seqlens must be int32";
+      status = flashinfer::sm90_ssd_combined::launch_varlen_preprocess_cu_seqlens(
+          static_cast<const int32_t*>(cu_seqlens.value().data_ptr()), seq_len, num_seqs,
+          seq_idx_i32_ptr, seq_bounds_ptr, stream);
+      TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+          << "ssd_combined_fwd/preprocess_cu_seqlens failed: " << cudaGetErrorString(status);
+    } else {
+      CHECK_INPUT(seq_idx.value());
+      const DLDataType si_dt = seq_idx.value().dtype();
+      TVM_FFI_ICHECK(si_dt == dl_int32 || si_dt == dl_int64) << "seq_idx must be int32 or int64";
+      status = flashinfer::sm90_ssd_combined::launch_varlen_preprocess_seq_idx(
+          seq_idx.value().data_ptr(), si_dt == dl_int64, seq_len, num_seqs, seq_idx_i32_ptr,
+          seq_bounds_ptr, stream);
+      TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+          << "ssd_combined_fwd/preprocess_seq_idx failed: " << cudaGetErrorString(status);
+    }
+  }
+
   if (dA_sc_end.has_value()) {
     CHECK_INPUT(dA_sc_end.value());
     const int num_sc = static_cast<int>(states.shape()[1]);
@@ -436,13 +475,21 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
     status = flashinfer::sm90_ssd_combined::launch_super_chunk_state(
         x_ptr, B_ptr, dt_ptr, dt_is_bf16, A_ptr, dt_bias_ptr, dt_bias_is_bf16, dt_softplus,
         static_cast<float>(dt_min), static_cast<float>(dt_max), batch, seq_len, nchunks, num_sc,
-        nheads, ngroups, dDim, nDim, dt_proc_ptr, dA_cs_ptr, states_ptr, dA_sc_end_ptr, stream);
+        nheads, ngroups, dDim, nDim, dt_proc_ptr, dA_cs_ptr, states_ptr, dA_sc_end_ptr, stream,
+        seq_idx_i32_ptr);
     TVM_FFI_ICHECK_EQ(status, cudaSuccess)
         << "ssd_combined_fwd/super_chunk_state failed: " << cudaGetErrorString(status);
 
-    status = flashinfer::sm90_ssd_combined::launch_pass_state(
-        states_ptr, dA_sc_end_ptr, init_state_ptr, batch, num_sc, nheads, dDim, nDim, states_ptr,
-        final_state_ptr, stream, /*dA_stride=*/1, state_dtype);
+    if (is_varlen) {
+      status = flashinfer::sm90_ssd_combined::launch_pass_state_varlen(
+          states_ptr, dA_sc_end_ptr, init_state_ptr, seq_idx_i32_ptr, seq_len, nchunks, num_sc,
+          num_seqs, nheads, dDim, nDim, states_ptr, final_state_ptr, stream, /*dA_stride=*/1,
+          state_dtype);
+    } else {
+      status = flashinfer::sm90_ssd_combined::launch_pass_state(
+          states_ptr, dA_sc_end_ptr, init_state_ptr, batch, num_sc, nheads, dDim, nDim, states_ptr,
+          final_state_ptr, stream, /*dA_stride=*/1, state_dtype);
+    }
     TVM_FFI_ICHECK_EQ(status, cudaSuccess)
         << "ssd_combined_fwd/pass_state_sc failed: " << cudaGetErrorString(status);
 
@@ -454,22 +501,39 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
     status = flashinfer::sm90_ssd_combined::launch_super_chunk_scan(
         x_ptr, B_ptr, C_ptr, CB_ptr, dt_proc_ptr, dA_cs_ptr, states_ptr, D_ptr, d_has_dDim, z_ptr,
         batch, seq_len, nchunks, num_sc, nheads, ngroups, dDim, nDim, out_ptr, stream,
-        /*has_init_state=*/init_state_ptr != nullptr);
+        /*has_init_state=*/init_state_ptr != nullptr, seq_idx_i32_ptr, init_state_ptr,
+        final_state_ptr, num_seqs, state_dtype);
     TVM_FFI_ICHECK_EQ(status, cudaSuccess)
         << "ssd_combined_fwd/super_chunk_scan failed: " << cudaGetErrorString(status);
+
+    if (is_varlen && final_state_ptr != nullptr) {
+      status = flashinfer::sm90_ssd_combined::launch_varlen_boundary_final_state(
+          x_ptr, B_ptr, dt_proc_ptr, dA_cs_ptr, nullptr, init_state_ptr, seq_bounds_ptr, seq_len,
+          nchunks, num_seqs, nheads, ngroups, dDim, nDim, state_dtype, /*only_empty=*/true,
+          final_state_ptr, stream);
+      TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+          << "ssd_combined_fwd/varlen_empty_final_state failed: " << cudaGetErrorString(status);
+    }
     return;
   }
 
   status = flashinfer::sm90_ssd_combined::launch_chunk_cumsum_state(
       x_ptr, B_ptr, dt_ptr, dt_is_bf16, A_ptr, dt_bias_ptr, dt_bias_is_bf16, dt_softplus,
       static_cast<float>(dt_min), static_cast<float>(dt_max), batch, seq_len, nchunks, nheads,
-      ngroups, dDim, nDim, dt_proc_ptr, dA_cs_ptr, states_ptr, stream);
+      ngroups, dDim, nDim, dt_proc_ptr, dA_cs_ptr, states_ptr, stream, seq_idx_i32_ptr);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
       << "ssd_combined_fwd/chunk_cumsum_state failed: " << cudaGetErrorString(status);
 
-  status = flashinfer::sm90_ssd_combined::launch_pass_state(
-      states_ptr, dA_cs_ptr, init_state_ptr, batch, nchunks, nheads, dDim, nDim, states_ptr,
-      final_state_ptr, stream, flashinfer::sm90_ssd_combined::kChunkSize, state_dtype);
+  if (is_varlen) {
+    status = flashinfer::sm90_ssd_combined::launch_pass_state_varlen(
+        states_ptr, dA_cs_ptr, init_state_ptr, seq_idx_i32_ptr, seq_len, nchunks, nchunks, num_seqs,
+        nheads, dDim, nDim, states_ptr, final_state_ptr, stream,
+        flashinfer::sm90_ssd_combined::kChunkSize, state_dtype);
+  } else {
+    status = flashinfer::sm90_ssd_combined::launch_pass_state(
+        states_ptr, dA_cs_ptr, init_state_ptr, batch, nchunks, nheads, dDim, nDim, states_ptr,
+        final_state_ptr, stream, flashinfer::sm90_ssd_combined::kChunkSize, state_dtype);
+  }
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
       << "ssd_combined_fwd/pass_state failed: " << cudaGetErrorString(status);
 
@@ -480,9 +544,19 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
 
   status = flashinfer::sm90_ssd_combined::launch_chunk_scan(
       x_ptr, C_ptr, CB_ptr, dt_proc_ptr, dA_cs_ptr, states_ptr, D_ptr, d_has_dDim, z_ptr, batch,
-      seq_len, nchunks, nheads, ngroups, dDim, nDim, out_ptr, stream);
+      seq_len, nchunks, nheads, ngroups, dDim, nDim, out_ptr, stream, seq_idx_i32_ptr,
+      init_state_ptr, num_seqs, state_dtype);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
       << "ssd_combined_fwd/chunk_scan failed: " << cudaGetErrorString(status);
+
+  if (is_varlen && final_state_ptr != nullptr) {
+    status = flashinfer::sm90_ssd_combined::launch_varlen_boundary_final_state(
+        x_ptr, B_ptr, dt_proc_ptr, dA_cs_ptr, states_ptr, init_state_ptr, seq_bounds_ptr, seq_len,
+        nchunks, num_seqs, nheads, ngroups, dDim, nDim, state_dtype, /*only_empty=*/false,
+        final_state_ptr, stream);
+    TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+        << "ssd_combined_fwd/varlen_boundary_final_state failed: " << cudaGetErrorString(status);
+  }
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(chunk_cumsum, chunk_cumsum);

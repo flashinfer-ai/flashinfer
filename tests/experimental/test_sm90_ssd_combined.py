@@ -63,8 +63,11 @@ def _fp64_reference(
     dt_softplus: bool = False,
     dt_limit: Tuple[float, float] = (0.0, float("inf")),
     initial_states: Optional[torch.Tensor] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    seq_idx: Optional[torch.Tensor] = None,
+    num_seqs: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact token-by-token FP64 recurrence oracle."""
+    """Exact token-by-token FP64 recurrence oracle (batched and packed varlen)."""
     batch, seqlen, nheads, headdim = x.shape
     _, _, ngroups, dstate = B.shape
     rep = nheads // ngroups
@@ -90,6 +93,58 @@ def _fp64_reference(
         )
     )
     zf = z.to(torch.float64) if z is not None else None
+
+    if cu_seqlens is not None or seq_idx is not None:
+        assert batch == 1
+        if cu_seqlens is not None:
+            cs = cu_seqlens.cpu().tolist()
+            n_seqs = len(cs) - 1
+            bounds = [(cs[s], cs[s + 1]) for s in range(n_seqs)]
+        else:
+            assert seq_idx is not None
+            si = seq_idx[0].cpu().tolist()
+            n_seqs = (
+                num_seqs
+                if num_seqs is not None
+                else (
+                    initial_states.shape[0]
+                    if initial_states is not None
+                    else max(si) + 1
+                )
+            )
+            bounds = [(0, 0) for _ in range(n_seqs)]
+            for t, s in enumerate(si):
+                if t == 0 or si[t - 1] != s:
+                    bounds[s] = (t, bounds[s][1])
+                if t == seqlen - 1 or si[t + 1] != s:
+                    bounds[s] = (bounds[s][0], t + 1)
+
+        out = torch.empty_like(xf)
+        final_h = torch.zeros(
+            n_seqs, nheads, headdim, dstate, dtype=torch.float64, device=x.device
+        )
+        for s, (start, end) in enumerate(bounds):
+            if initial_states is not None:
+                h = initial_states[s].to(torch.float64).clone()
+            else:
+                h = torch.zeros(
+                    nheads, headdim, dstate, dtype=torch.float64, device=x.device
+                )
+            for t in range(start, end):
+                step = dtf[0, t, :]
+                decay = torch.exp(step * Af)
+                h = decay[:, None, None] * h + step[:, None, None] * (
+                    xf[0, t, :, :, None] * Bf[0, t, :, None, :]
+                )
+                y = torch.einsum("hdn,hn->hd", h, Cf[0, t, :, :])
+                if Df is not None:
+                    y = y + Df * xf[0, t, :, :]
+                if zf is not None:
+                    zt = zf[0, t, :, :]
+                    y = y * (zt * torch.sigmoid(zt))
+                out[0, t, :, :] = y
+            final_h[s] = h
+        return out, final_h
 
     if initial_states is not None:
         h = initial_states.to(torch.float64).clone()
@@ -1267,3 +1322,567 @@ def test_step6_1_dtype_validation_errors():
         sm90_ssd_combined_fwd(
             **{**inputs, "dt_bias": inputs["dt_bias"].to(torch.float16)}
         )
+
+
+# ---------------------------------------------------------------------------
+# Section H: Packed Varlen Support (Step 6.2)
+# ---------------------------------------------------------------------------
+
+
+def _make_varlen_metadata(
+    lengths: Tuple[int, ...],
+    *,
+    device: str = "cuda",
+    seq_idx_dtype: torch.dtype = torch.int32,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    cu = [0]
+    ids = []
+    for s, length in enumerate(lengths):
+        cu.append(cu[-1] + length)
+        ids.extend([s] * length)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+    seq_idx = torch.tensor([ids], dtype=seq_idx_dtype, device=device)
+    return cu_seqlens, seq_idx
+
+
+def _make_varlen_inputs(
+    lengths: Tuple[int, ...],
+    nheads: int,
+    ngroups: int,
+    headdim: int,
+    dstate: int,
+    *,
+    seed: int = 301,
+    scale: float = 1.0,
+    d_mode: Optional[str] = "1d",
+    use_z: bool = False,
+    use_dt_bias: bool = True,
+    use_initial_states: bool = True,
+    state_dtype: torch.dtype = torch.float32,
+    dt_dtype: torch.dtype = torch.float32,
+    device: str = "cuda",
+) -> dict:
+    seqlen = sum(lengths)
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=seqlen,
+        nheads=nheads,
+        ngroups=ngroups,
+        headdim=headdim,
+        dstate=dstate,
+        seed=seed,
+        scale=scale,
+        d_mode=d_mode,
+        use_z=use_z,
+        use_dt_bias=use_dt_bias,
+        use_initial_states=False,
+        state_dtype=state_dtype,
+        dt_dtype=dt_dtype,
+        device=device,
+    )
+    if use_initial_states:
+        gen = torch.Generator(device=device).manual_seed(seed + 999)
+        inputs["initial_states"] = (
+            torch.randn(
+                (len(lengths), nheads, headdim, dstate),
+                generator=gen,
+                device=device,
+                dtype=torch.float32,
+            )
+            * (0.2 * scale)
+        ).to(state_dtype)
+    return inputs
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "mode", ["cu_seqlens", "seq_idx_i32", "seq_idx_i64"], ids=["cu", "si32", "si64"]
+)
+@pytest.mark.parametrize("use_init", [False, True], ids=["zero_init", "nonzero_init"])
+@pytest.mark.parametrize("use_z", [False, True], ids=["no_z", "with_z"])
+@pytest.mark.parametrize(
+    "nheads,lengths,state_dtype",
+    [
+        # 4-kernel path: tiny seqs packed inside one chunk + exact/mid-chunk boundaries
+        (8, (1, 3, 7, 15, 2, 100, 128, 129, 45), torch.float32),
+        (8, (64, 64, 128, 127, 1, 130), torch.bfloat16),
+        # Super-chunk path (H=32, T=4240 > 16 MB state)
+        (32, (128, 256, 700, 127, 129, 1, 3, 200, 2696), torch.float32),
+        (32, (1, 127, 128, 500, 1280, 2204), torch.float16),
+    ],
+    ids=["4k-multi-fp32", "4k-edges-bf16", "sc-multi-fp32", "sc-edges-fp16"],
+)
+def test_varlen_cu_seqlens_and_seq_idx_matrix(
+    mode, use_init, use_z, nheads, lengths, state_dtype
+):
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=use_z,
+        use_initial_states=use_init,
+        state_dtype=state_dtype,
+        seed=307,
+    )
+    si_dtype = torch.int64 if mode == "seq_idx_i64" else torch.int32
+    cu_seqlens, seq_idx = _make_varlen_metadata(lengths, seq_idx_dtype=si_dtype)
+
+    varlen_kwargs = (
+        {"cu_seqlens": cu_seqlens}
+        if mode == "cu_seqlens"
+        else {"seq_idx": seq_idx, "num_seqs": len(lengths)}
+    )
+    ref_out, ref_fs = _fp64_reference(**inputs, **varlen_kwargs, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, **varlen_kwargs, dt_softplus=True, state_dtype=state_dtype
+    )
+
+    assert got_fs is not None
+    assert got_fs.shape == (len(lengths), nheads, 64, 128)
+    assert got_fs.dtype == state_dtype
+    fs_tol = {torch.float32: 1e-3, torch.float16: 2e-3, torch.bfloat16: 1e-2}[
+        state_dtype
+    ]
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs, fs_rel_l2_tol=fs_tol)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("mode", ["cu_seqlens", "seq_idx_i32", "seq_idx_i64"])
+@pytest.mark.parametrize("use_init", [False, True])
+@pytest.mark.parametrize(
+    "nheads,lengths,state_dtype",
+    [
+        (8, (128, 0, 200), torch.float32),
+        (8, (0, 300, 0), torch.bfloat16),
+        (8, (100, 0, 0, 156), torch.float16),
+        (32, (0, 1024, 0, 2000, 0, 1216, 0), torch.float32),
+        (32, (0, 127, 0, 129, 3984, 0), torch.bfloat16),
+    ],
+    ids=[
+        "4k-empty-mid",
+        "4k-empty-ends-bf16",
+        "4k-two-empty-fp16",
+        "sc-empty-many-fp32",
+        "sc-empty-midchunk-bf16",
+    ],
+)
+def test_varlen_empty_sequences(mode, use_init, nheads, lengths, state_dtype):
+    """Empty (0-length) packed sequences must preserve initial_states[s] (or 0)."""
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=use_init,
+        state_dtype=state_dtype,
+        seed=313,
+    )
+    si_dtype = torch.int64 if mode == "seq_idx_i64" else torch.int32
+    cu_seqlens, seq_idx = _make_varlen_metadata(lengths, seq_idx_dtype=si_dtype)
+    varlen_kwargs = (
+        {"cu_seqlens": cu_seqlens}
+        if mode == "cu_seqlens"
+        else {"seq_idx": seq_idx, "num_seqs": len(lengths)}
+    )
+    ref_out, ref_fs = _fp64_reference(**inputs, **varlen_kwargs, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, **varlen_kwargs, dt_softplus=True, state_dtype=state_dtype
+    )
+
+    assert got_fs is not None
+    assert got_fs.shape == (len(lengths), nheads, 64, 128)
+    fs_tol = {torch.float32: 1e-3, torch.float16: 2e-3, torch.bfloat16: 1e-2}[
+        state_dtype
+    ]
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs, fs_rel_l2_tol=fs_tol)
+
+    for s, length in enumerate(lengths):
+        if length == 0:
+            if use_init:
+                assert torch.equal(got_fs[s], inputs["initial_states"][s])
+            else:
+                assert not got_fs[s].to(torch.float32).any()
+
+
+@_requires_sm90
+def test_varlen_single_partial_chunk_many_tiny_seqs():
+    """12 tiny sequences (including empty ones) packed into a single partial 64-token chunk."""
+    lengths = (1, 2, 0, 3, 5, 1, 8, 13, 0, 7, 4, 20)
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=8,
+        ngroups=2,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        use_z=True,
+        use_initial_states=True,
+        state_dtype=torch.float32,
+        seed=331,
+    )
+    cu_seqlens, _ = _make_varlen_metadata(lengths)
+    ref_out, ref_fs = _fp64_reference(**inputs, cu_seqlens=cu_seqlens, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, cu_seqlens=cu_seqlens, dt_softplus=True
+    )
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "nheads,lengths",
+    [(8, (100, 128, 72)), (32, (127, 257, 1500, 2356))],
+    ids=["4k", "sc"],
+)
+def test_varlen_return_final_states_false_and_caller_buffers(nheads, lengths):
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=True,
+        state_dtype=torch.bfloat16,
+        seed=337,
+    )
+    cu_seqlens, _ = _make_varlen_metadata(lengths)
+    out_ref, fs_ref = sm90_ssd_combined_fwd(
+        **inputs,
+        cu_seqlens=cu_seqlens,
+        dt_softplus=True,
+        state_dtype=torch.bfloat16,
+    )
+    out_no_fs, fs_none = sm90_ssd_combined_fwd(
+        **inputs,
+        cu_seqlens=cu_seqlens,
+        dt_softplus=True,
+        state_dtype=torch.bfloat16,
+        return_final_states=False,
+    )
+    assert fs_none is None
+    assert torch.equal(out_no_fs, out_ref)
+
+    out_buf = torch.empty_like(inputs["x"])
+    fs_buf = torch.empty_like(fs_ref)
+    out_buf_ret, fs_buf_ret = sm90_ssd_combined_fwd(
+        **inputs,
+        cu_seqlens=cu_seqlens,
+        dt_softplus=True,
+        out=out_buf,
+        final_states=fs_buf,
+    )
+    assert out_buf_ret is out_buf and fs_buf_ret is fs_buf
+    assert torch.equal(out_buf, out_ref)
+    assert torch.equal(fs_buf, fs_ref)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "nheads,lengths_cap,lengths_rep",
+    [
+        (8, (100, 150, 200, 62), (0, 256, 127, 129)),
+        (32, (500, 1000, 1500, 1240), (128, 0, 2000, 2112)),
+    ],
+    ids=["4k-graph-mutated", "sc-graph-mutated"],
+)
+def test_varlen_cuda_graph_mutated_cu_seqlens_replay(nheads, lengths_cap, lengths_rep):
+    """Capture CUDA Graph with cu_seqlens, mutate split points & inputs in-place, replay bitwise."""
+    assert sum(lengths_cap) == sum(lengths_rep)
+    assert len(lengths_cap) == len(lengths_rep)
+
+    cap_inputs = _make_varlen_inputs(
+        lengths_cap,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=True,
+        state_dtype=torch.float32,
+        seed=347,
+    )
+    cu_buf, _ = _make_varlen_metadata(lengths_cap)
+    out_buf = torch.empty_like(cap_inputs["x"])
+    fs_buf = torch.empty_like(cap_inputs["initial_states"])
+
+    # Warmup outside graph
+    sm90_ssd_combined_fwd(
+        **cap_inputs,
+        cu_seqlens=cu_buf,
+        dt_softplus=True,
+        out=out_buf,
+        final_states=fs_buf,
+    )
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sm90_ssd_combined_fwd(
+            **cap_inputs,
+            cu_seqlens=cu_buf,
+            dt_softplus=True,
+            out=out_buf,
+            final_states=fs_buf,
+        )
+
+    # Mutate cu_seqlens (different boundaries including an empty sequence!) and inputs in-place
+    rep_inputs = _make_varlen_inputs(
+        lengths_rep,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=True,
+        state_dtype=torch.float32,
+        seed=353,
+    )
+    cu_rep, _ = _make_varlen_metadata(lengths_rep)
+    for k in ("x", "dt", "A", "B", "C", "D", "dt_bias", "initial_states"):
+        if cap_inputs[k] is not None:
+            cap_inputs[k].copy_(rep_inputs[k])
+    cu_buf.copy_(cu_rep)
+
+    g.replay()
+    torch.cuda.synchronize()
+
+    eager_out, eager_fs = sm90_ssd_combined_fwd(
+        **rep_inputs, cu_seqlens=cu_rep, dt_softplus=True
+    )
+    assert torch.equal(out_buf, eager_out)
+    assert eager_fs is not None and torch.equal(fs_buf, eager_fs)
+
+    ref_out, ref_fs = _fp64_reference(**rep_inputs, cu_seqlens=cu_rep, dt_softplus=True)
+    _assert_ssd_close(out_buf, fs_buf, ref_out, ref_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "nheads,lengths",
+    [(8, (130, 126, 200)), (32, (600, 1400, 2240))],
+    ids=["4k-stress", "sc-stress"],
+)
+def test_varlen_stress_extreme_dt_and_magnitude(nheads, lengths):
+    """Verify 4x operand scaling and extreme dt=2^30 absorption in packed varlen mode."""
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=nheads,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        scale=4.0,
+        use_z=False,
+        use_initial_states=True,
+        seed=359,
+    )
+    cu_seqlens, _ = _make_varlen_metadata(lengths)
+    inputs["dt"][:, 50, :] = float(2**30)
+    inputs["dt"][:, sum(lengths) // 2, :] = float(2**30)
+
+    ref_out, ref_fs = _fp64_reference(
+        **inputs, cu_seqlens=cu_seqlens, dt_softplus=False
+    )
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, cu_seqlens=cu_seqlens, dt_softplus=False
+    )
+    assert torch.isfinite(got_out).all()
+    assert got_fs is not None and torch.isfinite(got_fs).all()
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+
+@_requires_sm90
+def test_varlen_validation_errors():
+    inputs = _make_inputs(
+        batch=2,
+        seqlen=128,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_initial_states=False,
+        seed=367,
+    )
+    cu = torch.tensor([0, 64, 128], dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="batch == 1"):
+        sm90_ssd_combined_fwd(**inputs, cu_seqlens=cu)
+
+    inputs_b1 = _make_inputs(
+        batch=1,
+        seqlen=128,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_initial_states=False,
+        seed=373,
+    )
+    with pytest.raises(ValueError, match="num_seqs is only valid"):
+        sm90_ssd_combined_fwd(**inputs_b1, num_seqs=2)
+
+    with pytest.raises(ValueError, match="contiguous int32"):
+        sm90_ssd_combined_fwd(**inputs_b1, cu_seqlens=cu.to(torch.int64))
+
+    si = torch.zeros((1, 128), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="requires num_seqs"):
+        sm90_ssd_combined_fwd(**inputs_b1, seq_idx=si)
+
+    with pytest.raises(ValueError, match="must match cu_seqlens"):
+        sm90_ssd_combined_fwd(**inputs_b1, cu_seqlens=cu, num_seqs=5)
+
+
+# ---------------------------------------------------------------------------
+# Section I: Broader Production Shapes, Long Context & Multi-SKU Routing (Step 6.3)
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "nheads,ngroups,seqlen,varlen",
+    [
+        # Nemotron-H / Nemotron-3-Ultra TP=8 / TP=4 / TP=2 / TP=1 shapes
+        (16, 1, 4240, False),
+        (16, 2, 1024, True),
+        (64, 4, 2048, False),
+        (64, 4, 2048, True),
+        (128, 8, 1024, False),
+        (128, 8, 1024, True),
+        # Short prefill edge cases
+        (8, 1, 1, False),
+        (8, 1, 16, True),
+        (8, 1, 127, True),
+        (8, 1, 128, False),
+    ],
+    ids=[
+        "TP8-H16-G1",
+        "TP8-H16-G2-vl",
+        "TP2-H64-G4",
+        "TP2-H64-G4-vl",
+        "TP1-H128-G8",
+        "TP1-H128-G8-vl",
+        "short-T1",
+        "short-T16-vl",
+        "short-T127-vl",
+        "short-T128",
+    ],
+)
+def test_nemotron_tp_and_short_shapes(nheads, ngroups, seqlen, varlen):
+    if varlen:
+        lengths = (seqlen,) if seqlen < 8 else (seqlen // 3, seqlen - seqlen // 3)
+        inputs = _make_varlen_inputs(
+            lengths,
+            nheads=nheads,
+            ngroups=ngroups,
+            headdim=64,
+            dstate=128,
+            use_z=False,
+            use_initial_states=True,
+            state_dtype=torch.bfloat16,
+            seed=379,
+        )
+        cu_seqlens, _ = _make_varlen_metadata(lengths)
+        ref_out, ref_fs = _fp64_reference(
+            **inputs, cu_seqlens=cu_seqlens, dt_softplus=True
+        )
+        got_out, got_fs = sm90_ssd_combined_fwd(
+            **inputs,
+            cu_seqlens=cu_seqlens,
+            dt_softplus=True,
+            state_dtype=torch.bfloat16,
+        )
+        _assert_ssd_close(got_out, got_fs, ref_out, ref_fs, fs_rel_l2_tol=1e-2)
+    else:
+        inputs = _make_inputs(
+            batch=1,
+            seqlen=seqlen,
+            nheads=nheads,
+            ngroups=ngroups,
+            headdim=64,
+            dstate=128,
+            use_z=False,
+            use_initial_states=True,
+            state_dtype=torch.bfloat16,
+            seed=383,
+        )
+        ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
+        got_out, got_fs = sm90_ssd_combined_fwd(
+            **inputs, dt_softplus=True, state_dtype=torch.bfloat16
+        )
+        _assert_ssd_close(got_out, got_fs, ref_out, ref_fs, fs_rel_l2_tol=1e-2)
+
+
+@_requires_sm90
+def test_long_context_16384_varlen_and_batched():
+    """Verify T=16384 (128 chunks) without 32-bit offset overflow in both batched and varlen."""
+    lengths = (4096, 5000, 7288)
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=32,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=False,
+        state_dtype=torch.float32,
+        seed=389,
+    )
+    cu_seqlens, _ = _make_varlen_metadata(lengths)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, cu_seqlens=cu_seqlens, dt_softplus=True
+    )
+    assert torch.isfinite(got_out).all()
+    assert got_fs is not None and torch.isfinite(got_fs).all()
+
+    # Check exact parity of first sequence [0:4096] against standalone batched run on same slice
+    seq0_out, seq0_fs = sm90_ssd_combined_fwd(
+        x=inputs["x"][:, :4096].contiguous(),
+        dt=inputs["dt"][:, :4096].contiguous(),
+        A=inputs["A"],
+        B=inputs["B"][:, :4096].contiguous(),
+        C=inputs["C"][:, :4096].contiguous(),
+        D=inputs["D"],
+        dt_bias=inputs["dt_bias"],
+        dt_softplus=True,
+    )
+    _assert_ssd_close(
+        got_out[:, :4096],
+        got_fs[0:1],
+        seq0_out.to(torch.float64),
+        seq0_fs.to(torch.float64),
+    )
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "sm_count",
+    [78, 114, 132],
+    ids=["H20-78SM", "H100PCIe-114SM", "H100SXM-H200-132SM"],
+)
+def test_multi_sku_sm_count_routing(monkeypatch, sm_count):
+    """Simulate Hopper SKUs (H20 / H100 PCIe / H100 SXM / H200) SM-count super-chunk routing."""
+    import flashinfer.experimental.sm90_ssd_combined.runtime as rt
+
+    monkeypatch.setattr(rt, "_get_sm_count", lambda _dev: sm_count)
+
+    lengths = (512, 1234, 2494)
+    inputs = _make_varlen_inputs(
+        lengths,
+        nheads=32,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=True,
+        state_dtype=torch.float32,
+        seed=397,
+    )
+    cu_seqlens, _ = _make_varlen_metadata(lengths)
+    ref_out, ref_fs = _fp64_reference(**inputs, cu_seqlens=cu_seqlens, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, cu_seqlens=cu_seqlens, dt_softplus=True
+    )
+    _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)

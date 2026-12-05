@@ -499,6 +499,9 @@ def sm90_ssd_combined_fwd(
     ] = None,  # [batch, nheads, dDim, nDim] (fp32/bf16/fp16)
     return_final_states: bool = True,
     state_dtype: Optional[torch.dtype] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    seq_idx: Optional[torch.Tensor] = None,
+    num_seqs: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Run all 5 SM90 Mamba2 SSD prefill stages in a single C++ TVM-FFI call.
 
@@ -626,7 +629,88 @@ def sm90_ssd_combined_fwd(
             f"got {resolved_state_dtype}"
         )
 
-    state_shape = (batch, nheads, dDim, nDim)
+    is_varlen = cu_seqlens is not None or seq_idx is not None
+    if not is_varlen:
+        if num_seqs is not None:
+            raise ValueError(
+                "num_seqs is only valid in packed varlen mode (with cu_seqlens or seq_idx)"
+            )
+        resolved_num_seqs = 0
+        state_batch = batch
+    else:
+        if batch != 1:
+            raise ValueError(f"packed varlen mode requires batch == 1, got {batch}")
+        if cu_seqlens is not None:
+            if not cu_seqlens.is_cuda or cu_seqlens.device != dev:
+                raise ValueError(
+                    f"cu_seqlens must be on {dev}, got {cu_seqlens.device}"
+                )
+            if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+                raise ValueError(
+                    f"cu_seqlens must be 1D with length >= 2, got shape {cu_seqlens.shape}"
+                )
+            if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+                raise ValueError("cu_seqlens must be contiguous int32")
+            derived_num_seqs = int(cu_seqlens.numel() - 1)
+            if num_seqs is not None and num_seqs != derived_num_seqs:
+                raise ValueError(
+                    f"num_seqs ({num_seqs}) must match cu_seqlens.numel() - 1 ({derived_num_seqs})"
+                )
+            if seq_idx is not None:
+                if not seq_idx.is_cuda or seq_idx.device != dev:
+                    raise ValueError(f"seq_idx must be on {dev}, got {seq_idx.device}")
+                if seq_idx.shape != (1, seq_len):
+                    raise ValueError(
+                        f"seq_idx must have shape {(1, seq_len)}, got {seq_idx.shape}"
+                    )
+                if seq_idx.dtype not in (torch.int32, torch.int64):
+                    raise ValueError(
+                        f"seq_idx must be int32 or int64, got {seq_idx.dtype}"
+                    )
+            resolved_num_seqs = derived_num_seqs
+        else:
+            assert seq_idx is not None
+            if not seq_idx.is_cuda or seq_idx.device != dev:
+                raise ValueError(f"seq_idx must be on {dev}, got {seq_idx.device}")
+            if seq_idx.shape != (1, seq_len):
+                raise ValueError(
+                    f"seq_idx must have shape {(1, seq_len)}, got {seq_idx.shape}"
+                )
+            if seq_idx.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"seq_idx must be int32 or int64, got {seq_idx.dtype}")
+            if not seq_idx.is_contiguous():
+                raise ValueError("seq_idx must be contiguous")
+
+            candidates = []
+            if num_seqs is not None:
+                if num_seqs <= 0:
+                    raise ValueError(f"num_seqs must be positive, got {num_seqs}")
+                candidates.append(int(num_seqs))
+            if initial_states is not None:
+                if initial_states.ndim != 4:
+                    raise ValueError(
+                        f"initial_states must be 4D, got shape {initial_states.shape}"
+                    )
+                candidates.append(int(initial_states.shape[0]))
+            if final_states is not None:
+                if final_states.ndim != 4:
+                    raise ValueError(
+                        f"final_states must be 4D, got shape {final_states.shape}"
+                    )
+                candidates.append(int(final_states.shape[0]))
+            if not candidates:
+                raise ValueError(
+                    "packed varlen mode with seq_idx requires num_seqs, "
+                    "initial_states, or final_states to determine sequence count"
+                )
+            if len(set(candidates)) != 1 or candidates[0] <= 0:
+                raise ValueError(
+                    f"inconsistent or non-positive packed sequence counts: {candidates}"
+                )
+            resolved_num_seqs = candidates[0]
+        state_batch = resolved_num_seqs
+
+    state_shape = (state_batch, nheads, dDim, nDim)
     if initial_states is not None:
         if (
             not initial_states.is_cuda
@@ -646,7 +730,9 @@ def sm90_ssd_combined_fwd(
             raise ValueError("initial_states must be contiguous")
 
     input_tensors = [
-        t for t in (x, dt, A, B, C, D, z, dt_bias, initial_states) if t is not None
+        t
+        for t in (x, dt, A, B, C, D, z, dt_bias, initial_states, cu_seqlens, seq_idx)
+        if t is not None
     ]
 
     if out is not None:
@@ -743,6 +829,17 @@ def sm90_ssd_combined_fwd(
         )
         dA_sc_end = None
 
+    if is_varlen:
+        seq_idx_buf: Optional[torch.Tensor] = torch.empty(
+            (seq_len,), dtype=torch.int32, device=dev
+        )
+        seq_bounds_buf: Optional[torch.Tensor] = torch.empty(
+            (resolved_num_seqs * 2,), dtype=torch.int32, device=dev
+        )
+    else:
+        seq_idx_buf = None
+        seq_bounds_buf = None
+
     d_has_dDim = D is not None and D.ndim == 2
 
     get_sm90_ssd_module().ssd_combined_fwd(
@@ -766,6 +863,11 @@ def sm90_ssd_combined_fwd(
         CB,
         out,
         final_states_buf,
+        cu_seqlens,
+        None if cu_seqlens is not None else seq_idx,
+        seq_idx_buf,
+        seq_bounds_buf,
+        resolved_num_seqs,
     )
 
     return out, final_states_buf
