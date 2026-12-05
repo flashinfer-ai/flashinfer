@@ -399,15 +399,22 @@ def test_cpu_preparation_checks_target_device_capture():
         counter.add_(1)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            counter.add_(1)
-            with torch.cuda.device(0):
-                _rejects(prepare, "capture on target device", errors=RuntimeError)
-                _rejects(
-                    lambda: plan.allocate_workspace(8),
-                    "workspace capture on target device",
-                    errors=RuntimeError,
-                )
+        capture_stream = torch.cuda.Stream(device=1)
+        # torch.cuda.graph caches one default capture stream across devices.
+        # Avoid initializing it on GPU 1 for subsequent GPU 0 tests.
+        with torch.cuda.stream(capture_stream):
+            graph.capture_begin()
+            try:
+                counter.add_(1)
+                with torch.cuda.device(0):
+                    _rejects(prepare, "capture on target device", errors=RuntimeError)
+                    _rejects(
+                        lambda: plan.allocate_workspace(8),
+                        "workspace capture on target device",
+                        errors=RuntimeError,
+                    )
+            finally:
+                graph.capture_end()
         graph.replay()
         torch.cuda.synchronize()
 
