@@ -1569,10 +1569,10 @@ __global__ void varlen_boundary_final_state_kernel(
   __shared__ float sw_seg[kChunkSize];
 
   const int nheads = gridDim.y;
-  const int s = blockIdx.z;
+  const int s = blockIdx.x;
   const int h = blockIdx.y;
   const int state_elems = dDim * nDim;
-  const int local_e = blockIdx.x * blockDim.x + threadIdx.x;
+  const int local_e = blockIdx.z * blockDim.x + threadIdx.x;
 
   const int seg_lo_seq = seq_bounds[s * 2 + 0];
   const int seg_hi_seq = seq_bounds[s * 2 + 1];
@@ -1640,7 +1640,7 @@ inline cudaError_t launch_varlen_boundary_final_state(
     int num_seqs, int nheads, int ngroups, int dDim, int nDim, StateDtype state_dtype,
     bool only_empty, void* final_state, cudaStream_t stream) {
   if (final_state == nullptr) return cudaSuccess;
-  dim3 grid((dDim * nDim + 255) / 256, nheads, num_seqs);
+  dim3 grid(num_seqs, nheads, (dDim * nDim + 255) / 256);
   dim3 block(256);
   varlen_boundary_final_state_kernel<<<grid, block, 0, stream>>>(
       x, B, dt_proc, dA_cs, S_in, init_state, seq_bounds, seq_len, nchunks, ngroups, dDim, nDim,
@@ -1825,10 +1825,21 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
     const int32_t* __restrict__ seq_idx = nullptr,  // [seq_len] (used iff kVarlen)
     const void* __restrict__ init_state = nullptr,  // [num_seqs, nheads, dDim, nDim] (kVarlen)
     int num_seqs = 0, StateDtype state_dtype = StateDtype::kFP32) {
-  // Place 1024B-aligned SWIZZLE_128B buffers first (8192 B, 8192 B, 16384 B -> 0 B padding,
-  // SMEM address bits[9:7] == 000 for base_offset == 0).
-  __shared__ __align__(1024) __nv_bfloat16 sS_hi[64 * 64];
-  __shared__ __align__(1024) __nv_bfloat16 sS_lo[64 * 64];
+  // Place 1024B-aligned SWIZZLE_128B buffers first (SMEM address bits[9:7] == 000 for
+  // base_offset == 0). For kVarlen=false (tight 128-reg launch bound), keep sS_hi and sS_lo as
+  // distinct arrays so nvcc preserves 0-spill register allocation (sInitY is never instantiated).
+  // For kVarlen=true, unify both halves with sInitY in a single 16 KiB union to avoid UB.
+  constexpr int kNV = kVarlen ? 1 : (64 * 64);
+  constexpr int kVL = kVarlen ? (64 * 64) : 1;
+  __shared__ __align__(1024) __nv_bfloat16 sS_hi_nv[kNV];
+  __shared__ __align__(1024) __nv_bfloat16 sS_lo_nv[kNV];
+  __shared__ __align__(1024) union {
+    struct {
+      __nv_bfloat16 hi[kVL];
+      __nv_bfloat16 lo[kVL];
+    } s;
+    float init_y[kVL];
+  } sS_u;
   __shared__ __align__(1024) __nv_bfloat16 sCx[kChunkSize * 64];
   __shared__ __align__(16) float sdt[kChunkSize];
   __shared__ __align__(16) float sdA[kChunkSize];
@@ -1906,10 +1917,17 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
       const __nv_bfloat162 lo0 = __floats2bfloat162_rn(loaded.x - hi0_f.x, loaded.y - hi0_f.y);
       const __nv_bfloat162 lo1 = __floats2bfloat162_rn(loaded.z - hi1_f.x, loaded.w - hi1_f.y);
 
-      reinterpret_cast<__nv_bfloat162*>(sS_hi + swiz)[0] = hi0;
-      reinterpret_cast<__nv_bfloat162*>(sS_hi + swiz)[1] = hi1;
-      reinterpret_cast<__nv_bfloat162*>(sS_lo + swiz)[0] = lo0;
-      reinterpret_cast<__nv_bfloat162*>(sS_lo + swiz)[1] = lo1;
+      if constexpr (kVarlen) {
+        reinterpret_cast<__nv_bfloat162*>(sS_u.s.hi + swiz)[0] = hi0;
+        reinterpret_cast<__nv_bfloat162*>(sS_u.s.hi + swiz)[1] = hi1;
+        reinterpret_cast<__nv_bfloat162*>(sS_u.s.lo + swiz)[0] = lo0;
+        reinterpret_cast<__nv_bfloat162*>(sS_u.s.lo + swiz)[1] = lo1;
+      } else {
+        reinterpret_cast<__nv_bfloat162*>(sS_hi_nv + swiz)[0] = hi0;
+        reinterpret_cast<__nv_bfloat162*>(sS_hi_nv + swiz)[1] = hi1;
+        reinterpret_cast<__nv_bfloat162*>(sS_lo_nv + swiz)[0] = lo0;
+        reinterpret_cast<__nv_bfloat162*>(sS_lo_nv + swiz)[1] = lo1;
+      }
     }
     cp_async_wait_group<0>();
     fence_proxy_async_shared_cta();
@@ -1926,10 +1944,10 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
           make_wgmma_desc(sCx + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
       const uint64_t desc_c1 =
           make_wgmma_desc(sCx + 64 * 64 + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
-      const uint64_t desc_s_hi =
-          make_wgmma_desc(sS_hi + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
-      const uint64_t desc_s_lo =
-          make_wgmma_desc(sS_lo + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_s_hi = make_wgmma_desc((kVarlen ? sS_u.s.hi : sS_hi_nv) + k0, /*lbo=*/16,
+                                                 /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_s_lo = make_wgmma_desc((kVarlen ? sS_u.s.lo : sS_lo_nv) + k0, /*lbo=*/16,
+                                                 /*sbo=*/1024, kWgmmaSwizzle128B);
 
       wgmma_m64n64k16_ss_bf16<0, 0>(acc[0], desc_c0, desc_s_hi);
       wgmma_m64n64k16_ss_bf16<0, 0>(acc[1], desc_c1, desc_s_hi);
@@ -1966,9 +1984,9 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
     }
     if constexpr (kVarlen) {
       if (has_boundary && init_state != nullptr) {
-        // Reuse sS_hi + sS_lo (16 KB = 64 * 64 FP32, free after Phase 1 WGMMA) to compute
+        // Reuse sS_u.init_y (16 KB = 64 * 64 FP32, free after Phase 1 WGMMA) to compute
         // mid-chunk initial_state contributions without keeping acc[0/1] live in an inner k-loop.
-        float* sInitY = reinterpret_cast<float*>(sS_hi);
+        float* sInitY = sS_u.init_y;
         const int r_base_m = m_blk * 64;
         for (int idx = tid; idx < 64 * 64; idx += 128) {
           const int r_loc = idx >> 6;
@@ -2637,20 +2655,23 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         const int r0_in = warp * 16 + (lane >> 2);
         const int r1_in = r0_in + 8;
         const float dA_end_val = sdA[kChunkSize - 1];
-        bool chunk_factored = (!has_boundary) && (dA_end_val >= -55.0f);
-
-        if (!has_boundary && !chunk_factored && dA_end_val >= -110.0f && dA_end_val <= sdA[0]) {
-          // One-shot in-place shifted pivot reuses s_exp_dA / s_inv_exp_dt (s_exp_dA was already
-          // consumed by Phase 1 decay scaling above; chunk_decay was saved before Phase 1).
-          const float piv = 0.5f * dA_end_val;
-          const float dA_t = fminf(sdA[tid], 0.0f);
-          const float e_row = exp2f((dA_t - piv) * kLog2E);
-          const float e_col = exp2f((piv - dA_t) * kLog2E) * sdt[tid];
-          __syncthreads();
-          s_exp_dA[tid] = e_row;
-          s_inv_exp_dt[tid] = e_col;
-          __syncthreads();
-          chunk_factored = true;
+        bool chunk_factored = false;
+        if (!has_boundary) {
+          if (dA_end_val >= -55.0f) {
+            chunk_factored = (__syncthreads_and(isfinite(s_inv_exp_dt[tid])) != 0);
+          } else if (dA_end_val >= -110.0f && dA_end_val <= sdA[0]) {
+            // One-shot in-place shifted pivot reuses s_exp_dA / s_inv_exp_dt (s_exp_dA was already
+            // consumed by Phase 1 decay scaling above; chunk_decay was saved before Phase 1).
+            const float piv = 0.5f * dA_end_val;
+            const float dA_t = fminf(sdA[tid], 0.0f);
+            const float e_col = exp2f((piv - dA_t) * kLog2E) * sdt[tid];
+            if (__syncthreads_and(isfinite(e_col)) != 0) {
+              s_exp_dA[tid] = exp2f((dA_t - piv) * kLog2E);
+              s_inv_exp_dt[tid] = e_col;
+              __syncthreads();
+              chunk_factored = true;
+            }
+          }
         }
 
         uint32_t hi0[4], lo0[4], hi1[4], lo1[4];

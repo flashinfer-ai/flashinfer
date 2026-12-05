@@ -1082,6 +1082,9 @@ def test_super_chunk_combined_fwd_and_cuda_graph(use_z, use_init):
         sm90_ssd_combined_fwd(
             **inputs, dt_softplus=True, out=out_buf, final_states=fs_buf
         )
+    # Overwrite output buffers with sentinels so assertions prove replay writes them.
+    out_buf.fill_(float("nan"))
+    fs_buf.fill_(float("nan"))
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_buf, got_out)
@@ -1947,23 +1950,32 @@ def test_support_rejects_cpu_and_deferred_features():
 
     # Deferred Cake-specific features reject before device checks
     deferred_cases = [
-        dict(checkpoint_token_indices=torch.zeros(1, dtype=torch.int32)),
-        dict(checkpoint_state_slots=torch.zeros(1, dtype=torch.int32)),
-        dict(
-            checkpoint_states=torch.zeros(1, 4, 64, 128, dtype=torch.bfloat16),
+        (
+            dict(checkpoint_token_indices=torch.zeros(1, dtype=torch.int32)),
+            "checkpoint",
         ),
-        dict(initial_state_slots=torch.zeros(1, dtype=torch.int32)),
-        dict(final_state_slots=torch.zeros(1, dtype=torch.int32)),
-        dict(initial_state_flags=torch.ones(1, dtype=torch.bool)),
-        dict(null_slot_id=0),
-        dict(chunk_indices=torch.zeros(1, dtype=torch.int32)),
-        dict(chunk_offsets=torch.zeros(1, dtype=torch.int32)),
-        dict(seq_chunk_cumsum=torch.zeros(2, dtype=torch.int32)),
-        dict(update_seq_chunk_cumsum=True),
+        (
+            dict(checkpoint_state_slots=torch.zeros(1, dtype=torch.int32)),
+            "checkpoint",
+        ),
+        (
+            dict(
+                checkpoint_states=torch.zeros(1, 4, 64, 128, dtype=torch.bfloat16),
+            ),
+            "checkpoint",
+        ),
+        (dict(initial_state_slots=torch.zeros(1, dtype=torch.int32)), "state-pool"),
+        (dict(final_state_slots=torch.zeros(1, dtype=torch.int32)), "state-pool"),
+        (dict(initial_state_flags=torch.ones(1, dtype=torch.bool)), "state-pool"),
+        (dict(null_slot_id=0), "state-pool"),
+        (dict(chunk_indices=torch.zeros(1, dtype=torch.int32)), "chunk_indices"),
+        (dict(chunk_offsets=torch.zeros(1, dtype=torch.int32)), "chunk_indices"),
+        (dict(seq_chunk_cumsum=torch.zeros(2, dtype=torch.int32)), "chunk_indices"),
+        (dict(update_seq_chunk_cumsum=True), "chunk_indices"),
     ]
-    for extra in deferred_cases:
+    for extra, expected_msg in deferred_cases:
         assert sm90_ssd_combined_requirement(**dummy, **extra, backend="auto") is False
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=expected_msg):
             sm90_ssd_combined_requirement(**dummy, **extra, backend="sm90_cuda")
 
 
@@ -2151,3 +2163,65 @@ def test_public_ssd_combined_fwd_warning_and_auto_gate_subprocess():
         check=True,
         timeout=300,
     )
+
+
+@_requires_sm90
+def test_negative_dt_limit_rejected_without_softplus():
+    """Negative dt_limit[0] is rejected when dt_softplus=False (causal decay contract)."""
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=128,
+        nheads=4,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=False,
+        seed=431,
+    )
+    assert (
+        sm90_ssd_combined_requirement(
+            **inputs, dt_softplus=False, dt_limit=(-1.0, 1.0), backend="auto"
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="dt_limit"):
+        sm90_ssd_combined_requirement(
+            **inputs, dt_softplus=False, dt_limit=(-1.0, 1.0), backend="sm90_cuda"
+        )
+    with pytest.raises(ValueError, match="dt_limit"):
+        sm90_ssd_combined_fwd(**inputs, dt_softplus=False, dt_limit=(-1.0, 1.0))
+
+    # With dt_softplus=True, softplus guarantees dt >= 0 even if dt_limit[0] < 0.
+    assert (
+        sm90_ssd_combined_requirement(
+            **inputs, dt_softplus=True, dt_limit=(-1.0, 10.0), backend="sm90_cuda"
+        )
+        is True
+    )
+
+
+@_requires_sm90
+def test_super_chunk_extreme_dt_factored_overflow_fallback():
+    """Super-chunk factored weight overflow (dt ~ 2^52 with dA >= -55) falls back cleanly."""
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=4240,
+        nheads=32,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        use_z=False,
+        use_initial_states=False,
+        seed=433,
+    )
+    # Set tiny A so dA = dt * A stays inside [-55, 0], while exp(-dA) * dt overflows fp32
+    # when dt ~ 2^52 (scale x down correspondingly so true output stays finite in bf16).
+    inputs["A"].fill_(-1e-16)
+    inputs["dt"].fill_(float(2**52))
+    inputs["x"].mul_(float(2**-52))
+    inputs["dt_bias"].zero_()
+
+    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=False)
+    assert torch.isfinite(got_out).all(), "out overflowed to NaN/Inf on extreme dt"
+    assert got_fs is not None and torch.isfinite(got_fs).all()

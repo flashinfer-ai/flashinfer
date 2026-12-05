@@ -100,6 +100,11 @@ def chunk_cumsum(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
+    if not dt_softplus and dt_min < 0.0:
+        raise ValueError(
+            f"dt_limit[0] must be >= 0 when dt_softplus=False (non-negative step sizes "
+            f"required for causal decay), got dt_limit=({dt_min}, {dt_max})"
+        )
 
     nchunks = (seq_len + chunk_size - 1) // chunk_size
 
@@ -282,6 +287,12 @@ def bmm_cb(
     C: torch.Tensor,  # shape [batch, seq_len, ngroups, nDim]
     chunk_size: int = 128,
 ) -> torch.Tensor:
+    """Compute per-chunk causal ``CB = C @ B^T`` of shape ``[batch, nchunks, ngroups, 128, 128]``.
+
+    Only the causal lower-triangular entries (``row >= col``) are defined; the
+    strictly upper-triangular 64x64 block (``row < 64, col >= 64``) is left
+    unwritten because ``chunk_scan`` never reads ``row < col``.
+    """
     if chunk_size != 128:
         raise ValueError(f"chunk_size must be 128, got {chunk_size}")
     if B.ndim != 4:
@@ -613,6 +624,11 @@ def sm90_ssd_combined_fwd(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
+    if not dt_softplus and dt_min < 0.0:
+        raise ValueError(
+            f"dt_limit[0] must be >= 0 when dt_softplus=False (non-negative step sizes "
+            f"required for causal decay), got dt_limit=({dt_min}, {dt_max})"
+        )
 
     if state_dtype is None:
         if initial_states is not None:

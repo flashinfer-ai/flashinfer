@@ -62,11 +62,15 @@ from flashinfer.experimental.sm90_ssd_combined import sm90_ssd_combined_fwd
   - `B`, `C`: `[batch, seq_len, ngroups, dstate]` (`bfloat16`, 16B aligned).
   - `dt`: `[batch, seq_len, nheads]` (`float32` or `bfloat16`).
   - `dt_bias`: optional `[nheads]` (`float32` or `bfloat16`, independent of `dt`).
-  - `A`: `[nheads]` (`float32`).
+  - `A`: `[nheads]` (`float32`, non-positive decay coefficients `A <= 0`).
+  - `dt_limit`: `(dt_min, dt_max)` with `dt_min <= dt_max`; when `dt_softplus=False`, `dt_min >= 0.0` is required so processed step sizes remain non-negative for causal decay.
   - `D`: optional `[nheads]` or `[nheads, headdim]` (`bfloat16`).
   - `initial_states`, `final_states`: optional `[batch, nheads, headdim, dstate]` (batched) or `[num_seqs, nheads, headdim, dstate]` (packed varlen), in `float32`, `bfloat16`, or `float16`.
 - **Shapes:** Any positive `seq_len` (including partial trailing chunks and `seq_len < 128`), `headdim % 8 == 0`, `dstate % 8 == 0`, `nheads % ngroups == 0`.
-- **Packed varlen (`batch == 1`):** `cu_seqlens` (contiguous `int32` `[num_seqs + 1]`, including empty `0`-length sequences) or `seq_idx` (contiguous `int32`/`int64` `[1, seq_len]`). Metadata is derived on-device with zero host sync (CUDA-Graph safe, including mutated `cu_seqlens` across graph replays).
+- **Packed varlen (`batch == 1`):**
+  - `cu_seqlens` (contiguous `int32` `[num_seqs + 1]`, non-decreasing from `0` to `seq_len`, including empty `0`-length sequences), or
+  - `seq_idx` (contiguous `int32`/`int64` `[1, seq_len]`, non-decreasing sequence IDs in `[0, num_seqs)`). When `cu_seqlens` is omitted, the sequence count `num_seqs` must be provided via `num_seqs`, `initial_states.shape[0]`, or `final_states.shape[0]`.
+  - Metadata is derived on-device with zero host sync (CUDA-Graph safe, including mutated `cu_seqlens` across graph replays).
 - **Numerics & execution:** Compiled with `use_fast_math=False`; bitwise deterministic across runs; all scratch buffers are stream-owned per call (safe under concurrent CUDA streams and CUDA Graph capture/replay).
 
 ### Deferred / Unsupported (fail closed)

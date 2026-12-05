@@ -88,8 +88,37 @@ def _load_triton_runner():
         )
 
         return _mamba_chunk_scan_combined_fwd
-    except Exception:
+    except Exception as exc:
+        print(
+            f"Warning: could not load Triton reference ({type(exc).__name__}: {exc}). "
+            "Skipping Triton comparison (pass --no-triton to silence this warning).",
+            file=sys.stderr,
+        )
         return None
+
+
+def _make_triton_varlen_chunk_meta(
+    lengths: Tuple[int, ...], chunk_size: int, dev: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build logical chunk_indices and chunk_offsets matching Triton's continuous-batching contract."""
+    indices = []
+    offsets = []
+    pos = 0
+    for length in lengths:
+        if length == 0:
+            continue
+        end = pos + length
+        cur = pos
+        while cur < end:
+            ch = cur // chunk_size
+            indices.append(ch)
+            offsets.append(cur % chunk_size)
+            cur = min(end, (ch + 1) * chunk_size)
+        pos = end
+    return (
+        torch.tensor(indices, dtype=torch.int32, device=dev),
+        torch.tensor(offsets, dtype=torch.int32, device=dev),
+    )
 
 
 def _make_inputs(
@@ -137,6 +166,9 @@ def _make_inputs(
         kwargs["_seq_idx_for_triton"] = torch.tensor(
             [seq_ids], dtype=torch.int32, device=dev
         )
+        c_idx, c_off = _make_triton_varlen_chunk_meta(lengths, 128, dev)
+        kwargs["_chunk_indices_for_triton"] = c_idx
+        kwargs["_chunk_offsets_for_triton"] = c_off
     return kwargs
 
 
@@ -233,6 +265,8 @@ def main() -> None:
     ) -> None:
         raw = _make_inputs(H, G, D, N, T, lengths=lengths, state_dtype=state_dtype)
         seq_idx_triton = raw.pop("_seq_idx_for_triton", None)
+        chunk_indices_triton = raw.pop("_chunk_indices_for_triton", None)
+        chunk_offsets_triton = raw.pop("_chunk_offsets_for_triton", None)
 
         sm90_cupti_us, sm90_graph_us = _bench_pair(
             lambda: sm90_fn(**raw),
@@ -259,6 +293,8 @@ def main() -> None:
             if seq_idx_triton is not None:
                 triton_kwargs["seq_idx"] = seq_idx_triton
                 triton_kwargs["cu_seqlens"] = raw["cu_seqlens"]
+                triton_kwargs["chunk_indices"] = chunk_indices_triton
+                triton_kwargs["chunk_offsets"] = chunk_offsets_triton
             try:
                 triton_ms = bench_gpu_time(
                     lambda: triton_fn(**triton_kwargs),
