@@ -18,10 +18,11 @@ read live when a cuDNN Frontend install is importable, else from the recorded co
   alone (they resolve inside the vendored tree).  No regular expression touches anything that is not an import statement; the
   ONE string-literal site that importlib resolves at runtime (``engines/manifest.py``'s ``("cudnn._gemm_validate", ...)``
   family references) is rewritten by locating ``ast.Constant`` nodes in that one named file.
-* Seven declared PATCHES (P0-P3, P5-P7, listed in VENDOR.md): P0-P2, exact text, make the copy importable without the nanobind
+* Eight declared PATCHES (P0-P3, P5-P8, listed in VENDOR.md): P0-P2, exact text, make the copy importable without the nanobind
   extension; P3, context-anchored regular expressions that name nothing themselves, rewords the comment / docstring lines that
   named internal hosts or internal file paths; P5-P6, exact text, prune what the vendored subset does not carry (the lazy
-  exports outside the closure, the sm120 arch family); P7 uses FlashInfer's Portalocker-backed descriptor adapter. Everything else is byte-identical
+  exports outside the closure, the sm120 arch family); P7 uses FlashInfer's Portalocker-backed descriptor adapter; P8 makes
+  `pygraph.tensor()` / `tensor_scalar()` honor the freeze. Everything else is byte-identical
   to the commit, SPDX headers included.
   P4 (the cache-write launcher's one-device check, carried ahead of its upstream landing) was RETIRED at the d8b0a7ed5
   re-vendor: the same hunk is in the pinned commit, so ``kernels/cache_write.py`` is byte-faithful again; a patch id is never
@@ -162,6 +163,26 @@ PATCHES = {
             "# [vendor.py P6] the vendored tree carries the sm100 arch family only: the sm120 registrations above are dropped (their\n"
             "# template files are not vendored, and their block-quant gate imports the sm120 compiler).\n"
             "TEMPLATES = tuple(t for t in TEMPLATES if t.family in arch_family.FAMILIES)\n",
+        ),
+    ],
+    # P8: tensor creation is part of the mutation surface `_freeze()` promises to watch: `tensor()`, `tensor_like()` and
+    #     `tensor_scalar()` mutated the graph (and `tensor(uid=...)` renumbered an existing tensor in place) after
+    #     validate()/planning/lowering, desynchronising the IR from the lowered plan.  Carried ahead of its upstream landing,
+    #     like P4 was; drop it at the re-vendor whose pinned commit guards both entry points.
+    "_pygraph.py": [
+        (
+            "P8",
+            '        it; it constrains the contents, not the layout, and is not validated."""\n        if not name:\n',
+            '        it; it constrains the contents, not the layout, and is not validated."""\n'
+            '        self._check_mutable("add a tensor")  # [vendor.py P8] tensor creation mutates the graph too\n'
+            "        if not name:\n",
+        ),
+        (
+            "P8",
+            '        """Create a pass-by-value scalar tensor (classic tensor_scalar parity)."""\n        if not name:\n',
+            '        """Create a pass-by-value scalar tensor (classic tensor_scalar parity)."""\n'
+            '        self._check_mutable("add a scalar tensor")  # [vendor.py P8] scalar creation mutates the graph too\n'
+            "        if not name:\n",
         ),
     ],
 }
@@ -397,7 +418,9 @@ class Rewriter:
             "cudnn": package,
             "cudnn._compiled_module": package + "._compiled_module",
         }
-        for m in closure_modules:
+        # sorted: the manifest records this map verbatim, so a set's (hash-seed
+        # dependent) iteration order would reshuffle it on every re-vendor
+        for m in sorted(closure_modules):
             self.map[m] = package + m[len("cudnn") :]
         self.dangling: dict[str, set[str]] = {}
         self.string_edits = 0
@@ -803,6 +826,9 @@ def gen_vendor_md(
         "family is refused by name, never a `ModuleNotFoundError` at the facade import), and `TEMPLATES` drops the sm120 registrations (their template files are not vendored, and their "
         "block-quant gate imported the sm120 compiler) |\n",
         "| P7 | `frost/compiled_cache.py` (2) | use FlashInfer's Portalocker-backed descriptor adapter; preserve stable lock paths, release on close and upstream best-effort error handling |\n",
+        "| P8 | `_pygraph.py` (2) | `tensor()` / `tensor_scalar()` call `_check_mutable()` first: creating a member mutates the graph, and `tensor(uid=...)` renumbers an "
+        "existing tensor, so the freeze has to cover them too (carried ahead of its upstream landing, like P4 was; drop it at the re-vendor whose pinned commit "
+        "guards both entry points) |\n",
         '| string sites | `engines/manifest.py`, `gated_attention_block/qsa_topk.py` | the `("cudnn._gemm_validate", "validate_graph")`-style module references importlib resolves at runtime are rewritten to the vendored path (the same rule renames that module\'s logger, `logging.getLogger("cudnn.engines.manifest")`, into the vendored namespace), and the decode top-k facade\'s `QSA_TOPK_DECODE_KERNEL_MODULE` constant (the kernel module it imports by name at check_support) |\n',
         "## Excluded (not in the closure; a lazily imported excluded path raises `ModuleNotFoundError` at the call site, never silently)\n",
         "".join(f"- `{k}`: {v}\n" for k, v in closure["excluded"].items()),
