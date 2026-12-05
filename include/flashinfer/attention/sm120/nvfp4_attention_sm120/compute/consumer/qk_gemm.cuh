@@ -109,8 +109,7 @@ struct QKGemmComputer {
           tSrS(i) = -INFINITY;
         }
       } else {
-        int col_limit =
-            std::min(seqlen_k - n_block * kBlockN, col_limit_causal(int(get<0>(tScS(i))), n_block));
+        int col_limit = std::min(valid_cols, col_limit_causal(int(get<0>(tScS(i))), n_block));
         if (col >= col_limit) {
           tSrS(i) = -INFINITY;
         }

@@ -767,8 +767,7 @@ struct CollectiveMainloopFwd {
           }
         } else {
           int const row = (thread_idx >> 5) * 16 + ((i & 8) != 0 ? 8 : 0) + (lane >> 2);
-          if (col >=
-              std::min(seqlen_k - n_block_local * kBlockN, col_limit_causal(row, n_block_local))) {
+          if (col >= std::min(valid_cols, col_limit_causal(row, n_block_local))) {
             scores(i) = -INFINITY;
           }
         }
