@@ -87,7 +87,6 @@ from .api import (
     _CUTILE_NVFP4_ARCHS,
     _CUTILE_W4A16_ARCHS,
     _PRIMS_TS_ARCHS,
-    # Typed activation values
     ActivationConfig,
     GELU,
     GeGLU,
@@ -1859,6 +1858,7 @@ class _CutlassRunnerBase(MoERunner):
     # product as compound candidates for the outer end-to-end autotuner. N=1
     # preserves the legacy independent-winner behavior.
     _num_top_tactics_per_stage: ClassVar[int] = 2
+    _sm8x: Any = None  # set by check_support; replaces _inner
 
     def _check_support(self) -> None:
         super()._check_support()
@@ -1902,6 +1902,18 @@ class _CutlassRunnerBase(MoERunner):
                 raise NotImplementedError(
                     "FP8 block scaling requires CUDA 12.8 or newer."
                 )
+        body = self._sm8x_body_class()
+        if body is not None and self._device_arch in body._supported_archs:
+            # Keep a built pipeline across repeated check_support calls.
+            if type(self._sm8x) is not body:
+                self._sm8x = body(self.config, self.device)
+            self._sm8x.check_support()
+
+    @staticmethod
+    def _sm8x_body_class() -> Any:
+        """The ``fp8_moe_sm8x`` pipeline that runs this pair where the CUTLASS
+        module has no kernel for it (its ``_supported_archs``), or None."""
+        return None
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -1928,8 +1940,9 @@ class _CutlassRunnerBase(MoERunner):
         # Retain geometrically sized buffers because captured CUDA graphs keep
         # their raw pointers. Deterministic capacities make a request shape
         # select the same pointer regardless of allocation history.
-        self._workspace_cache: dict[tuple[int, int], torch.Tensor] = {}
-        self._workspace: torch.Tensor | None = None
+        # The SM8x pipeline (``_sm8x``) shares its stage buffers through these.
+        self._workspace_cache: dict[tuple[int, int], Any] = {}
+        self._workspace: Any = None
         self._workspace_num_tokens = 0
         self._workspace_hidden_size: int | None = None
 
@@ -1938,6 +1951,15 @@ class _CutlassRunnerBase(MoERunner):
         from .core import get_cutlass_fused_moe_module
 
         with torch.cuda.device(self.device):
+            activation = self.config.activation
+            num_experts = self.config.routing.num_experts
+            self._activation_params = _cutlass_activation_params(
+                activation, num_experts, self.device
+            )
+            self._config_activation_params = dict(self._activation_params)
+            if self._sm8x is not None:
+                self._sm8x.build()
+                return
             module = get_cutlass_fused_moe_module(str(self._device_arch))
             self._inner = module.MoERunner(
                 x_dtype=self._x_dtype,
@@ -1961,12 +1983,6 @@ class _CutlassRunnerBase(MoERunner):
                 use_fused_finalize=self._use_fused_finalize,
                 use_wfp4afp8_humming=self._use_wfp4afp8_humming,
             )
-            activation = self.config.activation
-            num_experts = self.config.routing.num_experts
-            self._activation_params = _cutlass_activation_params(
-                activation, num_experts, self.device
-            )
-            self._config_activation_params = dict(self._activation_params)
 
     def _resolve_activation_params(
         self, view: dict[str, torch.Tensor]
@@ -2122,6 +2138,8 @@ class _CutlassRunnerBase(MoERunner):
     def get_valid_tactics(self, inputs: List[torch.Tensor], _profile: Any) -> List[Any]:
         self._require_built()
         self._validate_input_count(inputs)
+        if self._sm8x is not None:
+            return [(0, 0)]  # one kernel per GEMM stage
         # The two GEMMs have independent tactic spaces. Preserve the legacy
         # O(n1+n2) stage search, keep the best N tactics per stage, then let the
         # outer unified tuner profile only the N² compound pairs end-to-end.
@@ -2160,6 +2178,11 @@ class _CutlassRunnerBase(MoERunner):
         return pairs if pairs else [-1]
 
     def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
+        if self._sm8x is not None:
+            # The pipeline's stage buffers, cached per token bucket.
+            self._workspace = self._sm8x._ensure_workspace(num_tokens, hidden_size)
+            self._workspace_cache = self._sm8x._workspace_cache
+            return
         max_num_tokens = self.config.execution.tune_max_num_tokens
         if num_tokens > max_num_tokens:
             raise ValueError(
@@ -2405,6 +2428,11 @@ class _CutlassRunnerBase(MoERunner):
     ) -> torch.Tensor:
         self._require_built()
         self._validate_input_count(inputs)
+        if self._sm8x is not None:
+            # One pipeline, no tactics or preparation launch.
+            if not do_preparation:
+                self._sm8x.run(inputs, self._activation_params)
+            return inputs[0]
         if self._workspace is None:
             raise RuntimeError("pack_inputs must allocate the CUTLASS workspace first.")
         if tactic == -1:
@@ -2512,6 +2540,12 @@ class CutlassBf16Runner(_CutlassRunnerBase):
             )
         self._validate_weight_storage((w1, w2))
         return [w1, w2]
+
+    @staticmethod
+    def _sm8x_body_class() -> Any:
+        from .fp8_moe_sm8x import Sm8xCutlassBf16MoE
+
+        return Sm8xCutlassBf16MoE
 
 
 class CutlassW4A16Runner(_CutlassRunnerBase):
@@ -2711,6 +2745,12 @@ class CutlassNvfp4Runner(_CutlassRunnerBase):
             inputs[11],
         ]
 
+    @staticmethod
+    def _sm8x_body_class() -> Any:
+        from .fp8_moe_sm8x import Sm8xCutlassNvfp4MoE
+
+        return Sm8xCutlassNvfp4MoE
+
 
 class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
     """Unified adapter for CUTLASS per-tensor FP8 fused MoE.
@@ -2772,6 +2812,12 @@ class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
 
     def _quant_scales(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
         return list(inputs[6:10])
+
+    @staticmethod
+    def _sm8x_body_class() -> Any:
+        from .fp8_moe_sm8x import Sm8xCutlassFp8PerTensorMoE
+
+        return Sm8xCutlassFp8PerTensorMoE
 
 
 class CutlassFp8BlockRunner(_CutlassRunnerBase):
@@ -3201,6 +3247,12 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
             inputs[9],
         ]
 
+    @staticmethod
+    def _sm8x_body_class() -> Any:
+        from .fp8_moe_sm8x import Sm8xCutlassMxfp8Mxfp4MoE
+
+        return Sm8xCutlassMxfp8Mxfp4MoE
+
 
 class CutlassMxfp8Runner(_CutlassRunnerBase):
     """Unified adapter for CUTLASS MXFP8 x MXFP8 fused MoE.
@@ -3287,6 +3339,12 @@ class CutlassMxfp8Runner(_CutlassRunnerBase):
 
     def _quant_scales(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
         return [inputs[6], inputs[8], inputs[7], inputs[9]]
+
+    @staticmethod
+    def _sm8x_body_class() -> Any:
+        from .fp8_moe_sm8x import Sm8xCutlassMxfp8MoE
+
+        return Sm8xCutlassMxfp8MoE
 
 
 class CutlassW4A8Runner(_CutlassRunnerBase):
@@ -6014,6 +6072,7 @@ class _TrtllmRunnerBase(MoERunner):
 
     _module: Any
     _inner: Any
+    _sm8x: Any = None  # set by check_support; replaces the trtllm-gen kernels
     _pair: tuple[QuantFormat, QuantFormat]
     _num_weight_rows: int
     _intermediate_size: int
@@ -6043,7 +6102,29 @@ class _TrtllmRunnerBase(MoERunner):
                 "by the CUTLASS MXFP8 runners only."
             )
 
+    def _attach_sm8x(self, arch: int) -> None:
+        """Attach the SM8x pipeline where ``arch`` runs it; a runner calls this once
+        its configuration and arch checks have passed. A repeated check keeps the
+        attached (and possibly built) pipeline."""
+        body = self._sm8x_body_class()
+        if body is not None and arch in body._supported_archs:
+            if type(self._sm8x) is not body:
+                self._sm8x = body(self.config, self.device)
+            self._sm8x.check_support()
+
+    def _sm8x_body_class(self) -> Any:
+        """The ``fp8_moe_sm8x`` pipeline that runs this runner where the trtllm-gen
+        kernels do not exist (its ``_supported_archs``), or None."""
+        return None
+
     def _build(self) -> None:
+        if self._sm8x is not None:
+            from .backends.trtllm.sm100_runner import MoERunner as _TuningRunner
+
+            # pack_inputs' tuning config only; the SM8x pipeline runs the forward.
+            self._module = _CakeStepFunTuningModule(_TuningRunner)
+            self._sm8x.build()
+            return
         from .core import get_trtllm_moe_sm100_module
 
         self._module = get_trtllm_moe_sm100_module()
@@ -6061,6 +6142,11 @@ class _TrtllmRunnerBase(MoERunner):
             raise RuntimeError(
                 "TRTLLM forward requires the launch state returned by pack_inputs."
             )
+        if self._sm8x is not None:
+            # One pipeline, no tactics or preparation launch.
+            if do_preparation:
+                return inputs[0]
+            return self._sm8x.run(inputs, launch_state.static_kwargs)
         result = self._inner.forward(
             inputs,
             tactic=tactic,
@@ -6712,6 +6798,15 @@ class TrtllmFp8BlockRunner(_TrtllmRunnerBase):
                 f"{type(self).__name__} is enabled only on validated "
                 f"SM100/SM103 targets, got sm{arch}."
             )
+        self._attach_sm8x(arch)
+
+    def _sm8x_body_class(self) -> Any:
+        from .api import QuantFormat
+        from .fp8_moe_sm8x import Sm8xTrtllmDeepSeekFp8MoE, Sm8xTrtllmMxfp8MoE
+
+        if self.config.quant.pair == (QuantFormat.MXFP8, QuantFormat.MXFP8):
+            return Sm8xTrtllmMxfp8MoE
+        return Sm8xTrtllmDeepSeekFp8MoE
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -6783,6 +6878,8 @@ class TrtllmFp8BlockRunner(_TrtllmRunnerBase):
         self, inputs: List[torch.Tensor], profile: Any
     ) -> List[Any]:
         self._require_built()
+        if self._sm8x is not None:
+            return [(0, 0)]  # one pipeline; its forward ignores the tactic
         return self._inner.get_valid_tactics(inputs, profile)
 
     def forward(
@@ -7014,6 +7111,8 @@ class TrtllmFp8BlockRunner(_TrtllmRunnerBase):
             routing_replay_out=None,
         )
 
+        if self._sm8x is not None:
+            self._sm8x._ensure_workspace(num_tokens, hidden_size)
         self._ensure_inner(hidden_size)
         tuning_config = self._inner._make_tuning_config(
             moe_inputs,
@@ -7089,6 +7188,12 @@ class TrtllmFp8PerTensorRunner(_TrtllmRunnerBase):
                 f"{type(self).__name__} is enabled only on validated "
                 f"SM100/SM103 targets, got sm{arch}."
             )
+        self._attach_sm8x(arch)
+
+    def _sm8x_body_class(self) -> Any:
+        from .fp8_moe_sm8x import Sm8xTrtllmFp8PerTensorMoE
+
+        return Sm8xTrtllmFp8PerTensorMoE
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -7146,6 +7251,8 @@ class TrtllmFp8PerTensorRunner(_TrtllmRunnerBase):
         self, inputs: List[torch.Tensor], profile: Any
     ) -> List[Any]:
         self._require_built()
+        if self._sm8x is not None:
+            return [(0, 0)]  # one pipeline; its forward ignores the tactic
         return self._inner.get_valid_tactics(inputs, profile)
 
     def forward(
@@ -7331,6 +7438,8 @@ class TrtllmFp8PerTensorRunner(_TrtllmRunnerBase):
             routing_replay_out=None,
         )
 
+        if self._sm8x is not None:
+            self._sm8x._ensure_workspace(num_tokens, hidden_size)
         self._ensure_inner(hidden_size)
         tuning_config = self._inner._make_tuning_config(
             moe_inputs,
@@ -11243,6 +11352,19 @@ _MOE_SORT_MAX_TOP_K = 32
 _FALLBACK_STAGE_TACTIC: tuple[int, int] = (-1, -1)
 
 
+def _check_moe_sort_limits(name: str, config: MoEConfig) -> None:
+    routing = config.routing
+    if (
+        routing.num_experts > _MOE_SORT_MAX_EXPERTS
+        or routing.top_k > _MOE_SORT_MAX_TOP_K
+    ):
+        raise NotImplementedError(
+            f"{name} routes with moe_sort, which supports up to "
+            f"{_MOE_SORT_MAX_EXPERTS} experts and top_k {_MOE_SORT_MAX_TOP_K}, "
+            f"got num_experts={routing.num_experts}, top_k={routing.top_k}."
+        )
+
+
 @dataclass
 class _GroupedGemmLayout:
     """Expert-sorted row layout of one call; rows beyond ``m_indptr[-1]`` are padding."""
@@ -11300,7 +11422,7 @@ class _GroupedGemmWorkspace:
 
     num_rows: int
     permuted_hidden_states: torch.Tensor  # [rows, H / k_pack], activation dtype
-    gemm1_out: torch.Tensor  # [rows, 2I | I] bf16
+    gemm1_out: torch.Tensor  # [rows, 2I | I], the runner's _gemm1_out_dtype
     # [rows, I] bf16 activation output; only live rows are written, so padding
     # rows keep finite values from earlier calls. The FP8 runner rescales it in
     # place to requantize it.
@@ -11347,6 +11469,8 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
     # GEMM2's operand dtype: the bf16 activation output, or its E4M3
     # requantization for FP8.
     _intermediate_dtype: ClassVar[torch.dtype] = torch.bfloat16
+    # GEMM1's stored output, the activation's input.
+    _gemm1_out_dtype: ClassVar[torch.dtype] = torch.bfloat16
     _k_pack: ClassVar[int] = 1  # elements per stored byte along K (2 for packed FP4)
 
     def __init__(self, config: MoEConfig, device: torch.device) -> None:
@@ -11392,16 +11516,7 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 f"{type(self).__name__} requires intermediate_size divisible by 8 "
                 f"(the moe_activation kernel), got {intermediate_size}."
             )
-        routing = self.config.routing
-        if (
-            routing.num_experts > _MOE_SORT_MAX_EXPERTS
-            or routing.top_k > _MOE_SORT_MAX_TOP_K
-        ):
-            raise NotImplementedError(
-                f"{type(self).__name__} routes with moe_sort, which supports up to "
-                f"{_MOE_SORT_MAX_EXPERTS} experts and top_k {_MOE_SORT_MAX_TOP_K}, "
-                f"got num_experts={routing.num_experts}, top_k={routing.top_k}."
-            )
+        _check_moe_sort_limits(type(self).__name__, self.config)
         from ..grouped_mm.cudnn import _CUDNN_MOE_MIN_VERSION, _check_cudnn_version
 
         _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, f"{self.backend_key} MoE")
@@ -11503,7 +11618,7 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 dtype=self._x_dtype,
                 device=self.device,
             ),
-            gemm1_out=empty(rows, self._gemm1_rows),
+            gemm1_out=empty(rows, self._gemm1_rows, dtype=self._gemm1_out_dtype),
             intermediate=torch.zeros(
                 rows,
                 self.config.experts.intermediate_size,
@@ -11804,6 +11919,29 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
         """GEMM1 into ``workspace.gemm1_out``; returns the dequantized ``[rows, 2I | I]`` BF16 rows."""
         raise NotImplementedError(f"{type(self).__name__} must implement _gemm1.")
 
+    def _activate(
+        self,
+        gemm1_out: torch.Tensor,
+        layout: _GroupedGemmLayout,
+        workspace: _GroupedGemmWorkspace,
+        inputs: List[torch.Tensor],
+    ) -> torch.Tensor:
+        """Activation of the live rows into ``workspace.intermediate``; gated
+        activations read GEMM1's [up | gate] halves from the canonical fc1 row order."""
+        from .cute_dsl.moe_utils import moe_activation
+
+        sort = workspace.sort
+        moe_activation(
+            gemm1_out,
+            workspace.intermediate,
+            sort["out_tile_idx_to_mn_limit"],
+            sort["out_num_non_exiting_tiles"],
+            self._moe_activation_type,
+            workspace.num_rows,
+            self._segment_alignment,
+        )
+        return workspace.intermediate
+
     def _gemm2(
         self,
         inputs: List[torch.Tensor],
@@ -11833,26 +11971,11 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 "cuDNN grouped-GEMM tactic must be -1 or a (gemm1, gemm2) pair, "
                 f"got {tactic!r}."
             )
-        from .cute_dsl.moe_utils import moe_activation
-
         _, topk_ids, topk_weights = inputs[:3]
         layout, workspace = self._permute(inputs)
         gemm1_out = self._gemm1(inputs, layout, workspace, gemm1_tactic)
-        sort = workspace.sort
-        # Activation of the live rows; gated activations read GEMM1's [up | gate]
-        # halves from the canonical fc1 row order.
-        moe_activation(
-            gemm1_out,
-            workspace.intermediate,
-            sort["out_tile_idx_to_mn_limit"],
-            sort["out_num_non_exiting_tiles"],
-            self._moe_activation_type,
-            workspace.num_rows,
-            self._segment_alignment,
-        )
-        gemm2_out = self._gemm2(
-            inputs, layout, workspace, workspace.intermediate, gemm2_tactic
-        )
+        intermediate = self._activate(gemm1_out, layout, workspace, inputs)
+        gemm2_out = self._gemm2(inputs, layout, workspace, intermediate, gemm2_tactic)
         fc2_dequant = (
             None if self._fc2_dequant_input is None else inputs[self._fc2_dequant_input]
         )
@@ -11981,7 +12104,7 @@ class CudnnGroupedGemmBf16Runner(_CudnnGroupedGemmRunnerBase):
     supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
     _x_dtype = torch.bfloat16
     _weight_dtype = torch.bfloat16
-    _supported_archs = _CUDNN_GROUPED_GEMM_BF16_ARCHS
+    _supported_archs: ClassVar[tuple[int, ...]] = _CUDNN_GROUPED_GEMM_BF16_ARCHS
     _required_weight_keys = ("fc1_expert_weights", "fc2_expert_weights")
     _expected_num_inputs = 5
 
