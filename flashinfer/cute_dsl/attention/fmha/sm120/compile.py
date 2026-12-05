@@ -42,6 +42,23 @@ def _validate_balanced_scheduler(is_causal: bool, balanced_scheduler: bool) -> N
         raise ValueError("balanced_scheduler=True requires is_causal=True")
 
 
+def _fake_output_scale(with_per_head_v_scale: bool, num_kv_heads: int):
+    if with_per_head_v_scale:
+        return make_fake_compact_tensor(
+            cutlass.Float32, (num_kv_heads,), assumed_align=4
+        )
+    return cutlass.Float32(1.0)
+
+
+def _check_per_head_v_scale_capture(with_per_head_v_scale: bool) -> None:
+    if with_per_head_v_scale and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "backend='cute-dsl-prims' per-head v_scale specialization was not "
+            "compiled before CUDA Graph capture; warm up the same run configuration "
+            "before capture"
+        )
+
+
 def _compile_sm120_fmha_fp8_ragged_kernel(
     in_dtype: torch.dtype,
     out_dtype: torch.dtype,
@@ -55,6 +72,7 @@ def _compile_sm120_fmha_fp8_ragged_kernel(
     with_lse: bool = False,
     balanced_scheduler: bool = False,
     enable_skip_softmax: bool = False,
+    with_per_head_v_scale: bool = False,
 ):
     """Compile one sequence-length-independent packed ragged kernel."""
 
@@ -131,7 +149,7 @@ def _compile_sm120_fmha_fp8_ragged_kernel(
         fake_o,
         fake_lse,
         cutlass.Float32(1.0),  # softmax_scale_log2 placeholder
-        cutlass.Float32(1.0),  # output_scale placeholder
+        _fake_output_scale(with_per_head_v_scale, num_kv_heads),
         fake_skip_softmax_threshold,
         stream_fake,
         None,  # seqlens_kv
@@ -160,6 +178,7 @@ def _compile_sm120_fmha_fp8_paged_kernel(
     enable_skip_softmax: bool = False,
     with_kv_tile_ranges: bool = False,
     gqa_pack_size: int = 1,
+    with_per_head_v_scale: bool = False,
 ):
     """Compile one sequence-length-independent packed-Q paged kernel."""
     _validate_balanced_scheduler(is_causal, balanced_scheduler)
@@ -274,7 +293,7 @@ def _compile_sm120_fmha_fp8_paged_kernel(
         fake_o,
         fake_lse,
         cutlass.Float32(1.0),  # softmax_scale_log2 placeholder
-        cutlass.Float32(1.0),  # output_scale placeholder
+        _fake_output_scale(with_per_head_v_scale, num_kv_heads),
         fake_skip_softmax_threshold,
         stream_fake,
         fake_seqlens_kv,
@@ -314,8 +333,10 @@ def compile_sm120_fmha_fp8_ragged_kernel(
     with_lse: bool = False,
     balanced_scheduler: bool = False,
     enable_skip_softmax: bool = False,
+    with_per_head_v_scale: bool = False,
 ):
     _validate_balanced_scheduler(is_causal, balanced_scheduler)
+    _check_per_head_v_scale_capture(with_per_head_v_scale)
 
     from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
@@ -328,6 +349,7 @@ def compile_sm120_fmha_fp8_ragged_kernel(
         f"_causal{int(is_causal)}_kt{kv_tile}_qt{q_tile}"
         f"_lse{int(with_lse)}_balanced{int(balanced_scheduler)}"
         f"_skip{int(enable_skip_softmax)}"
+        + ("_vscale_head" if with_per_head_v_scale else "")
     )
     return build_and_load_cute_dsl_kernel(
         "sm120_prims_fmha_fp8",
@@ -345,6 +367,7 @@ def compile_sm120_fmha_fp8_ragged_kernel(
             with_lse,
             balanced_scheduler,
             enable_skip_softmax,
+            with_per_head_v_scale,
         ),
         extra_key_files=_cache_key_files(),
     )
@@ -367,8 +390,10 @@ def compile_sm120_fmha_fp8_paged_kernel(
     enable_skip_softmax: bool = False,
     with_kv_tile_ranges: bool = False,
     gqa_pack_size: int = 1,
+    with_per_head_v_scale: bool = False,
 ):
     _validate_balanced_scheduler(is_causal, balanced_scheduler)
+    _check_per_head_v_scale_capture(with_per_head_v_scale)
 
     from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
@@ -384,6 +409,7 @@ def compile_sm120_fmha_fp8_paged_kernel(
         f"_skip{int(enable_skip_softmax)}"
         + ("_kvsplit" if with_kv_tile_ranges else "")
         + (f"_gqa{gqa_pack_size}" if gqa_pack_size > 1 else "")
+        + ("_vscale_head" if with_per_head_v_scale else "")
     )
     return build_and_load_cute_dsl_kernel(
         "sm120_prims_fmha_fp8",
@@ -404,6 +430,7 @@ def compile_sm120_fmha_fp8_paged_kernel(
             enable_skip_softmax,
             with_kv_tile_ranges,
             gqa_pack_size,
+            with_per_head_v_scale,
         ),
         extra_key_files=_cache_key_files(),
     )

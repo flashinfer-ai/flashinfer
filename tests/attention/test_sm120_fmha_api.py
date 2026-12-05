@@ -8,9 +8,25 @@ import torch
 
 from flashinfer.attention.cute_dsl.sm120_fmha import (
     _prepare_skip_softmax_threshold,
+    _prepare_v_scale,
     sm120_fmha_fp8_paged_prefill,
     sm120_fmha_fp8_ragged_prefill,
 )
+
+
+def test_per_head_v_scale_rejects_cpu_tensor():
+    with pytest.raises(ValueError, match="contiguous CUDA float32 tensor"):
+        _prepare_v_scale(torch.ones(2), torch.device("cuda", 0), 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_per_head_v_scale_tensor_metadata():
+    scales = torch.ones(4, dtype=torch.float32, device="cuda")
+    assert _prepare_v_scale(scales, scales.device, 4) is scales
+    noncontiguous = torch.ones(8, device=scales.device)[::2]
+    for invalid in (scales.half(), scales[:2], scales.view(2, 2), noncontiguous):
+        with pytest.raises(ValueError, match=r"shape \(4,\)"):
+            _prepare_v_scale(invalid, scales.device, 4)
 
 
 def test_skip_softmax_threshold_float_expansion_and_validation():
