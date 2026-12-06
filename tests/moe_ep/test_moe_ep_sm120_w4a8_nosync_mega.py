@@ -696,11 +696,15 @@ def test_sm120_nosync_auto_transport():
     )
 
 
-@pytest.mark.parametrize("activation", ["mxfp8", "mxfp4"])
-def test_sm120_nosync_chunked_rows(activation):
-    """transport="auto" at DeepSeek-V4.1-Flash's shape: from ~86 tokens per rank (MXFP8 rows) a GIN
-    source's rows come in chunks of local experts, each FC1 item gated on its chunk; below, one
-    put with the slot table."""
+@pytest.mark.parametrize(
+    "transport,activation",
+    [("auto", "mxfp8"), ("nic", "mxfp8"), ("nic", "mxfp4")],
+)
+def test_sm120_nosync_chunked_rows(transport, activation):
+    """Chunked GIN rows at DeepSeek-V4.1-Flash's shape: from ~86 tokens per rank (MXFP8 rows) a
+    GIN source's rows come in chunks of local experts, each FC1 item gated on its chunk; below, one
+    put with the slot table. Includes transport="nic" so GIN chunked puts run even on hosts where
+    "auto" maps every pair over P2P."""
     if not _NIC:
         pytest.skip("set FLASHINFER_TEST_MEGAMOE_SM120_NIC=1 on a GIN-capable host")
     if not _sm120_gpus(8):
@@ -713,7 +717,7 @@ def test_sm120_nosync_chunked_rows(activation):
             experts=384,
             topk=6,
             tokens=[1, 64, 96, 160, 224],
-            transport="auto",
+            transport=transport,
             uneven=True,
             activation=activation,
         )
@@ -1238,6 +1242,29 @@ def _geometry_worker(rank, ep):
         )
     )
     assert "intermediate_size" in reason, reason
+    _, reason = _off_reason(
+        lambda: MoEEpNosyncLayer(
+            base,
+            bootstrap,
+            FleetParams(
+                num_experts=experts, max_tokens_per_rank=128, token_hidden_size=h
+            ),
+            PrequantizedMoEWeights(
+                w13=raw1[0].view(torch.float4_e2m1fn_x2),
+                w2=raw2[0].view(torch.float4_e2m1fn_x2),
+                w13_scale=raw1[1].view(torch.float8_e8m0fnu),
+                w2_scale=raw2[1].view(torch.float8_e8m0fnu),
+            ),
+            MegaConfig(
+                megakernel=Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+                    intermediate_size=ih, top_k=2
+                ),
+                quantize_input=False,
+            ),
+            NosyncOptions(activation="mxfp4"),
+        )
+    )
+    assert "quantize_input" in reason, reason
     if rank == 0:
         print("PASS sm120 nosync off for an unsupported geometry", flush=True)
     dist.destroy_process_group()

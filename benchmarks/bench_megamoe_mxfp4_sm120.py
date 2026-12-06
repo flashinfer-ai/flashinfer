@@ -417,6 +417,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.cold_l2 and args.repeats != 1:
         parser.error("cold L2 timing requires --repeats 1")
+    if args.backend in ("cake", "cutedsl") and args.nosync_activation != "mxfp8":
+        parser.error(
+            f"--nosync-activation {args.nosync_activation!r} is not used with --backend {args.backend}"
+        )
+    if args.backend == "nosync" and args.nosync_activation == "nvfp4":
+        parser.error(
+            "--nosync-activation 'nvfp4' requires --backend nosync-only (the fallback weights are MXFP4)"
+        )
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29651")
     torch.multiprocessing.spawn(

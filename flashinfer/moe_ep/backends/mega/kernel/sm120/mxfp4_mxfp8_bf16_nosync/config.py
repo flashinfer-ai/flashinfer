@@ -78,8 +78,9 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
     ``tokens_per_item`` is the number of tokens one work item multiplies per weight load (8,
     16, 24, 32 or 64). ``None`` picks by the routed rows per local expert
     (``tokens * top_k / local_experts``): 32 from 16, else 16; beyond 8 ranks with hidden
-    below 5120, 32 only above 32. It is an empirical default from cold-L2 sweeps on RTX 6000D, not
-    the optimum: set it explicitly after sweeping a deployment's shapes.
+    below 5120, 32 only above 32 (up to 16 ranks) or from 48 (W4A8) / 80 (W4A4) beyond 16
+    ranks. It is an empirical default from cold-L2 sweeps on RTX 6000D, not the optimum: set it
+    explicitly after sweeping a deployment's shapes.
     """
 
     intermediate_size: int

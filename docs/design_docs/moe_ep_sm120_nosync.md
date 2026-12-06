@@ -299,14 +299,22 @@ From `n * world_size` rows' worth of routes to a rank (`n` the routes, 512 MXFP8
 rows of hidden 5120 in bytes: about 86 tokens per rank for DeepSeek-V4.1-Flash at
 top-6, balanced; FP4 rows about twice that) the rows go instead as every routed
 copy, in the rank's (local expert, slot) order, straight into its expert pool, in
-four puts of a quarter of its local experts each with its own signal; each FC1
-item then waits, at its claim, only for its expert's quarter from every GIN
-source, so the GEMMs start while the rows still stream in (with the activation
-ring, RTX 6000D, CX8 hosts, DeepSeek-V4.1-Flash at 224 tokens per rank: EP8 1006
--> 978 µs, EP16 766 -> 696 µs). Partials come back one put per run of finished rows of an FC2 tile. A CTA posts its puts to one peer on one context
-and spreads peers over the contexts' queue pairs, so puts to several peers go
-out in parallel. The receiver counts GIN signals per source instead of polling
-a flag.
+four puts of a quarter of its local experts each with its own signal. In gated
+launches (`kGate`, chosen for 16 / 32 / 64-token items when this rank's own
+routes reach the chunk threshold), each FC1 item waits at its claim until the
+ready prefix from every chunked GIN source covers quarters `0` through its
+expert's quarter (so a later quarter does not proceed while an earlier quarter
+is still pending), allowing early FC1 items to start while later quarters still
+stream in; ungated launches wait for all four quarters from every chunked GIN
+source before entering the work queue (with the activation ring, RTX 6000D, CX8
+hosts, DeepSeek-V4.1-Flash at 224 tokens per rank: EP8 1006 -> 950 µs, EP16 766
+-> 674 µs). Partials come back one put per run of finished rows of an FC2 tile.
+A CTA posts its puts to one peer on one context and spreads peers over the
+contexts' queue pairs, so puts to several peers go out in parallel; buffers of
+at most 256 tokens per rank post on and poll only the session's first two GIN
+contexts (halving per-poll signal loads), and chunked dispatch puts use one
+deterministic context per `(source, dest)` pair. The receiver counts GIN signals
+per source instead of polling a flag.
 
 **Which pairs `"auto"` sends over the NIC depends on the host.** Three 8-GPU
 hosts measured during development:

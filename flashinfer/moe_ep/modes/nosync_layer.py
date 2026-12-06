@@ -197,6 +197,12 @@ class MoEEpNosyncLayer(nn.Module):
         if _configured(backend, "shared_expert") is not None:
             # the nosync kernel computes the routed experts only
             return "the configured backend adds a shared expert, which the nosync kernel does not"
+        quantize_input = _configured_quantize_input(self.base, backend)
+        if not quantize_input and options.activation != "mxfp8":
+            return (
+                "the configured backend takes pre-quantized inputs (quantize_input=False), "
+                f"which requires activation='mxfp8', not {options.activation!r}"
+            )
         top_k = (
             options.top_k
             if options.top_k is not None
@@ -265,7 +271,7 @@ class MoEEpNosyncLayer(nn.Module):
         self._limit = token_limit
         mega = MegaConfig(
             megakernel=config,
-            quantize_input=_configured_quantize_input(self.base, backend),
+            quantize_input=quantize_input,
             preprocess_weights=False,
             transformed_weights=nosync_weights,
         )

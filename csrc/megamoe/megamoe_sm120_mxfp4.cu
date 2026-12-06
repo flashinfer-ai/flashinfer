@@ -40,14 +40,16 @@ enum Sm120Offset : int {
 };
 
 // Default work-item width from the routed rows each local expert averages, e = T * TOPK / EL:
-// 32 from e 16, else 16; beyond 8 ranks, for experts of H < 5120, 32 only above e 32 (their second
-// pass of the weights costs less than the wider item's longer FC2 tail over the NIC). The same for
-// W4A8 and W4A4. An empirical default, not the optimum: forced 16 / 32 / 64 sweeps on RTX 6000D
-// (CX8 hosts, EP8 on one, EP16 across two), cold L2, balanced routing, DeepSeek-V4-Flash,
-// DeepSeek-V4.1-Flash and GLM-5.3-Flash, 1-224 tokens per rank, every activation format. 8 was
-// never faster than 16, nor 64 than 32 by more than 2%. Re-sweep (tokens_per_item) for the model,
-// EP size, network and routing you deploy.
+// 32 from e 16, else 16; beyond 8 ranks, for experts of H < 5120, 32 only above e 32 (up to 16
+// ranks) or from e 48 (W4A8) / 80 (W4A4) beyond 16 ranks (their second pass of the weights costs
+// less than the wider item's longer FC2 tail over the NIC). An empirical default, not the
+// optimum: forced 8 / 16 / 32 / 64 sweeps on RTX 6000D (CX8 hosts, EP8 / EP16 / EP32), cold L2,
+// balanced routing, DeepSeek-V4-Flash, DeepSeek-V4.1-Flash and GLM-5.3-Flash, 1-224 tokens per
+// rank, every activation format. With row-major weights 8 was never faster than 16, and 64
+// (1 CTA/SM) was slower than 32 (2 CTAs/SM) up to 224 tokens per rank. Re-sweep
+// (tokens_per_item) for the model, EP size, network and routing you deploy.
 __host__ __device__ constexpr bool wide_items(int T, int TOPK, int EL, int W, int H) {
+  if (W > 16 && H < 5120) return T * TOPK >= (s::kA4 ? 80 : 48) * EL;
   return W > 8 && H < 5120 ? T * TOPK > 32 * EL : T * TOPK >= 16 * EL;
 }
 
@@ -165,6 +167,9 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
     a.gin.mask = static_cast<uint32_t>(gin[2]);
     a.gin.nctx = static_cast<int>(gin[3]);
     TVM_FFI_ICHECK(a.gin.nctx >= 1);
+    // A buffer of at most 256 tokens per rank posts on and polls only the first 2 contexts
+    // (halving per-poll signal loads); every rank has the same capacity, so both ends agree.
+    if (capacity <= 256 && a.gin.nctx > 2) a.gin.nctx = 2;
     TVM_FFI_ICHECK(!((a.gin.mask >> rank_idx) & 1u)) << "a rank cannot reach itself over GIN";
     a.gin.off_route = offsets[kOffRoute];
     a.gin.off_inbox = offsets[kOffInbox];
@@ -207,7 +212,7 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
   // Work-item width (tokens_per_item: 8, 16, 24, 32 or 64; 0 = the default above). Items
   // wider than 8 stage their activations once per CTA and skip their empty groups of 8, so a wider
   // item cuts the weight passes of experts with many rows.
-  const int width = tokens_per_item                                   ? static_cast<int>(tokens_per_item)
+  const int width = tokens_per_item ? static_cast<int>(tokens_per_item)
                     : wide_items(a.T, a.TOPK, a.EL, world, hidden) ? 32
                                                                    : 16;
   // GIN row chunks gated per FC1 item when this rank's own routes reach the chunk threshold (its

@@ -324,9 +324,9 @@ __device__ __forceinline__ int gin_ctx(const Args& a, int peer) {
 }
 template <typename Action>
 __device__ __forceinline__ void gin_put(const Args& a, int peer, size_t dst_off, size_t src_off,
-                                        size_t bytes, Action action) {
+                                        size_t bytes, Action action, int ctx = -1) {
   const ncclDevComm& c = gin_comm(a);
-  ncclGin g(c, gin_ctx(a, peer));
+  ncclGin g(c, ctx >= 0 ? ctx : gin_ctx(a, peer));
   g.put(ncclTeamWorld(c), peer, gin_win(a), dst_off, gin_win(a), src_off, bytes, action);
 }
 template <typename Action>
@@ -335,14 +335,20 @@ __device__ __forceinline__ void gin_signal(const Args& a, int peer, Action actio
   ncclGin g(c, gin_ctx(a, peer));
   g.signal(ncclTeamWorld(c), peer, action);
 }
-// thread 0 spins until GIN signal sig, summed over the contexts, reaches target (rolling 64-bit
-// compare); false on timeout
-__device__ __forceinline__ bool gin_wait(const Args& a, int sig, unsigned long long target) {
+// thread 0 spins until GIN signal sig, summed over the contexts (or on one explicit context ctx),
+// reaches target (rolling 64-bit compare); false on timeout
+__device__ __forceinline__ bool gin_wait(const Args& a, int sig, unsigned long long target,
+                                         int ctx = -1) {
   const uint64_t t0 = gtime();
+  const ncclDevComm& c = gin_comm(a);
   while (true) {
     unsigned long long v = 0;
-    for (int x = 0; x < a.gin.nctx; ++x)
-      v += ncclGin(gin_comm(a), x).readSignal(static_cast<ncclGinSignal_t>(sig));
+    if (ctx >= 0) {
+      v = ncclGin(c, ctx).readSignal(static_cast<ncclGinSignal_t>(sig));
+    } else {
+      for (int x = 0; x < a.gin.nctx; ++x)
+        v += ncclGin(c, x).readSignal(static_cast<ncclGinSignal_t>(sig));
+    }
     if (static_cast<long long>(v - target) >= 0) return true;
     if (gtime() - t0 > kSpinNs) return false;
   }
@@ -1196,23 +1202,32 @@ __device__ __noinline__ int wait_chunk(const Args& a, const Map& m, unsigned chk
     uint32_t landed = ~0u;  // bit g: chunk g has landed from this lane's source
     if (lane < a.W && ((chk >> lane) & 1u)) {
       landed = 0;
+      ncclGin gin(gin_comm(a), (lane + a.rank) % a.gin.nctx);
+#pragma unroll
       for (int g = 0; g < kDispChunks; ++g) {
+        if (g < r) {
+          landed |= 1u << g;
+          continue;
+        }
         int rows = 0;
         for (int el = chunk_first(g, a.EL); el < chunk_first(g + 1, a.EL); ++el)
           rows += m.cnt[lane][el];
-        unsigned long long v = 0;
-        for (int x = 0; x < a.gin.nctx; ++x)
-          v += ncclGin(gin_comm(a), x)
-                   .readSignal(static_cast<ncclGinSignal_t>(kSigChunk + g * kMaxWorld + lane));
+        const unsigned long long v =
+            gin.readSignal(static_cast<ncclGinSignal_t>(kSigChunk + g * kMaxWorld + lane), 64,
+                           cuda::memory_order_relaxed);
         if (static_cast<long long>(v - gin_cum(ctr)[(2 + g) * kMaxWorld + lane] - rows) >= 0)
           landed |= 1u << g;
       }
     }
-    __threadfence();  // the rows of the chunks seen landed are read after this
+    __threadfence_system();  // the rows of the chunks seen landed are read after this
     int nr = r;
     while (nr < kDispChunks && __all_sync(0xffffffffu, (landed >> nr) & 1u)) ++nr;
+    __syncwarp();  // orders every lane's acquire before lane 0's publish (the vote does not)
     if (lane == 0) {
-      if (nr > r) atomicMax(ctr + kCtrRdy, nr);
+      if (nr > r) {
+        __threadfence();  // release the chunk rows before the ready count
+        atomicMax(ctr + kCtrRdy, nr);
+      }
       atomicExch(ctr + kCtrRdyLock, 0);
     }
   }
@@ -1554,7 +1569,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             gin_put(a, d, a.gin.off_pool + (size_t(a.rank) * PS + p) * RX,
                     a.gin.off_stage_row + d * GBS + size_t(p) * RX, size_t(rows) * RX,
                     ncclGin_WeakSignalAdd{ncclGinSignal_t(kSigChunk + c * kMaxWorld + a.rank),
-                                          uint64_t(rows)});
+                                          uint64_t(rows)},
+                    (a.rank + d) % a.gin.nctx);
           p += rows;
         }
       } else if (threadIdx.x < W && is_gin(a, threadIdx.x)) {  // one put from the table's start
@@ -1630,10 +1646,11 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     for (int o = 16; o; o >>= 1)
       tiles_max = max(tiles_max, __shfl_xor_sync(0xffffffffu, tiles_max, o));
     if (lane == 0) {  // lag: one wave of CTAs (their static first items are FC1) + an expert's own
-                      // later tiles
+                      // later tiles; beyond 16 ranks one wave only so the final FC2 burst leaves
+                      // over the NIC earlier
       m.tiles_prefix[0] = 0;
       const int nblk1 = 2 * I / kRowsPerItem;
-      m.lag = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1 + tiles_max);
+      m.lag = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1 + (W > 16 ? 0 : tiles_max));
       s_ntiles = tiles_sum;
     }
   }
@@ -1668,23 +1685,27 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 
   // ---------------- wait for every source rank, build the per-expert map
   {  // GIN rank w: one signal per token it sends here, plus its slot table
+    bool chunk_ok = true;
 #if MEGAMOE_SM120_GIN_DEVICE
-    if (blockIdx.x == gridDim.x - 1 && threadIdx.x < W && is_gin(a, threadIdx.x)) {
+    if (blockIdx.x == gridDim.x - 1 && threadIdx.x < 32) {
       const int w = threadIdx.x;
-      const bool ch = (s_chk >> w) & 1u;
-      ctr[kCtrCnt + w] = ch ? 0 : s_dn[w] + 1;
-      for (int c = 0; c < kDispChunks && ch; ++c) {
-        int rows = 0;
-        for (int el = chunk_first(c, EL); el < chunk_first(c + 1, EL); ++el) rows += m.cnt[w][el];
-        ctr[kCtrCnt + (2 + c) * kMaxWorld + w] = rows;
-        // without the gate the poller waits for every chunk before the queue
-        if (!kGate && s_ok &&
-            !gin_wait(a, kSigChunk + c * kMaxWorld + w,
-                      gin_cum(ctr)[(2 + c) * kMaxWorld + w] + rows)) {
-          atomicExch(ctr + kCtrErr, kErrDispatchWait);
-          s_ok = 0;
+      if (w < W && is_gin(a, w)) {
+        const bool ch = (s_chk >> w) & 1u;
+        ctr[kCtrCnt + w] = ch ? 0 : s_dn[w] + 1;
+        for (int c = 0; c < kDispChunks && ch; ++c) {
+          int rows = 0;
+          for (int el = chunk_first(c, EL); el < chunk_first(c + 1, EL); ++el) rows += m.cnt[w][el];
+          ctr[kCtrCnt + (2 + c) * kMaxWorld + w] = rows;
+          // without the gate the poller waits for every chunk before the queue
+          if (!kGate && chunk_ok &&
+              !gin_wait(a, kSigChunk + c * kMaxWorld + w,
+                        gin_cum(ctr)[(2 + c) * kMaxWorld + w] + rows, (w + a.rank) % a.gin.nctx)) {
+            chunk_ok = false;
+          }
         }
       }
+      chunk_ok = __all_sync(0xffffffffu, chunk_ok);
+      if (w == 0 && !chunk_ok) atomicExch(ctr + kCtrErr, kErrDispatchWait);
     }
 #endif
     const bool ok = wait_peers(
@@ -1692,11 +1713,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #if MEGAMOE_SM120_GIN_DEVICE
           return gin_cum(ctr)[w] + ((s_chk >> w) & 1u ? 0ull : (unsigned long long)s_dn[w] + 1);
 #else
-                                 return 0ull;
+          return 0ull;
 #endif
         });
-    __syncwarp();
-    if (threadIdx.x == 0) s_ok = ok && s_ok;  // a chunk wait above may have failed
+    if (threadIdx.x == 0) s_ok = ok && chunk_ok;  // a chunk wait above may have failed
   }
   __syncthreads();
   st_[2] = gtime();
