@@ -1496,8 +1496,8 @@ class CuteDslMoEWrapper:
     overlap during capture and replay. Auto-tuning is supported via the `tactic`
     parameter or `autotune()` context.
 
-    Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
-    SM100 and SM103.
+    Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
+    limited to SM100 and SM103. SM80 to SM90 run the records path of :func:`cute_dsl_fused_moe`.
 
     Attributes:
         num_experts: Total number of experts.
@@ -1535,7 +1535,7 @@ class CuteDslMoEWrapper:
         ...     output = moe.run(x, x_sf, topk_ids, topk_weights, w1, w1_sf, ...)
     """
 
-    @supported_compute_capability([100, 103, 107])
+    @supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
     @flashinfer_api
     def __init__(
         self,
@@ -1713,6 +1713,16 @@ class CuteDslMoEWrapper:
                 and torch.cuda.get_device_capability(device_obj) == (10, 7)
             ):
                 raise ValueError(f"quant_mode={quant_mode!r} is not supported on SM107")
+            if (
+                quant_mode == "mxfp8"
+                and device_obj.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(device_obj)[0] < 10
+            ):
+                raise NotImplementedError(
+                    "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on records, "
+                    "not quant_mode='mxfp8'."
+                )
 
         # Persistent CUDA resources for async-memset / GEMM1 overlap. These
         # are created outside graph capture (so they can be reused inside it)
@@ -1937,8 +1947,8 @@ class CuteDslMoEWrapper:
             Packed NVFP4 input for ``quant_mode="w4a4"``, MXFP8 input for
             ``quant_mode="w4a8"`` or ``"mxfp8"``, or BF16 input for ``quant_mode="w4a16"``.
         x_sf : Optional[torch.Tensor]
-            Scale factors for W4A4, W4A8, or W8A8;
-            must be ``None`` for ``quant_mode="w4a16"``.
+            Scale factors for W4A4, W4A8, or W8A8 (below SM100, W4A4's linear
+            per token, ``[num_tokens, K / 16]``); must be ``None`` for ``quant_mode="w4a16"``.
         token_selected_experts : torch.Tensor
             Expert assignments of shape ``[num_tokens, top_k]``.
         token_final_scales : torch.Tensor
@@ -1975,6 +1985,20 @@ class CuteDslMoEWrapper:
         torch.Tensor
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
+        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
+            # Below SM100: the functional API's records path under this configuration.
+            return cute_dsl_fused_moe(
+                x, x_sf, token_selected_experts, token_final_scales, w1_weight, w1_weight_sf,
+                w1_alpha, fc2_input_scale, w2_weight, w2_weight_sf, w2_alpha, self.num_experts,
+                self.top_k, self.num_local_experts, self.local_expert_offset, self.output_dtype,
+                enable_pdl=self.enable_pdl, activation_type=self.activation_type.value,
+                swiglu_alpha=self.swiglu_alpha, swiglu_beta=self.swiglu_beta,
+                swiglu_limit=self.swiglu_limit, situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta, quant_mode=self.quant_mode,
+                per_token_scale=per_token_scale, tactic=tactic, nvfp4_4over6=nvfp4_4over6,
+                clamped_relu2_limit=self.clamped_relu2_limit,
+                routing_weights_before_fc2=self.routing_weights_before_fc2,
+            )  # fmt: skip
         validate_pre_fc2_options(
             self.routing_weights_before_fc2,
             per_token_scale=per_token_scale is not None,
@@ -2087,6 +2111,14 @@ class CuteDslMoEWrapper:
 
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""
+        cuda = torch.cuda.is_available()
+        if cuda and torch.cuda.get_device_capability(self.device)[0] < 10:  # records
+            from ..records_moe_sm8x import _W4A16_SM80_PT_TACTICS
+            from ..records_prepare_sm8x import W4A16_SM80_TACTICS
+
+            # W4A4 may run per token, on a subset of the tactics
+            pt = self.quant_mode == "w4a4"
+            return list(_W4A16_SM80_PT_TACTICS if pt else W4A16_SM80_TACTICS)
         if self.routing_weights_before_fc2:
             return [DEFAULT_BLACKWELL_MOE_TACTIC]
         if self.swap_ab and self.quant_mode != "w4a16":
@@ -2245,7 +2277,7 @@ def _cute_dsl_fused_moe_impl(
     )
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 @flashinfer_api(trace=cute_dsl_fused_moe_trace)
 def cute_dsl_fused_moe(
     x: torch.Tensor,
@@ -2294,8 +2326,11 @@ def cute_dsl_fused_moe(
 ) -> torch.Tensor:
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
-    Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
-    SM100 and SM103. This is the simple functional API; for CUDA-graph support
+    Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
+    limited to SM100 and SM103. SM80 to SM90 run W4A4 and W4A16 on the records of
+    :func:`prepare_records_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
+    those of :func:`prepare_records_mxfp4_weights` (their global scales in the alphas).
+    This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
 
     Auto-tuning is controlled by the :func:`autotune` context manager::
@@ -2309,8 +2344,8 @@ def cute_dsl_fused_moe(
         Packed NVFP4 input for ``quant_mode="w4a4"``, MXFP8 input for
         ``quant_mode="w4a8"`` or ``"mxfp8"``, or BF16 input for ``quant_mode="w4a16"``.
     x_sf : Optional[torch.Tensor]
-        Scale factors for W4A4, W4A8, or W8A8;
-        must be ``None`` for ``quant_mode="w4a16"``.
+        Scale factors for W4A4, W4A8, or W8A8 (below SM100, W4A4's linear
+        per token, ``[num_tokens, K / 16]``); must be ``None`` for ``quant_mode="w4a16"``.
     token_selected_experts : torch.Tensor
         Expert assignments of shape ``[num_tokens, top_k]``.
     token_final_scales : torch.Tensor
@@ -2500,6 +2535,10 @@ def cute_dsl_fused_moe(
     """
     quant_mode = _canonicalize_quant_mode(quant_mode)
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
+        from .fused_moe_sm8x import cute_dsl_fused_moe_records
+
+        return cute_dsl_fused_moe_records(locals())
     _require_cute_dsl_arch_for(x.device, native_only=True)
     if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size
@@ -2699,7 +2738,7 @@ def cute_dsl_fused_moe(
     return best_runner(inputs, tactic=best_tactic, **call_kwargs)
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 @flashinfer_api(trace=cute_dsl_fused_moe_trace)
 def cute_dsl_fused_moe_nvfp4(
     x: torch.Tensor,
@@ -2796,7 +2835,7 @@ def cute_dsl_fused_moe_nvfp4(
     )
 
 
-@supported_compute_capability([100, 103])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
 @flashinfer_api(trace=cute_dsl_fused_moe_mxfp8_mxfp4_trace)
 def cute_dsl_fused_moe_mxfp8_mxfp4(
     x: torch.Tensor,
@@ -2882,7 +2921,7 @@ class CuteDslMxfp8Mxfp4MoEWrapper(CuteDslMoEWrapper):
     instance to that call's CUDA stream; create one wrapper per stream.
     """
 
-    @supported_compute_capability([100, 103])
+    @supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
     @flashinfer_api
     def __init__(
         self,
