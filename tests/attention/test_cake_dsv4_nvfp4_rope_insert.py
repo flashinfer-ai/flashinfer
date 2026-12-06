@@ -875,3 +875,54 @@ def test_decode_reads_back_fused_cache() -> None:
         sm_scale,
     )
     torch.testing.assert_close(out_fused, reference, **_OUT_TOL)
+
+
+def test_batch_invariant_fp4_grouped_projection_of_gather_decode_record() -> None:
+    """Project a narrow gather/decode record into the grouped configuration space.
+
+    Hardware requirements: no GPU required; CUTLASS DSL must be importable.
+    """
+    from dataclasses import replace
+
+    pytest.importorskip("cutlass.cute", reason="FP4 scheduling requires CUTLASS DSL")
+    from flashinfer.gemm.batch_invariant.generator import (
+        Knobs,
+        TILES_N_BLOCKSCALED,
+    )
+    from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
+        GATHER_TILE_N,
+        _grouped,
+        grouped_knobs_blockscaled,
+        swapped_knobs_blockscaled,
+    )
+
+    decode_record = next(
+        record
+        for record in swapped_knobs_blockscaled()
+        if record.tile_n == GATHER_TILE_N
+    )
+    assert decode_record.swap_ab
+    assert decode_record.tile_n not in TILES_N_BLOCKSCALED
+    gather_record = replace(decode_record, gather_a=True, raster_along="n")
+    original_record = replace(gather_record)
+
+    grouped_record = _grouped(gather_record)
+
+    expected_record = Knobs(
+        (decode_record.tile_m, TILES_N_BLOCKSCALED[0]),
+        decode_record.cluster_shape_mn,
+        decode_record.use_2cta_instrs,
+        True,
+        "n",
+        1,
+    )
+    assert grouped_record == expected_record
+    assert grouped_record in grouped_knobs_blockscaled()
+    assert not grouped_record.swap_ab
+    assert not grouped_record.gather_a
+    assert not grouped_record.b_reuse
+    assert not grouped_record.cta_chunks
+    assert grouped_record.cluster_k == 1
+    assert _grouped(grouped_record) == grouped_record
+    assert gather_record == original_record
+
