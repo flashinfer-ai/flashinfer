@@ -1,5 +1,6 @@
 """PEP 517 backend for architecture-specific jit-cache provider wheels."""
 
+import shutil
 import json
 import os
 import platform
@@ -84,7 +85,8 @@ def _write_provider_manifest(jit_cache_dir: Path) -> None:
         if module_dir.is_dir()
         and (module_dir / jit_env.jit_library_name(module_dir.name)).is_file()
     )
-    if not modules:
+    cudnn_frontend = (jit_cache_dir / "cudnn_frontend").is_dir()
+    if not modules and not cudnn_frontend:
         raise RuntimeError(
             "No module libraries were generated for the jit-cache provider"
         )
@@ -96,6 +98,7 @@ def _write_provider_manifest(jit_cache_dir: Path) -> None:
         "version": config.version,
         "cuda_architectures": [config.provider_tag],
         "modules": modules,
+        "cudnn_frontend": cudnn_frontend,
     }
     (PROVIDER_SOURCE_DIR / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n"
@@ -117,7 +120,21 @@ def _build_aot_modules(verbose: bool = True) -> None:
         verbose=verbose,
         skip_prebuilt=False,
     )
+    _stage_cudnn_frontend_bundle(jit_cache_dir)
     _write_provider_manifest(jit_cache_dir)
+
+
+def _stage_cudnn_frontend_bundle(jit_cache_dir: Path) -> None:
+    """Copy a cuDNN-FE bundle built on this architecture (flashinfer.cudnn.aot_bundle) into the provider."""
+    bundle = os.environ.get("FLASHINFER_JIT_CACHE_CUDNN_BUNDLE", "").strip()
+    if not bundle:
+        return
+    source = Path(bundle) / "cudnn_frontend"
+    if not source.is_dir():
+        raise RuntimeError(
+            f"FLASHINFER_JIT_CACHE_CUDNN_BUNDLE={bundle!r} has no cudnn_frontend/ directory"
+        )
+    shutil.copytree(source, jit_cache_dir / "cudnn_frontend", dirs_exist_ok=True)
 
 
 def _provider_platform_tag(default_platform_tag: str) -> str:
