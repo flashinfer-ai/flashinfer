@@ -6346,32 +6346,45 @@ def test_nvfp4_prims_split_cap_and_non_nvfp4_policy() -> None:
         assert nvfp4_spec.requested_splits <= 32
         assert nvfp4_spec.config.splits_kv <= 32
 
-    over_cap_cfg = replace(
-        nvfp4_spec.config,
-        use_split_kv=True,
-        splits_kv=40,
-        max_splits_kv=40,
-        runtime_split_kv=False,
-        use_nvfp4_interleaved_kv=True,
-    )
-    over_cap_spec = replace(nvfp4_spec, config=over_cap_cfg, requested_splits=40)
-    over_cap_compile = make_decode_compile_spec(
-        over_cap_spec,
-        device_index=device_index,
-        num_qo_heads=16,
-        num_kv_heads=1,
-        head_dim=256,
-        page_size=4,
-        q_dtype_key="bfloat16",
-        k_dtype_key="float4_e2m1fn",
-        v_dtype_key="float4_e2m1fn",
-        out_dtype_key="bfloat16",
-        q_token_sparse_block_size=4,
-        kv_cache_layout="HND",
-    )
-    assert not supports_nvfp4_prims(
-        over_cap_compile, FmhaDecodeConfig(**dict(over_cap_compile.config_items))
-    )
+    def make_fixed_split_compile(fanout: int):
+        fixed_cfg = replace(
+            nvfp4_spec.config,
+            use_split_kv=True,
+            use_persistent_scheduler=False,
+            use_cluster_smem_reduction=False,
+            use_separate_reduction_kernel=True,
+            splits_kv=fanout,
+            max_splits_kv=fanout,
+            runtime_split_kv=False,
+            use_nvfp4_interleaved_kv=True,
+        )
+        fixed_spec = replace(nvfp4_spec, config=fixed_cfg, requested_splits=fanout)
+        fixed_compile = make_decode_compile_spec(
+            fixed_spec,
+            device_index=device_index,
+            num_qo_heads=16,
+            num_kv_heads=1,
+            head_dim=256,
+            page_size=4,
+            q_dtype_key="bfloat16",
+            k_dtype_key="float4_e2m1fn",
+            v_dtype_key="float4_e2m1fn",
+            out_dtype_key="bfloat16",
+            q_token_sparse_block_size=4,
+            kv_cache_layout="HND",
+        )
+        return fixed_compile, FmhaDecodeConfig(**dict(fixed_compile.config_items))
+
+    at_cap_compile, at_cap_cfg = make_fixed_split_compile(32)
+    over_cap_compile, over_cap_cfg = make_fixed_split_compile(40)
+    if has_direct_bf16_fp4_fp8_cvt():
+        # Positive control: exact same fixture is accepted at 32 fixed splits,
+        # isolating the 32-split ceiling when fanout increases to 40.
+        assert supports_nvfp4_prims(at_cap_compile, at_cap_cfg)
+        assert not supports_nvfp4_prims(over_cap_compile, over_cap_cfg)
+    else:
+        assert not supports_nvfp4_prims(at_cap_compile, at_cap_cfg)
+        assert not supports_nvfp4_prims(over_cap_compile, over_cap_cfg)
 
 
 @_REQUIRES_PRIMS_TS_ATTENTION
