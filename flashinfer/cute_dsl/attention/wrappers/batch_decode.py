@@ -478,6 +478,8 @@ def _get_compiled_paged_decode_kernel(
     use_threshold: bool,
     use_lse: bool,
     use_sink: bool,
+    mixed: bool = False,
+    ragged_table_stride: Optional[int] = None,
 ):
     """Compile and cache the paged GQA decode kernel."""
     grouped_head_tile, prediction_tile = _pick_tile_shape(
@@ -509,6 +511,9 @@ def _get_compiled_paged_decode_kernel(
         reduction_mode=cast(Literal["kernel", "atomic", "none"], reduction),
         softmax_warpgroups=softmax_warpgroups,
     )
+    fmha.ragged_table_stride = ragged_table_stride
+    if ragged_table_stride is not None:
+        assert mixed and reduction == "kernel" and prediction == 1
     mask_config = _get_mask_config(window_left, window_right)
     has_workspace = reduction == "kernel"
     acc_dtype = cutlass.Float32
@@ -526,7 +531,9 @@ def _get_compiled_paged_decode_kernel(
         Int32, (sym_batch,), assumed_align=16
     )
     table_offsets_fake = cute.runtime.make_fake_compact_tensor(
-        Int32, (sym_batch,), assumed_align=16
+        Int32,
+        (cute.sym_int() if ragged_table_stride is not None else sym_batch,),
+        assumed_align=16,
     )
     page_table_fake = cute.runtime.make_fake_compact_tensor(
         Int32, (sym_total_logical_pages,), assumed_align=16
@@ -552,13 +559,23 @@ def _get_compiled_paged_decode_kernel(
     )
     q_fake = cute.runtime.make_fake_compact_tensor(
         in_dtype,
-        (sym_batch, sym_prediction, num_qo_heads, head_dim),
+        (
+            cute.sym_int() if ragged_table_stride is not None else sym_batch,
+            sym_prediction,
+            num_qo_heads,
+            head_dim,
+        ),
         stride_order=(3, 2, 1, 0),
         assumed_align=16,
     )
     o_fake = cute.runtime.make_fake_compact_tensor(
         out_dtype,
-        (sym_batch, sym_prediction, num_qo_heads, head_dim),
+        (
+            cute.sym_int() if ragged_table_stride is not None else sym_batch,
+            sym_prediction,
+            num_qo_heads,
+            head_dim,
+        ),
         stride_order=(3, 2, 1, 0),
         assumed_align=16,
     )
@@ -609,6 +626,21 @@ def _get_compiled_paged_decode_kernel(
 
     threshold_p_fake = Float32(0.0) if use_threshold else None
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    packed_args: tuple[cute.Tensor, ...] = ()
+    if mixed:
+
+        def packed_fake(dtype, channels):
+            return cute.runtime.make_fake_tensor(
+                dtype,
+                (sym_virtual_pages, num_kv_heads, page_size, channels),
+                stride=(cute.sym_int(), cute.sym_int(), cute.sym_int(), 1),
+                assumed_align=16,
+            )
+
+        packed_args = (
+            packed_fake(cutlass.Uint16, head_dim // 4),
+            packed_fake(cutlass.Uint8, head_dim // 16),
+        )
 
     return cute.compile(
         fmha,
@@ -632,6 +664,7 @@ def _get_compiled_paged_decode_kernel(
         threshold_p_fake,
         stream_fake,
         True,  # enable_pdl placeholder (runtime-dynamic)
+        *packed_args,
         options="--enable-tvm-ffi --opt-level 3",
     )
 
