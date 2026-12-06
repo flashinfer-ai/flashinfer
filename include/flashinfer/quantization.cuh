@@ -237,6 +237,25 @@ __global__ void PackBitsKernel(bool* input, uint8_t* output, int64_t num_element
   if (start_offset + tx * 8 < num_elements) output[start_offset / 8 + tx] = ret;
 }
 
+constexpr int kSegmentPackbitsScanThreads = 128;
+
+template <typename IdType>
+__global__ void SegmentPackBitsIndptrKernel(const IdType* input, int32_t* output,
+                                            int64_t num_segments) {
+  using BlockScan = cub::BlockScan<int32_t, kSegmentPackbitsScanThreads>;
+  __shared__ typename BlockScan::TempStorage storage;
+
+  const int i = threadIdx.x;
+  int32_t bytes = 0;
+  if (i < num_segments) {
+    const int64_t bits = static_cast<int64_t>(input[i + 1]) - input[i];
+    bytes = (bits + 7) / 8;
+  }
+  BlockScan(storage).InclusiveSum(bytes, bytes);
+  if (i == 0) output[0] = 0;
+  if (i < num_segments) output[i + 1] = bytes;
+}
+
 template <BitOrder BITORDER, typename IdType>
 __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* input_indptr,
                                       IdType* output_indptr) {
@@ -273,6 +292,17 @@ cudaError_t PackBits(bool* input, uint8_t* output, int64_t num_elements, BitOrde
     FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel, nblks, nthrs, args, 0, stream));
   });
   return cudaSuccess;
+}
+
+template <typename IdType>
+cudaError_t SegmentPackBitsIndptr(const IdType* input, int32_t* output, int64_t num_segments,
+                                  cudaStream_t stream = nullptr) {
+  if (num_segments <= 0 || num_segments > kSegmentPackbitsScanThreads) {
+    return cudaErrorInvalidValue;
+  }
+  SegmentPackBitsIndptrKernel<IdType>
+      <<<1, kSegmentPackbitsScanThreads, 0, stream>>>(input, output, num_segments);
+  return cudaGetLastError();
 }
 
 template <typename IdType>
