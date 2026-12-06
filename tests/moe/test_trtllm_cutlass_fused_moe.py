@@ -5521,6 +5521,7 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
     without invalidating in-memory AutoTuner cache hits."""
     from flashinfer.autotuner import AutoTuner
 
+    monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
     dev = torch.device("cuda:0")
     num_tokens = 4096
     hidden, inter, num_experts, top_k = 2048, 1024, 32, 8
