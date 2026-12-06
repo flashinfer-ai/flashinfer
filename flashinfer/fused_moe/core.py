@@ -1850,8 +1850,13 @@ def cutlass_fused_moe(
                 "the block-scale grouped GEMMs need at least one local row and only an "
                 "empty expert-parallel rank is padded"
             )
+        if num_active_tokens.numel() != 1:
+            raise ValueError(
+                "Invalid shape of num_active_tokens: expected one element, got "
+                f"{tuple(num_active_tokens.shape)}"
+            )
         check_shape_dtype_device(
-            num_active_tokens, (1,), torch.int32, input.device, "num_active_tokens"
+            num_active_tokens, None, torch.int32, input.device, "num_active_tokens"
         )
     # A device token count or an fp32 output needs the unfused finalize: the fused GEMM2
     # epilogue zero-fills every row of ``output`` and stores the activation dtype. The flag is

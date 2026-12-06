@@ -5979,6 +5979,23 @@ def test_moe_num_active_tokens_zero(ep_size):
 
 
 @_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_zero_dim_count():
+    """A zero-dimensional count is the same scalar as a one-element vector."""
+    case = _num_active_tokens_case(128, 50)
+    expected = _nat_bounded(case, torch.bfloat16, profile_ids=[-1, -1])
+    out = torch.full(case["x"].shape, _NAT_FILL, dtype=torch.bfloat16, device="cuda")
+    _nat_call(
+        case,
+        torch.bfloat16,
+        out,
+        num_active_tokens=case["count"].reshape(()),
+        profile_ids=[-1, -1],
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+
+
+@_CUTLASS_MOE_ARCH_SKIP
 def test_moe_num_active_tokens_rejections():
     """The contract checks on the count and on fp32 output fire before any kernel work."""
     case = _num_active_tokens_case(128, 50)
