@@ -3708,3 +3708,186 @@ def test_cute_dsl_runner_cache_tracks_split_workspace_geometry(
 
     key_small_workspace = _cute_dsl_runner_cache_extras(backend_type, 257, 800_000)
     assert key_257 != key_small_workspace
+
+
+class _WorkspaceTrackingRunner(TunableRunner):
+    def __init__(self, valid_tactics=(0, 1)):
+        self.valid_tactics = tuple(valid_tactics)
+        # Keep mutable tracking state in a *_cache field so TunableRunner.__hash__
+        # stays invariant across preparation and workspace release (matching
+        # real runners like MoERunner whose C++ state changes in place).
+        self._state_cache = {
+            "workspace_live": False,
+            "prepare_calls": 0,
+            "release_calls": 0,
+            "events": [],
+        }
+
+    @property
+    def workspace_live(self) -> bool:
+        return self._state_cache["workspace_live"]
+
+    @workspace_live.setter
+    def workspace_live(self, value: bool) -> None:
+        self._state_cache["workspace_live"] = value
+
+    @property
+    def prepare_calls(self) -> int:
+        return self._state_cache["prepare_calls"]
+
+    @property
+    def release_calls(self) -> int:
+        return self._state_cache["release_calls"]
+
+    @property
+    def events(self) -> list[str]:
+        return self._state_cache["events"]
+
+    def get_valid_tactics(self, inputs, profile):
+        return list(self.valid_tactics)
+
+    def forward(self, inputs, tactic: int = -1, do_preparation: bool = False, **kwargs):
+        if do_preparation:
+            self._state_cache["prepare_calls"] += 1
+            self._state_cache["workspace_live"] = True
+            self._state_cache["events"].append("prepare")
+            return inputs[0]
+        assert self.workspace_live, "workspace was released before profiling finished"
+        self._state_cache["events"].append(f"profile:{tactic}")
+        return inputs[0]
+
+    def release_profile_workspace(self) -> None:
+        self._state_cache["release_calls"] += 1
+        self._state_cache["workspace_live"] = False
+        self._state_cache["events"].append("release")
+
+
+def test_choose_one_releases_profile_workspace_after_near_tie_retiming(monkeypatch):
+    """Workspace must stay alive through near-tie re-timing, then be released."""
+    reset_autotuner()
+    tuner = AutoTuner.get()
+    runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
+    x = torch.empty((4, 8), dtype=torch.float32)
+
+    # Return near-tied latencies on the first pass with the later-enumerated
+    # tactic slightly faster so _settle_near_ties re-times both contenders.
+    call_idx = 0
+
+    def fake_profile(r, tensors, tactic, tuning_config, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        r(tensors, tactic=tactic, do_preparation=False, **kwargs)
+        if call_idx <= 2:
+            return 1.01 if tactic == 0 else 1.00
+        return 1.20 if tactic == 0 else 0.90
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", fake_profile)
+
+    with autotune(tune_mode=True, tie_tolerance=0.05):
+        chosen_runner, chosen_tactic = tuner.choose_one(
+            "test::release_workspace_near_tie",
+            [runner],
+            TuningConfig(),
+            [x],
+        )
+
+    assert chosen_runner is runner
+    assert chosen_tactic == 1
+    assert not runner.workspace_live
+    assert runner.prepare_calls == 1
+    assert runner.release_calls == 1
+    assert runner.events[0] == "prepare"
+    assert runner.events[-1] == "release"
+    # Initial 2 tactics plus near-tie re-timing rounds all ran before release.
+    assert len(runner.events) > 1 + 2 + 1
+
+    # Subsequent cache hit must not prepare or release again.
+    with autotune(tune_mode=True):
+        hit_runner, hit_tactic = tuner.choose_one(
+            "test::release_workspace_near_tie",
+            [runner],
+            TuningConfig(),
+            [x],
+        )
+    assert hit_runner is runner
+    assert hit_tactic == 1
+    assert runner.prepare_calls == 1
+    assert runner.release_calls == 1
+
+
+def test_choose_one_releases_profile_workspace_on_oom(monkeypatch):
+    """Workspace allocated during preparation must be released on OOM."""
+    reset_autotuner()
+    tuner = AutoTuner.get()
+    runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
+    x = torch.empty((4, 8), dtype=torch.float32)
+
+    def oom_profile(r, tensors, tactic, tuning_config, **kwargs):
+        raise MemoryError("simulated OOM during profiling")
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", oom_profile)
+
+    with autotune(tune_mode=True):
+        chosen_runner, chosen_tactic = tuner.choose_one(
+            "test::release_workspace_oom",
+            [runner],
+            TuningConfig(),
+            [x],
+        )
+
+    assert chosen_runner is runner
+    assert chosen_tactic == -1
+    assert not runner.workspace_live
+    assert runner.prepare_calls == 1
+    assert runner.release_calls == 1
+
+
+def test_rank_tactics_releases_profile_workspace(monkeypatch):
+    """rank_tactics must release profiling workspace on both success and failure."""
+    reset_autotuner()
+    tuner = AutoTuner.get()
+    runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
+    x = torch.empty((4, 8), dtype=torch.float32)
+
+    def fake_profile(r, tensors, tactic, tuning_config, **kwargs):
+        r(tensors, tactic=tactic, do_preparation=False, **kwargs)
+        return 2.0 if tactic == 0 else 1.0
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", fake_profile)
+
+    with autotune(tune_mode=True):
+        ranked = tuner.rank_tactics(
+            "test::rank_release_workspace",
+            [runner],
+            TuningConfig(),
+            [x],
+            k=2,
+        )
+
+    assert ranked == [1, 0]
+    assert not runner.workspace_live
+    assert runner.prepare_calls == 1
+    assert runner.release_calls == 1
+
+    # Also verify cleanup when preparation itself raises.
+    failing_runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
+
+    def failing_forward(inputs, tactic=-1, do_preparation=False, **kwargs):
+        if do_preparation:
+            failing_runner.workspace_live = True
+            raise RuntimeError("boom during prepare")
+        return inputs[0]
+
+    monkeypatch.setattr(failing_runner, "forward", failing_forward)
+
+    with autotune(tune_mode=True), pytest.raises(RuntimeError, match="boom"):
+        tuner.rank_tactics(
+            "test::rank_release_workspace_err",
+            [failing_runner],
+            TuningConfig(),
+            [x],
+            k=2,
+        )
+
+    assert not failing_runner.workspace_live
+    assert failing_runner.release_calls == 1

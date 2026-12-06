@@ -5515,5 +5515,71 @@ def test_vectorized_kernel_rejects_misaligned_input():
         )
 
 
+@_CUTLASS_MOE_ARCH_SKIP
+def test_cutlass_moe_releases_profile_workspace_after_autotune():
+    """FusedMoeRunner::mProfileWorkspace must be freed after autotuning
+    without invalidating in-memory AutoTuner cache hits."""
+    from flashinfer.autotuner import AutoTuner
+
+    dev = torch.device("cuda:0")
+    num_tokens = 4096
+    hidden, inter, num_experts, top_k = 2048, 1024, 32, 8
+
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device=dev) * 0.1
+    w31, w2, weights, ids = _small_moe_inputs(
+        num_tokens, hidden, inter, num_experts, top_k, dtype=torch.bfloat16
+    )
+
+    # Warm up module initialization outside the memory delta window.
+    maj, mn = get_compute_capability(dev)
+    get_cutlass_fused_moe_module(f"{maj * 10 + mn}")
+    torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_allocated(dev)
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    with autotune(tune_mode=True, tuning_buckets=(num_tokens,)):
+        out1 = fused_moe.cutlass_fused_moe(
+            input=x,
+            token_selected_experts=ids,
+            token_final_scales=weights,
+            fc1_expert_weights=w31,
+            fc2_expert_weights=w2,
+            output_dtype=torch.bfloat16,
+            quant_scales=None,
+            activation_type=ActivationType.Swiglu,
+            enable_pdl=False,
+            use_fused_finalize=False,
+            tune_max_num_tokens=num_tokens,
+        )[0]
+    del out1
+    torch.cuda.synchronize()
+    alloc_after = torch.cuda.memory_allocated(dev)
+
+    leaked_mib = (alloc_after - alloc_before) / (1024**2)
+    assert leaked_mib < 16.0, (
+        f"mProfileWorkspace leaked {leaked_mib:.1f} MiB after autotuning"
+    )
+
+    # Verify in-memory AutoTuner cache stays valid (0 misses) on subsequent serving call.
+    misses_before = tuner.stats.cache_misses
+    with autotune(tune_mode=False):
+        out2 = fused_moe.cutlass_fused_moe(
+            input=x,
+            token_selected_experts=ids,
+            token_final_scales=weights,
+            fc1_expert_weights=w31,
+            fc2_expert_weights=w2,
+            output_dtype=torch.bfloat16,
+            quant_scales=None,
+            activation_type=ActivationType.Swiglu,
+            enable_pdl=False,
+            use_fused_finalize=False,
+            tune_max_num_tokens=num_tokens,
+        )[0]
+    assert out2.shape == (num_tokens, hidden)
+    assert tuner.stats.cache_misses == misses_before
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

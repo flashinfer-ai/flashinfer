@@ -1203,6 +1203,11 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
                 self.activation_type,
             )
 
+        def release_profile_workspace(self) -> None:
+            reset_fn = getattr(self.fused_moe_runner, "reset_profile_workspace", None)
+            if reset_fn is not None:
+                reset_fn()
+
         @classmethod
         @functools.lru_cache(maxsize=None)
         def refine_tuning_config(cls, tune_max_num_tokens: int):
