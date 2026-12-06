@@ -4855,6 +4855,19 @@ def test_routed_moe_num_active_tokens_cuda_graph_replay(
 
 
 @pytest.mark.parametrize("quant", _NAT_QUANTS)
+def test_routed_moe_num_active_tokens_zero_dim_count(quant):
+    """A zero-dimensional count is the same scalar as a one-element vector."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(quant, 64, 40)
+    expected = _routed_call(case, torch.bfloat16, num_active_tokens=case["count"])
+    out = _routed_call(
+        case, torch.bfloat16, num_active_tokens=case["count"].reshape(())
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
 @pytest.mark.parametrize(
     "bad_count,message",
     [

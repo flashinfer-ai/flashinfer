@@ -5604,6 +5604,22 @@ def _validate_fp8_block_scale_gemm1_activation_params(
         )
 
 
+def _check_num_active_tokens(
+    num_active_tokens: Optional[torch.Tensor], device: torch.device
+) -> None:
+    """Validate the optional device token count: one int32 element on ``device``."""
+    if num_active_tokens is None:
+        return
+    if num_active_tokens.numel() != 1:
+        raise ValueError(
+            "Invalid shape of num_active_tokens: expected one element, got "
+            f"{tuple(num_active_tokens.shape)}"
+        )
+    check_shape_dtype_device(
+        num_active_tokens, None, torch.int32, device, "num_active_tokens"
+    )
+
+
 @flashinfer_api(trace=trtllm_bf16_moe_trace)
 def trtllm_bf16_moe(
     routing_logits: torch.Tensor,
@@ -5820,14 +5836,7 @@ def trtllm_bf16_moe(
         local_num_experts,
         hidden_states.device,
     )
-    if num_active_tokens is not None:
-        check_shape_dtype_device(
-            num_active_tokens,
-            (1,),
-            torch.int32,
-            hidden_states.device,
-            "num_active_tokens",
-        )
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_bf16_moe(
         RoutingInputMode.FromLogits,
         routing_logits,
@@ -6105,14 +6114,7 @@ def trtllm_bf16_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
 
-    if num_active_tokens is not None:
-        check_shape_dtype_device(
-            num_active_tokens,
-            (1,),
-            torch.int32,
-            hidden_states.device,
-            "num_active_tokens",
-        )
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_bf16_moe(
         routing_mode,
         None,
@@ -7058,14 +7060,7 @@ def trtllm_fp8_block_scale_moe(
         gemm1_beta,
         gemm1_clamp_limit,
     )
-    if num_active_tokens is not None:
-        check_shape_dtype_device(
-            num_active_tokens,
-            (1,),
-            torch.int32,
-            hidden_states.device,
-            "num_active_tokens",
-        )
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         RoutingInputMode.FromLogits,
         routing_logits,
@@ -7369,14 +7364,7 @@ def trtllm_fp8_block_scale_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
 
-    if num_active_tokens is not None:
-        check_shape_dtype_device(
-            num_active_tokens,
-            (1,),
-            torch.int32,
-            hidden_states.device,
-            "num_active_tokens",
-        )
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         routing_mode,
         None,  # routing_logits
