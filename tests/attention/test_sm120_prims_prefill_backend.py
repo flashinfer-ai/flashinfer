@@ -97,6 +97,109 @@ def test_ragged_public_wrapper(causal, out_dtype):
     torch.testing.assert_close(actual_lse, torch.cat(lses), atol=0.2, rtol=0.2)
 
 
+@pytest.mark.parametrize(
+    ("layout", "d", "page_size"),
+    [
+        ("ragged", 256, 16),
+        ("paged", 256, 16),
+        ("paged_split", 256, 16),
+        ("paged", 128, 128),
+    ],
+)
+def test_per_head_v_scale(layout, d, page_size):
+    hq, hkv = 24, 4
+    q_len, kv_len = 3, 257
+    q = _fp8((q_len, hq, d))
+    qo = torch.tensor([0, q_len], dtype=torch.int32, device="cuda")
+    workspace = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+    plan_kwargs = dict(causal=True, q_data_type=q.dtype, o_data_type=torch.bfloat16)
+    if layout == "ragged":
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, "NHD", backend="cute-dsl-prims"
+        )
+        kv = torch.tensor([0, kv_len], dtype=torch.int32, device="cuda")
+        wrapper.plan(qo, kv, hq, hkv, d, **plan_kwargs)
+        inputs = (q, _fp8((kv_len, hkv, d)), _fp8((kv_len, hkv, d)))
+    else:
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace, "HND", backend="cute-dsl-prims"
+        )
+        num_pages = ceil_div(kv_len, page_size)
+        pages = torch.tensor([0, num_pages], dtype=torch.int32, device="cuda")
+        indices = torch.arange(num_pages, dtype=torch.int32, device="cuda")
+        last_page_len = kv_len - (num_pages - 1) * page_size
+        last_page = torch.tensor([last_page_len], dtype=torch.int32, device="cuda")
+        wrapper.plan(
+            qo,
+            pages,
+            indices,
+            last_page,
+            hq,
+            hkv,
+            d,
+            page_size,
+            disable_split_kv=layout == "paged",
+            fixed_split_size=8 if layout == "paged_split" else -1,
+            **plan_kwargs,
+        )
+        assert (wrapper._prims_backend._kv_split is not None) == (
+            layout == "paged_split"
+        )
+        inputs = (q, _fp8((num_pages, 2, hkv, page_size, d)))
+
+    base, base_lse = wrapper.run_return_lse(*inputs, v_scale=1.0, enable_pdl=True)
+    scales = torch.tensor([0.5, 1.0, 2.0, 4.0], dtype=torch.float32, device="cuda")
+    out = torch.empty_like(base)
+    lse = torch.empty_like(base_lse)
+    wrapper.run_return_lse(*inputs, v_scale=scales, out=out, lse=lse, enable_pdl=True)
+
+    if layout != "paged_split":
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            wrapper.run_return_lse(
+                *inputs, v_scale=scales, out=out, lse=lse, enable_pdl=True
+            )
+        scales.copy_(scales.flip(0))
+        graph.replay()
+
+    # Powers of two preserve rounding through the BF16 output and split partials.
+    expected = base * scales.repeat_interleave(hq // hkv).to(base.dtype)[None, :, None]
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(lse, base_lse, atol=0, rtol=0)
+
+
+def test_per_head_v_scale_capture_requires_warmup():
+    from flashinfer.cute_dsl.attention.fmha.sm120 import (
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    hq, hkv, d = 4, 2, 32
+    q, k, v = _fp8((1, hq, d)), _fp8((1, hkv, d)), _fp8((1, hkv, d))
+    indptr = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
+    workspace = torch.empty(16 << 20, dtype=torch.uint8, device=q.device)
+    wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        workspace, "NHD", backend="cute-dsl-prims"
+    )
+    wrapper.plan(
+        indptr, indptr, hq, hkv, d, q_data_type=q.dtype, o_data_type=torch.bfloat16
+    )
+    out, lse = wrapper.run_return_lse(q, k, v, v_scale=1.0, enable_pdl=False)
+    scales = torch.ones(hkv, dtype=torch.float32, device=q.device)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(
+            RuntimeError,
+            match="per-head v_scale specialization was not compiled before CUDA Graph capture",
+        ),
+        torch.cuda.graph(graph),
+    ):
+        out.zero_()
+        wrapper.run_return_lse(
+            q, k, v, v_scale=scales, out=out, lse=lse, enable_pdl=False
+        )
+
+
 @pytest.mark.parametrize("page_size", [16, 32, 64, 128])
 def test_paged_public_wrapper(page_size):
     hq, hkv, d = 4, 2, 32
