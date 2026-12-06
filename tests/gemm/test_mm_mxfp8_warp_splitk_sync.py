@@ -2,12 +2,12 @@
 (flashinfer/gemm/kernels/dense_mxfp8_gemm_warp_splitk.py, a runner of
 ``mm_mxfp8(backend="cute-dsl")``), checked in its generated PTX.
 
-These are memory-model orderings: the kernel returns the same, correct results
-with or without them, so a replay or stress test cannot tell them apart. The
-test compiles the kernel on the host (no GPU needed) and inspects the PTX.
+These ordering guarantees are observable in the generated PTX even when a
+particular runtime replay does not expose the missing synchronization.
 """
 
 import re
+import shlex
 
 import pytest
 
@@ -59,7 +59,7 @@ def ptx(request, tmp_path_factory) -> str:
         activation_sf,
         output,
         make_fake_stream(),
-        options=f"--gpu-arch {request.param} --keep-ptx --dump-dir {dump_dir}",
+        options=f"--gpu-arch {request.param} --keep-ptx --dump-dir {shlex.quote(str(dump_dir))}",
     )
     assert compiled.__ptx__ is not None
     return compiled.__ptx__
@@ -99,7 +99,14 @@ def test_loaders_drain_cp_async_before_exit(ptx):
     # The weight and activation loader threads exit right after their last
     # cp.async.mbarrier.arrive; the PTX ISA does not define a thread exiting
     # with cp.async copies in flight, so each loader path drains them first.
-    assert ptx.count("cp.async.wait_all") >= 2
+    # Each drain must terminate a distinct loader arm at the common join.
+    join_targets = re.findall(
+        r"^[ \t]*cp\.async\.wait_all;\n(?:[ \t]*(?://[^\n]*)?\n)*"
+        r"[ \t]*bra(?:\.uni)?[ \t]+([^;]+);",
+        ptx,
+        flags=re.MULTILINE,
+    )
+    assert len(join_targets) == 2 and join_targets[0] == join_targets[1]
 
 
 if __name__ == "__main__":
