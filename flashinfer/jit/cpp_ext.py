@@ -729,13 +729,16 @@ def generate_ninja_build_for_op(
     lines.append(f"build {output_so}: {link_rule} " + " ".join(objects))
     if needs_device_linking and is_windows:
         # nvcc takes a bare /LIBPATH: entry for an input file; -Xlinker
-        # forwards it to link.exe. The override binds to this build
-        # statement only, so the link rule keeps the bare entries.
+        # forwards it to link.exe. nvcc forwards the value without its
+        # quotes, so escaped quotes keep a directory with spaces (the
+        # default CUDA Toolkit location) whole; a trailing backslash would
+        # escape the closing quote and is dropped. The override binds to
+        # this build statement only, so the link rule keeps the bare entries.
         lines.append(
             "  ldflags = "
             + join_multiline(
                 [
-                    f"-Xlinker {flag}"
+                    '-Xlinker "\\"' + flag.strip('"').rstrip("\\") + '\\""'
                     if flag.lstrip('"').startswith("/LIBPATH:")
                     else flag
                     for flag in ldflags
