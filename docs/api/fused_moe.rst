@@ -265,6 +265,45 @@ steady-state allocation.
     allocate_alphamoe_route_plan
     alphamoe_fused_router
 
+Multi-Head Latent MoE (SM90, SM100, SM120)
+------------------------------------------
+
+Routed experts of a multi-head latent MoE layer (MAGI-2): every token's latent
+is split into ``H`` heads of dimension ``D`` and every head has its own fp32
+sigmoid router (bias steers the selection only, top-k, L1-normalised weights
+times ``route_scale``) and its own pool of clamped-SwiGLU experts. One head is a
+plain latent MoE. :func:`prepare_multi_head_latent_moe_weights` converts the
+checkpoint layout once at load time; :func:`multi_head_latent_moe` runs route,
+plan, the fused expert MLP and a fixed-order fp32 combine. The output is
+bitwise deterministic and batch invariant. On SM90, ``D`` is one of 64, 128, 256
+and 512, and ``I`` is a positive multiple of 128. The expert MLP is fused for
+``D`` of 128 or 256. On SM100, ``D`` is a power of two of at least 128 and
+``I`` is a positive multiple of 128. The fused expert MLP handles ``D = 256``.
+SM120 / SM121 uses ``D = 256`` and a positive multiple of 16 for ``I``.
+The router supports up to 256 experts per head and ``top_k <= min(E, 32)``.
+
+:class:`MultiHeadLatentMoEEP` distributes the expert heads over a single-node,
+peer-connected NCCL group. Each rank supplies a contiguous BF16 input
+``[local_tokens, heads, head_dim]`` and weights for its contiguous slice of
+``heads / group_size`` heads. The total head count must divide evenly across
+the group. Local token counts can differ and stay fixed for the workspace
+lifetime. Set each process's current CUDA device before constructing the
+workspace, and construct and close it collectively.
+
+By default (``return_mode="direct"``, ``chunks=1``), the combine kernel writes
+to each token owner's output. With ``return_mode="copy_engine"``, combine
+finishes each chunk locally so peer copies can return it while a later chunk
+computes. All ranks choose the same mode and chunk count. The returned tensor
+aliases the workspace and must be consumed or cloned before reuse or close.
+
+.. autosummary::
+    :toctree: ../generated
+
+    MultiHeadLatentMoEWeights
+    prepare_multi_head_latent_moe_weights
+    multi_head_latent_moe
+    MultiHeadLatentMoEEP
+
 Multi-LoRA MoE (BGMV)
 ---------------------
 
