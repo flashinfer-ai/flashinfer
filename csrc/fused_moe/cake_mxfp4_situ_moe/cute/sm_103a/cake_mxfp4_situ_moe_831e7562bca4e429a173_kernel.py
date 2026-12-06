@@ -116,25 +116,25 @@ def kernel_cake_mxfp4_situ_moe_831e7562bca4e429a173(mn_limit: cute.Pointer, num_
     _narrow_count = cute.make_tensor(narrow_count, _flat_layout)
     _all_list = cute.make_tensor(all_list, _flat_layout)
     _all_count = cute.make_tensor(all_count, _flat_layout)
-    rake_w = cute.recast_ptr(smem_raw, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    rake_w = cute.recast_ptr(smem_raw, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _rake_w = cute.make_tensor(rake_w, _flat_layout)
     rake_w_addr = smem + 0
-    rake_n = cute.recast_ptr(smem_raw + 4224, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    rake_n = cute.recast_ptr(smem_raw + 4224, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _rake_n = cute.make_tensor(rake_n, _flat_layout)
     rake_n_addr = smem + 4224
-    rake_a = cute.recast_ptr(smem_raw + 8448, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    rake_a = cute.recast_ptr(smem_raw + 8448, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _rake_a = cute.make_tensor(rake_a, _flat_layout)
     rake_a_addr = smem + 8448
-    agg = cute.recast_ptr(smem_raw + 12672, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    agg = cute.recast_ptr(smem_raw + 12672, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _agg = cute.make_tensor(agg, _flat_layout)
     agg_addr = smem + 12672
-    sum_w = cute.recast_ptr(smem_raw + 12688, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    sum_w = cute.recast_ptr(smem_raw + 12688, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _sum_w = cute.make_tensor(sum_w, _flat_layout)
     sum_w_addr = smem + 12688
-    sum_a = cute.recast_ptr(smem_raw + 12816, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    sum_a = cute.recast_ptr(smem_raw + 12816, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _sum_a = cute.make_tensor(sum_a, _flat_layout)
     sum_a_addr = smem + 12816
-    use_wide_buf = cute.recast_ptr(smem_raw + 12944, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    use_wide_buf = cute.recast_ptr(smem_raw + 12944, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _use_wide_buf = cute.make_tensor(use_wide_buf, _flat_layout)
     use_wide_buf_addr = smem + 12944
     wide_min = cute.make_rmem_tensor((1,), cutlass.Int32)

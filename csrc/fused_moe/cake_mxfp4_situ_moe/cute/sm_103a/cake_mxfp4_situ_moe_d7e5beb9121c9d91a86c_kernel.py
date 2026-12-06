@@ -147,10 +147,10 @@ def kernel_cake_mxfp4_situ_moe_d7e5beb9121c9d91a86c(A: cutlass.GridConstant[Tens
     _token_final_scales = cute.make_tensor(token_final_scales, _flat_layout)
     _tile_idx_to_row_group = cute.make_tensor(tile_idx_to_row_group, _flat_layout)
     _dbg = cute.make_tensor(dbg, _flat_layout)
-    a = cute.recast_ptr(smem_raw + 1024, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Uint8)
+    a = cute.recast_ptr(smem_raw + 1024, swizzle_=cute.make_swizzle(3, 4, 3), dtype=cutlass.Uint8)
     _a = cute.make_tensor(a, _flat_layout)
     a_addr = smem + 1024
-    b = cute.recast_ptr(smem_raw + 66560, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Uint8)
+    b = cute.recast_ptr(smem_raw + 66560, swizzle_=cute.make_swizzle(3, 4, 3), dtype=cutlass.Uint8)
     _b = cute.make_tensor(b, _flat_layout)
     b_addr = smem + 66560
     sfa = cute.recast_ptr(smem_raw + 164864, dtype=cutlass.Uint8)

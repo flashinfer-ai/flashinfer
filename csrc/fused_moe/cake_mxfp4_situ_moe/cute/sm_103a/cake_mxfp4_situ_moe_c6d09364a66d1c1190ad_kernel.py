@@ -150,28 +150,28 @@ def kernel_cake_mxfp4_situ_moe_c6d09364a66d1c1190ad(ids_src: cute.Pointer, weigh
     _wide_expert = cute.make_tensor(wide_expert, _flat_layout)
     _wide_limit = cute.make_tensor(wide_limit, _flat_layout)
     _chunk_counts = cute.make_tensor(chunk_counts, _flat_layout)
-    counts = cute.recast_ptr(smem_raw, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    counts = cute.recast_ptr(smem_raw, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _counts = cute.make_tensor(counts, _flat_layout)
     counts_addr = smem + 0
-    bases = cute.recast_ptr(smem_raw + 4096, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    bases = cute.recast_ptr(smem_raw + 4096, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _bases = cute.make_tensor(bases, _flat_layout)
     bases_addr = smem + 4096
-    warp_sums = cute.recast_ptr(smem_raw + 8192, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    warp_sums = cute.recast_ptr(smem_raw + 8192, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _warp_sums = cute.make_tensor(warp_sums, _flat_layout)
     warp_sums_addr = smem + 8192
-    scan_buf = cute.recast_ptr(smem_raw + 8320, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    scan_buf = cute.recast_ptr(smem_raw + 8320, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _scan_buf = cute.make_tensor(scan_buf, _flat_layout)
     scan_buf_addr = smem + 8320
-    pre_buf = cute.recast_ptr(smem_raw + 8448, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int32)
+    pre_buf = cute.recast_ptr(smem_raw + 8448, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int32)
     _pre_buf = cute.make_tensor(pre_buf, _flat_layout)
     pre_buf_addr = smem + 8448
-    rank_buf = cute.recast_ptr(smem_raw + 12544, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int16)
+    rank_buf = cute.recast_ptr(smem_raw + 12544, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int16)
     _rank_buf = cute.make_tensor(rank_buf, _flat_layout)
     rank_buf_addr = smem + 12544
-    local_buf = cute.recast_ptr(smem_raw + 18688, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int16)
+    local_buf = cute.recast_ptr(smem_raw + 18688, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int16)
     _local_buf = cute.make_tensor(local_buf, _flat_layout)
     local_buf_addr = smem + 18688
-    row_buf = cute.recast_ptr(smem_raw + 24832, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Int16)
+    row_buf = cute.recast_ptr(smem_raw + 24832, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Int16)
     _row_buf = cute.make_tensor(row_buf, _flat_layout)
     row_buf_addr = smem + 24832
     chunk = cute.make_rmem_tensor((1,), cutlass.Int32)
