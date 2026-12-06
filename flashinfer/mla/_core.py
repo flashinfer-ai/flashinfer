@@ -4590,7 +4590,7 @@ def _mla_cake_memo_state(tuner: AutoTuner) -> Optional[tuple]:
     environ = os.environ
     return (
         _autotuner_module._winner_sources_generation,
-        tuple(stack[-1][:3]) if stack else None,
+        (*stack[-1][:3], *stack[-1][4:]) if stack else None,
         # _mla_cake_memo_settings(), inlined.
         (
             environ.get(_AUTOTUNER_LOAD_FROM_FILE_ENV, "0"),

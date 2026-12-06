@@ -1025,6 +1025,7 @@ def autotune(
     skip_ops: str | set[str] | None = None,
     cuda_graph_profile_replays: int | None = None,
     tie_tolerance: float | None = None,
+    use_custom_bucket_mapper: bool | None = None,
 ):
     """Context manager for autotuning with optional file-based caching.
 
@@ -1075,7 +1076,7 @@ def autotune(
 
         round_up: Controls how runtime sizes map to profiled buckets.
             Ignored when ``tuning_buckets`` is given (each op's own mapper
-            is used then).
+            is used then), unless ``use_custom_bucket_mapper=True``.
 
             * ``None`` (default) -- inherit from enclosing ``autotune()``
               context, or ``False`` if there is none.
@@ -1119,11 +1120,25 @@ def autotune(
             separate processes pick the same tactic more often; the kept
             tactic can measure up to ``tie_tolerance`` slower. ``None``
             inherits the enclosing context. Not part of the cache identity.
+        use_custom_bucket_mapper: If ``True``, ``tuning_buckets`` also become
+            the cache keys: every listed size is profiled and stored under its
+            own key, and a runtime size maps to a listed size with
+            ``round_up`` (ceil when ``True``, else floor; clamped to the listed
+            range), for tuning and lookup alike. Use it when the runtime sizes
+            are known in advance (e.g. CUDA graph capture sizes) and each
+            should get its own tactic. Only lookups made under the same
+            ``tuning_buckets``, ``round_up`` and this flag find these keys.
+            ``False`` keeps each op's own mapper (the listed sizes then only
+            choose what is profiled). ``None`` (default) inherits the enclosing
+            context, or ``False`` if there is none. Requires ``tuning_buckets``
+            in this context or an enclosing one.
 
     Raises:
         ValueError: If ``tuning_buckets`` is provided but empty.
         ValueError: If ``cuda_graph_profile_replays`` is less than one.
         ValueError: If ``tie_tolerance`` is negative or at least one.
+        ValueError: If ``use_custom_bucket_mapper=True`` and no
+            ``tuning_buckets`` are in effect.
 
     .. rubric:: Edge-case behaviour
 
@@ -1151,7 +1166,9 @@ def autotune(
     **Using both parameters together** -- ``round_up`` has no effect.  Each
     op's own mapper decides which bucket a runtime size uses, and a size whose
     op bucket no listed size maps to finds no tuned entry inside the context
-    and uses the default tactic.
+    and uses the default tactic.  With ``use_custom_bucket_mapper=True`` the
+    listed sizes are the buckets instead, and ``round_up`` picks the
+    direction.
 
     Examples::
 
@@ -1170,6 +1187,15 @@ def autotune(
         # round_up has no effect together with tuning_buckets
         with autotune(True, tuning_buckets=(100, 300, 600), round_up=True):
             model(inputs)  # profiles at 100, 300, 600
+
+        # The listed sizes are the cache keys; 200 looks up 300
+        with autotune(
+            True,
+            tuning_buckets=(100, 300, 600),
+            round_up=True,
+            use_custom_bucket_mapper=True,
+        ):
+            model(inputs)
 
         # Nested contexts: inner overrides, outer restored on exit
         with autotune(True, tuning_buckets=(128, 256)):
@@ -1201,6 +1227,15 @@ def autotune(
         raise ValueError("cuda_graph_profile_replays must be at least one")
     if tie_tolerance is not None and not 0 <= tie_tolerance < 1:
         raise ValueError("tie_tolerance must be at least 0 and less than 1")
+    if (
+        use_custom_bucket_mapper
+        and tuning_buckets is None
+        and tuner._override_tuning_buckets is None
+    ):
+        raise ValueError(
+            "use_custom_bucket_mapper=True requires tuning_buckets in this "
+            "autotune() context or an enclosing one"
+        )
 
     # Load configs from cache file on entry (if it exists).  The file's
     # entries are added to any configs loaded earlier in this process (for
@@ -1238,6 +1273,7 @@ def autotune(
     current_round_up = override_stack[-1][1] if override_stack else False
     current_profile_replays = override_stack[-1][2] if override_stack else None
     current_tie_tolerance = override_stack[-1][3] if override_stack else None
+    current_custom_mapper = tuner._override_custom_bucket_mapper
     new_buckets = (
         tuple(sorted(set(tuning_buckets)))
         if tuning_buckets is not None
@@ -1252,15 +1288,27 @@ def autotune(
     new_tie_tolerance = (
         tie_tolerance if tie_tolerance is not None else current_tie_tolerance
     )
+    new_custom_mapper = (
+        use_custom_bucket_mapper
+        if use_custom_bucket_mapper is not None
+        else current_custom_mapper
+    )
     pushed = (
         tuning_buckets is not None
         or round_up is not None
         or cuda_graph_profile_replays is not None
         or tie_tolerance is not None
+        or use_custom_bucket_mapper is not None
     )
     if pushed:
         override_stack.append(
-            (new_buckets, new_round_up, new_profile_replays, new_tie_tolerance)
+            (
+                new_buckets,
+                new_round_up,
+                new_profile_replays,
+                new_tie_tolerance,
+                new_custom_mapper,
+            )
         )
 
     scope_token = _tuning_scope.set(object())
@@ -2015,8 +2063,12 @@ def _bundled_configs_hold_runner_class(runner_class_name: str) -> bool:
 # (None means "inherit from enclosing context / use default"), second element
 # is the round_up flag that controls whether runtime shapes are rounded up to
 # the nearest bucket, the third is the optional CUDA graph replay count, and
-# the fourth the optional near-tie tolerance, which leaves TuningConfig alone.
-Override: TypeAlias = tuple[tuple[int, ...] | None, bool, int | None, float | None]
+# the fourth the optional near-tie tolerance, which leaves TuningConfig alone,
+# and the fifth whether the bucket values also map runtime sizes to cache keys
+# (autotune(use_custom_bucket_mapper=True)).
+Override: TypeAlias = tuple[
+    tuple[int, ...] | None, bool, int | None, float | None, bool
+]
 
 # Per-thread stack of Override entries.  The top of the stack (index -1) is
 # the currently active override; inner autotune() contexts push, outer ones pop.
@@ -2243,12 +2295,13 @@ class AutoTuner:
         # Cache overridden TuningConfig objects to keep stable object identity
         # for the nearest-profile LRU cache.
         # Two-level: WeakKeyDictionary[TuningConfig,
-        # Dict[(buckets, round_up, profile_replays), TuningConfig]]
+        # Dict[(buckets, round_up, profile_replays, custom_mapper),
+        # TuningConfig]]
         # keyed by identity so configs that share a hash but carry distinct
         # closures (e.g. gen/map buckets, tensor_initializers) don't collide.
         self._override_config_cache: weakref.WeakKeyDictionary[
             TuningConfig,
-            dict[tuple[tuple[int, ...] | None, bool, int | None], TuningConfig],
+            dict[tuple[tuple[int, ...] | None, bool, int | None, bool], TuningConfig],
         ] = weakref.WeakKeyDictionary()
 
         # Timing backend: globaltimer kernel vs cuda events.
@@ -2618,6 +2671,13 @@ class AutoTuner:
         if stack:
             return stack[-1][2]
         return None
+
+    @property
+    def _override_custom_bucket_mapper(self) -> bool:
+        """Whether the active override's buckets are also the cache keys."""
+        stack = self._get_override_stack()
+        # Entries pushed with only the first four fields leave it unset.
+        return bool(stack[-1][4]) if stack and len(stack[-1]) > 4 else False
 
     @property
     def _tie_tolerance(self) -> float:
@@ -3169,9 +3229,10 @@ class AutoTuner:
         buckets = self._override_tuning_buckets
         round_up_flag = self._override_round_up
         profile_replays = self._override_cuda_graph_profile_replays
+        custom_mapper = buckets is not None and self._override_custom_bucket_mapper
 
         per_config = self._override_config_cache.get(tuning_config)
-        cache_key = (buckets, round_up_flag, profile_replays)
+        cache_key = (buckets, round_up_flag, profile_replays, custom_mapper)
         if per_config is not None and cache_key in per_config:
             return per_config[cache_key]
 
@@ -3179,7 +3240,12 @@ class AutoTuner:
         for spec in tuning_config.dynamic_tensor_specs:
             new_gen: tuple[int, ...] | Callable[[int], Iterable[int]]
             new_map: Callable[[int], int]
-            if buckets is not None:
+            if custom_mapper and buckets is not None:
+                # autotune(use_custom_bucket_mapper=True): every listed size is
+                # profiled and is its own key; round_up picks the direction.
+                new_gen = tuple(sorted(set(buckets)))
+                new_map = make_bucket_mapper(new_gen, round_map=round_up_flag)
+            elif buckets is not None:
                 # Keep the op's own mapper so tuning and inference build the
                 # same cache key even if the largest bucket is off the op's grid
                 # (e.g. 21504 vs. 32768).
