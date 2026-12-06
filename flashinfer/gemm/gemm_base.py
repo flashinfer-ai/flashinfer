@@ -83,6 +83,7 @@ from .gemm_mm_fp4_cute_dsl import (
     _mm_fp4_cache_key,
     mm_fp4_l2_policy,
     _mm_mxfp8_cache_key,
+    _mm_mxfp8_use_clc_scheduler,
     _prepare_alpha_for_launch,
     per_token_alpha_mode,
     precompile_mm_fp4_tactics,
@@ -8422,6 +8423,16 @@ def _cute_dsl_gemm_mxfp8_runner(
             sf_n = (kernel_n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            from ..cute_dsl.utils import get_max_active_clusters
+
+            use_clc_scheduler = _mm_mxfp8_use_clc_scheduler(
+                mma_tiler_mn,
+                cluster_shape_mn,
+                kernel_m,
+                kernel_n,
+                split_k_slices if is_split_k else 1,
+                get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1]),
+            )
             cache_key = _mm_mxfp8_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
@@ -8431,6 +8442,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 enable_pdl,
                 out_dtype,
                 split_k_slices,
+                use_clc_scheduler,
             )
 
             make_kernel: Callable[[], object]
@@ -8449,6 +8461,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                     cluster_shape_mn,
                     use_prefetch,
                     enable_pdl,
+                    use_clc_scheduler=use_clc_scheduler,
                 )
 
             compiled_gemm, _ = _compile_block_scaled_gemm(

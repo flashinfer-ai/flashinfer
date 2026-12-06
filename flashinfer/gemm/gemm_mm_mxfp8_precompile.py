@@ -18,6 +18,7 @@ from .gemm_mm_fp4_cute_dsl import (
     _blockscaled_mxfp8_gemm_cache_key_files,
     _make_blockscaled_gemm_compile_fn,
     _mm_mxfp8_cache_key,
+    _mm_mxfp8_use_clc_scheduler,
     _mxfp8_blockscaled_kernel_disk_name,
 )
 
@@ -54,14 +55,14 @@ def _mm_mxfp8_precompile_worker(payload):
             Sm100BlockScaledSplitKGemmKernel,
         )
 
-        sf_vec_size, tile, cluster, swap, prefetch, pdl, dtype, slices = payload[
+        sf_vec_size, tile, cluster, swap, prefetch, pdl, dtype, slices, clc = payload[
             "cache_key"
         ]
         kernel = (
             Sm100BlockScaledSplitKGemmKernel(sf_vec_size, tile, slices, pdl)
             if slices > 1
             else Sm100BlockScaledPersistentDenseGemmKernel(
-                sf_vec_size, tile, cluster, prefetch, pdl
+                sf_vec_size, tile, cluster, prefetch, pdl, use_clc_scheduler=clc
             )
         )
         compile_fn = _make_blockscaled_gemm_compile_fn(
@@ -170,20 +171,31 @@ def precompile_mm_mxfp8_tactics(
             max_clusters = {}
             payloads = {}
             for tile, cluster, swap, prefetch, slices in tactics:
-                key = _mm_mxfp8_cache_key(
-                    32, tile, cluster, swap, prefetch, enable_pdl, out_dtype, slices
-                )
-                if (device_index, key) in kernel_cache:
-                    continue
                 cluster_size = cluster[0] * cluster[1] * slices
                 if cluster_size not in max_clusters:
                     max_clusters[cluster_size] = get_max_active_clusters(cluster_size)
                 mac = max_clusters[cluster_size]
+                kernel_m, kernel_n = (n, m) if swap else (m, n)
+                clc = _mm_mxfp8_use_clc_scheduler(
+                    tile, cluster, kernel_m, kernel_n, slices, mac
+                )
+                key = _mm_mxfp8_cache_key(
+                    32,
+                    tile,
+                    cluster,
+                    swap,
+                    prefetch,
+                    enable_pdl,
+                    out_dtype,
+                    slices,
+                    clc,
+                )
+                if (device_index, key) in kernel_cache:
+                    continue
                 name = _mxfp8_blockscaled_kernel_disk_name(key, 1, mac)
                 spec = JitSpecCuteDsl("mm_mxfp8", name, None, source_hash)
                 if spec.is_compiled:
                     continue
-                kernel_m, kernel_n = (n, m) if swap else (m, n)
                 payloads[name] = dict(
                     kernel_name=name,
                     cache_key=key,
