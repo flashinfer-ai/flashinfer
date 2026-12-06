@@ -181,9 +181,10 @@ def resolve_sparse_d576_reload_plan(
     compiled for the top-k capacity rounded up to whole 128-key tiles (it uses
     the capacity only through its tile count). Below one wave the plan splits
     each top-k list over ``split_kv`` CTAs (and the 512 V columns over
-    ``head_dim_ctas``); the parallel GMEM reducer, launched with PDL, merges
-    the partials and publishes natural-log LSE. The split is fixed per plan,
-    so a CUDA graph captured from it uses one compiled kernel.
+    ``head_dim_ctas``); the parallel GMEM reducer, PDL-launched under the
+    plan's ``enable_pdl``, merges the partials and publishes natural-log LSE.
+    The split is fixed per plan, so a CUDA graph captured from it uses one
+    compiled kernel.
     """
     import cutlass
 

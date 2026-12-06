@@ -97,6 +97,8 @@ class ContextCompileSpec:
     scale_types: tuple[bool, bool] = (False, False)
     # A Sage plan's prepared scale layout; the kernel reads the scales.
     sage_scale_layout: SageScaleLayout | None = None
+    # Programmatic dependent launch with its in-kernel wait and release.
+    enable_pdl: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,10 +128,17 @@ class PagedContextCompileSpec:
     runtime_lengths: bool = False
     shape_signature: tuple[int, ...] = ()
     scale_types: tuple[bool, bool] = (False, False)
+    # Programmatic dependent launch with its in-kernel wait and release.
+    enable_pdl: bool = False
 
 
-def build_context_sage_state(geometry: ContextPlanGeometry) -> SagePreparedScales:
-    """Allocate a plan's prepared scale buffer and compile its prepare launch."""
+def build_context_sage_state(
+    geometry: ContextPlanGeometry, *, enable_pdl: bool
+) -> SagePreparedScales:
+    """Allocate a plan's prepared scale buffer and compile its prepare launch.
+
+    The prepare launch takes the attention launch's ``enable_pdl``.
+    """
 
     return build_sage_prepared_scales(
         context_sage_layout(geometry),
@@ -142,6 +151,7 @@ def build_context_sage_state(geometry: ContextPlanGeometry) -> SagePreparedScale
         head_dim=geometry.head_dim,
         device=geometry.device,
         device_index=geometry.device_index,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -152,6 +162,7 @@ def context_compile_spec(
     lse_mode: str = "none",
     use_attention_sinks: bool = False,
     scale_types: tuple[bool, bool] = (False, False),
+    enable_pdl: bool = False,
 ) -> ContextCompileSpec:
     """Keep resource/precision choices static and ordinary lengths runtime."""
     fixed_seqlen = geometry.sage is not None or geometry.vc is not None
@@ -193,6 +204,7 @@ def context_compile_spec(
         sage_scale_layout=(
             context_sage_layout(geometry) if geometry.sage is not None else None
         ),
+        enable_pdl=enable_pdl,
     )
 
 
@@ -329,6 +341,7 @@ def get_compiled_context(
         sage_scale_layout=sage_scale_layout,
         # The QK8 K-scale table is sized from the K/V rows of the fixed plan.
         max_kv_len=fixed_kv_rows(max_seq_len_k, compile_spec.vc) if vc_qk8 else None,
+        enable_pdl=compile_spec.enable_pdl,
     )
     if vc_attention and torch.cuda.get_device_capability(device_index) == (10, 7):
         raise ValueError(
@@ -703,6 +716,7 @@ def get_compiled_paged_context(
         umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
         page_size=page_size,
         max_kv_len=compile_spec.max_kv_len,
+        enable_pdl=compile_spec.enable_pdl,
     )
     fmha.cfg.lse_mode = compile_spec.lse_mode
     fmha.cfg.use_attention_sinks = compile_spec.use_attention_sinks
@@ -865,6 +879,7 @@ def paged_context_compile_spec(
     lse_mode: str = "none",
     use_attention_sinks: bool = False,
     scale_types: tuple[bool, bool] = (False, False),
+    enable_pdl: bool = False,
 ) -> PagedContextCompileSpec:
     """Build the paged compile key, including separate QK and PV dtype keys."""
     return PagedContextCompileSpec(
@@ -891,4 +906,5 @@ def paged_context_compile_spec(
         use_attention_sinks=use_attention_sinks,
         scale_types=scale_types,
         scheduler=resolve_paged_context_scheduler(geometry),
+        enable_pdl=enable_pdl,
     )

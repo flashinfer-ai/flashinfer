@@ -1339,7 +1339,7 @@ def _same_bytes(a, b):
 
 def _pdl_outputs(run_test, check_config, profile, wait_after_prologue):
     """Run ``run_test`` (an existing oracle and replay test) with each attention
-    kernel compiled with ``use_pdl`` and ``wait_after_prologue`` as its
+    kernel compiled with ``enable_pdl`` and ``wait_after_prologue`` as its
     ``pdl_wait_after_prologue``, each launch preceded by the late predecessor
     (_late_inputs), its compiled configs checked, and ``profile`` instead of the
     policy's schedule when one is given.
@@ -1366,7 +1366,7 @@ def _pdl_outputs(run_test, check_config, profile, wait_after_prologue):
 
     def checked_compile(spec):
         kernel = copy.copy(spec.kernel)
-        kernel.use_pdl = True
+        kernel.enable_pdl = True
         kernel.pdl_wait_after_prologue = wait_after_prologue
         spec = replace(
             spec,

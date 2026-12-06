@@ -28,6 +28,7 @@ from ....common.hardware import is_sm107_compile_target
 from ....common.split_kv_mode import select_split_kv_modes
 from .config import (
     FmhaDecodeConfig,
+    resolve_effective_pdl,
     LAUNCH_SELECTION_FIELDS,
     MMA_SELECTION_FIELDS,
     apply_config_source,
@@ -632,8 +633,9 @@ def make_decode_config(
     """Build the static decode kernel config and apply auto-selection policy.
 
     When no launch-shape inputs are supplied, this is the simple static config
-    constructor: it reads only ``FmhaDecodeConfig`` fields from ``args`` and
-    applies static profile defaults. When launch-shape inputs are supplied, it
+    constructor: it reads only ``FmhaDecodeConfig`` fields from ``args``,
+    applies static profile defaults and resolves the effective ``use_pdl``
+    with the same rule as step 6. When launch-shape inputs are supplied, it
     additionally runs the decode kernel-selection workflow below.
 
     ``q_dtype``, ``k_dtype``, and ``v_dtype`` select independent storage types.
@@ -676,7 +678,10 @@ def make_decode_config(
        reducer with inline reduction as a support fallback. A jointly scored
        recipe keeps its exact fanout; the legacy launch path may search
        downward for a one-wave cluster split.
-    6. Validate the final profile combination before returning the config.
+    6. Resolve the effective ``use_pdl`` (``resolve_effective_pdl``): every
+       step above runs with PDL off, so PDL never changes the selected launch;
+       a requested PDL launch keeps it only when ``supports_pdl``. Validate
+       the final profile combination before returning the config.
 
     Outside joint grouped-Q selection, attention-sink paths retain their
     existing launch mode. Explicit launch modes are still validated.
@@ -732,6 +737,10 @@ def make_decode_config(
     validate_sliding_window_args(sliding_window_causal, attention_window_size)
     cfg = FmhaDecodeConfig(headdim=headdim)
     explicit_fields = apply_config_source(cfg, args)
+    # PDL never steers launch selection: every probe below runs with it off,
+    # and the effective flag is resolved once the launch mode is final.
+    requested_pdl = cfg.use_pdl
+    cfg.use_pdl = False
     # Policy selection uses the planned lengths; only the compiled program
     # replaces them with runtime operands.
     fixed_seqlen = cfg.fixed_seqlen
@@ -956,6 +965,8 @@ def make_decode_config(
     validate_mixed_kv_dtype_profile(cfg)
     validate_kv256_static_config(cfg)
     finalize_warp_roles(cfg)
+
+    resolve_effective_pdl(cfg, requested_pdl)
 
     validate_profile_support(
         cfg=cfg,
