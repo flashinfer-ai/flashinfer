@@ -174,3 +174,46 @@ def test_device_lengths_use_the_declared_bound(monkeypatch):
     short = dict(layout="NHD", max_q=256, kv_lens=DeviceOnly())
     assert not route(monkeypatch, [64] * 4, [32768] * 4, **short)
     assert route(monkeypatch, [64, 64, 64, 256], [32768] * 4, **short)
+
+
+def versus_trtllm_gen(monkeypatch, qs, ks, **changes):
+    return route(monkeypatch, qs, ks, versus_trtllm_gen=True, **changes)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+def test_against_trtllm_gen_short_chunks_need_a_cache_over_8k(monkeypatch, dim):
+    # D256 short chunks over caches above 32K are outside the base rule.
+    kw = dict(head_dim_qk=dim, head_dim_vo=dim)
+    assert route(monkeypatch, [64] * 4, [8192] * 4, **kw)
+    assert not versus_trtllm_gen(monkeypatch, [64] * 4, [8192] * 4, **kw)
+    assert versus_trtllm_gen(monkeypatch, [64] * 4, [8193] * 4, **kw)
+    assert versus_trtllm_gen(monkeypatch, [128, 16], [32768, 2048], **kw)
+
+
+def test_against_trtllm_gen_long_queries_need_a_large_fresh_d128_prompt(monkeypatch):
+    floor = 128 * 1024 * 1024
+    # 32 heads over a fresh 2048-token prompt sit just above the floor at 64 heads,
+    # below it at 32.
+    assert causal_work(64, [2048], [2048]) >= floor > causal_work(32, [2048], [2048])
+    assert versus_trtllm_gen(monkeypatch, [2048], [2048], hq=64, hk=8)
+    assert not versus_trtllm_gen(monkeypatch, [2048], [2048], hq=32, hk=8)
+    assert versus_trtllm_gen(monkeypatch, [2048] * 4, [2048] * 4, hq=32, hk=8)
+    # Fewer than 32 heads, a cached prefix, or another head dim: trtllm-gen.
+    assert not versus_trtllm_gen(monkeypatch, [8192], [8192], hq=16, hk=2)
+    assert not versus_trtllm_gen(monkeypatch, [2048] * 4, [8192] * 4, hq=64, hk=8)
+    for dim in (64, 256):
+        assert route(monkeypatch, [8192], [8192], head_dim_qk=dim, head_dim_vo=dim)
+        assert not versus_trtllm_gen(
+            monkeypatch, [8192], [8192], head_dim_qk=dim, head_dim_vo=dim
+        )
+
+
+def test_against_trtllm_gen_narrows_the_base_rule(monkeypatch):
+    for qs, ks in (
+        ([64] * 4, [16384] * 4),
+        ([2048] * 4, [2048] * 4),
+        ([512], [512]),
+        ([1024] * 2, [33792] * 2),
+    ):
+        if versus_trtllm_gen(monkeypatch, qs, ks):
+            assert route(monkeypatch, qs, ks)
