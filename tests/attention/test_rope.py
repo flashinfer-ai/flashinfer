@@ -2378,6 +2378,330 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         )
 
 
+def _call_rope_with_tensors(function, uses_pos_ids, q, k, **kwargs):
+    nnz = q.size(0)
+    if uses_pos_ids:
+        pos_ids = torch.arange(nnz, dtype=torch.int32, device=q.device)
+        return function(q, k, pos_ids, **kwargs)
+    indptr = torch.tensor([0, nnz], dtype=torch.int32, device=q.device)
+    offsets = torch.zeros((1,), dtype=torch.int32, device=q.device)
+    return function(q, k, indptr, offsets, **kwargs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function,uses_pos_ids", ROPE_ENTRY_POINTS, ids=ROPE_ENTRY_POINT_IDS
+)
+@pytest.mark.parametrize("bad_tensor", ["q", "k"])
+def test_rope_rejects_strided_last_dim(function, uses_pos_ids, bad_tensor):
+    nnz, nheads, head_dim = 4, 2, 128
+    q = torch.randn((nnz, nheads, head_dim), dtype=torch.float16, device="cuda")
+    k = torch.randn((nnz, nheads, head_dim), dtype=torch.float16, device="cuda")
+    strided = torch.randn(
+        (nnz, nheads, head_dim * 2), dtype=torch.float16, device="cuda"
+    )[..., ::2]
+    if bad_tensor == "q":
+        q = strided
+    else:
+        k = strided
+    with pytest.raises(RuntimeError, match=r"contiguous at last dimension"):
+        _call_rope_with_tensors(function, uses_pos_ids, q, k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function,uses_pos_ids", ROPE_ENTRY_POINTS, ids=ROPE_ENTRY_POINT_IDS
+)
+@pytest.mark.parametrize("bad_tensor", ["q", "k"])
+def test_rope_rejects_unaligned_pointer(function, uses_pos_ids, bad_tensor):
+    nnz, nheads, head_dim = 4, 2, 128
+    q = torch.randn((nnz, nheads, head_dim), dtype=torch.float16, device="cuda")
+    k = torch.randn((nnz, nheads, head_dim), dtype=torch.float16, device="cuda")
+    misaligned = torch.randn(
+        nnz * nheads * head_dim + 1, dtype=torch.float16, device="cuda"
+    )[1:].view(nnz, nheads, head_dim)
+    if bad_tensor == "q":
+        q = misaligned
+    else:
+        k = misaligned
+    with pytest.raises(ValueError, match=r"16-byte boundary"):
+        _call_rope_with_tensors(function, uses_pos_ids, q, k)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function,uses_pos_ids", ROPE_ENTRY_POINTS, ids=ROPE_ENTRY_POINT_IDS
+)
+def test_rope_rejects_unaligned_outer_stride(function, uses_pos_ids):
+    nnz, head_dim = 4, 128
+    # Case 1: token stride (stride(0)) is not a multiple of 16 bytes (2 * 129 * 2 = 516B).
+    q_bad_s0 = torch.randn((nnz, 2, head_dim + 1), dtype=torch.float16, device="cuda")[
+        ..., :head_dim
+    ]
+    k_s0 = torch.randn((nnz, 2, head_dim), dtype=torch.float16, device="cuda")
+    with pytest.raises(ValueError, match=r"stride\(0\).*not a multiple of 16"):
+        _call_rope_with_tensors(function, uses_pos_ids, q_bad_s0, k_s0)
+
+    # Case 2: token stride is 16B-aligned (8 * 129 * 2 = 2064B), while head stride
+    # (stride(1) = 129 * 2 = 258B) is not a multiple of 16 bytes.
+    q_bad_s1 = torch.randn((nnz, 8, head_dim + 1), dtype=torch.float16, device="cuda")[
+        ..., :head_dim
+    ]
+    assert (q_bad_s1.stride(0) * q_bad_s1.element_size()) % 16 == 0
+    assert (q_bad_s1.stride(1) * q_bad_s1.element_size()) % 16 != 0
+    k_s1 = torch.randn((nnz, 2, head_dim), dtype=torch.float16, device="cuda")
+    with pytest.raises(ValueError, match=r"stride\(1\).*not a multiple of 16"):
+        _call_rope_with_tensors(function, uses_pos_ids, q_bad_s1, k_s1)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function,uses_pos_ids", ROPE_ENTRY_POINTS, ids=ROPE_ENTRY_POINT_IDS
+)
+@pytest.mark.parametrize(
+    "head_dim,rotary_dim,interleave",
+    [
+        (128, -2, False),
+        (128, 3, False),
+        (128, 8, False),
+        (128, 10, True),
+        (512, 48, False),
+    ],
+)
+def test_rope_rejects_incompatible_rotary_dim(
+    function, uses_pos_ids, head_dim, rotary_dim, interleave
+):
+    q = torch.randn((2, 2, head_dim), dtype=torch.float16, device="cuda")
+    k = torch.randn((2, 2, head_dim), dtype=torch.float16, device="cuda")
+    with pytest.raises(ValueError, match=r"rotary_dim"):
+        _call_rope_with_tensors(
+            function, uses_pos_ids, q, k, rotary_dim=rotary_dim, interleave=interleave
+        )
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function,uses_pos_ids", ROPE_ENTRY_POINTS, ids=ROPE_ENTRY_POINT_IDS
+)
+def test_rope_rotary_dim_zero_preserves_input(function, uses_pos_ids):
+    q = torch.randn((2, 2, 128), dtype=torch.float16, device="cuda")
+    k = torch.randn((2, 2, 128), dtype=torch.float16, device="cuda")
+    q_ref, k_ref = q.clone(), k.clone()
+    out = _call_rope_with_tensors(function, uses_pos_ids, q, k, rotary_dim=0)
+    torch.cuda.synchronize()
+    if out is None:
+        assert torch.equal(q, q_ref)
+        assert torch.equal(k, k_ref)
+    else:
+        assert torch.equal(out[0], q_ref)
+        assert torch.equal(out[1], k_ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function,uses_pos_ids",
+    ROPE_ENTRY_POINTS[4:],
+    ids=ROPE_ENTRY_POINT_IDS[4:],
+)
+def test_rope_head_dim_512_16b_aligned_not_32b_aligned(function, uses_pos_ids):
+    nnz, nheads, head_dim = 2, 2, 512
+    raw = torch.randn(nnz * nheads * head_dim + 8, dtype=torch.float16, device="cuda")
+    offset = 8 if (raw.data_ptr() % 32 == 0) else 0
+    q = raw[offset : offset + nnz * nheads * head_dim].view(nnz, nheads, head_dim)
+    assert q.data_ptr() % 32 == 16
+    k = torch.randn((nnz, nheads, head_dim), dtype=torch.float16, device="cuda")
+    q_out, k_out = _call_rope_with_tensors(function, uses_pos_ids, q, k)
+    q_ref, k_ref = _call_rope_with_tensors(
+        function, uses_pos_ids, q.contiguous().clone(), k
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(q_out, q_ref, atol=0, rtol=0)
+    torch.testing.assert_close(k_out, k_ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+def test_rope_outer_stride_roles_and_singleton_exemption():
+    nnz, nheads, head_dim = 4, 2, 128
+    q_base = torch.randn((1, nheads, head_dim), dtype=torch.float16, device="cuda")
+    k = torch.randn((nnz, nheads, head_dim), dtype=torch.float16, device="cuda")
+    indptr = torch.tensor([0, nnz], dtype=torch.int32, device="cuda")
+    offsets = torch.zeros((1,), dtype=torch.int32, device="cuda")
+
+    # Read-only broadcast input (stride(0) == 0) is valid out-of-place.
+    q_bcast = q_base.expand(nnz, nheads, head_dim)
+    q_out, _ = flashinfer.apply_rope(q_bcast, k, indptr, offsets)
+    q_ref, _ = flashinfer.apply_rope(q_bcast.contiguous(), k, indptr, offsets)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(q_out, q_ref, atol=0, rtol=0)
+
+    # Zero stride on an active output dim must be rejected (in-place aliases output).
+    with pytest.raises(ValueError, match=r"must be positive when size\(0\) > 1"):
+        flashinfer.apply_rope_inplace(q_bcast, k.clone(), indptr, offsets)
+
+    # Singleton outer dim (size(1) == 1) with non-16B head stride (258B) is exempted
+    # while token stride (8 * 129 * 2 = 2064B) stays 16B-aligned across nnz=2 tokens.
+    q_single = torch.randn((2, 8, head_dim + 1), dtype=torch.float16, device="cuda")[
+        :, :1, :head_dim
+    ]
+    assert (q_single.stride(0) * q_single.element_size()) % 16 == 0
+    assert (q_single.stride(1) * q_single.element_size()) % 16 != 0
+    k_single = torch.randn((2, 1, head_dim), dtype=torch.float16, device="cuda")
+    indptr2 = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
+    q_s_out, _ = flashinfer.apply_rope(q_single, k_single, indptr2, offsets)
+    q_single_contig = q_single.contiguous().clone()
+    q_s_ref, _ = flashinfer.apply_rope(q_single_contig, k_single, indptr2, offsets)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(q_s_out, q_s_ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "op_name",
+    [
+        "apply_rope",
+        "apply_rope_pos_ids",
+        "apply_rope_pos_ids_cos_sin_cache",
+        "apply_llama31_rope",
+        "apply_llama31_rope_pos_ids",
+    ],
+)
+def test_rope_ffi_output_contract(op_name):
+    nnz, nqo, nkv, head_dim = 4, 2, 2, 128
+    q = torch.randn((nnz, nqo, head_dim), dtype=torch.float16, device="cuda")
+    k = torch.randn((nnz, nkv, head_dim), dtype=torch.float16, device="cuda")
+    indptr = torch.tensor([0, nnz], dtype=torch.int32, device="cuda")
+    offsets = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    pos_ids = torch.arange(nnz, dtype=torch.int32, device="cuda")
+    cos_sin_cache = torch.randn((16, head_dim), dtype=torch.float32, device="cuda")
+    mod = flashinfer.rope.get_rope_module()
+
+    def invoke(q_out, k_out):
+        if op_name == "apply_rope":
+            mod.apply_rope(
+                q, k, q_out, k_out, indptr, offsets, head_dim, False, 1.0, 1e4
+            )
+        elif op_name == "apply_rope_pos_ids":
+            mod.apply_rope_pos_ids(
+                q, k, q_out, k_out, pos_ids, head_dim, False, 1.0, 1e4
+            )
+        elif op_name == "apply_rope_pos_ids_cos_sin_cache":
+            mod.apply_rope_pos_ids_cos_sin_cache(
+                q, k, q_out, k_out, cos_sin_cache, pos_ids, False
+            )
+        elif op_name == "apply_llama31_rope":
+            mod.apply_llama31_rope(
+                q,
+                k,
+                q_out,
+                k_out,
+                indptr,
+                offsets,
+                head_dim,
+                False,
+                8.0,
+                5e5,
+                1.0,
+                4.0,
+                8192.0,
+            )
+        else:
+            mod.apply_llama31_rope_pos_ids(
+                q, k, q_out, k_out, pos_ids, head_dim, False, 8.0, 5e5, 1.0, 4.0, 8192.0
+            )
+
+    k_ok = torch.empty_like(k)
+    with pytest.raises(RuntimeError, match=r"3D tensor"):
+        invoke(torch.empty((nnz, head_dim), dtype=torch.float16, device="cuda"), k_ok)
+    with pytest.raises(RuntimeError, match=r"mismatch"):
+        invoke(
+            torch.empty((nnz - 1, nqo, head_dim), dtype=torch.float16, device="cuda"),
+            k_ok,
+        )
+    with pytest.raises(RuntimeError, match=r"dtype must match"):
+        invoke(torch.empty_like(q, dtype=torch.bfloat16), k_ok)
+    with pytest.raises(RuntimeError, match=r"contiguous at last dimension"):
+        q_strided_out = torch.empty(
+            (nnz, nqo, head_dim * 2), dtype=torch.float16, device="cuda"
+        )[..., ::2]
+        invoke(q_strided_out, k_ok)
+    with pytest.raises(ValueError, match=r"must be positive when size\(0\) > 1"):
+        q_zero_stride_out = torch.empty(
+            (1, nqo, head_dim), dtype=torch.float16, device="cuda"
+        ).expand(nnz, nqo, head_dim)
+        invoke(q_zero_stride_out, k_ok)
+
+    # Output-only misaligned pointer (inputs stay 16B-aligned): vector-only ops reject,
+    # while cos_sin_cache takes its scalar fallback and matches the contiguous output.
+    q_mis_out = torch.empty(
+        nnz * nqo * head_dim + 1, dtype=torch.float16, device="cuda"
+    )[1:].view(nnz, nqo, head_dim)
+    if op_name == "apply_rope_pos_ids_cos_sin_cache":
+        q_ref_out = torch.empty_like(q)
+        k_ref_out = torch.empty_like(k)
+        invoke(q_mis_out, k_ok)
+        invoke(q_ref_out, k_ref_out)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(q_mis_out, q_ref_out, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(k_ok, k_ref_out, atol=1e-3, rtol=1e-3)
+    else:
+        with pytest.raises(ValueError, match=r"16-byte boundary"):
+            invoke(q_mis_out, k_ok)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize(
+    "function",
+    [flashinfer.apply_rope, flashinfer.apply_llama31_rope],
+    ids=["apply_rope", "apply_llama31_rope"],
+)
+def test_rope_empty_ragged_strided_view_allowed(function):
+    q = torch.empty((0, 2, 256), dtype=torch.float16, device="cuda")[..., ::2]
+    k = torch.empty((0, 2, 256), dtype=torch.float16, device="cuda")[..., ::2]
+    indptr = torch.zeros((2,), dtype=torch.int32, device="cuda")
+    offsets = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    q_out, k_out = function(q, k, indptr, offsets)
+    torch.cuda.synchronize()
+    assert q_out.shape == (0, 2, 128)
+    assert k_out.shape == (0, 2, 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+def test_rope_quantize_fp8_compact_24b_row():
+    # Regression guard: non-16B-aligned FP8 output rows (24B) must keep working.
+    device = "cuda"
+    torch.manual_seed(0)
+    num_tokens, num_heads, rope_dim = 2, 2, 24
+    pos_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    rope_ref = RotaryEmbedding(
+        rope_dim, rope_dim, num_tokens, 10000, True, torch.float32, device
+    )
+    q_in = torch.randn(
+        (num_tokens, num_heads, rope_dim), dtype=torch.float16, device=device
+    )
+    k_in = torch.randn(
+        (num_tokens, num_heads, rope_dim), dtype=torch.float16, device=device
+    )
+    q_nope = torch.empty((num_tokens, num_heads, 0), dtype=torch.float16, device=device)
+    k_nope = torch.empty((num_tokens, num_heads, 0), dtype=torch.float16, device=device)
+    q_ref, k_ref = rope_ref.forward_native(pos_ids, q_in, k_in)
+    q_out, k_out, _, _ = flashinfer.rope.rope_quantize_fp8(
+        q_in, k_in, q_nope, k_nope, rope_ref.cos_sin_cache, pos_ids, is_neox=True
+    )
+    torch.cuda.synchronize()
+    assert q_out.shape == (num_tokens, num_heads, rope_dim)
+    assert k_out.shape == (num_tokens, num_heads, rope_dim)
+    torch.testing.assert_close(
+        q_out.float(), q_ref.to(torch.float8_e4m3fn).float(), atol=0.125, rtol=0.125
+    )
+    torch.testing.assert_close(
+        k_out.float(), k_ref.to(torch.float8_e4m3fn).float(), atol=0.125, rtol=0.125
+    )
+
+
 if __name__ == "__main__":
     # test_rope(2, 1, 8, 8, 1, 128, "llama", 1.0, False)
     # test_rope_pos_ids(2, 1, 8, 8, 1, 128, "llama31", 1.0, False)
