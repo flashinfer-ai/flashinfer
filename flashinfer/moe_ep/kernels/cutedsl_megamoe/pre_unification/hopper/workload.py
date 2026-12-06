@@ -347,6 +347,18 @@ def select_fp8_forward_geometry(
             # Narrow blockwise rows at moderate density: native N256 without
             # the token-pair cluster (3-14%).
             return _forward_geometry(False, 64, 256, 128)
+        if not per_tensor and ep == 8 and h >= 4096 and mu >= 32:
+            # Wide EP8 blockwise rows: native N256 with a 2-CTA token cluster,
+            # tail-split pairs and one-wave grouping avoids swap-AB weight
+            # re-reads at mu=32 and group_hint=264 overhead at mu=64-1024.
+            return _forward_geometry(
+                False, 64, 256, 128, (2, 1), tail=True, group=None,
+            )
+        if not per_tensor and ep == 8 and h < 4096 and mu >= 128:
+            # Narrow EP8 blockwise rows at high density: native N256 without
+            # a cluster and with one-wave grouping avoids cluster/group
+            # overhead.
+            return _forward_geometry(False, 64, 256, 128, group=None)
     if generate_c and deterministic:
         token_tile = _short_fp8_token_tile(workload)
         if token_tile is not None:
