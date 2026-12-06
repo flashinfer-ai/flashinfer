@@ -873,8 +873,9 @@ def _should_use_n32_tensor_state_decay(
 def _pad_beta_tma_source(beta_flat, *, total_tokens: int, num_heads: int):
     """Allocate an encodable beta carrier for the fixed 8x32 TMA box.
 
-    The descriptor row pitch must be a multiple of 16 bytes, so the BF16 head
-    extent is rounded up to eight rather than merely clamped to eight.  The
+    The descriptor base address and row pitch must be multiples of 16 bytes,
+    so the BF16 head extent is rounded up to eight rather than merely clamped
+    to eight, and a beta at another address takes the carrier too.  The
     valid rectangle is refreshed by ``launch()``; keeping that copy in the
     launch stream makes in-place updates visible to CUDA Graph replay.
     """
@@ -886,6 +887,7 @@ def _pad_beta_tma_source(beta_flat, *, total_tokens: int, num_heads: int):
         total_tokens >= BF16_M128_CHUNK
         and num_heads >= BF16_BETA_TMA_MIN_HEADS
         and (beta_flat.stride(0) * beta_flat.element_size() % 16 == 0)
+        and beta_flat.data_ptr() % 16 == 0
     ):
         return beta_flat
     padded_tokens = max(total_tokens, BF16_M128_CHUNK)
@@ -8028,6 +8030,66 @@ def flush_deferred_rebind(impl) -> None:
             sub._keepalive = keepalive
 
 
+# One empty tensor per (dtype, device) stands in for every released argument.
+_RELEASED_ARGUMENTS: dict[tuple, Any] = {}
+
+
+def release_prepared_launch(impl, plan: RebindPlan) -> None:
+    """Drop a prepared launch's references to the caller tensors it is bound to.
+
+    Every argument that aliases a caller tensor becomes an empty tensor of its
+    dtype, and the keepalives hold only launch-owned buffers, so the caller's
+    tensors are freed with the caller's own references.  A launch already
+    enqueued keeps working: the caching allocator orders a freed block's next
+    use after it on the stream.  The next :func:`rebind_prepared_launch` must
+    re-point every input (``changed=None``); each described source then counts
+    as moved, so its descriptors are re-encoded.
+    """
+    import torch
+
+    impl.__dict__.pop("_deferred_rebind", None)
+    _invalidate_launch_records(impl)
+    containers = _rebind_containers(impl)
+    touched: set[str] = set()
+    for spec in plan.views:
+        container = containers[spec.container]
+        device = container[spec.key].device
+        empty = _RELEASED_ARGUMENTS.get((spec.dtype, device))
+        if empty is None:
+            empty = torch.empty(0, dtype=spec.dtype, device=device)
+            _RELEASED_ARGUMENTS[(spec.dtype, device)] = empty
+        container[spec.key] = empty
+        for alias in spec.aliases:
+            container[alias] = empty
+        touched.add(spec.container)
+    _publish_rebind_containers(impl, containers, touched)
+    impl._keepalive = plan.owned_keepalive
+    for sub_name, owned in plan.sub_owned_keepalive.items():
+        sub = getattr(impl, sub_name, None)
+        if sub is not None:
+            sub._keepalive = owned
+
+
+def _publish_rebind_containers(impl, containers: dict, touched: set) -> None:
+    """Copy re-pointed container entries to the owners' derived records."""
+    for container_name in touched:
+        container = containers[container_name]
+        owner, base = _rebind_owner(impl, container_name)
+        if base == "refresh_sources":
+            owner._token_storage_refreshes = tuple(
+                (destination, container[index])
+                for index, (destination, _) in enumerate(owner._token_storage_refreshes)
+            )
+        elif base == "affine_refresh_sources":
+            owner._affine_input_refreshes = tuple(
+                (destination, container[index])
+                for index, (destination, _) in enumerate(owner._affine_input_refreshes)
+            )
+        elif base == "attributes":
+            for name, value in container.items():
+                setattr(owner, name, value)
+
+
 def _apply_rebind_specs(
     impl, view_specs, address_specs, inputs: dict, address_by_input: dict, changed
 ) -> bool:
@@ -8124,22 +8186,7 @@ def _apply_rebind_specs(
         containers[address.container][address.key] = (
             address_by_input[address.input_name][0] + address.byte_offset
         )
-    for container_name in touched:
-        container = containers[container_name]
-        owner, base = _rebind_owner(impl, container_name)
-        if base == "refresh_sources":
-            owner._token_storage_refreshes = tuple(
-                (destination, container[index])
-                for index, (destination, _) in enumerate(owner._token_storage_refreshes)
-            )
-        elif base == "affine_refresh_sources":
-            owner._affine_input_refreshes = tuple(
-                (destination, container[index])
-                for index, (destination, _) in enumerate(owner._affine_input_refreshes)
-            )
-        elif base == "attributes":
-            for name, value in container.items():
-                setattr(owner, name, value)
+    _publish_rebind_containers(impl, containers, touched)
     for owner in stale_owners:
         # Only the launches whose descriptor sources moved re-encode, inside
         # their launch stream context (see _launch_uncaptured); a composite
@@ -8469,9 +8516,13 @@ def _mixlen_split(stock, args, kwargs):
 
 
 class FlashKDABlackwellLaunch:
-    """Dispatch shared BF16/FP32 schedules and retain FP32 compatibility."""
+    """Dispatch shared BF16/FP32 schedules and retain FP32 compatibility.
 
-    def __init__(self, *args, **kwargs) -> None:
+    With ``affine_split=False`` a call that the affine split composite would
+    serve keeps the sequential body, which takes less host time to build.
+    """
+
+    def __init__(self, *args, affine_split: bool = True, **kwargs) -> None:
         import torch
 
         def argument(position, name, default=None):
@@ -8493,7 +8544,7 @@ class FlashKDABlackwellLaunch:
             )
         )
         impl: type[FlashKDABlackwellBF16FusedLaunch]
-        if _supports_affine_split_launch(args, kwargs):
+        if affine_split and _supports_affine_split_launch(args, kwargs):
             impl = FlashKDABlackwellAffineSplitLaunch
         elif state_is_fp32:
             # The BF16 BT16 and small-BH bodies are not exported; the fused

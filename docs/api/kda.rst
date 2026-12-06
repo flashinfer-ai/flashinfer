@@ -450,12 +450,42 @@ every condition below holds:
 * ``A_log`` is contiguous FP32 ``[H]`` and ``dt_bias`` is contiguous FP32
   ``[H,128]`` or flattened ``[H*128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,
-  ``beta_is_logit=True``, and ``lower_bound`` is a finite negative value;
+  ``beta_is_logit=True``, and ``lower_bound`` is ``None`` (the unbounded
+  softplus gate) or a finite negative value;
 * speculative decode, GQA, committed-state sources, and accepted-token
   features are not enabled. Plain int32 ``ssm_state_indices`` and native
   prefill checkpoints are supported by direct M128.
 
 T=1 decode and speculative decode are not handled by either prefill backend.
+
+Cake runs these calls with a state on the launch of
+:func:`flashinfer.prepare_bf16_kda_prefill`:
+
+* ``lower_bound=None`` with an FP32 state pool;
+* on CC 10.3, ``lower_bound=None`` with a BF16 state, at most 32
+  sequence-head tasks, and a longest sequence of at least 3,072 tokens; with
+  an explicit ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks
+  or 2,048 tokens at up to 64 tasks. The affine split route for one
+  fixed-layout sequence of at least 8,192 tokens keeps its calls;
+* on CC 10.3 with an explicit ``prefill_workspace``, ``lower_bound`` in
+  ``[-5.0, 0.0)`` with an FP32 state pool, at most 64 sequence-head tasks
+  (fewer than 64 in the fixed layout), and a longest sequence of at least 512
+  tokens.
+
+The workspace keeps up to eight prepared launches, so a repeated call of the
+same structure only rebinds tensor addresses. An explicit workspace can also
+hold the tensors of each launch's last call until its next call; the stream's
+own workspace holds those of its last call at most. A call of a new structure
+builds its launch, which takes 1 to 5 ms of host time on GB300. The layers of an
+eager forward share their stream's workspace and pay one build per new set of
+sequence lengths, so eager calls take this launch only where it pays that back.
+For CUDA graph capture, warm the explicit workspace with a call of the same
+structure on the capture stream.
+
+A BF16 state runs from FP32 copies of its selected slots in the workspace, and
+the final states are rounded back into those slots. These calls take no state
+checkpoints, and they validate ``seq_order`` but do not follow it: the prepared
+launch orders its own tasks.
 
 CUDA 12.8 predates the family target, so CC 10.0 uses legacy exact
 ``sm_100a`` modules. With CUDA 12.9 or newer, JIT and AOT compile one
