@@ -405,6 +405,9 @@ class _BatchMLAGeneratedFaMechanics:
             int_workspace_buffer = torch.empty(
                 (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
             )
+        # Double-buffer pinned host memory lazily for legacy cached_module.plan()
+        # callers to avoid CPU-GPU write-after-read races (#6533, #10351) without
+        # doubling host memory on the modern plan_with_staged_workspace_bytes() path.
         if pin_memory_int_workspace_buffer is None:
             pin_memory_int_workspace_buffer = torch.empty(
                 int_workspace_buffer.shape,
@@ -412,6 +415,15 @@ class _BatchMLAGeneratedFaMechanics:
                 pin_memory=True,
                 device="cpu",
             )
+        self._pin_memory_int_workspace_buffers: list[Optional[torch.Tensor]] = [
+            pin_memory_int_workspace_buffer,
+            None,
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
         self._int_workspace_buffer = int_workspace_buffer
         self._pin_memory_int_workspace_buffer = pin_memory_int_workspace_buffer
         self._use_cuda_graph = use_cuda_graph
@@ -419,6 +431,15 @@ class _BatchMLAGeneratedFaMechanics:
         self._kv_indptr_buf = kv_indptr_buf
         self._kv_indices_buf = kv_indices_buf
         self._kv_len_arr_buf = kv_len_arr_buf
+
+    def __del__(self) -> None:
+        try:
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                for ev in self._pin_memory_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
 
     @staticmethod
     def _storage_interval(tensor: torch.Tensor) -> tuple[int, int, int]:
@@ -606,25 +627,64 @@ class _BatchMLAGeneratedFaMechanics:
             planned_kv_page_range = (int(page_min.item()), int(page_max.item()) + 1)
         else:
             planned_kv_page_range = (0, 0)
-        plan_args = (
-            self._float_workspace_buffer,
-            self._int_workspace_buffer,
-            self._pin_memory_int_workspace_buffer,
-            qo_indptr_host,
-            kv_indptr_host,
-            kv_len_arr_host,
-            num_heads,
-            head_dim_ckv,
-            causal,
+        use_staged_workspace = hasattr(
+            cached_module, "plan_with_staged_workspace_bytes"
         )
-        if hasattr(cached_module, "plan_with_staged_workspace_bytes"):
+        if use_staged_workspace:
+            # Modern adapted modules copy staged bytes into a fresh pinned buffer
+            # before launching async H2D, so slot 0 can be reused without stalling.
+            pin_buf = self._pin_memory_int_workspace_buffers[0]
+            assert pin_buf is not None
+            self._pin_memory_int_workspace_buffer = pin_buf
+            plan_args = (
+                self._float_workspace_buffer,
+                self._int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_len_arr_host,
+                num_heads,
+                head_dim_ckv,
+                causal,
+            )
             plan_info, staged_int_workspace_bytes = (
                 cached_module.plan_with_staged_workspace_bytes(*plan_args)
             )
         else:
-            # Compatibility for externally cached legacy modules; generated modules
-            # are always adapted at load time.
-            plan_info = cached_module.plan(*plan_args)
+            # Compatibility for externally cached legacy modules that launch
+            # cudaMemcpyAsync directly from pin_buf; double-buffer with events.
+            buf_idx = self._pin_buffer_idx % 2
+            ev = self._pin_memory_copy_events[buf_idx]
+            if not ev.query():
+                ev.synchronize()
+            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+            if pin_buf is None:
+                slot0 = self._pin_memory_int_workspace_buffers[0]
+                assert slot0 is not None
+                pin_buf = torch.empty(
+                    slot0.shape,
+                    dtype=slot0.dtype,
+                    device="cpu",
+                    pin_memory=slot0.is_pinned(),
+                )
+                self._pin_memory_int_workspace_buffers[buf_idx] = pin_buf
+            self._pin_memory_int_workspace_buffer = pin_buf
+            plan_args = (
+                self._float_workspace_buffer,
+                self._int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_len_arr_host,
+                num_heads,
+                head_dim_ckv,
+                causal,
+            )
+            try:
+                plan_info = cached_module.plan(*plan_args)
+            finally:
+                ev.record(torch.cuda.current_stream(self.device))
+                self._pin_buffer_idx += 1
             staged_int_workspace_bytes = 0
 
         # ---------------------------------------------------------------------------
