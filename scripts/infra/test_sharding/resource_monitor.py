@@ -48,7 +48,49 @@ def _number(value: str) -> float | None:
         return None
 
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GlobalMemoryStatusEx.argtypes = (ctypes.POINTER(_MemoryStatusEx),)
+    _kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+
+    def _windows_host_memory() -> dict[str, Any]:
+        """Physical memory from GlobalMemoryStatusEx; Windows has no /proc."""
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        if not _kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        total, available = int(status.ullTotalPhys), int(status.ullAvailPhys)
+        used = max(0, total - available)
+        return {
+            "memory_total_bytes": total,
+            "memory_available_bytes": available,
+            "memory_used_bytes": used,
+            "memory_used_percent": 100 * used / total if total else None,
+            # The status block reports commit limits, not page-file use.
+            "swap_total_bytes": None,
+            "swap_used_bytes": None,
+        }
+
+
 def host_memory(proc: Path = Path("/proc")) -> dict[str, Any]:
+    if sys.platform == "win32":
+        return _windows_host_memory()
     values = {}
     for line in _read(proc / "meminfo").splitlines():
         key, value = line.split(":", 1)
@@ -310,7 +352,8 @@ class ResourceMonitor:
         self.previous_cpu = current_cpu
         try:
             loads = os.getloadavg()
-        except OSError:
+        except (AttributeError, OSError):
+            # Windows has no load average; the columns stay blank there.
             loads = (None, None, None)
         host.update(zip(["load1", "load5", "load15"], loads, strict=True))
         # Flush observations before a slow driver query can delay or lose them.
