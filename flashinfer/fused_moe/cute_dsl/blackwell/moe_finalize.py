@@ -13,7 +13,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
 
 from flashinfer.cute_dsl.utils import (
-    current_cuda_stream,
     make_ptr,
     torch_to_cutlass_dtype,
 )
@@ -399,7 +398,9 @@ def moe_unpermute(
         for t in (expanded_idx_to_permuted_idx, topk_scales)
     ):
         raise ValueError("output and routing metadata must cover num_tokens")
-    if any(t.data_ptr() % 16 for t in (permuted_input, output)):
+    input_ptr = permuted_input.data_ptr()
+    output_ptr = output.data_ptr()
+    if (input_ptr | output_ptr) % 16:
         raise ValueError("input and output must be 16-byte aligned")
     if num_tokens == 0:
         return
@@ -418,34 +419,36 @@ def moe_unpermute(
         enable_pdl,
         input_is_expanded,
     )
-    with torch.cuda.device(output.device):
-        stream = current_cuda_stream()
-        pointers = (
-            make_ptr(
-                cutlass.BFloat16,
-                permuted_input.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                output.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Int32,
-                expanded_idx_to_permuted_idx.data_ptr(),
-                cute.AddressSpace.gmem,
-            ),
-            make_ptr(
-                torch_to_cutlass_dtype(topk_scales.dtype),
-                topk_scales.data_ptr(),
-                cute.AddressSpace.gmem,
-            ),
-        )
-        compiled = _kernel_cache.get(cache_key)
-        if compiled is None:
+    mapping_ptr = expanded_idx_to_permuted_idx.data_ptr()
+    scales_ptr = topk_scales.data_ptr()
+    stream = torch.cuda.current_stream(output.device).cuda_stream
+    compiled = _kernel_cache.get(cache_key)
+    if compiled is None:
+        with torch.cuda.device(output.device):
+            pointers = (
+                make_ptr(
+                    cutlass.BFloat16,
+                    input_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    output_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Int32,
+                    mapping_ptr,
+                    cute.AddressSpace.gmem,
+                ),
+                make_ptr(
+                    torch_to_cutlass_dtype(topk_scales.dtype),
+                    scales_ptr,
+                    cute.AddressSpace.gmem,
+                ),
+            )
             kernel = _MoeFinalizeKernel(
                 hidden_size,
                 top_k,
@@ -455,6 +458,18 @@ def moe_unpermute(
                 vectors_per_thread,
                 slot_batch,
             )
-            compiled = cute.compile(kernel, *pointers, num_tokens, stream)
-            _kernel_cache[cache_key] = compiled
-        compiled(*pointers, num_tokens, stream)
+            compiled = cute.compile(
+                kernel,
+                *pointers,
+                num_tokens,
+                cuda.CUstream(stream),
+                options="--enable-tvm-ffi",
+            )
+        _kernel_cache[cache_key] = compiled
+    if torch.cuda.current_device() == output.device.index:
+        compiled(input_ptr, output_ptr, mapping_ptr, scales_ptr, num_tokens, stream)
+    else:
+        with torch.cuda.device(output.device):
+            compiled(
+                input_ptr, output_ptr, mapping_ptr, scales_ptr, num_tokens, stream
+            )
