@@ -58,6 +58,13 @@ rewrites cached entries must respect that:
   for a new reason; keep separate state and re-check the on-disk value.
 - Before touching shared `AutoTuner` state, read every consumer of the field
   and note what each one assumes.
+- The tactics blocklist (`FLASHINFER_TACTICS_BLOCKLIST`, loaded once in
+  `AutoTuner.__init__`) belongs to one process. It applies at every
+  cached-winner source (memory, config file, managed cache, bundled config),
+  where a listed entry is a miss. The managed store is shared, so a listed
+  record is never deleted, not even when distributed tuning retires its key
+  before profiling; a successful retune overwrites it through publish. See
+  `TestBlocklistAllSources` in `tests/autotuner/test_tactics_blocklist.py`.
 - Add a two-writer regression in `tests/autotuner/` using two independent
   `AutoTuner` instances (reset `AutoTuner._instance` between them): writer A
   drops or invalidates a key, writer B re-tunes it to a permitted tactic and

@@ -908,6 +908,85 @@ finally:
 """
 
 
+_BLOCKLISTED_RECORD_WORKER_SRC = r"""
+import datetime, json, os
+from pathlib import Path
+import torch
+import torch.distributed as dist
+from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, set_autotune_process_group
+from flashinfer.autotune_cache import autotune_v2
+
+rank = int(os.environ["RANK"])
+world = int(os.environ["WORLD_SIZE"])
+case = os.environ["CACHE_CASE"]
+root = Path(os.environ["CASE_ROOT"])
+op = "test::blocklisted_record"
+
+class Runner(TunableRunner):
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1, 2]
+    def forward(self, inputs, tactic=-1):
+        return inputs[0]
+
+def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+    # Tactic 1 would win; the blocklist removes it, so tactic 2 does.
+    elapsed = torch.tensor([{0: 5.0, 1: 1.0, 2: 3.0}.get(tactic, 10.0)])
+    dist.all_reduce(elapsed)
+    return elapsed.item() / world
+
+prepare_inputs = AutoTuner._prepare_input_tensors
+
+def prepare(self, *args, **kwargs):
+    if case == "blocklisted_record_oom" and rank == 0:
+        raise MemoryError("simulated input allocation failure")
+    return prepare_inputs(self, *args, **kwargs)
+
+AutoTuner._profile_single_kernel = profile
+AutoTuner._prepare_input_tensors = prepare
+torch.cuda.is_current_stream_capturing = lambda: False
+torch.cuda.empty_cache = lambda: None
+dist.init_process_group("gloo", init_method="file://" + str(root / "rendezvous"),
+                        rank=rank, world_size=world, timeout=datetime.timedelta(seconds=30))
+try:
+    config = TuningConfig()
+    inputs = [torch.zeros(8, 8)]
+    runner = Runner()
+    blocklist = root / "blocklist.json"
+    if rank == 0:
+        # No metadata section: the list applies in any environment.
+        blocklist.write_text(json.dumps({"invalid_tactics": {op + "::Runner": [1]}}))
+    dist.barrier()
+    os.environ["FLASHINFER_TACTICS_BLOCKLIST"] = str(blocklist)
+    tuner = AutoTuner.get()
+    assert tuner._blocklist.is_blocked(op, "Runner", 1)
+    with autotune_v2(cache_root=root / "cache"):
+        store = tuner._active_managed_store
+        key = tuner._get_cache_key(op, runner, (inputs[0].shape,), config,
+                                   runner.get_cache_key_extras(inputs))
+        entry = store._entry_path(key.file_key)
+        if rank == 0:
+            # A complete record from a deployment without the blocklist (one
+            # runner, so no candidate coverage is recorded).
+            store.publish(key.file_key, "Runner", 1, key_fields=key.key_fields,
+                          profiling_policy=tuner._profiling_policy(config))
+        dist.barrier()
+        set_autotune_process_group(dist.group.WORLD)
+        _, tactic = tuner.choose_one(op, [runner], config, inputs)
+        set_autotune_process_group(None)
+        dist.barrier()
+    # Every rank rejects the listed record, so the group retires the key
+    # before profiling. The record must survive that retirement: only a
+    # successful retune replaces it.
+    expected = -1 if case == "blocklisted_record_oom" else 2
+    assert tactic == expected, (rank, case, tactic)
+    assert json.loads(entry.read_text())["tactic"] == (1 if expected == -1 else 2)
+    print("cache agreement OK", rank, case, flush=True)
+finally:
+    set_autotune_process_group(None)
+    dist.destroy_process_group()
+"""
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "case",
@@ -938,6 +1017,8 @@ finally:
         "rejected_legacy",
         "rejected_shortlist_v1",
         "rejected_shortlist_managed",
+        "blocklisted_record_oom",
+        "blocklisted_record_retune",
     ],
 )
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -947,6 +1028,8 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
         worker_src = _FINAL_SELECTION_WORKER_SRC
     elif case.startswith("rejected_"):
         worker_src = _REJECTED_CACHE_WORKER_SRC
+    elif case.startswith("blocklisted_"):
+        worker_src = _BLOCKLISTED_RECORD_WORKER_SRC
     else:
         worker_src = _CACHE_HIT_WORKER_SRC
     processes = []
