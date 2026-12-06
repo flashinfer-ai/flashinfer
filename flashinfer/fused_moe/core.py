@@ -1607,6 +1607,14 @@ def cutlass_fused_moe(
 
     output_dtype : torch.dtype
         Desired output data type.
+        For SM90 BF16 activations with MXFP4 group-32 weights (W4A16,
+        ``use_w4_group_scaling=True``), supports ``torch.bfloat16`` (the
+        existing behavior) or ``torch.float32``. FP32 selects FP32 outputs
+        for both FC1 and FC2 GEMMs and the weighted expert reduction;
+        the intermediate activation is still stored in BF16. Other output
+        dtypes are rejected for this path. With TP/EP, the result is local
+        to the rank; cross-rank reduction and any final dtype conversion
+        remain the caller's responsibility.
 
     quant_scales : List[torch.Tensor]
         Quantization scales for the operation.
@@ -1633,10 +1641,12 @@ def cutlass_fused_moe(
             - gemm2 per-local-expert residual scale, including the fixed ``2^6`` compensation
 
     fc1_expert_biases : Optional[torch.Tensor]
-        GEMM1 biases for each expert.
+        GEMM1 biases for each expert. Must have dtype ``output_dtype``;
+        SM90 W4A16 FP32 output therefore requires FP32 biases.
 
     fc2_expert_biases : Optional[torch.Tensor]
-        GEMM2 biases for each expert.
+        GEMM2 biases for each expert. Must have dtype ``output_dtype``;
+        SM90 W4A16 FP32 output therefore requires FP32 biases.
 
     input_sf : Optional[torch.Tensor]
         Input scaling factor for quantization.
@@ -2032,6 +2042,8 @@ def cutlass_fused_moe_workspace_size(
         Input and weight dtypes, used to select the kernel runner.
     output_dtype : torch.dtype, optional
         Output dtype (default: ``torch.bfloat16``).
+        Must match :func:`cutlass_fused_moe`, including ``torch.float32``
+        for SM90 BF16 x MXFP4 W4A16 when FP32 GEMM outputs are requested.
     use_fused_finalize : Optional[bool]
         Must match the value :func:`cutlass_fused_moe` resolves to. ``None``
         (default) follows the same rule: fused unless
