@@ -1612,10 +1612,17 @@ class Sm100BlockScaledGroupedGemmKernel:
         if publish_routing_before_signal and pdl_signal_at != "startup":
             raise ValueError("Routing publication requires a startup signal")
         self.route_tile = mma_tiler_mnk[1]
-        # The epilogue transposes 32-column chunks even for a 16-row tile.
+        self.is_low_latency_tile = self.route_tile < 64
+        # Only warps whose SF rows fall inside route_tile arrive on
+        # gather_local_barriers each k_tile (8 rows/warp -> 2 warps for rt=16).
+        # Keeping idle gather warps out of the operand/info loops avoids
+        # phase-lapping operand_pipe.sync_object_empty on route_tile == 16.
+        self.active_gather_warps = 2 if self.route_tile == 16 else 4
+        # The epilogue transposes 32-column chunks in TMEM even for a 16-row
+        # tile, while SMEM operand B and the MMA descriptor use route_tile rows.
         self.allocated_n = max(32, self.route_tile)
-        self.physical_tiler = (self.mma_m, self.allocated_n, self.tile_k)
-        self.b_rows = self.allocated_n // self.cta_group_size
+        self.physical_tiler = (self.mma_m, self.route_tile, self.tile_k)
+        self.b_rows = self.route_tile // self.cta_group_size
         self.b_copy_rows = self.route_tile // self.cta_group_size
         self.sf_block_k = 4 * sf_vec_size
         self.sf_stage_bytes = 128 * self.tile_k // sf_vec_size
@@ -1693,7 +1700,7 @@ class Sm100BlockScaledGroupedGemmKernel:
     @staticmethod
     def _accumulator_storage(acc_cols, scale_cols, max_release_cols):
         capacity = cute.arch.get_max_tmem_alloc_cols("sm_100")
-        stages = min(2, (capacity - scale_cols) // acc_cols)
+        stages = min(8, (capacity - scale_cols) // acc_cols)
         if stages < 1:
             raise ValueError("Not enough SM100 tensor memory for one accumulator tile")
         # Activation slabs can release the whole window; bulk releases 64 columns.
@@ -1704,7 +1711,7 @@ class Sm100BlockScaledGroupedGemmKernel:
     @staticmethod
     def _stage_storage_bytes(
         tile_k,
-        allocated_n,
+        route_tile,
         cta_group_size,
         channel_tiles,
         activation_dtype,
@@ -1719,8 +1726,8 @@ class Sm100BlockScaledGroupedGemmKernel:
             * max(weight_dtype.width, activation_dtype.width)
             // 8
             * channel_tiles
-            + allocated_n // cta_group_size * tile_k * activation_dtype.width // 8
-            + 128 * tile_k // sf_vec_size * (channel_tiles + max(1, allocated_n // 128))
+            + route_tile // cta_group_size * tile_k * activation_dtype.width // 8
+            + 128 * tile_k // sf_vec_size * (channel_tiles + max(1, route_tile // 128))
         )
 
     @staticmethod
@@ -1753,7 +1760,9 @@ class Sm100BlockScaledGroupedGemmKernel:
     def _epilogue_storage(available_bytes, element_bytes):
         if element_bytes:
             # Supported TMEM/stmatrix slabs, in preference order.
-            for tokens, stages in ((64, 2), (32, 1)):
+            # Double-buffered (32, 2) fits in 16 KB so tight prefill tiles can
+            # retain an extra operand stage without dropping TMA pipelining.
+            for tokens, stages in ((64, 2), (32, 2), (64, 1), (32, 1)):
                 scratch_bytes = tokens * 128 * stages * element_bytes
                 if scratch_bytes <= available_bytes:
                     return tokens, stages, scratch_bytes
@@ -1772,7 +1781,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         cta_group_size=1,
     ):
         capacity = utils.get_smem_capacity_in_bytes("sm_100")
-        available = (
+        available_1 = (
             capacity
             - stage_bytes
             - cls._pipeline_metadata_bytes(
@@ -1785,7 +1794,18 @@ class Sm100BlockScaledGroupedGemmKernel:
                 cta_group_size,
             )
         )
-        _, _, scratch_bytes = cls._epilogue_storage(available, bulk_output_bytes)
+        # Reserve double-buffered (32, 2) bulk scratch (16 KB) when sizing
+        # operand stages so prefill tiles never drop TMA double-buffering to
+        # gain an extra operand stage; _configure_pipeline_storage upgrades to
+        # (64, 2) whenever 32 KB fits in the remaining SMEM.
+        min_bulk_bytes = 32 * 128 * 2 * bulk_output_bytes
+        fallback_bulk_bytes = 32 * 128 * bulk_output_bytes
+        if bulk_output_bytes and min_bulk_bytes <= available_1:
+            scratch_bytes = min_bulk_bytes
+        elif bulk_output_bytes and fallback_bulk_bytes <= available_1:
+            scratch_bytes = fallback_bulk_bytes
+        else:
+            scratch_bytes = 128 * 4
         stages = (capacity - scratch_bytes) // stage_bytes
         while stages > 0 and (
             stages * stage_bytes
@@ -1834,7 +1854,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         )
         stage_bytes = cls._stage_storage_bytes(
             tile_k,
-            allocated_n,
+            route_tile,
             cta_group_size,
             channel_tiles,
             activation_dtype,
@@ -1955,7 +1975,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         stage_bytes = self._operand_bytes(self._operand_layouts(tiled_mma, 1))
         if stage_bytes != self._stage_storage_bytes(
             self.tile_k,
-            self.allocated_n,
+            self.route_tile,
             self.cta_group_size,
             self.channel_tiles,
             self.activation_dtype,
@@ -2261,14 +2281,14 @@ class Sm100BlockScaledGroupedGemmKernel:
             self.sf_dtype,
             self.sf_vec_size,
             self.cta_group,
-            (self.mma_m, self.allocated_n),
+            (self.mma_m, self.route_tile),
         )
         cluster_layout = cute.tiled_divide(
             cute.make_layout((self.cta_group_size, 1, 1)), (tiled_mma.thr_id.shape,)
         )
         self._configure_pipeline_storage(tiled_mma)
         acc_layout = tiled_mma.make_fragment_C(
-            tiled_mma.partition_shape_C((self.mma_m, self.allocated_n))
+            tiled_mma.partition_shape_C((self.mma_m, self.route_tile))
         ).layout
 
         tma_output = None
@@ -2737,7 +2757,9 @@ class Sm100BlockScaledGroupedGemmKernel:
                 consumer_group=pipeline.CooperativeGroup(
                     pipeline.Agent.Thread,
                     # One elected lane per consumer warp releases tile metadata.
-                    6 + 4 * self.gather_input + cutlass.Int32(cta_rank == 0),
+                    6
+                    + self.active_gather_warps * self.gather_input
+                    + cutlass.Int32(cta_rank == 0),
                 ),
                 defer_sync=True,
             )
@@ -2778,6 +2800,15 @@ class Sm100BlockScaledGroupedGemmKernel:
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         tmem.allocate(self.tmem_cols)
+        if warp == 0:
+            with cute.arch.elect_one():
+                cpasync.prefetch_descriptor(tma_atom_a)
+                cpasync.prefetch_descriptor(tma_atom_sfa)
+                cpasync.prefetch_descriptor(tma_atom_b)
+                if cutlass.const_expr(tma_atom_sfb is not None):
+                    cpasync.prefetch_descriptor(tma_atom_sfb)
+                if cutlass.const_expr(tma_output is not None):
+                    cpasync.prefetch_descriptor(tma_output)
         tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(cutlass.Float32)
         sA = storage.a.get_tensor(a_layout.outer, swizzle=a_layout.inner)
@@ -3008,7 +3039,12 @@ class Sm100BlockScaledGroupedGemmKernel:
                 ):
                     griddepcontrol_wait()
                 if cutlass.const_expr(
-                    self.enable_pdl and self.pdl_signal_at == "producer_exit"
+                    self.enable_pdl
+                    and self.pdl_signal_at == "producer_exit"
+                    and (
+                        self.is_low_latency_tile
+                        or not (self.scatter_output and not self.use_fused_finalize)
+                    )
                 ):
                     if cutlass.const_expr(
                         self.scatter_output and not self.use_fused_finalize
@@ -3018,6 +3054,16 @@ class Sm100BlockScaledGroupedGemmKernel:
                     griddepcontrol_launch_dependents()
                 # A single tail protects storage shared by both independent producers.
                 operand_pipe.producer_tail(producer.clone())
+                if cutlass.const_expr(
+                    self.enable_pdl
+                    and self.pdl_signal_at == "producer_exit"
+                    and not self.is_low_latency_tile
+                    and self.scatter_output
+                    and not self.use_fused_finalize
+                ):
+                    if publishes_ancestors:
+                        release_gpu()
+                    griddepcontrol_launch_dependents()
             elif warp == self.activation_warp:
                 if cutlass.const_expr(not self.gather_input):
                     producer = pipeline.make_pipeline_state(
@@ -3506,174 +3552,201 @@ class Sm100BlockScaledGroupedGemmKernel:
                 cute.arch.setmaxregister_decrease(128)
                 gather_warp = warp - 8
                 gather_thread = tidx - 256
-                producer = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Producer, self.num_stages
-                )
-                info_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
-                )
-                tile, _, scheduled_valid, info_state = self.next_work(
-                    info_pipe, info_state, sInfo, block, total_tiles
-                )
-                while tile >= 0:
-                    route_idx = tile // total_m_tiles
-                    route_start = route_idx * self.route_tile
-                    valid = (
-                        scheduled_valid
-                        if cutlass.const_expr(self.use_dynamic_scheduler)
-                        else cutlass.min(
-                            self.route_tile, mn_limit[route_idx] - route_start
-                        )
+                if gather_warp < self.active_gather_warps:
+                    producer = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Producer, self.num_stages
                     )
-                    # Keep all four coordinates warp-uniform, including OOB rows.
-                    # Dynamic MMA N splits payload ownership between the two CTAs.
-                    groups_per_warp = cute.ceil_div(self.b_copy_rows, 16)
-                    groups_per_load = min(8, 1 << (groups_per_warp - 1).bit_length())
-                    row_ids = cute.make_rmem_tensor(
-                        (4 * groups_per_warp,), cutlass.Int32
+                    info_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
                     )
-                    for batch in cutlass.range_constexpr(
-                        cute.ceil_div(groups_per_warp, groups_per_load)
-                    ):
-                        group = batch * groups_per_load + (
-                            (gather_thread >> 2) & (groups_per_load - 1)
-                        )
-                        row_base = (
-                            (gather_warp + group * 4) % (self.b_copy_rows // 4)
-                        ) * 4
-                        source_row = (
-                            row_base
-                            + cta_rank * (((valid + 15) & -16) // self.cta_group_size)
-                            + (gather_thread & 3)
-                        )
-                        row_id = cutlass.Int32(tma_activations.shape[0])
-                        if source_row < valid:
-                            row_id = cutlass.Int32(
-                                cutlass.Uint32(token_mapping[route_start + source_row])
-                                // self.top_k
+                    tile, _, scheduled_valid, info_state = self.next_work(
+                        info_pipe, info_state, sInfo, block, total_tiles
+                    )
+                    while tile >= 0:
+                        route_idx = tile // total_m_tiles
+                        route_start = route_idx * self.route_tile
+                        valid = (
+                            scheduled_valid
+                            if cutlass.const_expr(self.use_dynamic_scheduler)
+                            else cutlass.min(
+                                self.route_tile, mn_limit[route_idx] - route_start
                             )
-                        for i in cutlass.range_constexpr(
-                            min(
-                                groups_per_load,
-                                groups_per_warp - batch * groups_per_load,
-                            )
+                        )
+                        # Keep all four coordinates warp-uniform, including OOB rows.
+                        # Dynamic MMA N splits payload ownership between the two CTAs.
+                        groups_per_warp = cute.ceil_div(
+                            self.b_copy_rows, 4 * self.active_gather_warps
+                        )
+                        groups_per_load = min(
+                            8, 1 << (groups_per_warp - 1).bit_length()
+                        )
+                        row_ids = cute.make_rmem_tensor(
+                            (4 * groups_per_warp,), cutlass.Int32
+                        )
+                        for batch in cutlass.range_constexpr(
+                            cute.ceil_div(groups_per_warp, groups_per_load)
                         ):
-                            for j in cutlass.range_constexpr(4):
-                                row_ids[4 * (batch * groups_per_load + i) + j] = (
-                                    cute.arch.shuffle_sync(row_id, 4 * i + j)
+                            group = batch * groups_per_load + (
+                                (gather_thread >> 2) & (groups_per_load - 1)
+                            )
+                            row_base = (
+                                (gather_warp + group * self.active_gather_warps)
+                                % (self.b_copy_rows // 4)
+                            ) * 4
+                            source_row = (
+                                row_base
+                                + cta_rank
+                                * (((valid + 15) & -16) // self.cta_group_size)
+                                + (gather_thread & 3)
+                            )
+                            row_id = cutlass.Int32(tma_activations.shape[0])
+                            if source_row < valid:
+                                row_id = cutlass.Int32(
+                                    cutlass.Uint32(
+                                        token_mapping[route_start + source_row]
+                                    )
+                                    // self.top_k
                                 )
-                    # Each lane owns a complete four-byte SF word in a different
-                    # shared bank. SFB remains full-N in each CTA for group-2 S2T.
-                    sf_row = (
-                        8 * gather_warp
-                        + 32 * ((gather_thread & 31) >> 3)
-                        + (gather_thread & 7)
-                    )
-                    sf_offsets = cute.make_rmem_tensor(
-                        (self.sfb_row_blocks,), cutlass.Int64
-                    )
-                    for row_block in cutlass.range_constexpr(self.sfb_row_blocks):
-                        row = sf_row + row_block * 128
-                        source_row = cutlass.Int32(0)
-                        if row < valid:
-                            source_row = cutlass.Int32(
-                                cutlass.Uint32(token_mapping[route_start + row])
-                                // self.top_k
-                            )
-                        sf_offsets[row_block] = cutlass.Int64(source_row) * (
-                            weights.shape[1] // self.sf_vec_size
+                            for i in cutlass.range_constexpr(
+                                min(
+                                    groups_per_load,
+                                    groups_per_warp - batch * groups_per_load,
+                                )
+                            ):
+                                for j in cutlass.range_constexpr(4):
+                                    row_ids[4 * (batch * groups_per_load + i) + j] = (
+                                        cute.arch.shuffle_sync(row_id, 4 * i + j)
+                                    )
+                        # Each lane owns a complete four-byte SF word in a different
+                        # shared bank. SFB remains full-N in each CTA for group-2 S2T.
+                        sf_row = (
+                            8 * gather_warp
+                            + 32 * ((gather_thread & 31) >> 3)
+                            + (gather_thread & 7)
                         )
-                    shared_sf_offset = (sf_row & 31) * 16 + (sf_row >> 5) * 4
-                    mma_n_alignment = 8 * self.cta_group_size
-                    mma_n = (valid + mma_n_alignment - 1) & -mma_n_alignment
-                    for k_tile in cutlass.range(k_tiles):
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_push("producer_gather_empty")
-                        operand_pipe.sync_object_empty.wait(
-                            producer.index, producer.phase
+                        sf_offsets = cute.make_rmem_tensor(
+                            (self.sfb_row_blocks,), cutlass.Int64
                         )
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
-                            _iket.range_push("producer_gather_issue")
-                        # One local arrival accounts for all Gather4 bytes;
-                        # the participating threads complete their SF copies here too.
-                        if gather_thread == 0:
-                            cute.arch.mbarrier_arrive_and_expect_tx(
-                                storage.gather_local_barriers.data_ptr()
-                                + producer.index,
-                                self.b_copy_rows
-                                * self.tile_k
-                                * self.activation_dtype.width
-                                // 8,
-                            )
                         for row_block in cutlass.range_constexpr(self.sfb_row_blocks):
                             row = sf_row + row_block * 128
-                            for sf_block in cutlass.range_constexpr(
-                                self.tile_k // self.sf_block_k
-                            ):
-                                channel = (
-                                    k_tile * self.tile_k + sf_block * self.sf_block_k
+                            source_row = cutlass.Int32(0)
+                            if row < valid:
+                                source_row = cutlass.Int32(
+                                    cutlass.Uint32(token_mapping[route_start + row])
+                                    // self.top_k
                                 )
-                                source = gather_activations_sf.iterator + cute.assume(
-                                    sf_offsets[row_block] + channel // self.sf_vec_size,
-                                    divby=4,
-                                )
-                                destination = sSFB.iterator + cute.assume(
-                                    producer.index * self.sfb_stage_bytes
-                                    + row_block * self.sf_stage_bytes
-                                    + sf_block * 512
-                                    + shared_sf_offset,
-                                    divby=4,
-                                )
-                                _copy_gather_sf(
-                                    destination,
-                                    source,
-                                    row < mma_n,
-                                    (row < valid) & (channel < weights.shape[1]),
-                                )
-                        if sf_row < self.route_tile:
-                            cute.arch.cp_async_mbarrier_arrive_noinc(
-                                storage.gather_local_barriers.data_ptr()
-                                + producer.index
+                            sf_offsets[row_block] = cutlass.Int64(source_row) * (
+                                weights.shape[1] // self.sf_vec_size
                             )
-                        # Distribute row/K chunks together so all four warps can
-                        # issue even when the route tile has fewer than four groups.
-                        row_groups = self.b_copy_rows // 4
-                        tasks = row_groups * (self.k_steps // 4)
-                        for task_group in cutlass.range_constexpr(
-                            cute.ceil_div(tasks, 4)
-                        ):
-                            task = gather_warp + task_group * 4
-                            row_base = (task % row_groups) * 4
-                            k_chunk = task // row_groups
-                            if task < tasks:
-                                offset = cute.assume(
-                                    producer.index * self.b_rows * self.tile_k
-                                    + k_chunk * self.b_rows * self.gather_k
-                                    + row_base * self.gather_k,
-                                    divby=4 * self.gather_k,
+                        shared_sf_offset = (sf_row & 31) * 16 + (sf_row >> 5) * 4
+                        mma_n_alignment = 8 * self.cta_group_size
+                        mma_n = (valid + mma_n_alignment - 1) & -mma_n_alignment
+                        active_b_rows = mma_n // self.cta_group_size
+                        gather_tx_bytes = (
+                            active_b_rows
+                            * self.tile_k
+                            * self.activation_dtype.width
+                            // 8
+                        )
+                        for k_tile in cutlass.range(k_tiles):
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_push("producer_gather_empty")
+                            operand_pipe.sync_object_empty.wait(
+                                producer.index, producer.phase
+                            )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                                _iket.range_push("producer_gather_issue")
+                            # One local arrival accounts for all live Gather4 bytes;
+                            # the participating threads complete their SF copies here too.
+                            if gather_thread == 0:
+                                cute.arch.mbarrier_arrive_and_expect_tx(
+                                    storage.gather_local_barriers.data_ptr()
+                                    + producer.index,
+                                    gather_tx_bytes,
                                 )
-                                first = (task_group % cute.ceil_div(row_groups, 4)) * 4
-                                with cute.arch.elect_one():
-                                    _blockscaled_tma_gather4(
-                                        tma_atom_b,
-                                        sB.iterator + offset,
-                                        storage.gather_local_barriers.data_ptr()
-                                        + producer.index,
-                                        k_tile * self.tile_k + k_chunk * self.gather_k,
-                                        row_ids[first],
-                                        row_ids[first + 1],
-                                        row_ids[first + 2],
-                                        row_ids[first + 3],
-                                        1,
-                                        self.activation_cache_policy,
+                            for row_block in cutlass.range_constexpr(
+                                self.sfb_row_blocks
+                            ):
+                                row = sf_row + row_block * 128
+                                for sf_block in cutlass.range_constexpr(
+                                    self.tile_k // self.sf_block_k
+                                ):
+                                    channel = (
+                                        k_tile * self.tile_k
+                                        + sf_block * self.sf_block_k
                                     )
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
-                        producer.advance()
-                    tile, _, scheduled_valid, info_state = self.next_work(
-                        info_pipe, info_state, sInfo, tile + grid, total_tiles
-                    )
+                                    source = (
+                                        gather_activations_sf.iterator
+                                        + cute.assume(
+                                            sf_offsets[row_block]
+                                            + channel // self.sf_vec_size,
+                                            divby=4,
+                                        )
+                                    )
+                                    destination = sSFB.iterator + cute.assume(
+                                        producer.index * self.sfb_stage_bytes
+                                        + row_block * self.sf_stage_bytes
+                                        + sf_block * 512
+                                        + shared_sf_offset,
+                                        divby=4,
+                                    )
+                                    _copy_gather_sf(
+                                        destination,
+                                        source,
+                                        row < mma_n,
+                                        (row < valid) & (channel < weights.shape[1]),
+                                    )
+                            if sf_row < self.route_tile:
+                                cute.arch.cp_async_mbarrier_arrive_noinc(
+                                    storage.gather_local_barriers.data_ptr()
+                                    + producer.index
+                                )
+                            # Distribute row/K chunks across active gather warps.
+                            row_groups = self.b_copy_rows // 4
+                            tasks = row_groups * (self.k_steps // 4)
+                            for task_group in cutlass.range_constexpr(
+                                cute.ceil_div(tasks, self.active_gather_warps)
+                            ):
+                                task = (
+                                    gather_warp + task_group * self.active_gather_warps
+                                )
+                                row_base = (task % row_groups) * 4
+                                k_chunk = task // row_groups
+                                if task < tasks and row_base < active_b_rows:
+                                    offset = cute.assume(
+                                        producer.index * self.b_rows * self.tile_k
+                                        + k_chunk * self.b_rows * self.gather_k
+                                        + row_base * self.gather_k,
+                                        divby=4 * self.gather_k,
+                                    )
+                                    first = (
+                                        task_group
+                                        % cute.ceil_div(
+                                            row_groups, self.active_gather_warps
+                                        )
+                                    ) * 4
+                                    with cute.arch.elect_one():
+                                        _blockscaled_tma_gather4(
+                                            tma_atom_b,
+                                            sB.iterator + offset,
+                                            storage.gather_local_barriers.data_ptr()
+                                            + producer.index,
+                                            k_tile * self.tile_k
+                                            + k_chunk * self.gather_k,
+                                            row_ids[first],
+                                            row_ids[first + 1],
+                                            row_ids[first + 2],
+                                            row_ids[first + 3],
+                                            1,
+                                            self.activation_cache_policy,
+                                        )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                            producer.advance()
+                        tile, _, scheduled_valid, info_state = self.next_work(
+                            info_pipe, info_state, sInfo, tile + grid, total_tiles
+                        )
         if cutlass.const_expr(self.enable_pdl and self.prefetch_weights_before_wait):
             if warp == self.mma_warp:
                 griddepcontrol_wait()
