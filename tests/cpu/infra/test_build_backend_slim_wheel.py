@@ -7,6 +7,7 @@ import csv
 import hashlib
 import importlib.util
 import io
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -191,6 +192,23 @@ def test_hc_jit_sources_are_kept(
             assert name in names
             assert zf.read(name) == files[name]
     assert (extra in names) == (exclude_experimental == "0")
+
+
+def test_release_wheel_keeps_cake_qsa_jit_sources(tmp_path, monkeypatch, build_backend):
+    monkeypatch.setenv(build_backend._EXPERIMENTAL_SOURCES_FLAG, "1")
+    package = Path("flashinfer/experimental/cake_qsa_nvfp4")
+    manifest = json.loads((_ROOT / package / "build.json").read_text())
+    sources = {"csrc/cake_ffi_checks.h"}
+    for library in manifest["libraries"]:
+        sources.update(library["sources"])
+    inputs = {
+        (package / name).as_posix(): (_ROOT / package / name).read_bytes()
+        for name in sources
+    }
+    wheel = tmp_path / "flashinfer_python-0.0.0-py3-none-any.whl"
+    _write_wheel(wheel, {**FILES, **inputs})
+    build_backend._slim_wheel(wheel)
+    assert inputs.keys() <= _check_record(wheel)
 
 
 def test_slimming_is_idempotent(tmp_path, monkeypatch, build_backend):

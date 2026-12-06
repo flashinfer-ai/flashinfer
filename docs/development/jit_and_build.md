@@ -263,8 +263,10 @@ tools. Existing `filelock.FileLock` users retain their behavior.
 `build_backend.build_wheel` calls `_slim_wheel`: level-9 deflate, removal of
 vendored `3rdparty` Python trees swept up by package discovery, and optional
 experimental-source exclusion with `FLASHINFER_WHEEL_EXCLUDE_EXPERIMENTAL_SOURCES=1`
-in release builds, except the two HC JIT sources in `_EXPERIMENTAL_SOURCES_KEEP`.
-It regenerates RECORD. See `tests/cpu/infra/test_build_backend_slim_wheel.py`.
+in release builds. With this flag set, `_wheel_entry_dropped` keeps the two HC
+JIT files listed in `_EXPERIMENTAL_SOURCES_KEEP` and every file with the prefix
+`flashinfer/experimental/cake_qsa_nvfp4/csrc/`. `_slim_wheel` regenerates
+RECORD. See `tests/cpu/infra/test_build_backend_slim_wheel.py`.
 
 ## Bindings and dependencies
 
