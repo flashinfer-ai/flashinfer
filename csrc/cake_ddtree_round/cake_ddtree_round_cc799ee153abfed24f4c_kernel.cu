@@ -87,14 +87,14 @@ kernel_cake_ddtree_round_cc799ee153abfed24f4c(int* __restrict__ support_ids, flo
         if (item != 0) {
             pred = support_ids[(row - 1) * 16 + state];
         }
-        float query[8];
+        alignas(8) float query[8];
         #pragma unroll
         for (int r = 0; r < 8; r++) {
             query[r] = 0.0f;
         }
         if (pred >= 0 && pred < 248320) {
-            float pred_row[8];
-            float z_row[8];
+            alignas(8) float pred_row[8];
+            alignas(8) float z_row[8];
             {
                 const uint4* _vptr_0 = reinterpret_cast<const uint4*>(pred_codebook + pred * 256 + lane * 8);
                 uint4 _vld_0[1];
@@ -161,7 +161,7 @@ kernel_cake_ddtree_round_cc799ee153abfed24f4c(int* __restrict__ support_ids, flo
             }
         }
         float dot = 0.0f;
-        float succ_row[8];
+        alignas(8) float succ_row[8];
         #pragma unroll
         for (int c = 0; c < 16; c++) {
             int cand_c = __shfl_sync(0xFFFFFFFF, cand, c);
@@ -248,14 +248,14 @@ kernel_cake_ddtree_round_cc799ee153abfed24f4c(int* __restrict__ support_ids, flo
     }
     __syncthreads();
     if (warp == 0) {
-        int tok[2];
-        int par[2];
-        int dep[2];
-        int st[2];
-        int nxt[2];
-        float sc[2];
-        unsigned int anc_lo[2];
-        unsigned int anc_hi[2];
+        alignas(8) int tok[2];
+        alignas(8) int par[2];
+        alignas(8) int dep[2];
+        alignas(8) int st[2];
+        alignas(8) int nxt[2];
+        alignas(8) float sc[2];
+        alignas(8) unsigned int anc_lo[2];
+        alignas(8) unsigned int anc_hi[2];
         #pragma unroll
         for (int h = 0; h < 2; h++) {
             bool root = lane + 32 * h == 0;
@@ -265,7 +265,7 @@ kernel_cake_ddtree_round_cc799ee153abfed24f4c(int* __restrict__ support_ids, flo
             st[h] = 0;
             nxt[h] = 0;
             sc[h] = ((root) ? 0.0f : -CUDART_INF_F);
-            anc_lo[h] = ((root) ? 1 : 0);
+            anc_lo[h] = ((root) ? 1u : 0u);
             anc_hi[h] = 0;
         }
         int count = 1;
@@ -317,7 +317,7 @@ kernel_cake_ddtree_round_cc799ee153abfed24f4c(int* __restrict__ support_ids, flo
             unsigned int parent_lo = __shfl_sync(0xFFFFFFFF, best_lo, owner);
             unsigned int parent_hi = __shfl_sync(0xFFFFFFFF, best_hi, owner);
             if (win_node < 64) {
-                unsigned int bit = 1 << (unsigned int)(count & 31);
+                unsigned int bit = 1u << (unsigned int)(count & 31);
                 #pragma unroll
                 for (int h_2 = 0; h_2 < 2; h_2++) {
                     int node_1 = lane + 32 * h_2;

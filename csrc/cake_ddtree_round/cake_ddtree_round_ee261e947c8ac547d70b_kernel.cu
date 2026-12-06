@@ -125,7 +125,7 @@ kernel_cake_ddtree_round_ee261e947c8ac547d70b(int* __restrict__ node_token, int*
         int layer = item / 48;
         int head = item - layer * 48;
         int column = item * 16384 + tid;
-        float s[128];
+        alignas(8) float s[128];
         #pragma unroll
         for (int k = 0; k < 128; k++) {
             s[k] = gdn_state[column + k * 128];
@@ -137,7 +137,7 @@ kernel_cake_ddtree_round_ee261e947c8ac547d70b(int* __restrict__ node_token, int*
             float gamma = reinterpret_cast<float*>(gdn_stash + (cell + 8192 + head * 4))[0];
             float beta = reinterpret_cast<float*>(gdn_stash + (cell + 8384 + head * 4))[0];
             float value = (float)reinterpret_cast<__half*>(gdn_stash + (cell + 8576 + (head * 128 + tid) * 2))[0];
-            float kn4[4];
+            alignas(8) float kn4[4];
             float w = 0.0f;
             #pragma unroll
             for (int c = 0; c < 32; c++) {
@@ -180,7 +180,7 @@ kernel_cake_ddtree_round_ee261e947c8ac547d70b(int* __restrict__ node_token, int*
         int chunk = q - row * 32;
         int i_1 = row / 128;
         int r = row - i_1 * 128;
-        unsigned int words[4];
+        alignas(8) unsigned int words[4];
         {
             uint4 _uv4_3 = *reinterpret_cast<const uint4*>(kv_tree + ((r * 64 + walk_idx[i_1]) * 128 + chunk * 4) + 0);
             words[0 + 0] = _uv4_3.x;
@@ -194,7 +194,7 @@ kernel_cake_ddtree_round_ee261e947c8ac547d70b(int* __restrict__ node_token, int*
     for (int q_1 = bid * 128 + tid; q_1 < 245760; q_1 += num_bids * 128) {
         int layer_1 = q_1 / 5120;
         int pair = q_1 - layer_1 * 5120;
-        unsigned int old[4];
+        alignas(8) unsigned int old[4];
         {
             uint4 _uv4_4 = *reinterpret_cast<const uint4*>(conv_state + q_1 * 4 + 0);
             old[0 + 0] = _uv4_4.x;
@@ -202,7 +202,7 @@ kernel_cake_ddtree_round_ee261e947c8ac547d70b(int* __restrict__ node_token, int*
             old[0 + 2] = _uv4_4.z;
             old[0 + 3] = _uv4_4.w;
         }
-        unsigned int new_[4];
+        alignas(8) unsigned int new_[4];
         #pragma unroll
         for (int j_2 = 0; j_2 < 4; j_2++) {
             int src = accepted + j_2;
@@ -230,7 +230,7 @@ kernel_cake_ddtree_round_ee261e947c8ac547d70b(int* __restrict__ node_token, int*
     for (int q_2 = bid * 128 + tid; q_2 < accepted * 3200; q_2 += num_bids * 128) {
         int i_2 = q_2 / 3200;
         int chunk_1 = q_2 - i_2 * 3200;
-        unsigned int words_1[4];
+        alignas(8) unsigned int words_1[4];
         {
             uint4 _uv4_5 = *reinterpret_cast<const uint4*>(tap_tree + (walk_idx[i_2] * 12800 + chunk_1 * 4) + 0);
             words_1[0 + 0] = _uv4_5.x;
