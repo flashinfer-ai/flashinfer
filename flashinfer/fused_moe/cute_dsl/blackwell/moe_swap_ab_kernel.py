@@ -80,6 +80,13 @@ from ..common.kernel_utils import (
     vectorized_atomic_add_fp32x2,
 )
 from .custom_pipeline import PipelineUmmaAsync
+from .moe_scheduler import (
+    SCHED_BROADCAST_MBARS,
+    SCHED_BROADCAST_SLOTS,
+    claim_next_dynamic_work,
+    finish_dynamic_scheduler,
+    init_sched_broadcast_barriers,
+)
 from .utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -1461,7 +1468,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         num_stages,
         overlap_activation_accumulators,
         pdl_signal_at,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         num_tile_info_stages,
         mma_tiler_mnk=(128, 128, 256),
         activation_type=None,
@@ -1497,7 +1504,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             raise ValueError("Fused finalization requires output scattering")
         if num_tile_info_stages < 1:
             raise ValueError("Tile metadata needs at least one pipeline stage")
-        self.use_clc_scheduler = use_clc_scheduler
+        self.use_dynamic_scheduler = use_dynamic_scheduler
         self.num_tile_info_stages = num_tile_info_stages
         self.scatter_output = scatter_output
         self.gather_input = gather_input
@@ -1559,7 +1566,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 overlap_activation_accumulators,
                 max_release_cols,
                 self.bulk_output_bytes,
-                use_clc_scheduler,
+                use_dynamic_scheduler,
                 num_tile_info_stages,
                 self.operand_alignment,
                 self.gather_input,
@@ -1620,7 +1627,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.use_fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl
         self.max_active_clusters = max_active_clusters
-        if max_active_clusters < self.cta_group_size:
+        if max_active_clusters < 1:
             raise ValueError("The launch needs at least one complete CTA group")
         self.requested_num_stages = num_stages
         self.num_stages = num_stages
@@ -1720,13 +1727,18 @@ class Sm100BlockScaledGroupedGemmKernel:
     def _pipeline_metadata_bytes(
         num_stages,
         acc_stages,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
         gather_input=False,
+        cta_group_size=1,
     ):
-        # The CLC response has its own 16-byte alignment inside the slab.
-        scheduler_bytes = 32 * num_tile_info_stages + 48 if use_clc_scheduler else 0
+        # Dynamic scheduler uses tile_info barriers/slots plus 2x8 cluster
+        # broadcast ring (18 mbarriers + 16 int32 slots, 16-byte aligned).
+        broadcast_bytes = 224 if cta_group_size > 1 else 0
+        scheduler_bytes = (
+            32 * num_tile_info_stages + broadcast_bytes if use_dynamic_scheduler else 0
+        )
         return (
             (
                 (num_stages * (2 + 2 * gather_input) + acc_stages * 2) * 8
@@ -1753,10 +1765,11 @@ class Sm100BlockScaledGroupedGemmKernel:
         stage_bytes,
         bulk_output_bytes,
         acc_stages,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
         gather_input=False,
+        cta_group_size=1,
     ):
         capacity = utils.get_smem_capacity_in_bytes("sm_100")
         available = (
@@ -1765,10 +1778,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             - cls._pipeline_metadata_bytes(
                 1,
                 acc_stages,
-                use_clc_scheduler,
+                use_dynamic_scheduler,
                 num_tile_info_stages,
                 operand_alignment,
                 gather_input,
+                cta_group_size,
             )
         )
         _, _, scratch_bytes = cls._epilogue_storage(available, bulk_output_bytes)
@@ -1779,10 +1793,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             + cls._pipeline_metadata_bytes(
                 stages,
                 acc_stages,
-                use_clc_scheduler,
+                use_dynamic_scheduler,
                 num_tile_info_stages,
                 operand_alignment,
                 gather_input,
+                cta_group_size,
             )
             > capacity
         ):
@@ -1798,7 +1813,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         sf_vec_size,
         max_release_cols,
         bulk_output_bytes,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
         gather_input=False,
@@ -1830,10 +1845,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             stage_bytes,
             bulk_output_bytes,
             acc_stages,
-            use_clc_scheduler,
+            use_dynamic_scheduler,
             num_tile_info_stages,
             operand_alignment,
             gather_input,
+            cta_group_size,
         ), can_overlap
 
     @classmethod
@@ -1847,7 +1863,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         overlap_activation_accumulators,
         max_release_cols,
         bulk_output_bytes,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
         gather_input=False,
@@ -1880,7 +1896,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 sf_vec_size,
                 max_release_cols,
                 bulk_output_bytes,
-                use_clc_scheduler,
+                use_dynamic_scheduler,
                 num_tile_info_stages,
                 operand_alignment,
                 gather_input,
@@ -1955,10 +1971,11 @@ class Sm100BlockScaledGroupedGemmKernel:
                 stage_bytes,
                 self.bulk_output_bytes,
                 self.acc_stages,
-                self.use_clc_scheduler,
+                self.use_dynamic_scheduler,
                 self.num_tile_info_stages,
                 self.operand_alignment,
                 self.gather_input,
+                self.cta_group_size,
             )
             if num_stages < 1:
                 raise ValueError("Not enough SM100 shared memory for one operand stage")
@@ -1971,10 +1988,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             - self._pipeline_metadata_bytes(
                 self.num_stages,
                 self.acc_stages,
-                self.use_clc_scheduler,
+                self.use_dynamic_scheduler,
                 self.num_tile_info_stages,
                 self.operand_alignment,
                 self.gather_input,
+                self.cta_group_size,
             )
         )
         (self.epilogue.bulk_tokens, self.epilogue.bulk_stages, scratch_bytes) = (
@@ -2089,6 +2107,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         token_final_scales_ptr: Optional[cute.Pointer],
         per_token_scale_ptr: Optional[cute.Pointer],
         clamped_relu2_limit_ptr: Optional[cute.Pointer],
+        sched_counter_ptr: Optional[cute.Pointer],
         num_channels: cutlass.Constexpr,
         num_routes: cutlass.Int64,
         reduction_size: cutlass.Constexpr,
@@ -2190,6 +2209,9 @@ class Sm100BlockScaledGroupedGemmKernel:
             clamped_relu2_limit = cute.make_tensor(
                 clamped_relu2_limit_ptr, cute.make_layout((1,))
             )
+        sched_counter = None
+        if cutlass.const_expr(self.use_dynamic_scheduler):
+            sched_counter = cute.make_tensor(sched_counter_ptr, cute.make_layout((2,)))
         self(
             weights,
             activations,
@@ -2206,6 +2228,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             token_final_scales,
             per_token_scale,
             clamped_relu2_limit,
+            sched_counter,
             stream,
         )
 
@@ -2227,6 +2250,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         token_final_scales,
         per_token_scale,
         clamped_relu2_limit,
+        sched_counter,
         stream,
     ):
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -2391,20 +2415,28 @@ class Sm100BlockScaledGroupedGemmKernel:
             tmem_holding: cutlass.Int32
             tile_info_barriers: cute.struct.MemRange[
                 cutlass.Int64,
-                2 * self.num_tile_info_stages if self.use_clc_scheduler else 0,
+                2 * self.num_tile_info_stages if self.use_dynamic_scheduler else 0,
             ]
             tile_info: cute.struct.Align[
                 cute.struct.MemRange[
                     cutlass.Int32,
-                    4 * self.num_tile_info_stages if self.use_clc_scheduler else 0,
+                    4 * self.num_tile_info_stages if self.use_dynamic_scheduler else 0,
                 ],
                 16,
             ]
-            clc_barriers: cute.struct.MemRange[
-                cutlass.Int64, 2 if self.use_clc_scheduler else 0
+            sched_mbar_ptr: cute.struct.MemRange[
+                cutlass.Int64,
+                SCHED_BROADCAST_MBARS
+                if (self.use_dynamic_scheduler and self.cta_group_size > 1)
+                else 0,
             ]
-            clc_response: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Int32, 4 if self.use_clc_scheduler else 0],
+            sched_broadcast: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Int32,
+                    SCHED_BROADCAST_SLOTS
+                    if (self.use_dynamic_scheduler and self.cta_group_size > 1)
+                    else 0,
+                ],
                 16,
             ]
             epilogue_scratch: cute.struct.Align[
@@ -2437,35 +2469,16 @@ class Sm100BlockScaledGroupedGemmKernel:
             SharedStorage.size_in_bytes() > utils.get_smem_capacity_in_bytes("sm_100")
         ):
             raise ValueError("SharedStorage exceeds SM100 shared memory capacity")
-        sched_params = None
         work_clusters = (
             cute.ceil_div(weights.shape[0], self.mma_m * self.channel_tiles)
             * expert_idx.shape[0]
         )
         launch_grid = (
-            cutlass.max(
-                1,
-                cutlass.min(
-                    self.max_active_clusters // self.cta_group_size, work_clusters
-                ),
-            )
+            cutlass.max(1, cutlass.min(self.max_active_clusters, work_clusters))
             * self.cta_group_size,
             1,
             1,
         )
-        if cutlass.const_expr(self.use_clc_scheduler):
-            sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
-                (
-                    cute.ceil_div(weights.shape[0], self.mma_m * self.channel_tiles)
-                    * self.cta_group_size,
-                    expert_idx.shape[0],
-                    1,
-                ),
-                (self.cta_group_size, 1, 1),
-            )
-            launch_grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(
-                sched_params
-            )
         self.kernel(
             tiled_mma,
             cluster_layout,
@@ -2495,7 +2508,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             token_final_scales,
             per_token_scale,
             clamped_relu2_limit,
-            sched_params,
+            sched_counter,
         ).launch(
             grid=launch_grid,
             cluster=(self.cta_group_size, 1, 1),
@@ -2535,12 +2548,14 @@ class Sm100BlockScaledGroupedGemmKernel:
         tile = cutlass.Int32(static_tile)
         expert = cutlass.Int32(0)
         valid = cutlass.Int32(0)
-        if cutlass.const_expr(self.use_clc_scheduler):
+        if cutlass.const_expr(self.use_dynamic_scheduler):
             info_pipe.consumer_wait(state)
             tile = info[0, state.index]
             expert = info[1, state.index]
             valid = info[2, state.index]
-            info_pipe.consumer_release(state)
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                info_pipe.consumer_release(state)
             state.advance()
         else:
             if tile >= total_tiles:
@@ -2673,7 +2688,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         token_final_scales,
         per_token_scale,
         clamped_relu2_limit,
-        sched_params,
+        sched_counter,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
@@ -2684,11 +2699,9 @@ class Sm100BlockScaledGroupedGemmKernel:
             if cutlass.const_expr(self.cta_group_size == 1)
             else cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         )
-        # Static grids have a guaranteed physical CTA0. CLC can cancel it, so
-        # each executing cluster keeps its own ancestor-publication owner.
+        # Persistent grids always launch physical CTA 0, so a single owner
+        # publishes completed ancestor writes before signaling dependents.
         publishes_ancestors = (block == 0) and (block_y == 0) and (block_z == 0)
-        if cutlass.const_expr(self.use_clc_scheduler):
-            publishes_ancestors = (self.cta_group_size == 1) or (cta_rank == 0)
         block = block // self.cta_group_size
         grid = grid // self.cta_group_size
         storage = utils.SmemAllocator().allocate(self.storage_type)
@@ -2714,30 +2727,29 @@ class Sm100BlockScaledGroupedGemmKernel:
             cta_layout_vmnk=cluster_layout,
         )
         info_pipe = None
-        clc_pipe = None
-        if cutlass.const_expr(self.use_clc_scheduler):
+        sched_full_mbar_base = None
+        sched_empty_mbar_base = None
+        if cutlass.const_expr(self.use_dynamic_scheduler):
             info_pipe = pipeline.PipelineAsync.create(
                 barrier_storage=storage.tile_info_barriers.data_ptr(),
                 num_stages=self.num_tile_info_stages,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                 consumer_group=pipeline.CooperativeGroup(
                     pipeline.Agent.Thread,
-                    # Only the leader CTA's MMA warp consumes tile metadata.
-                    32 * (6 + 4 * self.gather_input + cutlass.Int32(cta_rank == 0)),
+                    # One elected lane per consumer warp releases tile metadata.
+                    6 + 4 * self.gather_input + cutlass.Int32(cta_rank == 0),
                 ),
                 defer_sync=True,
             )
-            clc_pipe = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=storage.clc_barriers.data_ptr(),
-                num_stages=1,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-                consumer_group=pipeline.CooperativeGroup(
-                    pipeline.Agent.Thread, 32 * self.cta_group_size
-                ),
-                tx_count=16,
-                cta_layout_vmnk=cluster_layout,
-                defer_sync=True,
-            )
+            if cutlass.const_expr(self.cta_group_size > 1):
+                sched_full_mbar_base = storage.sched_mbar_ptr.data_ptr()
+                sched_empty_mbar_base = sched_full_mbar_base + SCHED_BROADCAST_SLOTS
+                if tidx == 0:
+                    init_sched_broadcast_barriers(
+                        sched_full_mbar_base,
+                        sched_empty_mbar_base,
+                        self.cta_group_size,
+                    )
         tmem = utils.TmemAllocator(
             storage.tmem_holding.ptr,
             barrier_for_retrieve=pipeline.NamedBarrier(
@@ -2801,83 +2813,132 @@ class Sm100BlockScaledGroupedGemmKernel:
         num_routed_tiles = num_tiles[0]
         total_tiles = num_routed_tiles * total_m_tiles
         sInfo = None
-        if cutlass.const_expr(self.use_clc_scheduler):
+        if cutlass.const_expr(self.use_dynamic_scheduler):
             sInfo = storage.tile_info.get_tensor(
                 cute.make_layout((4, self.num_tile_info_stages), stride=(1, 4))
             )
+        sched_waited_pdl = cutlass.Boolean(False)
         # Keep each warpgroup's register budget scoped to its role until the join.
         if warp < 4:
             if cutlass.const_expr(self.gather_input):
                 cute.arch.setmaxregister_decrease(128)
             if warp == self.schedule_warp:
-                if cutlass.const_expr(self.use_clc_scheduler):
-                    sched = utils.ClcDynamicPersistentTileScheduler.create(
-                        sched_params,
-                        cute.arch.block_idx(),
-                        cute.arch.grid_dim(),
-                        storage.clc_response.data_ptr(),
-                    )
-                    work = sched.initial_work_tile_info()
+                if cutlass.const_expr(self.use_dynamic_scheduler):
+                    lane_idx = tidx & 31
+                    is_first_cta = cta_rank == 0
+                    is_multi_wave = total_tiles > grid
                     info_producer = pipeline.make_pipeline_state(
                         pipeline.PipelineUserType.Producer, self.num_tile_info_stages
                     )
-                    clc_producer = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.ProducerConsumer, 1
+                    sched_claim_idx = cutlass.Int32(0)
+                    sched_broadcast_ptr = (
+                        storage.sched_broadcast.data_ptr()
+                        if cutlass.const_expr(self.cta_group_size > 1)
+                        else None
                     )
-                    clc_consumer = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Consumer, 1
+                    sched_broadcast_view = (
+                        cute.make_tensor(
+                            sched_broadcast_ptr,
+                            cute.make_layout((SCHED_BROADCAST_SLOTS,)),
+                        )
+                        if cutlass.const_expr(self.cta_group_size > 1)
+                        else None
                     )
-                    while work.is_valid_tile:
+                    cur_tile = cutlass.Int32(block)
+                    if cur_tile < total_tiles:
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
-                        route = work.tile_idx[1]
-                        is_routed = route < num_routed_tiles
-                        if is_routed:
-                            info_pipe.producer_acquire(info_producer)
-                        if cta_rank == 0:
-                            clc_pipe.producer_acquire(clc_producer)
-                            sched.advance_to_next_work(
-                                clc_pipe.producer_get_barrier(clc_producer)
-                            )
-                            clc_producer.advance()
-                        if is_routed:
-                            next_tile = (
-                                route * total_m_tiles
-                                + work.tile_idx[0] // self.cta_group_size
-                            )
-                            next_expert = expert_idx[route]
-                            next_valid = cutlass.min(
-                                self.route_tile,
-                                mn_limit[route] - route * self.route_tile,
-                            )
-                            with cute.arch.elect_one():
-                                sInfo[0, info_producer.index] = next_tile
-                                sInfo[1, info_producer.index] = next_expert
-                                sInfo[2, info_producer.index] = next_valid
-                                # Generic shared stores publish through this owner's
-                                # release arrival to the consumers' acquire waits.
-                                info_pipe.producer_commit(info_producer)
-                            info_producer.advance()
-                        clc_pipe.consumer_wait(clc_consumer)
-                        work = sched.get_current_work()
-                        clc_pipe.consumer_release(clc_consumer)
-                        clc_consumer.advance()
+                        route = cur_tile // total_m_tiles
+                        next_expert = expert_idx[route]
+                        next_valid = cutlass.min(
+                            self.route_tile,
+                            mn_limit[route] - route * self.route_tile,
+                        )
+                        info_pipe.producer_acquire(info_producer)
+                        with cute.arch.elect_one():
+                            sInfo[0, info_producer.index] = cur_tile
+                            sInfo[1, info_producer.index] = next_expert
+                            sInfo[2, info_producer.index] = next_valid
+                            info_pipe.producer_commit(info_producer)
+                        info_producer.advance()
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
-                    if cutlass.const_expr(self.enable_iket):
-                        _iket.range_push("scheduler_item")
-                    info_pipe.producer_acquire(info_producer)
-                    with cute.arch.elect_one():
-                        sInfo[0, info_producer.index] = cutlass.Int32(-1)
-                        sInfo[1, info_producer.index] = cutlass.Int32(0)
-                        sInfo[2, info_producer.index] = cutlass.Int32(0)
-                        info_pipe.producer_commit(info_producer)
-                    info_producer.advance()
-                    if cutlass.const_expr(self.enable_iket):
-                        _iket.range_pop()
-                    # The final CTA join drains all terminal metadata consumers.
-                    if cta_rank == 0:
-                        clc_pipe.producer_tail(clc_producer)
+                    if is_multi_wave:
+                        if cutlass.const_expr(
+                            self.enable_pdl and self.prefetch_weights_before_wait
+                        ):
+                            # Wave 0 is already published for weight prefetch;
+                            # wait once before touching the self-resetting
+                            # dynamic counter.
+                            griddepcontrol_wait()
+                            sched_waited_pdl = cutlass.Boolean(True)
+                        # Acquire an info slot before claiming from the global
+                        # atomic counter so fast clusters never hoard an extra
+                        # tile in registers ahead of the info pipeline.
+                        while cur_tile < total_tiles:
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_push("scheduler_item")
+                            info_pipe.producer_acquire(info_producer)
+                            cur_tile, sched_claim_idx = claim_next_dynamic_work(
+                                sched_counter.iterator,
+                                sched_broadcast_ptr,
+                                sched_broadcast_view,
+                                sched_full_mbar_base,
+                                sched_empty_mbar_base,
+                                sched_claim_idx,
+                                grid,
+                                self.cta_group_size,
+                                is_first_cta,
+                                lane_idx,
+                            )
+                            if cur_tile < total_tiles:
+                                route = cur_tile // total_m_tiles
+                                next_expert = expert_idx[route]
+                                next_valid = cutlass.min(
+                                    self.route_tile,
+                                    mn_limit[route] - route * self.route_tile,
+                                )
+                                with cute.arch.elect_one():
+                                    sInfo[0, info_producer.index] = cur_tile
+                                    sInfo[1, info_producer.index] = next_expert
+                                    sInfo[2, info_producer.index] = next_valid
+                                    info_pipe.producer_commit(info_producer)
+                            else:
+                                with cute.arch.elect_one():
+                                    sInfo[0, info_producer.index] = cutlass.Int32(-1)
+                                    sInfo[1, info_producer.index] = cutlass.Int32(0)
+                                    sInfo[2, info_producer.index] = cutlass.Int32(0)
+                                    info_pipe.producer_commit(info_producer)
+                            info_producer.advance()
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                        finish_dynamic_scheduler(
+                            sched_counter.iterator,
+                            sched_empty_mbar_base,
+                            sched_claim_idx,
+                            grid,
+                            self.cta_group_size,
+                            is_first_cta,
+                            lane_idx,
+                        )
+                    else:
+                        if cutlass.const_expr(self.enable_iket):
+                            _iket.range_push("scheduler_item")
+                        info_pipe.producer_acquire(info_producer)
+                        with cute.arch.elect_one():
+                            sInfo[0, info_producer.index] = cutlass.Int32(-1)
+                            sInfo[1, info_producer.index] = cutlass.Int32(0)
+                            sInfo[2, info_producer.index] = cutlass.Int32(0)
+                            info_pipe.producer_commit(info_producer)
+                        info_producer.advance()
+                        if cutlass.const_expr(self.enable_iket):
+                            _iket.range_pop()
+                    info_pipe.producer_tail(info_producer)
+                if cutlass.const_expr(
+                    self.enable_pdl and self.prefetch_weights_before_wait
+                ):
+                    if not sched_waited_pdl:
+                        griddepcontrol_wait()
             elif warp == self.weight_warp:
                 gA = cute.local_tile(
                     weights, (self.mma_m, self.tile_k), (None, None, None)
@@ -2916,7 +2977,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     route_idx = tile // total_m_tiles
                     expert = (
                         scheduled_expert
-                        if cutlass.const_expr(self.use_clc_scheduler)
+                        if cutlass.const_expr(self.use_dynamic_scheduler)
                         else expert_idx[route_idx]
                     )
                     weight_hint = self.weight_cache_hint(
@@ -2973,7 +3034,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         route_start = route_idx * self.route_tile
                         valid = (
                             scheduled_valid
-                            if cutlass.const_expr(self.use_clc_scheduler)
+                            if cutlass.const_expr(self.use_dynamic_scheduler)
                             else cutlass.min(
                                 self.route_tile, mn_limit[route_idx] - route_start
                             )
@@ -3153,7 +3214,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     route_start = route_idx * self.route_tile
                     valid = (
                         scheduled_valid
-                        if cutlass.const_expr(self.use_clc_scheduler)
+                        if cutlass.const_expr(self.use_dynamic_scheduler)
                         else cutlass.min(
                             self.route_tile, mn_limit[route_idx] - route_start
                         )
@@ -3356,12 +3417,12 @@ class Sm100BlockScaledGroupedGemmKernel:
                 route_start = route_idx * self.route_tile
                 expert = (
                     scheduled_expert
-                    if cutlass.const_expr(self.use_clc_scheduler)
+                    if cutlass.const_expr(self.use_dynamic_scheduler)
                     else expert_idx[route_idx]
                 )
                 valid = (
                     scheduled_valid
-                    if cutlass.const_expr(self.use_clc_scheduler)
+                    if cutlass.const_expr(self.use_dynamic_scheduler)
                     else cutlass.min(self.route_tile, mn_limit[route_idx] - route_start)
                 )
                 if cutlass.const_expr(self.enable_iket):
@@ -3459,7 +3520,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     route_start = route_idx * self.route_tile
                     valid = (
                         scheduled_valid
-                        if cutlass.const_expr(self.use_clc_scheduler)
+                        if cutlass.const_expr(self.use_dynamic_scheduler)
                         else cutlass.min(
                             self.route_tile, mn_limit[route_idx] - route_start
                         )
@@ -3614,7 +3675,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         info_pipe, info_state, sInfo, tile + grid, total_tiles
                     )
         if cutlass.const_expr(self.enable_pdl and self.prefetch_weights_before_wait):
-            if (warp == self.mma_warp) | (warp == self.schedule_warp):
+            if warp == self.mma_warp:
                 griddepcontrol_wait()
         pipeline.NamedBarrier(
             barrier_id=1, num_threads=self.threads_per_cta

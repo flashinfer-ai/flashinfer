@@ -1103,14 +1103,14 @@ class CuteDslFusedMoERunner(TunableRunner):
 
             if tactic is None or tactic == -1:
                 tactic = DEFAULT_SWAP_AB_MOE_TACTIC
-            tile_size, gemm1, gemm2, k_steps, use_clc = canonicalize_swap_ab_tactic(
+            tile_size, gemm1, gemm2, k_steps, use_dynamic = canonicalize_swap_ab_tactic(
                 tactic
             )
             kwargs.update(
                 gemm1_k_steps=k_steps[0],
                 gemm2_k_steps=k_steps[1],
-                gemm1_use_clc_scheduler=use_clc,
-                gemm2_use_clc_scheduler=use_clc,
+                gemm1_use_dynamic_scheduler=use_dynamic,
+                gemm2_use_dynamic_scheduler=use_dynamic,
             )
             tactic = (tile_size, gemm1, gemm2)
         else:

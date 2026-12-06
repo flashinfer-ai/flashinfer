@@ -24,6 +24,7 @@ from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     cutlass_to_torch_dtype,
     get_cutlass_dtype,
+    get_max_active_clusters,
     get_num_sm,
     make_ptr,
     torch_to_cutlass_dtype,
@@ -41,10 +42,9 @@ from ..moe_utils import (
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
+from .moe_scheduler import acquire_sched_counter
 from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
-
-_CUDA_GRID_Y_MAX = 65_535
 
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
 
@@ -95,7 +95,7 @@ def _run_blockscaled_gemm(
     k_steps,
     overlap_activation_accumulators,
     pdl_signal_at,
-    use_clc_scheduler,
+    use_dynamic_scheduler,
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
@@ -141,7 +141,23 @@ def _run_blockscaled_gemm(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
     mma_m, route_tile = mma_tiler_mn
+    cta_group_size = cluster_shape_mn[0]
     stream = current_cuda_stream()
+    device_sms = get_num_sm(activation.device)
+    num_sms = device_sms if sm_count is None else sm_count
+    max_active_clusters = min(
+        get_max_active_clusters(cta_group_size), num_sms // cta_group_size
+    )
+    work_clusters = ((channels + mma_m - 1) // mma_m) * (routes // route_tile)
+    use_dynamic_scheduler = use_dynamic_scheduler and (
+        work_clusters > max_active_clusters
+    )
+    sched_counter: Optional[torch.Tensor] = None
+    sched_counter_event: Optional[torch.cuda.Event] = None
+    if use_dynamic_scheduler:
+        sched_counter, sched_counter_event = acquire_sched_counter(
+            activation.device, slot=0 if gather_input else 1
+        )
     pointers = (
         _blockscaled_ptr(weight, weight_dtype, 32),
         _blockscaled_ptr(weight_sf, sf_dtype),
@@ -165,18 +181,7 @@ def _run_blockscaled_gemm(
         _blockscaled_ptr(token_final_scales, scale_dtype),
         _blockscaled_ptr(per_token_scale, cutlass.Float32),
         _blockscaled_ptr(clamped_relu2_limit, cutlass.Float32, 4),
-    )
-    device_sms = get_num_sm(activation.device)
-    num_sms = device_sms if sm_count is None else sm_count
-    # A CLC grid can occupy the whole device, so honor an explicit SM budget
-    # with the bounded persistent launch. There is also no cancellation
-    # opportunity when the entire allocated work grid fits concurrently.
-    # The CLC grid's Y axis is the allocated route-tile capacity.
-    work_clusters = ((channels + mma_m - 1) // mma_m) * (routes // route_tile)
-    use_clc_scheduler = use_clc_scheduler and (
-        num_sms >= device_sms
-        and work_clusters > num_sms // cluster_shape_mn[0]
-        and routes // route_tile <= _CUDA_GRID_Y_MAX
+        _blockscaled_ptr(sched_counter, cutlass.Int32, 8),
     )
     key = (
         activation.device.index,
@@ -193,7 +198,7 @@ def _run_blockscaled_gemm(
         channels,
         reduction,
         experts,
-        num_sms,
+        max_active_clusters,
         top_k,
         gather_input,
         scatter_output,
@@ -201,7 +206,7 @@ def _run_blockscaled_gemm(
         k_steps,
         overlap_activation_accumulators,
         pdl_signal_at,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         publish_routing_before_signal,
         activation_cache_hint,
         activation_type,
@@ -228,6 +233,20 @@ def _run_blockscaled_gemm(
             and get_compute_capability(activation.device) == (10, 3)
         ):
             native_mma_k = 96
+        # Short-K tiles finish MMA faster than epilogue and need multi-tile
+        # scheduler lookahead to keep the operand ring full. Low-latency
+        # decode tiles with long K avoid tail tile hoarding at 1 stage, while
+        # prefill tiles (route_tile >= 64) use >= 2 stages to hide epilogue
+        # and cluster-broadcast latency.
+        is_low_latency_tile = route_tile < 64
+        effective_tile_k = tile_k * (k_steps if k_steps is not None else 4) // 4
+        k_tiles = (reduction + effective_tile_k - 1) // effective_tile_k
+        if k_tiles <= 3:
+            num_tile_info_stages = 4
+        elif is_low_latency_tile:
+            num_tile_info_stages = 1
+        else:
+            num_tile_info_stages = 4 if k_tiles <= 5 else 2
         kernel = Sm100BlockScaledGroupedGemmKernel(
             mma_tiler_mnk=(mma_m, route_tile, tile_k),
             activation_type=activation_type,
@@ -243,8 +262,8 @@ def _run_blockscaled_gemm(
             num_stages=None,
             overlap_activation_accumulators=overlap_activation_accumulators,
             pdl_signal_at=pdl_signal_at,
-            use_clc_scheduler=use_clc_scheduler,
-            num_tile_info_stages=1,
+            use_dynamic_scheduler=use_dynamic_scheduler,
+            num_tile_info_stages=num_tile_info_stages,
             # Gather consumes moe_sort directly: its early PDL signal does not
             # publish routing yet. FC2 retains the completed-ancestor contract.
             prefetch_weights_before_wait=enable_pdl and not gather_input,
@@ -262,7 +281,7 @@ def _run_blockscaled_gemm(
             use_per_token_scale=per_token_scale is not None,
             use_fused_finalize=use_fused_finalize,
             enable_pdl=enable_pdl,
-            max_active_clusters=num_sms,
+            max_active_clusters=max_active_clusters,
         )
         args = (*pointers, channels, routes, reduction, experts, num_tokens)
         compiled = cute.compile(kernel.wrapper, *args, stream=stream)
@@ -270,6 +289,8 @@ def _run_blockscaled_gemm(
     # Channels, reduction, and experts already specialize the cache entry.
     # Only routed capacity and token count remain runtime shape arguments.
     compiled(*pointers, routes, num_tokens, stream=stream)
+    if sched_counter_event is not None:
+        sched_counter_event.record(torch.cuda.current_stream(activation.device))
 
 
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
@@ -334,7 +355,7 @@ def launch_gather_gemm(
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     gated: bool = True,
     k_steps: Optional[int] = None,
-    use_clc_scheduler: bool = True,
+    use_dynamic_scheduler: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Gather input inside FC1 with the swap-AB weight layout."""
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
@@ -398,8 +419,8 @@ def launch_gather_gemm(
     validate_cute_dsl_moe_clamped_relu2_config(
         normalized_activation_type, clamped_relu2_limit, a.device
     )
-    if type(use_clc_scheduler) is not bool:
-        raise ValueError("use_clc_scheduler must be a boolean")
+    if type(use_dynamic_scheduler) is not bool:
+        raise ValueError("use_dynamic_scheduler must be a boolean")
 
     n = b.shape[1]
     intermediate_size = n // (2 if gated else 1)
@@ -514,7 +535,7 @@ def launch_gather_gemm(
         pdl_signal_at="startup",
         publish_routing_before_signal=enable_pdl,
         activation_cache_policy="evict_last",
-        use_clc_scheduler=use_clc_scheduler,
+        use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
     )
     return out, out_scale
@@ -544,7 +565,7 @@ def launch_finalize_gemm(
     enable_pdl: bool = True,
     use_fused_finalize: bool = True,
     k_steps: Optional[int] = None,
-    use_clc_scheduler: bool = False,
+    use_dynamic_scheduler: bool = True,
 ) -> torch.Tensor:
     """Launch FC2 with padded routed rows or fused atomic finalize.
 
@@ -633,7 +654,7 @@ def launch_finalize_gemm(
         overlap_activation_accumulators=False,
         pdl_signal_at="producer_exit",
         activation_cache_policy="evict_last",
-        use_clc_scheduler=use_clc_scheduler,
+        use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
     )
     return out
