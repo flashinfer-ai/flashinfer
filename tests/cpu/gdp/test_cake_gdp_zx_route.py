@@ -675,3 +675,28 @@ def test_the_probe_bound_is_the_scaled_inference_threshold():
     )
     assert loader.ZX_PROBE_BOUND == thr - pacc == -59106
     assert 2 <= loader.ZX_PROBE_WINDOWS <= 8  # one CTA per window in one cluster
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_each_class_takes_its_probe_bound(arch, route_on):
+    """Every ZX class of the arch has its own probe bound, between the probe statistic of fast gates (shift 2: about
+    -860000) and that of slow ones (shift 6: about -17000), and a routed launch of the class carries it."""
+    sm = SMS[arch]
+    bounds = loader.ZX_PROBE_BOUNDS[arch]
+    assert set(bounds) == {tuple(c[:5]) for c in loader.ZX_CLASSES[arch]}
+    for cls in loader.ZX_CLASSES[arch]:
+        bound = bounds[tuple(cls[:5])]
+        assert -300_000 < bound < -22_000, (cls, bound)
+        H, hi, d = cls[0], cls[2], cls[4]
+        cu = _cu([1] * d + [hi])
+        launch = loader.prefill_v6_launch(
+            cu,
+            num_heads=H,
+            num_householder=3,
+            sm_count=sm,
+            arch=arch,
+            total_tokens=cu[-1],
+            hybrid=True,
+        )
+        assert launch.zx is not None, cls
+        assert launch.zx.bound == bound == loader.zx_probe_bound(arch, cls), cls

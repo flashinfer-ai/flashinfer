@@ -25705,6 +25705,7 @@ def prefill_v6_launch(
                     ident=("zx", *key, cls),
                 )
         if zx is not None:
+            zx = zx._replace(bound=zx_probe_bound(arch, cls))
             program = twin
             candidate = candidate + "/zx"
     # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
@@ -26056,9 +26057,10 @@ _E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
 # class of its arch launches three programs in one host call, each choice made on the device for this call alone:
 # the probe (cake_gdp_zx_probe.cu: one cluster, a CTA per window, reads q's gates over ZX_PROBE_WINDOWS windows of
 # ZX_PROBE_CHUNKS chunks spread evenly over q, for every head, and decides the mode: slow when some head's log2 decay
-# reaches the threshold scaled to the window in none of its windows, so a call takes the ZX program as soon as one head
-# is slow throughout: such a head sets the plan's time, measured slower than the ZX program for any count of slow
-# heads, and a sequence whose heads all have a fast part anywhere probed takes the C program), the plan's C program
+# reaches the class's bound (ZX_PROBE_BOUNDS: where its two programs' times cross) in none of its windows, so a call
+# takes the ZX program as soon as one head is slow throughout: such a head sets the plan's time, measured slower than
+# the ZX program for any count of slow heads, and a sequence whose heads all have a fast part anywhere probed takes the
+# C program), the plan's C program
 # (the plan's pick without the slow-gate pass or hybrid rows, unchanged; its item table
 # is the probe's copy, which on a slow call gives every CTA an empty item list: it runs no item and writes nothing;
 # the stale-plan guard reads the copy's planned offsets as the plan's), then the ZX program (the exact [Z|I] split of
@@ -26078,6 +26080,75 @@ _ZX_THR_Q = round(-14.43 * 65536)
 ZX_PROBE_BOUND = _ZX_THR_Q - (
     0 - (0 - _ZX_THR_Q) * (ZX_PROBE_WSW - ZX_PROBE_CHUNKS) // ZX_PROBE_WSW
 )
+# the probe bound of each class (fixed point, as ZX_PROBE_BOUND; a class without an entry takes ZX_PROBE_BOUND): the
+# C program's time grows with the gates' decay span, the ZX program's does not, and where the two cross depends on the
+# class (a short sequence's C program is already slower at gates the threshold calls fast, a long one's still faster
+# at gates it calls slow). (heads, least length, most length, least / most 1-token count) of a ZX_CLASSES class of the
+# arch -> the probe statistic (the slowest head's fastest window) at which the two programs' times cross, measured on
+# the class's longest sequence under uniform gates exp(-softplus(x / 2 - s)), s from 2.2 to 6.0
+ZX_PROBE_BOUNDS: dict[str, dict[tuple[int, int, int, int, int], int]] = {
+    "sm_103a": {
+        (10, 6145, 8192, 0, 0): -73000,
+        (10, 6145, 8192, 1, 1): -76000,
+        (10, 6145, 8192, 4, 4): -68000,
+        (10, 12289, 16384, 0, 0): -44000,
+        (10, 12289, 16384, 1, 1): -42500,
+        (10, 12289, 16384, 4, 4): -37000,
+        (10, 24577, 32768, 0, 0): -28000,
+        (10, 24577, 32768, 1, 1): -27000,
+        (20, 769, 1024, 0, 0): -184500,
+        (20, 1537, 2048, 0, 0): -138000,
+        (20, 1537, 2048, 1, 1): -143000,
+        (20, 3073, 4096, 0, 0): -78500,
+        (20, 3073, 4096, 1, 1): -83000,
+        (20, 6145, 8192, 0, 0): -51500,
+        (20, 6145, 8192, 1, 1): -51500,
+        (20, 12289, 16384, 0, 0): -50500,
+        (24, 769, 1024, 0, 0): -178500,
+        (24, 1537, 2048, 0, 0): -114500,
+        (24, 1537, 2048, 1, 1): -113000,
+        (24, 3073, 4096, 0, 0): -74500,
+        (24, 3073, 4096, 1, 1): -74000,
+        (24, 6145, 8192, 0, 0): -46000,
+        (24, 12289, 16384, 0, 0): -26000,
+        (40, 1537, 2048, 0, 0): -105000,
+        (40, 3073, 4096, 0, 0): -60000,
+    },
+    "sm_100a": {
+        (10, 6145, 8192, 0, 0): -63000,
+        (10, 6145, 8192, 1, 1): -66000,
+        (10, 6145, 8192, 4, 4): -63000,
+        (10, 12289, 16384, 0, 0): -44000,
+        (10, 12289, 16384, 1, 1): -44500,
+        (10, 12289, 16384, 4, 4): -41500,
+        (10, 24577, 32768, 0, 0): -50000,
+        (10, 24577, 32768, 1, 1): -46500,
+        (20, 769, 1024, 0, 0): -202000,
+        (20, 1537, 2048, 0, 0): -133000,
+        (20, 1537, 2048, 1, 1): -135500,
+        (20, 3073, 4096, 0, 0): -80000,
+        (20, 3073, 4096, 1, 1): -82000,
+        (20, 6145, 8192, 0, 0): -52000,
+        (20, 6145, 8192, 1, 1): -50500,
+        (20, 12289, 16384, 0, 0): -29500,
+        (24, 769, 1024, 0, 0): -165000,
+        (24, 1537, 2048, 0, 0): -116500,
+        (24, 1537, 2048, 1, 1): -114000,
+        (24, 3073, 4096, 0, 0): -79000,
+        (24, 3073, 4096, 1, 1): -79000,
+        (24, 6145, 8192, 0, 0): -42000,
+        (24, 12289, 16384, 0, 0): -26000,
+        (40, 1537, 2048, 0, 0): -110500,
+        (40, 3073, 4096, 0, 0): -60000,
+    },
+}
+
+
+def zx_probe_bound(arch: str, cls) -> int:
+    """The probe bound of a routed call of class ``cls`` on ``arch``: its ZX_PROBE_BOUNDS entry, else ZX_PROBE_BOUND."""
+    return ZX_PROBE_BOUNDS.get(arch, {}).get(tuple(cls[:5]), ZX_PROBE_BOUND)
+
+
 # the correction tile schedules of a class: round robin over the CTAs without a chain role (rr), the list schedule in
 # segment order (ls: X_p ready p sigma after the chain starts) and the list schedule over the staggered layout's model
 # (sg: tiles in readiness order)
@@ -26431,8 +26502,8 @@ class ZxLaunch(NamedTuple):
     (``tcap``), the bytes of its tile workspace and workspace, the byte offset and count of the workspace's flag words
     (zero at launch, left zero by the device), the call's long sequence ``q`` (the probe's), the call's one item
     table (the ZX program's words, then from word ``at`` the C program's: one upload for both), ``q``'s tokens
-    ``q_start .. q_end`` (the host offsets: the probe's window bounds) and the joint table's cache identity (the
-    call's plan key: the table is a function of it)."""
+    ``q_start .. q_end`` (the host offsets: the probe's window bounds), the joint table's cache identity (the
+    call's plan key: the table is a function of it) and the probe bound of the call's class (``zx_probe_bound``)."""
 
     name: str
     grid: int
@@ -26449,6 +26520,7 @@ class ZxLaunch(NamedTuple):
     q_start: int = 0
     q_end: int = 0
     ident: tuple = ()
+    bound: int = 0
 
 
 def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
@@ -26690,6 +26762,7 @@ def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):
         q_start,
         q_end,
         ("zx", *key, cls),
+        zx_probe_bound(arch, cls),
     )
     return V6Launch(
         twin,

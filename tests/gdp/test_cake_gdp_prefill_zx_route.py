@@ -15,8 +15,9 @@
 """``chunk_gated_delta_product(..., backend="cake")`` on SM100 / SM103 for the batches of a ZX ROUTE class (one long
 sequence beside 1-token sequences), with the route switched on: each call's own gates pick the program.
 
-* Fast and medium gates run the plan's program (the probe's mode 0): bit for bit the call without the route when the
-  route's plan is the plan of that call.
+* Fast gates run the plan's program (the probe's mode 0): bit for bit the call without the route when the route's plan
+  is the plan of that call. Medium gates run the program the class's probe bound picks for them (the ZX program on the
+  shortest classes, where it is the faster one there).
 * Slow gates run the ZX program (mode 1); every gate set matches cuDNN within FlashInfer's tolerance, per sequence too.
 * Gates fast in any part of the long sequence (a fast prefix, suffix or middle beside slow gates) run the plan's
   program when every head has such a part: the ZX program, about twice as slow on fast gates, runs as soon as one
@@ -114,6 +115,29 @@ def _mode(launch, stream=None):
     return int(bufs.route[(bufs.mode - bufs.route.data_ptr()) // 4])
 
 
+def _probe_mode(g, lengths, H, launch):
+    """The mode the probe's rule gives gates ``g`` [T, H] of a routed call of ``launch``, from the host (each head's
+    fastest window of the long sequence, the call slow when the slowest of them stays above the class's bound), or
+    None when that statistic lies within 64 of the bound (log2 rounding may differ there)."""
+    n = bw.N_HH
+    rs, length = sum(lengths[:-1]), lengths[-1]
+    win = min((loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n, length)
+    nw = loader.ZX_PROBE_WINDOWS
+    terms = torch.clamp(torch.round(torch.log2(g.float() + 1e-10) * 65536.0), max=0).to(
+        torch.int64
+    )
+    sums = torch.stack(
+        [
+            terms[rs + (length - win) * k // max(nw - 1, 1) :][:win].sum(0)
+            for k in range(nw)
+        ]
+    )
+    stat = int(sums.min(0).values.max())
+    if abs(stat - launch.zx.bound) <= 64:
+        return None
+    return 1 if stat > launch.zx.bound else 0
+
+
 def _check_all(out, state, ref_out, ref_state, lengths, what):
     bw._check_close(f"output ({what})", out, ref_out, lengths)
     bw._check_close(f"final state ({what})", state, ref_state, lengths)
@@ -148,10 +172,13 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
         route(True)
         out, state = bw._call(inputs, "cake")
         mode = _mode(launch)
-        assert mode == (1 if shift == 6.0 else 0), (shift, mode)
+        want = _probe_mode(inputs["g"], lengths, H, launch)
+        if shift != 4.0:
+            assert want == (1 if shift == 6.0 else 0), (shift, want)
+        assert want is None or mode == want, (shift, mode, want)
         route(False)
         plain_out, plain_state = bw._call(inputs, "cake")
-        if shift < 6.0 and same_plan:
+        if mode == 0 and same_plan:
             assert torch.equal(out, plain_out) and torch.equal(state, plain_state), (
                 shift
             )
