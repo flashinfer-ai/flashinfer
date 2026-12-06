@@ -46,6 +46,9 @@ _SMOKE_CASES = [
     (8, 768, 7168, torch.bfloat16, True, True, "cute-dsl", True),
     (17, 2304, 1536, torch.bfloat16, False, False, "cute-dsl", False),
     (8, 768, 8320, torch.bfloat16, False, False, "cute-dsl", False),
+    # Persistent kernel at M > 32.
+    (333, 1000, 520, torch.bfloat16, False, True, "cute-dsl", False),
+    (1024, 4096, 2048, torch.bfloat16, False, False, "cute-dsl", True),
     (64, 4096, 2048, torch.bfloat16, False, False, "auto", True),
     (16, 2048, 2048, torch.bfloat16, False, True, "auto", True),
     (1, 2048, 3072, torch.float16, False, False, "auto", False),
@@ -610,12 +613,11 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
 
 
 @pytest.mark.parametrize("pdl", [False, True])
-def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
-    """backend="cute-dsl" serves M <= 32 only. Under "auto", a larger M still
-    lists its low-M runners (one large-M warm-up tunes the M <= 32 buckets)
-    and cuBLASLt only once, as its own backend."""
+def test_mm_bf16_cute_dsl_large_m(monkeypatch, pdl):
+    """M > 32: explicit "cute-dsl" runs the persistent kernel or raises;
+    "auto" keeps it out and lists cuBLASLt once."""
     if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+        pytest.skip("CuTeDSL backend requires SM100/SM103/SM107.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
     from flashinfer.gemm import gemm_base
@@ -625,8 +627,16 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
 
     a = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16).T
-    with pytest.raises(ValueError, match="M <= 32"):
-        mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+    bias = torch.zeros(2048, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="bias is not supported"):
+        mm_bf16(a, b, bias=bias, pdl=pdl, backend="cute-dsl")
+    for aa, bb in (
+        (a, b[:, :2044]),
+        (a[:, :1020].contiguous(), b[:1020].T.contiguous().T),
+        (a, b[:, :0]),
+    ):
+        with pytest.raises(ValueError, match="positive multiples of 8"):
+            mm_bf16(aa, bb, pdl=pdl, backend="cute-dsl")
 
     choose_one = AutoTuner.choose_one
     runner_lists = []
@@ -637,12 +647,39 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
         return choose_one(self, custom_op, runners, *args, **kwargs)
 
     monkeypatch.setattr(AutoTuner, "choose_one", record)
-    out = mm_bf16(a, b, pdl=pdl, backend="auto")
-    (runners,) = runner_lists
-    names = [type(runner).__name__ for runner in runners]
-    assert sum("Cublaslt" in name for name in names) == 1, names
-    assert any(isinstance(r, gemm_base._CuteDSLBf16Runner) for r in runners), names
-    torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+    for backend in ("cute-dsl", "auto"):
+        out = mm_bf16(a, b, pdl=pdl, backend=backend)
+        torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+    explicit, auto = ([type(r).__name__ for r in rs] for rs in runner_lists)
+    assert explicit[0] == "CuteDSLPersistentBf16Runner", explicit
+    assert sum("Cublaslt" in name for name in auto) == 1, auto
+    assert any(isinstance(r, gemm_base._CuteDSLBf16Runner) for r in runner_lists[1])
+    assert not any("Persistent" in name for name in auto), auto
+
+
+@pytest.mark.parametrize("pdl", [False, True])
+def test_mm_bf16_cute_dsl_persistent_tactics(pdl: bool):
+    """Every persistent tactic, with M / N tails."""
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("CuTeDSL backend requires SM100/SM103/SM107.")
+
+    from flashinfer.cute_dsl.utils import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    from flashinfer.gemm.gemm_base import _cute_dsl_persistent_bf16_gemm_runner
+    from flashinfer.gemm.kernels.dense_bf16_gemm_sm100 import TACTICS
+
+    a = torch.randn((333, 520), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((1000, 520), device="cuda", dtype=torch.bfloat16)
+    reference = (a.float() @ b.float().T).to(torch.bfloat16)
+    major, minor = torch.cuda.get_device_capability()
+    runner = _cute_dsl_persistent_bf16_gemm_runner(major * 10 + minor)
+    for tactic in (-1, *TACTICS):
+        out = torch.empty((333, 1000), device="cuda", dtype=torch.bfloat16)
+        runner(inputs=[a, b.T, None, pdl, out, None], tactic=tactic)
+        torch.testing.assert_close(out, reference, rtol=2e-2, atol=5e-2)
 
 
 # What pdl=True does with a backend the caller names explicitly: "pdl" launches
