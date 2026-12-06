@@ -8,17 +8,21 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
+from .distributed import launch_command, merge_rank_artifacts
+from .gpu_resources import architecture_environment
 from .host_cpu import (
     read_host_cpu_times as _read_host_cpu_times,
     host_cpu_percentages as _host_cpu_percentages,
 )
-from .io import atomic_write_json, atomic_write_text
+from .io import atomic_write_json, atomic_write_xml, atomic_write_text
 from .junit import annotate_batch_xml, validate_batch_xml
 from .models import Batch, Unit
 from .processes import start_process_group, terminate_process_group
@@ -53,6 +57,7 @@ class BatchExecutionRequest:
     device: str | None
     monitor_memory: bool
     memory_interval: float
+    gpu_capacity: int | None = None
     pytest_command_prefix: tuple[str, ...] = ()
     abort_event: threading.Event | None = None
 
@@ -426,6 +431,7 @@ class _BatchArtifacts:
     temporary_results: Path
     temporary_telemetry: Path
     log: Path
+    rank_directory: Path
 
     @property
     def final_results(self) -> Path:
@@ -468,17 +474,14 @@ def _batch_artifacts(request: BatchExecutionRequest) -> _BatchArtifacts:
         temporary_results=_temporary(directory / f"{batch_id}.results.json"),
         temporary_telemetry=_temporary(directory / f"{batch_id}.telemetry.json"),
         log=directory / f"{batch_id}.log",
+        rank_directory=directory / f"{batch_id}.ranks-{uuid.uuid4().hex}",
     )
 
 
 def _pytest_command(
     request: BatchExecutionRequest, artifacts: _BatchArtifacts
 ) -> list[str]:
-    return [
-        *request.pytest_command_prefix,
-        sys.executable,
-        "-m",
-        "pytest",
+    arguments = [
         f"--rootdir={request.pytest_root}",
         "--continue-on-collection-errors",
         "-p",
@@ -495,6 +498,12 @@ def _pytest_command(
         "--capture=tee-sys",
         request.batch.source_file,
     ]
+
+    resources = request.batch.gpu_resources
+    if resources is not None and resources.launcher != "self":
+        return launch_command(resources, arguments)
+    prefix = () if resources is not None else request.pytest_command_prefix
+    return [*prefix, sys.executable, "-m", "pytest", *arguments]
 
 
 def _worker_master_port(worker_index: int) -> str:
@@ -519,6 +528,12 @@ def _pytest_environment(request: BatchExecutionRequest) -> dict[str, str]:
     env.setdefault("PYTHONUNBUFFERED", "1")
     if request.device is not None:
         env["CUDA_VISIBLE_DEVICES"] = request.device
+    if request.gpu_capacity is not None:
+        env["FLASHINFER_GPU_CAPACITY"] = str(request.gpu_capacity)
+    resources = request.batch.gpu_resources
+    if resources is not None:
+        env.update(architecture_environment(resources.architecture))
+        env["FLASHINFER_TEST_LAUNCHER"] = resources.launcher
     # Isolate each concurrent worker's rendezvous and sibling TCPStore ports.
     # Preserve explicit launcher configuration.
     if "MASTER_PORT" not in env:
@@ -533,6 +548,7 @@ def _run_pytest(
 ) -> _ProcessOutcome:
     launched_at = time.time()
     environment = _pytest_environment(request)
+    environment["FLASHINFER_RANK_ARTIFACT_DIR"] = str(artifacts.rank_directory)
     samples: list[_ResourceSample] = []
     stop_monitor = threading.Event()
     monitor: threading.Thread | None = None
@@ -759,7 +775,7 @@ def _timeout_result(
 def _promote_batch_artifacts(
     request: BatchExecutionRequest,
     artifacts: _BatchArtifacts,
-    outcome: _ProcessOutcome,
+    outcome: _ProcessOutcome | None,
 ) -> None:
     batch = request.batch
     unit = request.unit
@@ -774,7 +790,7 @@ def _promote_batch_artifacts(
             "synthetic": "false",
         },
     )
-    if artifacts.temporary_telemetry.exists():
+    if outcome is not None and artifacts.temporary_telemetry.exists():
         try:
             telemetry = json.loads(
                 artifacts.temporary_telemetry.read_text(encoding="utf-8")
@@ -804,11 +820,21 @@ def _promote_batch_artifacts(
             "batch_id": batch.id,
             "unit_id": unit.id,
             "shard_index": unit.shard_index,
-            "pytest_exit_code": outcome.returncode,
-            "launched_at": outcome.launched_at,
-            "exited_at": outcome.exited_at,
+            "pytest_exit_code": outcome.returncode if outcome is not None else 0,
+            "launched_at": outcome.launched_at if outcome is not None else None,
+            "exited_at": outcome.exited_at if outcome is not None else None,
             "synthetic": False,
             "monitor_memory": request.monitor_memory,
+            "gpu_resources": request.batch.gpu_resources.to_dict()
+            if request.batch.gpu_resources
+            else None,
+            "assigned_devices": request.device,
+            "allocation_gpu_count": request.gpu_capacity,
+            "rank_artifacts": str(artifacts.rank_directory)
+            if outcome is not None
+            and request.batch.gpu_resources
+            and request.batch.gpu_resources.launcher != "self"
+            else None,
         },
     )
     artifacts.selection.unlink(missing_ok=True)
@@ -817,6 +843,43 @@ def _promote_batch_artifacts(
 def execute_batch(request: BatchExecutionRequest) -> BatchExecution:
     artifacts = _batch_artifacts(request)
     atomic_write_json(artifacts.selection, list(request.batch.nodeids))
+    resources = request.batch.gpu_resources
+    if (
+        resources is not None
+        and request.gpu_capacity is not None
+        and resources.count > request.gpu_capacity
+    ):
+        reason = f"GPU allocation unavailable: requires {resources.count}, allocation has {request.gpu_capacity}"
+        root = ET.Element("testsuites")
+        suite = ET.SubElement(
+            root,
+            "testsuite",
+            tests=str(len(request.batch.nodeids)),
+            skipped=str(len(request.batch.nodeids)),
+        )
+        results = []
+        for nodeid in request.batch.nodeids:
+            case = ET.SubElement(
+                suite,
+                "testcase",
+                classname=request.batch.source_file,
+                name=nodeid.split("::")[-1],
+                time="0",
+            )
+            props = ET.SubElement(case, "properties")
+            ET.SubElement(props, "property", name="pytest_nodeid", value=nodeid)
+            ET.SubElement(props, "property", name="synthetic", value="false")
+            ET.SubElement(case, "skipped", message=reason)
+            results.append(
+                dict(nodeid=nodeid, outcome="skipped", duration=0, diagnostic=reason)
+            )
+        atomic_write_xml(artifacts.temporary_xml, root)
+        atomic_write_json(
+            artifacts.temporary_results, dict(schema_version=1, results=results)
+        )
+        _promote_batch_artifacts(request, artifacts, None)
+        write_console(reason)
+        return BatchExecution("finalized")
     outcome = _run_pytest(request, artifacts, _pytest_command(request, artifacts))
     if outcome.output_error:
         _discard_temporary_artifacts(*artifacts.temporary)
@@ -839,6 +902,22 @@ def execute_batch(request: BatchExecutionRequest) -> BatchExecution:
             f"pytest exited with infrastructure exit code {outcome.returncode}; "
             f"log={artifacts.log}",
         )
+    resources = request.batch.gpu_resources
+    if resources is not None and resources.launcher != "self":
+        try:
+            merge_rank_artifacts(
+                artifacts.temporary_xml,
+                artifacts.temporary_results,
+                artifacts.temporary_telemetry,
+                resources.ranks,
+                request.batch.nodeids,
+                artifacts.rank_directory,
+            )
+        except (OSError, ValueError, KeyError, ET.ParseError) as error:
+            return BatchExecution(
+                "infrastructure",
+                f"incomplete distributed results: {error}; log={artifacts.log}",
+            )
     if not artifacts.temporary_xml.exists():
         # pytest writes JUnit XML at session end, so a process that exits 0 or 1
         # without it ended before then: a native library called exit(), or
