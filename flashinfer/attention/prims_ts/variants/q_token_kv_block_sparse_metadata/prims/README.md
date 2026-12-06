@@ -21,10 +21,10 @@ must hold; otherwise dispatch falls back to the `TaskManager` decode kernel):
   `B >= 1`), or fixed-shape `G = 1` (`fixed_query_len = 1`). Direct `G = 1`
   dispatch (both packed and `fixed_query_len = 1`) requires
   `count_current_block_in_topk = True`.
-- **Unsupported options fall back to the `TaskManager` decode kernel:** FP8 Q,
-  BF16/FP8 K/V, non-256 head dims, `kv_block_size != 4`, non-compact exotic
-  K/V strides, attention sinks, sliding-window causal masks, LSE output, and
-  device-tensor scales.
+- **Unsupported options fall back to the `TaskManager` decode kernel:** CUDA
+  toolkits older than 13.2, FP8 Q, BF16/FP8 K/V, non-256 head dims,
+  `kv_block_size != 4`, non-compact exotic K/V strides, attention sinks,
+  sliding-window causal masks, LSE output, and device-tensor scales.
 
 ## Architecture
 

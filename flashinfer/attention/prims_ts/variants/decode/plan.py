@@ -351,29 +351,22 @@ def prepare_batch_decode_plan(
         and packed_query
         and seq_len_q > 1
         and not direct_q1_inputs
-        and (spec.config.use_persistent_scheduler or spec.config.use_split_kv)
+        and spec.config.use_persistent_scheduler
         and spec.config.shares_sparse_pattern
     ):
-        # Longest-first dispatch pays for multi-wave persistent CLC AND multi-wave
-        # split-KV (e.g. M=1024 S=2 = 256 CTAs / 1.68 waves on 152 SMs at P>=32K).
+        # Longest-first CLC dispatch pays when work spans more than one wave of
+        # SMs (within one wave every route starts at once) and routes can read
+        # more than one KV128 tile (one-tile routes leave nothing to balance).
+        # The order costs about 1-2 us, which routes of up to four tiles repay
+        # only over three or more waves. True forces it.
         tile = sparse_selection.TILE_SIZE_KV
-        split_fanout = (
-            int(spec.requested_splits or spec.config.splits_kv)
-            if spec.config.use_split_kv
-            else 1
-        )
-        work_items = batch_size * num_kv_heads * split_fanout
+        work_items = batch_size * num_kv_heads
         sm_count = get_device_sm_count(torch.device("cuda", device_index))
-        if spec.config.use_persistent_scheduler:
-            enable: bool = bool(balanced_scheduler) or (
-                work_items > sm_count
-                and max_kv_len > tile
-                and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
-            )
-        else:
-            enable = bool(balanced_scheduler) or (
-                work_items > sm_count and max_kv_len > 2048
-            )
+        enable = bool(balanced_scheduler) or (
+            work_items > sm_count
+            and max_kv_len > tile
+            and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
+        )
         if enable:
             spec = replace(spec, config=replace(spec.config, balanced_scheduler=True))
     nvfp4_keeps = spec.config.uses_keeps_transformed_kv
@@ -510,6 +503,31 @@ def prepare_batch_decode_plan(
         ).uses_nvfp4_scale_gather4
     ):
         flat_nvfp4_scale_num_heads = num_kv_heads
+    kv_cache_layout = (
+        detect_kv_cache_layout(
+            k_cache,
+            v_cache,
+            k_sf_cache,
+            v_sf_cache,
+            num_kv_heads=num_kv_heads,
+            storage_page_size=storage_page_size,
+            uses_scale_tensors=spec.config.uses_nvfp4_scale_tensors,
+        )
+        if (
+            use_q_token_kv_block_sparse_route
+            and spec.config.uses_keeps_transformed_kv
+            and query.dtype == torch.bfloat16
+        )
+        else "HND"
+    )
+    q_token_sparse_block_size = (
+        direct_q1_sparse_block_size if use_q_token_kv_block_sparse_route else 4
+    )
+    q_dtype_key = attention_dtype_key(query.dtype)
+    k_dtype_key = attention_dtype_key(k_cache.dtype)
+    v_dtype_key = attention_dtype_key(v_cache.dtype)
+    out_dtype_key = attention_dtype_key(out_dtype)
+    plan_scale_types = scale_types(softmax_scale, output_scale)
     compile_spec = make_decode_compile_spec(
         spec,
         device_index=device_index,
@@ -517,36 +535,65 @@ def prepare_batch_decode_plan(
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         page_size=page_size,
-        q_dtype_key=attention_dtype_key(query.dtype),
-        k_dtype_key=attention_dtype_key(k_cache.dtype),
-        v_dtype_key=attention_dtype_key(v_cache.dtype),
-        out_dtype_key=attention_dtype_key(out_dtype),
+        q_dtype_key=q_dtype_key,
+        k_dtype_key=k_dtype_key,
+        v_dtype_key=v_dtype_key,
+        out_dtype_key=out_dtype_key,
         direct_q1_spec=direct_q1_spec,
         flat_native_kv_tma=flat_native_kv_tma,
         flat_nvfp4_scale_num_heads=flat_nvfp4_scale_num_heads,
         lse_mode=lse_mode,
-        scale_types=scale_types(softmax_scale, output_scale),
-        q_token_sparse_block_size=(
-            direct_q1_sparse_block_size if use_q_token_kv_block_sparse_route else 4
-        ),
-        kv_cache_layout=(
-            detect_kv_cache_layout(
-                k_cache,
-                v_cache,
-                k_sf_cache,
-                v_sf_cache,
-                num_kv_heads=num_kv_heads,
-                storage_page_size=storage_page_size,
-                uses_scale_tensors=spec.config.uses_nvfp4_scale_tensors,
-            )
-            if (
-                use_q_token_kv_block_sparse_route
-                and spec.config.uses_keeps_transformed_kv
-                and query.dtype == torch.bfloat16
-            )
-            else "HND"
-        ),
+        scale_types=plan_scale_types,
+        q_token_sparse_block_size=q_token_sparse_block_size,
+        kv_cache_layout=kv_cache_layout,
     )
+    # Split TaskManager fallbacks use a static grid and never read route_order;
+    # enable longest-first route sorting on split-KV plans only when the direct
+    # NVFP4 prims split kernel (which consumes route_order) is actually selected.
+    if (
+        balanced_scheduler is not False
+        and use_q_token_kv_block_sparse_route
+        and packed_query
+        and seq_len_q > 1
+        and not direct_q1_inputs
+        and spec.config.use_split_kv
+        and not spec.config.use_persistent_scheduler
+        and spec.config.shares_sparse_pattern
+        and not spec.config.balanced_scheduler
+    ):
+        from ..q_token_kv_block_sparse_metadata.prims import supports_nvfp4_prims
+        from .kernel.config import FmhaDecodeConfig
+
+        candidate_cfg = FmhaDecodeConfig(**dict(compile_spec.config_items))
+        if supports_nvfp4_prims(compile_spec, candidate_cfg):
+            split_fanout = int(spec.requested_splits or spec.config.splits_kv)
+            work_items = batch_size * num_kv_heads * split_fanout
+            sm_count = get_device_sm_count(torch.device("cuda", device_index))
+            if bool(balanced_scheduler) or (
+                work_items > sm_count and max_kv_len > 2048
+            ):
+                spec = replace(
+                    spec, config=replace(spec.config, balanced_scheduler=True)
+                )
+                compile_spec = make_decode_compile_spec(
+                    spec,
+                    device_index=device_index,
+                    num_qo_heads=num_qo_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    page_size=page_size,
+                    q_dtype_key=q_dtype_key,
+                    k_dtype_key=k_dtype_key,
+                    v_dtype_key=v_dtype_key,
+                    out_dtype_key=out_dtype_key,
+                    direct_q1_spec=direct_q1_spec,
+                    flat_native_kv_tma=flat_native_kv_tma,
+                    flat_nvfp4_scale_num_heads=flat_nvfp4_scale_num_heads,
+                    lse_mode=lse_mode,
+                    scale_types=plan_scale_types,
+                    q_token_sparse_block_size=q_token_sparse_block_size,
+                    kv_cache_layout=kv_cache_layout,
+                )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)
     workspace = bind_decode_workspace(workspace_buffer, layout)
     # A fused split-KV launch uses a wrapping global completion counter.  The

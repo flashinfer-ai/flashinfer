@@ -171,8 +171,11 @@ class Nvfp4PrimsConfig:
     # KV caches (3-D TMA payload + async cp.async.cg scale staging for sep).
     is_nhd_kv: bool = False
     # True for fixed-shape G = 1 launches (packed_query=False, fixed_query_len=1) where
-    # each route maps directly to query row index == route_idx without qo_indptr.
+    # token_to_request is None and query_positions holds per-request KV seq_lens.
     is_fixed_q1: bool = False
+    # True for packed-query direct G = 1 launches (use_variable_seqlens_q=True) where
+    # each route reads its query row and length from qo_indptr.
+    is_packed_q1: bool = False
     # True when launch-time wave analysis enables Tail-64 2-Split on the final 64 routes
     # of a multi-wave persistent Q64/Q128 launch to eliminate wave-tail quantization.
     enable_tail_split: bool = False
@@ -341,10 +344,16 @@ def supports_nvfp4_prims(
 ) -> bool:
     """Return whether ``compile_spec`` and ``cfg`` are eligible for the direct NVFP4 prims backend.
 
-    Checks static dtype, head-dim, sparse-block, storage-page, layout, and
-    optional-feature constraints. Any unsupported configuration returns False
-    so ``variants/decode/launch.py`` falls back to the task-scheduled decode kernel.
+    Checks static dtype, head-dim, sparse-block, storage-page, layout, target
+    toolkit, and optional-feature constraints. Any unsupported configuration
+    returns False so ``variants/decode/launch.py`` falls back to the
+    task-scheduled decode kernel.
     """
+    from ...decode.kernel.device.kv_transform import has_direct_bf16_fp4_fp8_cvt
+
+    if not has_direct_bf16_fp4_fp8_cvt():
+        return False
+    heads_q_per_kv = compile_spec.num_qo_heads // compile_spec.num_kv_heads
     if not (
         cfg.use_q_token_kv_block_sparse_route
         and cfg.uses_keeps_transformed_kv
@@ -358,6 +367,7 @@ def supports_nvfp4_prims(
         and cfg.effective_storage_tokens_per_page >= 4
         and cfg.effective_storage_tokens_per_page % 4 == 0
         and cfg.tile_size_q in (64, 128)
+        and 1 <= heads_q_per_kv <= cfg.tile_size_q
         and cfg.tile_size_kv == 128
         and cfg.shares_sparse_pattern
         and compile_spec.kv_cache_layout in ("HND", "NHD")
@@ -381,6 +391,7 @@ def supports_nvfp4_prims(
             dq1.kv_block_size != 4
             or not dq1.count_current_block_in_topk
             or (dq1.fixed_query_layout and dq1.fixed_query_len != 1)
+            or cfg.tile_size_q != 64
         ):
             return False
     elif not cfg.use_variable_seqlens_q:
@@ -430,4 +441,5 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
             compile_spec.kv_cache_layout == "NHD" and int(compile_spec.num_kv_heads) > 1
         ),
         is_fixed_q1=(dq1 is not None and bool(dq1.fixed_query_layout)),
+        is_packed_q1=(dq1 is not None and bool(cfg.use_variable_seqlens_q)),
     )

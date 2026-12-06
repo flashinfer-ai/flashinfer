@@ -117,12 +117,15 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
     # Direct Q1 raw inputs (unused when not cfg.is_direct_q1):
     g_q1_block_ids: cute.Pointer,
     q1_block_ids_stride: Int64,
+    q1_num_rows: Int32,
     q1_block_topk: Int32,
     g_q1_block_table: cute.Pointer,
     q1_block_table_stride: Int64,
+    q1_block_table_rows: Int32,
     q1_block_table_width: Int32,
     g_q1_t2r: cute.Pointer,
     g_q1_pos: cute.Pointer,
+    q1_pos_len: Int32,
     q1_model_len: Int32,
     # Runtime scalars:
     softmax_scale_log2: Float32,
@@ -208,36 +211,44 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
         if l0 == Int32(0):
             prims.mbarrier_init(mbar_arr.subview(MB_P_HI + 1).data_ptr(), 128)
             work_ring[Int32(0)] = Int32(0)
-            if cutlass.const_expr(cfg.is_direct_q1):
-                bx0, by0, bz0 = cute.arch.block_idx()
-                r0 = Int32(bz0)
-                q1_r, q1_req, q1_vis, q1_skv = resolve_direct_q1_route(
-                    r0,
-                    g_cu_seqlens_q,
-                    g_q1_t2r,
-                    g_q1_pos,
-                    q1_block_topk,
-                    q1_model_len,
-                    pos_is_i64=cfg.pos_is_i64,
-                    is_fixed_q1=cfg.is_fixed_q1,
-                )
-                init_work[Int32(0)] = r0
-                init_work[Int32(1)] = Int32(by0)
-                init_work[Int32(2)] = q1_skv
-                init_work[Int32(3)] = q1_r
-                init_work[Int32(4)] = Int32(1)
-                init_work[Int32(5)] = Int32(bx0) if cfg.use_split_kv else Int32(0)
-                init_work[Int32(6)] = q1_req
-                init_work[Int32(7)] = q1_vis
         prims.tcgen05_alloc(tmem_addr_smem, TMEM_TOTAL_COLS, group=prims.CTAGroup.CTA_1)
         prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_1)
 
     prims.fence_mbarrier_init()
     prims.barrier_cta_sync(0)
 
-    # Wait on upstream metadata kernel (PDL) AFTER TMEM/mbarrier init!
+    # Wait on upstream producer/metadata kernel (PDL) AFTER TMEM/mbarrier init
+    # and BEFORE reading any global route/query metadata!
     if cutlass.const_expr(cfg.use_pdl):
         prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
+
+    if cutlass.const_expr(cfg.is_direct_q1):
+        if warp_idx == Int32(0):
+            if cute.arch.lane_idx() == Int32(0):
+                bx0, by0, bz0 = cute.arch.block_idx()
+                r0 = Int32(bz0)
+                q1_r, q1_req, q1_vis, q1_skv, q1_qlen = resolve_direct_q1_route(
+                    r0,
+                    g_cu_seqlens_q,
+                    g_q1_t2r,
+                    g_q1_pos,
+                    q1_num_rows,
+                    q1_block_table_rows,
+                    q1_pos_len,
+                    q1_block_topk,
+                    q1_model_len,
+                    is_packed_q1=cfg.is_packed_q1,
+                    is_fixed_q1=cfg.is_fixed_q1,
+                )
+                init_work[Int32(0)] = r0
+                init_work[Int32(1)] = Int32(by0)
+                init_work[Int32(2)] = q1_skv
+                init_work[Int32(3)] = q1_r
+                init_work[Int32(4)] = q1_qlen
+                init_work[Int32(5)] = Int32(bx0) if cfg.use_split_kv else Int32(0)
+                init_work[Int32(6)] = q1_req
+                init_work[Int32(7)] = q1_vis
+        prims.barrier_cta_sync(0)
 
     # 1-warp exact minimax water-filling over num_routes <= 64 (0.03 us, zero extra metadata!)
     if cutlass.const_expr(cfg.use_adaptive_wf):
@@ -268,7 +279,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                 )
             lo = cute.math.max((max_t + Int32(31)) >> Int32(5), Int32(1))
             hi = cute.math.max(max_t, lo)
-            for _ in cutlass.range_constexpr(9):
+            for _ in cutlass.range_constexpr(11):
                 mid = (lo + hi) >> Int32(1)
                 s0 = cutlass.select_(
                     r0 < num_routes,
@@ -292,7 +303,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                 else:
                     lo = mid + Int32(1)
 
-            T_opt = lo
+            T_opt = hi
             s0 = cutlass.select_(
                 r0 < num_routes,
                 cute.math.max((t0 + T_opt - Int32(1)) // T_opt, Int32(1)),
@@ -458,9 +469,10 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
             )
             if (n_tiles > Int32(0)) & (cur_q_len > Int32(0)):
                 if cutlass.const_expr(cfg.is_direct_q1):
-                    # On G=1, only warp 0 holds valid Q heads (rows 0..15); warps 1..3
-                    # skip ALL Softmax & Epilogue TMEM/MUFU work!
-                    if warp_idx > Int32(0):
+                    # On Q64 G=1, each WG0 warp owns 16 output rows; inactive upper
+                    # warps (warp_idx >= ceil(heads_q_per_kv / 16)) skip Softmax & Epilogue.
+                    active_q1_warps = (cfg.heads_q_per_kv + 15) // 16
+                    if warp_idx >= Int32(active_q1_warps):
                         for local_t in cutlass.range(n_tiles, unroll=1):
                             s_slot = local_t & Int32(1)
                             if s_slot == Int32(0):
@@ -3759,21 +3771,26 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                     else:
                                         next_route = next_rpos
                                     if cutlass.const_expr(cfg.is_direct_q1):
-                                        nr, nreq, nvis, nskv = resolve_direct_q1_route(
-                                            next_route,
-                                            g_cu_seqlens_q,
-                                            g_q1_t2r,
-                                            g_q1_pos,
-                                            q1_block_topk,
-                                            q1_model_len,
-                                            pos_is_i64=cfg.pos_is_i64,
-                                            is_fixed_q1=cfg.is_fixed_q1,
+                                        nr, nreq, nvis, nskv, nqlen = (
+                                            resolve_direct_q1_route(
+                                                next_route,
+                                                g_cu_seqlens_q,
+                                                g_q1_t2r,
+                                                g_q1_pos,
+                                                q1_num_rows,
+                                                q1_block_table_rows,
+                                                q1_pos_len,
+                                                q1_block_topk,
+                                                q1_model_len,
+                                                is_packed_q1=cfg.is_packed_q1,
+                                                is_fixed_q1=cfg.is_fixed_q1,
+                                            )
                                         )
                                         work_ring[wb + Int32(0)] = next_route
                                         work_ring[wb + Int32(1)] = next_hk
                                         work_ring[wb + Int32(2)] = nskv
                                         work_ring[wb + Int32(3)] = nr
-                                        work_ring[wb + Int32(4)] = Int32(1)
+                                        work_ring[wb + Int32(4)] = nqlen
                                         work_ring[wb + Int32(5)] = Int32(1)
                                         work_ring[wb + Int32(6)] = nreq
                                         work_ring[wb + Int32(7)] = nvis
@@ -3899,21 +3916,26 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 else:
                                     next_route = next_rpos
                                 if cutlass.const_expr(cfg.is_direct_q1):
-                                    nr, nreq, nvis, nskv = resolve_direct_q1_route(
-                                        next_route,
-                                        g_cu_seqlens_q,
-                                        g_q1_t2r,
-                                        g_q1_pos,
-                                        q1_block_topk,
-                                        q1_model_len,
-                                        pos_is_i64=cfg.pos_is_i64,
-                                        is_fixed_q1=cfg.is_fixed_q1,
+                                    nr, nreq, nvis, nskv, nqlen = (
+                                        resolve_direct_q1_route(
+                                            next_route,
+                                            g_cu_seqlens_q,
+                                            g_q1_t2r,
+                                            g_q1_pos,
+                                            q1_num_rows,
+                                            q1_block_table_rows,
+                                            q1_pos_len,
+                                            q1_block_topk,
+                                            q1_model_len,
+                                            is_packed_q1=cfg.is_packed_q1,
+                                            is_fixed_q1=cfg.is_fixed_q1,
+                                        )
                                     )
                                     work_ring[wb + Int32(0)] = next_route
                                     work_ring[wb + Int32(1)] = next_hk
                                     work_ring[wb + Int32(2)] = nskv
                                     work_ring[wb + Int32(3)] = nr
-                                    work_ring[wb + Int32(4)] = Int32(1)
+                                    work_ring[wb + Int32(4)] = nqlen
                                     work_ring[wb + Int32(5)] = Int32(1)
                                     work_ring[wb + Int32(6)] = nreq
                                     work_ring[wb + Int32(7)] = nvis

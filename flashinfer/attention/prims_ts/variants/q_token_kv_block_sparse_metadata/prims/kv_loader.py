@@ -35,26 +35,49 @@ def resolve_direct_q1_route(
     g_cu_seqlens_q: cute.Pointer,
     g_q1_t2r: cute.Pointer,
     g_q1_pos: cute.Pointer,
+    q1_num_rows: Int32,
+    q1_block_table_rows: Int32,
+    q1_pos_len: Int32,
     q1_block_topk: Int32,
     q1_model_len: Int32,
     *,
-    pos_is_i64: cutlass.Constexpr[bool],
+    is_packed_q1: cutlass.Constexpr[bool],
     is_fixed_q1: cutlass.Constexpr[bool] = False,
 ):
-    """Resolve G=1 direct route -> (q_row, req, visible_tokens, seq_len_kv)."""
-    row = route_idx if is_fixed_q1 else Int32(g_cu_seqlens_q[route_idx])
-    req = Int32(g_q1_t2r[row])
-    if cutlass.const_expr(pos_is_i64):
-        pos = Int32(g_q1_pos[row])
+    """Resolve G=1 direct route -> (q_row, req, visible_tokens, seq_len_kv, q_len)."""
+    if cutlass.const_expr(is_packed_q1):
+        row = Int32(g_cu_seqlens_q[route_idx])
+        row_end = Int32(g_cu_seqlens_q[route_idx + Int32(1)])
+        valid_q = (row >= Int32(0)) & (row < q1_num_rows) & (row_end == row + Int32(1))
     else:
-        pos = Int32(g_q1_pos[row])
+        row = route_idx
+        valid_q = (row >= Int32(0)) & (row < q1_num_rows)
+    req = Int32(-1)
     visible = Int32(0)
-    if (req >= Int32(0)) & (pos >= Int32(0)) & (pos < q1_model_len):
-        visible = pos + Int32(1)
+    if valid_q:
+        pos = Int64(-1)
+        if cutlass.const_expr(is_fixed_q1):
+            req = row
+            if req < q1_pos_len:
+                length = Int64(g_q1_pos[req])
+                if length > Int64(0):
+                    pos = length - Int64(1)
+        else:
+            req = Int32(g_q1_t2r[row])
+            if row < q1_pos_len:
+                pos = Int64(g_q1_pos[row])
+        if (
+            (req >= Int32(0))
+            & (req < q1_block_table_rows)
+            & (pos >= Int64(0))
+            & (pos < Int64(q1_model_len))
+        ):
+            visible = Int32(pos + Int64(1))
     complete = cute.math.min(visible >> Int32(2), q1_block_topk)
     tail = visible & Int32(3)
     seq_len_kv = cute.math.max(complete * Int32(4) + tail, Int32(1))
-    return row, req, visible, seq_len_kv
+    q_len = cutlass.select_(valid_q, Int32(1), Int32(0))
+    return row, req, visible, seq_len_kv, q_len
 
 
 @cute.jit
@@ -108,7 +131,7 @@ def resolve_init_work(
         init_hk = cute.arch.make_warp_uniform(Int32(init_work[Int32(1)]))
         init_seq_kv = cute.arch.make_warp_uniform(Int32(init_work[Int32(2)]))
         init_q1_row = cute.arch.make_warp_uniform(Int32(init_work[Int32(3)]))
-        init_q_len = Int32(1)
+        init_q_len = cute.arch.make_warp_uniform(Int32(init_work[Int32(4)]))
         init_split_idx = cute.arch.make_warp_uniform(Int32(init_work[Int32(5)]))
         init_q1_req = cute.arch.make_warp_uniform(Int32(init_work[Int32(6)]))
         init_q1_vis = cute.arch.make_warp_uniform(Int32(init_work[Int32(7)]))

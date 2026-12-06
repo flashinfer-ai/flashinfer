@@ -200,22 +200,31 @@ def launch_nvfp4_prims(
         q1_pos = direct_q1_inputs[3]
         g_q1_block_ids = q1_block_ids.iterator
         q1_block_ids_stride = Int64(q1_block_ids.stride[0])
+        q1_num_rows = Int32(q1_block_ids.shape[0])
         q1_block_topk = Int32(q1_block_ids.shape[-1])
         g_q1_block_table = q1_block_table.iterator
         q1_block_table_stride = Int64(q1_block_table.stride[0])
+        q1_block_table_rows = Int32(q1_block_table.shape[0])
         q1_block_table_width = Int32(q1_block_table.shape[1])
-        g_q1_t2r = q1_t2r.iterator
+        if cutlass.const_expr(prims_cfg.is_fixed_q1):
+            g_q1_t2r = null_i32
+        else:
+            g_q1_t2r = q1_t2r.iterator
         g_q1_pos = q1_pos.iterator
+        q1_pos_len = Int32(q1_pos.shape[0])
         q1_model_len = Int32(direct_q1_inputs[4])
     else:
         g_q1_block_ids = null_i32
         q1_block_ids_stride = Int64(0)
+        q1_num_rows = Int32(0)
         q1_block_topk = Int32(0)
         g_q1_block_table = null_i32
         q1_block_table_stride = Int64(0)
+        q1_block_table_rows = Int32(0)
         q1_block_table_width = Int32(0)
         g_q1_t2r = null_i32
         g_q1_pos = null_i32
+        q1_pos_len = Int32(0)
         q1_model_len = Int32(0)
 
     softmax_scale_log2 = Float32(softmax_scale * math.log2(math.e))
@@ -240,12 +249,15 @@ def launch_nvfp4_prims(
         Int32(memberships.stride[0]),
         g_q1_block_ids,
         q1_block_ids_stride,
+        q1_num_rows,
         q1_block_topk,
         g_q1_block_table,
         q1_block_table_stride,
+        q1_block_table_rows,
         q1_block_table_width,
         g_q1_t2r,
         g_q1_pos,
+        q1_pos_len,
         q1_model_len,
         softmax_scale_log2,
         output_scale,
@@ -264,6 +276,7 @@ def launch_nvfp4_prims(
         tail_rem = total_logical % Int32(prims_cfg.sm_count)
         if (
             (total_logical >= Int32(400))
+            & ((total_logical + Int32(64)) <= Int32(65535))
             & (runtime_max_kv_len > Int32(4096))
             & (tail_rem > Int32(0))
             & (tail_rem <= Int32(prims_cfg.sm_count - 64))
@@ -299,10 +312,14 @@ def launch_nvfp4_prims(
             (runtime_splits <= Int32(8))
             | (cutlass.Boolean(prims_cfg.is_direct_q1) & (runtime_splits == Int32(16)))
         )
+        wf_budget = Int32(prims_cfg.sm_count) // h_k
         if cutlass.const_expr(
             prims_cfg.interleaved_kv and (not prims_cfg.is_direct_q1)
-        ) and ((num_routes * h_k == Int32(64)) & (runtime_max_kv_len > Int32(2048))):
-            wf_budget = Int32(prims_cfg.sm_count) // h_k
+        ) and (
+            (num_routes * h_k == Int32(64))
+            & (runtime_max_kv_len > Int32(2048))
+            & (wf_budget >= num_routes)
+        ):
             wf_cfg = replace(
                 prims_cfg, enable_adaptive_wf=True, use_cluster_dsmem=False
             )

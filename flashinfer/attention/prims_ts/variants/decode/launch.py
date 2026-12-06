@@ -294,12 +294,19 @@ NVFP4_PRIMS_WF_SLOT_FLOOR = 152
 
 def uses_nvfp4_prims_scratch(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
     """Return whether ``cfg`` may execute the direct BF16-Q / NVFP4-KV prims backend."""
+    import cutlass
+
+    from .kernel.device.kv_transform import has_direct_bf16_fp4_fp8_cvt
+
     return (
         cfg.use_q_token_kv_block_sparse_route
         and cfg.uses_keeps_transformed_kv
         and cfg.use_bf16_q
+        and cfg.use_nvfp4_kv
+        and cfg.out_dtype == cutlass.BFloat16
         and cfg.tile_size_q in (64, 128)
         and head_dim == 256
+        and has_direct_bf16_fp4_fp8_cvt()
     )
 
 
@@ -1687,8 +1694,17 @@ def resolve_decode_launch_spec(
         cfg.use_split_kv
         and use_q_token_kv_block_sparse_route
         and uses_nvfp4_prims_scratch(cfg, head_dim)
+        and k_dtype_key == "float4_e2m1fn"
+        and v_dtype_key == "float4_e2m1fn"
+        and out_dtype_key == "bfloat16"
         and page_size == 4
         and (storage_page_size or page_size) % 4 == 0
+        and cfg.shares_sparse_pattern
+        and not use_attention_sinks
+        and not cfg.use_sliding_window_causal
+        and cfg.lse_mode == "none"
+        and cfg.use_separate_reduction_kernel
+        and (num_qo_heads // num_kv_heads) <= cfg.tile_size_q
         and not cfg.use_persistent_scheduler
         and not cfg.use_cluster_smem_reduction
     ):

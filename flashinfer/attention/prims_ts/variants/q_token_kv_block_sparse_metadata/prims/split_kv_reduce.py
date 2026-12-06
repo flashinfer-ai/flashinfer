@@ -67,7 +67,9 @@ def fused_split_kv_reduce_16w(
     base_slot_lse64 = partial_stats_ptr.toint() + (
         slot_base + Int64(lane)
     ) * split_row_stride * Int64(4)
-    n_passes = 1 if cfg.is_direct_q1 else (cfg.tile_q // 16)
+    n_passes = (
+        (cfg.heads_q_per_kv + 15) // 16 if cfg.is_direct_q1 else (cfg.tile_q // 16)
+    )
 
     for pass_i in cutlass.range_constexpr(n_passes):
         r_idx = Int32(pass_i * 16) + warp_idx
@@ -424,8 +426,9 @@ def cluster_dsmem_split_reduce_16w(
 
     skip_generic = cutlass.Boolean(False)
 
-    # Parallel multi-warp-per-row DSMEM reduction for G=1 with S in {4, 8, 16}.
-    if cutlass.const_expr(cfg.is_direct_q1):
+    # Parallel multi-warp-per-row DSMEM reduction for G=1 with <= 16 heads/KV
+    # and S in {4, 8, 16} (ceil(H / S) * S <= 16 warps, covering every live row).
+    if cutlass.const_expr(cfg.is_direct_q1 and cfg.heads_q_per_kv <= 16):
         is_pow2_mw = (
             (runtime_splits == Int32(4))
             | (runtime_splits == Int32(8))
@@ -439,7 +442,9 @@ def cluster_dsmem_split_reduce_16w(
                 Int32(2),
                 cutlass.select_(runtime_splits == Int32(8), Int32(3), Int32(4)),
             )
-            rows_per_cta = cute.math.max(Int32(1), Int32(cfg.heads_q_per_kv) >> s_shift)
+            rows_per_cta = (
+                Int32(cfg.heads_q_per_kv) + runtime_splits - Int32(1)
+            ) >> s_shift
             row_slot = warp_idx >> s_shift
             s_peer = warp_idx & (runtime_splits - Int32(1))
             active_w = row_slot < rows_per_cta
