@@ -53,6 +53,7 @@ from ..api_logging import (
     _CAKE_AUTO_CANDIDATES_ENV_VAR,
     flashinfer_api,
     flashinfer_experimental_api,
+    warn_experimental_backend_once,
 )
 from ..trace.templates.attention import (
     trtllm_batch_decode_mla_trace_dispatch,
@@ -5887,7 +5888,12 @@ def _mla_with_kv_cache_impl(
         ``"cake"``, ``"trtllm-gen"``, ``"cudnn"``, ``"cute-dsl"``, and
         ``"sparse"``.
         ``"cake"`` explicitly selects the source-level Blackwell semantic
-        dispatcher. It covers its qualified BF16/FP8 dense, sparse, compact-Q,
+        dispatcher on SM100/SM103. On SM107 it selects the experimental Cake
+        FP8 MLA paged decode (``flashinfer/experimental/cake_rubin_mla_fp8_decode``):
+        E4M3 query and cache, ``use_fp16_softmax=True``, BF16 or E4M3
+        ``out``, page size 32 or 64 (``kv_lora_rank`` 512; 64 only for 256),
+        power-of-two head counts, and ``max_seq_len`` bounding every length.
+        On SM100/SM103 it covers its qualified BF16/FP8 dense, sparse, compact-Q,
         sink, LSE, and caller-owned-output envelope. Requests its tuned
         Blackwell programs do not serve (BF16 LSE output, FP8 with page size
         32 outside one exact geometry, FP8 with sinks, head counts other than
@@ -5931,8 +5937,10 @@ def _mla_with_kv_cache_impl(
         primary consumer of this flag — `Fp16Softmax` generation cubins are
         only shipped for MLA head dims (``head_dim_qk/v ∈ {576/512, 320/256}``).
         When ``None`` (default) or ``False`` the standard FP32-accumulator
-        softmax cubin is used. Only supported by ``backend="trtllm-gen"``;
-        passing ``True`` to other backends raises ``ValueError``.
+        softmax cubin is used. Supported by ``backend="trtllm-gen"`` and, on
+        SM107, required by ``backend="cake"``, whose FP8 decode computes the
+        softmax in FP16; passing ``True`` to other backends raises
+        ``ValueError``.
     lse : Optional[torch.Tensor] = None
         Optional pre-allocated buffer for Log-Sum-Exp values. Supported by
         ``cake``, ``trtllm-gen``, ``cudnn``, ``cute-dsl``, and ``sparse`` backends.
@@ -7034,6 +7042,34 @@ def _mla_with_kv_cache_impl(
             enable_pdl,
         )
     elif resolved_backend == "cake":
+        if _cake_mla_is_rubin(query.device):
+            return _cake_rubin_mla_fp8_decode(
+                query=query,
+                kv_cache=kv_cache,
+                workspace_buffer=workspace_buffer,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=max_seq_len,
+                sparse_mla_top_k=sparse_mla_top_k,
+                out=out,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+                enable_pdl=enable_pdl,
+                uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+                lse=lse,
+                return_lse=return_lse,
+                cum_seq_lens_q=cum_seq_lens_q,
+                max_q_len=max_q_len,
+                multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+                sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                enable_dcp=enable_dcp,
+                use_fp16_softmax=use_fp16_softmax,
+                return_lse_base=return_lse_base,
+            )
         if not enable_dcp and _cake_trtllm_mla_blackwell_supports(
             query, qk_nope_head_dim, kv_lora_rank, qk_rope_head_dim, sparse_mla_top_k
         ):
@@ -7544,16 +7580,19 @@ def prepare_cake_mla_varq_dcp_decode(
     )
 
 
-_CAKE_NVFP4_MLA_RUBIN_CAPABILITY = (10, 7)
+_CAKE_MLA_RUBIN_CAPABILITY = (10, 7)
 
 
-def _cake_nvfp4_mla_is_rubin(device: torch.device) -> bool:
-    """Whether the Cake NVFP4 MLA decode entry points route to the Rubin (SM107)
-    package for ``device``; every other device goes to the SM100 / SM103
-    package, which raises its own error for an unsupported capability."""
+def _cake_mla_is_rubin(device: torch.device) -> bool:
+    """Whether the Cake MLA decode routes ``device`` to a Rubin (SM107)
+    package: the NVFP4 entry points to ``cake_rubin_mla_nvfp4_decode`` and
+    ``backend="cake"`` of :func:`trtllm_batch_decode_with_kv_cache_mla` (E4M3
+    query and cache) to ``cake_rubin_mla_fp8_decode``.  On every other device
+    the NVFP4 entry points go to the SM100 / SM103 package, which raises its
+    own error for an unsupported capability."""
     return (
         device.type == "cuda"
-        and tuple(get_compute_capability(device)) == _CAKE_NVFP4_MLA_RUBIN_CAPABILITY
+        and tuple(get_compute_capability(device)) == _CAKE_MLA_RUBIN_CAPABILITY
     )
 
 
@@ -7563,6 +7602,87 @@ def _cake_nvfp4_mla_check_rubin_only(cp_interleave: int) -> None:
             "cp_interleave other than 1 is served by the Rubin (SM107) Cake NVFP4 MLA "
             "decode only; the SM100 / SM103 package shards keys one at a time"
         )
+
+
+def _cake_rubin_mla_fp8_decode(
+    *,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    workspace_buffer: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    block_tables: torch.Tensor,
+    seq_lens: Optional[torch.Tensor],
+    max_seq_len: int,
+    sparse_mla_top_k: int,
+    out: Optional[torch.Tensor],
+    bmm1_scale: Union[float, torch.Tensor],
+    bmm2_scale: Union[float, torch.Tensor],
+    sinks: Optional[List[torch.Tensor]],
+    skip_softmax_threshold_scale_factor: Optional[float],
+    enable_pdl: Optional[bool],
+    uses_shared_paged_kv_idx: bool,
+    lse: Optional[torch.Tensor],
+    return_lse: bool,
+    cum_seq_lens_q: Optional[torch.Tensor],
+    max_q_len: Optional[int],
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor],
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
+    enable_dcp: bool,
+    use_fp16_softmax: Optional[bool],
+    return_lse_base: Optional[str],
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """``backend="cake"`` on SM107: the experimental Cake FP8 MLA paged decode
+    (``flashinfer.experimental.cake_rubin_mla_fp8_decode``) over an E4M3 query
+    and cache, FP16 softmax, BF16 or E4M3 ``out``; base-2 LSE unless
+    ``return_lse_base="basee"``.  The package checks the arguments and makes
+    the default ``out`` and ``lse`` (``cake_backend.route_buffers``)."""
+    from ..experimental.cake_rubin_mla_fp8_decode.cake_backend import (
+        route_buffers,
+        rubin_mla_fp8_paged_decode,
+    )
+
+    out, lse = route_buffers(
+        query=query,
+        kv_cache=kv_cache,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        seq_lens=seq_lens,
+        sparse_mla_top_k=sparse_mla_top_k,
+        out=out,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=bmm2_scale,
+        sinks=sinks,
+        skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+        enable_pdl=enable_pdl,
+        uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+        lse=lse,
+        return_lse=return_lse,
+        cum_seq_lens_q=cum_seq_lens_q,
+        max_q_len=max_q_len,
+        multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+        sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+        enable_dcp=enable_dcp,
+        use_fp16_softmax=use_fp16_softmax,
+    )
+    warn_experimental_backend_once("trtllm_batch_decode_with_kv_cache_mla", "cake")
+    rubin_mla_fp8_paged_decode(
+        query,
+        kv_cache,
+        block_tables,
+        seq_lens,
+        int(max_seq_len),
+        out,
+        workspace_buffer,
+        bmm1_scale=float(bmm1_scale),
+        bmm2_scale=float(bmm2_scale),
+        lse=lse,
+    )
+    # The decode writes base-2 LSE (of the bmm1-scaled logits); natural-log
+    # units are converted in place.
+    if return_lse_base == "basee" and lse is not None:
+        lse.mul_(1.0 / log2e)
+    return (out, lse) if return_lse else out
 
 
 @flashinfer_experimental_api(feature="Cake dense NVFP4 MLA decode (SM100/SM103/SM107)")
@@ -7635,7 +7755,7 @@ def cake_mla_nvfp4_paged_decode(
     """
     if backend != "cake":
         raise ValueError("Cake NVFP4 MLA decode currently supports backend='cake'")
-    if _cake_nvfp4_mla_is_rubin(q_nope.device):
+    if _cake_mla_is_rubin(q_nope.device):
         from ..experimental.cake_rubin_mla_nvfp4_decode.cake_backend import (
             cake_mla_nvfp4_paged_decode as run_rubin,
         )
@@ -7756,7 +7876,7 @@ def prepare_cake_mla_nvfp4_paged_decode(
     """
     if backend != "cake":
         raise ValueError("Cake NVFP4 MLA decode currently supports backend='cake'")
-    if _cake_nvfp4_mla_is_rubin(q_nope.device):
+    if _cake_mla_is_rubin(q_nope.device):
         from ..experimental.cake_rubin_mla_nvfp4_decode.cake_backend import (
             prepare_cake_mla_nvfp4_paged_decode as prepare_rubin,
         )
@@ -7844,7 +7964,7 @@ def quantize_mla_nvfp4_query(
     routes on the device's capability; the two packages' quantizers are bit
     for bit the same arithmetic).
     """
-    if _cake_nvfp4_mla_is_rubin(query.device):
+    if _cake_mla_is_rubin(query.device):
         from ..experimental.cake_rubin_mla_nvfp4_decode.cake_backend import (
             quantize_mla_nvfp4_query as run_rubin,
         )
