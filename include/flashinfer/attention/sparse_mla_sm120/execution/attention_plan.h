@@ -174,6 +174,32 @@ struct ExecutionPlan {
 };
 
 // QkBF16PvFP8 as a request permits that route; the resolver may still select FP8.
+inline bool uses_cute_fp8_decode_compat(ModelType mt, Implementation impl) {
+  return is_dsv41(mt) && (impl == Implementation::Ordinary || impl == Implementation::MixedCache);
+}
+
+inline bool is_cute_fp8_prefill_eligible(const AttentionMetadata& m, NumericRoute numeric,
+                                         Implementation impl) {
+  const auto mt = static_cast<ModelType>(m.model);
+  return is_dsv41(mt) && (m.heads % 32 == 0 || impl == Implementation::Dsv4Fp8Decode) &&
+         numeric == NumericRoute::FP8 &&
+         (mt == ModelType::DSV4_1 ||
+          (m.page_stride_bytes % m.row_stride_bytes == 0 &&
+           (!m.extra_topk || m.extra_page_stride_bytes % m.extra_row_stride_bytes == 0))) &&
+         m.indices_stride == size_t(m.topk) &&
+         (!m.extra_topk || m.extra_indices_stride == size_t(m.extra_topk));
+}
+
+// CuTe mixed-cache prefill uses 32 heads/CTA vs legacy SG's 16 heads/CTA.
+// Keep legacy SG when 16-head CTAs fit inside a single SM wave (e.g. T=65, H=32 on
+// 188-SM PRO 6000); switch to CuTe once legacy SG spills past one wave.
+inline bool uses_cute_fp8_prefill(const AttentionMetadata& m, NumericRoute numeric,
+                                  Implementation impl, int sm_count) {
+  if (!is_cute_fp8_prefill_eligible(m, numeric, impl)) return false;
+  if (!m.extra_fp4) return true;
+  return int64_t{m.tokens} * (m.heads / 16) > int64_t{sm_count};
+}
+
 void set_fp8_decode_resources(ExecutionPlan& plan);
 
 ExecutionPlan resolve_attention(const AttentionMetadata& metadata, NumericRoute requested,

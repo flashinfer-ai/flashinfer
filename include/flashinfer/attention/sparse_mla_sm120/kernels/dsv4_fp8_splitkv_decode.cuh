@@ -42,15 +42,17 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
   // merge.
   float sink = p.sink ? p.sink[h] * LOG2E : -INFINITY;
   float split_lse = lane < splits ? __ldcg(stats + lane) : -INFINITY;
-  float peak = fmaxf(sink, split_lse);
-  // Caller-managed schedules can contain more splits than a warp.
-  for (int z = lane + 32; z < splits; z += 32) peak = fmaxf(peak, __ldcg(stats + z));
+  float split_lse2 = (lane + 32) < splits ? __ldcg(stats + lane + 32) : -INFINITY;
+  float peak = fmaxf(sink, fmaxf(split_lse, split_lse2));
+  // Caller-managed schedules can contain more than 64 splits.
+  for (int z = lane + 64; z < splits; z += 32) peak = fmaxf(peak, __ldcg(stats + z));
 #pragma unroll
   for (int delta = 16; delta > 0; delta /= 2)
     peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, delta));
   float weight = isfinite(split_lse) ? exp2f(split_lse - peak) : 0.f;
-  float total = weight;
-  for (int z = lane + 32; z < splits; z += 32) {
+  float weight2 = isfinite(split_lse2) ? exp2f(split_lse2 - peak) : 0.f;
+  float total = weight + weight2;
+  for (int z = lane + 64; z < splits; z += 32) {
     float lse = __ldcg(stats + z);
     total += isfinite(lse) ? exp2f(lse - peak) : 0.f;
   }
@@ -58,13 +60,14 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
   for (int delta = 16; delta > 0; delta /= 2) total += __shfl_xor_sync(0xffffffff, total, delta);
   if (isfinite(sink)) total += exp2f(sink - peak);
   float acc[8] = {};
+  const bf16* partial_base =
+      p.partial + (size_t(token) * p.partial_heads + h) * p.partial_stride * 512 + d;
   if constexpr (FixedSplits == 8) {
     // Issue all split loads before consuming them to expose memory parallelism.
     uint4 loaded[8];
 #pragma unroll
     for (int z = 0; z < splits; ++z)
-      loaded[z] = __ldcg(reinterpret_cast<const uint4*>(
-          p.partial + ((size_t(token) * p.partial_heads + h) * p.partial_stride + z) * 512 + d));
+      loaded[z] = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
 #pragma unroll
     for (int z = 0; z < splits; ++z) {
       float w = __shfl_sync(0xffffffff, weight, z);
@@ -73,17 +76,29 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
       for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
     }
   } else {
+    auto get_weight = [&](int z) -> float {
+      if (z < 32) return __shfl_sync(0xffffffff, weight, z);
+      if (z < 64) return __shfl_sync(0xffffffff, weight2, z - 32);
+      float lse = __ldcg(stats + z);
+      return isfinite(lse) ? exp2f(lse - peak) : 0.f;
+    };
+    int z = 0;
+    for (; z + 4 <= splits; z += 4) {
+      uint4 loaded[4];
 #pragma unroll
-    for (int z = 0; z < splits; ++z) {
-      float w;
-      if (splits <= 32) {
-        w = __shfl_sync(0xffffffff, weight, z);
-      } else {
-        float lse = __ldcg(stats + z);
-        w = isfinite(lse) ? exp2f(lse - peak) : 0.f;
+      for (int k = 0; k < 4; ++k)
+        loaded[k] = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z + k) * 512));
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float w = get_weight(z + k);
+        auto* v = reinterpret_cast<const bf16*>(&loaded[k]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
       }
-      uint4 bits = __ldcg(reinterpret_cast<const uint4*>(
-          p.partial + ((size_t(token) * p.partial_heads + h) * p.partial_stride + z) * 512 + d));
+    }
+    for (; z < splits; ++z) {
+      float w = get_weight(z);
+      uint4 bits = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
       auto* v = reinterpret_cast<const bf16*>(&bits);
 #pragma unroll
       for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
@@ -130,7 +145,7 @@ __global__ void merge(Params p) {
 // The caller-managed adapter preserves its original scratch strides and KV
 // chunk boundaries through partial_heads/partial_stride/chunks_per_block.
 template <int HeadGroups, bool Mega = true, int FixedSplits = 0, bool Inline = true,
-          bool PartialOnly = false>
+          bool PartialOnly = false, bool ExtraFp4 = false>
 __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p) {
   constexpr int WarpsPerGroup = 4;
   static_assert(HeadGroups >= 1 && HeadGroups <= 2);
@@ -185,19 +200,55 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
         sm.ids[slot][n] = start + n < length ? ids[start + n] : -1;
       __syncwarp();
 
-      if (lane == 0) pipeline.producer_expect_transaction(write_state);
+      if (lane == 0) {
+        if constexpr (ExtraFp4) {
+          sm.pipeline.full_barrier_[slot].expect_transaction(extra ? Tile * 288 : Tile * 528);
+        } else {
+          pipeline.producer_expect_transaction(write_state);
+        }
+      }
       __syncwarp();
       for (int n = lane; n < Tile; n += 32) {
         int id = sm.ids[slot][n];
         auto* barrier = pipeline.producer_get_barrier(write_state);
-        const uint8_t* data =
-            id >= 0 ? cache_row<Inline, false>(p, extra, id) : sparse_mla_zero_row;
-        if constexpr (Inline) {
-          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 528);
+        if (ExtraFp4 && extra) {
+          if constexpr (Inline) {
+            const uint8_t* data =
+                id >= 0 ? p.extra_kv + size_t(id) * p.extra_stride : sparse_mla_zero_row;
+            SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 288, 288);
+          } else {
+            const uint8_t* data = sparse_mla_zero_row;
+            const uint8_t* sf = sparse_mla_zero_row;
+            if (id >= 0) {
+              uint32_t page, row;
+              p.extra_page_div.divmod(uint32_t(id), page, row);
+              const uint8_t* base = p.extra_kv + size_t(page) * p.extra_page_stride;
+              data = base + size_t(row) * 256;
+              sf = base + size_t(p.extra_page_size) * 256 + size_t(row) * 32;
+            }
+            SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 288, 256);
+            SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 288 + 256, 32);
+          }
         } else {
-          const uint8_t* sf = id >= 0 ? cache_row<Inline, true>(p, extra, id) : sparse_mla_zero_row;
-          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 512);
-          SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 528 + 512, 16);
+          if constexpr (Inline) {
+            const uint8_t* data =
+                id >= 0 ? cache_row<true, false>(p, extra, id) : sparse_mla_zero_row;
+            SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 528);
+          } else {
+            const uint8_t* data = sparse_mla_zero_row;
+            const uint8_t* sf = sparse_mla_zero_row;
+            if (id >= 0) {
+              uint32_t page, row;
+              (extra ? p.extra_page_div : p.page_div).divmod(uint32_t(id), page, row);
+              const uint8_t* base = (extra ? p.extra_kv : p.kv) +
+                                    size_t(page) * (extra ? p.extra_page_stride : p.page_stride);
+              const int ps = extra ? p.extra_page_size : p.page_size;
+              data = base + size_t(row) * 512;
+              sf = base + size_t(ps) * 512 + size_t(row) * 16;
+            }
+            SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 512);
+            SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 528 + 512, 16);
+          }
         }
       }
       pipeline.producer_commit(write_state);
@@ -271,6 +322,40 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
   for (int tile = begin; tile < end; ++tile) {
     pipeline.consumer_wait(read_state);
     int slot = read_state.index();
+    if (ExtraFp4 && tile >= main_tiles) {
+      // Cooperatively expand Tile x 288B raw FP4 rows into canonical Tile x 528B
+      // FP8+UE8M0 rows in place (4 groups/thread for both W=1 and W=2).
+      constexpr int ComputeThreads = HeadGroups * WarpsPerGroup * 32;
+      const int ctid = int(threadIdx.x) - 32;
+      uint4 out0[4], out1[4];
+      uint8_t out_sc[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int task = ctid + k * ComputeThreads;
+        const int row = task / 16, group = task % 16;
+        if (sm.ids[slot][row] < 0) {
+          out0[k] = uint4{};
+          out1[k] = uint4{};
+          out_sc[k] = 0;
+        } else {
+          const uint4 packed =
+              *reinterpret_cast<const uint4*>(sm.kv[slot] + row * 288 + group * 16);
+          const uint16_t sc2 =
+              *reinterpret_cast<const uint16_t*>(sm.kv[slot] + row * 288 + 256 + group * 2);
+          requantize_fp4_g32_to_fp8_ue8m0(packed, sc2, out0[k], out1[k], out_sc[k]);
+        }
+      }
+      cutlass::arch::NamedBarrier::sync(ComputeThreads, 0);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int task = ctid + k * ComputeThreads;
+        const int row = task / 16, group = task % 16;
+        *reinterpret_cast<uint4*>(sm.kv[slot] + row * 528 + group * 32) = out0[k];
+        *reinterpret_cast<uint4*>(sm.kv[slot] + row * 528 + group * 32 + 16) = out1[k];
+        sm.kv[slot][row * 528 + 512 + group] = out_sc[k];
+      }
+      cutlass::arch::NamedBarrier::sync(ComputeThreads, 0);
+    }
 
     // Four warps partition candidates. GEMM is (head, candidate, feature).
 
@@ -451,20 +536,21 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
   // and zero output. Normalize at the BF16 context rounding boundary.
   float denominator = row_l;
   float out_factor = 1.f;
-  float sink = p.sink ? p.sink[h0 + own_head] * LOG2E : -INFINITY;
+  const bool valid_own = h0 + own_head < p.heads;
+  float sink = (p.sink && valid_own) ? p.sink[h0 + own_head] * LOG2E : -INFINITY;
   if (sink == INFINITY) {
     out_factor = 0.f;
     denominator = 1.f;
-    if (worker == 0 && (lane % 4) == 0)
+    if (worker == 0 && (lane % 4) == 0 && valid_own)
       p.lse[size_t(token) * p.lse_stride + h0 + own_head] = INFINITY;
   } else if (sink != -INFINITY) {
     float shift = fmaxf(row_m, sink);
     out_factor = isfinite(row_m) ? exp2f(row_m - shift) : 0.f;
     denominator = row_l * out_factor + exp2f(sink - shift);
-    if (worker == 0 && (lane % 4) == 0)
+    if (worker == 0 && (lane % 4) == 0 && valid_own)
       p.lse[size_t(token) * p.lse_stride + h0 + own_head] =
           (shift + log2f(denominator)) * p.lse_scale;
-  } else if (worker == 0 && (lane % 4) == 0) {
+  } else if (worker == 0 && (lane % 4) == 0 && valid_own) {
     p.lse[size_t(token) * p.lse_stride + h0 + own_head] =
         row_l > 0.f ? (row_m + log2f(row_l)) * p.lse_scale : -INFINITY;
   }
@@ -490,7 +576,7 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
           vals[m * 4 + v] = mega_rotate<false>(x, y, d, cs, true);
         } else {
           int h = h0 + get<1>(coord);
-          p.bf16_output[(size_t(token) * p.heads + h) * 512 + d] = to_bf16(x);
+          if (h < p.heads) p.bf16_output[(size_t(token) * p.heads + h) * 512 + d] = to_bf16(x);
         }
       }
     }
