@@ -114,6 +114,33 @@ def test_tuning_publishes_one_entry_per_op(cache_root, monkeypatch):
     assert list(cache_root.glob("v2/*/entries/*.tmp")) == []
 
 
+def test_memory_hit_returns_the_descriptor_checked_by_the_blocklist(
+    cache_root, monkeypatch
+):
+    allowed = (9, "allowed-local")
+    blocked = (10, "blocked-local")
+    resolutions = iter((allowed, blocked))
+
+    class LocalDescriptorRunner(DummyRunner):
+        def can_resolve_tactic(self, inputs, tactic):
+            return tactic == 1
+
+        def resolve_tactic(self, inputs, tactic):
+            return next(resolutions)
+
+    tuner = AutoTuner.get()
+    runner = LocalDescriptorRunner((1,))
+    inputs = [torch.zeros(8, 16)]
+    key = tuner._get_cache_key(_OP, runner, ((8, 16),), _CONFIG, ())
+    tuner.profiling_cache[key] = (1, None)
+    monkeypatch.setattr(
+        tuner._blocklist, "is_blocked", lambda op, name, t: t == blocked
+    )
+
+    assert tuner.choose_one(_OP, [runner], _CONFIG, inputs)[1] == allowed
+    assert tuner.profiling_cache[key][0] == 1
+
+
 def test_resolved_descriptor_is_blocklisted_in_every_cache_source(
     cache_root, monkeypatch
 ):
