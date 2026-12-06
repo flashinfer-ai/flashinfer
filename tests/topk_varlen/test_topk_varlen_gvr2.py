@@ -2001,3 +2001,26 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+@requires_gvr2
+def test_gvr2_main_split_posinf_flood_is_complete():
+    """Exercise split-main selection with more +inf ties than K; requires a supported Blackwell or Rubin GPU and nvidia-cutlass-dsl."""
+    rows, n_valid, top_k = 16, 131072, 512
+    gen = torch.Generator(device=_DEV).manual_seed(741)
+    logits = torch.randn(rows, n_valid, generator=gen, device=_DEV)
+    inf_count = top_k + 37
+    for row in range(rows):
+        positions = torch.randperm(n_valid, generator=gen, device=_DEV)[:inf_count]
+        logits[row, positions] = float("inf")
+    seq_lens = torch.full((rows,), n_valid, dtype=torch.int32, device=_DEV)
+    pre_idx = torch.full((rows, top_k), -1, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ref_vals = torch.topk(logits, top_k, dim=1).values
+
+    _run_gvr2(logits, seq_lens, top_k, pre_idx, out_indices=out)
+
+    _check_complete_exact(out, logits, n_valid, ref_vals, -7)
+    assert torch.equal(torch.isinf(torch.gather(logits, 1, out.long())).sum(dim=1),
+                       torch.full((rows,), top_k, device=_DEV))
+
