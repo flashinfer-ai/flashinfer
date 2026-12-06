@@ -575,7 +575,10 @@ def _registered(monkeypatch, sm_capabilities):
                 else SimpleNamespace(name=attr)
             )
             monkeypatch.setattr(aot, attr, lambda *a, _r=result, **k: _r)
-    monkeypatch.setattr(aot, "_gen_blackwell_bf16_bmm_aot_specs", lambda caps: [])
+        elif attr.startswith("_gen_") and attr.endswith("_aot_specs"):
+            # The other families' per-target spec lists (their number changes
+            # as families land); none of them builds anything here.
+            monkeypatch.setattr(aot, attr, lambda *a, **k: [])
     monkeypatch.setattr(aot, "get_cuda_version", lambda: Version("13.5"))
     aot.gen_all_modules(
         [],
