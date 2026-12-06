@@ -323,6 +323,8 @@ def prepare_batch_decode_plan(
         )
         if enable:
             spec = replace(spec, config=replace(spec.config, balanced_scheduler=True))
+    # Also True for the E4M3 Keeps band transform; only the interleaved-NVFP4
+    # branch below reads it.
     nvfp4_keeps = spec.config.uses_keeps_transformed_kv
     policy_config = replace(spec.config, fixed_seqlen=True)
     if query_major_memberships:
