@@ -2216,7 +2216,8 @@ __device__ inline void warpGrpApplyMask(Gemm0Acc& acc, SpecDec const& specDec,
     return;
   }
   static_assert(tileSize == 64, "not implemented");
-  auto const endMask = fullMask >> (tileSize - nbValidCols);
+  // Guard the 64-bit shift: nbValidCols may be 0.
+  uint64_t const endMask = nbValidCols == 0 ? uint64_t{0} : fullMask >> (tileSize - nbValidCols);
 
   uint32_t const idxInQuad = laneId() % 4;
   uint32_t const idxQuad = laneId() / 4;
@@ -2233,7 +2234,11 @@ __device__ inline void warpGrpApplyMask(Gemm0Acc& acc, SpecDec const& specDec,
                                    : SpecDec::TileMaskRow{~0U, ~0U};
 #if SLIDING_WINDOW && !IS_SPEC_DEC_TREE
       int32_t const begNbMaskOut = tok0NbMaskOut + int32_t(idxQTokInCta);
-      uint64_t const begMask = (begNbMaskOut > 0 ? fullMask << begNbMaskOut : fullMask);
+      // Guard the 64-bit shift as in the SWAP_AB path: the count may reach or exceed 64.
+      uint64_t const begMask =
+          begNbMaskOut <= 0
+              ? fullMask
+              : (begNbMaskOut >= int32_t(tileSize) ? uint64_t{0} : fullMask << begNbMaskOut);
 #else
       uint64_t const begMask = fullMask;
 #endif
