@@ -99,6 +99,17 @@ def _host():
     return host
 
 
+@pytest.fixture(autouse=True)
+def _float32_matmul():
+    """The reference's float32 products in IEEE float32, not TF32: PyTorch
+    containers set ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1``, which runs them in
+    TF32 unless ``allow_tf32`` is cleared."""
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = previous
+
+
 class _Models:
     """The module's random model from seed 0, at full depth or reduced (the
     output projections of base layers 0-63 and draft layers 1-4 zero, see
