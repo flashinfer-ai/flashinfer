@@ -134,6 +134,12 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
+Rubin inference uses ready-tagged route records for fused dispatch within
+one NVLink domain. Each activation pull waits on its own route record.
+Staged dispatch and dedicated communication CTAs keep the existing protocol.
+Apply the route-exchange patch from the source export records and check the
+four updated file hashes when refreshing the package.
+
 The reference-op helper kernels in
 `pre_unification/moe_nvfp4_swapab/cute_ref_ops.py` launch on the caller's current
 CUDA stream, passed as a launch argument. Preserve this across future snapshot

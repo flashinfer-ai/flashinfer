@@ -43,6 +43,9 @@ class TokenSrcMetadata:
     MAX_TOPK: ClassVar[int] = 1 << 8
     MAX_TOKENS: ClassVar[int] = 1 << 16
     TOPK_FIELD_BITS: ClassVar[int] = 16   # with wide_topk (internode relay records); 8 otherwise
+    # Bit 62, in the reserved byte: set on a record pushed as an LL word (the router's ll_route_exchange), so a
+    # zero-filled pool slot reads as "not arrived" even though an all-zero record is valid. unpack ignores it.
+    LL_VALID_BIT: ClassVar[int] = 1 << 62
 
     def pack(self, *, wide_topk: bool = False) -> Int64:
         """``wide_topk`` carries the 16-bit top-k field of the internode relay records (high byte at

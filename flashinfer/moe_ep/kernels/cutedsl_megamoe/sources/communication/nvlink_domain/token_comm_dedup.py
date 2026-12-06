@@ -44,6 +44,12 @@ from .symmetric_buffer import SymmetricBufferDevice
 
 
 from .token_comm import TokenBackMode, TokenBackScheduleMode, TokenCommArgs  # noqa: E402
+from .token_comm import (  # noqa: E402
+    poll_ll_record,
+    poll_ll_record_and_score,
+    store_ll_word_b32,
+    store_ll_word_b64,
+)
 
 
 
@@ -168,6 +174,8 @@ class _DedupMetadataPushRouter(KernelComponent):
     router_histogram_done_region = "nvlink.token_comm_dedup.router_histogram_done"
     source_base_ready_region = "nvlink.token_comm_dedup.source_base_ready"
     valid_rank_mask_region = "nvlink.token_comm_dedup.valid_rank_mask"
+    # ll_route_exchange: per pool slot the route's top-k score as an LL word (fp32 bits low, LL_VALID_BIT high).
+    ll_scores_region = "nvlink.token_comm_dedup.ll_scores"
 
     router_data_histogram_region = "nvlink.token_comm_dedup.router_smem.data_histogram"
     router_data_prefix_region = "nvlink.token_comm_dedup.router_smem.data_prefix"
@@ -201,10 +209,13 @@ class _DedupMetadataPushRouter(KernelComponent):
             "token_padding_block": int,
             "promised_launchable_sm_count": int,
             "router_smem_limit_bytes": OptionalRequirement(int),
+            # Size rows and pool records + scores as LL words, as token_comm.py's router (default False).
+            "ll_route_exchange": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
+        self.ll_route_exchange = bool(impl_desc.get("ll_route_exchange", False))
 
         self.world_size = problem_desc["world_size"]
         self.expert_count = problem_desc["expert_count"]
@@ -413,12 +424,15 @@ class _DedupMetadataPushRouter(KernelComponent):
 
     def _register_router_workspace(self, workspace: DeviceWorkspace) -> None:
         maximum_routed_tokens = self.max_tokens_per_rank * self.topk
+        # LL words read zero as "not arrived": with ll_route_exchange their regions are zero at every call's start.
+        ll_reset = "tail_reset" if self.ll_route_exchange else "data"
         workspace.register(
             self.sizes_by_rank_region,
             cutlass.Int32,
             (self.world_size, self.expert_count_padded),
             buffer_space="shared",
             stride=(self.expert_count_padded, 1),
+            reset=ll_reset,
         )
         workspace.register(
             self.sizes_region, cutlass.Int32, (self.expert_count_padded,), buffer_space="shared", reset="tail_reset"
@@ -436,11 +450,21 @@ class _DedupMetadataPushRouter(KernelComponent):
             (self.worst_case_token_count,),
             buffer_space="shared",
             byte_alignment=16,
+            reset=ll_reset,
         )
         if self.carry_topk_scores:
             workspace.register(
                 self.fc1_topk_scores_region, cutlass.Float32, (self.worst_case_token_count,), buffer_space="shared"
             )
+            if self.ll_route_exchange:
+                workspace.register(
+                    self.ll_scores_region,
+                    cutlass.Int64,
+                    (self.worst_case_token_count,),
+                    buffer_space="shared",
+                    byte_alignment=16,
+                    reset="tail_reset",
+                )
         workspace.register(self.pool_expert_base_region, cutlass.Int32, (self.experts_per_rank,), buffer_space="local")
         # Per source token: bitmask of destination ranks holding >= 1 copy (rewritten every launch).
         workspace.register(self.valid_rank_mask_region, cutlass.Int32, (self.max_tokens_per_rank,), buffer_space="local")
@@ -796,7 +820,17 @@ class _DedupMetadataPushRouter(KernelComponent):
         source_sizes = self._device_workspace.tensor(self.sizes_by_rank_region)
         last_expert = Int32(self.expert_count - 1)
         # Invalid routes sit in the trash bucket after the last expert and are never pushed.
-        total_routes = source_expert_base[last_expert] + source_sizes[Int32(self._router_local_rank), last_expert]
+        if cutlass.const_expr(self.ll_route_exchange):
+            # This rank's own row holds LL words (count + 1); the HELPER observed them before push_table_ready.
+            own_last_word = self._device_workspace.ptr(self.sizes_by_rank_region).toint() + Int64(
+                Int32(self._router_local_rank) * Int32(self.expert_count_padded) + last_expert
+            ) * Int64(4)
+            own_last_pointer = cute.make_ptr(Int32, own_last_word, AddressSpace.gmem, assumed_align=4)
+            total_routes = source_expert_base[last_expert] + (
+                cute.arch.load(own_last_pointer, Int32, sem="relaxed", scope="gpu") - Int32(1)
+            )
+        else:
+            total_routes = source_expert_base[last_expert] + source_sizes[Int32(self._router_local_rank), last_expert]
         # CTA c owns records [c * routes_per_cta, (c + 1) * routes_per_cta), a multiple of the block (coalesced).
         push_threads = Int32(self.router_push_cta_count * block_thread_count)
         routes_per_cta = (total_routes + push_threads - Int32(1)) // push_threads * Int32(block_thread_count)
@@ -860,12 +894,35 @@ class _DedupMetadataPushRouter(KernelComponent):
                 destination_shift = push_destination_base[expert] - expert_base[expert]
                 peer_offset = self._peer_rank_ptr_mapper.map(Int64(0), expert // Int32(self.experts_per_rank), Int64(0))
             destination_position = source_position + destination_shift
-            stg_b64(destination_metadata_base + peer_offset + Int64(destination_position) * Int64(TokenSrcMetadata.nbytes), metadata)
-            if cutlass.const_expr(self.carry_topk_scores):
-                score = cute.arch.load(source_scores + source_position, cutlass.Float32)
-                stg_f32(destination_scores_base + peer_offset + Int64(destination_position) * Int64(4), score)
+            if cutlass.const_expr(self.ll_route_exchange):
+                # The score word first, then the record (LL words both; token_in polls both).
+                if cutlass.const_expr(self.carry_topk_scores):
+                    score_pointer = cute.make_ptr(
+                        Int32, (source_scores + source_position).toint(), AddressSpace.gmem, assumed_align=4
+                    )
+                    score_bits = cute.arch.load(score_pointer, Int32)
+                    store_ll_word_b64(
+                        self._device_workspace.ptr(self.ll_scores_region).toint()
+                        + peer_offset
+                        + Int64(destination_position) * Int64(8),
+                        (Int64(score_bits) & Int64(0xFFFFFFFF)) | Int64(TokenSrcMetadata.LL_VALID_BIT),
+                    )
+                record_offset = Int64(destination_position) * Int64(TokenSrcMetadata.nbytes)
+                store_ll_word_b64(
+                    destination_metadata_base + peer_offset + record_offset,
+                    metadata | Int64(TokenSrcMetadata.LL_VALID_BIT),
+                )
+            else:
+                stg_b64(destination_metadata_base + peer_offset + Int64(destination_position) * Int64(TokenSrcMetadata.nbytes), metadata)
+                if cutlass.const_expr(self.carry_topk_scores):
+                    score = cute.arch.load(source_scores + source_position, cutlass.Float32)
+                    stg_f32(destination_scores_base + peer_offset + Int64(destination_position) * Int64(4), score)
             source_position = source_position + Int32(block_thread_count)
 
+        if cutlass.const_expr(self.ll_route_exchange):
+            # No system fence and no metadata_ready notify: every word this CTA wrote into a peer is an LL word
+            # that the peer's token_in (or combine) polls before its tail resets it.
+            return
         cute.arch.sync_threads()
         if self._router_thread_idx == Int32(0):
             cute.arch.fence_acq_rel_sys()
@@ -882,6 +939,8 @@ class _DedupMetadataPushRouter(KernelComponent):
 
     @cute.jit
     def _broadcast_sizes_to_peers(self, smem_expert_counts: cute.Tensor) -> Callable[[], None]:
+        if cutlass.const_expr(self.ll_route_exchange):
+            return self._broadcast_size_words(smem_expert_counts)
         block_thread_count = self.router_warps_per_cta * 32
         row_bytes = Int32(self.expert_count_padded * 4)
         matrix_address = self._device_workspace.ptr(self.sizes_by_rank_region).toint()
@@ -925,6 +984,53 @@ class _DedupMetadataPushRouter(KernelComponent):
         return finalize
 
     @cute.jit
+    def _broadcast_size_words(self, smem_expert_counts: cute.Tensor) -> Callable[[], None]:
+        """ll_route_exchange: this rank's counts as LL words (count + 1) straight into every peer's sizes_by_rank[me]
+        (self included), one word per thread and store; the peer's HELPER polls them (_poll_size_words)."""
+        block_thread_count = self.router_warps_per_cta * 32
+        matrix_address = self._device_workspace.ptr(self.sizes_by_rank_region).toint()
+        row_offset = Int64(Int32(self._router_local_rank) * Int32(self.expert_count_padded)) * Int64(4)
+        # The counts were written by other threads of this CTA (SMEM atomics or plain stores).
+        cute.arch.sync_threads()
+        word_count = self.world_size * self.expert_count_padded
+        for word_round in cutlass.range_constexpr(ceil_div(word_count, block_thread_count)):
+            word = Int32(word_round * block_thread_count) + self._router_thread_idx
+            if word < Int32(word_count):
+                destination_rank = word // Int32(self.expert_count_padded)
+                expert = word - destination_rank * Int32(self.expert_count_padded)
+                store_ll_word_b32(
+                    self._peer_rank_ptr_mapper.map(
+                        matrix_address + row_offset + Int64(expert) * Int64(4), destination_rank, Int64(0)
+                    ),
+                    smem_expert_counts[expert] + Int32(1),
+                )
+
+        def finalize() -> None:
+            return None
+
+        return finalize
+
+    @cute.jit
+    def _poll_size_words(self, size_matrix: cute.Tensor) -> None:
+        """ll_route_exchange: wait for every rank's LL count row in this rank's sizes_by_rank; size_matrix = counts."""
+        block_thread_count = self.router_warps_per_cta * 32
+        matrix_address = self._device_workspace.ptr(self.sizes_by_rank_region).toint()
+        word_count = self.world_size * self.expert_count_padded
+        for word_round in cutlass.range_constexpr(ceil_div(word_count, block_thread_count)):
+            word = Int32(word_round * block_thread_count) + self._router_thread_idx
+            if word < Int32(word_count):
+                pointer = cute.make_ptr(
+                    Int32, matrix_address + Int64(word) * Int64(4), AddressSpace.gmem, assumed_align=4
+                )
+                value = cute.arch.load(pointer, Int32, sem="relaxed", scope="sys")
+                while value == Int32(0):
+                    nanosleep(20)
+                    value = cute.arch.load(pointer, Int32, sem="relaxed", scope="sys")
+                source_rank = word // Int32(self.expert_count_padded)
+                size_matrix[source_rank, word - source_rank * Int32(self.expert_count_padded)] = value - Int32(1)
+        cute.arch.sync_threads()
+
+    @cute.jit
     def _compute_push_tables(self, smem_base: cute.Pointer) -> None:
         block_thread_count = self.router_warps_per_cta * 32
         owner_expert_begin = Int32(self._router_local_rank) * Int32(self.experts_per_rank)
@@ -937,33 +1043,46 @@ class _DedupMetadataPushRouter(KernelComponent):
         load_mbarrier = self._router_smem_workspace.ptr(self.router_helper_load_mbarrier_region, smem_base)
         sizes = self._device_workspace.tensor(self.sizes_region)
 
-        if self._router_thread_idx == Int32(0):
-            cute.arch.mbarrier_init(load_mbarrier, 1)
+        if cutlass.const_expr(self.ll_route_exchange):
+            iket.range_push("router.wait_sizes_ready")
+            self._poll_size_words(size_matrix)
+            iket.range_pop()
+            iket.range_push("router.load_sizes_and_prefix")
+        else:
+            if self._router_thread_idx == Int32(0):
+                cute.arch.mbarrier_init(load_mbarrier, 1)
 
-        sizes_ready = self._device_workspace.ptr(self.sizes_ready_region)
-        iket.range_push("router.wait_sizes_ready")
-        if self._router_thread_idx == Int32(0):
-            while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.world_size):
-                nanosleep(150)
-        cute.arch.mbarrier_init_fence()
-        cute.arch.sync_threads()
-        iket.range_pop()
+            sizes_ready = self._device_workspace.ptr(self.sizes_ready_region)
+            iket.range_push("router.wait_sizes_ready")
+            if self._router_thread_idx == Int32(0):
+                while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.world_size):
+                    nanosleep(150)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.sync_threads()
+            iket.range_pop()
 
-        iket.range_push("router.load_sizes_and_prefix")
-        if self._router_thread_idx == Int32(0):
-            cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(matrix_bytes))
-            tma_load_1d(
-                size_matrix.iterator,
-                self._device_workspace.ptr(self.sizes_by_rank_region),
-                load_mbarrier,
-                Int32(matrix_bytes),
-            )
+            iket.range_push("router.load_sizes_and_prefix")
+            if self._router_thread_idx == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(matrix_bytes))
+                tma_load_1d(
+                    size_matrix.iterator,
+                    self._device_workspace.ptr(self.sizes_by_rank_region),
+                    load_mbarrier,
+                    Int32(matrix_bytes),
+                )
 
         padded_expert_rounds = ceil_div(self.expert_count_padded, block_thread_count)
         for expert_round in cutlass.range_constexpr(padded_expert_rounds):
             expert = Int32(expert_round * block_thread_count) + self._router_thread_idx
             if expert < Int32(self.expert_count_padded):
-                expert_size = sizes[expert]
+                if cutlass.const_expr(self.ll_route_exchange):
+                    # The totals are this CTA's column sums: no peer reduce-adds into sizes.
+                    expert_size = Int32(0)
+                    for source_rank in cutlass.range_constexpr(self.world_size):
+                        expert_size = expert_size + size_matrix[source_rank, expert]
+                    sizes[expert] = expert_size
+                else:
+                    expert_size = sizes[expert]
                 padded_totals[expert] = (
                     (expert_size + Int32(self.token_padding_block - 1)) // Int32(self.token_padding_block)
                 ) * Int32(self.token_padding_block)
@@ -984,7 +1103,17 @@ class _DedupMetadataPushRouter(KernelComponent):
             if local_expert < Int32(self.experts_per_rank):
                 pool_expert_base[local_expert] = prefix[owner_expert_begin + local_expert] - prefix[owner_expert_begin]
 
-        cute.arch.mbarrier_wait(load_mbarrier, 0)
+        if cutlass.const_expr(self.ll_route_exchange):
+            # A local release with the target the peers' notifies had: sizes_ready == world_size now also
+            # publishes sizes and pool_expert_base, which this CTA wrote.
+            cute.arch.sync_threads()
+            if self._router_thread_idx == Int32(0):
+                cute.arch.atomic_add(
+                    self._device_workspace.ptr(self.sizes_ready_region), Int32(self.world_size), sem="release",
+                    scope="gpu",
+                )
+        else:
+            cute.arch.mbarrier_wait(load_mbarrier, 0)
         iket.range_pop()
 
         iket.range_push("router.build_push_destinations")
@@ -1339,6 +1468,8 @@ class _DedupMetadataPushRouter(KernelComponent):
 
     @cute.jit
     def wait_for_metadata_ready(self, device_workspace: DeviceWorkspace, sleep_cycles: int = 1000) -> None:
+        if cutlass.const_expr(self.ll_route_exchange):
+            raise ValueError("With ll_route_exchange no router notifies metadata_ready; poll the pool records instead.")
         thread_idx, _, _ = cute.arch.thread_idx()
         lane_idx = thread_idx % Int32(32)
         if lane_idx == Int32(0):
@@ -1447,6 +1578,8 @@ class TokenCommDedup(KernelComponent):
             "dedup_copies_per_fill": OptionalRequirement(int),
             # Cap (ns) of the fc2_done poll backoff.
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
+            # Ask for the LL route exchange (token_comm.py); in effect unless ll_route_exchange_blockers names a reason.
+            "ll_route_exchange": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -1489,7 +1622,10 @@ class TokenCommDedup(KernelComponent):
         if self.epilogue_tail_combine and self.token_back_schedule_mode != "atomic_counter":
             raise ValueError("dedup_epilogue_tail_combine needs the atomic-counter token_back schedule (late joiners claim).")
         self._validate_configuration()
-        self._router = _DedupMetadataPushRouter(problem_desc, impl_desc)
+        ll_route_exchange = bool(impl_desc.get("ll_route_exchange", False)) and not self.ll_route_exchange_blockers()
+        self._router = _DedupMetadataPushRouter(
+            problem_desc, ImplDesc({**impl_desc, "ll_route_exchange": ll_route_exchange})
+        )
         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
         self._device_workspace = None
         self._token_comm_args = None
@@ -1498,6 +1634,16 @@ class TokenCommDedup(KernelComponent):
         self._transfer_warp_idx = None
         self._lane_idx = None
         self._transfer_group = None
+
+    def ll_route_exchange_blockers(self) -> Tuple[str, ...]:
+        """Why this configuration keeps the fenced route exchange when ll_route_exchange is asked for (empty: it
+        does not). The epilogue-tail combine acquires metadata_ready before its first claim."""
+        return ("dedup_epilogue_tail_combine",) if self.epilogue_tail_combine else ()
+
+    @property
+    def ll_route_exchange(self) -> bool:
+        """Whether the router pushes sizes and pool records as LL words (no metadata_ready)."""
+        return self._router.ll_route_exchange
 
     def _validate_configuration(self) -> None:
         positive_fields = (
@@ -2066,6 +2212,37 @@ class TokenCommDedup(KernelComponent):
         return None
 
     @cute.jit
+    def _poll_and_land_record(self, record_address: Int64, pool_token_idx: Int32) -> TokenSrcMetadata:
+        """ll_route_exchange: wait for this pool slot's record and score word, then land both locally (the score
+        as fp32 in fc1_topk_scores, the record back into token_src_metadata), so the epilogues read stores of this
+        warp, ordered by its fc1_ready release. TokenCommNonDeterministic._poll_and_land_record has the payload
+        argument."""
+        if cutlass.const_expr(self._router.carry_topk_scores):
+            record, score_bits = poll_ll_record_and_score(
+                record_address,
+                self._device_workspace.ptr(self._router.ll_scores_region).toint() + Int64(pool_token_idx) * Int64(8),
+            )
+            if self._lane_idx == Int32(0):
+                cute.arch.store(
+                    cute.make_ptr(
+                        Int32,
+                        self._device_workspace.ptr(self._router.fc1_topk_scores_region).toint()
+                        + Int64(pool_token_idx) * Int64(4),
+                        AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    score_bits,
+                )
+        else:
+            record = poll_ll_record(record_address)
+        if self._lane_idx == Int32(0):
+            cute.arch.store(cute.make_ptr(Int64, record_address, AddressSpace.gmem, assumed_align=8), record)
+        cute.arch.sync_warp()
+        # The pull below reads the source's row with TMA (async proxy) after these generic-proxy loads.
+        cute.arch.fence_proxy("async.global")
+        return TokenSrcMetadata.unpack(record)
+
+    @cute.jit
     def token_in(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
         """Wait for pushed metadata, then pull activation payloads into local pools (same as the non-dedup dispatch:
         every copy pulls its row from the source rank; dedup happens on the combine side only)."""
@@ -2106,12 +2283,13 @@ class TokenCommDedup(KernelComponent):
                 )
         iket.range_pop()
 
-        iket.range_push("token_in.wait_metadata_ready")
-        self._router.wait_for_metadata_ready(self._device_workspace)
-        # The peers' rows this flag publishes were written with generic stores; token_in pulls them below
-        # with TMA (async proxy), so the acquire is followed by a proxy fence, as the router's size exchange does.
-        cute.arch.fence_proxy("async.global")
-        iket.range_pop()
+        if cutlass.const_expr(not self.ll_route_exchange):
+            iket.range_push("token_in.wait_metadata_ready")
+            self._router.wait_for_metadata_ready(self._device_workspace)
+            # The peers' rows this flag publishes were written with generic stores; token_in pulls them below
+            # with TMA (async proxy), so the acquire is followed by a proxy fence, as the router's size exchange does.
+            cute.arch.fence_proxy("async.global")
+            iket.range_pop()
 
         for size_copy_round in cutlass.range_constexpr(size_copy_rounds):
             vector_idx = Int32(size_copy_round * self.transfer_thread_count) + transfer_thread_idx
@@ -2182,9 +2360,17 @@ class TokenCommDedup(KernelComponent):
                 sf_token_idx = expert_sf_begin + token_in_expert
                 ready_slot_idx = expert_ready_slot_begin + token_in_expert // Int32(self.tokens_per_fc1_ready_slot)
 
-                metadata = TokenSrcMetadata.load(
-                    token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
-                )
+                if cutlass.const_expr(self.ll_route_exchange):
+                    iket.range_push("token_in.poll_record")
+                    metadata = self._poll_and_land_record(
+                        token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes),
+                        pool_token_idx,
+                    )
+                    iket.range_pop()
+                else:
+                    metadata = TokenSrcMetadata.load(
+                        token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
+                    )
                 peer_offset = self._token_comm_args.peer_rank_ptr_mapper.map(Int64(0), metadata.src_rank, Int64(0))
                 remote_activation_address = (
                     self._token_comm_args.activation.iterator.toint()
@@ -2405,9 +2591,13 @@ class TokenCommDedup(KernelComponent):
             while next_dense_token < expert_valid_end:
                 token_in_expert = next_dense_token - expert_valid_begin
                 pool_token_idx = pool_expert_bases[local_expert] + token_in_expert
-                metadata = TokenSrcMetadata.load(
-                    token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
-                )
+                record_address = token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
+                if cutlass.const_expr(self.ll_route_exchange):
+                    # The claim reads the record before the fc2_done wait, possibly before the token_in that pulls
+                    # this token polled it: wait for the LL word here too (a zero slot would read as a single copy).
+                    metadata = TokenSrcMetadata.unpack(poll_ll_record(record_address))
+                else:
+                    metadata = TokenSrcMetadata.load(record_address)
                 # Single-copy rows were pushed straight from the FC2 epilogue; only multi-copy blocks are reduced here.
                 if (metadata.is_last_copy != Int32(0)) and (metadata.dst_token_cnt > Int32(1)):
                     iket.range_push("token_back.wait_fc2_warp_prefix")
@@ -2639,6 +2829,8 @@ class TokenCommDedup(KernelComponent):
         # sizes_ready, metadata_ready) solely from their routers, each push ending in a system-fenced
         # increment of an exact-count ready flag; token_in acquired both flags at their targets, so no
         # write of this call is still in flight, and the grid sync carries that to the resetting CTA.
+        # With ll_route_exchange the peers write only LL words (size words, records, score words), and this
+        # rank polled every one of them (the HELPER the size words, token_in its pool slots) before the drain.
         # Only the publish below has to cross ranks: the next call's routers add into the reset counters.
         iket.range_push("tail.nvlink_drain")
         self._nvlink_barrier.sync(
