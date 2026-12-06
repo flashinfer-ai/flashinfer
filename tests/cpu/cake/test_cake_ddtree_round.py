@@ -48,6 +48,9 @@ EXPECTED_TARGETS = {
     "ACCEPT_N32": ("sm_120a", "sm_121a", "sm_110a"),
     "ACCEPT_N64": ("sm_120a", "sm_121a", "sm_110a"),
 }
+#: The round's programs, the first eleven of the loader; the prefill's (``PREFILL_*``) follow them
+#: (tests/cpu/cake/test_cake_ddtree_prefill.py).
+ROUND_PROGRAMS = tuple(getattr(programs, name) for name in EXPECTED_TARGETS)
 
 
 @pytest.fixture(autouse=True)
@@ -71,26 +74,23 @@ def _pin(monkeypatch, target):
 
 
 def test_programs_and_targets():
-    assert len(programs.PROGRAMS) == 11
-    assert {getattr(programs, name) for name in EXPECTED_TARGETS} == set(
-        programs.PROGRAMS
-    )
+    assert tuple(programs.PROGRAMS[:11]) == ROUND_PROGRAMS
     for name, targets in EXPECTED_TARGETS.items():
         assert getattr(programs, name).targets == targets, name
-    assert sum(len(p.targets) for p in programs.PROGRAMS) == 18
+    assert sum(len(p.targets) for p in ROUND_PROGRAMS) == 18
     for n in host.TREE_SIZES:
         split = getattr(programs, f"VERIFY_N{n}_SM12X")
         assert split == {
             "sm_120a": getattr(programs, f"VERIFY_N{n}_SM120"),
             "sm_121a": getattr(programs, f"VERIFY_N{n}_SM121"),
         }
-    assert len({p.name for p in programs.PROGRAMS}) == 11
+    assert len({p.name for p in ROUND_PROGRAMS}) == 11
 
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_program_table_matches_the_sources(monkeypatch, target):
     _pin(monkeypatch, target)
-    for program in programs.PROGRAMS:
+    for program in ROUND_PROGRAMS:
         if target not in program.targets:
             continue
         assert isinstance(program, CakeProgram)
@@ -125,7 +125,7 @@ def test_digests_differ_per_target():
 
 def test_accept_keeps_fused_multiply_add():
     # The accept's source build passes --fmad=true; every other program none.
-    for program in programs.PROGRAMS:
+    for program in ROUND_PROGRAMS:
         for target in program.targets:
             options = program.options_for(target)
             if program in (programs.ACCEPT_N32, programs.ACCEPT_N64):
@@ -622,4 +622,6 @@ def test_aot_specs_per_target(monkeypatch):
         expected = [
             p.module_name(target) for p in programs.PROGRAMS if target in p.targets
         ]
-        assert names == expected and len(names) == 6
+        assert names == expected
+        round_names = [p.module_name(target) for p in ROUND_PROGRAMS if target in p.targets]
+        assert names[: len(round_names)] == round_names and len(round_names) == 6

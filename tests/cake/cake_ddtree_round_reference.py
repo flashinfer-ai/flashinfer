@@ -1032,6 +1032,216 @@ def make_state(*, capacity: int, base_len: int, accepted: int, vocab: int = HEAD
     }
 
 
+# ---------------------------------------------------------------------------
+# Prefill and whole reference rounds
+# ---------------------------------------------------------------------------
+
+
+def causal_attention(q, k, v, scale, rows: int = 256):
+    """Causal self-attention of a chain: row ``n`` sees keys ``[0, n]``.  ``q``
+    f16 ``[P, Hq, D]``; ``k``, ``v`` f16 ``[P, Hkv, D]``.  Blocks of ``rows``
+    query rows through :func:`attention` (each row's softmax is independent)."""
+    P = q.shape[0]
+    out = torch.empty_like(q)
+    pos = torch.arange(P, device=q.device)
+    for r0 in range(0, P, rows):
+        r1 = min(P, r0 + rows)
+        mask = pos[None, :r1] <= pos[r0:r1, None]
+        out[r0:r1] = attention(q[r0:r1], k[:r1], v[:r1], mask, scale)
+    return out
+
+
+def gdn_scan(S, kn, qn, v, gamma, beta):
+    """The gated delta rule over a chain from the float32 state ``S [nv, dk,
+    dv]``: per row ``S = gamma S``, ``w = fl32(S^T kn)``, ``S += kn (x) (v - w)
+    beta``, ``o = S^T qn`` (float64 dots rounded once).  ``kn``, ``qn`` f32
+    ``[P, nv, dk]``, ``v`` f32 ``[P, nv, dv]``, ``gamma``, ``beta`` f32 ``[P,
+    nv]``.  Returns ``o`` f32 ``[P, nv, dv]`` and the final state."""
+    o = torch.empty((kn.shape[0],) + S.shape[:1] + S.shape[2:], dtype=torch.float32, device=S.device)
+    for n in range(kn.shape[0]):
+        S = gdn_step(S, kn[n], v[n], gamma[n], beta[n])
+        o[n] = fl32(torch.einsum("hkv,hk->hv", S.double(), qn[n].double()))
+    return o, S
+
+
+def prefill_reference(base: dict, draft: dict, state: dict, prompt_ids, capture: dict | None = None) -> dict:
+    """The prefill of ``prompt_ids`` (``P`` tokens) on the round's buffers, in
+    place: the base layers over the prompt as one causal chain at positions
+    ``0 .. P-1`` from zero GDN states and conv windows, then the draft's ring.
+
+    ``base`` / ``draft`` are keyed as :func:`flashinfer.cake_ddtree_round.base_spec`
+    / ``draft_spec`` (f16 buffers as float16 tensors), ``state`` as
+    ``state_spec``; ``1 <= P <= capacity - 8``.  Writes:
+
+    - ``kv_cache[a, :, :, :P]``: K after the q/k norm and RoPE, V raw;
+    - ``gdn_state``: every GDN slot's final state (float32 ``[hv][k][v]``);
+    - ``conv_state``: every GDN slot's last four raw ``qkv`` rows, the oldest in
+      column 0, zeros in front when ``P < 4``;
+    - ``base_len = P``, ``anchor_token`` = greedy argmax of row ``P - 1``'s
+      logits (ties to the smaller id);
+    - with ``A0 = min(P, 16)``: ``tap_hidden[:A0]`` = the taps of rows
+      ``[P - A0, P)``, ``accepted_count = A0``, and the draft ring slots ``p %
+      2048`` of ``p`` in ``[max(0, P - A0 - 2048), P - A0)``: K / V of the
+      delta rows ``RMS_P(fc(taps[p]), hidden_norm)`` per draft layer.
+
+    Every other byte of ``state`` is left as it is.  Float32 arithmetic as
+    :func:`verify_reference` (the GDN dots in float64, rounded once; the draft
+    fc in float32).  Returns ``taps`` (all ``P`` rows), ``logits`` (row ``P -
+    1``), ``margin`` (top-1 minus top-2 logit), ``A0``, ``lo`` and the written
+    ring ``slots``.  With ``capture`` (a dict keyed by layer
+    indices), each listed layer's mixer output (the gated attention or GDN
+    output, the ``mix`` projection's input, f16 ``[P, 6144]``) is stored there."""
+    kv = state["kv_cache"]
+    dev = kv.device
+    C = kv.shape[3]
+    tok = torch.as_tensor(prompt_ids, device=dev).long().flatten()
+    P = int(tok.numel())
+    if not 1 <= P <= C - 8:
+        raise ValueError(f"need 1 <= P <= capacity - 8, got P={P}, capacity={C}")
+    kind, slot = base["layer_kind"].tolist(), base["layer_slot"].tolist()
+    gx, gw = base["layer_gx"].tolist(), base["layer_gw"].tolist()
+    masks = base["tap_mask"].tolist()
+    LB = len(kind)
+    state["gdn_state"].zero_()
+    state["conv_state"].zero_()
+    tab = base["rope_base"][:P][:, None, :]
+    x = base["embedding"][tok]
+    taps = torch.zeros((P, TAP_DIM), dtype=torch.float16, device=dev)
+    rep = NV // NK
+    for layer in range(LB):
+        y = rms_u(x, base["norm_in"][layer])
+        g, s = gx[layer], gw[layer]
+        if kind[layer] == 1:
+            a = slot[layer]
+            qg = w4a4(y, base["q_W"][a], base["q_SW"][a], g[0], s[0]).view(P, -1, 2 * HEAD_DIM)
+            q, gate = qg[..., :HEAD_DIM], qg[..., HEAD_DIM:]
+            k = w4a4(y, base["k_W"][a], base["k_SW"][a], g[1], s[1]).view(P, KV_HEADS, HEAD_DIM)
+            v = w4a4(y, base["v_W"][a], base["v_SW"][a], g[2], s[2]).view(P, KV_HEADS, HEAD_DIM)
+            q = apply_rope(rms_u(q, base["q_norm"][a]), tab)
+            k = apply_rope(rms_u(k, base["k_norm"][a]), tab)
+            kv[a, 0, :, :P] = k.transpose(0, 1)
+            kv[a, 1, :, :P] = v.transpose(0, 1)
+            o = causal_attention(q, k, v, HEAD_DIM**-0.5)
+            mx = fl16(o.float() * fl16(sigmoid(gate)).float()).reshape(P, -1)
+            del qg, q, gate, k, v, o
+        else:
+            gs = slot[layer]
+            qkv = w4a4(y, base["qkv_W"][gs], base["qkv_SW"][gs], g[0], s[0])
+            z = w4a4(y, base["z_W"][gs], base["z_SW"][gs], g[1], s[1]).view(P, NV, DV)
+            av = f16_linear(y, base["a_W"][gs])
+            bv = f16_linear(y, base["b_W"][gs])
+            src = torch.cat([state["conv_state"][gs].T, qkv], dim=0)  # zeros in front
+            win = src.unfold(0, CONV_WIDTH, 1)[1:]  # [P, conv_dim, 4]: rows n-3 .. n
+            c = fl16((win.float() * base["conv_w"][gs][None].float()).sum(-1))
+            state["conv_state"][gs] = src[-CONV_WIDTH:].T
+            u = fl16(silu(c))
+            qh = u[:, : NK * DK].view(P, NK, DK)
+            kh = u[:, NK * DK : 2 * NK * DK].view(P, NK, DK)
+            vh = u[:, 2 * NK * DK :].view(P, NV, DV)
+            kn = kh.float() / torch.sqrt((kh.float() ** 2).sum(-1, keepdim=True) + EPS)
+            qn = (qh.float() / torch.sqrt((qh.float() ** 2).sum(-1, keepdim=True) + EPS)
+                  * _py_fl32(DK**-0.5))  # fmt: skip
+            logG = (-torch.exp(base["a_log"][gs].float())) * softplus(
+                av.float() + base["dt_bias"][gs].float()
+            )
+            gamma, beta = torch.exp(logG), sigmoid(bv)
+            o, S = gdn_scan(state["gdn_state"][gs].float(), kn.repeat_interleave(rep, 1),
+                            qn.repeat_interleave(rep, 1), vh.float(), gamma, beta)  # fmt: skip
+            state["gdn_state"][gs] = S
+            mx = fl16(rms_p(fl16(o), base["gdn_norm"][gs]).float() * silu(z)).reshape(P, -1)
+            del qkv, z, av, bv, src, win, c, u, kn, qn, o, S
+        if capture is not None and layer in capture:
+            capture[layer] = mx.clone()
+        mix = w4a4(mx, base["mix_W"][layer], base["mix_SW"][layer], g[3], s[3])
+        x = fl16(x.float() + mix.float())
+        y2 = rms_u(x, base["norm_post"][layer])
+        hgate = w4a4(y2, base["gate_W"][layer], base["gate_SW"][layer], g[4], s[4])
+        hup = w4a4(y2, base["up_W"][layer], base["up_SW"][layer], g[5], s[5])
+        h = fl16(fl16(silu(hgate)).float() * hup.float())
+        del hgate, hup
+        down = w4a4(h, base["down_W"][layer], base["down_SW"][layer], g[6], s[6])
+        x = fl16(x.float() + down.float())
+        for t in range(5):
+            if masks[layer] >> t & 1:
+                taps[:, t * HIDDEN : (t + 1) * HIDDEN] = x
+    hn = rms_u(x[-1:], base["final_norm"])
+    logits = w4a4(hn, base["lm_W"], base["lm_SW"], gx[LB][0], gw[LB][0], out=torch.float32)[0]
+    ids = torch.arange(logits.shape[-1], device=dev)
+    anchor = int(torch.where(logits == logits.max(), ids, logits.shape[-1]).min())
+    top2 = torch.topk(logits, 2).values
+    i32 = dict(dtype=torch.int32, device=dev)
+    state["base_len"].copy_(torch.tensor([P], **i32))
+    state["anchor_token"].copy_(torch.tensor([anchor], **i32))
+    # Draft ring and taps.
+    A0 = min(P, AMAX)
+    lo = max(0, P - A0 - WINDOW)
+    slots = torch.arange(lo, P - A0, device=dev) % WINDOW
+    if P - A0 > lo:
+        dgx, dgw = draft["layer_gx"].tolist(), draft["layer_gw"].tolist()
+        n = P - A0 - lo
+        delta = rms_p(taps[lo : P - A0].float() @ draft["fc_W"].float().T, draft["hidden_norm"])
+        dtab = draft["rope_draft"][lo : P - A0][:, None, :]
+        for layer in range(draft["k_W"].shape[0]):
+            g, s = dgx[layer], dgw[layer]
+            kd = w4a4(delta, draft["k_W"][layer], draft["k_SW"][layer], g[2], s[2]).view(n, 8, 128)
+            kd = apply_rope(rms_p(kd, draft["k_norm"][layer]), dtab)
+            vd = w4a4(delta, draft["v_W"][layer], draft["v_SW"][layer], g[3], s[3]).view(n, 8, 128)
+            state["draft_kv"][layer, 0][:, slots] = kd.transpose(0, 1)
+            state["draft_kv"][layer, 1][:, slots] = vd.transpose(0, 1)
+    state["tap_hidden"][:A0] = taps[P - A0 : P]
+    state["accepted_count"].copy_(torch.tensor([A0], **i32))
+    return dict(taps=taps, logits=logits, margin=float(top2[0] - top2[1]), A0=A0, lo=lo,
+                slots=slots, anchor=anchor)  # fmt: skip
+
+
+def reference_round(draft: dict, base: dict, codebooks: dict, state: dict, *, n_tree: int,
+                    mask_token: int, logit_mult: float = 1.0, logit_softcap: float = 0.0) -> dict:  # fmt: skip
+    """One whole round in the float32 reference, in place on ``state``: the
+    draft (:func:`draft_reference`), the tree build of its outputs, the verify
+    of that tree and the greedy accept / commit.  Returns the emitted
+    ``tokens`` (the accepted rows' argmax, the last one the next anchor), the
+    reference ``margin`` (top-1 minus top-2 logit) of each accepted row and
+    the tree size."""
+    d = draft_reference(draft, state, mask_token=mask_token, logit_mult=logit_mult,
+                        logit_softcap=logit_softcap)  # fmt: skip
+    bl = int(state["base_len"][0])
+    t = tree_build(d["support_ids"], d["unary_values"], d["z16"], int(state["anchor_token"][0]), bl,
+                   codebooks["pred_codebook"], codebooks["succ_codebook"], n_tree, 4)  # fmt: skip
+    vc = t.valid_count
+    tree = dict(node_token=t.node_token, node_parent=t.node_parent, verify_pos=t.verify_pos)
+    v = verify_reference(base, state, tree, vc)
+    dev = state["kv_cache"].device
+    f16 = dict(dtype=torch.float16, device=dev)
+    kv_tree = torch.zeros((ATTN_LAYERS, 2, KV_HEADS, NMAX, HEAD_DIM), **f16)
+    for a, (k, vv) in v["kv_tree"].items():
+        kv_tree[a, 0, :, :vc] = k.transpose(0, 1)
+        kv_tree[a, 1, :, :vc] = vv.transpose(0, 1)
+    conv_x = torch.zeros((GDN_LAYERS, NMAX, CONV_DIM), **f16)
+    for gs, qkv in v["conv_x_tree"].items():
+        conv_x[gs, :vc] = qkv
+    stash = dict(
+        kNorm=torch.zeros((GDN_LAYERS, NMAX, NK, DK), dtype=torch.float32, device=dev),
+        gamma=torch.zeros((GDN_LAYERS, NMAX, NV), dtype=torch.float32, device=dev),
+        beta=torch.zeros((GDN_LAYERS, NMAX, NV), dtype=torch.float32, device=dev),
+        v=torch.zeros((GDN_LAYERS, NMAX, NV, DV), **f16),
+    )
+    for gs, st in v["stash"].items():
+        for f in stash:
+            stash[f][gs, :vc] = st[f].to(stash[f].dtype)
+    tap_tree = torch.zeros((NMAX, TAP_DIM), **f16)
+    tap_tree[:vc] = v["tap_tree"]
+    argmax = torch.zeros((NMAX,), dtype=torch.int32, device=dev)
+    argmax[:vc] = v["node_argmax"]
+    c = tree_accept(t.node_token, t.node_parent, argmax, vc, tap_tree, kv_tree, stash, conv_x,
+                    state["kv_cache"], state["gdn_state"], state["conv_state"], state["tap_hidden"], bl)  # fmt: skip
+    A = int(c["accepted_count"][0])
+    for k in ("kv_cache", "gdn_state", "conv_state", "tap_hidden", "base_len", "accepted_count", "anchor_token"):
+        state[k].copy_(c[k])
+    state["draft_kv"].copy_(d["draft_kv"])
+    idx = c["accept_idx"][:A].long()
+    return dict(tokens=c["out_tokens"][:A].tolist(), margin=v["margin"][idx].tolist(), valid_count=vc)
+
+
 def unpack_stash(cells: torch.Tensor) -> dict:
     o1, o2, o3 = 4 * NK * DK, 4 * NK * DK + 4 * NV, 4 * NK * DK + 8 * NV
     lead = cells.shape[:-1]
