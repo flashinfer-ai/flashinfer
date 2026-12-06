@@ -1,0 +1,362 @@
+{
+  "arch": "sm_103a",
+  "complete": true,
+  "bindings": {
+    "[\"tiny\", false]": {
+      "ptx": "ptx/53e5e2ff109f57eedd4ecc00.ptx",
+      "ptx_sha256": "f3c41fe54396c16b2b752498022e00fdb7fc038fe88fd6ff9df4d5cab46e9732",
+      "shim": "ptx/53e5e2ff109f57eedd4ecc00.cpp",
+      "shim_sha256": "70377f7c1f155d688a9fe69f2f6855e994258432a2cd0c90c7191b328df25ac6",
+      "entry": "run",
+      "module_ident": "attention_a61731dbc0",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {}
+    },
+    "[\"tiny\", true]": {
+      "ptx": "ptx/21f70f04548c5957c809f100.ptx",
+      "ptx_sha256": "f3531815d51360506928a9613274bf8d1c19d53b3355306099977bab8c0e9508",
+      "shim": "ptx/21f70f04548c5957c809f100.cpp",
+      "shim_sha256": "07e4e920bfa2f48fc28f38382c58eefc10ef031d88d75b4790fc546f15334f0c",
+      "entry": "run",
+      "module_ident": "attention_dc7c62c637",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {}
+    },
+    "[\"r2\", false]": {
+      "ptx": "ptx/ce2202eb5f533d7772bc1812.ptx",
+      "ptx_sha256": "e7a15e3db936cdeea08197ed91418d5e993ef67029daa49aaae6b9e6aad09b3c",
+      "shim": "ptx/ce2202eb5f533d7772bc1812.cpp",
+      "shim_sha256": "2f20c67247f6275323748fc09a414df25bc44e7cba37d85bc2e7825925b590e7",
+      "entry": "run",
+      "module_ident": "attention_5791802746",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {}
+    },
+    "[\"r2\", true]": {
+      "ptx": "ptx/036f3bf2b9f215a986ec03f1.ptx",
+      "ptx_sha256": "aa1b25451a53c537f5fb49883f6bd7ebd255caa613fa18297f0963424a488da6",
+      "shim": "ptx/036f3bf2b9f215a986ec03f1.cpp",
+      "shim_sha256": "318299f20b4f7eecd77348772f7d041d597b8bba89647321eafd00752e7cb720",
+      "entry": "run",
+      "module_ident": "attention_bc7c418d55",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {}
+    }
+  }
+}
