@@ -4597,16 +4597,19 @@ def _skip_unless_sm100_family():
         pytest.skip("These tests are only guaranteed to work on SM100 and SM103 GPUs.")
 
 
-def _routed_num_active_tokens_case(quant, num_tokens, num_active, *, seed=0):
+def _routed_num_active_tokens_case(
+    quant, num_tokens, num_active, *, num_experts=64, top_k=8, seed=0
+):
     """A routed case for the device token count on the MXFP8 op (ReLU²) or the BF16 op (SwiGLU):
-    64 experts with 16 local on this rank, top-k 8. Rows at or beyond ``num_active`` carry stale
-    routing ids that name a local expert, so a kernel that reads them does extra work and writes
-    their rows. The last live row routes only to remote experts, so the finalize has to produce
-    the zero row of a live token without a local expert."""
+    ``num_experts`` experts with 16 local on this rank. Rows at or beyond ``num_active`` carry
+    stale routing ids that name a local expert, so a kernel that reads them does extra work and
+    writes their rows. The last live row routes only to remote experts, so the finalize has to
+    produce the zero row of a live token without a local expert."""
     torch.manual_seed(seed)
     device = torch.device("cuda:0")
-    hidden_size, intermediate_size, num_experts, top_k = 512, 512, 64, 8
+    hidden_size, intermediate_size = 512, 512
     local_expert_offset, local_num_experts = 16, 16
+    assert top_k <= local_expert_offset, "the remote-only row uses experts 0 .. top_k-1"
 
     routing_logits = torch.randn((num_tokens, num_experts), device=device).to(
         torch.bfloat16
@@ -4742,25 +4745,40 @@ def _routed_check(case, out, ref):
 
 @pytest.mark.parametrize("quant", _NAT_QUANTS)
 @pytest.mark.parametrize(
-    "num_tokens,num_active,use_autotune",
+    "num_tokens,num_active,num_experts,top_k,use_autotune",
     [
-        (64, 40, False),
-        (1024, 700, False),
-        (1024, 700, True),
-        (64, 0, False),
-        (64, -5, False),
+        (64, 40, 64, 8, False),
+        (64, 40, 64, 12, False),
+        (1024, 700, 64, 8, False),
+        (1024, 700, 64, 8, True),
+        (64, 0, 64, 8, False),
+        (64, -5, 64, 8, False),
+        (12, 7, 256, 8, False),
+        (40, 30, 256, 8, False),
+        (40, 12, 256, 8, False),
+        (40, 0, 256, 8, False),
     ],
 )
-def test_routed_moe_num_active_tokens(quant, num_tokens, num_active, use_autotune):
+def test_routed_moe_num_active_tokens(
+    quant, num_tokens, num_active, num_experts, top_k, use_autotune
+):
     """Routed MXFP8 and BF16 MoE with a device token count: rows at or beyond it carry stale
     local ids and are ignored and left untouched, the live rows match the unbounded call, and
-    the fp32 output is the bf16 output's accumulation before its final rounding. (64, 40) runs
-    the small-batch finalize, (1024, 700) the warp-per-token finalize on its persistent grid,
-    once plain and once under autotuning, which runs the tuner's runner with the count; a zero
-    count (a rank without live tokens inside a replayed graph) and a negative one, clamped to
-    zero, leave every row untouched."""
+    the fp32 output is the bf16 output's accumulation before its final rounding.
+
+    With 64 experts: (64, 40) runs the ordered small-batch finalize at top-k 8 and the split
+    small-batch finalize at top-k 12; (1024, 700) the warp-per-token finalize on its persistent
+    grid, once plain and once under autotuning, which runs the tuner's runner with the count; a
+    zero count (a rank without live tokens inside a replayed graph) and a negative one, clamped
+    to zero, leave every row untouched.
+
+    With 256 experts and top-k 8 the routing is one of the single-launch small-batch kernels:
+    (12, 7) the single-CTA kernel; 40 rows the 2-CTA cluster kernel, whose second CTA owns rows
+    20 .. 39, with live rows in both CTAs (30), in the first only (12) and in neither (0)."""
     _skip_unless_sm100_family()
-    case = _routed_num_active_tokens_case(quant, num_tokens, num_active)
+    case = _routed_num_active_tokens_case(
+        quant, num_tokens, num_active, num_experts=num_experts, top_k=top_k
+    )
     n = max(num_active, 0)
     ref = _routed_call(case, torch.bfloat16, rows=n) if n > 0 else None
     with autotune(True) if use_autotune else nullcontext():
@@ -4773,14 +4791,22 @@ def test_routed_moe_num_active_tokens(quant, num_tokens, num_active, use_autotun
 
 
 @pytest.mark.parametrize("quant", _NAT_QUANTS)
-def test_routed_moe_num_active_tokens_cuda_graph_replay(quant):
+@pytest.mark.parametrize(
+    "num_tokens,first,second,num_experts",
+    [(1024, 700, 300, 64), (40, 30, 12, 256)],
+)
+def test_routed_moe_num_active_tokens_cuda_graph_replay(
+    quant, num_tokens, first, second, num_experts
+):
     """One captured graph replayed at two counts over rewritten inputs: each replay equals the
     eager bounded call, rows between the second and the first count keep the first replay's
     values, rows past the first count keep the fill. The count is the fixed-address int32 scalar
-    the API is for."""
+    the API is for. The 40-row shape replays the 2-CTA small-batch routing kernel, whose second
+    CTA has live rows at the first count and none at the second."""
     _skip_unless_sm100_family()
-    num_tokens, first, second = 1024, 700, 300
-    case = _routed_num_active_tokens_case(quant, num_tokens, first)
+    case = _routed_num_active_tokens_case(
+        quant, num_tokens, first, num_experts=num_experts
+    )
     out = torch.full(
         (num_tokens, case["hidden_size"]), _NAT_FILL, dtype=torch.float32, device="cuda"
     )
@@ -4804,7 +4830,9 @@ def test_routed_moe_num_active_tokens_cuda_graph_replay(quant):
     torch.cuda.synchronize()
 
     def rewrite_inputs(seed, num_active):
-        fresh = _routed_num_active_tokens_case(quant, num_tokens, num_active, seed=seed)
+        fresh = _routed_num_active_tokens_case(
+            quant, num_tokens, num_active, num_experts=num_experts, seed=seed
+        )
         for name, tensor in case["rows"].items():
             tensor.copy_(fresh["rows"][name])
         case["count"].fill_(num_active)

@@ -1722,8 +1722,10 @@ template <typename KernelParams>
 __global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
     finalizeKernelSmallBatchOrdered(KernelParams params) {
   using Type = typename KernelParams::Type;
+  using TypeOut = typename KernelParams::TypeOut;
   constexpr int ElemPerVec = 128 / cutlass::sizeof_bits<Type>::value;
   using VecElem = cutlass::Array<Type, ElemPerVec>;
+  using OutVecElem = cutlass::Array<TypeOut, ElemPerVec>;
   using ComputeElem = cutlass::Array<float, ElemPerVec>;
 
   int64_t const tokenIdx = blockIdx.x;
@@ -1743,6 +1745,11 @@ __global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
     cudaGridDependencySynchronize();
   }
 #endif
+
+  // Rows at or beyond the device token count hold no token; tokenIdx is block-uniform.
+  if (tokenIdx >= activeTokenCount(params)) {
+    return;
+  }
 
   // Every thread reads all topK slots, so each block knows whether the token has a local expert.
   int permutedIdx[ORDERED_FINALIZE_LOADS];
@@ -1792,9 +1799,9 @@ __global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
       acc = acc + scale[k] * expertResult;
     }
   }
-  reinterpret_cast<VecElem*>(params.outPtr +
-                             static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
-      arrayConvert<ComputeElem, VecElem>(acc);
+  reinterpret_cast<OutVecElem*>(params.outPtr +
+                                static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
+      arrayConvert<ComputeElem, OutVecElem>(acc);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
