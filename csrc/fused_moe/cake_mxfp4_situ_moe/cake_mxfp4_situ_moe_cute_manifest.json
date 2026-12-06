@@ -5317,7 +5317,7 @@
       "bytes": 61026,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_01f9756f0519b43b177a_kernel.py",
-      "sha256": "46bb177aa48f914a8b24f3550070a57de863b2698c3f507634a44a58dde27fa8"
+      "sha256": "e6ce052430fc5e76e2c8eced58c03abdc16fcbcac33a9bd73f6a2f9436bf3a72"
     },
     {
       "bytes": 8237,
@@ -5329,7 +5329,7 @@
       "bytes": 209824,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_03552e950e5afe3aa67a_kernel.py",
-      "sha256": "ce4cc288e72449a793878310495f30d8c6a67b3390146cd33e115ce92d4cfc3f"
+      "sha256": "88c648f8f50291cc3cdf19248e7dbb01b74a8dc6c44c0160ca5319313dc7c7d2"
     },
     {
       "bytes": 8237,
@@ -5341,7 +5341,7 @@
       "bytes": 109020,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_04d4dac8da67c2e6463b_kernel.py",
-      "sha256": "e9759c4f2a06057dd629fa5501294674d30d4caf270943bffa24c654c5572375"
+      "sha256": "9c929ae573d629ecf63408cf3fd60ce480a13b46f6ab06ca5811cf044a2e9ff9"
     },
     {
       "bytes": 8237,
@@ -5353,7 +5353,7 @@
       "bytes": 194426,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_058d976cd802df0f062d_kernel.py",
-      "sha256": "15e75d600c92c16e545d189cfe0340cc59eb6b56fe3bc3974fa0dc30fb036d8f"
+      "sha256": "8066ebc97dcb96272b50b8ce94f25d6d3f5f1a792a828e487867a293ad9dde76"
     },
     {
       "bytes": 6266,
@@ -5365,7 +5365,7 @@
       "bytes": 41598,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_066e94e570b6a8a9b087_kernel.py",
-      "sha256": "1c77c15cd10c939b55229a79205e2b13e727d34d8c4ba08b5cba3cc915be6b98"
+      "sha256": "dbe7279df7da58ae899ffd6ed1b8c086f07e21c45009ec5fd9782f2ee6e17657"
     },
     {
       "bytes": 6266,
@@ -5377,7 +5377,7 @@
       "bytes": 44271,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_166e6578389a658ce6df_kernel.py",
-      "sha256": "1429a3b8569f627eee8619d698ac09633928643500f314457a6615dd1f1ced7b"
+      "sha256": "2f57d01d60555c41c9a2abf544b0c5df7df77955dd430b52dd62cea9e8ea87cd"
     },
     {
       "bytes": 6266,
@@ -5389,7 +5389,7 @@
       "bytes": 59000,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_172cacdf988f22944dc2_kernel.py",
-      "sha256": "995a0ee142f31bf079be58609044d8a74ad76280bc8698c08e86e71dc44f1361"
+      "sha256": "35fe84ca5f237786d92d3b86bdc96a3c176c0f296f930209090b5da34b02d6c6"
     },
     {
       "bytes": 6266,
@@ -5401,7 +5401,7 @@
       "bytes": 41314,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_185c95e41de2f577bde8_kernel.py",
-      "sha256": "91416d7f4def2807bb1051a7ce7655558f09768d65374067eda6682213dc0a7b"
+      "sha256": "0afd203afd8a27b0447a2287c652efac96b23270809d4b52e559a16622618d77"
     },
     {
       "bytes": 8854,
@@ -5413,7 +5413,7 @@
       "bytes": 202034,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d4a75945e58e438939d_kernel.py",
-      "sha256": "e0325e0e57030db85731415a20b916ae8ed5e7a2b9668e62875e6aacadf6ec6f"
+      "sha256": "da5a5394eca163288cc42087ed376670cad51a96b2cd2e0327c8e8de5c25354b"
     },
     {
       "bytes": 6266,
@@ -5425,7 +5425,7 @@
       "bytes": 57886,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d73dd457dd79080da70_kernel.py",
-      "sha256": "6ace800501fc976ae32dbd2f76a613d30dab2b6a84a064b386792fdfeb879b2c"
+      "sha256": "42b766460641ccd322c090296f5e6b0b1af9b645fc9748b5caf36d0f80aaab9d"
     },
     {
       "bytes": 9137,
@@ -5437,7 +5437,7 @@
       "bytes": 114680,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d943b27569adbab332c_kernel.py",
-      "sha256": "4833e21452a27712beb4a5db713126bd2c0e0dcf3929aa2f3a1604a12b54c400"
+      "sha256": "1b4e1ff7b00969a7a2470e500caa3c51a63f17e9d6adec5f08c59a63cac3d870"
     },
     {
       "bytes": 8237,
@@ -5449,7 +5449,7 @@
       "bytes": 248787,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_222a7f18ed572ce91300_kernel.py",
-      "sha256": "a673bc85df90b58e2441afbe73a19c505f0ae0989a23f843e14b520a996d93ba"
+      "sha256": "ea7edd769be4678e8dc9a797b0502928f5455c676f4635bc0ec5e9b50015900e"
     },
     {
       "bytes": 8854,
@@ -5461,7 +5461,7 @@
       "bytes": 188303,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_258d09e3bdc0b94a6873_kernel.py",
-      "sha256": "6d72369ca393137bd8def71906a16bd522ed54c0986a621579127ad7e7ccdbb5"
+      "sha256": "239b2c628aad364f2cba92d6849357c76c08c79ba25154dd813d40d5b6908da1"
     },
     {
       "bytes": 6266,
@@ -5473,7 +5473,7 @@
       "bytes": 37355,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_27fbec2708fb3b41a41a_kernel.py",
-      "sha256": "d1ed60a59079ec354dd2d95a5bb71b963d7260a6472875b8a9e8e38adb8df91e"
+      "sha256": "568c40866e762a6b7b5847423efe13b8f7398a6069d3b893dc301cca40dc9026"
     },
     {
       "bytes": 9138,
@@ -5485,7 +5485,7 @@
       "bytes": 108942,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_28f8827fbe1200a49d77_kernel.py",
-      "sha256": "4b7efa3cbb2975a2b30d691f3d3b9798812a32a6d9d9934f4c7de6fe0e384c8d"
+      "sha256": "aad73c6efdcf6ec070770734cecb481788bd3c27206f59f459171a54ee6ee5d1"
     },
     {
       "bytes": 2949,
@@ -5509,7 +5509,7 @@
       "bytes": 40847,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_31c6bccc1180f0dd2350_kernel.py",
-      "sha256": "f02736bda887eed31130d9768c987ddadfec829d01a4e3590b02675078938534"
+      "sha256": "7db445902f94c495a80167c6d57fbf94a0845b8524421df6e742303b9d9f9903"
     },
     {
       "bytes": 6266,
@@ -5521,7 +5521,7 @@
       "bytes": 44132,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_335a69c359d728d6af44_kernel.py",
-      "sha256": "f2ab499af0724a70f6ef1a49ea99f7dcca34b8791296dbcaedaa51eb17e28cd1"
+      "sha256": "6ffa1dcd99e361ef32f5fc2f191f5b081856f236a6946cfde5a2495f7a1bce8d"
     },
     {
       "bytes": 9138,
@@ -5533,7 +5533,7 @@
       "bytes": 133028,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_3627d2e2661cafcee2bd_kernel.py",
-      "sha256": "9426b62597611391366033ee81987c7a064b667808b6a688eb1fd5f962d0705e"
+      "sha256": "486e0163075e1f8203f5f98ae68b22a5795050fa2599c92f25e70018dbb1ddcf"
     },
     {
       "bytes": 9137,
@@ -5545,7 +5545,7 @@
       "bytes": 129324,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_3842336f9e9e393d3dda_kernel.py",
-      "sha256": "c6c3dafde66d4499d7d110d42be19221c460ddd59ef01a5574885cdfa498da34"
+      "sha256": "549713716b4bf7c5248b511675fe62d04cdca136bda133da6df54489f8ff0f61"
     },
     {
       "bytes": 6266,
@@ -5557,7 +5557,7 @@
       "bytes": 58432,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_394ae8bc3951d3e66cbe_kernel.py",
-      "sha256": "208de0211b759ead2c3a5368ba039a6036de0462d1b0b5f38ff98fdfb318ece0"
+      "sha256": "909d9c00488e118681f51848af3b8084bb72f05f6fa83e053d3a6b4aa99aa5db"
     },
     {
       "bytes": 6266,
@@ -5569,7 +5569,7 @@
       "bytes": 59284,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_420577304e5b3471f743_kernel.py",
-      "sha256": "ef74842d6862dd19e93406960298fc3f1839b61cf33bc455c27ab5e02f319f4b"
+      "sha256": "2b6d83c64e7df0127bf82d8191fce744e5d8e54ceafb294799569d82bdd90267"
     },
     {
       "bytes": 6266,
@@ -5581,7 +5581,7 @@
       "bytes": 40779,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_426dd8da968b2c0eebc9_kernel.py",
-      "sha256": "e92a1ae0ab3c282955e8e50841492f202050586f278a5a7c242816b3215aa5c9"
+      "sha256": "b92029c9de9b1da4978b98345e480ba1e62bbbc51567f252c6c0d2bc329d96c4"
     },
     {
       "bytes": 6266,
@@ -5593,7 +5593,7 @@
       "bytes": 59890,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_428c8c257373c938f605_kernel.py",
-      "sha256": "4d97c87bef3bd7617e7133de2e48958d3b09e79d50a7bcffb2f96432d3e1cb79"
+      "sha256": "9f83c2280ece5a9e1fa66588d55c78107b184fa476a55b3125cce0e4a4361f87"
     },
     {
       "bytes": 6266,
@@ -5605,7 +5605,7 @@
       "bytes": 59568,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_48a8beddc50f3585743e_kernel.py",
-      "sha256": "7d9a4d73fabe53773bfc152ef6ec95d025e6850c3e6bf88eb91f7182f5d4a9c0"
+      "sha256": "b7f6f2af429f0f9dd815193194fe7a7fcf55fc3dcbc71ae7c228304d14f19747"
     },
     {
       "bytes": 6266,
@@ -5617,7 +5617,7 @@
       "bytes": 44454,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4a452481524e0de7d29b_kernel.py",
-      "sha256": "ac797d5c90c877e739235a130e34f85824d54e28b93c28d42da1fb1ff8206089"
+      "sha256": "e8b74be9f28a4182319d45ba0e66478d25d1c2cccde6e66cd5d455522a88f4b9"
     },
     {
       "bytes": 8854,
@@ -5629,7 +5629,7 @@
       "bytes": 190088,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4a9166a7c40e96ae6031_kernel.py",
-      "sha256": "6d0d3f4bf7a5559ac43ad87f5f4bb15b374e4f917e7df4e8b0cd05487a3b6d57"
+      "sha256": "77fefb916e7eb244030fd10b13849ec14ad58c77d6e885c22055474b71dc07c2"
     },
     {
       "bytes": 8237,
@@ -5641,7 +5641,7 @@
       "bytes": 158841,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4b3d4f33c8b9512c7445_kernel.py",
-      "sha256": "17c171037a9dcecd22ad399af798c2af126a9fa7a57d6b76e5f5c88d27a3e82d"
+      "sha256": "975ffce2818460279d77d73a4ffabffd873713bd90e8738468ac22f11e74b1ee"
     },
     {
       "bytes": 6266,
@@ -5653,7 +5653,7 @@
       "bytes": 59852,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4c432e76a8546fd1e754_kernel.py",
-      "sha256": "e76ad8d389cbff35c8cddbf3b105fa6f52c44d7687da8f200fab5f358f07b115"
+      "sha256": "f81904d38a9e9cff1faa3830421aa5a78d5d0109426bf5a767eb693f168a5dd8"
     },
     {
       "bytes": 6266,
@@ -5665,7 +5665,7 @@
       "bytes": 44416,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4c4ded85112c2ae18068_kernel.py",
-      "sha256": "0a7962dfce6a4c7051565924de9114752942bb3cb3cea355b7b9be6a42e77f32"
+      "sha256": "9b82932e1235421555d9cafa9b76e7c01c79b99155a574ef89c571fabba92e6d"
     },
     {
       "bytes": 8237,
@@ -5677,7 +5677,7 @@
       "bytes": 373625,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4dcb477d20a7fa3877b7_kernel.py",
-      "sha256": "83d18c485dbfa5beb83a7d619d044233335f469c744540c2dd326eb12b2f145b"
+      "sha256": "2eea7314e1e394a3969d1d1e4f32f847150a4a6e6d43ee727b3b6b39fdbc3fcb"
     },
     {
       "bytes": 9138,
@@ -5689,7 +5689,7 @@
       "bytes": 132542,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4e5ee0eae63df027f2b0_kernel.py",
-      "sha256": "b75e4bc00a7c43a8a4ecf931140f764342335bc474190ff1f995bbfa14855327"
+      "sha256": "23a7d37955da00c54959262a6f1020ef81f5fd9a802894bc15a9fa7562309d8c"
     },
     {
       "bytes": 6266,
@@ -5701,7 +5701,7 @@
       "bytes": 41030,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_529b7eb9bd7bef286ab5_kernel.py",
-      "sha256": "4d7080cb7bbcf00b11ce8fd76080896d894fa4bde15d81918c1923ef4ea1e3b1"
+      "sha256": "69faaa79459d025d86032e5e4accd3cc50ee36326fb8b2faa599f78cab3c16d2"
     },
     {
       "bytes": 2949,
@@ -5725,7 +5725,7 @@
       "bytes": 35954,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_54f0c94b1ac5812dc6ed_kernel.py",
-      "sha256": "69ce44f3f5e4c776e8ff04b8aef8c545f85eeb0e3b5cd60e886382418b7d053b"
+      "sha256": "a92221b43279179678d13c22aca569c037c25a590c053a5f2727096938ab81ba"
     },
     {
       "bytes": 6266,
@@ -5737,7 +5737,7 @@
       "bytes": 60742,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_5b36ff8dcb649e529e5d_kernel.py",
-      "sha256": "9ee5b03b8286121ffafa4057beb4c5a60b93c461aaf40931c21927a4ec5f12e1"
+      "sha256": "3ff6a22dd5c9e895fb747bc8464bafc882546d64e0f23bd7184b2f0c46b80e25"
     },
     {
       "bytes": 6266,
@@ -5749,7 +5749,7 @@
       "bytes": 60458,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_5b7cdb596078ea2c4390_kernel.py",
-      "sha256": "1d6ba22f2395dcbde13c3046d60df1b9cfe199b9fba25adba4445cf51467d22b"
+      "sha256": "12dc45b272979bb55cf5f08a634fad485ecb093c3231b8d9108963125a8cac00"
     },
     {
       "bytes": 2949,
@@ -5773,7 +5773,7 @@
       "bytes": 57886,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_5c2a4f52a093fd54e5fc_kernel.py",
-      "sha256": "8f7fdd9ef33c1f350a933eda86d73b3134f62a6486f7b2f628c230bbaffe19a8"
+      "sha256": "60664569563bf55e667cfd1a35e30bb58eb44671b1777e502e6386b6ce44fe29"
     },
     {
       "bytes": 8237,
@@ -5785,7 +5785,7 @@
       "bytes": 184632,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_61a5a1672f9167742db3_kernel.py",
-      "sha256": "73278c08cdc0a922615710793ec575fe4ef0c86e650ecb22c5bee59a3d3c0ff6"
+      "sha256": "cf5513895dec3975f31b5a637c2bd9ef0d9c0bbf856696c2dfeb9d253d1c5c8f"
     },
     {
       "bytes": 2949,
@@ -5809,7 +5809,7 @@
       "bytes": 39378,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_62e0ba47b8a070268d93_kernel.py",
-      "sha256": "0e0b29661d4eb0b8170fabebdc09ec4eaf83f6157e3382cd8ba808ede14ec5b4"
+      "sha256": "fdf9d7bfb5d2871d0e1f474d21d8e63c9458e1a07ef83708a9bea62754bb206e"
     },
     {
       "bytes": 2949,
@@ -5833,7 +5833,7 @@
       "bytes": 151041,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6523b5621543920cc2af_kernel.py",
-      "sha256": "0230463ec70159af3d1b92e3850044b874100fbaff145f4ef5a584b098c11ea0"
+      "sha256": "56eb05e6f222214afe26ffce8a617cf9985d90baf3d261160b1fe90c778bdc17"
     },
     {
       "bytes": 6266,
@@ -5845,7 +5845,7 @@
       "bytes": 58716,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_652e013e44ce09397cc7_kernel.py",
-      "sha256": "da991ecf9470b6d30cff35b65553468045cf9ef429d763e72c7645bfe26f25ed"
+      "sha256": "ff4b55573c7e68648be8764b79a8524f14c5982935545524649636a533e5c740"
     },
     {
       "bytes": 8237,
@@ -5857,7 +5857,7 @@
       "bytes": 503219,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_660e0aba2121514f9ee6_kernel.py",
-      "sha256": "1564607770b0aff11283bf0a026596e2dbf0480777227ec1ebf181101ad5c15c"
+      "sha256": "942c39d287795329130e313f672588efc497615ee540bfde3ee2d4d704f692fa"
     },
     {
       "bytes": 8237,
@@ -5869,7 +5869,7 @@
       "bytes": 166857,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_680c12cbf8b8834e8265_kernel.py",
-      "sha256": "b8578062a2a33974e01870bb32d6c4cfa98934aa94b5c1aecc3526432ef4c439"
+      "sha256": "bde2f7efb0a2468153bba1fca662659a48edecdc5561c6e6692ac4614e3bd407"
     },
     {
       "bytes": 9138,
@@ -5881,7 +5881,7 @@
       "bytes": 126451,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6a021d55b7aaa069c148_kernel.py",
-      "sha256": "ee6b42d379be618a0323eb9beec0e237bf124be48eaf7974ea9b2ccc221fa231"
+      "sha256": "ed8e977e2c2187121d60d05af38c7786ebd8b7b8a2625b93b9ed3469b93c708c"
     },
     {
       "bytes": 8237,
@@ -5893,7 +5893,7 @@
       "bytes": 111674,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6a300d757e19e14f2f43_kernel.py",
-      "sha256": "cb362941b500f9ef81defb45c19c76273273be854c06412b5e9485ea217a42d9"
+      "sha256": "cf6288742720a89b06e70410324a90ea37e65b8017c6f43a9ff589b78d1456d3"
     },
     {
       "bytes": 8237,
@@ -5905,7 +5905,7 @@
       "bytes": 128310,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6b1cbe316423a3d18f84_kernel.py",
-      "sha256": "5104d63060093d0a7666862597b9dda28554514953d251d725e2d071060f4fce"
+      "sha256": "78e090556f642136e348db2694c6f8c9d04a18d69b226626cdc51477571fd7b8"
     },
     {
       "bytes": 6266,
@@ -5917,7 +5917,7 @@
       "bytes": 43564,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6cb3a150103691dde0de_kernel.py",
-      "sha256": "3e5c257b49699418ee2ca0bab2bb5955f4497b280f8913be64671083237ea291"
+      "sha256": "3c284d9e8897ea335351a7f577d7a32fceb489007fe4474ce19c56411da05e08"
     },
     {
       "bytes": 6266,
@@ -5929,7 +5929,7 @@
       "bytes": 58249,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6cfe5b1f49445aeb8696_kernel.py",
-      "sha256": "05be6d28206116a2c1b4e1fcaab3b109cc2a7901d112047339c4035acd597e94"
+      "sha256": "17da6c533084c508e6844602e2a1974591c7210b6a42feadd6d00443e7d58b6e"
     },
     {
       "bytes": 6266,
@@ -5941,7 +5941,7 @@
       "bytes": 56283,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6d1700289b7122de7347_kernel.py",
-      "sha256": "e515e87679f92ce962ce43b32a7ab0c987404cd5f9141d78d0890d96d49ac33a"
+      "sha256": "3e5228cb0b534228f69355bcfd03a3723c7a9a4e02fefe38a5fa26606f67ab65"
     },
     {
       "bytes": 8237,
@@ -5953,7 +5953,7 @@
       "bytes": 135057,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6d44b0fe7249401b957e_kernel.py",
-      "sha256": "6e0e4cbdb389fa60750aa278313c903025d8bd1011c8feb0821c264df3c9b221"
+      "sha256": "439da2f4bac8b162670f1d0545d177edba179c11f84b0eccd958e901e5930ed1"
     },
     {
       "bytes": 9137,
@@ -5965,7 +5965,7 @@
       "bytes": 129324,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6fd2cab425181a6f291d_kernel.py",
-      "sha256": "e05da9c2e94520083f4b71e9be58652c22e38deca0a964a7e162d3b01cd034c5"
+      "sha256": "77029aeb3f2cf7e2d9eac0cea42b0ee441769e43c3c064ff540747b9bd5d2ce7"
     },
     {
       "bytes": 9138,
@@ -5977,7 +5977,7 @@
       "bytes": 126463,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_702f6bed5cdd191b6e3b_kernel.py",
-      "sha256": "e629154079348df5f4aaa58d75185827a486931c44f39fd7729dcc322e5ea277"
+      "sha256": "dd40fd9bf24f94835210540445fc6e0a8aa008712b43dee087afe3cdf5c67979"
     },
     {
       "bytes": 6266,
@@ -5989,7 +5989,7 @@
       "bytes": 44416,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_72ece5210802b11d0db8_kernel.py",
-      "sha256": "5d3ae3d3278a9683d01da45bfa68f69a4f06763d202c5ba38d64ab26d0c79afd"
+      "sha256": "ac206cb73463c9a368d5c444da9b7f96ada94aeb410aa1deecc0648341389554"
     },
     {
       "bytes": 8882,
@@ -6001,7 +6001,7 @@
       "bytes": 266719,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_732677fc893d245b8761_kernel.py",
-      "sha256": "2c3c4ae43583303e214a52278e93ea1361eb8adbde0a4b154a996618d0844954"
+      "sha256": "f76310bd613b101de18cedf0790e1993916bd0283106011bd7bcfb245ebb4fcd"
     },
     {
       "bytes": 6266,
@@ -6013,7 +6013,7 @@
       "bytes": 42166,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_7528d4a7c36462909dd5_kernel.py",
-      "sha256": "7c2eaf97574f09bec1aa9928a3941350a2daec776853ff2459b6c7e5702f14fc"
+      "sha256": "3a445be4e13cd8ff61a0d88909717815795bb484ad0d4966d88c5798e3aec510"
     },
     {
       "bytes": 6266,
@@ -6025,7 +6025,7 @@
       "bytes": 59852,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_7dccce76ace7a05df2b3_kernel.py",
-      "sha256": "a4e9af61fb3faf88c31bed3875268ea67b0c2be64977d0f81920a3712760a991"
+      "sha256": "7bdcfc7bb3240af0c0275b732b9411698ec1ebcd7da316c5241eb1754c8f2641"
     },
     {
       "bytes": 6266,
@@ -6037,7 +6037,7 @@
       "bytes": 43848,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_7f291b75fc80b9a071f0_kernel.py",
-      "sha256": "b30a386237848cb2ef6a95cdcf24b53cafdd849a742d995e8f16653a5442e8d9"
+      "sha256": "9351aa6835252b55245b994ae69ae0ef7a326bf0913439161df12c07606a1c4f"
     },
     {
       "bytes": 6266,
@@ -6049,7 +6049,7 @@
       "bytes": 59707,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_816379d3aacfbc53d447_kernel.py",
-      "sha256": "6f53edbfd0278da10c5736c4206761b0f2ccd4aa9763554e2634ffa2ca83c8e0"
+      "sha256": "f14a659694641229cecc29f31ff26a2bf133bdb39d68a1af37bb134c1825efcc"
     },
     {
       "bytes": 8237,
@@ -6061,7 +6061,7 @@
       "bytes": 120326,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_830d0a1ecfdefb7a23e5_kernel.py",
-      "sha256": "5295f59dc923aa40d24411e4990a841021242867f82e1dc9718764f69f2f0f42"
+      "sha256": "364ee1a658bf48e5d2e48a541b41f6e0589265d5a4940c06e1cba7c3f34fc6e9"
     },
     {
       "bytes": 3492,
@@ -6073,7 +6073,7 @@
       "bytes": 61128,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_831e7562bca4e429a173_kernel.py",
-      "sha256": "dd48db6e0114c4f0f7d68f797718d903e708b1da34d17ac6233183f45dae5566"
+      "sha256": "a827814790e1988a7e24730e18b49f216c5cf23f3c3836926eb5411d2a04ca75"
     },
     {
       "bytes": 6266,
@@ -6085,7 +6085,7 @@
       "bytes": 57602,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_85464c39902415732dc9_kernel.py",
-      "sha256": "629cac24aac1980840cc10b3cd6dd5861b3a4bcc54b66b99a7abb51ee165e796"
+      "sha256": "93e8b0a75e5aaa005c444f74cd6239d5cc7c58c711f15c6bc5c677b10842892b"
     },
     {
       "bytes": 8237,
@@ -6097,7 +6097,7 @@
       "bytes": 97643,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9221d6e47489705fb9f3_kernel.py",
-      "sha256": "2d62c21c79b0038cedb20a09877ea745ed0be33d17ee70879a02a934c11a6579"
+      "sha256": "9401a43c3f6c4be2858346dd65f6279fd0b7059ae229b4f6b44a99f8fcf84138"
     },
     {
       "bytes": 6266,
@@ -6109,7 +6109,7 @@
       "bytes": 45590,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9679b7dd9bf720adfbcc_kernel.py",
-      "sha256": "bfec53492a0b8ee823390fdf1a4b6a7715be38fe1774ad4738937524848b79b0"
+      "sha256": "598fec63f60a61f9b9bb8e333bb3103aaeda7daa15af2a4599aa1aabc3684e6e"
     },
     {
       "bytes": 6266,
@@ -6121,7 +6121,7 @@
       "bytes": 56750,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9900d238b6650db9e724_kernel.py",
-      "sha256": "96cf41d8520e631e4c6bdd554b1ef724df51642aeab98aaeff3818875c98e6da"
+      "sha256": "578a4ae189f26d284f2f5846dbfe7908edbab8861230b5c9a1808d657c28478e"
     },
     {
       "bytes": 8237,
@@ -6133,7 +6133,7 @@
       "bytes": 122843,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9d64a6ec84389ae76702_kernel.py",
-      "sha256": "657fbe5d9004caed0bd6061c9a9685ddfa725c9a0bfa0016de2373c76411a248"
+      "sha256": "b2a937a1742780b523fa00a2fcee4be2f33489a2ce535a61d88d5584df8a16b9"
     },
     {
       "bytes": 6266,
@@ -6145,7 +6145,7 @@
       "bytes": 42996,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9efcd6af56b94dc0151d_kernel.py",
-      "sha256": "975354d9831b6a614e660ad7401e3b9aa3126a44575d607f99f11575544759be"
+      "sha256": "6cfdd65021d14aefc5df54d20afcf5e674460fa806380ef3f3d73456d2c2bbc5"
     },
     {
       "bytes": 3907,
@@ -6169,7 +6169,7 @@
       "bytes": 140591,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_a0577cfc447d1da937e9_kernel.py",
-      "sha256": "b7bce65be505b0c15d23086cc24c36e6a9d7829c33d7e046697eb2341ebc6c10"
+      "sha256": "b7da6c7391c8a5c1598840176286721567e08dc0810ccb9fa57b1a5efcaaedde"
     },
     {
       "bytes": 8237,
@@ -6181,7 +6181,7 @@
       "bytes": 129280,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_a251cfee19c1d1e8e8f1_kernel.py",
-      "sha256": "2b01e281dee58ef6a193d6d45f490d2f5cf075ab0b2a24260cc6307b9f11c10b"
+      "sha256": "3225b9263da5b8de34c82a5e94753245d21ce377fff3f586913d4c861423aa53"
     },
     {
       "bytes": 8237,
@@ -6193,7 +6193,7 @@
       "bytes": 151155,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_a46c66d8be5f0df3df60_kernel.py",
-      "sha256": "4920c986d5a0b6faad072257733ca0a65d3c85d59e274847194e59a7c1dd1ccf"
+      "sha256": "f2e6b02bcaa7e8247c0431321c720e000c6b1ffb1df7fd8aff435c3471ae65bb"
     },
     {
       "bytes": 6266,
@@ -6205,7 +6205,7 @@
       "bytes": 61310,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ae801cbb2b9a5b773ba4_kernel.py",
-      "sha256": "35b93a91b87b573365619bfbdede8ac908f2a875819c4d118bf68537bb5d161b"
+      "sha256": "8609d6e7bd157e92e005335914d14854e02543f0550ea7908574262100b527ba"
     },
     {
       "bytes": 6266,
@@ -6217,7 +6217,7 @@
       "bytes": 42450,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_af57b7cab33f085e2f65_kernel.py",
-      "sha256": "b9f4e5c32b27b2d0b79d74b95fd7394c871316835ae8a214b63cc5e3794aadb8"
+      "sha256": "6438580c878b870e039a7251ae4cc7b62cb62b8bd7aa1dc2632a08ad7c8e5dfa"
     },
     {
       "bytes": 6266,
@@ -6229,7 +6229,7 @@
       "bytes": 57318,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b0a44ae685b334a65639_kernel.py",
-      "sha256": "88025e924705d5ae22d9d7aac4221df577d016a1eb584c1112fa51ea948a2c15"
+      "sha256": "202e2963aba7103fdbb5561e4ea821122cb0a7a60347b503baf8fa66021f4dfb"
     },
     {
       "bytes": 6266,
@@ -6241,7 +6241,7 @@
       "bytes": 42813,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b3ce0d3341158795cdc2_kernel.py",
-      "sha256": "eb4e4ca4e9fff8503ce41567e6fe0f9bea7c38d0cca2790b50df12aff81460c7"
+      "sha256": "0b71063275a1b1d1f5dec0c2a30bf03c04000a39e0836f59da05adc358029cae"
     },
     {
       "bytes": 9138,
@@ -6253,7 +6253,7 @@
       "bytes": 129685,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b7601e8ff9a7b74dac88_kernel.py",
-      "sha256": "15ee570b72c312684ac15fe6e61e5119a720fa4aac4bb713f99eb386d2c1aa85"
+      "sha256": "6821e45c29209921d3432cbaa674d563e0904912857825fe11edd842f663c71f"
     },
     {
       "bytes": 6266,
@@ -6265,7 +6265,7 @@
       "bytes": 41882,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b7a69392ef67f34fcc0d_kernel.py",
-      "sha256": "48d2ff44fa3476ecc974b5ebd8bbb9d02a6c903f87fb95759f28d84ddde4c5e8"
+      "sha256": "e903c3a0d2e0be80e306f655a08416fb899955d83e687c76fc9586b9683127d3"
     },
     {
       "bytes": 2949,
@@ -6289,7 +6289,7 @@
       "bytes": 129685,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b97edc7bde63a08c2f75_kernel.py",
-      "sha256": "705dcb41e7f63816fd33f15b488243b1e77e897247ae70b6284a55943f31a03d"
+      "sha256": "1430feeaa2388d869238389ed44001ecdc71d13e4fc47c8480efa6a5bb3ff000"
     },
     {
       "bytes": 8237,
@@ -6301,7 +6301,7 @@
       "bytes": 135067,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_bb16f16099bd35c2e5d2_kernel.py",
-      "sha256": "1d8b1f20aad5ef7f31a5b34b4d935235c68ebc59e5a33050d5001ccccb61b4cc"
+      "sha256": "7764b95fc560eda92db5fe671b2223a0a2cd9e6ff3a724414b3cd431b81300e9"
     },
     {
       "bytes": 6266,
@@ -6313,7 +6313,7 @@
       "bytes": 43280,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_bcf47b55163b9faca2df_kernel.py",
-      "sha256": "16a8c7477215f2c41e347ec53b32b90e11123dc4281ed8fdcdb2b23881673649"
+      "sha256": "149ae0fdf5edb491f111f55d80405251a25a81afc5ac7a6458524cffdcdfcfce"
     },
     {
       "bytes": 6266,
@@ -6325,7 +6325,7 @@
       "bytes": 57034,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_bd3d1ae26b97c5fddbb5_kernel.py",
-      "sha256": "6d51f8b64e9cf15b9a84f2ffb645c6aae84a21480a813443af9a8e5ea28ef8bd"
+      "sha256": "676f1f859cd56698a7ef3f2ef5f26304e5142b03ca92aebf97b2b167e486fea5"
     },
     {
       "bytes": 8854,
@@ -6337,7 +6337,7 @@
       "bytes": 189992,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c591abec0d51e23d9210_kernel.py",
-      "sha256": "76c8b185707402aac35d372951ad400e90504eafae3d43905abf3e88d3da0f6d"
+      "sha256": "1fa31ac279edf3bcc0364eb52daf0929e2b440c3027cbe192d2d3ed2f052afd4"
     },
     {
       "bytes": 6266,
@@ -6349,7 +6349,7 @@
       "bytes": 37920,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c63031977a65ac769711_kernel.py",
-      "sha256": "f447eb1ede3a176812e7dba35eac3f2f65450612cfd910119271c60ce89aebbb"
+      "sha256": "b5b07468373cfb08c9fe62ab1a1885b746b8c07b223f42e8d80819c4b1a15f16"
     },
     {
       "bytes": 6266,
@@ -6361,7 +6361,7 @@
       "bytes": 56466,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c6d09364a66d1c1190ad_kernel.py",
-      "sha256": "dcb3a4bcb51a9aa32e129357d772c05d71c89ebf90bcbae4322ff619c85f243c"
+      "sha256": "2154e24fd7f7fe3a7a32daead7a49ea25a9ea68fd5d3afebf652cce814a8d16d"
     },
     {
       "bytes": 6266,
@@ -6373,7 +6373,7 @@
       "bytes": 42450,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c954193ac8e9caf92181_kernel.py",
-      "sha256": "b71e0b3b7a4c12fd355944f7f91ba27a75199d1e1bde12a418ad200373dca8a3"
+      "sha256": "c61a9ebe854899966ee63998f498d57d5f56447b8af2a3d0378e07c54d224e14"
     },
     {
       "bytes": 6266,
@@ -6385,7 +6385,7 @@
       "bytes": 44738,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cc2104779e227b135ea3_kernel.py",
-      "sha256": "854954bf54003c75e8fb254ad4ee776c19a3ee70a2d465df38f8b61c12d28919"
+      "sha256": "e35c0dd629c3a2695327fa29697a37ee45e063db67326fce3630217022c55c77"
     },
     {
       "bytes": 8237,
@@ -6397,7 +6397,7 @@
       "bytes": 135400,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cd07eab0b1a2997ea73c_kernel.py",
-      "sha256": "af6ce6e7b29d55a2323da087e756ecdb034c2dad3b4ba31c075bc3fac53b3bf0"
+      "sha256": "1e6cf8eb9d43086e5e70ea718fe8ffb922db3c7e0c82a9498d1e1d5cb2c9997e"
     },
     {
       "bytes": 8854,
@@ -6409,7 +6409,7 @@
       "bytes": 208266,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cdad4980b1d2baab7a70_kernel.py",
-      "sha256": "57c11311b4f7b232d95f567b385bac35569a8be3fc7fd694f254bba9e8abdded"
+      "sha256": "0b8292af8603bca78f137499ab0c7472586c0dfb2a8f3167c4c45310db1fa1ab"
     },
     {
       "bytes": 8237,
@@ -6421,7 +6421,7 @@
       "bytes": 107420,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cfbc94891bd6ce2c40c8_kernel.py",
-      "sha256": "abfa28b830286038052600ca34fd95ddf19c8c62e3572da04783aebab8e39241"
+      "sha256": "cf2b442f3575982a670f4bbb269d323bf93320f83059c2f84c4eb1f5c644b2e4"
     },
     {
       "bytes": 8854,
@@ -6433,7 +6433,7 @@
       "bytes": 209027,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d440250f695cbc9f1c43_kernel.py",
-      "sha256": "1dda13f1b4b65e6a853378504b7721fc8abf7357b5d422a23bddd02711a97c12"
+      "sha256": "4385e34c9138b1c45a44cfa5bbd2bd13489736c9bf9f092d8ac5758bffbbff9b"
     },
     {
       "bytes": 6266,
@@ -6445,7 +6445,7 @@
       "bytes": 39321,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d4eee9dcefe1606b0a09_kernel.py",
-      "sha256": "ab5982b8fda3c87f666a23bb754dc260504e99674f3bf3b2bf94063c0ab45701"
+      "sha256": "79f994143945b7bf9aaa674bdb28dcf5a60caecf8e5e19ff5a267d8f95287763"
     },
     {
       "bytes": 3059,
@@ -6469,7 +6469,7 @@
       "bytes": 111814,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d7e5beb9121c9d91a86c_kernel.py",
-      "sha256": "7d63f9416cd95e72c512b00299217a0ea40722aeb950092c1dd806eb4eca9e9c"
+      "sha256": "0ed7a1e5e4ac4577e46d5bf3077c304bdca0738a2a0c84025379896fed81cf39"
     },
     {
       "bytes": 6266,
@@ -6481,7 +6481,7 @@
       "bytes": 60174,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_da3b1d07a34de335619a_kernel.py",
-      "sha256": "55657be3ee4cb440c82b53f284f4cda6b49ad670ba0a563aab861972857338e8"
+      "sha256": "f358af87718e84f568dc412258f0a770397c4d774d9681a3292f0d07fbfde210"
     },
     {
       "bytes": 8237,
@@ -6493,7 +6493,7 @@
       "bytes": 248673,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_dc60eec96990ae40a51b_kernel.py",
-      "sha256": "0753bad8786daba262ff374f35c9918088e652300882b0a6c0551e26f217bdc2"
+      "sha256": "386d176b77257bc45c55dd1257db3d9ced769232dc8ccd13c5898531dc22c26f"
     },
     {
       "bytes": 9137,
@@ -6505,7 +6505,7 @@
       "bytes": 132676,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_dd0b4fbada3615175a95_kernel.py",
-      "sha256": "a9233a6173549bd571312073958deef0067228b962c978204279f500d6e93872"
+      "sha256": "6a5dd70b594cddc5f28c85b8d6b3d81e4db3e392cb4605ae8af99cfaf3b7a1af"
     },
     {
       "bytes": 8854,
@@ -6517,7 +6517,7 @@
       "bytes": 208152,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ddf905709278cfc39a9b_kernel.py",
-      "sha256": "895d70c4a3a6f6e4b355aa1582367236e87b4cf6fcfaa68bdb2aca290ac62a23"
+      "sha256": "67b06cbbd2fc743e47ba7d8e0ce4ba78eaf07e368fb987cdce8fd0602abc0925"
     },
     {
       "bytes": 8237,
@@ -6529,7 +6529,7 @@
       "bytes": 111684,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_de3bc9b31b36fa668a4a_kernel.py",
-      "sha256": "a97b746b82afa7eca43035fde7fa11e1d88c83f22f94e6093628feea34ceb154"
+      "sha256": "d888538c0a76e0137a3f39130f3ba213fc0b4a2f772ea1abbea8a9e734795b1b"
     },
     {
       "bytes": 8237,
@@ -6541,7 +6541,7 @@
       "bytes": 209834,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_e060d63c7a7428b9c97c_kernel.py",
-      "sha256": "e8c26a633d3d697239dc6082fb214dc5580008f04e0ef2a5112e2a74ec7cf183"
+      "sha256": "9c4b5cf8ff6cf6b6f0155fb28dfd441ad66baca4cbf64308d95f9ff3e15910b1"
     },
     {
       "bytes": 9137,
@@ -6553,7 +6553,7 @@
       "bytes": 115166,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_e0ed95f2da24a7c364d3_kernel.py",
-      "sha256": "b742dedeeb224b69e5f7b02b8bca1184eb8dd2d5c9532e89f1f53a2dee9dbe2e"
+      "sha256": "1ec365bc3d196a5a50db75534b97b8039b7f3ae703cd2bb9c9136c6b1ba389bf"
     },
     {
       "bytes": 6266,
@@ -6565,7 +6565,7 @@
       "bytes": 61310,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_e351d891a41b1f3c5b31_kernel.py",
-      "sha256": "7c19f95efa03118e1cae53b55dc01cf26536c316d9479238000f79e50b141304"
+      "sha256": "975cdaee4af1e15f83f472ee7d9db7ec1118086e66ab1d386ea646bc140274be"
     },
     {
       "bytes": 8854,
@@ -6577,7 +6577,7 @@
       "bytes": 201273,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ea96c4c8eb07264a9fd4_kernel.py",
-      "sha256": "892cf3953c826fb208032c6fa33129b7c6ec196d9b197d665ea63c4039bf87c9"
+      "sha256": "7f5f9fcea0a90cffe2c5b7cfed5b7d6594c32d59c1268c4128ea82f193b787d8"
     },
     {
       "bytes": 6266,
@@ -6589,7 +6589,7 @@
       "bytes": 45306,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ef2457972e460734b024_kernel.py",
-      "sha256": "1a561c9dcccc101b0c470c1f1c7564e6b503feec2272b0a8d9be76a5e80f3f4c"
+      "sha256": "508fdfc7200af64cb0086b2a646aca5098c721e430c12d6df657700c8f5d9e1e"
     },
     {
       "bytes": 6266,
@@ -6601,7 +6601,7 @@
       "bytes": 45874,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_efe038ffa612eb31bbe9_kernel.py",
-      "sha256": "d16e2b1954029362bb67a31f7ea59dd4001e6a838fd05053567d15c8df917ae5"
+      "sha256": "fe41574cca7049876c6a1bacf8385226f47436e0a1b120e69765e387fd3c65ab"
     },
     {
       "bytes": 9137,
@@ -6613,7 +6613,7 @@
       "bytes": 111814,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_f147c22769f47c2f9ec4_kernel.py",
-      "sha256": "5ab934601924253dc9cf43e974ec59b92992264a0f74e6ca07cc77b139df474b"
+      "sha256": "7326ac65a128af2aaf5678605354358bee1ba10c5bfe35ca24d3360978f2ddc7"
     },
     {
       "bytes": 3059,
@@ -6637,7 +6637,7 @@
       "bytes": 45874,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_f859d3c2a0ab081471d7_kernel.py",
-      "sha256": "629396636fd06a6bfc21a4784a928ea013132889d8c8ae737b71febf4ef21b94"
+      "sha256": "fabe6fb5c993826b1859d185856083b3151ea3ca4f16113ed1077de699d0f286"
     },
     {
       "bytes": 8854,
@@ -6649,7 +6649,7 @@
       "bytes": 189980,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_f8ffa5365621d970babf_kernel.py",
-      "sha256": "58b15aff38845e5445532cd6e00f4cb8c9b72140923ba4f8cb80731c98187ff2"
+      "sha256": "957f9326865e84f7b27c56d2b15c4b58e5b46fe50fc4e7e17884a26c03deb308"
     },
     {
       "bytes": 8854,
@@ -6661,7 +6661,7 @@
       "bytes": 201159,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_fbf2bf37da9a9c3613da_kernel.py",
-      "sha256": "1b579d8fcefcf39127ffe1dceabd461f5317cbba641db50b0f5f4b952e1c2266"
+      "sha256": "bc81bc069843e1d5d493f51f72898049b3ab3ee91d51b5fd6578cc9cb3a40ade"
     },
     {
       "bytes": 8237,
@@ -6673,7 +6673,7 @@
       "bytes": 120131,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_fe2484ee16bded7e091e_kernel.py",
-      "sha256": "8db0cc2ec583ade0c9299a8cf1dffc5d1949d1486dd8496171678f5891e633b4"
+      "sha256": "510de879344aec50b8eb069d5f579474289f594d44aa41951d649ebb7aed25d8"
     },
     {
       "bytes": 6266,
@@ -6685,7 +6685,7 @@
       "bytes": 45022,
       "kind": "device_source",
       "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ffe79cdc3573a82e5cc0_kernel.py",
-      "sha256": "ecaf2983bfdfb265b738245325403d5597f42f7af9fef0c43d79a827c2d3d29f"
+      "sha256": "7cf9405ef86682656edb4177b112287433676af5416fba908a83501d5349a392"
     }
   ],
   "generation_inputs": {
@@ -6858,7 +6858,7 @@
         {
           "bytes": 61026,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_01f9756f0519b43b177a_kernel.py",
-          "sha256": "46bb177aa48f914a8b24f3550070a57de863b2698c3f507634a44a58dde27fa8"
+          "sha256": "e6ce052430fc5e76e2c8eced58c03abdc16fcbcac33a9bd73f6a2f9436bf3a72"
         },
         {
           "bytes": 6266,
@@ -7169,7 +7169,7 @@
         {
           "bytes": 209824,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_03552e950e5afe3aa67a_kernel.py",
-          "sha256": "ce4cc288e72449a793878310495f30d8c6a67b3390146cd33e115ce92d4cfc3f"
+          "sha256": "88c648f8f50291cc3cdf19248e7dbb01b74a8dc6c44c0160ca5319313dc7c7d2"
         },
         {
           "bytes": 8237,
@@ -7486,7 +7486,7 @@
         {
           "bytes": 109020,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_04d4dac8da67c2e6463b_kernel.py",
-          "sha256": "e9759c4f2a06057dd629fa5501294674d30d4caf270943bffa24c654c5572375"
+          "sha256": "9c929ae573d629ecf63408cf3fd60ce480a13b46f6ab06ca5811cf044a2e9ff9"
         },
         {
           "bytes": 8237,
@@ -7781,7 +7781,7 @@
         {
           "bytes": 194426,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_058d976cd802df0f062d_kernel.py",
-          "sha256": "15e75d600c92c16e545d189cfe0340cc59eb6b56fe3bc3974fa0dc30fb036d8f"
+          "sha256": "8066ebc97dcb96272b50b8ce94f25d6d3f5f1a792a828e487867a293ad9dde76"
         },
         {
           "bytes": 8237,
@@ -8094,7 +8094,7 @@
         {
           "bytes": 41598,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_066e94e570b6a8a9b087_kernel.py",
-          "sha256": "1c77c15cd10c939b55229a79205e2b13e727d34d8c4ba08b5cba3cc915be6b98"
+          "sha256": "dbe7279df7da58ae899ffd6ed1b8c086f07e21c45009ec5fd9782f2ee6e17657"
         },
         {
           "bytes": 6266,
@@ -8429,7 +8429,7 @@
         {
           "bytes": 44271,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_166e6578389a658ce6df_kernel.py",
-          "sha256": "1429a3b8569f627eee8619d698ac09633928643500f314457a6615dd1f1ced7b"
+          "sha256": "2f57d01d60555c41c9a2abf544b0c5df7df77955dd430b52dd62cea9e8ea87cd"
         },
         {
           "bytes": 6266,
@@ -8764,7 +8764,7 @@
         {
           "bytes": 59000,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_172cacdf988f22944dc2_kernel.py",
-          "sha256": "995a0ee142f31bf079be58609044d8a74ad76280bc8698c08e86e71dc44f1361"
+          "sha256": "35fe84ca5f237786d92d3b86bdc96a3c176c0f296f930209090b5da34b02d6c6"
         },
         {
           "bytes": 6266,
@@ -9099,7 +9099,7 @@
         {
           "bytes": 41314,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_185c95e41de2f577bde8_kernel.py",
-          "sha256": "91416d7f4def2807bb1051a7ce7655558f09768d65374067eda6682213dc0a7b"
+          "sha256": "0afd203afd8a27b0447a2287c652efac96b23270809d4b52e559a16622618d77"
         },
         {
           "bytes": 6266,
@@ -9402,7 +9402,7 @@
         {
           "bytes": 202034,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d4a75945e58e438939d_kernel.py",
-          "sha256": "e0325e0e57030db85731415a20b916ae8ed5e7a2b9668e62875e6aacadf6ec6f"
+          "sha256": "da5a5394eca163288cc42087ed376670cad51a96b2cd2e0327c8e8de5c25354b"
         },
         {
           "bytes": 8854,
@@ -9730,7 +9730,7 @@
         {
           "bytes": 57886,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d73dd457dd79080da70_kernel.py",
-          "sha256": "6ace800501fc976ae32dbd2f76a613d30dab2b6a84a064b386792fdfeb879b2c"
+          "sha256": "42b766460641ccd322c090296f5e6b0b1af9b645fc9748b5caf36d0f80aaab9d"
         },
         {
           "bytes": 6266,
@@ -9997,7 +9997,7 @@
         {
           "bytes": 114680,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d943b27569adbab332c_kernel.py",
-          "sha256": "4833e21452a27712beb4a5db713126bd2c0e0dcf3929aa2f3a1604a12b54c400"
+          "sha256": "1b4e1ff7b00969a7a2470e500caa3c51a63f17e9d6adec5f08c59a63cac3d870"
         },
         {
           "bytes": 9137,
@@ -10314,7 +10314,7 @@
         {
           "bytes": 248787,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_222a7f18ed572ce91300_kernel.py",
-          "sha256": "a673bc85df90b58e2441afbe73a19c505f0ae0989a23f843e14b520a996d93ba"
+          "sha256": "ea7edd769be4678e8dc9a797b0502928f5455c676f4635bc0ec5e9b50015900e"
         },
         {
           "bytes": 8237,
@@ -10630,7 +10630,7 @@
         {
           "bytes": 188303,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_258d09e3bdc0b94a6873_kernel.py",
-          "sha256": "6d72369ca393137bd8def71906a16bd522ed54c0986a621579127ad7e7ccdbb5"
+          "sha256": "239b2c628aad364f2cba92d6849357c76c08c79ba25154dd813d40d5b6908da1"
         },
         {
           "bytes": 8854,
@@ -10952,7 +10952,7 @@
         {
           "bytes": 37355,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_27fbec2708fb3b41a41a_kernel.py",
-          "sha256": "d1ed60a59079ec354dd2d95a5bb71b963d7260a6472875b8a9e8e38adb8df91e"
+          "sha256": "568c40866e762a6b7b5847423efe13b8f7398a6069d3b893dc301cca40dc9026"
         },
         {
           "bytes": 6266,
@@ -11219,7 +11219,7 @@
         {
           "bytes": 108942,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_28f8827fbe1200a49d77_kernel.py",
-          "sha256": "4b7efa3cbb2975a2b30d691f3d3b9798812a32a6d9d9934f4c7de6fe0e384c8d"
+          "sha256": "aad73c6efdcf6ec070770734cecb481788bd3c27206f59f459171a54ee6ee5d1"
         },
         {
           "bytes": 9138,
@@ -11715,7 +11715,7 @@
         {
           "bytes": 40847,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_31c6bccc1180f0dd2350_kernel.py",
-          "sha256": "f02736bda887eed31130d9768c987ddadfec829d01a4e3590b02675078938534"
+          "sha256": "7db445902f94c495a80167c6d57fbf94a0845b8524421df6e742303b9d9f9903"
         },
         {
           "bytes": 6266,
@@ -12050,7 +12050,7 @@
         {
           "bytes": 44132,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_335a69c359d728d6af44_kernel.py",
-          "sha256": "f2ab499af0724a70f6ef1a49ea99f7dcca34b8791296dbcaedaa51eb17e28cd1"
+          "sha256": "6ffa1dcd99e361ef32f5fc2f191f5b081856f236a6946cfde5a2495f7a1bce8d"
         },
         {
           "bytes": 6266,
@@ -12317,7 +12317,7 @@
         {
           "bytes": 133028,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_3627d2e2661cafcee2bd_kernel.py",
-          "sha256": "9426b62597611391366033ee81987c7a064b667808b6a688eb1fd5f962d0705e"
+          "sha256": "486e0163075e1f8203f5f98ae68b22a5795050fa2599c92f25e70018dbb1ddcf"
         },
         {
           "bytes": 9138,
@@ -12591,7 +12591,7 @@
         {
           "bytes": 129324,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_3842336f9e9e393d3dda_kernel.py",
-          "sha256": "c6c3dafde66d4499d7d110d42be19221c460ddd59ef01a5574885cdfa498da34"
+          "sha256": "549713716b4bf7c5248b511675fe62d04cdca136bda133da6df54489f8ff0f61"
         },
         {
           "bytes": 9137,
@@ -12899,7 +12899,7 @@
         {
           "bytes": 202034,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_1d4a75945e58e438939d_kernel.py",
-          "sha256": "e0325e0e57030db85731415a20b916ae8ed5e7a2b9668e62875e6aacadf6ec6f"
+          "sha256": "da5a5394eca163288cc42087ed376670cad51a96b2cd2e0327c8e8de5c25354b"
         },
         {
           "bytes": 8854,
@@ -13227,7 +13227,7 @@
         {
           "bytes": 58432,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_394ae8bc3951d3e66cbe_kernel.py",
-          "sha256": "208de0211b759ead2c3a5368ba039a6036de0462d1b0b5f38ff98fdfb318ece0"
+          "sha256": "909d9c00488e118681f51848af3b8084bb72f05f6fa83e053d3a6b4aa99aa5db"
         },
         {
           "bytes": 6266,
@@ -13562,7 +13562,7 @@
         {
           "bytes": 59284,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_420577304e5b3471f743_kernel.py",
-          "sha256": "ef74842d6862dd19e93406960298fc3f1839b61cf33bc455c27ab5e02f319f4b"
+          "sha256": "2b6d83c64e7df0127bf82d8191fce744e5d8e54ceafb294799569d82bdd90267"
         },
         {
           "bytes": 6266,
@@ -13897,7 +13897,7 @@
         {
           "bytes": 40779,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_426dd8da968b2c0eebc9_kernel.py",
-          "sha256": "e92a1ae0ab3c282955e8e50841492f202050586f278a5a7c242816b3215aa5c9"
+          "sha256": "b92029c9de9b1da4978b98345e480ba1e62bbbc51567f252c6c0d2bc329d96c4"
         },
         {
           "bytes": 6266,
@@ -14232,7 +14232,7 @@
         {
           "bytes": 59890,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_428c8c257373c938f605_kernel.py",
-          "sha256": "4d97c87bef3bd7617e7133de2e48958d3b09e79d50a7bcffb2f96432d3e1cb79"
+          "sha256": "9f83c2280ece5a9e1fa66588d55c78107b184fa476a55b3125cce0e4a4361f87"
         },
         {
           "bytes": 6266,
@@ -14539,7 +14539,7 @@
         {
           "bytes": 266719,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_732677fc893d245b8761_kernel.py",
-          "sha256": "2c3c4ae43583303e214a52278e93ea1361eb8adbde0a4b154a996618d0844954"
+          "sha256": "f76310bd613b101de18cedf0790e1993916bd0283106011bd7bcfb245ebb4fcd"
         },
         {
           "bytes": 8882,
@@ -14863,7 +14863,7 @@
         {
           "bytes": 59568,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_48a8beddc50f3585743e_kernel.py",
-          "sha256": "7d9a4d73fabe53773bfc152ef6ec95d025e6850c3e6bf88eb91f7182f5d4a9c0"
+          "sha256": "b7f6f2af429f0f9dd815193194fe7a7fcf55fc3dcbc71ae7c228304d14f19747"
         },
         {
           "bytes": 6266,
@@ -15198,7 +15198,7 @@
         {
           "bytes": 44454,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4a452481524e0de7d29b_kernel.py",
-          "sha256": "ac797d5c90c877e739235a130e34f85824d54e28b93c28d42da1fb1ff8206089"
+          "sha256": "e8b74be9f28a4182319d45ba0e66478d25d1c2cccde6e66cd5d455522a88f4b9"
         },
         {
           "bytes": 6266,
@@ -15501,7 +15501,7 @@
         {
           "bytes": 190088,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4a9166a7c40e96ae6031_kernel.py",
-          "sha256": "6d0d3f4bf7a5559ac43ad87f5f4bb15b374e4f917e7df4e8b0cd05487a3b6d57"
+          "sha256": "77fefb916e7eb244030fd10b13849ec14ad58c77d6e885c22055474b71dc07c2"
         },
         {
           "bytes": 8854,
@@ -15801,7 +15801,7 @@
         {
           "bytes": 158841,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4b3d4f33c8b9512c7445_kernel.py",
-          "sha256": "17c171037a9dcecd22ad399af798c2af126a9fa7a57d6b76e5f5c88d27a3e82d"
+          "sha256": "975ffce2818460279d77d73a4ffabffd873713bd90e8738468ac22f11e74b1ee"
         },
         {
           "bytes": 8237,
@@ -16133,7 +16133,7 @@
         {
           "bytes": 59852,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4c432e76a8546fd1e754_kernel.py",
-          "sha256": "e76ad8d389cbff35c8cddbf3b105fa6f52c44d7687da8f200fab5f358f07b115"
+          "sha256": "f81904d38a9e9cff1faa3830421aa5a78d5d0109426bf5a767eb693f168a5dd8"
         },
         {
           "bytes": 6266,
@@ -16468,7 +16468,7 @@
         {
           "bytes": 44416,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4c4ded85112c2ae18068_kernel.py",
-          "sha256": "0a7962dfce6a4c7051565924de9114752942bb3cb3cea355b7b9be6a42e77f32"
+          "sha256": "9b82932e1235421555d9cafa9b76e7c01c79b99155a574ef89c571fabba92e6d"
         },
         {
           "bytes": 6266,
@@ -16779,7 +16779,7 @@
         {
           "bytes": 373625,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4dcb477d20a7fa3877b7_kernel.py",
-          "sha256": "83d18c485dbfa5beb83a7d619d044233335f469c744540c2dd326eb12b2f145b"
+          "sha256": "2eea7314e1e394a3969d1d1e4f32f847150a4a6e6d43ee727b3b6b39fdbc3fcb"
         },
         {
           "bytes": 8237,
@@ -17084,7 +17084,7 @@
         {
           "bytes": 132542,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4e5ee0eae63df027f2b0_kernel.py",
-          "sha256": "b75e4bc00a7c43a8a4ecf931140f764342335bc474190ff1f995bbfa14855327"
+          "sha256": "23a7d37955da00c54959262a6f1020ef81f5fd9a802894bc15a9fa7562309d8c"
         },
         {
           "bytes": 9138,
@@ -17393,7 +17393,7 @@
         {
           "bytes": 209027,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d440250f695cbc9f1c43_kernel.py",
-          "sha256": "1dda13f1b4b65e6a853378504b7721fc8abf7357b5d422a23bddd02711a97c12"
+          "sha256": "4385e34c9138b1c45a44cfa5bbd2bd13489736c9bf9f092d8ac5758bffbbff9b"
         },
         {
           "bytes": 8854,
@@ -17725,7 +17725,7 @@
         {
           "bytes": 41030,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_529b7eb9bd7bef286ab5_kernel.py",
-          "sha256": "4d7080cb7bbcf00b11ce8fd76080896d894fa4bde15d81918c1923ef4ea1e3b1"
+          "sha256": "69faaa79459d025d86032e5e4accd3cc50ee36326fb8b2faa599f78cab3c16d2"
         },
         {
           "bytes": 6266,
@@ -18223,7 +18223,7 @@
         {
           "bytes": 35954,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_54f0c94b1ac5812dc6ed_kernel.py",
-          "sha256": "69ce44f3f5e4c776e8ff04b8aef8c545f85eeb0e3b5cd60e886382418b7d053b"
+          "sha256": "a92221b43279179678d13c22aca569c037c25a590c053a5f2727096938ab81ba"
         },
         {
           "bytes": 6266,
@@ -18558,7 +18558,7 @@
         {
           "bytes": 60742,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_5b36ff8dcb649e529e5d_kernel.py",
-          "sha256": "9ee5b03b8286121ffafa4057beb4c5a60b93c461aaf40931c21927a4ec5f12e1"
+          "sha256": "3ff6a22dd5c9e895fb747bc8464bafc882546d64e0f23bd7184b2f0c46b80e25"
         },
         {
           "bytes": 6266,
@@ -18893,7 +18893,7 @@
         {
           "bytes": 60458,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_5b7cdb596078ea2c4390_kernel.py",
-          "sha256": "1d6ba22f2395dcbde13c3046d60df1b9cfe199b9fba25adba4445cf51467d22b"
+          "sha256": "12dc45b272979bb55cf5f08a634fad485ecb093c3231b8d9108963125a8cac00"
         },
         {
           "bytes": 6266,
@@ -19391,7 +19391,7 @@
         {
           "bytes": 57886,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_5c2a4f52a093fd54e5fc_kernel.py",
-          "sha256": "8f7fdd9ef33c1f350a933eda86d73b3134f62a6486f7b2f628c230bbaffe19a8"
+          "sha256": "60664569563bf55e667cfd1a35e30bb58eb44671b1777e502e6386b6ce44fe29"
         },
         {
           "bytes": 6266,
@@ -19702,7 +19702,7 @@
         {
           "bytes": 184632,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_61a5a1672f9167742db3_kernel.py",
-          "sha256": "73278c08cdc0a922615710793ec575fe4ef0c86e650ecb22c5bee59a3d3c0ff6"
+          "sha256": "cf5513895dec3975f31b5a637c2bd9ef0d9c0bbf856696c2dfeb9d253d1c5c8f"
         },
         {
           "bytes": 8237,
@@ -20180,7 +20180,7 @@
         {
           "bytes": 39378,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_62e0ba47b8a070268d93_kernel.py",
-          "sha256": "0e0b29661d4eb0b8170fabebdc09ec4eaf83f6157e3382cd8ba808ede14ec5b4"
+          "sha256": "fdf9d7bfb5d2871d0e1f474d21d8e63c9458e1a07ef83708a9bea62754bb206e"
         },
         {
           "bytes": 6266,
@@ -20654,7 +20654,7 @@
         {
           "bytes": 151041,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6523b5621543920cc2af_kernel.py",
-          "sha256": "0230463ec70159af3d1b92e3850044b874100fbaff145f4ef5a584b098c11ea0"
+          "sha256": "56eb05e6f222214afe26ffce8a617cf9985d90baf3d261160b1fe90c778bdc17"
         },
         {
           "bytes": 8237,
@@ -20973,7 +20973,7 @@
         {
           "bytes": 58716,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_652e013e44ce09397cc7_kernel.py",
-          "sha256": "da991ecf9470b6d30cff35b65553468045cf9ef429d763e72c7645bfe26f25ed"
+          "sha256": "ff4b55573c7e68648be8764b79a8524f14c5982935545524649636a533e5c740"
         },
         {
           "bytes": 6266,
@@ -21284,7 +21284,7 @@
         {
           "bytes": 503219,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_660e0aba2121514f9ee6_kernel.py",
-          "sha256": "1564607770b0aff11283bf0a026596e2dbf0480777227ec1ebf181101ad5c15c"
+          "sha256": "942c39d287795329130e313f672588efc497615ee540bfde3ee2d4d704f692fa"
         },
         {
           "bytes": 8237,
@@ -21624,7 +21624,7 @@
         {
           "bytes": 166857,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_680c12cbf8b8834e8265_kernel.py",
-          "sha256": "b8578062a2a33974e01870bb32d6c4cfa98934aa94b5c1aecc3526432ef4c439"
+          "sha256": "bde2f7efb0a2468153bba1fca662659a48edecdc5561c6e6692ac4614e3bd407"
         },
         {
           "bytes": 8237,
@@ -21875,7 +21875,7 @@
         {
           "bytes": 126451,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6a021d55b7aaa069c148_kernel.py",
-          "sha256": "ee6b42d379be618a0323eb9beec0e237bf124be48eaf7974ea9b2ccc221fa231"
+          "sha256": "ed8e977e2c2187121d60d05af38c7786ebd8b7b8a2625b93b9ed3469b93c708c"
         },
         {
           "bytes": 9138,
@@ -22185,7 +22185,7 @@
         {
           "bytes": 111674,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6a300d757e19e14f2f43_kernel.py",
-          "sha256": "cb362941b500f9ef81defb45c19c76273273be854c06412b5e9485ea217a42d9"
+          "sha256": "cf6288742720a89b06e70410324a90ea37e65b8017c6f43a9ff589b78d1456d3"
         },
         {
           "bytes": 8237,
@@ -22489,7 +22489,7 @@
         {
           "bytes": 128310,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6b1cbe316423a3d18f84_kernel.py",
-          "sha256": "5104d63060093d0a7666862597b9dda28554514953d251d725e2d071060f4fce"
+          "sha256": "78e090556f642136e348db2694c6f8c9d04a18d69b226626cdc51477571fd7b8"
         },
         {
           "bytes": 8237,
@@ -22809,7 +22809,7 @@
         {
           "bytes": 43564,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6cb3a150103691dde0de_kernel.py",
-          "sha256": "3e5c257b49699418ee2ca0bab2bb5955f4497b280f8913be64671083237ea291"
+          "sha256": "3c284d9e8897ea335351a7f577d7a32fceb489007fe4474ce19c56411da05e08"
         },
         {
           "bytes": 6266,
@@ -23144,7 +23144,7 @@
         {
           "bytes": 58249,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6cfe5b1f49445aeb8696_kernel.py",
-          "sha256": "05be6d28206116a2c1b4e1fcaab3b109cc2a7901d112047339c4035acd597e94"
+          "sha256": "17da6c533084c508e6844602e2a1974591c7210b6a42feadd6d00443e7d58b6e"
         },
         {
           "bytes": 6266,
@@ -23479,7 +23479,7 @@
         {
           "bytes": 56283,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6d1700289b7122de7347_kernel.py",
-          "sha256": "e515e87679f92ce962ce43b32a7ab0c987404cd5f9141d78d0890d96d49ac33a"
+          "sha256": "3e5228cb0b534228f69355bcfd03a3723c7a9a4e02fefe38a5fa26606f67ab65"
         },
         {
           "bytes": 6266,
@@ -23790,7 +23790,7 @@
         {
           "bytes": 135057,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6d44b0fe7249401b957e_kernel.py",
-          "sha256": "6e0e4cbdb389fa60750aa278313c903025d8bd1011c8feb0821c264df3c9b221"
+          "sha256": "439da2f4bac8b162670f1d0545d177edba179c11f84b0eccd958e901e5930ed1"
         },
         {
           "bytes": 8237,
@@ -24047,7 +24047,7 @@
         {
           "bytes": 129324,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6fd2cab425181a6f291d_kernel.py",
-          "sha256": "e05da9c2e94520083f4b71e9be58652c22e38deca0a964a7e162d3b01cd034c5"
+          "sha256": "77029aeb3f2cf7e2d9eac0cea42b0ee441769e43c3c064ff540747b9bd5d2ce7"
         },
         {
           "bytes": 9137,
@@ -24321,7 +24321,7 @@
         {
           "bytes": 126463,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_702f6bed5cdd191b6e3b_kernel.py",
-          "sha256": "e629154079348df5f4aaa58d75185827a486931c44f39fd7729dcc322e5ea277"
+          "sha256": "dd40fd9bf24f94835210540445fc6e0a8aa008712b43dee087afe3cdf5c67979"
         },
         {
           "bytes": 9138,
@@ -24656,7 +24656,7 @@
         {
           "bytes": 44416,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_72ece5210802b11d0db8_kernel.py",
-          "sha256": "5d3ae3d3278a9683d01da45bfa68f69a4f06763d202c5ba38d64ab26d0c79afd"
+          "sha256": "ac206cb73463c9a368d5c444da9b7f96ada94aeb410aa1deecc0648341389554"
         },
         {
           "bytes": 6266,
@@ -24963,7 +24963,7 @@
         {
           "bytes": 266719,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_732677fc893d245b8761_kernel.py",
-          "sha256": "2c3c4ae43583303e214a52278e93ea1361eb8adbde0a4b154a996618d0844954"
+          "sha256": "f76310bd613b101de18cedf0790e1993916bd0283106011bd7bcfb245ebb4fcd"
         },
         {
           "bytes": 8882,
@@ -25287,7 +25287,7 @@
         {
           "bytes": 42166,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_7528d4a7c36462909dd5_kernel.py",
-          "sha256": "7c2eaf97574f09bec1aa9928a3941350a2daec776853ff2459b6c7e5702f14fc"
+          "sha256": "3a445be4e13cd8ff61a0d88909717815795bb484ad0d4966d88c5798e3aec510"
         },
         {
           "bytes": 6266,
@@ -25554,7 +25554,7 @@
         {
           "bytes": 129324,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6fd2cab425181a6f291d_kernel.py",
-          "sha256": "e05da9c2e94520083f4b71e9be58652c22e38deca0a964a7e162d3b01cd034c5"
+          "sha256": "77029aeb3f2cf7e2d9eac0cea42b0ee441769e43c3c064ff540747b9bd5d2ce7"
         },
         {
           "bytes": 9137,
@@ -25861,7 +25861,7 @@
         {
           "bytes": 190088,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_4a9166a7c40e96ae6031_kernel.py",
-          "sha256": "6d0d3f4bf7a5559ac43ad87f5f4bb15b374e4f917e7df4e8b0cd05487a3b6d57"
+          "sha256": "77fefb916e7eb244030fd10b13849ec14ad58c77d6e885c22055474b71dc07c2"
         },
         {
           "bytes": 8854,
@@ -26117,7 +26117,7 @@
         {
           "bytes": 108942,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_28f8827fbe1200a49d77_kernel.py",
-          "sha256": "4b7efa3cbb2975a2b30d691f3d3b9798812a32a6d9d9934f4c7de6fe0e384c8d"
+          "sha256": "aad73c6efdcf6ec070770734cecb481788bd3c27206f59f459171a54ee6ee5d1"
         },
         {
           "bytes": 9138,
@@ -26450,7 +26450,7 @@
         {
           "bytes": 59852,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_7dccce76ace7a05df2b3_kernel.py",
-          "sha256": "a4e9af61fb3faf88c31bed3875268ea67b0c2be64977d0f81920a3712760a991"
+          "sha256": "7bdcfc7bb3240af0c0275b732b9411698ec1ebcd7da316c5241eb1754c8f2641"
         },
         {
           "bytes": 6266,
@@ -26785,7 +26785,7 @@
         {
           "bytes": 43848,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_7f291b75fc80b9a071f0_kernel.py",
-          "sha256": "b30a386237848cb2ef6a95cdcf24b53cafdd849a742d995e8f16653a5442e8d9"
+          "sha256": "9351aa6835252b55245b994ae69ae0ef7a326bf0913439161df12c07606a1c4f"
         },
         {
           "bytes": 6266,
@@ -27120,7 +27120,7 @@
         {
           "bytes": 59707,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_816379d3aacfbc53d447_kernel.py",
-          "sha256": "6f53edbfd0278da10c5736c4206761b0f2ccd4aa9763554e2634ffa2ca83c8e0"
+          "sha256": "f14a659694641229cecc29f31ff26a2bf133bdb39d68a1af37bb134c1825efcc"
         },
         {
           "bytes": 6266,
@@ -27431,7 +27431,7 @@
         {
           "bytes": 120326,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_830d0a1ecfdefb7a23e5_kernel.py",
-          "sha256": "5295f59dc923aa40d24411e4990a841021242867f82e1dc9718764f69f2f0f42"
+          "sha256": "364ee1a658bf48e5d2e48a541b41f6e0589265d5a4940c06e1cba7c3f34fc6e9"
         },
         {
           "bytes": 8237,
@@ -27658,7 +27658,7 @@
         {
           "bytes": 61128,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_831e7562bca4e429a173_kernel.py",
-          "sha256": "dd48db6e0114c4f0f7d68f797718d903e708b1da34d17ac6233183f45dae5566"
+          "sha256": "a827814790e1988a7e24730e18b49f216c5cf23f3c3836926eb5411d2a04ca75"
         },
         {
           "bytes": 3492,
@@ -27942,7 +27942,7 @@
         {
           "bytes": 57602,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_85464c39902415732dc9_kernel.py",
-          "sha256": "629cac24aac1980840cc10b3cd6dd5861b3a4bcc54b66b99a7abb51ee165e796"
+          "sha256": "93e8b0a75e5aaa005c444f74cd6239d5cc7c58c711f15c6bc5c677b10842892b"
         },
         {
           "bytes": 6266,
@@ -28253,7 +28253,7 @@
         {
           "bytes": 97643,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9221d6e47489705fb9f3_kernel.py",
-          "sha256": "2d62c21c79b0038cedb20a09877ea745ed0be33d17ee70879a02a934c11a6579"
+          "sha256": "9401a43c3f6c4be2858346dd65f6279fd0b7059ae229b4f6b44a99f8fcf84138"
         },
         {
           "bytes": 8237,
@@ -28504,7 +28504,7 @@
         {
           "bytes": 111814,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d7e5beb9121c9d91a86c_kernel.py",
-          "sha256": "7d63f9416cd95e72c512b00299217a0ea40722aeb950092c1dd806eb4eca9e9c"
+          "sha256": "0ed7a1e5e4ac4577e46d5bf3077c304bdca0738a2a0c84025379896fed81cf39"
         },
         {
           "bytes": 9137,
@@ -28842,7 +28842,7 @@
         {
           "bytes": 45590,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9679b7dd9bf720adfbcc_kernel.py",
-          "sha256": "bfec53492a0b8ee823390fdf1a4b6a7715be38fe1774ad4738937524848b79b0"
+          "sha256": "598fec63f60a61f9b9bb8e333bb3103aaeda7daa15af2a4599aa1aabc3684e6e"
         },
         {
           "bytes": 6266,
@@ -29177,7 +29177,7 @@
         {
           "bytes": 56750,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9900d238b6650db9e724_kernel.py",
-          "sha256": "96cf41d8520e631e4c6bdd554b1ef724df51642aeab98aaeff3818875c98e6da"
+          "sha256": "578a4ae189f26d284f2f5846dbfe7908edbab8861230b5c9a1808d657c28478e"
         },
         {
           "bytes": 6266,
@@ -29488,7 +29488,7 @@
         {
           "bytes": 122843,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9d64a6ec84389ae76702_kernel.py",
-          "sha256": "657fbe5d9004caed0bd6061c9a9685ddfa725c9a0bfa0016de2373c76411a248"
+          "sha256": "b2a937a1742780b523fa00a2fcee4be2f33489a2ce535a61d88d5584df8a16b9"
         },
         {
           "bytes": 8237,
@@ -29803,7 +29803,7 @@
         {
           "bytes": 42996,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_9efcd6af56b94dc0151d_kernel.py",
-          "sha256": "975354d9831b6a614e660ad7401e3b9aa3126a44575d607f99f11575544759be"
+          "sha256": "6cfdd65021d14aefc5df54d20afcf5e674460fa806380ef3f3d73456d2c2bbc5"
         },
         {
           "bytes": 6266,
@@ -30283,7 +30283,7 @@
         {
           "bytes": 140591,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_a0577cfc447d1da937e9_kernel.py",
-          "sha256": "b7bce65be505b0c15d23086cc24c36e6a9d7829c33d7e046697eb2341ebc6c10"
+          "sha256": "b7da6c7391c8a5c1598840176286721567e08dc0810ccb9fa57b1a5efcaaedde"
         },
         {
           "bytes": 8237,
@@ -30574,7 +30574,7 @@
         {
           "bytes": 129280,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_a251cfee19c1d1e8e8f1_kernel.py",
-          "sha256": "2b01e281dee58ef6a193d6d45f490d2f5cf075ab0b2a24260cc6307b9f11c10b"
+          "sha256": "3225b9263da5b8de34c82a5e94753245d21ce377fff3f586913d4c861423aa53"
         },
         {
           "bytes": 8237,
@@ -30889,7 +30889,7 @@
         {
           "bytes": 151155,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_a46c66d8be5f0df3df60_kernel.py",
-          "sha256": "4920c986d5a0b6faad072257733ca0a65d3c85d59e274847194e59a7c1dd1ccf"
+          "sha256": "f2e6b02bcaa7e8247c0431321c720e000c6b1ffb1df7fd8aff435c3471ae65bb"
         },
         {
           "bytes": 8237,
@@ -31208,7 +31208,7 @@
         {
           "bytes": 61310,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ae801cbb2b9a5b773ba4_kernel.py",
-          "sha256": "35b93a91b87b573365619bfbdede8ac908f2a875819c4d118bf68537bb5d161b"
+          "sha256": "8609d6e7bd157e92e005335914d14854e02543f0550ea7908574262100b527ba"
         },
         {
           "bytes": 6266,
@@ -31543,7 +31543,7 @@
         {
           "bytes": 42450,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_af57b7cab33f085e2f65_kernel.py",
-          "sha256": "b9f4e5c32b27b2d0b79d74b95fd7394c871316835ae8a214b63cc5e3794aadb8"
+          "sha256": "6438580c878b870e039a7251ae4cc7b62cb62b8bd7aa1dc2632a08ad7c8e5dfa"
         },
         {
           "bytes": 6266,
@@ -31878,7 +31878,7 @@
         {
           "bytes": 57318,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b0a44ae685b334a65639_kernel.py",
-          "sha256": "88025e924705d5ae22d9d7aac4221df577d016a1eb584c1112fa51ea948a2c15"
+          "sha256": "202e2963aba7103fdbb5561e4ea821122cb0a7a60347b503baf8fa66021f4dfb"
         },
         {
           "bytes": 6266,
@@ -32213,7 +32213,7 @@
         {
           "bytes": 42813,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b3ce0d3341158795cdc2_kernel.py",
-          "sha256": "eb4e4ca4e9fff8503ce41567e6fe0f9bea7c38d0cca2790b50df12aff81460c7"
+          "sha256": "0b71063275a1b1d1f5dec0c2a30bf03c04000a39e0836f59da05adc358029cae"
         },
         {
           "bytes": 6266,
@@ -32480,7 +32480,7 @@
         {
           "bytes": 129685,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b7601e8ff9a7b74dac88_kernel.py",
-          "sha256": "15ee570b72c312684ac15fe6e61e5119a720fa4aac4bb713f99eb386d2c1aa85"
+          "sha256": "6821e45c29209921d3432cbaa674d563e0904912857825fe11edd842f663c71f"
         },
         {
           "bytes": 9138,
@@ -32819,7 +32819,7 @@
         {
           "bytes": 41882,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b7a69392ef67f34fcc0d_kernel.py",
-          "sha256": "48d2ff44fa3476ecc974b5ebd8bbb9d02a6c903f87fb95759f28d84ddde4c5e8"
+          "sha256": "e903c3a0d2e0be80e306f655a08416fb899955d83e687c76fc9586b9683127d3"
         },
         {
           "bytes": 6266,
@@ -33249,7 +33249,7 @@
         {
           "bytes": 129685,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b97edc7bde63a08c2f75_kernel.py",
-          "sha256": "705dcb41e7f63816fd33f15b488243b1e77e897247ae70b6284a55943f31a03d"
+          "sha256": "1430feeaa2388d869238389ed44001ecdc71d13e4fc47c8480efa6a5bb3ff000"
         },
         {
           "bytes": 9138,
@@ -33519,7 +33519,7 @@
         {
           "bytes": 129685,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_b97edc7bde63a08c2f75_kernel.py",
-          "sha256": "705dcb41e7f63816fd33f15b488243b1e77e897247ae70b6284a55943f31a03d"
+          "sha256": "1430feeaa2388d869238389ed44001ecdc71d13e4fc47c8480efa6a5bb3ff000"
         },
         {
           "bytes": 9138,
@@ -33833,7 +33833,7 @@
         {
           "bytes": 135067,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_bb16f16099bd35c2e5d2_kernel.py",
-          "sha256": "1d8b1f20aad5ef7f31a5b34b4d935235c68ebc59e5a33050d5001ccccb61b4cc"
+          "sha256": "7764b95fc560eda92db5fe671b2223a0a2cd9e6ff3a724414b3cd431b81300e9"
         },
         {
           "bytes": 8237,
@@ -34158,7 +34158,7 @@
         {
           "bytes": 43280,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_bcf47b55163b9faca2df_kernel.py",
-          "sha256": "16a8c7477215f2c41e347ec53b32b90e11123dc4281ed8fdcdb2b23881673649"
+          "sha256": "149ae0fdf5edb491f111f55d80405251a25a81afc5ac7a6458524cffdcdfcfce"
         },
         {
           "bytes": 6266,
@@ -34493,7 +34493,7 @@
         {
           "bytes": 57034,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_bd3d1ae26b97c5fddbb5_kernel.py",
-          "sha256": "6d51f8b64e9cf15b9a84f2ffb645c6aae84a21480a813443af9a8e5ea28ef8bd"
+          "sha256": "676f1f859cd56698a7ef3f2ef5f26304e5142b03ca92aebf97b2b167e486fea5"
         },
         {
           "bytes": 6266,
@@ -34796,7 +34796,7 @@
         {
           "bytes": 189992,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c591abec0d51e23d9210_kernel.py",
-          "sha256": "76c8b185707402aac35d372951ad400e90504eafae3d43905abf3e88d3da0f6d"
+          "sha256": "1fa31ac279edf3bcc0364eb52daf0929e2b440c3027cbe192d2d3ed2f052afd4"
         },
         {
           "bytes": 8854,
@@ -35120,7 +35120,7 @@
         {
           "bytes": 37920,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c63031977a65ac769711_kernel.py",
-          "sha256": "f447eb1ede3a176812e7dba35eac3f2f65450612cfd910119271c60ce89aebbb"
+          "sha256": "b5b07468373cfb08c9fe62ab1a1885b746b8c07b223f42e8d80819c4b1a15f16"
         },
         {
           "bytes": 6266,
@@ -35455,7 +35455,7 @@
         {
           "bytes": 56466,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c6d09364a66d1c1190ad_kernel.py",
-          "sha256": "dcb3a4bcb51a9aa32e129357d772c05d71c89ebf90bcbae4322ff619c85f243c"
+          "sha256": "2154e24fd7f7fe3a7a32daead7a49ea25a9ea68fd5d3afebf652cce814a8d16d"
         },
         {
           "bytes": 6266,
@@ -35790,7 +35790,7 @@
         {
           "bytes": 42450,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_c954193ac8e9caf92181_kernel.py",
-          "sha256": "b71e0b3b7a4c12fd355944f7f91ba27a75199d1e1bde12a418ad200373dca8a3"
+          "sha256": "c61a9ebe854899966ee63998f498d57d5f56447b8af2a3d0378e07c54d224e14"
         },
         {
           "bytes": 6266,
@@ -36125,7 +36125,7 @@
         {
           "bytes": 44738,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cc2104779e227b135ea3_kernel.py",
-          "sha256": "854954bf54003c75e8fb254ad4ee776c19a3ee70a2d465df38f8b61c12d28919"
+          "sha256": "e35c0dd629c3a2695327fa29697a37ee45e063db67326fce3630217022c55c77"
         },
         {
           "bytes": 6266,
@@ -36436,7 +36436,7 @@
         {
           "bytes": 135400,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cd07eab0b1a2997ea73c_kernel.py",
-          "sha256": "af6ce6e7b29d55a2323da087e756ecdb034c2dad3b4ba31c075bc3fac53b3bf0"
+          "sha256": "1e6cf8eb9d43086e5e70ea718fe8ffb922db3c7e0c82a9498d1e1d5cb2c9997e"
         },
         {
           "bytes": 8237,
@@ -36723,7 +36723,7 @@
         {
           "bytes": 208266,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cdad4980b1d2baab7a70_kernel.py",
-          "sha256": "57c11311b4f7b232d95f567b385bac35569a8be3fc7fd694f254bba9e8abdded"
+          "sha256": "0b8292af8603bca78f137499ab0c7472586c0dfb2a8f3167c4c45310db1fa1ab"
         },
         {
           "bytes": 8854,
@@ -37031,7 +37031,7 @@
         {
           "bytes": 107420,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_cfbc94891bd6ce2c40c8_kernel.py",
-          "sha256": "abfa28b830286038052600ca34fd95ddf19c8c62e3572da04783aebab8e39241"
+          "sha256": "cf2b442f3575982a670f4bbb269d323bf93320f83059c2f84c4eb1f5c644b2e4"
         },
         {
           "bytes": 8237,
@@ -37318,7 +37318,7 @@
         {
           "bytes": 209027,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d440250f695cbc9f1c43_kernel.py",
-          "sha256": "1dda13f1b4b65e6a853378504b7721fc8abf7357b5d422a23bddd02711a97c12"
+          "sha256": "4385e34c9138b1c45a44cfa5bbd2bd13489736c9bf9f092d8ac5758bffbbff9b"
         },
         {
           "bytes": 8854,
@@ -37650,7 +37650,7 @@
         {
           "bytes": 39321,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d4eee9dcefe1606b0a09_kernel.py",
-          "sha256": "ab5982b8fda3c87f666a23bb754dc260504e99674f3bf3b2bf94063c0ab45701"
+          "sha256": "79f994143945b7bf9aaa674bdb28dcf5a60caecf8e5e19ff5a267d8f95287763"
         },
         {
           "bytes": 6266,
@@ -38086,7 +38086,7 @@
         {
           "bytes": 111814,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_d7e5beb9121c9d91a86c_kernel.py",
-          "sha256": "7d63f9416cd95e72c512b00299217a0ea40722aeb950092c1dd806eb4eca9e9c"
+          "sha256": "0ed7a1e5e4ac4577e46d5bf3077c304bdca0738a2a0c84025379896fed81cf39"
         },
         {
           "bytes": 9137,
@@ -38427,7 +38427,7 @@
         {
           "bytes": 60174,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_da3b1d07a34de335619a_kernel.py",
-          "sha256": "55657be3ee4cb440c82b53f284f4cda6b49ad670ba0a563aab861972857338e8"
+          "sha256": "f358af87718e84f568dc412258f0a770397c4d774d9681a3292f0d07fbfde210"
         },
         {
           "bytes": 6266,
@@ -38738,7 +38738,7 @@
         {
           "bytes": 248673,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_dc60eec96990ae40a51b_kernel.py",
-          "sha256": "0753bad8786daba262ff374f35c9918088e652300882b0a6c0551e26f217bdc2"
+          "sha256": "386d176b77257bc45c55dd1257db3d9ced769232dc8ccd13c5898531dc22c26f"
         },
         {
           "bytes": 8237,
@@ -39018,7 +39018,7 @@
         {
           "bytes": 132676,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_dd0b4fbada3615175a95_kernel.py",
-          "sha256": "a9233a6173549bd571312073958deef0067228b962c978204279f500d6e93872"
+          "sha256": "6a5dd70b594cddc5f28c85b8d6b3d81e4db3e392cb4605ae8af99cfaf3b7a1af"
         },
         {
           "bytes": 9137,
@@ -39329,7 +39329,7 @@
         {
           "bytes": 208152,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ddf905709278cfc39a9b_kernel.py",
-          "sha256": "895d70c4a3a6f6e4b355aa1582367236e87b4cf6fcfaa68bdb2aca290ac62a23"
+          "sha256": "67b06cbbd2fc743e47ba7d8e0ce4ba78eaf07e368fb987cdce8fd0602abc0925"
         },
         {
           "bytes": 8854,
@@ -39637,7 +39637,7 @@
         {
           "bytes": 111684,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_de3bc9b31b36fa668a4a_kernel.py",
-          "sha256": "a97b746b82afa7eca43035fde7fa11e1d88c83f22f94e6093628feea34ceb154"
+          "sha256": "d888538c0a76e0137a3f39130f3ba213fc0b4a2f772ea1abbea8a9e734795b1b"
         },
         {
           "bytes": 8237,
@@ -39941,7 +39941,7 @@
         {
           "bytes": 209834,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_e060d63c7a7428b9c97c_kernel.py",
-          "sha256": "e8c26a633d3d697239dc6082fb214dc5580008f04e0ef2a5112e2a74ec7cf183"
+          "sha256": "9c4b5cf8ff6cf6b6f0155fb28dfd441ad66baca4cbf64308d95f9ff3e15910b1"
         },
         {
           "bytes": 8237,
@@ -40214,7 +40214,7 @@
         {
           "bytes": 115166,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_e0ed95f2da24a7c364d3_kernel.py",
-          "sha256": "b742dedeeb224b69e5f7b02b8bca1184eb8dd2d5c9532e89f1f53a2dee9dbe2e"
+          "sha256": "1ec365bc3d196a5a50db75534b97b8039b7f3ae703cd2bb9c9136c6b1ba389bf"
         },
         {
           "bytes": 9137,
@@ -40488,7 +40488,7 @@
         {
           "bytes": 126451,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_6a021d55b7aaa069c148_kernel.py",
-          "sha256": "ee6b42d379be618a0323eb9beec0e237bf124be48eaf7974ea9b2ccc221fa231"
+          "sha256": "ed8e977e2c2187121d60d05af38c7786ebd8b7b8a2625b93b9ed3469b93c708c"
         },
         {
           "bytes": 9138,
@@ -40822,7 +40822,7 @@
         {
           "bytes": 61310,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_e351d891a41b1f3c5b31_kernel.py",
-          "sha256": "7c19f95efa03118e1cae53b55dc01cf26536c316d9479238000f79e50b141304"
+          "sha256": "975cdaee4af1e15f83f472ee7d9db7ec1118086e66ab1d386ea646bc140274be"
         },
         {
           "bytes": 6266,
@@ -41125,7 +41125,7 @@
         {
           "bytes": 201273,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ea96c4c8eb07264a9fd4_kernel.py",
-          "sha256": "892cf3953c826fb208032c6fa33129b7c6ec196d9b197d665ea63c4039bf87c9"
+          "sha256": "7f5f9fcea0a90cffe2c5b7cfed5b7d6594c32d59c1268c4128ea82f193b787d8"
         },
         {
           "bytes": 8854,
@@ -41453,7 +41453,7 @@
         {
           "bytes": 45306,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ef2457972e460734b024_kernel.py",
-          "sha256": "1a561c9dcccc101b0c470c1f1c7564e6b503feec2272b0a8d9be76a5e80f3f4c"
+          "sha256": "508fdfc7200af64cb0086b2a646aca5098c721e430c12d6df657700c8f5d9e1e"
         },
         {
           "bytes": 6266,
@@ -41788,7 +41788,7 @@
         {
           "bytes": 45874,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_efe038ffa612eb31bbe9_kernel.py",
-          "sha256": "d16e2b1954029362bb67a31f7ea59dd4001e6a838fd05053567d15c8df917ae5"
+          "sha256": "fe41574cca7049876c6a1bacf8385226f47436e0a1b120e69765e387fd3c65ab"
         },
         {
           "bytes": 6266,
@@ -42055,7 +42055,7 @@
         {
           "bytes": 111814,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_f147c22769f47c2f9ec4_kernel.py",
-          "sha256": "5ab934601924253dc9cf43e974ec59b92992264a0f74e6ca07cc77b139df474b"
+          "sha256": "7326ac65a128af2aaf5678605354358bee1ba10c5bfe35ca24d3360978f2ddc7"
         },
         {
           "bytes": 9137,
@@ -42571,7 +42571,7 @@
         {
           "bytes": 45874,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_f859d3c2a0ab081471d7_kernel.py",
-          "sha256": "629396636fd06a6bfc21a4784a928ea013132889d8c8ae737b71febf4ef21b94"
+          "sha256": "fabe6fb5c993826b1859d185856083b3151ea3ca4f16113ed1077de699d0f286"
         },
         {
           "bytes": 6266,
@@ -42874,7 +42874,7 @@
         {
           "bytes": 189980,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_f8ffa5365621d970babf_kernel.py",
-          "sha256": "58b15aff38845e5445532cd6e00f4cb8c9b72140923ba4f8cb80731c98187ff2"
+          "sha256": "957f9326865e84f7b27c56d2b15c4b58e5b46fe50fc4e7e17884a26c03deb308"
         },
         {
           "bytes": 8854,
@@ -43166,7 +43166,7 @@
         {
           "bytes": 201159,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_fbf2bf37da9a9c3613da_kernel.py",
-          "sha256": "1b579d8fcefcf39127ffe1dceabd461f5317cbba641db50b0f5f4b952e1c2266"
+          "sha256": "bc81bc069843e1d5d493f51f72898049b3ab3ee91d51b5fd6578cc9cb3a40ade"
         },
         {
           "bytes": 8854,
@@ -43470,7 +43470,7 @@
         {
           "bytes": 120131,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_fe2484ee16bded7e091e_kernel.py",
-          "sha256": "8db0cc2ec583ade0c9299a8cf1dffc5d1949d1486dd8496171678f5891e633b4"
+          "sha256": "510de879344aec50b8eb069d5f579474289f594d44aa41951d649ebb7aed25d8"
         },
         {
           "bytes": 8237,
@@ -43789,7 +43789,7 @@
         {
           "bytes": 45022,
           "path": "csrc/fused_moe/cake_mxfp4_situ_moe/cute/sm_103a/cake_mxfp4_situ_moe_ffe79cdc3573a82e5cc0_kernel.py",
-          "sha256": "ecaf2983bfdfb265b738245325403d5597f42f7af9fef0c43d79a827c2d3d29f"
+          "sha256": "7cf9405ef86682656edb4177b112287433676af5416fba908a83501d5349a392"
         },
         {
           "bytes": 6266,
