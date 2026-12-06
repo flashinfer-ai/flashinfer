@@ -2279,12 +2279,12 @@ PREFILL_FC_SM110 = cake_program.CakeProgram(
 )
 
 PREFILL_E0_QKV_Z_SM120 = cake_program.CakeProgram(
-    name="cake_ddtree_round_f98b735b10d4cc6458dc",
+    name="cake_ddtree_round_617d546fc029b0a60dd0",
     operator_dir="cake_ddtree_round",
-    kernel="kernel_cake_ddtree_round_f98b735b10d4cc6458dc",
+    kernel="kernel_cake_ddtree_round_617d546fc029b0a60dd0",
     sources=(
-        "cake_ddtree_round_f98b735b10d4cc6458dc_kernel.cu",
-        "cake_ddtree_round_f98b735b10d4cc6458dc_binding.cu",
+        "cake_ddtree_round_617d546fc029b0a60dd0_kernel.cu",
+        "cake_ddtree_round_617d546fc029b0a60dd0_binding.cu",
     ),
     targets=("sm_120a",),
     compile_options=(("sm_120a", ()),),
@@ -2353,12 +2353,12 @@ PREFILL_E0_QKV_Z_SM121 = cake_program.CakeProgram(
 )
 
 PREFILL_E0_QKV_SM120 = cake_program.CakeProgram(
-    name="cake_ddtree_round_dd2a90952e2241b0674e",
+    name="cake_ddtree_round_27b0fafae32976d052a5",
     operator_dir="cake_ddtree_round",
-    kernel="kernel_cake_ddtree_round_dd2a90952e2241b0674e",
+    kernel="kernel_cake_ddtree_round_27b0fafae32976d052a5",
     sources=(
-        "cake_ddtree_round_dd2a90952e2241b0674e_kernel.cu",
-        "cake_ddtree_round_dd2a90952e2241b0674e_binding.cu",
+        "cake_ddtree_round_27b0fafae32976d052a5_kernel.cu",
+        "cake_ddtree_round_27b0fafae32976d052a5_binding.cu",
     ),
     targets=("sm_120a",),
     compile_options=(("sm_120a", ()),),
@@ -2671,12 +2671,12 @@ PREFILL_E0_DRAFT_KV_SM121 = cake_program.CakeProgram(
 )
 
 PREFILL_E2_SM120 = cake_program.CakeProgram(
-    name="cake_ddtree_round_aaeec6854ae9b328edec",
+    name="cake_ddtree_round_2fa2f0839a972295e15a",
     operator_dir="cake_ddtree_round",
-    kernel="kernel_cake_ddtree_round_aaeec6854ae9b328edec",
+    kernel="kernel_cake_ddtree_round_2fa2f0839a972295e15a",
     sources=(
-        "cake_ddtree_round_aaeec6854ae9b328edec_kernel.cu",
-        "cake_ddtree_round_aaeec6854ae9b328edec_binding.cu",
+        "cake_ddtree_round_2fa2f0839a972295e15a_kernel.cu",
+        "cake_ddtree_round_2fa2f0839a972295e15a_binding.cu",
     ),
     targets=("sm_120a",),
     compile_options=(("sm_120a", ()),),

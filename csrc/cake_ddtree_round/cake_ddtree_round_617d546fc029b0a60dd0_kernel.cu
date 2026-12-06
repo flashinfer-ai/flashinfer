@@ -131,7 +131,7 @@ __device__ __forceinline__ void tma_2d_gmem2smem(
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMap X, const __grid_constant__ CUtensorMap SX, const __grid_constant__ CUtensorMap W0, const __grid_constant__ CUtensorMap SW0, const __grid_constant__ CUtensorMap W1, const __grid_constant__ CUtensorMap SW1, const __grid_constant__ CUtensorMap W2, const __grid_constant__ CUtensorMap SW2, unsigned int* __restrict__ y0, unsigned int* __restrict__ y1, unsigned int* __restrict__ y2, float* __restrict__ layer_gx, float* __restrict__ layer_gw, int M, int slot, int layer)
+kernel_cake_ddtree_round_617d546fc029b0a60dd0(const __grid_constant__ CUtensorMap X, const __grid_constant__ CUtensorMap SX, const __grid_constant__ CUtensorMap W0, const __grid_constant__ CUtensorMap SW0, const __grid_constant__ CUtensorMap W1, const __grid_constant__ CUtensorMap SW1, unsigned int* __restrict__ y0, unsigned int* __restrict__ y1, float* __restrict__ layer_gx, float* __restrict__ layer_gw, int M, int slot, int layer)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -180,7 +180,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
 
     __syncthreads();
     int num_m_tiles = (M + 255) / 256;
-    int total = num_m_tiles * 112;
+    int total = num_m_tiles * 128;
 
     // ---- Warpgroup: 0 ----
     if (warp >= 0 && warp <= 3) {
@@ -192,10 +192,10 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                 unsigned int _phase_empty = 1;
                 #pragma unroll 1
                 for (int tile = bid; tile < total; tile += num_bids) {
-                    int gm = 16;
+                    int gm = 32;
                     int by_n = 0;
-                    int band_dim = ((by_n != 0) ? 112 : num_m_tiles);
-                    int other = ((by_n != 0) ? num_m_tiles : 112);
+                    int band_dim = ((by_n != 0) ? 128 : num_m_tiles);
+                    int other = ((by_n != 0) ? num_m_tiles : 128);
                     int band = tile / (gm * other);
                     int rest = tile - band * (gm * other);
                     int band_len = ((band_dim - band * gm < gm) ? band_dim - band * gm : gm);
@@ -210,67 +210,54 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                             mbarrier_arrive_expect_tx(full_addr + (load_stage) * 8, 36864);
                             tma_2d_gmem2smem(A_addr + load_stage * 16384, (&X), kp * 4 * 64, tile_m * 256, full_addr + (load_stage) * 8);
                             tma_2d_gmem2smem(SFA_addr + (unsigned int)((kp & 1) * 8192), (&SX), kp * 32, tile_m * 256, full_addr + (load_stage) * 8);
-                            if (tile_n < 96) {
+                            if (tile_n < 80) {
                                 tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W0), kp * 4 * 64, tile_n * 128, slot, full_addr + (load_stage) * 8);
                                 tma_3d_gmem2smem(SFB_addr + (unsigned int)((kp & 1) * 4096), (&SW0), kp * 32, tile_n * 128, slot, full_addr + (load_stage) * 8);
                             }
-                            if (tile_n >= 96) {
-                                if (tile_n < 104) {
-                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), kp * 4 * 64, (tile_n - 96) * 128, slot, full_addr + (load_stage) * 8);
-                                    tma_3d_gmem2smem(SFB_addr + (unsigned int)((kp & 1) * 4096), (&SW1), kp * 32, (tile_n - 96) * 128, slot, full_addr + (load_stage) * 8);
+                            if (tile_n >= 80) {
+                                if (tile_n < 128) {
+                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), kp * 4 * 64, (tile_n - 80) * 128, slot, full_addr + (load_stage) * 8);
+                                    tma_3d_gmem2smem(SFB_addr + (unsigned int)((kp & 1) * 4096), (&SW1), kp * 32, (tile_n - 80) * 128, slot, full_addr + (load_stage) * 8);
                                 }
-                            }
-                            if (tile_n >= 104) {
-                                tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W2), kp * 4 * 64, (tile_n - 104) * 128, slot, full_addr + (load_stage) * 8);
-                                tma_3d_gmem2smem(SFB_addr + (unsigned int)((kp & 1) * 4096), (&SW2), kp * 32, (tile_n - 104) * 128, slot, full_addr + (load_stage) * 8);
                             }
                             load_stage += 1;
                             if (load_stage == 3) { load_stage = 0; _phase_empty ^= 1; }
                             mbarrier_wait_hint(empty_addr + (load_stage) * 8, _phase_empty, 10000000);
                             mbarrier_arrive_expect_tx(full_addr + (load_stage) * 8, 24576);
                             tma_2d_gmem2smem(A_addr + load_stage * 16384, (&X), (kp * 4 + 1) * 64, tile_m * 256, full_addr + (load_stage) * 8);
-                            if (tile_n < 96) {
+                            if (tile_n < 80) {
                                 tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W0), (kp * 4 + 1) * 64, tile_n * 128, slot, full_addr + (load_stage) * 8);
                             }
-                            if (tile_n >= 96) {
-                                if (tile_n < 104) {
-                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), (kp * 4 + 1) * 64, (tile_n - 96) * 128, slot, full_addr + (load_stage) * 8);
+                            if (tile_n >= 80) {
+                                if (tile_n < 128) {
+                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), (kp * 4 + 1) * 64, (tile_n - 80) * 128, slot, full_addr + (load_stage) * 8);
                                 }
-                            }
-                            if (tile_n >= 104) {
-                                tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W2), (kp * 4 + 1) * 64, (tile_n - 104) * 128, slot, full_addr + (load_stage) * 8);
                             }
                             load_stage += 1;
                             if (load_stage == 3) { load_stage = 0; _phase_empty ^= 1; }
                             mbarrier_wait_hint(empty_addr + (load_stage) * 8, _phase_empty, 10000000);
                             mbarrier_arrive_expect_tx(full_addr + (load_stage) * 8, 24576);
                             tma_2d_gmem2smem(A_addr + load_stage * 16384, (&X), (kp * 4 + 2) * 64, tile_m * 256, full_addr + (load_stage) * 8);
-                            if (tile_n < 96) {
+                            if (tile_n < 80) {
                                 tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W0), (kp * 4 + 2) * 64, tile_n * 128, slot, full_addr + (load_stage) * 8);
                             }
-                            if (tile_n >= 96) {
-                                if (tile_n < 104) {
-                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), (kp * 4 + 2) * 64, (tile_n - 96) * 128, slot, full_addr + (load_stage) * 8);
+                            if (tile_n >= 80) {
+                                if (tile_n < 128) {
+                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), (kp * 4 + 2) * 64, (tile_n - 80) * 128, slot, full_addr + (load_stage) * 8);
                                 }
-                            }
-                            if (tile_n >= 104) {
-                                tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W2), (kp * 4 + 2) * 64, (tile_n - 104) * 128, slot, full_addr + (load_stage) * 8);
                             }
                             load_stage += 1;
                             if (load_stage == 3) { load_stage = 0; _phase_empty ^= 1; }
                             mbarrier_wait_hint(empty_addr + (load_stage) * 8, _phase_empty, 10000000);
                             mbarrier_arrive_expect_tx(full_addr + (load_stage) * 8, 24576);
                             tma_2d_gmem2smem(A_addr + load_stage * 16384, (&X), (kp * 4 + 3) * 64, tile_m * 256, full_addr + (load_stage) * 8);
-                            if (tile_n < 96) {
+                            if (tile_n < 80) {
                                 tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W0), (kp * 4 + 3) * 64, tile_n * 128, slot, full_addr + (load_stage) * 8);
                             }
-                            if (tile_n >= 96) {
-                                if (tile_n < 104) {
-                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), (kp * 4 + 3) * 64, (tile_n - 96) * 128, slot, full_addr + (load_stage) * 8);
+                            if (tile_n >= 80) {
+                                if (tile_n < 128) {
+                                    tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W1), (kp * 4 + 3) * 64, (tile_n - 80) * 128, slot, full_addr + (load_stage) * 8);
                                 }
-                            }
-                            if (tile_n >= 104) {
-                                tma_3d_gmem2smem(B_addr + load_stage * 8192, (&W2), (kp * 4 + 3) * 64, (tile_n - 104) * 128, slot, full_addr + (load_stage) * 8);
                             }
                             load_stage += 1;
                             if (load_stage == 3) { load_stage = 0; _phase_empty ^= 1; }
@@ -301,10 +288,10 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
             unsigned int _phase_full = 0;
             #pragma unroll 1
             for (int tile_1 = bid; tile_1 < total; tile_1 += num_bids) {
-                int gm_1 = 16;
+                int gm_1 = 32;
                 int by_n_1 = 0;
-                int band_dim_1 = ((by_n_1 != 0) ? 112 : num_m_tiles);
-                int other_1 = ((by_n_1 != 0) ? num_m_tiles : 112);
+                int band_dim_1 = ((by_n_1 != 0) ? 128 : num_m_tiles);
+                int other_1 = ((by_n_1 != 0) ? num_m_tiles : 128);
                 int band_1 = tile_1 / (gm_1 * other_1);
                 int rest_1 = tile_1 - band_1 * (gm_1 * other_1);
                 int band_len_1 = ((band_dim_1 - band_1 * gm_1 < gm_1) ? band_dim_1 - band_1 * gm_1 : gm_1);
@@ -732,17 +719,13 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                 }
                 int entry = 0;
                 int n_tile = tile_n_1;
-                if (tile_n_1 >= 96) {
+                if (tile_n_1 >= 80) {
                     entry = 1;
-                    n_tile = tile_n_1 - 96;
-                }
-                if (tile_n_1 >= 104) {
-                    entry = 2;
-                    n_tile = tile_n_1 - 104;
+                    n_tile = tile_n_1 - 80;
                 }
                 float scale = layer_gx[layer * 8 + entry] * layer_gw[layer * 8 + entry];
                 int limit = ((1) ? M : ((scale < -1.0f) ? M : 0));
-                if (tile_n_1 < 96) {
+                if (tile_n_1 < 80) {
                     int row0 = tile_m_1 * 256 + warp_m * 64 + (lane >> 2);
                     int col0 = n_tile * 128 + warp_n * 64 + (lane & 3) * 8;
                     uint32_t _cvt_rn_f16x2_f32_24;
@@ -796,7 +779,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_3;
                     words[3] = kept_hi_3;
                     if (row0 < limit) {
-                        reinterpret_cast<int4*>(y0 + (row0 * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + (row0 * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_2 = lane & 1;
                     unsigned int sent_4 = ((flag_2 != 0) ? words[4] : words[5]);
@@ -825,7 +808,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_7;
                     words[7] = kept_hi_7;
                     if (row0 < limit) {
-                        reinterpret_cast<int4*>(y0 + (row0 * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + (row0 * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_32;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_32) : "f"(accum[3] * scale), "f"(accum[2] * scale));
@@ -878,7 +861,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_11;
                     words[3] = kept_hi_11;
                     if (row0 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 8) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 8) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_6 = lane & 1;
                     unsigned int sent_12 = ((flag_6 != 0) ? words[4] : words[5]);
@@ -907,7 +890,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_15;
                     words[7] = kept_hi_15;
                     if (row0 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 8) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 8) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_40;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_40) : "f"(accum[33] * scale), "f"(accum[32] * scale));
@@ -960,7 +943,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_19;
                     words[3] = kept_hi_19;
                     if (row0 + 16 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 16) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 16) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_10 = lane & 1;
                     unsigned int sent_20 = ((flag_10 != 0) ? words[4] : words[5]);
@@ -989,7 +972,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_23;
                     words[7] = kept_hi_23;
                     if (row0 + 16 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 16) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 16) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_48;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_48) : "f"(accum[35] * scale), "f"(accum[34] * scale));
@@ -1042,7 +1025,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_27;
                     words[3] = kept_hi_27;
                     if (row0 + 16 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 16 + 8) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 16 + 8) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_14 = lane & 1;
                     unsigned int sent_28 = ((flag_14 != 0) ? words[4] : words[5]);
@@ -1071,7 +1054,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_31;
                     words[7] = kept_hi_31;
                     if (row0 + 16 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 16 + 8) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 16 + 8) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_56;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_56) : "f"(accum[65] * scale), "f"(accum[64] * scale));
@@ -1124,7 +1107,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_35;
                     words[3] = kept_hi_35;
                     if (row0 + 32 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 32) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 32) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_18 = lane & 1;
                     unsigned int sent_36 = ((flag_18 != 0) ? words[4] : words[5]);
@@ -1153,7 +1136,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_39;
                     words[7] = kept_hi_39;
                     if (row0 + 32 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 32) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 32) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_64;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_64) : "f"(accum[67] * scale), "f"(accum[66] * scale));
@@ -1206,7 +1189,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_43;
                     words[3] = kept_hi_43;
                     if (row0 + 32 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 32 + 8) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 32 + 8) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_22 = lane & 1;
                     unsigned int sent_44 = ((flag_22 != 0) ? words[4] : words[5]);
@@ -1235,7 +1218,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_47;
                     words[7] = kept_hi_47;
                     if (row0 + 32 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 32 + 8) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 32 + 8) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_72;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_72) : "f"(accum[97] * scale), "f"(accum[96] * scale));
@@ -1288,7 +1271,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_51;
                     words[3] = kept_hi_51;
                     if (row0 + 48 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 48) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 48) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_26 = lane & 1;
                     unsigned int sent_52 = ((flag_26 != 0) ? words[4] : words[5]);
@@ -1317,7 +1300,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_55;
                     words[7] = kept_hi_55;
                     if (row0 + 48 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 48) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 48) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_80;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_80) : "f"(accum[99] * scale), "f"(accum[98] * scale));
@@ -1370,7 +1353,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_59;
                     words[3] = kept_hi_59;
                     if (row0 + 48 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 48 + 8) * 12288 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 48 + 8) * 10240 + col0) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_30 = lane & 1;
                     unsigned int sent_60 = ((flag_30 != 0) ? words[4] : words[5]);
@@ -1399,9 +1382,9 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_63;
                     words[7] = kept_hi_63;
                     if (row0 + 48 + 8 < limit) {
-                        reinterpret_cast<int4*>(y0 + ((row0 + 48 + 8) * 12288 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y0 + ((row0 + 48 + 8) * 10240 + col0 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
-                } else if (tile_n_1 < 104) {
+                } else {
                     int row0_1 = tile_m_1 * 256 + warp_m * 64 + (lane >> 2);
                     int col0_1 = n_tile * 128 + warp_n * 64 + (lane & 3) * 8;
                     uint32_t _cvt_rn_f16x2_f32_88;
@@ -1455,7 +1438,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_67;
                     words[3] = kept_hi_67;
                     if (row0_1 < limit) {
-                        reinterpret_cast<int4*>(y1 + (row0_1 * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + (row0_1 * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_34 = lane & 1;
                     unsigned int sent_68 = ((flag_34 != 0) ? words[4] : words[5]);
@@ -1484,7 +1467,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_71;
                     words[7] = kept_hi_71;
                     if (row0_1 < limit) {
-                        reinterpret_cast<int4*>(y1 + (row0_1 * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + (row0_1 * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_96;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_96) : "f"(accum[3] * scale), "f"(accum[2] * scale));
@@ -1537,7 +1520,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_75;
                     words[3] = kept_hi_75;
                     if (row0_1 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 8) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 8) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_38 = lane & 1;
                     unsigned int sent_76 = ((flag_38 != 0) ? words[4] : words[5]);
@@ -1566,7 +1549,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_79;
                     words[7] = kept_hi_79;
                     if (row0_1 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 8) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 8) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_104;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_104) : "f"(accum[33] * scale), "f"(accum[32] * scale));
@@ -1619,7 +1602,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_83;
                     words[3] = kept_hi_83;
                     if (row0_1 + 16 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_42 = lane & 1;
                     unsigned int sent_84 = ((flag_42 != 0) ? words[4] : words[5]);
@@ -1648,7 +1631,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_87;
                     words[7] = kept_hi_87;
                     if (row0_1 + 16 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_112;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_112) : "f"(accum[35] * scale), "f"(accum[34] * scale));
@@ -1701,7 +1684,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_91;
                     words[3] = kept_hi_91;
                     if (row0_1 + 16 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16 + 8) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16 + 8) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_46 = lane & 1;
                     unsigned int sent_92 = ((flag_46 != 0) ? words[4] : words[5]);
@@ -1730,7 +1713,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_95;
                     words[7] = kept_hi_95;
                     if (row0_1 + 16 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16 + 8) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 16 + 8) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_120;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_120) : "f"(accum[65] * scale), "f"(accum[64] * scale));
@@ -1783,7 +1766,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_99;
                     words[3] = kept_hi_99;
                     if (row0_1 + 32 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_50 = lane & 1;
                     unsigned int sent_100 = ((flag_50 != 0) ? words[4] : words[5]);
@@ -1812,7 +1795,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_103;
                     words[7] = kept_hi_103;
                     if (row0_1 + 32 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_128;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_128) : "f"(accum[67] * scale), "f"(accum[66] * scale));
@@ -1865,7 +1848,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_107;
                     words[3] = kept_hi_107;
                     if (row0_1 + 32 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32 + 8) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32 + 8) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_54 = lane & 1;
                     unsigned int sent_108 = ((flag_54 != 0) ? words[4] : words[5]);
@@ -1894,7 +1877,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_111;
                     words[7] = kept_hi_111;
                     if (row0_1 + 32 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32 + 8) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 32 + 8) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_136;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_136) : "f"(accum[97] * scale), "f"(accum[96] * scale));
@@ -1947,7 +1930,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_115;
                     words[3] = kept_hi_115;
                     if (row0_1 + 48 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_58 = lane & 1;
                     unsigned int sent_116 = ((flag_58 != 0) ? words[4] : words[5]);
@@ -1976,7 +1959,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_119;
                     words[7] = kept_hi_119;
                     if (row0_1 + 48 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                     uint32_t _cvt_rn_f16x2_f32_144;
                     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_144) : "f"(accum[99] * scale), "f"(accum[98] * scale));
@@ -2029,7 +2012,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[1] = kept_lo_123;
                     words[3] = kept_hi_123;
                     if (row0_1 + 48 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48 + 8) * 1024 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48 + 8) * 6144 + col0_1) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
                     }
                     unsigned int flag_62 = lane & 1;
                     unsigned int sent_124 = ((flag_62 != 0) ? words[4] : words[5]);
@@ -2058,666 +2041,7 @@ kernel_cake_ddtree_round_dd2a90952e2241b0674e(const __grid_constant__ CUtensorMa
                     words[5] = kept_lo_127;
                     words[7] = kept_hi_127;
                     if (row0_1 + 48 + 8 < limit) {
-                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48 + 8) * 1024 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                } else {
-                    int row0_2 = tile_m_1 * 256 + warp_m * 64 + (lane >> 2);
-                    int col0_2 = n_tile * 128 + warp_n * 64 + (lane & 3) * 8;
-                    uint32_t _cvt_rn_f16x2_f32_152;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_152) : "f"(accum[1] * scale), "f"(accum[0] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_152;
-                    uint32_t _cvt_rn_f16x2_f32_153;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_153) : "f"(accum[5] * scale), "f"(accum[4] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_153;
-                    uint32_t _cvt_rn_f16x2_f32_154;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_154) : "f"(accum[9] * scale), "f"(accum[8] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_154;
-                    uint32_t _cvt_rn_f16x2_f32_155;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_155) : "f"(accum[13] * scale), "f"(accum[12] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_155;
-                    uint32_t _cvt_rn_f16x2_f32_156;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_156) : "f"(accum[17] * scale), "f"(accum[16] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_156;
-                    uint32_t _cvt_rn_f16x2_f32_157;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_157) : "f"(accum[21] * scale), "f"(accum[20] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_157;
-                    uint32_t _cvt_rn_f16x2_f32_158;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_158) : "f"(accum[25] * scale), "f"(accum[24] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_158;
-                    uint32_t _cvt_rn_f16x2_f32_159;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_159) : "f"(accum[29] * scale), "f"(accum[28] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_159;
-                    unsigned int flag_64 = lane & 1;
-                    unsigned int sent_128 = ((flag_64 != 0) ? words[0] : words[1]);
-                    unsigned int got_128 = __shfl_xor_sync(0xFFFFFFFF, sent_128, 1);
-                    unsigned int kept_lo_128 = ((flag_64 != 0) ? got_128 : words[0]);
-                    unsigned int kept_hi_128 = ((flag_64 != 0) ? words[1] : got_128);
-                    words[0] = kept_lo_128;
-                    words[1] = kept_hi_128;
-                    unsigned int sent_129 = ((flag_64 != 0) ? words[2] : words[3]);
-                    unsigned int got_129 = __shfl_xor_sync(0xFFFFFFFF, sent_129, 1);
-                    unsigned int kept_lo_129 = ((flag_64 != 0) ? got_129 : words[2]);
-                    unsigned int kept_hi_129 = ((flag_64 != 0) ? words[3] : got_129);
-                    words[2] = kept_lo_129;
-                    words[3] = kept_hi_129;
-                    unsigned int flag_65 = lane >> 1 & 1;
-                    unsigned int sent_130 = ((flag_65 != 0) ? words[0] : words[2]);
-                    unsigned int got_130 = __shfl_xor_sync(0xFFFFFFFF, sent_130, 2);
-                    unsigned int kept_lo_130 = ((flag_65 != 0) ? got_130 : words[0]);
-                    unsigned int kept_hi_130 = ((flag_65 != 0) ? words[2] : got_130);
-                    words[0] = kept_lo_130;
-                    words[2] = kept_hi_130;
-                    unsigned int sent_131 = ((flag_65 != 0) ? words[1] : words[3]);
-                    unsigned int got_131 = __shfl_xor_sync(0xFFFFFFFF, sent_131, 2);
-                    unsigned int kept_lo_131 = ((flag_65 != 0) ? got_131 : words[1]);
-                    unsigned int kept_hi_131 = ((flag_65 != 0) ? words[3] : got_131);
-                    words[1] = kept_lo_131;
-                    words[3] = kept_hi_131;
-                    if (row0_2 < limit) {
-                        reinterpret_cast<int4*>(y2 + (row0_2 * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_66 = lane & 1;
-                    unsigned int sent_132 = ((flag_66 != 0) ? words[4] : words[5]);
-                    unsigned int got_132 = __shfl_xor_sync(0xFFFFFFFF, sent_132, 1);
-                    unsigned int kept_lo_132 = ((flag_66 != 0) ? got_132 : words[4]);
-                    unsigned int kept_hi_132 = ((flag_66 != 0) ? words[5] : got_132);
-                    words[4] = kept_lo_132;
-                    words[5] = kept_hi_132;
-                    unsigned int sent_133 = ((flag_66 != 0) ? words[6] : words[7]);
-                    unsigned int got_133 = __shfl_xor_sync(0xFFFFFFFF, sent_133, 1);
-                    unsigned int kept_lo_133 = ((flag_66 != 0) ? got_133 : words[6]);
-                    unsigned int kept_hi_133 = ((flag_66 != 0) ? words[7] : got_133);
-                    words[6] = kept_lo_133;
-                    words[7] = kept_hi_133;
-                    unsigned int flag_67 = lane >> 1 & 1;
-                    unsigned int sent_134 = ((flag_67 != 0) ? words[4] : words[6]);
-                    unsigned int got_134 = __shfl_xor_sync(0xFFFFFFFF, sent_134, 2);
-                    unsigned int kept_lo_134 = ((flag_67 != 0) ? got_134 : words[4]);
-                    unsigned int kept_hi_134 = ((flag_67 != 0) ? words[6] : got_134);
-                    words[4] = kept_lo_134;
-                    words[6] = kept_hi_134;
-                    unsigned int sent_135 = ((flag_67 != 0) ? words[5] : words[7]);
-                    unsigned int got_135 = __shfl_xor_sync(0xFFFFFFFF, sent_135, 2);
-                    unsigned int kept_lo_135 = ((flag_67 != 0) ? got_135 : words[5]);
-                    unsigned int kept_hi_135 = ((flag_67 != 0) ? words[7] : got_135);
-                    words[5] = kept_lo_135;
-                    words[7] = kept_hi_135;
-                    if (row0_2 < limit) {
-                        reinterpret_cast<int4*>(y2 + (row0_2 * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_160;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_160) : "f"(accum[3] * scale), "f"(accum[2] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_160;
-                    uint32_t _cvt_rn_f16x2_f32_161;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_161) : "f"(accum[7] * scale), "f"(accum[6] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_161;
-                    uint32_t _cvt_rn_f16x2_f32_162;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_162) : "f"(accum[11] * scale), "f"(accum[10] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_162;
-                    uint32_t _cvt_rn_f16x2_f32_163;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_163) : "f"(accum[15] * scale), "f"(accum[14] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_163;
-                    uint32_t _cvt_rn_f16x2_f32_164;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_164) : "f"(accum[19] * scale), "f"(accum[18] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_164;
-                    uint32_t _cvt_rn_f16x2_f32_165;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_165) : "f"(accum[23] * scale), "f"(accum[22] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_165;
-                    uint32_t _cvt_rn_f16x2_f32_166;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_166) : "f"(accum[27] * scale), "f"(accum[26] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_166;
-                    uint32_t _cvt_rn_f16x2_f32_167;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_167) : "f"(accum[31] * scale), "f"(accum[30] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_167;
-                    unsigned int flag_68 = lane & 1;
-                    unsigned int sent_136 = ((flag_68 != 0) ? words[0] : words[1]);
-                    unsigned int got_136 = __shfl_xor_sync(0xFFFFFFFF, sent_136, 1);
-                    unsigned int kept_lo_136 = ((flag_68 != 0) ? got_136 : words[0]);
-                    unsigned int kept_hi_136 = ((flag_68 != 0) ? words[1] : got_136);
-                    words[0] = kept_lo_136;
-                    words[1] = kept_hi_136;
-                    unsigned int sent_137 = ((flag_68 != 0) ? words[2] : words[3]);
-                    unsigned int got_137 = __shfl_xor_sync(0xFFFFFFFF, sent_137, 1);
-                    unsigned int kept_lo_137 = ((flag_68 != 0) ? got_137 : words[2]);
-                    unsigned int kept_hi_137 = ((flag_68 != 0) ? words[3] : got_137);
-                    words[2] = kept_lo_137;
-                    words[3] = kept_hi_137;
-                    unsigned int flag_69 = lane >> 1 & 1;
-                    unsigned int sent_138 = ((flag_69 != 0) ? words[0] : words[2]);
-                    unsigned int got_138 = __shfl_xor_sync(0xFFFFFFFF, sent_138, 2);
-                    unsigned int kept_lo_138 = ((flag_69 != 0) ? got_138 : words[0]);
-                    unsigned int kept_hi_138 = ((flag_69 != 0) ? words[2] : got_138);
-                    words[0] = kept_lo_138;
-                    words[2] = kept_hi_138;
-                    unsigned int sent_139 = ((flag_69 != 0) ? words[1] : words[3]);
-                    unsigned int got_139 = __shfl_xor_sync(0xFFFFFFFF, sent_139, 2);
-                    unsigned int kept_lo_139 = ((flag_69 != 0) ? got_139 : words[1]);
-                    unsigned int kept_hi_139 = ((flag_69 != 0) ? words[3] : got_139);
-                    words[1] = kept_lo_139;
-                    words[3] = kept_hi_139;
-                    if (row0_2 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 8) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_70 = lane & 1;
-                    unsigned int sent_140 = ((flag_70 != 0) ? words[4] : words[5]);
-                    unsigned int got_140 = __shfl_xor_sync(0xFFFFFFFF, sent_140, 1);
-                    unsigned int kept_lo_140 = ((flag_70 != 0) ? got_140 : words[4]);
-                    unsigned int kept_hi_140 = ((flag_70 != 0) ? words[5] : got_140);
-                    words[4] = kept_lo_140;
-                    words[5] = kept_hi_140;
-                    unsigned int sent_141 = ((flag_70 != 0) ? words[6] : words[7]);
-                    unsigned int got_141 = __shfl_xor_sync(0xFFFFFFFF, sent_141, 1);
-                    unsigned int kept_lo_141 = ((flag_70 != 0) ? got_141 : words[6]);
-                    unsigned int kept_hi_141 = ((flag_70 != 0) ? words[7] : got_141);
-                    words[6] = kept_lo_141;
-                    words[7] = kept_hi_141;
-                    unsigned int flag_71 = lane >> 1 & 1;
-                    unsigned int sent_142 = ((flag_71 != 0) ? words[4] : words[6]);
-                    unsigned int got_142 = __shfl_xor_sync(0xFFFFFFFF, sent_142, 2);
-                    unsigned int kept_lo_142 = ((flag_71 != 0) ? got_142 : words[4]);
-                    unsigned int kept_hi_142 = ((flag_71 != 0) ? words[6] : got_142);
-                    words[4] = kept_lo_142;
-                    words[6] = kept_hi_142;
-                    unsigned int sent_143 = ((flag_71 != 0) ? words[5] : words[7]);
-                    unsigned int got_143 = __shfl_xor_sync(0xFFFFFFFF, sent_143, 2);
-                    unsigned int kept_lo_143 = ((flag_71 != 0) ? got_143 : words[5]);
-                    unsigned int kept_hi_143 = ((flag_71 != 0) ? words[7] : got_143);
-                    words[5] = kept_lo_143;
-                    words[7] = kept_hi_143;
-                    if (row0_2 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 8) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_168;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_168) : "f"(accum[33] * scale), "f"(accum[32] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_168;
-                    uint32_t _cvt_rn_f16x2_f32_169;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_169) : "f"(accum[37] * scale), "f"(accum[36] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_169;
-                    uint32_t _cvt_rn_f16x2_f32_170;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_170) : "f"(accum[41] * scale), "f"(accum[40] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_170;
-                    uint32_t _cvt_rn_f16x2_f32_171;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_171) : "f"(accum[45] * scale), "f"(accum[44] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_171;
-                    uint32_t _cvt_rn_f16x2_f32_172;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_172) : "f"(accum[49] * scale), "f"(accum[48] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_172;
-                    uint32_t _cvt_rn_f16x2_f32_173;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_173) : "f"(accum[53] * scale), "f"(accum[52] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_173;
-                    uint32_t _cvt_rn_f16x2_f32_174;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_174) : "f"(accum[57] * scale), "f"(accum[56] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_174;
-                    uint32_t _cvt_rn_f16x2_f32_175;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_175) : "f"(accum[61] * scale), "f"(accum[60] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_175;
-                    unsigned int flag_72 = lane & 1;
-                    unsigned int sent_144 = ((flag_72 != 0) ? words[0] : words[1]);
-                    unsigned int got_144 = __shfl_xor_sync(0xFFFFFFFF, sent_144, 1);
-                    unsigned int kept_lo_144 = ((flag_72 != 0) ? got_144 : words[0]);
-                    unsigned int kept_hi_144 = ((flag_72 != 0) ? words[1] : got_144);
-                    words[0] = kept_lo_144;
-                    words[1] = kept_hi_144;
-                    unsigned int sent_145 = ((flag_72 != 0) ? words[2] : words[3]);
-                    unsigned int got_145 = __shfl_xor_sync(0xFFFFFFFF, sent_145, 1);
-                    unsigned int kept_lo_145 = ((flag_72 != 0) ? got_145 : words[2]);
-                    unsigned int kept_hi_145 = ((flag_72 != 0) ? words[3] : got_145);
-                    words[2] = kept_lo_145;
-                    words[3] = kept_hi_145;
-                    unsigned int flag_73 = lane >> 1 & 1;
-                    unsigned int sent_146 = ((flag_73 != 0) ? words[0] : words[2]);
-                    unsigned int got_146 = __shfl_xor_sync(0xFFFFFFFF, sent_146, 2);
-                    unsigned int kept_lo_146 = ((flag_73 != 0) ? got_146 : words[0]);
-                    unsigned int kept_hi_146 = ((flag_73 != 0) ? words[2] : got_146);
-                    words[0] = kept_lo_146;
-                    words[2] = kept_hi_146;
-                    unsigned int sent_147 = ((flag_73 != 0) ? words[1] : words[3]);
-                    unsigned int got_147 = __shfl_xor_sync(0xFFFFFFFF, sent_147, 2);
-                    unsigned int kept_lo_147 = ((flag_73 != 0) ? got_147 : words[1]);
-                    unsigned int kept_hi_147 = ((flag_73 != 0) ? words[3] : got_147);
-                    words[1] = kept_lo_147;
-                    words[3] = kept_hi_147;
-                    if (row0_2 + 16 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 16) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_74 = lane & 1;
-                    unsigned int sent_148 = ((flag_74 != 0) ? words[4] : words[5]);
-                    unsigned int got_148 = __shfl_xor_sync(0xFFFFFFFF, sent_148, 1);
-                    unsigned int kept_lo_148 = ((flag_74 != 0) ? got_148 : words[4]);
-                    unsigned int kept_hi_148 = ((flag_74 != 0) ? words[5] : got_148);
-                    words[4] = kept_lo_148;
-                    words[5] = kept_hi_148;
-                    unsigned int sent_149 = ((flag_74 != 0) ? words[6] : words[7]);
-                    unsigned int got_149 = __shfl_xor_sync(0xFFFFFFFF, sent_149, 1);
-                    unsigned int kept_lo_149 = ((flag_74 != 0) ? got_149 : words[6]);
-                    unsigned int kept_hi_149 = ((flag_74 != 0) ? words[7] : got_149);
-                    words[6] = kept_lo_149;
-                    words[7] = kept_hi_149;
-                    unsigned int flag_75 = lane >> 1 & 1;
-                    unsigned int sent_150 = ((flag_75 != 0) ? words[4] : words[6]);
-                    unsigned int got_150 = __shfl_xor_sync(0xFFFFFFFF, sent_150, 2);
-                    unsigned int kept_lo_150 = ((flag_75 != 0) ? got_150 : words[4]);
-                    unsigned int kept_hi_150 = ((flag_75 != 0) ? words[6] : got_150);
-                    words[4] = kept_lo_150;
-                    words[6] = kept_hi_150;
-                    unsigned int sent_151 = ((flag_75 != 0) ? words[5] : words[7]);
-                    unsigned int got_151 = __shfl_xor_sync(0xFFFFFFFF, sent_151, 2);
-                    unsigned int kept_lo_151 = ((flag_75 != 0) ? got_151 : words[5]);
-                    unsigned int kept_hi_151 = ((flag_75 != 0) ? words[7] : got_151);
-                    words[5] = kept_lo_151;
-                    words[7] = kept_hi_151;
-                    if (row0_2 + 16 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 16) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_176;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_176) : "f"(accum[35] * scale), "f"(accum[34] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_176;
-                    uint32_t _cvt_rn_f16x2_f32_177;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_177) : "f"(accum[39] * scale), "f"(accum[38] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_177;
-                    uint32_t _cvt_rn_f16x2_f32_178;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_178) : "f"(accum[43] * scale), "f"(accum[42] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_178;
-                    uint32_t _cvt_rn_f16x2_f32_179;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_179) : "f"(accum[47] * scale), "f"(accum[46] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_179;
-                    uint32_t _cvt_rn_f16x2_f32_180;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_180) : "f"(accum[51] * scale), "f"(accum[50] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_180;
-                    uint32_t _cvt_rn_f16x2_f32_181;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_181) : "f"(accum[55] * scale), "f"(accum[54] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_181;
-                    uint32_t _cvt_rn_f16x2_f32_182;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_182) : "f"(accum[59] * scale), "f"(accum[58] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_182;
-                    uint32_t _cvt_rn_f16x2_f32_183;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_183) : "f"(accum[63] * scale), "f"(accum[62] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_183;
-                    unsigned int flag_76 = lane & 1;
-                    unsigned int sent_152 = ((flag_76 != 0) ? words[0] : words[1]);
-                    unsigned int got_152 = __shfl_xor_sync(0xFFFFFFFF, sent_152, 1);
-                    unsigned int kept_lo_152 = ((flag_76 != 0) ? got_152 : words[0]);
-                    unsigned int kept_hi_152 = ((flag_76 != 0) ? words[1] : got_152);
-                    words[0] = kept_lo_152;
-                    words[1] = kept_hi_152;
-                    unsigned int sent_153 = ((flag_76 != 0) ? words[2] : words[3]);
-                    unsigned int got_153 = __shfl_xor_sync(0xFFFFFFFF, sent_153, 1);
-                    unsigned int kept_lo_153 = ((flag_76 != 0) ? got_153 : words[2]);
-                    unsigned int kept_hi_153 = ((flag_76 != 0) ? words[3] : got_153);
-                    words[2] = kept_lo_153;
-                    words[3] = kept_hi_153;
-                    unsigned int flag_77 = lane >> 1 & 1;
-                    unsigned int sent_154 = ((flag_77 != 0) ? words[0] : words[2]);
-                    unsigned int got_154 = __shfl_xor_sync(0xFFFFFFFF, sent_154, 2);
-                    unsigned int kept_lo_154 = ((flag_77 != 0) ? got_154 : words[0]);
-                    unsigned int kept_hi_154 = ((flag_77 != 0) ? words[2] : got_154);
-                    words[0] = kept_lo_154;
-                    words[2] = kept_hi_154;
-                    unsigned int sent_155 = ((flag_77 != 0) ? words[1] : words[3]);
-                    unsigned int got_155 = __shfl_xor_sync(0xFFFFFFFF, sent_155, 2);
-                    unsigned int kept_lo_155 = ((flag_77 != 0) ? got_155 : words[1]);
-                    unsigned int kept_hi_155 = ((flag_77 != 0) ? words[3] : got_155);
-                    words[1] = kept_lo_155;
-                    words[3] = kept_hi_155;
-                    if (row0_2 + 16 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 16 + 8) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_78 = lane & 1;
-                    unsigned int sent_156 = ((flag_78 != 0) ? words[4] : words[5]);
-                    unsigned int got_156 = __shfl_xor_sync(0xFFFFFFFF, sent_156, 1);
-                    unsigned int kept_lo_156 = ((flag_78 != 0) ? got_156 : words[4]);
-                    unsigned int kept_hi_156 = ((flag_78 != 0) ? words[5] : got_156);
-                    words[4] = kept_lo_156;
-                    words[5] = kept_hi_156;
-                    unsigned int sent_157 = ((flag_78 != 0) ? words[6] : words[7]);
-                    unsigned int got_157 = __shfl_xor_sync(0xFFFFFFFF, sent_157, 1);
-                    unsigned int kept_lo_157 = ((flag_78 != 0) ? got_157 : words[6]);
-                    unsigned int kept_hi_157 = ((flag_78 != 0) ? words[7] : got_157);
-                    words[6] = kept_lo_157;
-                    words[7] = kept_hi_157;
-                    unsigned int flag_79 = lane >> 1 & 1;
-                    unsigned int sent_158 = ((flag_79 != 0) ? words[4] : words[6]);
-                    unsigned int got_158 = __shfl_xor_sync(0xFFFFFFFF, sent_158, 2);
-                    unsigned int kept_lo_158 = ((flag_79 != 0) ? got_158 : words[4]);
-                    unsigned int kept_hi_158 = ((flag_79 != 0) ? words[6] : got_158);
-                    words[4] = kept_lo_158;
-                    words[6] = kept_hi_158;
-                    unsigned int sent_159 = ((flag_79 != 0) ? words[5] : words[7]);
-                    unsigned int got_159 = __shfl_xor_sync(0xFFFFFFFF, sent_159, 2);
-                    unsigned int kept_lo_159 = ((flag_79 != 0) ? got_159 : words[5]);
-                    unsigned int kept_hi_159 = ((flag_79 != 0) ? words[7] : got_159);
-                    words[5] = kept_lo_159;
-                    words[7] = kept_hi_159;
-                    if (row0_2 + 16 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 16 + 8) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_184;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_184) : "f"(accum[65] * scale), "f"(accum[64] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_184;
-                    uint32_t _cvt_rn_f16x2_f32_185;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_185) : "f"(accum[69] * scale), "f"(accum[68] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_185;
-                    uint32_t _cvt_rn_f16x2_f32_186;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_186) : "f"(accum[73] * scale), "f"(accum[72] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_186;
-                    uint32_t _cvt_rn_f16x2_f32_187;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_187) : "f"(accum[77] * scale), "f"(accum[76] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_187;
-                    uint32_t _cvt_rn_f16x2_f32_188;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_188) : "f"(accum[81] * scale), "f"(accum[80] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_188;
-                    uint32_t _cvt_rn_f16x2_f32_189;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_189) : "f"(accum[85] * scale), "f"(accum[84] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_189;
-                    uint32_t _cvt_rn_f16x2_f32_190;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_190) : "f"(accum[89] * scale), "f"(accum[88] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_190;
-                    uint32_t _cvt_rn_f16x2_f32_191;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_191) : "f"(accum[93] * scale), "f"(accum[92] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_191;
-                    unsigned int flag_80 = lane & 1;
-                    unsigned int sent_160 = ((flag_80 != 0) ? words[0] : words[1]);
-                    unsigned int got_160 = __shfl_xor_sync(0xFFFFFFFF, sent_160, 1);
-                    unsigned int kept_lo_160 = ((flag_80 != 0) ? got_160 : words[0]);
-                    unsigned int kept_hi_160 = ((flag_80 != 0) ? words[1] : got_160);
-                    words[0] = kept_lo_160;
-                    words[1] = kept_hi_160;
-                    unsigned int sent_161 = ((flag_80 != 0) ? words[2] : words[3]);
-                    unsigned int got_161 = __shfl_xor_sync(0xFFFFFFFF, sent_161, 1);
-                    unsigned int kept_lo_161 = ((flag_80 != 0) ? got_161 : words[2]);
-                    unsigned int kept_hi_161 = ((flag_80 != 0) ? words[3] : got_161);
-                    words[2] = kept_lo_161;
-                    words[3] = kept_hi_161;
-                    unsigned int flag_81 = lane >> 1 & 1;
-                    unsigned int sent_162 = ((flag_81 != 0) ? words[0] : words[2]);
-                    unsigned int got_162 = __shfl_xor_sync(0xFFFFFFFF, sent_162, 2);
-                    unsigned int kept_lo_162 = ((flag_81 != 0) ? got_162 : words[0]);
-                    unsigned int kept_hi_162 = ((flag_81 != 0) ? words[2] : got_162);
-                    words[0] = kept_lo_162;
-                    words[2] = kept_hi_162;
-                    unsigned int sent_163 = ((flag_81 != 0) ? words[1] : words[3]);
-                    unsigned int got_163 = __shfl_xor_sync(0xFFFFFFFF, sent_163, 2);
-                    unsigned int kept_lo_163 = ((flag_81 != 0) ? got_163 : words[1]);
-                    unsigned int kept_hi_163 = ((flag_81 != 0) ? words[3] : got_163);
-                    words[1] = kept_lo_163;
-                    words[3] = kept_hi_163;
-                    if (row0_2 + 32 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 32) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_82 = lane & 1;
-                    unsigned int sent_164 = ((flag_82 != 0) ? words[4] : words[5]);
-                    unsigned int got_164 = __shfl_xor_sync(0xFFFFFFFF, sent_164, 1);
-                    unsigned int kept_lo_164 = ((flag_82 != 0) ? got_164 : words[4]);
-                    unsigned int kept_hi_164 = ((flag_82 != 0) ? words[5] : got_164);
-                    words[4] = kept_lo_164;
-                    words[5] = kept_hi_164;
-                    unsigned int sent_165 = ((flag_82 != 0) ? words[6] : words[7]);
-                    unsigned int got_165 = __shfl_xor_sync(0xFFFFFFFF, sent_165, 1);
-                    unsigned int kept_lo_165 = ((flag_82 != 0) ? got_165 : words[6]);
-                    unsigned int kept_hi_165 = ((flag_82 != 0) ? words[7] : got_165);
-                    words[6] = kept_lo_165;
-                    words[7] = kept_hi_165;
-                    unsigned int flag_83 = lane >> 1 & 1;
-                    unsigned int sent_166 = ((flag_83 != 0) ? words[4] : words[6]);
-                    unsigned int got_166 = __shfl_xor_sync(0xFFFFFFFF, sent_166, 2);
-                    unsigned int kept_lo_166 = ((flag_83 != 0) ? got_166 : words[4]);
-                    unsigned int kept_hi_166 = ((flag_83 != 0) ? words[6] : got_166);
-                    words[4] = kept_lo_166;
-                    words[6] = kept_hi_166;
-                    unsigned int sent_167 = ((flag_83 != 0) ? words[5] : words[7]);
-                    unsigned int got_167 = __shfl_xor_sync(0xFFFFFFFF, sent_167, 2);
-                    unsigned int kept_lo_167 = ((flag_83 != 0) ? got_167 : words[5]);
-                    unsigned int kept_hi_167 = ((flag_83 != 0) ? words[7] : got_167);
-                    words[5] = kept_lo_167;
-                    words[7] = kept_hi_167;
-                    if (row0_2 + 32 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 32) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_192;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_192) : "f"(accum[67] * scale), "f"(accum[66] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_192;
-                    uint32_t _cvt_rn_f16x2_f32_193;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_193) : "f"(accum[71] * scale), "f"(accum[70] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_193;
-                    uint32_t _cvt_rn_f16x2_f32_194;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_194) : "f"(accum[75] * scale), "f"(accum[74] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_194;
-                    uint32_t _cvt_rn_f16x2_f32_195;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_195) : "f"(accum[79] * scale), "f"(accum[78] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_195;
-                    uint32_t _cvt_rn_f16x2_f32_196;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_196) : "f"(accum[83] * scale), "f"(accum[82] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_196;
-                    uint32_t _cvt_rn_f16x2_f32_197;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_197) : "f"(accum[87] * scale), "f"(accum[86] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_197;
-                    uint32_t _cvt_rn_f16x2_f32_198;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_198) : "f"(accum[91] * scale), "f"(accum[90] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_198;
-                    uint32_t _cvt_rn_f16x2_f32_199;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_199) : "f"(accum[95] * scale), "f"(accum[94] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_199;
-                    unsigned int flag_84 = lane & 1;
-                    unsigned int sent_168 = ((flag_84 != 0) ? words[0] : words[1]);
-                    unsigned int got_168 = __shfl_xor_sync(0xFFFFFFFF, sent_168, 1);
-                    unsigned int kept_lo_168 = ((flag_84 != 0) ? got_168 : words[0]);
-                    unsigned int kept_hi_168 = ((flag_84 != 0) ? words[1] : got_168);
-                    words[0] = kept_lo_168;
-                    words[1] = kept_hi_168;
-                    unsigned int sent_169 = ((flag_84 != 0) ? words[2] : words[3]);
-                    unsigned int got_169 = __shfl_xor_sync(0xFFFFFFFF, sent_169, 1);
-                    unsigned int kept_lo_169 = ((flag_84 != 0) ? got_169 : words[2]);
-                    unsigned int kept_hi_169 = ((flag_84 != 0) ? words[3] : got_169);
-                    words[2] = kept_lo_169;
-                    words[3] = kept_hi_169;
-                    unsigned int flag_85 = lane >> 1 & 1;
-                    unsigned int sent_170 = ((flag_85 != 0) ? words[0] : words[2]);
-                    unsigned int got_170 = __shfl_xor_sync(0xFFFFFFFF, sent_170, 2);
-                    unsigned int kept_lo_170 = ((flag_85 != 0) ? got_170 : words[0]);
-                    unsigned int kept_hi_170 = ((flag_85 != 0) ? words[2] : got_170);
-                    words[0] = kept_lo_170;
-                    words[2] = kept_hi_170;
-                    unsigned int sent_171 = ((flag_85 != 0) ? words[1] : words[3]);
-                    unsigned int got_171 = __shfl_xor_sync(0xFFFFFFFF, sent_171, 2);
-                    unsigned int kept_lo_171 = ((flag_85 != 0) ? got_171 : words[1]);
-                    unsigned int kept_hi_171 = ((flag_85 != 0) ? words[3] : got_171);
-                    words[1] = kept_lo_171;
-                    words[3] = kept_hi_171;
-                    if (row0_2 + 32 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 32 + 8) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_86 = lane & 1;
-                    unsigned int sent_172 = ((flag_86 != 0) ? words[4] : words[5]);
-                    unsigned int got_172 = __shfl_xor_sync(0xFFFFFFFF, sent_172, 1);
-                    unsigned int kept_lo_172 = ((flag_86 != 0) ? got_172 : words[4]);
-                    unsigned int kept_hi_172 = ((flag_86 != 0) ? words[5] : got_172);
-                    words[4] = kept_lo_172;
-                    words[5] = kept_hi_172;
-                    unsigned int sent_173 = ((flag_86 != 0) ? words[6] : words[7]);
-                    unsigned int got_173 = __shfl_xor_sync(0xFFFFFFFF, sent_173, 1);
-                    unsigned int kept_lo_173 = ((flag_86 != 0) ? got_173 : words[6]);
-                    unsigned int kept_hi_173 = ((flag_86 != 0) ? words[7] : got_173);
-                    words[6] = kept_lo_173;
-                    words[7] = kept_hi_173;
-                    unsigned int flag_87 = lane >> 1 & 1;
-                    unsigned int sent_174 = ((flag_87 != 0) ? words[4] : words[6]);
-                    unsigned int got_174 = __shfl_xor_sync(0xFFFFFFFF, sent_174, 2);
-                    unsigned int kept_lo_174 = ((flag_87 != 0) ? got_174 : words[4]);
-                    unsigned int kept_hi_174 = ((flag_87 != 0) ? words[6] : got_174);
-                    words[4] = kept_lo_174;
-                    words[6] = kept_hi_174;
-                    unsigned int sent_175 = ((flag_87 != 0) ? words[5] : words[7]);
-                    unsigned int got_175 = __shfl_xor_sync(0xFFFFFFFF, sent_175, 2);
-                    unsigned int kept_lo_175 = ((flag_87 != 0) ? got_175 : words[5]);
-                    unsigned int kept_hi_175 = ((flag_87 != 0) ? words[7] : got_175);
-                    words[5] = kept_lo_175;
-                    words[7] = kept_hi_175;
-                    if (row0_2 + 32 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 32 + 8) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_200;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_200) : "f"(accum[97] * scale), "f"(accum[96] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_200;
-                    uint32_t _cvt_rn_f16x2_f32_201;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_201) : "f"(accum[101] * scale), "f"(accum[100] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_201;
-                    uint32_t _cvt_rn_f16x2_f32_202;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_202) : "f"(accum[105] * scale), "f"(accum[104] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_202;
-                    uint32_t _cvt_rn_f16x2_f32_203;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_203) : "f"(accum[109] * scale), "f"(accum[108] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_203;
-                    uint32_t _cvt_rn_f16x2_f32_204;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_204) : "f"(accum[113] * scale), "f"(accum[112] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_204;
-                    uint32_t _cvt_rn_f16x2_f32_205;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_205) : "f"(accum[117] * scale), "f"(accum[116] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_205;
-                    uint32_t _cvt_rn_f16x2_f32_206;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_206) : "f"(accum[121] * scale), "f"(accum[120] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_206;
-                    uint32_t _cvt_rn_f16x2_f32_207;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_207) : "f"(accum[125] * scale), "f"(accum[124] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_207;
-                    unsigned int flag_88 = lane & 1;
-                    unsigned int sent_176 = ((flag_88 != 0) ? words[0] : words[1]);
-                    unsigned int got_176 = __shfl_xor_sync(0xFFFFFFFF, sent_176, 1);
-                    unsigned int kept_lo_176 = ((flag_88 != 0) ? got_176 : words[0]);
-                    unsigned int kept_hi_176 = ((flag_88 != 0) ? words[1] : got_176);
-                    words[0] = kept_lo_176;
-                    words[1] = kept_hi_176;
-                    unsigned int sent_177 = ((flag_88 != 0) ? words[2] : words[3]);
-                    unsigned int got_177 = __shfl_xor_sync(0xFFFFFFFF, sent_177, 1);
-                    unsigned int kept_lo_177 = ((flag_88 != 0) ? got_177 : words[2]);
-                    unsigned int kept_hi_177 = ((flag_88 != 0) ? words[3] : got_177);
-                    words[2] = kept_lo_177;
-                    words[3] = kept_hi_177;
-                    unsigned int flag_89 = lane >> 1 & 1;
-                    unsigned int sent_178 = ((flag_89 != 0) ? words[0] : words[2]);
-                    unsigned int got_178 = __shfl_xor_sync(0xFFFFFFFF, sent_178, 2);
-                    unsigned int kept_lo_178 = ((flag_89 != 0) ? got_178 : words[0]);
-                    unsigned int kept_hi_178 = ((flag_89 != 0) ? words[2] : got_178);
-                    words[0] = kept_lo_178;
-                    words[2] = kept_hi_178;
-                    unsigned int sent_179 = ((flag_89 != 0) ? words[1] : words[3]);
-                    unsigned int got_179 = __shfl_xor_sync(0xFFFFFFFF, sent_179, 2);
-                    unsigned int kept_lo_179 = ((flag_89 != 0) ? got_179 : words[1]);
-                    unsigned int kept_hi_179 = ((flag_89 != 0) ? words[3] : got_179);
-                    words[1] = kept_lo_179;
-                    words[3] = kept_hi_179;
-                    if (row0_2 + 48 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 48) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_90 = lane & 1;
-                    unsigned int sent_180 = ((flag_90 != 0) ? words[4] : words[5]);
-                    unsigned int got_180 = __shfl_xor_sync(0xFFFFFFFF, sent_180, 1);
-                    unsigned int kept_lo_180 = ((flag_90 != 0) ? got_180 : words[4]);
-                    unsigned int kept_hi_180 = ((flag_90 != 0) ? words[5] : got_180);
-                    words[4] = kept_lo_180;
-                    words[5] = kept_hi_180;
-                    unsigned int sent_181 = ((flag_90 != 0) ? words[6] : words[7]);
-                    unsigned int got_181 = __shfl_xor_sync(0xFFFFFFFF, sent_181, 1);
-                    unsigned int kept_lo_181 = ((flag_90 != 0) ? got_181 : words[6]);
-                    unsigned int kept_hi_181 = ((flag_90 != 0) ? words[7] : got_181);
-                    words[6] = kept_lo_181;
-                    words[7] = kept_hi_181;
-                    unsigned int flag_91 = lane >> 1 & 1;
-                    unsigned int sent_182 = ((flag_91 != 0) ? words[4] : words[6]);
-                    unsigned int got_182 = __shfl_xor_sync(0xFFFFFFFF, sent_182, 2);
-                    unsigned int kept_lo_182 = ((flag_91 != 0) ? got_182 : words[4]);
-                    unsigned int kept_hi_182 = ((flag_91 != 0) ? words[6] : got_182);
-                    words[4] = kept_lo_182;
-                    words[6] = kept_hi_182;
-                    unsigned int sent_183 = ((flag_91 != 0) ? words[5] : words[7]);
-                    unsigned int got_183 = __shfl_xor_sync(0xFFFFFFFF, sent_183, 2);
-                    unsigned int kept_lo_183 = ((flag_91 != 0) ? got_183 : words[5]);
-                    unsigned int kept_hi_183 = ((flag_91 != 0) ? words[7] : got_183);
-                    words[5] = kept_lo_183;
-                    words[7] = kept_hi_183;
-                    if (row0_2 + 48 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 48) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
-                    }
-                    uint32_t _cvt_rn_f16x2_f32_208;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_208) : "f"(accum[99] * scale), "f"(accum[98] * scale));
-                    words[0] = _cvt_rn_f16x2_f32_208;
-                    uint32_t _cvt_rn_f16x2_f32_209;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_209) : "f"(accum[103] * scale), "f"(accum[102] * scale));
-                    words[1] = _cvt_rn_f16x2_f32_209;
-                    uint32_t _cvt_rn_f16x2_f32_210;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_210) : "f"(accum[107] * scale), "f"(accum[106] * scale));
-                    words[2] = _cvt_rn_f16x2_f32_210;
-                    uint32_t _cvt_rn_f16x2_f32_211;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_211) : "f"(accum[111] * scale), "f"(accum[110] * scale));
-                    words[3] = _cvt_rn_f16x2_f32_211;
-                    uint32_t _cvt_rn_f16x2_f32_212;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_212) : "f"(accum[115] * scale), "f"(accum[114] * scale));
-                    words[4] = _cvt_rn_f16x2_f32_212;
-                    uint32_t _cvt_rn_f16x2_f32_213;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_213) : "f"(accum[119] * scale), "f"(accum[118] * scale));
-                    words[5] = _cvt_rn_f16x2_f32_213;
-                    uint32_t _cvt_rn_f16x2_f32_214;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_214) : "f"(accum[123] * scale), "f"(accum[122] * scale));
-                    words[6] = _cvt_rn_f16x2_f32_214;
-                    uint32_t _cvt_rn_f16x2_f32_215;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_215) : "f"(accum[127] * scale), "f"(accum[126] * scale));
-                    words[7] = _cvt_rn_f16x2_f32_215;
-                    unsigned int flag_92 = lane & 1;
-                    unsigned int sent_184 = ((flag_92 != 0) ? words[0] : words[1]);
-                    unsigned int got_184 = __shfl_xor_sync(0xFFFFFFFF, sent_184, 1);
-                    unsigned int kept_lo_184 = ((flag_92 != 0) ? got_184 : words[0]);
-                    unsigned int kept_hi_184 = ((flag_92 != 0) ? words[1] : got_184);
-                    words[0] = kept_lo_184;
-                    words[1] = kept_hi_184;
-                    unsigned int sent_185 = ((flag_92 != 0) ? words[2] : words[3]);
-                    unsigned int got_185 = __shfl_xor_sync(0xFFFFFFFF, sent_185, 1);
-                    unsigned int kept_lo_185 = ((flag_92 != 0) ? got_185 : words[2]);
-                    unsigned int kept_hi_185 = ((flag_92 != 0) ? words[3] : got_185);
-                    words[2] = kept_lo_185;
-                    words[3] = kept_hi_185;
-                    unsigned int flag_93 = lane >> 1 & 1;
-                    unsigned int sent_186 = ((flag_93 != 0) ? words[0] : words[2]);
-                    unsigned int got_186 = __shfl_xor_sync(0xFFFFFFFF, sent_186, 2);
-                    unsigned int kept_lo_186 = ((flag_93 != 0) ? got_186 : words[0]);
-                    unsigned int kept_hi_186 = ((flag_93 != 0) ? words[2] : got_186);
-                    words[0] = kept_lo_186;
-                    words[2] = kept_hi_186;
-                    unsigned int sent_187 = ((flag_93 != 0) ? words[1] : words[3]);
-                    unsigned int got_187 = __shfl_xor_sync(0xFFFFFFFF, sent_187, 2);
-                    unsigned int kept_lo_187 = ((flag_93 != 0) ? got_187 : words[1]);
-                    unsigned int kept_hi_187 = ((flag_93 != 0) ? words[3] : got_187);
-                    words[1] = kept_lo_187;
-                    words[3] = kept_hi_187;
-                    if (row0_2 + 48 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 48 + 8) * 1024 + col0_2) / 2)[0] = reinterpret_cast<int4*>(words + 0)[0];
-                    }
-                    unsigned int flag_94 = lane & 1;
-                    unsigned int sent_188 = ((flag_94 != 0) ? words[4] : words[5]);
-                    unsigned int got_188 = __shfl_xor_sync(0xFFFFFFFF, sent_188, 1);
-                    unsigned int kept_lo_188 = ((flag_94 != 0) ? got_188 : words[4]);
-                    unsigned int kept_hi_188 = ((flag_94 != 0) ? words[5] : got_188);
-                    words[4] = kept_lo_188;
-                    words[5] = kept_hi_188;
-                    unsigned int sent_189 = ((flag_94 != 0) ? words[6] : words[7]);
-                    unsigned int got_189 = __shfl_xor_sync(0xFFFFFFFF, sent_189, 1);
-                    unsigned int kept_lo_189 = ((flag_94 != 0) ? got_189 : words[6]);
-                    unsigned int kept_hi_189 = ((flag_94 != 0) ? words[7] : got_189);
-                    words[6] = kept_lo_189;
-                    words[7] = kept_hi_189;
-                    unsigned int flag_95 = lane >> 1 & 1;
-                    unsigned int sent_190 = ((flag_95 != 0) ? words[4] : words[6]);
-                    unsigned int got_190 = __shfl_xor_sync(0xFFFFFFFF, sent_190, 2);
-                    unsigned int kept_lo_190 = ((flag_95 != 0) ? got_190 : words[4]);
-                    unsigned int kept_hi_190 = ((flag_95 != 0) ? words[6] : got_190);
-                    words[4] = kept_lo_190;
-                    words[6] = kept_hi_190;
-                    unsigned int sent_191 = ((flag_95 != 0) ? words[5] : words[7]);
-                    unsigned int got_191 = __shfl_xor_sync(0xFFFFFFFF, sent_191, 2);
-                    unsigned int kept_lo_191 = ((flag_95 != 0) ? got_191 : words[5]);
-                    unsigned int kept_hi_191 = ((flag_95 != 0) ? words[7] : got_191);
-                    words[5] = kept_lo_191;
-                    words[7] = kept_hi_191;
-                    if (row0_2 + 48 + 8 < limit) {
-                        reinterpret_cast<int4*>(y2 + ((row0_2 + 48 + 8) * 1024 + col0_2 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
+                        reinterpret_cast<int4*>(y1 + ((row0_1 + 48 + 8) * 6144 + col0_1 + 32) / 2)[0] = reinterpret_cast<int4*>(words + 4)[0];
                     }
                 }
             }

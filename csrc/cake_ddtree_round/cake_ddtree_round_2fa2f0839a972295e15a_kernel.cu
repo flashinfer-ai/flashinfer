@@ -145,7 +145,7 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_cake_ddtree_round_aaeec6854ae9b328edec(const __grid_constant__ CUtensorMap X, const __grid_constant__ CUtensorMap SX, const __grid_constant__ CUtensorMap W_gate, const __grid_constant__ CUtensorMap SW_gate, const __grid_constant__ CUtensorMap W_up, const __grid_constant__ CUtensorMap SW_up, unsigned int* __restrict__ packed, uint8_t* __restrict__ sf, float* __restrict__ layer_gx, float* __restrict__ layer_gw, int M, int slot, int layer)
+kernel_cake_ddtree_round_2fa2f0839a972295e15a(const __grid_constant__ CUtensorMap X, const __grid_constant__ CUtensorMap SX, const __grid_constant__ CUtensorMap W_gate, const __grid_constant__ CUtensorMap SW_gate, const __grid_constant__ CUtensorMap W_up, const __grid_constant__ CUtensorMap SW_up, unsigned int* __restrict__ packed, uint8_t* __restrict__ sf, float* __restrict__ layer_gx, float* __restrict__ layer_gw, int M, int slot, int layer)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -206,7 +206,7 @@ kernel_cake_ddtree_round_aaeec6854ae9b328edec(const __grid_constant__ CUtensorMa
                 unsigned int _phase_empty = 1;
                 #pragma unroll 1
                 for (int tile = bid; tile < total; tile += num_bids) {
-                    int gm = 16;
+                    int gm = 32;
                     int by_n = 0;
                     int band_dim = ((by_n != 0) ? 272 : num_m_tiles);
                     int other = ((by_n != 0) ? num_m_tiles : 272);
@@ -280,7 +280,7 @@ kernel_cake_ddtree_round_aaeec6854ae9b328edec(const __grid_constant__ CUtensorMa
             unsigned int _phase_full = 0;
             #pragma unroll 1
             for (int tile_1 = bid; tile_1 < total; tile_1 += num_bids) {
-                int gm_1 = 16;
+                int gm_1 = 32;
                 int by_n_1 = 0;
                 int band_dim_1 = ((by_n_1 != 0) ? 272 : num_m_tiles);
                 int other_1 = ((by_n_1 != 0) ? num_m_tiles : 272);
