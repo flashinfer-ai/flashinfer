@@ -8034,21 +8034,42 @@ def flush_deferred_rebind(impl) -> None:
 _RELEASED_ARGUMENTS: dict[tuple, Any] = {}
 
 
+def _drop_ffi_exports(launch) -> None:
+    """Drop the tvm-ffi exports that a launch and its parts keep for reuse.
+
+    :func:`_ffi_arguments_reusing` keeps each exported tensor, with its export,
+    on the owner of its record site: a prepared kernel of the launch, or a
+    composite for its own sites.  A stored launch sequence fills them on the
+    second launch of a binding, a mixed-length split on the first.
+    """
+    state = vars(launch)
+    state.pop("_ffi_export_memo", None)
+    for value in state.values():
+        if isinstance(value, _kda_registry.PreparedKernel):
+            value.__dict__.pop("_ffi_export_memo", None)
+    for sub_name in AFFINE_SUB_LAUNCHES:
+        sub = state.get(sub_name)
+        if sub is not None:
+            _drop_ffi_exports(sub)
+
+
 def release_prepared_launch(impl, plan: RebindPlan) -> None:
     """Drop a prepared launch's references to the caller tensors it is bound to.
 
     Every argument that aliases a caller tensor becomes an empty tensor of its
-    dtype, and the keepalives hold only launch-owned buffers, so the caller's
-    tensors are freed with the caller's own references.  A launch already
-    enqueued keeps working: the caching allocator orders a freed block's next
-    use after it on the stream.  The next :func:`rebind_prepared_launch` must
-    re-point every input (``changed=None``); each described source then counts
-    as moved, so its descriptors are re-encoded.
+    dtype, the tvm-ffi exports of the caller tensors are dropped, and the
+    keepalives hold only launch-owned buffers, so the caller's tensors are
+    freed with the caller's own references.  A launch already enqueued keeps
+    working: the caching allocator orders a freed block's next use after it on
+    the stream.  The next :func:`rebind_prepared_launch` must re-point every
+    input (``changed=None``); each described source then counts as moved, so
+    its descriptors are re-encoded.
     """
     import torch
 
     impl.__dict__.pop("_deferred_rebind", None)
     _invalidate_launch_records(impl)
+    _drop_ffi_exports(impl)
     containers = _rebind_containers(impl)
     touched: set[str] = set()
     for spec in plan.views:

@@ -2778,6 +2778,64 @@ def test_stream_workspace_keeps_the_tensors_of_its_last_call_only(
     )
 
 
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+def test_stream_workspace_lets_go_of_a_repeated_calls_tensors(
+    flash_kda_device, state_dtype
+):
+    """A call repeated on the same tensors launches its binding twice, and the
+    second launch exports those tensors for reuse; a call of another structure
+    lets go of them too, so they are freed when the caller drops them.
+    """
+
+    if state_dtype == torch.bfloat16 and (
+        torch.cuda.get_device_capability(flash_kda_device) != (10, 3)
+    ):
+        pytest.skip("a BF16 state takes the prepared launch on SM103")
+    num_heads = 6
+    state_indices = torch.tensor([3, 1, 4], dtype=torch.int32, device=flash_kda_device)
+
+    def tensors(seq_lens):
+        result = _make_inputs(
+            seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_076
+        )
+        result["dt_bias"].sub_(6.0)
+        result["initial_state"] = _make_padded_state_pool(
+            slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+        )
+        result["initial_state"].copy_(
+            0.1 * torch.randn(result["initial_state"].shape, device=flash_kda_device)
+        )
+        result["output"] = torch.empty_like(result["q"])
+        return result
+
+    def call(inputs):
+        recurrent_kda(
+            **_strict_prefill_kwargs(inputs, lower_bound=None),
+            ssm_state_indices=state_indices,
+            output_final_state=True,
+            backend="cake",
+        )
+
+    # Sequence lengths that no other test uses: the first call builds a launch.
+    first = tensors([21, 29, 4128])
+    call(first)
+    cache = kda_prefill_api._get_stream_workspace(flash_kda_device)._prepared_plan_cache
+    fast_hits = cache.fast_hits
+    call(first)
+    assert cache.fast_hits == fast_hits + 1
+    call(tensors([29, 21, 4128]))
+    torch.cuda.synchronize()
+    first_bytes = sum(tensor.untyped_storage().nbytes() for tensor in first.values())
+    gc.collect()
+    allocated = torch.cuda.memory_allocated(flash_kda_device)
+    del first
+    gc.collect()
+    assert first_bytes > 16 << 20
+    assert allocated - torch.cuda.memory_allocated(flash_kda_device) >= first_bytes
+
+
 @pytest.mark.parametrize("explicit", [False, True], ids=["eager", "explicit"])
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]

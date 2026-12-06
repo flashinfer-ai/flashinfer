@@ -11,6 +11,8 @@ state pool rows and checkpoint rows), across changing tensor addresses,
 interleaved shapes and CUDA-graph capture/replay of the hit path.
 """
 
+import gc
+
 import pytest
 import torch
 
@@ -1064,3 +1066,41 @@ def test_stored_launch_graph_replays_new_tensor_contents(route, captured):
     d["state_checkpoints"].zero_()
     _run(d, lower_bound=lower_bound)
     _assert_same(got, _snapshot(d))
+
+
+@pytest.mark.parametrize("route", [*sorted(_STORED_LAUNCH_ROUTES), "mixed_length"])
+def test_released_launch_frees_the_tensors_its_launch_sequence_exported(route):
+    """``release_other_inputs`` lets go of every caller tensor of a launch,
+    also of those its stored launch sequence exported for reuse.
+
+    The second launch of a binding stores the sequence with tvm-ffi exports of
+    the tensors (the parts of a mixed-length split store theirs on the first);
+    a launch of another structure then releases the first launch, whose tensors
+    are freed when the caller drops them.
+    """
+    cache = KDAPrefillPlanCache(8)
+    if route == "mixed_length":
+        # The 33 + 1025-token H12 split of test_bf16_one_wave_route.py.
+        first, lower_bound = _inputs([33, 1025], 12, seed=35), -5.0
+        first["beta"] = first["beta"].contiguous()
+    else:
+        first, lower_bound = _route_inputs(route, seed=35)
+    call = _run(first, cache, lower_bound=lower_bound)
+    if route == "mixed_length":
+        assert str(call.schedule).startswith("mixlen"), call.schedule
+    else:
+        _assert_route(call, route)
+    _run(first, cache, lower_bound=lower_bound)  # stores the exported sequence
+    cache.release_other_inputs(_run(_inputs([64] * 4, 12, seed=36), cache))
+    torch.cuda.synchronize()
+    first_bytes = sum(
+        value.untyped_storage().nbytes()
+        for value in first.values()
+        if isinstance(value, torch.Tensor)
+    )
+    gc.collect()
+    allocated = torch.cuda.memory_allocated()
+    del first, call
+    gc.collect()
+    assert first_bytes > 1 << 20
+    assert allocated - torch.cuda.memory_allocated() >= first_bytes
