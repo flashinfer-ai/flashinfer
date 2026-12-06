@@ -472,15 +472,29 @@ Cake runs these calls with a state on the launch of
   (fewer than 64 in the fixed layout), and a longest sequence of at least 512
   tokens.
 
+The standard AOT build does not include the modules of this launch. With JIT
+enabled, the first call that needs one of them compiles it, which can take
+several minutes. With ``FLASHINFER_DISABLE_JIT`` set when ``flashinfer`` is
+imported, the BF16-state and lower-bound calls above keep their other Cake
+routes, and the FP32-state calls with ``lower_bound=None`` raise
+``ValueError``.
+
 The workspace keeps up to eight prepared launches, so a repeated call of the
-same structure only rebinds tensor addresses. An explicit workspace can also
+same structure (the same shapes, strides, dtypes, 256-byte alignment, sequence
+lengths and scalar arguments, with the same tensors sharing a storage at the
+same byte offsets) only rebinds tensor addresses. An explicit workspace can also
 hold the tensors of each launch's last call until its next call; the stream's
 own workspace holds those of its last call at most. A call of a new structure
 builds its launch, which takes 1 to 5 ms of host time on GB300. The layers of an
 eager forward share their stream's workspace and pay one build per new set of
 sequence lengths, so eager calls take this launch only where it pays that back.
-For CUDA graph capture, warm the explicit workspace with a call of the same
-structure on the capture stream.
+For CUDA graph capture, warm the explicit workspace on the capture stream with
+the exact tensors of the captured call, including a preallocated ``output``.
+In the packed layout, ``cu_seqlens`` must be int64 and must not be written
+between the warm call and the capture: the warm-up check compares the tensor
+object and its version counter, not its values, so an equal copy fails it.
+These calls need no ``seq_order``, and the captured hit re-encodes the
+launch's descriptors inside the graph.
 
 A BF16 state runs from FP32 copies of its selected slots in the workspace, and
 the final states are rounded back into those slots. These calls take no state
@@ -597,7 +611,9 @@ The BF16 state layout remains ``[N,H,V,K]`` and an explicitly supplied
 ``initial_state`` is still updated in place, even when
 ``output_final_state=False``. The frozen kernels load each CTA's disjoint
 state rows before writing the final rows back to the same storage, so no
-separate state scratch or copy-back is required. If no initial state is
+separate state scratch or copy-back is required, except on the prepared launch
+above, which runs a BF16 state from FP32 copies in the workspace and rounds the
+final states back into its slots. If no initial state is
 supplied, a final state is allocated only when ``output_final_state=True``.
 
 With ``ssm_state_indices``, ``initial_state`` is a caller-owned pool
@@ -641,9 +657,10 @@ diagonal factors, and independent prepare/chain descriptor storage. The
 workspace binds to the device and CUDA stream of its first ``recurrent_kda``
 call.
 Warm it eagerly on the intended capture stream with the exact Q, K, V, G,
-beta, and output tensors, then synchronize that stream before capture. For SM100-family Cake,
-packed graphs must also pass preallocated int64 ``cu_seqlens`` and int32
-``seq_order``. The warm call prepares descriptors; capture accepts only the
+beta, and output tensors, then synchronize that stream before capture. For the
+SM100-family Cake routes other than the prepared launch above, packed graphs
+must also pass preallocated int64 ``cu_seqlens`` and int32 ``seq_order``; on
+these routes the warm call prepares descriptors, and capture accepts only the
 exact warmed pointer, shape, stride, and dtype signature and performs no
 descriptor preparation. Warm the largest intended small-BH shape before
 capturing so its packet-ring storage is already allocated.
@@ -661,7 +678,8 @@ stream.
 When an explicit workspace is used with ``initial_state=None`` and
 ``output_final_state=True``, the returned final state is workspace-owned
 stable scratch. Otherwise an explicitly supplied ``initial_state`` is updated
-directly in place by the frozen kernel. Head counts that are not divisible by
+in place: directly by the frozen kernel, or, for a BF16 state on the prepared
+launch, through its FP32 workspace copies. Head counts that are not divisible by
 eight capture the beta copy into workspace-owned storage padded to the next
 eight-head boundary before the frozen launch. The public beta and state shapes
 keep the caller's original head count.

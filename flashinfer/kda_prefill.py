@@ -26,6 +26,7 @@ support for recurrent KDA prefill.  The stable public dispatcher remains in
 import functools
 import heapq
 import math
+import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -812,6 +813,14 @@ def _flash_kda_prefill_is_eligible(
         # Compact FP32 state has no metadata-backed product route, so accepting
         # it here would let dispatch invent an unobserved physical contract.
         if initial_state.dtype == torch.float32 and ssm_state_indices is None:
+            return False
+        # Only the prepared launch serves an FP32 state with lower_bound=None,
+        # and the standard AOT build has none of its modules.
+        if (
+            initial_state.dtype == torch.float32
+            and lower_bound is None
+            and _FLASHINFER_JIT_DISABLED
+        ):
             return False
         if ssm_state_indices is None and initial_state.shape[0] != num_sequences:
             return False
@@ -5808,6 +5817,15 @@ _PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS = 512
 _PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND = -5.0
 
 
+# Whether ``FLASHINFER_DISABLE_JIT`` limits the modules to the AOT build.
+# flashinfer.jit then raises ``MissingJITCacheError`` for any module that the
+# JIT cache lacks, and the standard AOT build has no module of the prepared
+# launch, so the calls it would serve keep their other routes. Read once at
+# import: a read per call costs up to 1% of a host-bound eager forward step
+# on GB300.
+_FLASHINFER_JIT_DISABLED = bool(os.environ.get("FLASHINFER_DISABLE_JIT"))
+
+
 def _prepared_kda_bridge_compute_dtype(
     *,
     compute_capability: tuple[int, int],
@@ -5864,6 +5882,12 @@ def _prepared_kda_bridge_compute_dtype(
 
     The kernel times are CUDA-graph replays. A prepared launch orders its own
     tasks, so it ignores the ``seq_order`` hint.
+
+    The standard AOT build has no module of the prepared launch, so with
+    ``FLASHINFER_DISABLE_JIT`` set when FlashInfer is imported, the BF16-state
+    and lower-bound calls keep their other Cake routes, and
+    :func:`_flash_kda_prefill_is_eligible` keeps the FP32-state calls with
+    ``lower_bound=None`` off Cake.
     """
     if (
         compute_capability not in _FLASH_KDA_SUPPORTED_COMPUTE_CAPABILITIES
@@ -5891,6 +5915,7 @@ def _prepared_kda_bridge_compute_dtype(
             and not has_affine_plan
             and tasks <= max_tasks
             and max_sequence_length >= min_tokens
+            and not _FLASHINFER_JIT_DISABLED
         ):
             return "bf16"
         return None
@@ -5905,6 +5930,7 @@ def _prepared_kda_bridge_compute_dtype(
             else tasks <= _PREPARED_KDA_BRIDGE_MAX_TASKS
         )
         and max_sequence_length >= _PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS
+        and not _FLASHINFER_JIT_DISABLED
     ):
         return "bf16"
     return None
@@ -5989,7 +6015,7 @@ def _run_prepared_kda_bridge(
     own workspace holds those of its last call at most. A BF16 state runs from
     an FP32 copy of its slots in the workspace, and the final states are
     rounded back into the BF16 slots. A capture therefore needs a workspace
-    warmed with a call of the same structure on the capture stream.
+    warmed on the capture stream with the exact tensors of the captured call.
 
     The launch takes the tensors without autograd history, as the kernels of
     the other routes do, so an ``A_log`` or ``dt_bias`` parameter that requires
@@ -7904,11 +7930,12 @@ def prepare_bf16_kda_prefill(
 
     With ``plan_cache`` (a :class:`KDAPrefillPlanCache`), a previously prepared
     launch with the same structural signature (shapes, strides, dtypes,
-    alignment, aliasing, ``sequence_lengths`` and checkpoint plan) is rebound
-    to the new tensor addresses instead of being prepared again; only the TMA
-    descriptors are re-encoded and uploaded on the current stream.  Cached
-    launches are owned by the cache: do not ``close()`` them, and do not use
-    the same cache concurrently from several streams.
+    alignment, which tensors share a storage and at which byte offsets,
+    ``sequence_lengths`` and checkpoint plan) is rebound to the new tensor
+    addresses instead of being prepared again; only the TMA descriptors are
+    re-encoded and uploaded on the current stream.  Cached launches are owned
+    by the cache: do not ``close()`` them, and do not use the same cache
+    concurrently from several streams.
     """
     return _prepare_kda_prefill(
         q,

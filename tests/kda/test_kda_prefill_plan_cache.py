@@ -547,13 +547,14 @@ def test_strided_qkv_views_take_the_same_route_as_dense_bitwise(lengths, heads):
     _assert_same(_snapshot(strided), dense_got)
 
 
-def _packed_qkv(d, heads, *, extra=0):
+def _packed_qkv(d, heads, *, extra=0, order=("q", "k", "v")):
     """Replace dense q / k / v with split views of one packed [T, pitch] row.
 
     Serving hands the export the ``split(dim=-1)`` views of the fused
     projection's conv output (token pitch 3 * H * 128 plus any allocator
     padding, dense per-token payload).  Every exported body reads that pitch
-    in place through its TensorView strides; nothing is densified.
+    in place through its TensorView strides; nothing is densified.  ``order``
+    names the operands from the start of the row.
     """
     tokens = d["q"].shape[1]
     width = heads * HEAD_DIM
@@ -561,13 +562,13 @@ def _packed_qkv(d, heads, *, extra=0):
     packed = torch.full(
         (tokens, pitch), float("nan"), device="cuda", dtype=torch.bfloat16
     )
-    views = []
-    for index, name in enumerate(("q", "k", "v")):
+    views = {}
+    for index, name in enumerate(order):
         view = packed[:, index * width : (index + 1) * width]
         view.copy_(d[name][0].reshape(tokens, width))
-        views.append(view.unflatten(-1, (heads, HEAD_DIM)).unsqueeze(0))
-    assert not views[0].is_contiguous() and views[0].stride(1) == pitch
-    d = dict(d, q=views[0], k=views[1], v=views[2])
+        views[name] = view.unflatten(-1, (heads, HEAD_DIM)).unsqueeze(0)
+    assert not views["q"].is_contiguous() and views["q"].stride(1) == pitch
+    d = dict(d, **views)
     d["_packed"] = packed  # keep the storage alive
     return d
 
@@ -639,6 +640,34 @@ def test_hit_rebinds_strided_qkv_views_in_place(heads, lengths):
     second["pool"].copy_(pool_third)
     _run(second, checkpoints=False, lower_bound=-1.0)
     _assert_same(got, _snapshot(second))
+
+
+@pytest.mark.parametrize("heads,lengths", [(12, [512]), (16, [1024])])
+def test_qkv_views_that_trade_places_in_one_row_miss_the_cache(heads, lengths):
+    """The rebind plan records the q / k / v views of a packed row at their
+    distances from q, and the cache key holds those distances: a row moved as
+    a whole hits, and a row with k and v in each other's place misses and
+    gives the bits of a fresh preparation."""
+    cache = KDAPrefillPlanCache(8)
+    _run(
+        _packed_qkv(_inputs(lengths, heads, seed=41), heads),
+        cache,
+        checkpoints=False,
+        lower_bound=-1.0,
+    )
+    moved = _packed_qkv(_inputs(lengths, heads, seed=42), heads)
+    _run(moved, cache, checkpoints=False, lower_bound=-1.0)
+    assert (cache.misses, cache.hits) == (1, 1)
+    swapped = _packed_qkv(
+        _inputs(lengths, heads, seed=43), heads, order=("q", "v", "k")
+    )
+    pool = swapped["pool"].clone()
+    _run(swapped, cache, checkpoints=False, lower_bound=-1.0)
+    assert (cache.misses, cache.hits) == (2, 1)
+    got = _snapshot(swapped)
+    swapped["pool"].copy_(pool)
+    _run(swapped, checkpoints=False, lower_bound=-1.0)
+    _assert_same(got, _snapshot(swapped))
 
 
 def _head_padded_g(d, heads, *, extra=8):

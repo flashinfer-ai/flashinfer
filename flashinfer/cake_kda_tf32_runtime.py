@@ -7635,19 +7635,26 @@ def rebind_signature_and_facts(inputs: dict) -> tuple[tuple, tuple]:
 
     The signature is the key two calls share when every caller tensor has the
     same shape, strides, dtype, device and 256-byte alignment, and the same
-    tensors alias each other (``initial_state is final_state`` for an
-    in-place pool, packed ``q``/``k``/``v`` slices of one projection buffer,
-    ...).  The facts add the full address per tensor: equal facts mean a
-    launch bound to the previous call already points at these tensors.
+    tensors alias each other at the same byte distances (``initial_state is
+    final_state`` for an in-place pool, packed ``q``/``k``/``v`` slices of one
+    projection buffer, ...).  :func:`capture_rebind_plan` records each view
+    of a shared storage at its offset from the first input in that storage,
+    so slices that trade places in it must not share a key.  The facts add
+    the full address per tensor: equal facts mean a launch bound to the
+    previous call already points at these tensors.
 
     This runs on every plan-cache hit before the first chain kernel, so it
     touches each tensor through the cheapest accessors only: ``torch.Size``
     is kept as the shape (it hashes and compares as a tuple), the element
     size comes from the dtype and the device index from ``get_device()``.
+    The cache hashes the signature several times per hit, so an input that
+    opens a storage keeps a plain index as its alias entry; only the later
+    inputs of a shared storage add a (first input, distance) pair.
     """
+    # Storage base -> position of the first input in it, which names the group.
     storage_groups: dict[int, int] = {}
     facts: list[Optional[tuple]] = []
-    aliases: list[Optional[int]] = []
+    aliases: list[Any] = []
     addresses: list[Optional[tuple]] = []
     for name in REBIND_INPUT_NAMES:
         tensor = inputs.get(name)
@@ -7662,7 +7669,11 @@ def rebind_signature_and_facts(inputs: dict) -> tuple[tuple, tuple]:
         dtype = tensor.dtype
         facts.append((shape, stride, dtype, pointer & 0xFF, tensor.get_device()))
         base = pointer - tensor.storage_offset() * dtype.itemsize
-        aliases.append(storage_groups.setdefault(base, len(storage_groups)))
+        index = len(addresses)
+        first = storage_groups.setdefault(base, index)
+        aliases.append(
+            first if first == index else (first, pointer - addresses[first][0])
+        )
         addresses.append((pointer, shape, stride, dtype))
     return (tuple(facts), tuple(aliases)), tuple(addresses)
 

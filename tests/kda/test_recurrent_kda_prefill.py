@@ -1878,6 +1878,14 @@ def flash_kda_device(cuda_device):
 
 
 @pytest.fixture
+def prepared_launch_needs_jit():
+    """Skip a test of the prepared launch under ``FLASHINFER_DISABLE_JIT``: the
+    standard AOT build has none of its modules, so its calls keep other routes."""
+    if kda_prefill_api._FLASHINFER_JIT_DISABLED:
+        pytest.skip("the prepared launch needs JIT (FLASHINFER_DISABLE_JIT is set)")
+
+
+@pytest.fixture
 def small_bh_device(flash_kda_device):
     if not is_cute_dsl_available():
         pytest.skip("small-bh prefill requires the optional CuTe DSL runtime")
@@ -2158,6 +2166,7 @@ def _unrounded_pool_reference(inputs, pool, state_indices, *, lower_bound):
 
 @pytest.mark.parametrize("lower_bound", [None, -5.0], ids=["unbounded", "bounded"])
 @pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_fp32_pool_runs_the_prepared_bf16_launch(
     flash_kda_device, monkeypatch, packed, lower_bound
 ):
@@ -2459,7 +2468,7 @@ _EXPLICIT = {"explicit_workspace": True}
         ),
     ],
 )
-def test_prepared_launch_serves_the_measured_regions(overrides, expected):
+def test_prepared_launch_serves_the_measured_regions(monkeypatch, overrides, expected):
     """The prepared launch serves an FP32 state with ``lower_bound=None``. On
     SM103 it also serves a BF16 state, unless the affine export takes the call,
     from 3072 tokens and up to 32 sequence x head tasks, or with an explicit
@@ -2469,13 +2478,92 @@ def test_prepared_launch_serves_the_measured_regions(overrides, expected):
     tasks (fewer in the fixed layout). State checkpoints keep the other
     routes."""
 
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", False)
     assert _bridge_policy(**overrides) == expected
     assert _bridge_policy(**overrides, has_checkpoints=True) is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param({}, "bf16", id="fp32"),
+        pytest.param({**_BF16, "max_sequence_length": 3072}, None, id="bf16-eager"),
+        pytest.param({**_BF16, **_EXPLICIT}, None, id="bf16-explicit"),
+        pytest.param(
+            {
+                **_BOUNDED,
+                **_EXPLICIT,
+                "num_sequences": 4,
+                "num_heads": 16,
+                "max_sequence_length": 512,
+            },
+            None,
+            id="bounded",
+        ),
+    ],
+)
+def test_prepared_launch_without_jit_keeps_the_calls_of_other_cake_routes(
+    monkeypatch, overrides, expected
+):
+    """The standard AOT build has no module of the prepared launch, so with
+    ``FLASHINFER_DISABLE_JIT`` set the BF16-state and bounded calls keep their
+    other Cake routes."""
+
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", True)
+    assert _bridge_policy(**overrides) == expected
+
+
+def test_cake_takes_an_unbounded_fp32_state_pool_only_with_jit(
+    flash_kda_device, monkeypatch
+):
+    """Only the prepared launch serves an FP32 state pool with
+    ``lower_bound=None``. With ``FLASHINFER_DISABLE_JIT`` set, Cake declines
+    such a call, and since no other backend takes it, ``backend="cake"`` and
+    ``backend="auto"`` raise ValueError and leave the pool unchanged. A
+    bounded call stays eligible."""
+
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", False)
+    inputs = _make_inputs(seq_lens=[17, 33], num_heads=6, packed=True, seed=23_077)
+    inputs["initial_state"] = _filled_fp32_state_pool(
+        slots=5, num_heads=6, device=flash_kda_device
+    )
+    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=flash_kda_device)
+    eligibility_kwargs = _frozen_prefill_eligibility_kwargs(
+        inputs,
+        output=torch.empty_like(inputs["q"]),
+        state_indices=state_indices,
+    )
+    eligibility_kwargs["lower_bound"] = None
+    assert kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", True)
+    assert not kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+
+    def prepared_launch(**kwargs):
+        raise AssertionError("an unbounded FP32 pool took the prepared launch")
+
+    # A module that an earlier test loaded would let the prepared launch run.
+    monkeypatch.setattr(kda_prefill_api, "_run_prepared_kda_bridge", prepared_launch)
+    pool_before = inputs["initial_state"].clone()
+    for backend, message in (
+        ("cake", "backend='cake' does not support"),
+        ("auto", "found no prefill backend"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            recurrent_kda(
+                **_strict_prefill_kwargs(inputs, lower_bound=None),
+                ssm_state_indices=state_indices,
+                output=torch.empty_like(inputs["q"]),
+                backend=backend,
+            )
+    assert torch.equal(inputs["initial_state"], pool_before)
+    eligibility_kwargs["lower_bound"] = -5.0
+    assert kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["eager", "explicit"])
 @pytest.mark.parametrize("indexed", [False, True], ids=["compact", "indexed"])
 @pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_unbounded_bf16_state_runs_the_prepared_launch_on_fp32_slots(
     flash_kda_device, packed, indexed, explicit
 ):
@@ -2585,6 +2673,7 @@ def test_unbounded_bf16_state_runs_the_prepared_launch_on_fp32_slots(
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
 )
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_unbounded_pool_prepared_launch_replays_in_a_cuda_graph(
     flash_kda_device, state_dtype
 ):
@@ -2651,6 +2740,7 @@ def test_unbounded_pool_prepared_launch_replays_in_a_cuda_graph(
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["eager", "explicit"])
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_eager_bridge_calls_keep_the_sequential_body(flash_kda_device, explicit):
     """An eager call builds its prepared launch on every forward step, so it
     keeps the sequential body where the affine split composite serves the
@@ -2713,6 +2803,7 @@ def test_eager_bridge_calls_keep_the_sequential_body(flash_kda_device, explicit)
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
 )
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_stream_workspace_keeps_the_tensors_of_its_last_call_only(
     flash_kda_device, state_dtype
 ):
@@ -2781,6 +2872,7 @@ def test_stream_workspace_keeps_the_tensors_of_its_last_call_only(
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
 )
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_stream_workspace_lets_go_of_a_repeated_calls_tensors(
     flash_kda_device, state_dtype
 ):
@@ -2840,6 +2932,7 @@ def test_stream_workspace_lets_go_of_a_repeated_calls_tensors(
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
 )
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_bridge_calls_take_parameters_and_inference_states(
     flash_kda_device, state_dtype, explicit
 ):
@@ -2933,6 +3026,7 @@ def test_bridge_calls_take_parameters_and_inference_states(
     )
 
 
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_bridge_beta_off_the_tma_address_grid_matches_an_aligned_beta(
     flash_kda_device,
 ):
@@ -2994,6 +3088,7 @@ def test_bridge_beta_off_the_tma_address_grid_matches_an_aligned_beta(
     )
 
 
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_bridge_calls_check_scale_and_seq_order(flash_kda_device):
     """Calls on the prepared launch check ``scale`` and ``seq_order`` as the
     other routes do. The launch orders its own tasks, so a valid
