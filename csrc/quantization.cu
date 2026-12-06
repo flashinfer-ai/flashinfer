@@ -34,6 +34,56 @@ void packbits(TensorView x, const std::string& bitorder, TensorView y) {
       << "PackBits failed with error code " << cudaGetErrorString(status);
 }
 
+namespace {
+
+constexpr int kSegmentPackbitsScanThreads = 128;
+
+template <typename IdType>
+__global__ void SegmentPackBitsIndptrKernel(const IdType* input, int32_t* output,
+                                            int64_t num_segments) {
+  using BlockScan = cub::BlockScan<int32_t, kSegmentPackbitsScanThreads>;
+  __shared__ typename BlockScan::TempStorage storage;
+
+  const int i = threadIdx.x;
+  int32_t bytes = 0;
+  if (i < num_segments) {
+    const int64_t bits = static_cast<int64_t>(input[i + 1]) - input[i];
+    bytes = (bits + 7) / 8;
+  }
+  BlockScan(storage).InclusiveSum(bytes, bytes);
+  if (i == 0) output[0] = 0;
+  if (i < num_segments) output[i + 1] = bytes;
+}
+
+}  // namespace
+
+void segment_packbits_indptr(TensorView input, TensorView output) {
+  CHECK_INPUT(input);
+  CHECK_INPUT_AND_TYPE(output, dl_int32);
+  CHECK_DEVICE(output, input);
+  CHECK_DIM(1, input);
+  CHECK_DIM(1, output);
+  CHECK_SHAPE(input, output);
+  const int64_t num_segments = input.size(0) - 1;
+  TVM_FFI_ICHECK_GT(num_segments, 0);
+  TVM_FFI_ICHECK_LE(num_segments, kSegmentPackbitsScanThreads);
+
+  ffi::CUDADeviceGuard device_guard(input.device().device_id);
+  auto stream = get_stream(input.device());
+  auto* packed_indptr = static_cast<int32_t*>(output.data_ptr());
+  if (input.dtype() == dl_int32) {
+    SegmentPackBitsIndptrKernel<<<1, kSegmentPackbitsScanThreads, 0, stream>>>(
+        static_cast<const int32_t*>(input.data_ptr()), packed_indptr, num_segments);
+  } else {
+    CHECK_INPUT_TYPE(input, dl_int64);
+    SegmentPackBitsIndptrKernel<<<1, kSegmentPackbitsScanThreads, 0, stream>>>(
+        static_cast<const int64_t*>(input.data_ptr()), packed_indptr, num_segments);
+  }
+  const auto status = cudaGetLastError();
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "SegmentPackBitsIndptr failed with error code " << cudaGetErrorString(status);
+}
+
 void segment_packbits(TensorView x, TensorView input_indptr, TensorView output_indptr,
                       const std::string& bitorder, TensorView y) {
   CHECK_INPUT(x);
