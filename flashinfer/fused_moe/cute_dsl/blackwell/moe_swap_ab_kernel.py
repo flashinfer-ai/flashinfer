@@ -395,6 +395,31 @@ def _bulk_stmatrix4(destination, word0, word1, word2, word3, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _bulk_load_sw128_u32x4(source, loc=None, ip=None):
+    """Load 16 bytes from SW128-swizzled shared memory matching _bulk_stmatrix4."""
+    i32 = ir.IntegerType.get_signless(32)
+    address = cutlass.Int32(source.toint(loc=loc, ip=ip))
+    address = address ^ ((address >> 3) & 0x70)
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([i32, i32, i32, i32]),
+        [address.ir_value(loc=loc, ip=ip)],
+        "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(i32, res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(i32, res, [1], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(i32, res, [2], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(i32, res, [3], loc=loc, ip=ip)),
+    )
+
+
 # The 16x32 TMEM transpose follows the NVFP4 MegaMoE epilogue. Each lane
 # receives one token's 16 contiguous channels. SF32 combines two adjacent
 # fragments when computing its scale; SF16 uses one fragment.
@@ -601,6 +626,7 @@ class Sm100BlockScaledMoeEpilogue:
         self.bulk_tokens = 0
         self.overlap_acc = False
         self.overlap_activation_steps = 0
+        self.overlap_bulk_steps = 0
         self.bulk_stages = 0
         self.tile_n = mma_tiler_mnk[1]
         self.activation_type = activation_type
@@ -636,87 +662,95 @@ class Sm100BlockScaledMoeEpilogue:
         self.transpose_barrier = pipeline.NamedBarrier(6, 128)
 
     @cute.jit
-    def _activate(self, up, gate, alpha):
-        result = cute.make_rmem_tensor((16,), cutlass.Float32)
-        for i in cutlass.range_constexpr(0, 16, 2):
-            u = cute.arch.mul_packed_f32x2((up[i], up[i + 1]), (alpha, alpha))
-            if cutlass.const_expr(self.nongated):
-                if cutlass.const_expr(
-                    self.activation_type == ActivationType.ClampedRelu2.value
-                ):
-                    limit = self.clamped_relu2_limit
-                    inv_limit = self.clamped_relu2_inv_limit
-                    u = cute.arch.mul_packed_f32x2(u, (inv_limit, inv_limit))
-                    u = cute.arch.mul_packed_f32x2(
-                        (
-                            tanh_f32(u[0], fastmath=True),
-                            tanh_f32(u[1], fastmath=True),
-                        ),
-                        (limit, limit),
-                    )
-                relu = (
-                    cute.arch.fmax(u[0], cutlass.Float32(0.0)),
-                    cute.arch.fmax(u[1], cutlass.Float32(0.0)),
+    def _activate_pair(self, u0, u1, g0, g1, a0, a1):
+        u = cute.arch.mul_packed_f32x2((u0, u1), (a0, a1))
+        if cutlass.const_expr(self.nongated):
+            if cutlass.const_expr(
+                self.activation_type == ActivationType.ClampedRelu2.value
+            ):
+                limit = self.clamped_relu2_limit
+                inv_limit = self.clamped_relu2_inv_limit
+                u = cute.arch.mul_packed_f32x2(u, (inv_limit, inv_limit))
+                u = cute.arch.mul_packed_f32x2(
+                    (
+                        tanh_f32(u[0], fastmath=True),
+                        tanh_f32(u[1], fastmath=True),
+                    ),
+                    (limit, limit),
                 )
-                result[i], result[i + 1] = cute.arch.mul_packed_f32x2(relu, relu)
-            elif cutlass.const_expr(self.gated):
-                g = cute.arch.mul_packed_f32x2((gate[i], gate[i + 1]), (alpha, alpha))
-                if cutlass.const_expr(self.situ_beta is not None):
-                    if cutlass.const_expr(self.situ_linear_beta is not None):
-                        linear_beta = cutlass.Float32(self.situ_linear_beta)
-                        inv_beta = cutlass.Float32(
-                            f32_reciprocal(self.situ_linear_beta)
-                        )
-                        u = (
-                            linear_beta * tanh_f32(u[0] * inv_beta, fastmath=True),
-                            linear_beta * tanh_f32(u[1] * inv_beta, fastmath=True),
-                        )
-                    g = (
-                        situ_f32(g[0], self.situ_beta, fastmath=True),
-                        situ_f32(g[1], self.situ_beta, fastmath=True),
+            relu = (
+                cute.arch.fmax(u[0], cutlass.Float32(0.0)),
+                cute.arch.fmax(u[1], cutlass.Float32(0.0)),
+            )
+            return cute.arch.mul_packed_f32x2(relu, relu)
+        elif cutlass.const_expr(self.gated):
+            g = cute.arch.mul_packed_f32x2((g0, g1), (a0, a1))
+            if cutlass.const_expr(self.situ_beta is not None):
+                if cutlass.const_expr(self.situ_linear_beta is not None):
+                    linear_beta = cutlass.Float32(self.situ_linear_beta)
+                    inv_beta = cutlass.Float32(f32_reciprocal(self.situ_linear_beta))
+                    u = (
+                        linear_beta * tanh_f32(u[0] * inv_beta, fastmath=True),
+                        linear_beta * tanh_f32(u[1] * inv_beta, fastmath=True),
                     )
-                elif cutlass.const_expr(
-                    self.activation_type == ActivationType.GegluTanh.value
-                ):
-                    g = (
-                        gelu_tanh_f32(g[0], fastmath=True),
-                        gelu_tanh_f32(g[1], fastmath=True),
-                    )
-                elif cutlass.const_expr(
-                    self.activation_type == ActivationType.Swiglu.value
-                ):
+                g = (
+                    situ_f32(g[0], self.situ_beta, fastmath=True),
+                    situ_f32(g[1], self.situ_beta, fastmath=True),
+                )
+            elif cutlass.const_expr(
+                self.activation_type == ActivationType.GegluTanh.value
+            ):
+                g = (
+                    gelu_tanh_f32(g[0], fastmath=True),
+                    gelu_tanh_f32(g[1], fastmath=True),
+                )
+            elif cutlass.const_expr(
+                self.activation_type == ActivationType.Swiglu.value
+            ):
+                if cutlass.const_expr(self.swiglu_limit != float("inf")):
                     limit = cutlass.Float32(self.swiglu_limit)
                     g = (fmin(g[0], limit, nan=True), fmin(g[1], limit, nan=True))
                     u = (
                         -fmin(-fmin(u[0], limit, nan=True), limit, nan=True),
                         -fmin(-fmin(u[1], limit, nan=True), limit, nan=True),
                     )
-                    neg_alpha_log2e = -(
-                        cutlass.Float32(self.swiglu_alpha)
-                        * cutlass.Float32(1.4426950408889634)
-                    )
-                    arg = cute.arch.mul_packed_f32x2(
-                        g,
-                        (neg_alpha_log2e, neg_alpha_log2e),
-                    )
-                    exp = cute.arch.add_packed_f32x2(
-                        (
-                            cute.math.exp2(arg[0], fastmath=True),
-                            cute.math.exp2(arg[1], fastmath=True),
-                        ),
-                        (cutlass.Float32(1.0), cutlass.Float32(1.0)),
-                    )
-                    g = cute.arch.mul_packed_f32x2(
-                        g, (cute.arch.rcp_approx(exp[0]), cute.arch.rcp_approx(exp[1]))
-                    )
-                    u = cute.arch.add_packed_f32x2(
-                        u,
-                        (
-                            cutlass.Float32(self.swiglu_beta),
-                            cutlass.Float32(self.swiglu_beta),
-                        ),
-                    )
-                result[i], result[i + 1] = cute.arch.mul_packed_f32x2(u, g)
+                neg_alpha_log2e = -(
+                    cutlass.Float32(self.swiglu_alpha)
+                    * cutlass.Float32(1.4426950408889634)
+                )
+                arg = cute.arch.mul_packed_f32x2(
+                    g,
+                    (neg_alpha_log2e, neg_alpha_log2e),
+                )
+                exp = cute.arch.add_packed_f32x2(
+                    (
+                        cute.math.exp2(arg[0], fastmath=True),
+                        cute.math.exp2(arg[1], fastmath=True),
+                    ),
+                    (cutlass.Float32(1.0), cutlass.Float32(1.0)),
+                )
+                g = cute.arch.mul_packed_f32x2(
+                    g, (cute.arch.rcp_approx(exp[0]), cute.arch.rcp_approx(exp[1]))
+                )
+                u = cute.arch.add_packed_f32x2(
+                    u,
+                    (
+                        cutlass.Float32(self.swiglu_beta),
+                        cutlass.Float32(self.swiglu_beta),
+                    ),
+                )
+            return cute.arch.mul_packed_f32x2(u, g)
+        return u
+
+    @cute.jit
+    def _activate(self, up, gate, alpha):
+        result = cute.make_rmem_tensor((16,), cutlass.Float32)
+        for i in cutlass.range_constexpr(0, 16, 2):
+            g0 = gate[i] if cutlass.const_expr(self.gated) else cutlass.Float32(0.0)
+            g1 = gate[i + 1] if cutlass.const_expr(self.gated) else cutlass.Float32(0.0)
+            result[i], result[i + 1] = self._activate_pair(
+                up[i], up[i + 1], g0, g1, alpha, alpha
+            )
         return result
 
     @cute.jit
@@ -1135,7 +1169,8 @@ class Sm100BlockScaledMoeEpilogue:
                     )
                 scale = alpha * route_scale
                 if cutlass.const_expr(
-                    self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
+                    self.scatter_output
+                    and self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
                 ):
                     # Match the former metadata buffer's rounding before
                     # multiplying the FP32 accumulator.
@@ -1146,7 +1181,7 @@ class Sm100BlockScaledMoeEpilogue:
         return output_rows, output_scales
 
     @cute.jit
-    def _run_bulk(
+    def run_bulk_tile(
         self,
         acc_tensor,
         output_tensor,
@@ -1161,16 +1196,29 @@ class Sm100BlockScaledMoeEpilogue:
         smem_scratch,
         acc_pipeline,
         acc_state,
+        channel_stride: cutlass.Constexpr,
+        channel_tiles: cutlass.Constexpr,
+        bulk_stage,
     ):
+        """Unified Ld16x256b + stmatrix.trans bulk epilogue for FC2 and BF16 FC1.
+
+        Handles full slabs via 2D TMA stores on a persistent cross-tile stage
+        ring and partial tail slabs via coalesced bank-conflict-free LDS.128 ->
+        STG.128 directly from the transposed SW128 SMEM buffer. Releases
+        acc_pipeline as soon as the final protected TMEM read completes.
+        """
         warp = (tidx // 32) % 4
         lane = tidx % 32
         tokens = self.bulk_tokens
         stages = self.bulk_stages
-        if cutlass.const_expr(tokens not in (32, 64)):
-            raise ValueError("Unsupported FC2 bulk token slab")
+        if cutlass.const_expr(tokens not in (16, 32, 64)):
+            raise ValueError("Unsupported bulk epilogue token slab")
+        bulk_channels = 64 if self.gated else 128
+        tma_warps = 1 if self.gated else 2
         uniform_scale = alpha
         if cutlass.const_expr(
-            self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
+            self.scatter_output
+            and self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
         ):
             uniform_scale = cutlass.Float32(self.final_scale_dtype(uniform_scale))
         scales = None
@@ -1186,155 +1234,262 @@ class Sm100BlockScaledMoeEpilogue:
             )
         shared_all = cute.make_tensor(
             cute.recast_ptr(smem_scratch, dtype=self.output_dtype),
-            cute.make_layout((tokens * 128, stages), stride=(1, tokens * 128)),
+            cute.make_layout(
+                (tokens * bulk_channels, stages), stride=(1, tokens * bulk_channels)
+            ),
         )
         groups = self.tile_n // tokens
-        for step in cutlass.range_constexpr(groups):
-            group = step
+        slabs = channel_tiles * groups
+        release_step = self.overlap_bulk_steps - 1 if self.overlap_acc else slabs - 1
+        all_slabs_full = (valid_tokens >= self.tile_n) & (
+            (channel_start + (channel_tiles - 1) * channel_stride)
+            < output_tensor.shape[1] * (2 if self.gated else 1)
+        )
+        ld_atom = cute.make_copy_atom(
+            tcgen05.Ld16x256bOp(tcgen05.Repetition(tokens // 8)),
+            cutlass.Float32,
+        )
+        for step in cutlass.range_constexpr(slabs):
             if cutlass.const_expr(self.overlap_acc):
-                # Consume the shared interval first without two epilogue copies.
-                rotated_group = (step + groups - 64 // tokens) % groups
-                group = (
-                    step + (1 - acc_state.phase) * (groups - 64 // tokens)
-                ) % groups
-            if (group + 1) * tokens <= valid_tokens:
-                shared = shared_all[None, step % stages]
+                rot_slab = (step + slabs - self.overlap_bulk_steps) % slabs
+                slab = (
+                    step + (1 - acc_state.phase) * (slabs - self.overlap_bulk_steps)
+                ) % slabs
+            else:
+                rot_slab = step
+                slab = step
+            channel_tile = slab // groups
+            group = slab % groups
+            out_channel = (channel_start + channel_tile * channel_stride) // (
+                2 if self.gated else 1
+            )
+            do_release = step == release_step
+            if group * tokens < valid_tokens and out_channel < output_tensor.shape[1]:
                 ptr = (
                     acc_tensor.iterator
-                    + cute.assume(group * tokens, divby=32)
+                    + cute.assume(
+                        channel_tile * max(32, self.tile_n) + group * tokens,
+                        divby=min(32, tokens),
+                    )
                     + cute.assume(warp * (32 << 16), divby=32)
                 )
-                # Ld16x256 assigns lane//4 to one of 8 channels and lane%4
-                # to a pair of tokens. Alternate register pairs select the
-                # second 8 channels; subsequent quartets select 8 more tokens.
-                # After conversion this is stmatrix.trans's native fragment.
-                packed = cute.make_rmem_tensor((tokens,), self.output_dtype)
-                for half in cutlass.range_constexpr(2):
-                    values = cute.make_rmem_tensor((tokens // 2,), cutlass.Float32)
+                # Hoist per-token scale shuffles once per 8-token group (4x
+                # fewer SHFL.IDX than per-pair inside both halves).
+                scale_pairs = None
+                if cutlass.const_expr(self.use_per_token_scale):
+                    scale_pairs = cute.make_rmem_tensor((tokens // 4,), cutlass.Float32)
+                    grp_p1 = step % groups
+                    grp_p0 = rot_slab % groups
+                    lane_off = (grp_p1 * tokens) % 32
+                    for token8 in cutlass.range_constexpr(tokens // 8):
+                        scale = scales[(grp_p1 * tokens + token8 * 8) // 32]
+                        if cutlass.const_expr(self.overlap_acc):
+                            scale = cutlass.select_(
+                                acc_state.phase == 0,
+                                scales[(grp_p0 * tokens + token8 * 8) // 32],
+                                scale,
+                            )
+                        tok = (lane_off + token8 * 8 + (lane % 4) * 2) % 32
+                        scale_pairs[token8 * 2] = cute.arch.shuffle_sync(scale, tok)
+                        scale_pairs[token8 * 2 + 1] = cute.arch.shuffle_sync(
+                            scale, tok + 1
+                        )
+                if cutlass.const_expr(self.gated):
+                    up = cute.make_rmem_tensor((tokens // 2,), cutlass.Float32)
+                    gate = cute.make_rmem_tensor((tokens // 2,), cutlass.Float32)
                     cute.copy(
-                        cute.make_copy_atom(
-                            tcgen05.Ld16x256bOp(tcgen05.Repetition(tokens // 8)),
-                            cutlass.Float32,
-                        ),
-                        _blockscaled_tmem_view(ptr + (half * 16 << 16), 16, tokens),
-                        _blockscaled_rmem_view(values, tokens // 2),
+                        ld_atom,
+                        _blockscaled_tmem_view(ptr, 16, tokens),
+                        _blockscaled_rmem_view(up, tokens // 2),
                     )
-                    if cutlass.const_expr(
-                        self.overlap_acc and (step + 1) * tokens == 64 and half == 1
-                    ):
-                        # The next MMA overlaps only these 64 columns. Complete
-                        # every TMEM read before either CTA releases ownership.
+                    cute.copy(
+                        ld_atom,
+                        _blockscaled_tmem_view(ptr + (16 << 16), 16, tokens),
+                        _blockscaled_rmem_view(gate, tokens // 2),
+                    )
+                    if cutlass.const_expr(do_release):
                         cute.arch.fence_view_async_tmem_load()
                         acc_pipeline.consumer_release(acc_state)
-                    if cutlass.const_expr(self.use_per_token_scale):
+                    values = cute.make_rmem_tensor((tokens // 2,), cutlass.Float32)
+                    for i in cutlass.range_constexpr(0, tokens // 2, 2):
+                        s0 = (
+                            scale_pairs[(i // 4) * 2]
+                            if cutlass.const_expr(self.use_per_token_scale)
+                            else uniform_scale
+                        )
+                        s1 = (
+                            scale_pairs[(i // 4) * 2 + 1]
+                            if cutlass.const_expr(self.use_per_token_scale)
+                            else uniform_scale
+                        )
+                        values[i], values[i + 1] = self._activate_pair(
+                            up[i], up[i + 1], gate[i], gate[i + 1], s0, s1
+                        )
+                    packed = cute.make_rmem_tensor((tokens // 2,), self.output_dtype)
+                    packed.store(values.load().to(self.output_dtype))
+                else:
+                    packed = cute.make_rmem_tensor((tokens,), self.output_dtype)
+                    z = cutlass.Float32(0.0)
+                    for half in cutlass.range_constexpr(2):
+                        values = cute.make_rmem_tensor((tokens // 2,), cutlass.Float32)
+                        cute.copy(
+                            ld_atom,
+                            _blockscaled_tmem_view(ptr + (half * 16 << 16), 16, tokens),
+                            _blockscaled_rmem_view(values, tokens // 2),
+                        )
+                        if cutlass.const_expr(do_release and half == 1):
+                            cute.arch.fence_view_async_tmem_load()
+                            acc_pipeline.consumer_release(acc_state)
                         for i in cutlass.range_constexpr(0, tokens // 2, 2):
-                            token = (i // 4) * 8 + (lane % 4) * 2
-                            # Keep both register indices static when rotating.
-                            scale = scales[step * (tokens // 32) + i // 16]
-                            if cutlass.const_expr(self.overlap_acc):
-                                scale = cutlass.select_(
-                                    acc_state.phase == 0,
-                                    scales[rotated_group * (tokens // 32) + i // 16],
-                                    scale,
+                            s0 = (
+                                scale_pairs[(i // 4) * 2]
+                                if cutlass.const_expr(self.use_per_token_scale)
+                                else uniform_scale
+                            )
+                            s1 = (
+                                scale_pairs[(i // 4) * 2 + 1]
+                                if cutlass.const_expr(self.use_per_token_scale)
+                                else uniform_scale
+                            )
+                            if cutlass.const_expr(self.nongated):
+                                values[i], values[i + 1] = self._activate_pair(
+                                    values[i], values[i + 1], z, z, s0, s1
                                 )
-                            scale_pair = (
-                                cute.arch.shuffle_sync(scale, token % 32),
-                                cute.arch.shuffle_sync(scale, (token + 1) % 32),
-                            )
-                            values[i], values[i + 1] = cute.arch.mul_packed_f32x2(
-                                (values[i], values[i + 1]), scale_pair
-                            )
-                    else:
-                        for i in cutlass.range_constexpr(0, tokens // 2, 2):
-                            values[i], values[i + 1] = cute.arch.mul_packed_f32x2(
-                                (values[i], values[i + 1]),
-                                (uniform_scale, uniform_scale),
-                            )
-                    converted = cute.make_tensor(
-                        packed.iterator + half * (tokens // 2),
-                        cute.make_layout((tokens // 2,)),
-                    )
-                    converted.store(values.load().to(self.output_dtype))
+                            else:
+                                values[i], values[i + 1] = cute.arch.mul_packed_f32x2(
+                                    (values[i], values[i + 1]), (s0, s1)
+                                )
+                        converted = cute.make_tensor(
+                            packed.iterator + half * (tokens // 2),
+                            cute.make_layout((tokens // 2,)),
+                        )
+                        converted.store(values.load().to(self.output_dtype))
                 words = cute.recast_tensor(packed, cutlass.Uint32)
-                # Wait only before overwriting the shared stage.
-                if cutlass.const_expr(step >= stages):
-                    cute.arch.cp_async_bulk_wait_group(stages - 1, read=True)
+                if cutlass.const_expr(slabs >= stages):
+                    # Compile-time stage indexing keeps SMEM bases constant and
+                    # avoids per-slab barrier overhead when a tile fills the ring.
+                    # If any slab in this tile is partial or channel-OOB, drain
+                    # all in-flight TMA reads before reusing a stage.
+                    if cutlass.const_expr(step >= stages):
+                        if warp < tma_warps and lane == 0:
+                            if all_slabs_full:
+                                cute.arch.cp_async_bulk_wait_group(
+                                    stages - 1, read=True
+                                )
+                            else:
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        self.transpose_barrier.arrive_and_wait()
+                    shared = shared_all[None, step % stages]
+                else:
+                    # Single-slab low-latency tiles with double-buffered SMEM
+                    # overlap TMA S2G stores across consecutive tiles.
+                    if bulk_stage >= stages:
+                        if warp < tma_warps and lane == 0:
+                            cute.arch.cp_async_bulk_wait_group(stages - 1, read=True)
+                        self.transpose_barrier.arrive_and_wait()
+                    shared = shared_all[None, bulk_stage % stages]
+                if cutlass.const_expr(self.gated):
+                    for pair in cutlass.range_constexpr(tokens // 16):
+                        address = (
+                            shared.iterator
+                            + (pair * 16 + (lane // 16) * 8 + (lane % 8)) * 64
+                            + warp * 16
+                            + ((lane // 8) % 2) * 8
+                        )
+                        _bulk_stmatrix4(
+                            address,
+                            words[pair * 4],
+                            words[pair * 4 + 1],
+                            words[pair * 4 + 2],
+                            words[pair * 4 + 3],
+                        )
+                else:
+                    for token8 in cutlass.range_constexpr(tokens // 8):
+                        address = (
+                            shared.iterator
+                            + (warp // 2) * tokens * 64
+                            + (token8 * 8 + lane % 8) * 64
+                            + (warp % 2) * 32
+                            + (lane // 8) * 8
+                        )
+                        _bulk_stmatrix4(
+                            address,
+                            words[token8 * 2],
+                            words[token8 * 2 + 1],
+                            words[tokens // 4 + token8 * 2],
+                            words[tokens // 4 + token8 * 2 + 1],
+                        )
+                if (group + 1) * tokens <= valid_tokens:
+                    cute.arch.fence_proxy("async.shared", space="cta")
                     self.transpose_barrier.arrive_and_wait()
-                for token8 in cutlass.range_constexpr(tokens // 8):
-                    address = (
-                        shared.iterator
-                        + (warp // 2) * tokens * 64
-                        + (token8 * 8 + lane % 8) * 64
-                        + (warp % 2) * 32
-                        + (lane // 8) * 8
-                    )
-                    _bulk_stmatrix4(
-                        address,
-                        words[token8 * 2],
-                        words[token8 * 2 + 1],
-                        words[tokens // 4 + token8 * 2],
-                        words[tokens // 4 + token8 * 2 + 1],
-                    )
-                cute.arch.fence_proxy("async.shared", space="cta")
-                self.transpose_barrier.arrive_and_wait()
-                if warp < 2:
-                    with cute.arch.elect_one():
+                    if warp < tma_warps and lane == 0:
                         _bulk_tensor_store(
                             tma_output,
                             shared.iterator + warp * tokens * 64,
-                            channel_start + warp * 64,
+                            out_channel + warp * 64,
                             route_start + group * tokens,
                         )
-                    cute.arch.cp_async_bulk_commit_group()
-            elif group * tokens < valid_tokens:
-                for sub in cutlass.range_constexpr(tokens // 32):
-                    token_start = group * tokens + sub * 32
-                    if token_start < valid_tokens:
-                        scale = uniform_scale
-                        if cutlass.const_expr(self.use_per_token_scale):
-                            scale = scales[step * (tokens // 32) + sub]
-                            if cutlass.const_expr(self.overlap_acc):
-                                scale = cutlass.select_(
-                                    acc_state.phase == 0,
-                                    scales[rotated_group * (tokens // 32) + sub],
-                                    scale,
+                        cute.arch.cp_async_bulk_commit_group()
+                    if cutlass.const_expr(slabs < stages):
+                        bulk_stage = bulk_stage + 1
+                else:
+                    # Partial tail slab: store exact live rows from SW128 SMEM
+                    # with coalesced 128-bit vector stores (zero padding writes).
+                    self.transpose_barrier.arrive_and_wait()
+                    rem_rows = valid_tokens - group * tokens
+                    vec_buf = cute.make_rmem_tensor((4,), cutlass.Uint32)
+                    if cutlass.const_expr(self.gated):
+                        vec = tidx & 7
+                        row_base = tidx >> 3
+                        for wave in cutlass.range_constexpr(cute.ceil_div(tokens, 16)):
+                            r = row_base + wave * 16
+                            if r < rem_rows:
+                                u0, u1, u2, u3 = _bulk_load_sw128_u32x4(
+                                    shared.iterator + r * 64 + vec * 8
                                 )
-                        self._run_token_group(
-                            acc_tensor,
-                            output_tensor,
-                            None,
-                            alpha,
-                            None,
-                            per_token_scale,
-                            token_mapping,
-                            channel_start,
-                            route_start,
-                            valid_tokens,
-                            tidx,
-                            smem_scratch,
-                            token_start,
-                            route_start + token_start + lane,
-                            scale,
-                            self.overlap_acc
-                            and (step + 1) * tokens == 64
-                            and sub + 1 == tokens // 32,
-                            acc_pipeline,
-                            acc_state,
-                        )
-                    elif cutlass.const_expr(
-                        self.overlap_acc
-                        and (step + 1) * tokens == 64
-                        and sub + 1 == tokens // 32
-                    ):
-                        cute.arch.fence_view_async_tmem_load()
-                        acc_pipeline.consumer_release(acc_state)
-            elif cutlass.const_expr(self.overlap_acc and (step + 1) * tokens == 64):
-                # A skipped overlap group has no live TMEM values.
+                                vec_buf[0] = u0
+                                vec_buf[1] = u1
+                                vec_buf[2] = u2
+                                vec_buf[3] = u3
+                                self._store_converted(
+                                    vec_buf,
+                                    output_tensor,
+                                    route_start + group * tokens + r,
+                                    out_channel + vec * 8,
+                                )
+                    else:
+                        half = (tidx >> 3) & 1
+                        vec = tidx & 7
+                        row_base = tidx >> 4
+                        for wave in cutlass.range_constexpr(cute.ceil_div(tokens, 8)):
+                            r = row_base + wave * 8
+                            if r < rem_rows:
+                                u0, u1, u2, u3 = _bulk_load_sw128_u32x4(
+                                    shared.iterator
+                                    + half * tokens * 64
+                                    + r * 64
+                                    + vec * 8
+                                )
+                                vec_buf[0] = u0
+                                vec_buf[1] = u1
+                                vec_buf[2] = u2
+                                vec_buf[3] = u3
+                                self._store_converted(
+                                    vec_buf,
+                                    output_tensor,
+                                    route_start + group * tokens + r,
+                                    out_channel + half * 64 + vec * 8,
+                                )
+                    self.transpose_barrier.arrive_and_wait()
+            elif cutlass.const_expr(do_release):
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_state)
-        if valid_tokens >= tokens:
-            cute.arch.cp_async_bulk_wait_group(0, read=True)
-            self.transpose_barrier.arrive_and_wait()
+        if cutlass.const_expr(slabs >= stages):
+            if valid_tokens >= tokens:
+                if warp < tma_warps and lane == 0:
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                self.transpose_barrier.arrive_and_wait()
+        return bulk_stage
 
     @cute.jit
     def run(
@@ -1357,29 +1512,7 @@ class Sm100BlockScaledMoeEpilogue:
         tma_output=None,
     ):
         lane = tidx % 32
-        if cutlass.const_expr(self.bulk_tokens > 0):
-            # A final two-CTA channel tile can have no live channels in its
-            # second CTA. Avoid issuing a zero-byte global bulk copy there.
-            if channel_start < output_tensor.shape[1]:
-                self._run_bulk(
-                    acc_tensor,
-                    output_tensor,
-                    tma_output,
-                    alpha,
-                    per_token_scale,
-                    token_mapping,
-                    channel_start,
-                    route_start,
-                    valid_tokens,
-                    tidx,
-                    smem_scratch,
-                    acc_pipeline,
-                    acc_state,
-                )
-            elif cutlass.const_expr(self.overlap_acc):
-                # This CTA has no live output channels, hence no TMEM reads.
-                acc_pipeline.consumer_release(acc_state)
-        elif cutlass.const_expr(self.scatter_output):
+        if cutlass.const_expr(self.scatter_output):
             # Fetch the whole tile's routing metadata before its stores. Keeping
             # the slab indices static preserves these values in registers.
             groups = max(1, self.tile_n // 32)
@@ -1550,11 +1683,19 @@ class Sm100BlockScaledGroupedGemmKernel:
             scatter_output,
             use_fused_finalize,
             generate_sfc,
+            activation_type,
         )
+        self.bulk_channels = (
+            64
+            if activation_type
+            in (ActivationType.Swiglu.value, ActivationType.GegluTanh.value)
+            else 128
+        )
+        self.bulk_row_bytes = self.bulk_channels * self.bulk_output_bytes
         max_release_cols = (
             cute.arch.get_max_tmem_alloc_cols("sm_100") // 2
             if overlap_activation_accumulators is not False
-            else 64
+            else 128
         )
         if k_steps is None:
             k_steps = self._select_k_steps(
@@ -1565,7 +1706,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 num_stages,
                 overlap_activation_accumulators,
                 max_release_cols,
-                self.bulk_output_bytes,
+                self.bulk_row_bytes,
                 use_dynamic_scheduler,
                 num_tile_info_stages,
                 self.operand_alignment,
@@ -1683,16 +1824,21 @@ class Sm100BlockScaledGroupedGemmKernel:
 
     @staticmethod
     def bulk_output_element_bytes(
-        route_tile, output_dtype, scatter_output, use_fused_finalize, generate_sfc
+        route_tile,
+        output_dtype,
+        scatter_output,
+        use_fused_finalize,
+        generate_sfc,
+        activation_type=None,
     ):
         return (
             output_dtype.width // 8
             if (
-                scatter_output
+                (scatter_output or activation_type is not None)
                 and not use_fused_finalize
                 and output_dtype in (cutlass.BFloat16, cutlass.Float16)
                 and not generate_sfc
-                and route_tile >= 128
+                and route_tile >= 16
             )
             else 0
         )
@@ -1757,13 +1903,18 @@ class Sm100BlockScaledGroupedGemmKernel:
         ) * 128 + operand_alignment
 
     @staticmethod
-    def _epilogue_storage(available_bytes, element_bytes):
-        if element_bytes:
-            # Supported TMEM/stmatrix slabs, in preference order.
-            # Double-buffered (32, 2) fits in 16 KB so tight prefill tiles can
-            # retain an extra operand stage without dropping TMA pipelining.
-            for tokens, stages in ((64, 2), (32, 2), (64, 1), (32, 1)):
-                scratch_bytes = tokens * 128 * stages * element_bytes
+    def _epilogue_storage(available_bytes, row_bytes, route_tile=128):
+        if row_bytes:
+            # Supported TMEM/stmatrix slabs, in preference order by route_tile.
+            # Double-buffered slabs overlap TMA S2G stores across slabs/tiles.
+            if route_tile == 16:
+                candidates = ((16, 2), (16, 1))
+            elif route_tile == 32:
+                candidates = ((32, 2), (32, 1), (16, 2), (16, 1))
+            else:
+                candidates = ((64, 2), (32, 2), (64, 1), (32, 1))
+            for tokens, stages in candidates:
+                scratch_bytes = tokens * stages * row_bytes
                 if scratch_bytes <= available_bytes:
                     return tokens, stages, scratch_bytes
         return 0, 0, 128 * 4
@@ -1772,13 +1923,14 @@ class Sm100BlockScaledGroupedGemmKernel:
     def _operand_stage_capacity(
         cls,
         stage_bytes,
-        bulk_output_bytes,
+        bulk_row_bytes,
         acc_stages,
         use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
         gather_input=False,
         cta_group_size=1,
+        route_tile=128,
     ):
         capacity = utils.get_smem_capacity_in_bytes("sm_100")
         available_1 = (
@@ -1794,16 +1946,24 @@ class Sm100BlockScaledGroupedGemmKernel:
                 cta_group_size,
             )
         )
-        # Reserve double-buffered (32, 2) bulk scratch (16 KB) when sizing
-        # operand stages so prefill tiles never drop TMA double-buffering to
-        # gain an extra operand stage; _configure_pipeline_storage upgrades to
-        # (64, 2) whenever 32 KB fits in the remaining SMEM.
-        min_bulk_bytes = 32 * 128 * 2 * bulk_output_bytes
-        fallback_bulk_bytes = 32 * 128 * bulk_output_bytes
-        if bulk_output_bytes and min_bulk_bytes <= available_1:
-            scratch_bytes = min_bulk_bytes
-        elif bulk_output_bytes and fallback_bulk_bytes <= available_1:
-            scratch_bytes = fallback_bulk_bytes
+        # On low-latency tiles (route_tile <= 32), reserve single-buffered bulk
+        # scratch so operand stage counts never drop, while upgrading to
+        # double-buffering whenever remaining SMEM fits. On prefill tiles
+        # (route_tile >= 64), reserve double-buffered (32, 2) scratch so TMA
+        # pipelining is preserved and upgrade to (64, 2) when 32 KB fits.
+        if bulk_row_bytes:
+            if route_tile <= 32:
+                preferred_bytes = route_tile * bulk_row_bytes
+                fallback_bytes = 16 * bulk_row_bytes
+            else:
+                preferred_bytes = 32 * 2 * bulk_row_bytes
+                fallback_bytes = 32 * bulk_row_bytes
+            if preferred_bytes <= available_1:
+                scratch_bytes = preferred_bytes
+            elif fallback_bytes <= available_1:
+                scratch_bytes = fallback_bytes
+            else:
+                scratch_bytes = 128 * 4
         else:
             scratch_bytes = 128 * 4
         stages = (capacity - scratch_bytes) // stage_bytes
@@ -1832,7 +1992,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         weight_dtype,
         sf_vec_size,
         max_release_cols,
-        bulk_output_bytes,
+        bulk_row_bytes,
         use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
@@ -1863,13 +2023,14 @@ class Sm100BlockScaledGroupedGemmKernel:
         )
         return cls._operand_stage_capacity(
             stage_bytes,
-            bulk_output_bytes,
+            bulk_row_bytes,
             acc_stages,
             use_dynamic_scheduler,
             num_tile_info_stages,
             operand_alignment,
             gather_input,
             cta_group_size,
+            route_tile,
         ), can_overlap
 
     @classmethod
@@ -1882,7 +2043,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         num_stages,
         overlap_activation_accumulators,
         max_release_cols,
-        bulk_output_bytes,
+        bulk_row_bytes,
         use_dynamic_scheduler,
         num_tile_info_stages,
         operand_alignment=128,
@@ -1901,8 +2062,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         acc_cols = allocated_n * channel_tiles
         tmem_capacity = cute.arch.get_max_tmem_alloc_cols("sm_100")
         preserve_overlap = 2 * acc_cols == tmem_capacity and (
-            overlap_activation_accumulators is not False
-            or (bulk_output_bytes > 0 and channel_tiles == 1)
+            overlap_activation_accumulators is not False or bulk_row_bytes > 0
         )
         minimum_stages = 2 if num_stages is None else num_stages
         selected_steps = None
@@ -1915,7 +2075,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 weight_dtype,
                 sf_vec_size,
                 max_release_cols,
-                bulk_output_bytes,
+                bulk_row_bytes,
                 use_dynamic_scheduler,
                 num_tile_info_stages,
                 operand_alignment,
@@ -1989,13 +2149,14 @@ class Sm100BlockScaledGroupedGemmKernel:
         if num_stages is None:
             num_stages = self._operand_stage_capacity(
                 stage_bytes,
-                self.bulk_output_bytes,
+                self.bulk_row_bytes,
                 self.acc_stages,
                 self.use_dynamic_scheduler,
                 self.num_tile_info_stages,
                 self.operand_alignment,
                 self.gather_input,
                 self.cta_group_size,
+                self.route_tile,
             )
             if num_stages < 1:
                 raise ValueError("Not enough SM100 shared memory for one operand stage")
@@ -2016,7 +2177,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             )
         )
         (self.epilogue.bulk_tokens, self.epilogue.bulk_stages, scratch_bytes) = (
-            self._epilogue_storage(available, self.bulk_output_bytes)
+            self._epilogue_storage(available, self.bulk_row_bytes, self.route_tile)
         )
         self.epilogue_scratch_floats = scratch_bytes // 4
         if available < scratch_bytes:
@@ -2401,18 +2562,22 @@ class Sm100BlockScaledGroupedGemmKernel:
         # Alternate overlapping accumulator windows while keeping scales
         # disjoint. The epilogue reads their shared interval before release.
         self.overlap_acc = (
-            self.can_overlap_accumulators
-            and self.channel_tiles == 1
-            and self.epilogue.bulk_tokens > 0
+            self.can_overlap_accumulators and self.epilogue.bulk_tokens > 0
         ) or self.overlap_activation_accumulators
-        # TMEM scale copies occupy four columns per 128-bit scale atom. The
-        # FC1 transpose works in 32-column slabs, so only ownership is rounded.
+        # TMEM scale copies occupy four columns per 128-bit scale atom. Round
+        # ownership to the epilogue's slab width so protected columns match.
         sf_footprint = self.sf_cols * self.channel_tiles + self.sfb_cols
-        self.protected_acc_cols = (
-            ((sf_footprint + 31) // 32) * 32
-            if self.overlap_activation_accumulators
-            else 64
-        )
+        if cutlass.const_expr(self.epilogue.bulk_tokens > 0):
+            self.protected_acc_cols = (
+                cute.ceil_div(max(64, sf_footprint), self.epilogue.bulk_tokens)
+                * self.epilogue.bulk_tokens
+            )
+            self.epilogue.overlap_bulk_steps = (
+                self.protected_acc_cols // self.epilogue.bulk_tokens
+            )
+        else:
+            self.protected_acc_cols = ((sf_footprint + 31) // 32) * 32
+            self.epilogue.overlap_bulk_steps = 0
         self.acc_window_stride = self.acc_cols - self.protected_acc_cols
         self.acc_reserved_cols = (
             self.acc_cols + self.acc_window_stride
@@ -3452,6 +3617,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             info_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
             )
+            bulk_stage = cutlass.Int32(0)
             tile, scheduled_expert, scheduled_valid, info_state = self.next_work(
                 info_pipe, info_state, sInfo, block, total_tiles
             )
@@ -3477,7 +3643,37 @@ class Sm100BlockScaledGroupedGemmKernel:
                 if cutlass.const_expr(self.enable_iket):
                     _iket.range_pop()
                     _iket.range_push("epi_body")
-                if cutlass.const_expr(self.overlap_activation_accumulators):
+                if cutlass.const_expr(self.epilogue.bulk_tokens > 0):
+                    epi_accumulator = cute.make_tensor(
+                        tmem_ptr
+                        + cute.assume(
+                            consumer.phase * self.acc_window_stride
+                            if self.overlap_acc
+                            else consumer.index * self.acc_cols,
+                            divby=32,
+                        ),
+                        acc_layout,
+                    )
+                    bulk_stage = Sm100BlockScaledMoeEpilogue.run_bulk_tile(
+                        epilogue,
+                        epi_accumulator,
+                        output,
+                        tma_output,
+                        alpha[expert],
+                        per_token_scale,
+                        token_mapping,
+                        channel_start,
+                        route_start,
+                        valid,
+                        tidx - 128,
+                        storage.epilogue_scratch.data_ptr(),
+                        acc_pipe,
+                        consumer,
+                        self.mma_m,
+                        self.channel_tiles,
+                        bulk_stage,
+                    )
+                elif cutlass.const_expr(self.overlap_activation_accumulators):
                     epi_accumulator = cute.make_tensor(
                         tmem_ptr
                         + cute.assume(
@@ -3538,8 +3734,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                             consumer,
                             tma_output,
                         )
-                cute.arch.fence_view_async_tmem_load()
-                if cutlass.const_expr(not self.overlap_acc):
+                if cutlass.const_expr(
+                    self.epilogue.bulk_tokens == 0 and not self.overlap_acc
+                ):
+                    cute.arch.fence_view_async_tmem_load()
                     acc_pipe.consumer_release(consumer)
                 if cutlass.const_expr(self.enable_iket):
                     _iket.range_pop()
@@ -3547,6 +3745,12 @@ class Sm100BlockScaledGroupedGemmKernel:
                 tile, scheduled_expert, scheduled_valid, info_state = self.next_work(
                     info_pipe, info_state, sInfo, tile + grid, total_tiles
                 )
+            if cutlass.const_expr(self.epilogue.bulk_tokens > 0):
+                epi_warp = warp - 4
+                epi_lane = tidx & 31
+                if bulk_stage > 0:
+                    if epi_warp < (1 if epilogue.gated else 2) and epi_lane == 0:
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
         else:
             if cutlass.const_expr(self.gather_input):
                 cute.arch.setmaxregister_decrease(128)
