@@ -597,15 +597,15 @@ def prepare_prefill(
     kv = state.get("kv_cache") if isinstance(state, Mapping) else None
     if not isinstance(kv, torch.Tensor):
         raise ValueError("cake_ddtree_prefill: state lacks a 'kv_cache' tensor")
+    if attention_backend is not None and attention_backend not in ATTENTION_BACKENDS:
+        raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}, got {attention_backend!r}")
+    if chunk is not None and int(chunk) < 1:
+        raise ValueError(f"chunk must be positive, got {chunk}")
     index = host._index(kv.device)
     device = torch.device("cuda", index)
     target = host.target_for(index)
     chunk = DEFAULT_CHUNK[target] if chunk is None else int(chunk)
-    if chunk < 1:
-        raise ValueError(f"chunk must be positive, got {chunk}")
     backend = default_attention_backend(target) if attention_backend is None else attention_backend
-    if backend not in ATTENTION_BACKENDS:
-        raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}, got {backend!r}")
     capacity = int(kv.shape[3]) if kv.dim() == 5 else -1
     if capacity < 64 or capacity % 64:
         raise ValueError(f"cake_ddtree_prefill: the capacity (kv_cache's 4th extent) must be a positive multiple of 64, got {capacity}")
