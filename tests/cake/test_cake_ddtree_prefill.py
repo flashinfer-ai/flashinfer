@@ -82,6 +82,17 @@ CASES = [
 ROUNDS = 8
 
 
+@pytest.fixture(autouse=True)
+def _float32_matmul():
+    """The reference's float32 products in IEEE float32, not TF32: PyTorch
+    containers set ``TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1``, which runs them in
+    TF32 unless ``allow_tf32`` is cleared."""
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = previous
+
+
 @pytest.fixture(scope="module")
 def model():
     import flashinfer.cake_ddtree_round as host
