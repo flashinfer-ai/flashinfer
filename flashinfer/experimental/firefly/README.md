@@ -59,7 +59,7 @@ H / 2 output columns) in die 0's memory and the second half in die 1's, as
 `[2, E, N / 2, ...]` tensors in one virtual address range
 (`weights.localize_weights`; N a multiple of 512, else that GEMM keeps the
 ordinary layout): `"split"` (or `True`) as their only copy, `"copy"` next to
-the ordinary weights. Where `schedule_sm107.die_schedule` holds, the grouped
+the ordinary weights. Where `schedule_die.die_schedule` holds, the grouped
 GEMMs read that layout and run each half's tiles on the SMs of the die that holds
 it (the die of each SM is probed once per device, `locality.sm_table`), with
 the same output bits: on short batches whose expected weight bytes reach
@@ -71,9 +71,9 @@ The short batches' GEMMs by die take one 128-row weight block per tile, not
 the weight pairs of the ordinary weights (`schedule_sm107.weight_pair_gate_up`,
 `weight_pair_down`: 0.92-1.01x the time of the pairs at M = 1-2048, geometric
 mean 0.98), and at H >= 4096 size their stages for the 327 KB
-of shared memory a CTA can use on SM107 (`schedule_sm107.die_cta_smem`; with
+of shared memory a CTA can use on SM107 (`schedule_die.die_cta_smem`; with
 the fused finalize only the gate/up, from H 5120): up to 0.94x the time. So
-do the long batches' 1-CTA down GEMMs by die (`schedule_sm107.die_long_down_smem`;
+do the long batches' 1-CTA down GEMMs by die (`schedule_die.die_long_down_smem`;
 fused at bn 256), and at H >= 4096 after a 1-CTA gate/up the down runs 1-CTA
 rather than as CTA pairs (`die_long_down`): 0.95-0.985x at M = 1024-8192.
 With `"copy"` every other kernel reads the ordinary weights, so no batch size
@@ -81,7 +81,7 @@ is slower; the cost is twice the weight memory. With `"split"` (one copy) the
 other kernels read the split layout, each tile from one die's memory, half the
 CTAs from the other die's: so the short batches always run by die
 (`die_schedule(split)`), the unit direct path keeps only about one wave of CTAs
-(`schedule_sm107.split_direct`, else the grouped path; the per-token direct
+(`schedule_die.split_direct`, else the grouped path; the per-token direct
 path of 512 <= I <= 768 has no such limit: with split weights, H >= 3840 at
 I = 768, it stays direct through M = 4 whatever its CTA count), and experts
 under 4 MiB keep the ordinary layout (`split_layout`; theirs would be 2-19%
@@ -94,7 +94,7 @@ On SM100 / SM103 GPUs whose driver reports two locality domains (GB200 and
 GB300 do; reading them needs cuda-bindings 13.4 or later) `localize` takes the
 same layouts. There a die's own memory answers sooner but streams no faster, so
 only the long batches of experts of at least 4 MiB run by die
-(`schedule_sm107.DieRules`: the token-major GEMMs, the CTA pairs and the
+(`schedule_die.long_by_die`: the token-major GEMMs, the CTA pairs and the
 weight-major down, with the tiles of the ordinary weights; the gate/up of a
 non-gated activation from 128 routes per expert reads the split layout
 off-die). The traffic between the dies' L2 caches then
@@ -189,7 +189,8 @@ before any capture, or it raises `RuntimeError`.
 | --- | --- |
 | `moe.py` | `CuteMoE`: plans, workspace and launch sequence |
 | `schedule.py` | the schedule rules (tuned on SM100): path and tiles per batch size (`select_schedule`), CTA pairs, L2 hints, tile claiming |
-| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits, the die schedule; `DieRules`: SM100 / SM103's die schedule |
+| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits |
+| `schedule_die.py` | the die schedule over weights split on the dies' memory (`DieRules`: SM107's and SM100 / SM103's decisions) |
 | `router.py` | `SelectExperts`: reads the routing, counts and ranks the routes per expert |
 | `placement.py` | `ScanCounts` (long batches), L2 prefetch |
 | `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies |

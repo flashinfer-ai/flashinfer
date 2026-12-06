@@ -1,10 +1,12 @@
 """Locality domains (dies) for the grouped GEMMs: sm_107a, and SM100 / SM103 where the driver reports two.
 
-A Rubin GPU has two dies, each with its own memory. An SM reads its own die's memory at about twice the bandwidth of the
-other die's (one die's SMs streaming: 8.0-8.2 TB/s from their own memory, 3.9 TB/s from the other's; both dies at once,
-each from its own memory: 14.6 TB/s, against 12.3 TB/s from ordinary allocations, which interleave both dies' memory at
-a fine grain). The short batches' weight-major GEMMs are bound by the weights' DRAM traffic, so they run faster when
-every SM reads weights from its own die (``schedule_sm107.die_schedule``):
+A Rubin GPU has two dies, each with its own memory. An SM reads its own die's memory at more than twice the bandwidth
+of the other die's. Measured with bulk TMA reads of 256 KB blocks into shared memory, as the GEMMs load their weights:
+one die's SMs stream 9.3 TB/s from their own memory and 3.9 TB/s from the other's; both dies at once, each from its own
+memory, 18.4-18.5 TB/s (96.5% of the DRAM peak), against 13.0 TB/s from ordinary allocations, which interleave both
+dies' memory at a fine grain. A die reaches its own memory's limit with about 52 SMs, so the dies' SM counts (they
+differ on some GPUs) do not change it. The short batches' weight-major GEMMs are bound by the weights' DRAM traffic, so
+they run faster when every SM reads weights from its own die (``schedule_die.die_schedule``):
 
 - ``localize_weights``: the weights in the split layout ``[2, E, N / 2, ...]`` (each expert's first N / 2 rows, then
   the second halves of all experts; with their block scales), the first half in die 0's memory and the second in die
@@ -19,7 +21,7 @@ every SM reads weights from its own die (``schedule_sm107.die_schedule``):
 SM100 / SM103 GPUs whose driver reports two locality domains (B300: 80 and 72 SMs) take the same split layout and SM
 table. There an SM's own die's memory answers in about 0.62x the time of the other's but streams no faster, so the
 short batches gain nothing by die; the long batches by die save the traffic between the dies' L2 caches (energy at
-the power limit; ``schedule_sm107.DieRules``).
+the power limit; ``schedule_die.long_by_die``).
 
 Without two locality domains (other GPUs, or an SM table that cannot be probed) the weights keep their ordinary layout
 and nothing here is used. The die only orders the GEMMs' tiles: the output bits do not depend on it.
