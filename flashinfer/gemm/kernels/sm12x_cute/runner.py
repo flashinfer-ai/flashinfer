@@ -313,7 +313,10 @@ class Sm12xCuTeFp4GemmRunner(TunableRunner):
         config = _compile_config(m, n, k, tactic, compute_capability)
         key = (get_device_index(a.device), compute_capability, tactic, n, k, config)
         if key not in _COMPILED:
-            if torch.cuda.is_current_stream_capturing():
+            # a capture is seen on the operands' device: the current device may be another one
+            with torch.cuda.device(a.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing:
                 raise RuntimeError(
                     "SM12x cute-dsl needs eager preparation before capture"
                 )
