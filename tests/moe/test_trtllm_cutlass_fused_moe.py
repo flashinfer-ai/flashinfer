@@ -5564,8 +5564,17 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
         f"mProfileWorkspace leaked {leaked_mib:.1f} MiB after autotuning"
     )
 
-    # Verify in-memory AutoTuner cache stays valid (0 misses) on subsequent serving call.
-    misses_before = tuner.stats.cache_misses
+    # Verify in-memory AutoTuner cache stays valid on subsequent serving call.
+    search_hits = []
+    orig_search_cache = tuner.search_cache
+
+    def _recording_search_cache(custom_op, *args, **kwargs):
+        result = orig_search_cache(custom_op, *args, **kwargs)
+        is_cache_hit = result[0]
+        search_hits.append((custom_op, is_cache_hit))
+        return result
+
+    monkeypatch.setattr(tuner, "search_cache", _recording_search_cache)
     with autotune(tune_mode=False):
         out2 = fused_moe.cutlass_fused_moe(
             input=x,
@@ -5581,7 +5590,10 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
             tune_max_num_tokens=num_tokens,
         )[0]
     assert out2.shape == (num_tokens, hidden)
-    assert tuner.stats.cache_misses == misses_before
+    assert search_hits == [
+        ("trtllm::fused_moe::gemm1", True),
+        ("trtllm::fused_moe::gemm2", True),
+    ]
 
 
 if __name__ == "__main__":
