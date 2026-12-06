@@ -245,3 +245,66 @@ def test_bmm_fp8_heuristic_gates_cudnn_on_sm12x_without_override_shape(monkeypat
 
     # override_shape available -> cuDNN retained.
     assert "cudnn" in call(override_shape_available=True)
+
+
+@pytest.mark.parametrize(
+    "m,dtype,cudnn_available,expected",
+    [
+        (1, torch.float8_e4m3fn, True, ["cublas", "cudnn", "cutlass_sm12x"]),
+        (2, torch.float8_e4m3fn, True, ["cublas", "cudnn", "cutlass_sm12x"]),
+        (3, torch.float8_e4m3fn, True, ["cutlass_sm12x", "cublas", "cudnn"]),
+        (32, torch.float8_e4m3fn, True, ["cutlass_sm12x", "cublas", "cudnn"]),
+        (33, torch.float8_e4m3fn, True, ["cublas", "cudnn", "cutlass_sm12x"]),
+        (128, torch.float8_e4m3fn, True, ["cublas", "cudnn", "cutlass_sm12x"]),
+        (129, torch.float8_e4m3fn, True, ["cutlass_sm12x", "cublas", "cudnn"]),
+        (1, torch.float8_e5m2, True, ["cublas", "cudnn"]),
+        (1, torch.float8_e4m3fn, False, ["cublas", "cutlass_sm12x"]),
+    ],
+    ids=(
+        "m1",
+        "m2",
+        "m3",
+        "m32",
+        "m33",
+        "m128",
+        "m129",
+        "e5m2",
+        "no_cudnn",
+    ),
+)
+def test_bmm_fp8_heuristic_sm12x_m_buckets_without_gpu(
+    monkeypatch, m, dtype, cudnn_available, expected
+):
+    """Pin SM12x bucket edges and fallbacks using only CPU tensors."""
+    monkeypatch.setattr(gemm_base, "_match_sm_version", lambda dev, vers: "120" in vers)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", cudnn_available)
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: True)
+
+    a = torch.empty((1, m, 32), dtype=dtype)
+    b = torch.empty((1, 32, 64), dtype=dtype)
+    actual = gemm_base._heuristic_func_bmm_fp8(
+        ["cudnn", "cublas", "cutlass"], a, b, None, None, torch.bfloat16
+    )
+
+    assert actual == expected
+
+
+@pytest.mark.parametrize("m", [1, 2, 33, 128])
+def test_sm12x_unaligned_k_prefers_cutlass_without_gpu(monkeypatch, m):
+    """Keep bmm_fp8 and its mm_fp8 delegate off unsupported cuBLASLt shapes."""
+    monkeypatch.setattr(gemm_base, "_match_sm_version", lambda dev, vers: "120" in vers)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: True)
+    expected = ["cutlass_sm12x", "cublas", "cudnn"]
+
+    a = torch.empty((1, m, 30), dtype=torch.float8_e4m3fn)
+    b = torch.empty((1, 30, 64), dtype=torch.float8_e4m3fn)
+    actual = gemm_base._heuristic_func_bmm_fp8(
+        ["cudnn", "cublas", "cutlass"], a, b, None, None, torch.bfloat16
+    )
+    assert actual == expected
+
+    mm_actual = gemm_base._heuristic_func_mm_fp8(
+        ["cudnn", "cublas", "cutlass"], a[0], b.transpose(1, 2)[0]
+    )
+    assert mm_actual == expected
