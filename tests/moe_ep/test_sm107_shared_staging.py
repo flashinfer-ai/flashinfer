@@ -208,3 +208,43 @@ def test_shared_stager_requires_saturating_cast(
         assert stager() is None
     finally:
         stager.cache_clear()
+
+
+def test_shared_staging_partial_second_tile_preserves_guards(cuda_device):
+    """Requires SM107, Triton, and Torch/CUDA with saturating FP8 casts.
+
+    Check a masked final column tile after a full 1024-column tile,
+    including byte accuracy, scale swizzling, and destination bounds.
+    """
+    stage = shared_expert._shared_bf16_stager()
+    if stage is None:
+        pytest.skip("requires Torch/CUDA saturating FP8 casts for fused staging")
+
+    capacity, hidden, count = 456, 1152, 192
+    workspace = _workspace(capacity, hidden, cuda_device)
+    guard_bytes = 128
+    guarded_buffers = {}
+    for name in ("shared_x", "shared_x_sf_linear", "shared_x_sf"):
+        tensor = getattr(workspace, name)
+        storage = torch.full(
+            (tensor.numel() * tensor.element_size() + 2 * guard_bytes,),
+            197,
+            device=cuda_device,
+            dtype=torch.uint8,
+        )
+        guarded_buffers[name] = storage
+        setattr(
+            workspace,
+            name,
+            storage[guard_bytes:-guard_bytes].view(tensor.dtype).reshape(tensor.shape),
+        )
+
+    x = torch.randn((count, hidden), device=cuda_device, dtype=torch.bfloat16)
+    x[:, 1024:].mul_(32.0)
+    stage(x, workspace)
+    _check(x, workspace)
+
+    for name, storage in guarded_buffers.items():
+        assert torch.all(storage[:guard_bytes] == 197), f"{name} prefix guard"
+        assert torch.all(storage[-guard_bytes:] == 197), f"{name} suffix guard"
+
