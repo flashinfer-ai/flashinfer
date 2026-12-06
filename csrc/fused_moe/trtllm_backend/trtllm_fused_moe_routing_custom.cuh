@@ -1111,7 +1111,6 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
   int32_t const threadIdxX = static_cast<int32_t>(threadIdx.x);
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdxX / WarpSize, 0);
   int32_t const laneIdx = cutlass::arch::LaneId();
-  int32_t const numTokens = params.mNumTokens;
   auto block = cg::this_thread_block();
   auto warp = cg::tiled_partition<WarpSize>(block);
 
@@ -1133,6 +1132,9 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
     cudaGridDependencySynchronize();
   }
 #endif
+
+  // The device token count is an input like the scores: read once, after the wait.
+  int32_t const numTokens = routingActiveTokenCount(params);
 
   // A. One warp per token.
   if (warpIdx < numTokens) {
@@ -1369,12 +1371,10 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
   int32_t const threadIdxX = static_cast<int32_t>(threadIdx.x);
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdxX / WarpSize, 0);
   int32_t const laneIdx = cutlass::arch::LaneId();
-  int32_t const numTokens = params.mNumTokens;
-  // CTA 0 takes the first ceil(T / 2) tokens, CTA 1 the rest.
-  int32_t const tokensPerCta = (numTokens + NumCtas - 1) / NumCtas;
+  // CTA 0 takes the first ceil(T / 2) rows of the T-row batch, CTA 1 the rest.
+  int32_t const tokensPerCta = (params.mNumTokens + NumCtas - 1) / NumCtas;
   int32_t const ctaRank = static_cast<int32_t>(cg::this_cluster().block_rank());
   int32_t const firstToken = ctaRank * tokensPerCta;
-  int32_t const ctaTokens = min(tokensPerCta, numTokens - firstToken);
   auto block = cg::this_thread_block();
   auto warp = cg::tiled_partition<WarpSize>(block);
 
@@ -1394,6 +1394,10 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
   if (params.mUsePdl) {
     cudaGridDependencySynchronize();
   }
+
+  // The device token count is an input like the logits: read once, after the wait. This CTA
+  // routes the rows of its share that lie below it.
+  int32_t const ctaTokens = max(0, min(tokensPerCta, routingActiveTokenCount(params) - firstToken));
 
   // Every input is read after the wait, the bias too: the preceding kernel may write it. The bias
   // is staged in shared memory once per CTA after each warp has issued its logits loads, so the two
