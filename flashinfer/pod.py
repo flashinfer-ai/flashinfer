@@ -458,31 +458,33 @@ class PODWithPagedKVCacheWrapper:
             ev.synchronize()
         pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
         self._pin_memory_int_workspace_buffer = pin_buf
-        self._plan_info = self._cached_module.plan(
-            self._float_workspace_buffer,
-            self._int_workspace_buffer,
-            pin_buf,
-            qo_indptr_host,
-            indptr_host,
-            kv_lens_arr_host,
-            batch_size,  # total_num_rows
-            batch_size,
-            num_qo_heads,
-            num_kv_heads,
-            page_size,
-            self.is_cuda_graph_enabled,
-            head_dim,
-            head_dim,
-            False,  # causal
-            window_left,
-            -1,  # fixed_split_size
-            False,  # disable_split_kv
-            0,  # num_colocated_ctas
-            0,  # uniform_q_len
-            False,  # fixed_uniform_q_len
-        )
-        ev.record(torch.cuda.current_stream(self.device))
-        self._pin_buffer_idx += 1
+        try:
+            self._plan_info = self._cached_module.plan(
+                self._float_workspace_buffer,
+                self._int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                indptr_host,
+                kv_lens_arr_host,
+                batch_size,  # total_num_rows
+                batch_size,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                self.is_cuda_graph_enabled,
+                head_dim,
+                head_dim,
+                False,  # causal
+                window_left,
+                -1,  # fixed_split_size
+                False,  # disable_split_kv
+                0,  # num_colocated_ctas
+                0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
+            )
+        finally:
+            ev.record(torch.cuda.current_stream(self.device))
+            self._pin_buffer_idx += 1
 
         self._indptr_type = indptr.dtype
         self._pos_encoding_mode = pos_encoding_mode
@@ -1145,31 +1147,33 @@ class BatchPODWithPagedKVCacheWrapper:
             ev_d.synchronize()
         pin_buf_d = self._pin_memory_int_workspace_buffers_d[buf_idx_d]
         self._pin_memory_int_workspace_buffer_d = pin_buf_d
-        self._plan_info_d = self._cached_module.plan(
-            self._float_workspace_buffer_d,
-            self._int_workspace_buffer_d,
-            pin_buf_d,
-            qo_indptr_host_d,
-            kv_indptr_host_d,
-            kv_lens_arr_host_d,
-            total_num_rows_d,  # total_num_rows
-            batch_size_d,
-            num_qo_heads,
-            num_kv_heads,
-            page_size,
-            self.is_cuda_graph_enabled,
-            head_dim,
-            head_dim,
-            False,  # causal
-            window_left,
-            -1,  # fixed_split_size
-            False,  # disable_split_kv
-            0,  # num_colocated_ctas
-            0,  # uniform_q_len
-            False,  # fixed_uniform_q_len
-        )
-        ev_d.record(torch.cuda.current_stream(self.device))
-        self._pin_buffer_idx_d += 1
+        try:
+            self._plan_info_d = self._cached_module.plan(
+                self._float_workspace_buffer_d,
+                self._int_workspace_buffer_d,
+                pin_buf_d,
+                qo_indptr_host_d,
+                kv_indptr_host_d,
+                kv_lens_arr_host_d,
+                total_num_rows_d,  # total_num_rows
+                batch_size_d,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                self.is_cuda_graph_enabled,
+                head_dim,
+                head_dim,
+                False,  # causal
+                window_left,
+                -1,  # fixed_split_size
+                False,  # disable_split_kv
+                0,  # num_colocated_ctas
+                0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
+            )
+        finally:
+            ev_d.record(torch.cuda.current_stream(self.device))
+            self._pin_buffer_idx_d += 1
 
         num_colocated_ctas = self._plan_info_d[0]
         # Splitting small prefill causes unecessary bandwidth contention
@@ -1181,31 +1185,33 @@ class BatchPODWithPagedKVCacheWrapper:
             ev_p.synchronize()
         pin_buf_p = self._pin_memory_int_workspace_buffers_p[buf_idx_p]
         self._pin_memory_int_workspace_buffer_p = pin_buf_p
-        self._plan_info_p = self._cached_module.plan(
-            self._float_workspace_buffer_p,
-            self._int_workspace_buffer_p,
-            pin_buf_p,
-            qo_indptr_host_p,
-            kv_indptr_host_p,
-            kv_lens_arr_host_p,
-            total_num_rows_p,  # total_num_rows
-            batch_size_p,
-            num_qo_heads,
-            num_kv_heads,
-            page_size,
-            self.is_cuda_graph_enabled,
-            head_dim,
-            head_dim,
-            False,  # causal
-            window_left,
-            -1,  # fixed_split_size
-            False,  # disable_split_kv
-            num_colocated_ctas,
-            0,  # uniform_q_len
-            False,  # fixed_uniform_q_len
-        )
-        ev_p.record(torch.cuda.current_stream(self.device))
-        self._pin_buffer_idx_p += 1
+        try:
+            self._plan_info_p = self._cached_module.plan(
+                self._float_workspace_buffer_p,
+                self._int_workspace_buffer_p,
+                pin_buf_p,
+                qo_indptr_host_p,
+                kv_indptr_host_p,
+                kv_lens_arr_host_p,
+                total_num_rows_p,  # total_num_rows
+                batch_size_p,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                self.is_cuda_graph_enabled,
+                head_dim,
+                head_dim,
+                False,  # causal
+                window_left,
+                -1,  # fixed_split_size
+                False,  # disable_split_kv
+                num_colocated_ctas,
+                0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
+            )
+        finally:
+            ev_p.record(torch.cuda.current_stream(self.device))
+            self._pin_buffer_idx_p += 1
         self._indptr_type = kv_indptr_p.dtype
         self._pos_encoding_mode = pos_encoding_mode
         self._window_left = window_left

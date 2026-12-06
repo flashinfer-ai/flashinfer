@@ -680,10 +680,12 @@ class _BatchMLAGeneratedFaMechanics:
                 head_dim_ckv,
                 causal,
             )
-            plan_info = cached_module.plan(*plan_args)
+            try:
+                plan_info = cached_module.plan(*plan_args)
+            finally:
+                ev.record(torch.cuda.current_stream(self.device))
+                self._pin_buffer_idx += 1
             staged_int_workspace_bytes = 0
-            ev.record(torch.cuda.current_stream(self.device))
-            self._pin_buffer_idx += 1
 
         # ---------------------------------------------------------------------------
         # Stage metadata and publish backend state

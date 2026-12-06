@@ -16,9 +16,13 @@ limitations under the License.
 
 import gc
 
+import pytest
 import torch
 
 import flashinfer
+import flashinfer.attention._core as attention_core
+import flashinfer.mla._batch_mla._backends._fa_common as mla_fa_common
+import flashinfer.pod as pod_mod
 from flashinfer.attention import BatchAttention
 from flashinfer.mla import BatchMLAPagedAttentionWrapper
 from flashinfer.mla._batch_mla._backends._fa_common import (
@@ -769,3 +773,300 @@ def test_mla_legacy_plan_double_buffer_rotation():
     assert seen_pin_bufs[1].is_pinned()
     assert seen_pin_bufs[2] is seen_pin_bufs[0]
     torch.cuda.synchronize()
+
+
+class _SpyEvent:
+    """Deterministic CUDA event double that stays pending until synchronized."""
+
+    def __init__(self, log: list[tuple[str, int]], slot: int) -> None:
+        self._log = log
+        self._slot = slot
+        self.pending = False
+        self.record_count = 0
+        self.sync_count = 0
+
+    def query(self) -> bool:
+        return not self.pending
+
+    def record(self, stream=None) -> None:
+        self.pending = True
+        self.record_count += 1
+        self._log.append(("record", self._slot))
+
+    def synchronize(self) -> None:
+        self.pending = False
+        self.sync_count += 1
+        self._log.append(("sync", self._slot))
+
+
+def test_batch_attention_pending_event_sync_and_exception_cleanup(monkeypatch):
+    """Deterministic CPU event-spy test for BatchAttention reuse, exception, and __del__."""
+    log: list[tuple[str, int]] = []
+    ev0, ev1 = _SpyEvent(log, 0), _SpyEvent(log, 1)
+    buf0 = torch.empty((16,), dtype=torch.uint8)
+    buf1 = torch.empty((16,), dtype=torch.uint8)
+    should_fail = {"flag": False}
+
+    class _FakeModule:
+        def plan(self, float_ws, int_ws, pin_buf, *args):
+            slot = 0 if pin_buf is buf0 else 1
+            log.append(("plan", slot))
+            if should_fail["flag"]:
+                raise RuntimeError("simulated overflow after async H2D copy")
+            return torch.zeros(4, dtype=torch.int64)
+
+    fake_mod = _FakeModule()
+    monkeypatch.setattr(
+        attention_core, "get_holistic_attention_module", lambda *args: fake_mod
+    )
+    monkeypatch.setattr(
+        attention_core,
+        "get_holistic_attention_independent_module",
+        lambda *args: fake_mod,
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: object())
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+
+    ba = object.__new__(BatchAttention)
+    ba._kv_layout = "NHD"
+    ba._device = torch.device("cpu")
+    ba.float_workspace_buffer = torch.empty((16,), dtype=torch.uint8)
+    ba.int_workspace_buffer = torch.empty((16,), dtype=torch.uint8)
+    ba._page_locked_int_workspace_buffers = [buf0, buf1]
+    ba._page_locked_copy_events = [ev0, ev1]
+    ba._page_locked_buffer_idx = 0
+    ba.page_locked_int_workspace_buffer = buf0
+
+    qo_indptr = torch.tensor([0, 1], dtype=torch.int32)
+    kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
+    kv_indices = torch.tensor([0], dtype=torch.int32)
+    kv_len_arr = torch.tensor([1], dtype=torch.int32)
+
+    def _call_plan():
+        ba.plan(
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_len_arr,
+            num_qo_heads=4,
+            num_kv_heads=4,
+            head_dim_qk=64,
+            head_dim_vo=64,
+            page_size=16,
+            causal=True,
+        )
+
+    # Call 1 (slot 0) and Call 2 (slot 1): rotate without syncing pending copies
+    _call_plan()
+    _call_plan()
+    assert ev0.record_count == 1 and ev0.sync_count == 0
+    assert ev1.record_count == 1 and ev1.sync_count == 0
+
+    # Call 3 (slot 0): must synchronize pending ev0 before invoking native plan
+    _call_plan()
+    assert ev0.sync_count == 1
+    assert log == [
+        ("plan", 0),
+        ("record", 0),
+        ("plan", 1),
+        ("record", 1),
+        ("sync", 0),
+        ("plan", 0),
+        ("record", 0),
+    ]
+
+    # Call 4 (slot 1) raises after H2D copy: ev1 must still be recorded in finally
+    should_fail["flag"] = True
+    with pytest.raises(RuntimeError, match="simulated overflow"):
+        _call_plan()
+    assert ev1.sync_count == 1
+    assert ev1.record_count == 2
+    assert ev1.pending is True
+    assert ba._page_locked_buffer_idx == 4
+
+    # Subsequent reuse of slot 0 waits on pending ev0; __del__ waits on all pending events
+    should_fail["flag"] = False
+    _call_plan()
+    assert ev0.sync_count == 2
+    assert ev0.pending is True
+    assert ev1.pending is True
+
+    ba.__del__()
+    assert ev0.pending is False and ev0.sync_count == 3
+    assert ev1.pending is False and ev1.sync_count == 2
+
+
+def test_pod_sparse_mla_pending_event_sync_reset_and_exception(monkeypatch):
+    """Deterministic CPU event-spy test for POD, BlockSparse, VariableBlockSparse, MLA."""
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: object())
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+
+    class _DummyCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: _DummyCtx())
+
+    # 1. PODWithPagedKVCacheWrapper: reuse wait, exception finally, reset_workspace_buffer
+    pod_log: list[tuple[str, int]] = []
+    p_ev0, p_ev1 = _SpyEvent(pod_log, 0), _SpyEvent(pod_log, 1)
+    p_buf0 = torch.empty((16,), dtype=torch.uint8)
+    p_buf1 = torch.empty((16,), dtype=torch.uint8)
+    pod_fail = {"flag": False}
+
+    class _FakePodMod:
+        def plan(self, float_ws, int_ws, pin_buf, *args):
+            pod_log.append(("plan", 0 if pin_buf is p_buf0 else 1))
+            if pod_fail["flag"]:
+                raise RuntimeError("pod plan failure")
+            return torch.zeros(4, dtype=torch.int64)
+
+    pod = object.__new__(PODWithPagedKVCacheWrapper)
+    pod._kv_layout = "NHD"
+    pod.device = torch.device("cpu")
+    pod._float_workspace_buffer = torch.empty((16,), dtype=torch.uint8)
+    pod._int_workspace_buffer = torch.empty((16,), dtype=torch.uint8)
+    pod._pin_memory_int_workspace_buffers = [p_buf0, p_buf1]
+    pod._pin_memory_copy_events = [p_ev0, p_ev1]
+    pod._pin_buffer_idx = 0
+    pod._pin_memory_int_workspace_buffer = p_buf0
+    pod._use_cuda_graph = False
+    pod._fixed_batch_size = 0
+    pod._jit_module = _FakePodMod()
+
+    indptr = torch.tensor([0, 1], dtype=torch.int32)
+    indices = torch.tensor([0], dtype=torch.int32)
+    last_page = torch.tensor([1], dtype=torch.int32)
+    pod.plan(indptr, indices, last_page, 4, 4, 64, 16)
+    pod.plan(indptr, indices, last_page, 4, 4, 64, 16)
+    pod_fail["flag"] = True
+    with pytest.raises(RuntimeError, match="pod plan failure"):
+        pod.plan(indptr, indices, last_page, 4, 4, 64, 16)
+    assert p_ev0.sync_count == 1 and p_ev0.record_count == 2 and p_ev0.pending is True
+    assert p_ev1.pending is True
+
+    # reset_workspace_buffer must synchronize both pending events before reallocating
+    monkeypatch.setattr(
+        pod_mod.torch,
+        "empty",
+        lambda shape, dtype=None, device=None, pin_memory=False: torch.zeros(
+            shape, dtype=dtype
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda enable_timing=False: _SpyEvent(pod_log, 99)
+    )
+    pod.reset_workspace_buffer(
+        torch.zeros((16,), dtype=torch.uint8), torch.zeros((16,), dtype=torch.uint8)
+    )
+    assert p_ev0.pending is False and p_ev0.sync_count == 2
+    assert p_ev1.pending is False and p_ev1.sync_count == 1
+    monkeypatch.undo()
+
+    # Re-apply lightweight CUDA mocks for MLA legacy exception + __del__ spy test
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: object())
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: _DummyCtx())
+    monkeypatch.setattr(
+        mla_fa_common, "_validate_fa_plan_workload", lambda *args, **kwargs: None
+    )
+
+    mla_log: list[tuple[str, int]] = []
+    m_ev0, m_ev1 = _SpyEvent(mla_log, 0), _SpyEvent(mla_log, 1)
+    m_buf0 = torch.empty((16,), dtype=torch.uint8)
+    m_buf1 = torch.empty((16,), dtype=torch.uint8)
+    mla_fail = {"flag": False}
+
+    class _FakeLegacyMlaMod:
+        def plan(self, float_ws, int_ws, pin_buf, *args):
+            mla_log.append(("plan", 0 if pin_buf is m_buf0 else 1))
+            if mla_fail["flag"]:
+                raise RuntimeError("mla legacy plan failure")
+            return torch.zeros(4, dtype=torch.int64)
+
+    mech = object.__new__(_BatchMLAGeneratedFaMechanics)
+    mech._backend = "fa2"
+    mech.device = torch.device("cpu")
+    mech._float_workspace_buffer = torch.empty((16,), dtype=torch.uint8)
+    mech._int_workspace_buffer = torch.empty((16,), dtype=torch.uint8)
+    mech._pin_memory_int_workspace_buffers = [m_buf0, m_buf1]
+    mech._pin_memory_copy_events = [m_ev0, m_ev1]
+    mech._pin_buffer_idx = 0
+    mech._pin_memory_int_workspace_buffer = m_buf0
+    mech._use_cuda_graph = False
+    mech._qo_indptr_buf = None
+    mech._kv_indptr_buf = None
+    mech._kv_indices_buf = None
+    mech._kv_len_arr_buf = None
+
+    qo = torch.tensor([0, 1], dtype=torch.int32)
+    kv_ind = torch.tensor([0, 1], dtype=torch.int32)
+    kv_idx = torch.tensor([0], dtype=torch.int32)
+    kv_len = torch.tensor([1], dtype=torch.int32)
+    fake_mla = _FakeLegacyMlaMod()
+
+    def _call_mla():
+        mech._plan_generated_fa(
+            qo_indptr=qo,
+            kv_indptr=kv_ind,
+            kv_indices=kv_idx,
+            kv_len_arr=kv_len,
+            num_heads=128,
+            head_dim_ckv=512,
+            page_size=1,
+            causal=True,
+            sm_scale=0.1,
+            q_data_type=torch.float16,
+            kv_data_type=torch.float16,
+            use_profiler=False,
+            module_loader=lambda: fake_mla,
+        )
+
+    _call_mla()
+    mla_fail["flag"] = True
+    with pytest.raises(RuntimeError, match="mla legacy plan failure"):
+        _call_mla()
+    assert m_ev0.pending is True and m_ev1.pending is True
+    assert m_ev1.record_count == 1
+    mech.__del__()
+    assert m_ev0.pending is False and m_ev0.sync_count == 1
+    assert m_ev1.pending is False and m_ev1.sync_count == 1
+
+    # 3. BlockSparseAttentionWrapper & VariableBlockSparseAttentionWrapper:
+    #    verify reset_workspace_buffer and __del__ wait on pending events
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype=None, device=None, pin_memory=False: torch.zeros(
+            shape, dtype=dtype
+        ),
+    )
+    for cls in (BlockSparseAttentionWrapper, VariableBlockSparseAttentionWrapper):
+        s_log: list[tuple[str, int]] = []
+        s_ev0, s_ev1 = _SpyEvent(s_log, 0), _SpyEvent(s_log, 1)
+        s_ev0.record()
+        s_ev1.record()
+        w = object.__new__(cls)
+        w.device = torch.device("cpu")
+        w._backend = "fa2"
+        w._pin_memory_copy_events = [s_ev0, s_ev1]
+        monkeypatch.setattr(
+            torch.cuda, "Event", lambda enable_timing=False: _SpyEvent(s_log, 99)
+        )
+        w.reset_workspace_buffer(
+            torch.zeros((16,), dtype=torch.uint8),
+            torch.zeros((16,), dtype=torch.uint8),
+        )
+        assert s_ev0.pending is False and s_ev0.sync_count == 1
+        assert s_ev1.pending is False and s_ev1.sync_count == 1
+
+        for ev in w._pin_memory_copy_events:
+            ev.record()
+        w.__del__()
+        assert all(
+            not ev.pending and ev.sync_count == 1 for ev in w._pin_memory_copy_events
+        )

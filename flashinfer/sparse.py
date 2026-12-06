@@ -1305,25 +1305,27 @@ class BlockSparseAttentionWrapper:
                 ev.synchronize()
             pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
             self._pin_memory_int_workspace_buffer = pin_buf
-            self._plan_info = self._cached_module.plan(
-                self._float_workspace_buffer,
-                self._int_workspace_buffer,
-                pin_buf,
-                kv_indptr_host,
-                num_blocks_row,
-                num_qo_heads,
-                num_kv_heads,
-                C,
-                False,  # is_cuda_graph_enabled
-                -1,  # window_left
-                logits_soft_cap,  # logits_soft_cap
-                head_dim,
-                head_dim,
-                torch.empty(0, dtype=q_data_type),
-                torch.empty(0, dtype=kv_data_type),
-            )
-            ev.record(torch.cuda.current_stream(self.device))
-            self._pin_buffer_idx += 1
+            try:
+                self._plan_info = self._cached_module.plan(
+                    self._float_workspace_buffer,
+                    self._int_workspace_buffer,
+                    pin_buf,
+                    kv_indptr_host,
+                    num_blocks_row,
+                    num_qo_heads,
+                    num_kv_heads,
+                    C,
+                    False,  # is_cuda_graph_enabled
+                    -1,  # window_left
+                    logits_soft_cap,  # logits_soft_cap
+                    head_dim,
+                    head_dim,
+                    torch.empty(0, dtype=q_data_type),
+                    torch.empty(0, dtype=kv_data_type),
+                )
+            finally:
+                ev.record(torch.cuda.current_stream(self.device))
+                self._pin_buffer_idx += 1
         else:
             # if the operation is compute-bound, we use the tensor-core implementation
             self._use_tensor_cores = True
@@ -1396,11 +1398,13 @@ class BlockSparseAttentionWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(0)  # uniform_q_len
                 args.append(False)  # fixed_uniform_q_len
-            self._plan_info = self._cached_module.plan(
-                *args,
-            )
-            ev.record(torch.cuda.current_stream(self.device))
-            self._pin_buffer_idx += 1
+            try:
+                self._plan_info = self._cached_module.plan(
+                    *args,
+                )
+            finally:
+                ev.record(torch.cuda.current_stream(self.device))
+                self._pin_buffer_idx += 1
 
         self._pos_encoding_mode = pos_encoding_mode
         self._use_fp16_qk_reduction = use_fp16_qk_reduction
@@ -2215,11 +2219,13 @@ class VariableBlockSparseAttentionWrapper:
             args.append(0)  # num_colocated_ctas
             args.append(0)  # uniform_q_len
             args.append(False)  # fixed_uniform_q_len
-        self._plan_info = self._cached_module.plan(
-            *args,
-        )
-        ev.record(torch.cuda.current_stream(self.device))
-        self._pin_buffer_idx += 1
+        try:
+            self._plan_info = self._cached_module.plan(
+                *args,
+            )
+        finally:
+            ev.record(torch.cuda.current_stream(self.device))
+            self._pin_buffer_idx += 1
 
         self._pos_encoding_mode = pos_encoding_mode
         self._use_fp16_qk_reduction = use_fp16_qk_reduction

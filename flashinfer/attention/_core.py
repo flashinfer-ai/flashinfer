@@ -254,21 +254,23 @@ class BatchAttention:
             ev.synchronize()
         pin_buf = self._page_locked_int_workspace_buffers[buf_idx]
         self.page_locked_int_workspace_buffer = pin_buf
-        self._plan_info = self.module.plan(
-            self.float_workspace_buffer,
-            self.int_workspace_buffer,
-            pin_buf,
-            qo_indptr_host,
-            kv_indptr_host,
-            kv_len_arr_host,
-            batch_size,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim_vo,
-            causal,
-        )
-        ev.record(torch.cuda.current_stream(self._device))
-        self._page_locked_buffer_idx += 1
+        try:
+            self._plan_info = self.module.plan(
+                self.float_workspace_buffer,
+                self.int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_len_arr_host,
+                batch_size,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim_vo,
+                causal,
+            )
+        finally:
+            ev.record(torch.cuda.current_stream(self._device))
+            self._page_locked_buffer_idx += 1
 
     @flashinfer_api
     def prewarm_paged_kv_stride_variant(self, variant: str = "independent") -> None:
