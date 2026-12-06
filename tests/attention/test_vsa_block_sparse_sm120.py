@@ -529,6 +529,97 @@ def test_vsa_sm120_variable_blocks_per_q(workspace):
 
 
 # ---------------------------------------------------------------------------
+# Operand checks of the direct CuTe-DSL entry (bsa_attn_sm120_blk64_fwd)
+# ---------------------------------------------------------------------------
+
+
+def _direct_fwd_operands(batch=2, seqlen_q=3 * R, seqlen_k=4 * C, num_heads=2):
+    """Valid BSHD operands for bsa_attn_sm120_blk64_fwd: two KV blocks per Q block."""
+    device = torch.device("cuda")
+    torch.manual_seed(7)
+    q = torch.randn(batch, seqlen_q, num_heads, HEAD_DIM, device=device).bfloat16()
+    k = torch.randn(batch, seqlen_k, num_heads, HEAD_DIM, device=device).bfloat16()
+    v = torch.randn(batch, seqlen_k, num_heads, HEAD_DIM, device=device).bfloat16()
+    index = (
+        torch.tensor([3, 1], dtype=torch.int32, device=device)
+        .expand(batch, num_heads, seqlen_q // R, 2)
+        .contiguous()
+    )
+    return q, k, v, index
+
+
+def test_bsa_attn_sm120_blk64_fwd_caller_out_lse():
+    """Caller-owned out / lse, contiguous or strided over the batch, get the bits
+    of the call that allocates them."""
+    from flashinfer.cute_dsl.sparse.bsa_attn_sm120 import bsa_attn_sm120_blk64_fwd
+
+    q, k, v, index = _direct_fwd_operands()
+    out_ref, lse_ref = bsa_attn_sm120_blk64_fwd(q, k, v, index, 2, return_lse=True)
+
+    out = torch.empty_like(out_ref)
+    lse = torch.empty_like(lse_ref)
+    out_ret, lse_ret = bsa_attn_sm120_blk64_fwd(
+        q, k, v, index, 2, return_lse=True, out=out, lse=lse
+    )
+    assert out_ret is out and lse_ret is lse
+    assert torch.equal(out, out_ref)
+    assert torch.equal(lse, lse_ref)
+
+    out_base = torch.full((4, *out_ref.shape[1:]), 7.0, dtype=out.dtype, device="cuda")
+    lse_base = torch.full((4, *lse_ref.shape[1:]), 7.0, device="cuda")
+    bsa_attn_sm120_blk64_fwd(
+        q, k, v, index, 2, return_lse=True, out=out_base[::2], lse=lse_base[::2]
+    )
+    assert torch.equal(out_base[::2], out_ref)
+    assert torch.equal(lse_base[::2], lse_ref)
+    assert torch.all(out_base[1::2] == 7.0) and torch.all(lse_base[1::2] == 7.0)
+
+
+@pytest.mark.parametrize("name", ["out", "lse"])
+def test_bsa_attn_sm120_blk64_fwd_rejects_other_device(name):
+    """An out / lse that is not on q's device is refused before the launch: the
+    kernel would write it through a pointer that is not GPU memory."""
+    from flashinfer.cute_dsl.sparse.bsa_attn_sm120 import bsa_attn_sm120_blk64_fwd
+
+    q, k, v, index = _direct_fwd_operands()
+    batch, seqlen_q, num_heads, _ = q.shape
+    buffers = {
+        "out": torch.empty(batch, seqlen_q, num_heads, HEAD_DIM, dtype=q.dtype),
+        "lse": torch.empty(batch, num_heads, seqlen_q, dtype=torch.float32),
+    }
+    with pytest.raises(ValueError, match=f"{name} must be on cuda"):
+        bsa_attn_sm120_blk64_fwd(
+            q, k, v, index, 2, return_lse=True, **{name: buffers[name]}
+        )
+    # Nothing was launched: the device still takes work.
+    torch.cuda.synchronize()
+    assert (torch.ones(4, device="cuda") * 2).sum().item() == 8.0
+
+
+@pytest.mark.parametrize(
+    "name,shape",
+    [
+        ("k", (2, 4 * C, 2, HEAD_DIM // 2)),  # head_dim
+        ("k", (1, 4 * C, 2, HEAD_DIM)),  # batch
+        ("k", (2, 3 * C, 2, HEAD_DIM)),  # seqlen_k differs from v
+        ("v", (1, 4 * C, 2, HEAD_DIM)),  # batch
+        ("v", (2, 3 * C, 2, HEAD_DIM)),  # seqlen_k differs from k
+        ("v", (2, 4 * C, 1, HEAD_DIM)),  # num_kv_heads differs from k
+    ],
+)
+def test_bsa_attn_sm120_blk64_fwd_rejects_kv_shape_mismatch(name, shape):
+    """k / v must share one batch, KV length and KV head count; the kernel sizes
+    its reads from q and k alone, so a mismatch returned wrong values."""
+    from flashinfer.cute_dsl.sparse.bsa_attn_sm120 import bsa_attn_sm120_blk64_fwd
+
+    q, k, v, index = _direct_fwd_operands()
+    operands = {"k": k, "v": v}
+    operands[name] = torch.randn(shape, device="cuda").bfloat16()
+    with pytest.raises(ValueError, match="k must be|k and v must have"):
+        bsa_attn_sm120_blk64_fwd(q, operands["k"], operands["v"], index, 2)
+
+
+# ---------------------------------------------------------------------------
 # Performance sweep (opt-in)
 # ---------------------------------------------------------------------------
 
