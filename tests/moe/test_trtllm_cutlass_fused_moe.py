@@ -5516,7 +5516,7 @@ def test_vectorized_kernel_rejects_misaligned_input():
 
 
 @_CUTLASS_MOE_ARCH_SKIP
-def test_cutlass_moe_releases_profile_workspace_after_autotune():
+def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
     """FusedMoeRunner::mProfileWorkspace must be freed after autotuning
     without invalidating in-memory AutoTuner cache hits."""
     from flashinfer.autotuner import AutoTuner
@@ -5530,9 +5530,12 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune():
         num_tokens, hidden, inter, num_experts, top_k, dtype=torch.bfloat16
     )
 
-    # Warm up module initialization outside the memory delta window.
+    # Warm up module initialization outside the memory delta window, and isolate
+    # MoERunner.runner_dict so a cached runner from an earlier test cannot
+    # inflate alloc_before and mask a workspace leak.
     maj, mn = get_compute_capability(dev)
-    get_cutlass_fused_moe_module(f"{maj * 10 + mn}")
+    moe_module = get_cutlass_fused_moe_module(f"{maj * 10 + mn}")
+    monkeypatch.setattr(moe_module.MoERunner, "runner_dict", {})
     torch.cuda.synchronize()
     alloc_before = torch.cuda.memory_allocated(dev)
 
