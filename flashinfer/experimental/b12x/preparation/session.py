@@ -20,6 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from b12x._lib.compile_plan import (
+    _RESIDENT_PROGRAMS,
     compiled_program_available,
     observe_programs,
     retain_compiled_programs,
@@ -703,9 +704,9 @@ class PreparationSession:
         finally:
             _close_all((self._reclaim_programs,))
 
-    def _reclaim_programs(self):
+    def _reclaim_programs(self, preserved=frozenset()):
         timing = PreparationTiming("cleanup", rank=self._tuning_rank)
-        keep = frozenset(
+        keep = preserved | frozenset(
             program
             for plan in self._plans
             if plan.prepared is not None
@@ -797,6 +798,10 @@ class PreparationJob:
         self._benchmark_closers = []
         self._cache_hits = self._benchmarked = self._overlaps = 0
         self._all_programs = set()
+        # Programs loaded before this job belong to other owners, such as a
+        # kernel launched outside any plan that a captured CUDA graph still
+        # replays: whether it completes or fails, this job leaves them loaded.
+        self._preexisting_programs = frozenset(_RESIDENT_PROGRAMS)
         self._dependency_programs = {}
         self._coverage = {}
         self._benchmark_calls = {}
@@ -1116,7 +1121,13 @@ class PreparationJob:
         finally:
             self._program_cache.clear()
             if self._result is None:
-                _close_all((self.session._reclaim_programs,))
+                _close_all(
+                    (
+                        lambda: self.session._reclaim_programs(
+                            self._preexisting_programs
+                        ),
+                    )
+                )
 
     def _choice_key(self, obligation, selections):
         request, configuration = obligation.request, obligation.configuration
@@ -2217,7 +2228,7 @@ class PreparationJob:
             self._compilations = summary.cute_compilations + summary.triton_compilations
         from b12x._lib.program_cache import evict_unretained
 
-        keep = frozenset(
+        keep = self._preexisting_programs | frozenset(
             program
             for plan in self.session._plans
             if plan.prepared is not None
