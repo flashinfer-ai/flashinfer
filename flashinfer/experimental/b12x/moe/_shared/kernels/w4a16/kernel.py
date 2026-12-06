@@ -10051,7 +10051,7 @@ def _compile_w4a16_small_m_direct(
     ids_dtype = cutlass.Int32 if topk_ids_dtype == torch.int32 else cutlass.Int64
     barrier_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     raise_if_kernel_resolution_frozen(
@@ -10189,7 +10189,7 @@ def _compile_w4a16_fc2_direct(
     ids_dtype = cutlass.Int32 if topk_ids_dtype == torch.int32 else cutlass.Int64
     barrier_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     raise_if_kernel_resolution_frozen(
@@ -10314,8 +10314,6 @@ def compile_w4a16_gemm(
         )
 
     compile_size_m = _fake_m_for_specialization(size_m)
-    compile_route_blocks = 1
-    compile_route_slots = compile_route_blocks * int(moe_block_size)
     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     if weight_layout == "trellis_t256":
         b_fake_elements = (
@@ -10329,16 +10327,17 @@ def compile_w4a16_gemm(
         assumed_align=16,
     )
     c_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    # Validates the scale shape; the extent stays symbolic because some scale
+    # formats launch with a placeholder scale tensor.
+    _scale_fake_int32_elements(
+        num_experts=num_experts,
+        size_k=size_k,
+        size_n=size_n,
+        scale_format=scale_format,
+    )
     scales_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (
-            _scale_fake_int32_elements(
-                num_experts=num_experts,
-                size_k=size_k,
-                size_n=size_n,
-                scale_format=scale_format,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     global_scale_fake = cute.runtime.make_fake_compact_tensor(
@@ -10348,42 +10347,37 @@ def compile_w4a16_gemm(
     )
     packed_routes_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_slots,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     block_experts_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_blocks,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     topk_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (compile_size_m * top_k,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                size_n * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     locks_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (4 * 256,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     trellis_lut_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8,
-        (_LUT_E4M3_VALUE_TABLE_ENTRIES,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
 
@@ -10959,13 +10953,6 @@ def compile_w4a16_fused_moe(
             *(launch.compiled for launch in small_m_direct_launches),
         )
 
-    compile_size_m = _fake_m_for_specialization(size_m)
-    compile_routed_rows = int(compile_size_m) * int(top_k)
-    compile_route_blocks = compile_routed_rows if direct_topk_routes else 1
-    compile_route_slots = compile_route_blocks * int(moe_block_size)
-    packed_route_fake_elements = (
-        compile_routed_rows if direct_topk_routes else compile_route_slots
-    )
     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     rotation_input_fake = make_ptr(
         _cutlass_element_dtype(rotation_input_dtype),
@@ -10988,20 +10975,17 @@ def compile_w4a16_fused_moe(
     )
     fc1_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * fc1_cols,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     activated_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * intermediate_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     fc2_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32 if kernel.prefill_fused_sum_fp32 else cutlass_dtype,
-        (
-            (compile_size_m if kernel.prefill_fused_sum_fp32 else compile_routed_rows)
-            * hidden_size,
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     pair_metadata_cutlass_dtype = (
@@ -11021,48 +11005,38 @@ def compile_w4a16_fused_moe(
     )
     packed_routes_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (packed_route_fake_elements,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     block_experts_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_blocks,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     activation_amax_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (num_experts * 2,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     topk_fake = make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4)
     fc1_c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                fc1_cols * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     fc2_c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                hidden_size * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     locks_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (4 * 256 + 2,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     rot_scales_fake = make_ptr(
@@ -11217,7 +11191,6 @@ def compile_w4a16_activation(
 ) -> W4A16ActivationCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     activation = normalize_moe_activation(activation)
-    is_gated = validate_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         activation,
         swiglu_limit,
@@ -11242,16 +11215,15 @@ def compile_w4a16_activation(
     if cached is not None:
         return replace(cached, rows=rows)
 
-    w13_shards = 2 if is_gated else 1
     compile_rows = _fake_m_for_specialization(rows)
     fc1_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_rows * w13_shards * intermediate_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     activated_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_rows * intermediate_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     raise_if_kernel_resolution_frozen(
