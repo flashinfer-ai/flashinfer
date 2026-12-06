@@ -184,10 +184,6 @@ struct CollectiveEpilogueFwd {
                             epilogue_params.stride_O);
     Tensor gO =
         local_tile(mO(_, _, bidh, bidb), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));
-    auto shape_LSE = select<0, 2, 3>(epilogue_params.shape_O);
-    Tensor mLSE =
-        make_tensor(make_gmem_ptr(epilogue_params.ptr_LSE), shape_LSE, epilogue_params.stride_LSE);
-    Tensor gLSE = local_tile(mLSE(_, bidh, bidb), Shape<Int<kBlockM>>{}, make_coord(m_block));
 
     GmemTiledCopyO gmem_tiled_copy_O;
     auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(thread_idx);
@@ -207,9 +203,15 @@ struct CollectiveEpilogueFwd {
     copy_with_bounds_check<false, false, false, false>(
         gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO,
         get<0>(epilogue_params.shape_O) - m_block * kBlockM);
-    static_assert(kBlockM <= NumMmaThreads);
-    if (thread_idx < get<0>(shape_LSE) - m_block * kBlockM) {
-      gLSE(thread_idx) = INFINITY;
+    if (epilogue_params.ptr_LSE != nullptr) {
+      auto shape_LSE = select<0, 2, 3>(epilogue_params.shape_O);
+      Tensor mLSE =
+          make_tensor(make_gmem_ptr(epilogue_params.ptr_LSE), shape_LSE, epilogue_params.stride_LSE);
+      Tensor gLSE = local_tile(mLSE(_, bidh, bidb), Shape<Int<kBlockM>>{}, make_coord(m_block));
+      static_assert(kBlockM <= NumMmaThreads);
+      if (thread_idx < kBlockM && thread_idx < get<0>(shape_LSE) - m_block * kBlockM) {
+        gLSE(thread_idx) = -INFINITY;
+      }
     }
   }
 };
