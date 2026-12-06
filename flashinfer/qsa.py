@@ -1,3 +1,4 @@
+# Copyright 2026 Co-developed by KDA (Kernel Design Agents)
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -61,6 +62,8 @@ def qsa_forward(
     block_last: torch.Tensor,
     scale: float = 1 / 16,
     block_size: int = 4,
+    *,
+    backend: str = "cudnn",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute packed query sparse attention from a block-selection bitmap.
 
@@ -101,6 +104,9 @@ def qsa_forward(
     Metadata must describe one consistent packed partition. Values remain on
     device and are a caller contract. No causal tail is added implicitly.
     Empty rows return zero outputs and negative-infinity LSE.
+    The explicit qsa_cute backend is experimental and qualified only on
+    B300 SM103 with 148 SMs; its full contract is documented under
+    flashinfer/experimental/qsa_cute/README.md.
 
     This explicit forward call does not register autograd. cuDNN allocates
     outputs and scratch on the input device and uses its current CUDA stream.
@@ -108,6 +114,27 @@ def qsa_forward(
     ``[T, NB]`` indices; prefer :func:`qsa_indexed_forward` for long sequences
     when token indices are already available.
     """
+    if backend == "qsa_cute":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.qsa_cute.sparse_backend import bitmap
+
+        warn_experimental_backend_once("qsa_forward", "qsa_cute")
+        return bitmap(
+            q,
+            k,
+            v,
+            sel_blocks,
+            lo,
+            hi,
+            blk_base,
+            tok_base,
+            block_first,
+            block_last,
+            scale,
+            block_size,
+        )
+    if backend != "cudnn":
+        raise ValueError(f"Unsupported QSA backend: {backend!r}")
     result = _cudnn_ops().qsa_forward(
         q,
         k,
@@ -132,6 +159,8 @@ def qsa_indexed_forward(
     v: torch.Tensor,
     indices: torch.Tensor,
     scale: float = 1 / 16,
+    *,
+    backend: str = "cudnn",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute packed query sparse attention from selected token indices.
 
@@ -167,12 +196,22 @@ def qsa_indexed_forward(
     Consumes existing indices; no scoring or top-k selection is performed.
     Outputs and scratch are allocated by cuDNN on the input device's current
     CUDA stream. Warm up before capture; replay rereads the indices.
+    The explicit qsa_cute backend is experimental; see its package README
+    for the B300-only qualification and numerical limits.
     This explicit forward call does not register autograd.
 
     Results are not bitwise repeatable. cuDNN's parallel index compaction can
     change the accumulation order, including BF16 output values. Sorting
     caller indices does not remove this internal ordering variation.
     """
+    if backend == "qsa_cute":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.qsa_cute.sparse_backend import indexed
+
+        warn_experimental_backend_once("qsa_indexed_forward", "qsa_cute")
+        return indexed(q, k, v, indices, scale)
+    if backend != "cudnn":
+        raise ValueError(f"Unsupported QSA backend: {backend!r}")
     result = _cudnn_ops().qsa_indexed_forward(q, k, v, indices, scale)
     return result["out"], result["out_fp32"], result["lse"]
 
