@@ -11,17 +11,21 @@
 # Env:
 #   FI_SRC        FlashInfer checkout (default /host/flashinfer)
 #   CUDA_MAJOR    CUDA major for the cuXX wheel suffix (default: auto from torch.version.cuda)
-#   FI_NCCL_VERSION  nvidia-nccl-<cuXX> pin (default 2.30.7). FI_-prefixed
-#                 because NVIDIA base images export NCCL_VERSION as the Debian
+#   FI_NCCL_VERSION  nvidia-nccl-<cuXX> pin (default: installed wheel, at least
+#                 2.30.7). FI_-prefixed because NVIDIA base images export NCCL_VERSION as the Debian
 #                 package version (e.g. 2.28.3-1), which is not a valid pip pin.
-#   NCCL_EXT_SPEC nccl-extensions pin (default nccl-extensions[<cuXX>]==0.1.0).
+#   NCCL_EXT_SPEC nccl-extensions pin (default nccl-extensions[<cuXX>]==0.2.0,
+#                 containing NCCL EP 0.3).
 #                 nccl.ep lives here since it moved out of nccl4py (0.4.1).
-#   NCCL4PY_SPEC  nccl4py pin (default nccl4py[<cuXX>]==0.5.0); supplies
+#   NCCL4PY_SPEC  nccl4py pin (default nccl4py[<cuXX>]==0.6.0); supplies
 #                 nccl.core.Communicator in the same `nccl` namespace.
 #   FI_EP_PREWARM 1 runs the ~25-min trtllm fused-MoE JIT prewarm (default 0).
 #                 Set to 1 when baking container-save images for torchrun jobs
 #                 (lazy JIT under torchrun outlives the NCCL watchdog); PR CI
 #                 doesn't exercise the prewarmed modules.
+#
+# Without root, callers must also prepend the NCCL wheel's lib directory to
+# LD_LIBRARY_PATH in the process that launches their tests or application.
 set -euo pipefail
 
 # Derive the CUDA major (cu12 / cu13 / ...) from the base image's torch so the
@@ -30,15 +34,24 @@ set -euo pipefail
 CUDA_MAJOR="${CUDA_MAJOR:-$(python -c 'import torch; v = torch.version.cuda or ""; print(v.split(".")[0])' 2>/dev/null || true)}"
 : "${CUDA_MAJOR:?could not detect CUDA major from torch.version.cuda; set CUDA_MAJOR explicitly}"
 CU="cu${CUDA_MAJOR}"
-CUTLASS_DSL_SPEC="nvidia-cutlass-dsl>=4.6.0"
+CUTLASS_DSL_SPEC="nvidia-cutlass-dsl>=4.8.0"
 if [[ "${CUDA_MAJOR}" == "13" ]]; then
-    CUTLASS_DSL_SPEC="nvidia-cutlass-dsl[cu13]>=4.6.0"
+    CUTLASS_DSL_SPEC="nvidia-cutlass-dsl[cu13]>=4.8.0"
 fi
 
 FI_SRC="${FI_SRC:-/host/flashinfer}"
-NCCL_VERSION="${FI_NCCL_VERSION:-2.30.7}"
-NCCL_EXT_SPEC="${NCCL_EXT_SPEC:-nccl-extensions[${CU}]==0.1.0}"
-NCCL4PY_SPEC="${NCCL4PY_SPEC:-nccl4py[${CU}]==0.5.0}"
+# Preserve newer NCCL wheels required by torch while enforcing the EP floor.
+NCCL_VERSION="${FI_NCCL_VERSION:-$(python -c "
+from importlib.metadata import PackageNotFoundError, version
+from packaging.version import Version
+try:
+    installed = version('nvidia-nccl-${CU}')
+except PackageNotFoundError:
+    installed = '2.30.7'
+print(max(Version(installed), Version('2.30.7')))
+")}"
+NCCL_EXT_SPEC="${NCCL_EXT_SPEC:-nccl-extensions[${CU}]==0.2.0}"
+NCCL4PY_SPEC="${NCCL4PY_SPEC:-nccl4py[${CU}]==0.6.0}"
 CUDA_CORE_VERSION="${CUDA_CORE_VERSION:-1.0.1}"
 CUDA_BINDINGS_VERSION="${CUDA_BINDINGS_VERSION:-13.2.0}"
 DEEPGEMM_SRC="${DEEPGEMM_SRC:-/tmp/DeepGEMM}"
@@ -49,11 +62,9 @@ python --version
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
 nvcc --version | grep release || true
 
-echo "== pin NCCL-EP runtime wheels to ep_bench's verified set =="
-# PIP_CONSTRAINT= overrides the NVIDIA base image's constraint file (which pins
-# nvidia-nccl-<cuXX> to torch's 2.30.4) so we install the 2.30.7 that
-# nccl-extensions 0.1.0's libnccl_ep.so expects. --no-deps on the NCCL wheels
-# keeps the base torch intact;
+echo "== pin NCCL EP 0.3 runtime wheels =="
+# PIP_CONSTRAINT= overrides the base image's older NCCL pin when EP needs a
+# newer runtime. --no-deps on the NCCL wheels keeps the base torch intact;
 # nccl.ep additionally imports cuda.core / cuda.bindings, installed explicitly at
 # ep_bench's exact versions (cuda-core 1.0.1, cuda-bindings 13.2.0).
 PIP_CONSTRAINT="" pip install --no-cache-dir --no-deps \
@@ -74,21 +85,21 @@ PIP_CONSTRAINT="" pip install --no-cache-dir \
 # off nccl4py. Persist it too, so later `srun`/exec shells in a saved container
 # inherit it.
 NCCL_WHEEL_LIB="$(python -c "import nvidia.nccl, os; print(os.path.join(list(nvidia.nccl.__path__)[0], 'lib'))")"
-# ldconfig, not just LD_LIBRARY_PATH: an `export` here dies with this script
-# and never reaches whatever runs the tests, and /etc/profile.d is only read by
-# login shells. Registering the directory in the loader cache makes EVERY
-# process in the image resolve libnccl.so.2 to the wheel's copy with no env
-# plumbing at all. LD_LIBRARY_PATH is still exported for the rest of THIS
-# script, and profile.d is kept as a belt-and-braces for interactive shells.
-echo "${NCCL_WHEEL_LIB}" > /etc/ld.so.conf.d/000-flashinfer-nccl.conf
-ldconfig
-export LD_LIBRARY_PATH="${NCCL_WHEEL_LIB}:${LD_LIBRARY_PATH:-}"
-cat > /etc/profile.d/flashinfer-nccl.sh <<EOF
-export LD_LIBRARY_PATH=${NCCL_WHEEL_LIB}:\${LD_LIBRARY_PATH:-}
+export LD_LIBRARY_PATH="${NCCL_WHEEL_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+# Image builds persist the library selection. An unprivileged test job must
+# pass LD_LIBRARY_PATH to its test process instead.
+if [ "${EUID}" -eq 0 ]; then
+    echo "${NCCL_WHEEL_LIB}" > /etc/ld.so.conf.d/000-flashinfer-nccl.conf
+    ldconfig
+    cat > /etc/profile.d/flashinfer-nccl.sh <<EOF
+export LD_LIBRARY_PATH="${NCCL_WHEEL_LIB}\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
 EOF
-chmod +x /etc/profile.d/flashinfer-nccl.sh
-echo "== libnccl pinned to ${NCCL_WHEEL_LIB} =="
-ldconfig -p | grep -E "libnccl\.so\.2" || true
+    chmod +x /etc/profile.d/flashinfer-nccl.sh
+    ldconfig -p | grep -E "libnccl\.so\.2" || true
+else
+    echo "== non-root setup: pass ${NCCL_WHEEL_LIB} in LD_LIBRARY_PATH to subsequent processes =="
+fi
+echo "== using libnccl from ${NCCL_WHEEL_LIB} =="
 
 python -c "import nccl.ep; from nccl.core import Communicator; print('nccl.ep (nccl-extensions) + nccl.core (nccl4py) import OK')"
 
@@ -109,7 +120,8 @@ assert got >= (2, 30, 7), (
 PYEOF
 
 # Same check with LD_LIBRARY_PATH cleared: proves the ldconfig pin holds for
-# processes that do not inherit this script's environment (e.g. the test suite).
+# processes that do not inherit the image-build script's environment.
+if [ "${EUID}" -eq 0 ]; then
 env -u LD_LIBRARY_PATH python - <<'PYEOF'
 import ctypes
 lib = ctypes.CDLL("libnccl.so.2")
@@ -123,6 +135,7 @@ assert got >= (2, 30, 7), (
     "pin in /etc/ld.so.conf.d/000-flashinfer-nccl.conf did not take effect"
 )
 PYEOF
+fi
 
 echo "== install DeepGEMM + NVSHMEM / CUTLASS DSL deps =="
 PIP_CONSTRAINT="" python -m pip install --no-cache-dir \
@@ -138,6 +151,19 @@ PIP_CONSTRAINT="" python -m pip install --no-cache-dir \
     cd "${DEEPGEMM_SRC}"
     git checkout "${DEEPGEMM_COMMIT}"
     git submodule update --init --recursive
+    # DeepGEMM's install.sh runs `python setup.py bdist_wheel` in its own checkout.
+    # DeepGEMM's pinned setup.py uses setuptools'
+    # build_ext and an explicit C++17 flag, which overrides environment flags.
+    # Patching setup.py to use torch's BuildExtension without that flag lets the
+    # installed torch select its standard. Preserve other commands and skip Ninja.
+    sed -i \
+        -e 's/^from torch\.utils\.cpp_extension import CUDAExtension, CUDA_HOME$/from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME/' \
+        -e "s/'-std=c++17', //g" \
+        -e "/cmdclass={/{
+            N
+            s/'build_py':/'build_ext': BuildExtension.with_options(use_ninja=False),\n            'build_py':/
+        }" \
+        setup.py
     ./install.sh
 )
 
@@ -147,7 +173,7 @@ echo "== build & install FlashInfer (NCCL-EP + Mega path) =="
 # is opted out.
 # PIP_CONSTRAINT= so the build hook's --no-deps NCCL floor upgrade
 # (_ensure_nccl_floor, nvidia-nccl-cu13>=2.30.7) isn't blocked by the base
-# image's constraint file — a no-op here since 2.30.7 is already pinned above.
+# image's constraint file — a no-op here since the selected NCCL is installed above.
 cd "${FI_SRC}"
 # --no-build-isolation makes pyproject's [build-system] requires OUR job:
 # setuptools>=77 (PEP 639 SPDX `license = "Apache-2.0"`), packaging>=24, and
@@ -162,7 +188,7 @@ PIP_CONSTRAINT="" BUILD_NIXL_EP=0 \
 
 # The full-dep editable install above lets pip's resolver downgrade
 # nvidia-nccl-<cuXX> to torch's exact pin (2.28.9 on the 26.05 image), undoing
-# the 2.30.7 pin from the top of this script — and _ensure_nccl_floor runs at
+# the selected pin from the top of this script — and _ensure_nccl_floor runs at
 # build time, before that final resolution. Re-assert the pin last.
 PIP_CONSTRAINT="" pip install --no-cache-dir --no-deps \
     "nvidia-nccl-${CU}==${NCCL_VERSION}"

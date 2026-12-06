@@ -4,7 +4,7 @@ No GPU / no kernel compile: config dataclass defaults, registry resolution via
 ``create_mega_kernel``, public re-exports, and runtime-requirement plumbing
 for the SM107 block-scaled backends.
 
-Deliberately does NOT import ``flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe``
+Deliberately does NOT import ``flashinfer.moe_ep.shims.sm107.cutedsl_megamoe``
 internals that pull cutlass: the ``unit`` run_tests.sh target collects this
 file in one shared pytest process.  Shim/kernel validation coverage lives in
 ``test_sm107_block_scaled_kernel_vs_reference.py`` (own process, Rubin only).
@@ -17,9 +17,16 @@ import dataclasses
 import pytest
 
 from flashinfer.moe_ep import (
-    Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+    Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+    Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+)
+from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp4_mxfp4_bf16_cutedsl import (
+    Sm107Mxfp4MegaKernelBackend,
+)
+from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp4_bf16_cutedsl.backend import (
+    Sm107Mxfp8Mxfp4MegaKernelBackend,
 )
 from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp8_bf16_cutedsl import (
     Sm107Mxfp8BlockScaledMegaKernelBackend,
@@ -32,11 +39,12 @@ from flashinfer.moe_ep.core.kernel.registry import (
     is_mega_kernel_config,
 )
 
-from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp4_bf16_cutedsl.backend import (
-    Sm107Mxfp8Mxfp4MegaKernelBackend,
-)
-
 _BACKENDS = (
+    (
+        Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+        Sm107Mxfp4MegaKernelBackend,
+        "sm107_mxfp4_mxfp4_bf16_cutedsl",
+    ),
     (
         Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
         Sm107Mxfp8Mxfp4MegaKernelBackend,
@@ -79,7 +87,7 @@ class TestSm107BlockScaledConfig:
         assert cfg.fast_math is True
         assert cfg.in_kernel_fc2_reduce is False
         assert cfg.token_back_mode == "epi_warps"
-        assert cfg.apply_topk_in_fc1 is True
+        assert cfg.apply_routing_weights_before_fc2 is True
         assert cfg.schedule_policy == ("grouped", None)
         assert cfg.work_id_mode == "grid_stride"
         assert cfg.fc2_use_bulk is False
@@ -187,13 +195,41 @@ class TestSm107ArchGate:
         monkeypatch.setattr(vcommon, "_device_capability", lambda: (10, 7))
         vcommon.validate_mega_arch_sm107()  # exactly Rubin passes
 
-    def test_in_kernel_reduce_requires_topk_in_fc1(self) -> None:
+    def test_in_kernel_reduce_requires_early_routing_weights(self) -> None:
         # The shim config enforces this; the backend surfaces it at workspace
         # allocation. Host-only check via the shim dataclass would import the
         # drop, so assert the backend config carries the fields instead.
         cfg = _config(
             Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
             in_kernel_fc2_reduce=True,
-            apply_topk_in_fc1=True,
+            apply_routing_weights_before_fc2=True,
         )
-        assert cfg.in_kernel_fc2_reduce and cfg.apply_topk_in_fc1
+        assert cfg.in_kernel_fc2_reduce and cfg.apply_routing_weights_before_fc2
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"kernel_variant": "inference"},
+        {"batch_invariant": True},
+        {"kind": "mxfp8_e5m2"},
+        {"gate_up_clamp": 16.0},
+    ],
+)
+def test_clamped_relu2_rejects_unsupported_modes(override):
+    kwargs = dict(activation="clamped_relu2", kernel_variant="genphase")
+    kwargs.update(override)
+    with pytest.raises(ValueError, match="clamped_relu2"):
+        _config(Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig, **kwargs)
+
+
+def test_fc1_activation_layout():
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.activation import (
+        fc1_rows_per_intermediate,
+    )
+
+    assert fc1_rows_per_intermediate("swiglu") == 2
+    assert fc1_rows_per_intermediate("situ") == 2
+    assert fc1_rows_per_intermediate("clamped_relu2") == 1
+    with pytest.raises(ValueError, match="unsupported SM107 activation"):
+        fc1_rows_per_intermediate("unknown")

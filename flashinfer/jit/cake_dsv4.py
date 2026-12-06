@@ -1,17 +1,33 @@
 """JIT loader for the Cake-generated DeepSeek V4 sparse MLA kernels.
 
 Every variant is one device kernel plus its TVM-FFI launcher under
-``csrc/cake_dsv4/<arch>/`` (``common/`` when both architectures compile the same
-source). ``_ARCH_REGISTRATIONS`` is the per-architecture build and argument
+``csrc/cake_dsv4/<arch>/`` (``common/`` when both SM100 and SM103 compile the
+same source). SM107 (``sm_107a``) routes only the FP8 decode variants whose Cake
+programs build for it, each from its own ``sm_107a/`` sources, and has no NVFP4
+records. ``_ARCH_REGISTRATIONS`` is the per-architecture build and argument
 contract: the host (``flashinfer.mla.cake_dsv4``) binds every ``arg_plan`` entry
 by name and passes the launch grid, so a regenerated registration only needs
 names from the host vocabulary.
+
+The BF16 / FP8 programs are spelled as three literal tables, so a regenerated
+delivery rewrites the tables without touching the code that reads them:
+
+* ``ARG_PLANS``: plan name -> ``[kind, name]`` pairs in binding order, the launch
+  grid last.
+* ``MODULES``: program -> its ``sources`` (relative to ``csrc/cake_dsv4``), its
+  ``compile_flags``, the optional ``host_linkage_flags``, its ``arg_plan`` (an
+  ``ARG_PLANS`` name), the ``arches`` that compile it and its ``identity`` per
+  architecture (the digest that names the JIT module).
+* ``VARIANTS``: architecture -> variant key -> program.
+
+``_ARCH_REGISTRATIONS`` is built from those tables and the NVFP4 records.
 """
 
 from __future__ import annotations
 
 import functools
 from pathlib import Path
+from typing import Any
 
 from . import env as jit_env
 from .core import (
@@ -20,374 +36,19 @@ from .core import (
     logger,
     sm100a_nvcc_flags,
     sm103a_nvcc_flags,
+    sm107a_nvcc_flags,
 )
 from .cpp_ext import get_cuda_version, is_cuda_version_at_least
 
 
-_ARCH_NVCC_FLAGS = {"sm_100a": sm100a_nvcc_flags, "sm_103a": sm103a_nvcc_flags}
+_ARCH_NVCC_FLAGS = {
+    "sm_100a": sm100a_nvcc_flags,
+    "sm_103a": sm103a_nvcc_flags,
+    "sm_107a": sm107a_nvcc_flags,
+}
 
-# Argument plans shared by the generated launchers: (kind, name) in binding order,
-# followed by the launch grid. ``_SLAB`` marks the SM103 bindings that read their
-# TMA descriptors from the caller-owned workspace slab.
+# The launch grid that ends every argument plan.
 _GRID = (("grid", "grid_x"), ("grid", "grid_y"), ("grid", "grid_z"))
-_SLAB = (("workspace", "tma_descriptor_workspace"),)
-
-_PLAN_BF16_H128_PERSISTENT_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_k"),
-    ("tma_buffer", "tmap_compressed_k"),
-    ("tma_buffer", "tmap_swa_v"),
-    ("tma_buffer", "tmap_compressed_v"),
-    ("buffer", "O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "num_query_tokens"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "has_sinks"),
-    ("parameter", "total_work_items"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_BF16_H128_PERSISTENT_TMA_O_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_k"),
-    ("tma_buffer", "tmap_compressed_k"),
-    ("tma_buffer", "tmap_swa_v"),
-    ("tma_buffer", "tmap_compressed_v"),
-    ("tma_buffer", "O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "num_query_tokens"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "has_sinks"),
-    ("parameter", "total_work_items"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_BF16_H128_SWA_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("buffer", "O"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "num_head_tiles"),
-    ("parameter", "has_sinks"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_BF16_H32_MERGE_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("buffer", "partial_O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "O"),
-    ("buffer", "partition_arrivals"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "num_splits"),
-    ("parameter", "num_head_tiles"),
-    ("parameter", "has_sinks"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_BF16_H64_GUARD_TMA_O = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("tma_buffer", "O"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "batch_size"),
-    ("parameter", "max_q_len"),
-    ("parameter", "ragged_query"),
-    ("parameter", "has_sinks"),
-)
-
-_PLAN_BF16_H64_PREFILL_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("buffer", "O"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "num_query_tokens"),
-    ("parameter", "has_sinks"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_BF16_H64_SPLIT_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("buffer", "partial_O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "num_splits"),
-    ("parameter", "has_sinks"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_BF16_SWA_DECODE_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("buffer", "O"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "has_sinks"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_FP8_H64_M64_SWA_K_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("tma_buffer", "tmap_swa_k"),
-    ("buffer", "O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "num_query_tokens"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "has_sinks"),
-    ("parameter", "total_work_items"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_FP8_H64_SOURCE_EXACT_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("buffer", "O"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "seq_lens"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-    ("parameter", "has_sinks"),
-    ("parameter", "total_work_items"),
-)
-
-_PLAN_FP8_LOWHEAD_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("buffer", "O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "num_query_tokens"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "has_sinks"),
-    ("parameter", "total_work_items"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_FP8_PERSISTENT_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("tma_buffer", "tmap_o"),
-    ("buffer", "O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "num_heads"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "num_query_tokens"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "has_sinks"),
-    ("parameter", "total_work_items"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-)
-
-_PLAN_H64_REDUCE = (
-    ("buffer", "partial_O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "O"),
-    ("parameter", "num_heads"),
-    ("parameter", "num_splits"),
-)
-
-_PLAN_H8_H16_SOURCE_EXACT_TOKENS_QLAYOUT = (
-    ("tma_buffer", "tmap_q"),
-    ("tma_buffer", "tmap_swa_kv"),
-    ("tma_buffer", "tmap_compressed_kv"),
-    ("buffer", "O"),
-    ("buffer", "swa_indices"),
-    ("buffer", "compressed_indices"),
-    ("buffer", "sparse_topk_lens"),
-    ("buffer", "seq_lens"),
-    ("buffer", "cum_seq_lens_q"),
-    ("buffer", "sinks"),
-    ("buffer", "bmm1_scale"),
-    ("buffer", "bmm2_scale"),
-    ("parameter", "swa_index_stride"),
-    ("parameter", "compressed_index_stride"),
-    ("parameter", "sparse_topk_lens_offset"),
-    ("parameter", "sparse_topk"),
-    ("parameter", "ragged_query"),
-    ("parameter", "max_q_len"),
-    ("parameter", "batch_size"),
-    ("parameter", "has_sinks"),
-    ("parameter", "num_query_tokens"),
-)
-
-_PLAN_SPLIT_REDUCE = (
-    ("buffer", "partial_O"),
-    ("buffer", "partial_lse"),
-    ("buffer", "O"),
-    ("parameter", "num_q_heads"),
-    ("parameter", "num_split"),
-)
 
 # Populated by the generated-program integration from the resolved bundle; one
 # record per variant and architecture.
@@ -517,971 +178,1830 @@ _PLAN_NVFP4_TILE = (
     ("parameter", "lse_scale"),
 )
 
-_ARCH_REGISTRATIONS = {
+# The templated members take their retrace knobs as launch arguments after the
+# kernel parameters: the launcher switches over the explicit instantiations of its
+# kernel unit by (tile_n, o_chunks).
+_PLAN_NVFP4_SWAP = _PLAN_NVFP4_TILE + (
+    ("parameter", "tile_n"),
+    ("parameter", "o_chunks"),
+)
+_PLAN_NVFP4_TILE_OC = _PLAN_NVFP4_TILE + (("parameter", "o_chunks"),)
+_PLAN_NVFP4_PV = _PLAN_NVFP4_G4 + (("parameter", "tile_n"),)
+# NVFP4 prefill bodies: the caller-packed NVFP4 query through two tensor maps (data and scale rows),
+# the pools through 32-byte-pitch row views (data and footer rows); all write the final O and the
+# base-2 LSE directly. The query-block bodies (16 / 32 heads, window-only rows) store O through the
+# ``tmap_o`` map alone (a 16-row box map is encoded from the same tensor); the per-token H <= 64 body
+# takes ``O`` as a pointer and, last, the ``tmap_o`` map its box builds store through; the two-CTA
+# H128 body takes both.
+_PLAN_NVFP4_QB_PREFILL = (
+    ("tma_buffer", "tmap_q"),
+    ("tma_buffer", "tmap_q_sf"),
+    ("tma_buffer", "tmap_swa_kv"),
+    ("tma_buffer", "tmap_compressed_kv"),
+    ("tma_buffer", "tmap_swa_sf"),
+    ("tma_buffer", "tmap_compressed_sf"),
+    ("tma_buffer", "tmap_o"),
+    ("buffer", "LSE"),
+    ("buffer", "swa_indices"),
+    ("buffer", "compressed_indices"),
+    ("buffer", "sparse_topk_lens"),
+    ("buffer", "sinks"),
+    ("buffer", "bmm1_scale"),
+    ("buffer", "bmm2_scale"),
+    ("parameter", "num_heads"),
+    ("parameter", "swa_index_stride"),
+    ("parameter", "compressed_index_stride"),
+    ("parameter", "sparse_topk_lens_offset"),
+    ("parameter", "num_query_tokens"),
+    ("parameter", "has_sinks"),
+    ("parameter", "swa_page_log2"),
+    ("parameter", "swa_pitch_units"),
+    ("parameter", "swa_footer_units"),
+    ("parameter", "compressed_page_log2"),
+    ("parameter", "compressed_pitch_units"),
+    ("parameter", "compressed_footer_units"),
+    ("parameter", "swa_width"),
+    ("parameter", "compressed_width"),
+    ("buffer", "extra_topk_lens"),
+)
+_PLAN_NVFP4_H64_PREFILL = (
+    ("tma_buffer", "tmap_q"),
+    ("tma_buffer", "tmap_q_sf"),
+    ("tma_buffer", "tmap_swa_kv"),
+    ("tma_buffer", "tmap_compressed_kv"),
+    ("tma_buffer", "tmap_swa_sf"),
+    ("tma_buffer", "tmap_compressed_sf"),
+    ("buffer", "O"),
+    ("buffer", "LSE"),
+    ("buffer", "swa_indices"),
+    ("buffer", "compressed_indices"),
+    ("buffer", "sparse_topk_lens"),
+    ("buffer", "sinks"),
+    ("buffer", "bmm1_scale"),
+    ("buffer", "bmm2_scale"),
+    ("parameter", "num_heads"),
+    ("parameter", "swa_index_stride"),
+    ("parameter", "compressed_index_stride"),
+    ("parameter", "sparse_topk_lens_offset"),
+    ("parameter", "num_query_tokens"),
+    ("parameter", "has_sinks"),
+    ("parameter", "swa_page_log2"),
+    ("parameter", "swa_pitch_units"),
+    ("parameter", "swa_footer_units"),
+    ("parameter", "compressed_page_log2"),
+    ("parameter", "compressed_pitch_units"),
+    ("parameter", "compressed_footer_units"),
+    ("parameter", "swa_width"),
+    ("parameter", "compressed_width"),
+    ("buffer", "extra_topk_lens"),
+    ("tma_buffer", "tmap_o"),
+)
+_PLAN_NVFP4_H128_PREFILL = (
+    ("tma_buffer", "tmap_q"),
+    ("tma_buffer", "tmap_q_sf"),
+    ("tma_buffer", "tmap_swa_kv"),
+    ("tma_buffer", "tmap_compressed_kv"),
+    ("tma_buffer", "tmap_swa_sf"),
+    ("tma_buffer", "tmap_compressed_sf"),
+    ("tma_buffer", "tmap_o"),
+    ("buffer", "O"),
+    ("buffer", "LSE"),
+    ("buffer", "swa_indices"),
+    ("buffer", "compressed_indices"),
+    ("buffer", "sparse_topk_lens"),
+    ("buffer", "sinks"),
+    ("buffer", "bmm1_scale"),
+    ("buffer", "bmm2_scale"),
+    ("parameter", "num_heads"),
+    ("parameter", "swa_index_stride"),
+    ("parameter", "compressed_index_stride"),
+    ("parameter", "sparse_topk_lens_offset"),
+    ("parameter", "num_query_tokens"),
+    ("parameter", "sparse_topk"),
+    ("parameter", "has_sinks"),
+    ("parameter", "total_work_items"),
+    ("parameter", "max_q_len"),
+    ("parameter", "swa_page_log2"),
+    ("parameter", "swa_pitch_units"),
+    ("parameter", "swa_footer_units"),
+    ("parameter", "compressed_page_log2"),
+    ("parameter", "compressed_pitch_units"),
+    ("parameter", "compressed_footer_units"),
+    ("parameter", "swa_width"),
+    ("parameter", "compressed_width"),
+    ("buffer", "extra_topk_lens"),
+)
+
+# NVFP4 decode family: one record per member, shared by both architectures (their
+# registrations differ only in the identity that names the JIT module). The templated
+# members (pv, swap, tile, tile_h64) compile their kernel unit once with every explicit
+# instantiation and take the retrace knobs (tile_n, o_chunks) as launch arguments.
+_NVFP4_RECORDS = {
+    "nvfp4_decode_cluster": {
+        "arg_plan": _PLAN_NVFP4_DECODE + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_cluster_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_cluster_binding.cu",
+        ],
+    },
+    "nvfp4_decode_persistent": {
+        "arg_plan": _PLAN_NVFP4_DECODE + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_persistent_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_persistent_binding.cu",
+        ],
+    },
+    "nvfp4_decode_pv": {
+        "arg_plan": _PLAN_NVFP4_PV + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_pv_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_pv_binding.cu",
+        ],
+    },
+    "nvfp4_decode_swap": {
+        "arg_plan": _PLAN_NVFP4_SWAP + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_swap_binding.cu",
+        ],
+    },
+    "nvfp4_decode_t64_n64_oc1": {
+        "arg_plan": _PLAN_NVFP4_G4 + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_t64_n64_oc1_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_t64_n64_oc1_binding.cu",
+        ],
+    },
+    "nvfp4_decode_tile": {
+        "arg_plan": _PLAN_NVFP4_TILE_OC + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_tile_binding.cu",
+        ],
+    },
+    "nvfp4_decode_tile_h64": {
+        "arg_plan": _PLAN_NVFP4_TILE_OC + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_decode_tile_h64_kernel.cu",
+            "common/cake_dsv4_nvfp4_decode_tile_h64_binding.cu",
+        ],
+    },
+    "nvfp4_merge": {
+        "arg_plan": _PLAN_NVFP4_MERGE + _GRID,
+        "sources": [
+            "common/cake_dsv4_nvfp4_merge_kernel.cu",
+            "common/cake_dsv4_nvfp4_merge_binding.cu",
+        ],
+    },
+}
+_NVFP4_IDENTITIES = {
     "sm_100a": {
-        "variants": {
-            "bf16_h128_prefill_v42": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "e3c38b1c1bc01a95065d7875758b3efcfc155b6d0610c3360db70ef168870580",
-                "sources": [
-                    "sm_100a/cake_dsv4_c602c3f805921b955ae5_kernel.cu",
-                    "sm_100a/cake_dsv4_c602c3f805921b955ae5_binding.cu",
-                ],
-            },
-            "bf16_h128_prefill_v42_snake": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "039baa17b1d46e815d65b2ef766ed43edc6be6eb478fa12da90074f5f6d4e17d",
-                "sources": [
-                    "sm_100a/cake_dsv4_d59492e451e80c110411_kernel.cu",
-                    "sm_100a/cake_dsv4_d59492e451e80c110411_binding.cu",
-                ],
-            },
-            "bf16_h128_split5_reduce": {
-                "arg_plan": _PLAN_SPLIT_REDUCE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "36c56a943522130196ea2a5d7cb7664adaa1a5dbf4597ef17d16b892ce9589a2",
-                "sources": [
-                    "sm_100a/cake_dsv4_fa5539cb1afb7555dff5_kernel.cu",
-                    "sm_100a/cake_dsv4_fa5539cb1afb7555dff5_binding.cu",
-                ],
-            },
-            "bf16_h128_swa128": {
-                "arg_plan": _PLAN_BF16_H128_SWA_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "afb122111e3ae4e961a531da05534a557c6e821b9c5efe6dfe0ef974f2093129",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_swa128_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_swa128_binding.cu",
-                ],
-            },
-            "bf16_h128_topk128x_row_first": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "ee3b6eaf83bca2787e5db2486e5dddfe47114804c6fb0e5fd25da55ed8a79d2d",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_binding.cu",
-                ],
-            },
-            "bf16_h128_topk128x_row_first_vsplit": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "2f58edf38982f6281473ea8f08a1d14f765197bf67a0decb4b50af89ccf65fee",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_vsplit_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_vsplit_binding.cu",
-                ],
-            },
-            "bf16_h128_topk128x_split4_sm100": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_TMA_O_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "b4c195be76ce16615b12edaa3354175d94f91044a0604b33806ae5a51b92fd0f",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_topk128x_split4_sm100_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_topk128x_split4_sm100_binding.cu",
-                ],
-            },
-            "bf16_h128_topk4x_v52": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_TMA_O_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "a42f748db259b8871bc01232991793aaf1726df43b7bf9ec7aada452f1f69a5f",
-                "sources": [
-                    "sm_100a/cake_dsv4_b3138c1168ef949b4019_kernel.cu",
-                    "sm_100a/cake_dsv4_b3138c1168ef949b4019_binding.cu",
-                ],
-            },
-            "bf16_h16_h32_swa128_v44": {
-                "arg_plan": _PLAN_BF16_SWA_DECODE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "24be03e56f1bebdf8331349118ee4489bd90a532484159a3912ddce4869cfaf7",
-                "sources": [
-                    "common/cake_dsv4_bf16_h16_h32_swa128_v44_kernel.cu",
-                    "common/cake_dsv4_bf16_h16_h32_swa128_v44_binding.cu",
-                ],
-            },
-            "bf16_h32_topk128x_early_v47": {
-                "arg_plan": _PLAN_BF16_H32_MERGE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "ab342562aadfe43e4ce7b2c8e9b66e1832d406ba99942f7b40c785a18b82a84b",
-                "sources": [
-                    "common/cake_dsv4_bf16_h32_topk128x_early_v47_kernel.cu",
-                    "common/cake_dsv4_bf16_h32_topk128x_early_v47_binding.cu",
-                ],
-            },
-            "bf16_h64_compressed_q8_v38": {
-                "arg_plan": _PLAN_BF16_H64_SPLIT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "298b15eb193178f30dd993c614e2ad2405307e611e628b730a2a00471ad419f3",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_compressed_q8_v38_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_compressed_q8_v38_binding.cu",
-                ],
-            },
-            "bf16_h64_compressed_reduce": {
-                "arg_plan": _PLAN_H64_REDUCE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "28a0e491ed4d19bdec9210900ea94a636d3d7380e75790216d1dbb445b54808b",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_compressed_reduce_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_compressed_reduce_binding.cu",
-                ],
-            },
-            "bf16_h64_guard_q_tma_batch_r25": {
-                "arg_plan": _PLAN_BF16_H64_GUARD_TMA_O + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "d260857621b389e0cb078e9eb3ab1492126a9a1b3148447b66130c84fde421f1",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_guard_q_tma_batch_r25_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_guard_q_tma_batch_r25_binding.cu",
-                ],
-            },
-            "bf16_h64_prefill": {
-                "arg_plan": _PLAN_BF16_H64_PREFILL_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "b7bd09d0b029ed56bdae05215b19941af94c4c51ce3cb2b647daf9b60af3a93b",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_prefill_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_prefill_binding.cu",
-                ],
-            },
-            "bf16_h8_h16_source_exact": {
-                "arg_plan": _PLAN_H8_H16_SOURCE_EXACT_TOKENS_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "a4f7a9e1f7ccb2e0bf9bcc5f6a064781de062d444f4d34b320e61e7f16130da1",
-                "sources": [
-                    "sm_100a/cake_dsv4_74706ad372b69a30483d_kernel.cu",
-                    "sm_100a/cake_dsv4_74706ad372b69a30483d_binding.cu",
-                ],
-            },
-            "bf16_h8_swa128_v43": {
-                "arg_plan": _PLAN_BF16_SWA_DECODE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "b06aa58cef3479ddf5616e8c8cf3d6c616edb71684bdeaf51c61926fa090d6ee",
-                "sources": [
-                    "sm_100a/cake_dsv4_228778aae6bc72c4170d_kernel.cu",
-                    "sm_100a/cake_dsv4_228778aae6bc72c4170d_binding.cu",
-                ],
-            },
-            "bf16_swa128_single_cta": {
-                "arg_plan": _PLAN_BF16_SWA_DECODE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "4c49dae3b8e7d38761883bbfaf49fa60644e66a241d399845cd3054e21c5dcf4",
-                "sources": [
-                    "sm_100a/cake_dsv4_fd59534f8fb24edd3529_kernel.cu",
-                    "sm_100a/cake_dsv4_fd59534f8fb24edd3529_binding.cu",
-                ],
-            },
-            "fp8_h128_prefill_source_persistent": {
-                "arg_plan": _PLAN_FP8_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-Xptxas=--register-usage-level=10",
-                ],
-                "identity": "7eac249872dc4dc460cc09f0352bd966f8fa5c5aabe6048999970b971ab1f08b",
-                "sources": [
-                    "sm_100a/cake_dsv4_afe09a82c14f8bd895f4_kernel.cu",
-                    "sm_100a/cake_dsv4_afe09a82c14f8bd895f4_binding.cu",
-                ],
-            },
-            "fp8_h128_prefill_source_persistent_uniform": {
-                "arg_plan": _PLAN_FP8_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "a90bc61850811e6f00c15ba764a53a456be37aa63c76ae653ce3f198e449de81",
-                "sources": [
-                    "sm_100a/cake_dsv4_4f1bc4343283f1ba5536_kernel.cu",
-                    "sm_100a/cake_dsv4_4f1bc4343283f1ba5536_binding.cu",
-                ],
-            },
-            "fp8_h64_prefill_source_persistent_m64": {
-                "arg_plan": _PLAN_FP8_H64_M64_SWA_K_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "5e19b41c0584810aa817b584cabf019ec20e0162aca45b3cab8a1b1fc3d5f18b",
-                "sources": [
-                    "sm_100a/cake_dsv4_352cd296b2fa5c70f5f9_kernel.cu",
-                    "sm_100a/cake_dsv4_352cd296b2fa5c70f5f9_binding.cu",
-                ],
-            },
-            "fp8_h64_prefill_source_persistent_m64_multi_tile": {
-                "arg_plan": _PLAN_FP8_H64_M64_SWA_K_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "1f3df891eb5bda4415cf1cccc897e3212f1f459a45471df175e9f80046cd78c8",
-                "sources": [
-                    "sm_100a/cake_dsv4_746fa3d7b828ce3dd63c_kernel.cu",
-                    "sm_100a/cake_dsv4_746fa3d7b828ce3dd63c_binding.cu",
-                ],
-            },
-            "fp8_h64_source_exact": {
-                "arg_plan": _PLAN_FP8_H64_SOURCE_EXACT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "352746d692034c50a35b06d02d65716efe8dd8cc9e71eb6e2f77d51437188fce",
-                "sources": [
-                    "common/cake_dsv4_fp8_h64_source_exact_kernel.cu",
-                    "common/cake_dsv4_fp8_h64_source_exact_binding.cu",
-                ],
-            },
-            "fp8_h8_h16_source_exact": {
-                "arg_plan": _PLAN_H8_H16_SOURCE_EXACT_TOKENS_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "4850838c827b535615d6e7e2777ec35000dd1c707c81a468a11a0ef9b7e5f373",
-                "sources": [
-                    "sm_100a/cake_dsv4_c42c0d4632dca5f570a8_kernel.cu",
-                    "sm_100a/cake_dsv4_c42c0d4632dca5f570a8_binding.cu",
-                ],
-            },
-            "fp8_lowhead_h64": {
-                "arg_plan": _PLAN_FP8_LOWHEAD_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "ad32a0f1926ce4e4f4184f362bff388d2f02b75a56ce939db746c1c833a25758",
-                "sources": [
-                    "common/cake_dsv4_fp8_lowhead_h64_kernel.cu",
-                    "common/cake_dsv4_fp8_lowhead_h64_binding.cu",
-                ],
-            },
-            "fp8_lowhead_one_partition": {
-                "arg_plan": _PLAN_FP8_LOWHEAD_QLAYOUT + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-Xptxas=--register-usage-level=10",
-                ],
-                "identity": "b66a119f696625d5f73a15cf6bb01c6d88f9c20603b0ac323883a511e05e5954",
-                "sources": [
-                    "sm_100a/cake_dsv4_0472b891257529a5f102_kernel.cu",
-                    "sm_100a/cake_dsv4_0472b891257529a5f102_binding.cu",
-                ],
-            },
-            "fp8_lowhead_prefill": {
-                "arg_plan": _PLAN_FP8_LOWHEAD_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "9becd5eb050721a1c56c69945509d72ea534a05d6450dabb75001030cb0deec5",
-                "sources": [
-                    "sm_100a/cake_dsv4_2beee9997128cc45a86b_kernel.cu",
-                    "sm_100a/cake_dsv4_2beee9997128cc45a86b_binding.cu",
-                ],
-            },
-            "nvfp4_decode_cluster": {
-                "arg_plan": _PLAN_NVFP4_DECODE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "90fcb1d4fef96bd6530118ff3e4bff8557896974d8c9eef734b517858f74ed6b",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_cluster_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_cluster_binding.cu",
-                ],
-            },
-            "nvfp4_decode_persistent": {
-                "arg_plan": _PLAN_NVFP4_DECODE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "56cff27e58b865c36ec815127729fed389174b2e82bc422054ae4372788afb71",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_persistent_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_persistent_binding.cu",
-                ],
-            },
-            "nvfp4_decode_pv_n16_oc1": {
-                "arg_plan": _PLAN_NVFP4_G4 + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_N16_OC1=1",
-                ],
-                "identity": "1ab6f68908e0ec65d3ecafc7a858be3ebd4edc29c783aa86310314afcb322ec8",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_pv_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_pv_n16_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_pv_n32_oc1": {
-                "arg_plan": _PLAN_NVFP4_G4 + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_N32_OC1=1",
-                ],
-                "identity": "05aac533eaa644eaef18abe2a70d2b6ba6786cea0f951c6387daaaf0b3c9d164",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_pv_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_pv_n32_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n16_oc1": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N16_OC1=1",
-                ],
-                "identity": "a826ee5e7616476f82726473f6c8aa62ae16a8df9aa336c138b23bde307185f6",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n16_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n16_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N16_OC2=1",
-                ],
-                "identity": "320e783ebde4dccff0c692c4873a2a72eef43851034bbad4cd9d954968813865",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n16_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n16_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N16_OC4=1",
-                ],
-                "identity": "65146b0ffd8417de0daea1c1eadb1cb656a9d51df57e7cf916e3ad6282814099",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n16_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n32_oc1": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N32_OC1=1",
-                ],
-                "identity": "52d8d488ae988c41540b647555017665bc6a41755710104bbcb793371cabaa4c",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n32_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n32_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N32_OC2=1",
-                ],
-                "identity": "743970168898bd8715fafbec926ca85851638f36fe98e06c3207159d33ddb965",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n32_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n32_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N32_OC4=1",
-                ],
-                "identity": "f473d4c6e6558b9dd496a5434b2b0b379084e4aec88e848e94a7768cbe0877d4",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n32_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_decode_t64_n64_oc1": {
-                "arg_plan": _PLAN_NVFP4_G4 + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "112afaf2bf36df2d908dc52d8b5d4a0725b2d2269a271428569bd2f20ee9cc68",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_t64_n64_oc1_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_t64_n64_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_h64_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_OC2=1",
-                ],
-                "identity": "71f55cc5b1359e1779563bf6ae77c6a2394fbee75a0e64141530ea5555348fc7",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_h64_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_OC4=1",
-                ],
-                "identity": "4013e7af9db870f5258440007a656d4c1b48299ec9cf9f10902ef674cbfa7c51",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_oc1": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_OC1=1",
-                ],
-                "identity": "8977d2fc4c310f99eb1f8f12d8d5216c65dd6ed8e46892e7f8a9a2084d5f7f69",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_OC2=1",
-                ],
-                "identity": "4117d74c17266464cf1ad3caefde5a46bbe09629c788efbb0580765ce764bd22",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_OC4=1",
-                ],
-                "identity": "770269d570d69bc70b2a1235850ae4b9b31c8a1407ba58a62afeb100494f355f",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_merge": {
-                "arg_plan": _PLAN_NVFP4_MERGE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "3868c9d64707b2cd86ce99cb43ba8b68a6032a493b99e10f0fbd7d5d3063c5a8",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_merge_kernel.cu",
-                    "common/cake_dsv4_nvfp4_merge_binding.cu",
-                ],
-            },
-            "split_reduce": {
-                "arg_plan": _PLAN_SPLIT_REDUCE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "8ccc3d6808d9dcee8c6c4d92e196f8155df2ee933b07ccf06ae380bff2d93b0d",
-                "sources": [
-                    "common/cake_dsv4_split_reduce_kernel.cu",
-                    "common/cake_dsv4_split_reduce_binding.cu",
-                ],
-            },
+        "nvfp4_decode_cluster": "2971d71708fd20d7a5abc26da66a0763e94d0ca5075207d2acb4d2448c433be7",
+        "nvfp4_decode_persistent": "3a9d813a27e4dc4836dedb132610f59e4a52b1699b7772714522fd97afc36b1b",
+        "nvfp4_decode_pv": "e9d03a609e9a79e8647463bea12b930419bf01c0254734a9cc98a9ae985df2ff",
+        "nvfp4_decode_swap": "fe90a8150f671f46ca1d26df290fe3e394252f123aab729f7a4a726b9548ef66",
+        "nvfp4_decode_t64_n64_oc1": "18e16a5c2120d5e03b025dc48ea8b9eed10c99e6243a932c50019a5f41be0b8b",
+        "nvfp4_decode_tile": "fd63f71fbe4f07219ae65174f962117f5bfa3a51eda8f21e0f1959ce18b07e01",
+        "nvfp4_decode_tile_h64": "86d495adf8b3bcbd4af9b3f855d95e3b05b3804590fa42b322474d5f034e01a3",
+        "nvfp4_merge": "0c4146f78e275850deedeaa5eecd9c6cfa790b7b62329e995d261b5b937881b7",
+    },
+    "sm_103a": {
+        "nvfp4_decode_cluster": "3e173e5eefc84548e3acf1e120cf11b2c2e4a7f4f86b501b435cb68489789396",
+        "nvfp4_decode_persistent": "48d99563a290f30f2630bb88a4d435862bf698d33a31265be9af3623cf803970",
+        "nvfp4_decode_pv": "c02c5b7def113df4aa306b88fbcd1d1b7d5ec1135be392164b566424501a1121",
+        "nvfp4_decode_swap": "a2ac56c674df1f3bcfcfcc4156f93559d44333f3d929240149a16509cefc611e",
+        "nvfp4_decode_t64_n64_oc1": "4d23efd4fd0e5cd8c3a1d96ccaa081be6252db1b057dab909223bde061b25e45",
+        "nvfp4_decode_tile": "5063120aaf31dd1d6866c3b1172e3f66a37f050519c9f801bd136c0dc40225b1",
+        "nvfp4_decode_tile_h64": "5dd82fc89ef96a01498cb2c3ea6c7044ee038b85ebbcdab2c64f95e24e9b0725",
+        "nvfp4_merge": "2c3aa9fe35accdfdf40b7985fbe76e42aab2974cf575a1aacea0b92d6f0d9d4a",
+    },
+}
+
+# NVFP4 prefill family (Cake ``cake_dsv4_nvfp4_query_block_prefill`` and
+# ``flashinfer_blackwell_trtllm_sparse_mla_dsv4_nvfp4_{h64,h128}_prefill_source_v1``): every
+# query-block and per-token build is one source for both architectures; the two-CTA H128 body
+# traces a different schedule per architecture (score reduction), so each has its own.
+_NVFP4_PREFILL_RECORDS = {
+    "sm_100a": {
+        "nvfp4_h128_prefill": {
+            "arg_plan": _PLAN_NVFP4_H128_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "bdf9ef79e705fc93daf38fb1ec6e87cadb12299fd350fc723f20dd949336e41a",
+            "sources": [
+                "sm_100a/cake_dsv4_nvfp4_h128_prefill_kernel.cu",
+                "sm_100a/cake_dsv4_nvfp4_h128_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_early_gather_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "7e91d763042f530abc6b9c841e509c67207c7df2d7b5f48a5043964db2bcafa7",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_early_gather_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_early_gather_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_o_boxes_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "334950df8fa71d834bc63b134fe8fda8e006e577eef4d21e447f4caa6be17e3f",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_o_boxes_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_o_boxes_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_q_prefetch_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "31c39fd7028d454021cd8fb7448f266a0cf9ee6eb576547dbec95362b302d452",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_q_prefetch_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_q_prefetch_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_tmem_v_early_gather_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "3dd4d7634d90d1c6e0307047bb7788b8ca49249d0a2812d6fa9cfa87a4c11b2a",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_tmem_v_early_gather_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_tmem_v_early_gather_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_tmem_v_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "2d26ae3a41a6cfcde2faa77df100ca8152b65dca438747e880896d47802aad60",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_tmem_v_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_tmem_v_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h16_breaks_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "3dc76e9741876defe00c794e8d13e67da682194a0ffdb56e08c03b44be27de6f",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h16_breaks_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h16_breaks_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h16_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "4a91e246cd958c8be9889538ade592ab27d8d5927a01ab65b3c29a495744c176",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h16_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h16_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h32_late_claim_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "d9203869bbc18c44376f4d122f23c824725c36c10264acaf3a8b3db96d8bd0e4",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h32_late_claim_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h32_late_claim_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h32_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "276d2888199f80656f5292c8c6fd9301fd3c52abbebded52db269c26f850632b",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h32_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h32_prefill_binding.cu",
+            ],
         },
     },
     "sm_103a": {
-        "variants": {
-            "bf16_h128_prefill_v42": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "2ece40c3ce98e9d874807f7c208ba606da427386095c431e37b692e876145d72",
-                "sources": [
-                    "sm_103a/cake_dsv4_c3cf2c612e13bf182910_kernel.cu",
-                    "sm_103a/cake_dsv4_c3cf2c612e13bf182910_binding.cu",
-                ],
-            },
-            "bf16_h128_prefill_v42_snake": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "f3c23f97450d95298c4ceff85fadf8744dff25f253f4fb0c9953e5b3cc4d8d76",
-                "sources": [
-                    "sm_103a/cake_dsv4_8c012a14f26c0b3fc996_kernel.cu",
-                    "sm_103a/cake_dsv4_8c012a14f26c0b3fc996_binding.cu",
-                ],
-            },
-            "bf16_h128_split5_reduce": {
-                "arg_plan": _PLAN_SPLIT_REDUCE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "033e4b445b803b6b8a105d9aa8a817c06d1ac9335592b0f570614f681004f5f6",
-                "sources": [
-                    "sm_103a/cake_dsv4_f1ee6630f05cf65f5f69_kernel.cu",
-                    "sm_103a/cake_dsv4_f1ee6630f05cf65f5f69_binding.cu",
-                ],
-            },
-            "bf16_h128_swa128": {
-                "arg_plan": _PLAN_BF16_H128_SWA_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "afb122111e3ae4e961a531da05534a557c6e821b9c5efe6dfe0ef974f2093129",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_swa128_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_swa128_binding.cu",
-                ],
-            },
-            "bf16_h128_topk128x_row_first": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "ee3b6eaf83bca2787e5db2486e5dddfe47114804c6fb0e5fd25da55ed8a79d2d",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_binding.cu",
-                ],
-            },
-            "bf16_h128_topk128x_row_first_vsplit": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "2f58edf38982f6281473ea8f08a1d14f765197bf67a0decb4b50af89ccf65fee",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_vsplit_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_topk128x_row_first_vsplit_binding.cu",
-                ],
-            },
-            "bf16_h128_topk128x_split4_sm100": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_TMA_O_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "b4c195be76ce16615b12edaa3354175d94f91044a0604b33806ae5a51b92fd0f",
-                "sources": [
-                    "common/cake_dsv4_bf16_h128_topk128x_split4_sm100_kernel.cu",
-                    "common/cake_dsv4_bf16_h128_topk128x_split4_sm100_binding.cu",
-                ],
-            },
-            "bf16_h128_topk4x_v52": {
-                "arg_plan": _PLAN_BF16_H128_PERSISTENT_TMA_O_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "3cb4749458f3444e9d6bc7e671e2924b0ded1f6cfc764b6d7a09309847d62047",
-                "sources": [
-                    "sm_103a/cake_dsv4_a3e160c0c67071fa998a_kernel.cu",
-                    "sm_103a/cake_dsv4_a3e160c0c67071fa998a_binding.cu",
-                ],
-            },
-            "bf16_h16_h32_swa128_v44": {
-                "arg_plan": _PLAN_BF16_SWA_DECODE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "24be03e56f1bebdf8331349118ee4489bd90a532484159a3912ddce4869cfaf7",
-                "sources": [
-                    "common/cake_dsv4_bf16_h16_h32_swa128_v44_kernel.cu",
-                    "common/cake_dsv4_bf16_h16_h32_swa128_v44_binding.cu",
-                ],
-            },
-            "bf16_h32_topk128x_early_v47": {
-                "arg_plan": _PLAN_BF16_H32_MERGE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "ab342562aadfe43e4ce7b2c8e9b66e1832d406ba99942f7b40c785a18b82a84b",
-                "sources": [
-                    "common/cake_dsv4_bf16_h32_topk128x_early_v47_kernel.cu",
-                    "common/cake_dsv4_bf16_h32_topk128x_early_v47_binding.cu",
-                ],
-            },
-            "bf16_h64_compressed_q8_v38": {
-                "arg_plan": _PLAN_BF16_H64_SPLIT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "298b15eb193178f30dd993c614e2ad2405307e611e628b730a2a00471ad419f3",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_compressed_q8_v38_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_compressed_q8_v38_binding.cu",
-                ],
-            },
-            "bf16_h64_compressed_reduce": {
-                "arg_plan": _PLAN_H64_REDUCE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "28a0e491ed4d19bdec9210900ea94a636d3d7380e75790216d1dbb445b54808b",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_compressed_reduce_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_compressed_reduce_binding.cu",
-                ],
-            },
-            "bf16_h64_guard_q_tma_batch_r25": {
-                "arg_plan": _PLAN_BF16_H64_GUARD_TMA_O + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "d260857621b389e0cb078e9eb3ab1492126a9a1b3148447b66130c84fde421f1",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_guard_q_tma_batch_r25_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_guard_q_tma_batch_r25_binding.cu",
-                ],
-            },
-            "bf16_h64_prefill": {
-                "arg_plan": _PLAN_BF16_H64_PREFILL_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "b7bd09d0b029ed56bdae05215b19941af94c4c51ce3cb2b647daf9b60af3a93b",
-                "sources": [
-                    "common/cake_dsv4_bf16_h64_prefill_kernel.cu",
-                    "common/cake_dsv4_bf16_h64_prefill_binding.cu",
-                ],
-            },
-            "bf16_h8_h16_source_exact": {
-                "arg_plan": _PLAN_H8_H16_SOURCE_EXACT_TOKENS_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "18b0f19a19c542c099008d70736aef1f036aead4191bb319b2606a896ac5abf0",
-                "sources": [
-                    "sm_103a/cake_dsv4_985b70c1f95a44b1a915_kernel.cu",
-                    "sm_103a/cake_dsv4_985b70c1f95a44b1a915_binding.cu",
-                ],
-            },
-            "bf16_h8_swa128_v43": {
-                "arg_plan": _PLAN_BF16_SWA_DECODE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "9ddb772471f40f8ebc858a35d04edfeb37abc8b63446e8bdfc8eacec9f06ad91",
-                "sources": [
-                    "sm_103a/cake_dsv4_f52f0e6459ef0cca533b_kernel.cu",
-                    "sm_103a/cake_dsv4_f52f0e6459ef0cca533b_binding.cu",
-                ],
-            },
-            "bf16_swa128_single_cta": {
-                "arg_plan": _PLAN_BF16_SWA_DECODE_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "753d41d305917df72d2e5737bbba291e837aa36b74cdc135fd74d8108493b8b6",
-                "sources": [
-                    "sm_103a/cake_dsv4_385acfbc8606f3d335b2_kernel.cu",
-                    "sm_103a/cake_dsv4_385acfbc8606f3d335b2_binding.cu",
-                ],
-            },
-            "fp8_h128_prefill_source_persistent": {
-                "arg_plan": _PLAN_FP8_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-Xptxas=--register-usage-level=10",
-                ],
-                "identity": "8958ec1aba11e040f97aad881b6d992155ba003dc9f370fda7dd116303cb7a82",
-                "sources": [
-                    "sm_103a/cake_dsv4_ac39da4cf9885a0981e8_kernel.cu",
-                    "sm_103a/cake_dsv4_ac39da4cf9885a0981e8_binding.cu",
-                ],
-            },
-            "fp8_h128_prefill_source_persistent_uniform": {
-                "arg_plan": _PLAN_FP8_PERSISTENT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "760689bd629bc3178bee8e54de9e108c1801c03815e5356232964428443231a3",
-                "sources": [
-                    "sm_103a/cake_dsv4_f4f571730c20919320eb_kernel.cu",
-                    "sm_103a/cake_dsv4_f4f571730c20919320eb_binding.cu",
-                ],
-            },
-            "fp8_h64_prefill_source_persistent_m64": {
-                "arg_plan": _PLAN_FP8_H64_M64_SWA_K_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "680d7f106513ae91d344bf63540390c3b98b0dcd4de2b933a341987a19966bc9",
-                "sources": [
-                    "sm_103a/cake_dsv4_d8f0c13705d3d18d17b5_kernel.cu",
-                    "sm_103a/cake_dsv4_d8f0c13705d3d18d17b5_binding.cu",
-                ],
-            },
-            "fp8_h64_prefill_source_persistent_m64_multi_tile": {
-                "arg_plan": _PLAN_FP8_H64_M64_SWA_K_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "f27cc233da350f3beefb457b536041dfe1489db1eaa60b2a1ebebf973dbe209e",
-                "sources": [
-                    "sm_103a/cake_dsv4_a6efa79d7d8effe3fde4_kernel.cu",
-                    "sm_103a/cake_dsv4_a6efa79d7d8effe3fde4_binding.cu",
-                ],
-            },
-            "fp8_h64_source_exact": {
-                "arg_plan": _PLAN_FP8_H64_SOURCE_EXACT_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "352746d692034c50a35b06d02d65716efe8dd8cc9e71eb6e2f77d51437188fce",
-                "sources": [
-                    "common/cake_dsv4_fp8_h64_source_exact_kernel.cu",
-                    "common/cake_dsv4_fp8_h64_source_exact_binding.cu",
-                ],
-            },
-            "fp8_h8_h16_source_exact": {
-                "arg_plan": _PLAN_H8_H16_SOURCE_EXACT_TOKENS_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "f04a654101ef0bde4ffd56b727d2cad7b1ffa134a426a80409e0bbdcf765ce2d",
-                "sources": [
-                    "sm_103a/cake_dsv4_f3b968292b4c99769293_kernel.cu",
-                    "sm_103a/cake_dsv4_f3b968292b4c99769293_binding.cu",
-                ],
-            },
-            "fp8_lowhead_h64": {
-                "arg_plan": _PLAN_FP8_LOWHEAD_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "ad32a0f1926ce4e4f4184f362bff388d2f02b75a56ce939db746c1c833a25758",
-                "sources": [
-                    "common/cake_dsv4_fp8_lowhead_h64_kernel.cu",
-                    "common/cake_dsv4_fp8_lowhead_h64_binding.cu",
-                ],
-            },
-            "fp8_lowhead_one_partition": {
-                "arg_plan": _PLAN_FP8_LOWHEAD_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "77c095ed9d366745ae0e56115a77670b58ecc3fcd05c2e939007da83a7553bd3",
-                "sources": [
-                    "sm_103a/cake_dsv4_7b76eac0776b050646fa_kernel.cu",
-                    "sm_103a/cake_dsv4_7b76eac0776b050646fa_binding.cu",
-                ],
-            },
-            "fp8_lowhead_prefill": {
-                "arg_plan": _PLAN_FP8_LOWHEAD_QLAYOUT + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "669b914522eb2606591ccae76d2e99bc986cd8393c378d2859738b003b8ac06f",
-                "sources": [
-                    "sm_103a/cake_dsv4_1a99f26bd105cfc54a61_kernel.cu",
-                    "sm_103a/cake_dsv4_1a99f26bd105cfc54a61_binding.cu",
-                ],
-            },
-            "nvfp4_decode_cluster": {
-                "arg_plan": _PLAN_NVFP4_DECODE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "d23558ffc6ff0728296296fc6be7a246bae07e07d111ea06a938c126f1504cf8",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_cluster_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_cluster_binding.cu",
-                ],
-            },
-            "nvfp4_decode_persistent": {
-                "arg_plan": _PLAN_NVFP4_DECODE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "97f66ada72365e7e4d20acc96ce2eb0d81f8fd3fd9cd736d3fd5db167a68f86c",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_persistent_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_persistent_binding.cu",
-                ],
-            },
-            "nvfp4_decode_pv_n16_oc1": {
-                "arg_plan": _PLAN_NVFP4_G4 + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_N16_OC1=1",
-                ],
-                "identity": "9275dbe72169a9a2881877df4e1dbea4a8f593f6b23cb197faca4bd73bbb0b13",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_pv_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_pv_n16_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_pv_n32_oc1": {
-                "arg_plan": _PLAN_NVFP4_G4 + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_PV_N32_OC1=1",
-                ],
-                "identity": "b8b27c41d767d82c5502fd2d3249eaaf0e1ce5e98d336a60fabf0fe25e8cb256",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_pv_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_pv_n32_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n16_oc1": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N16_OC1=1",
-                ],
-                "identity": "5ea7107ed25486f1a914df6075bd19f17c6670f0f9a134f99d9d26e06d961a97",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n16_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n16_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N16_OC2=1",
-                ],
-                "identity": "3806003bd3a30bb085317ea3d03e1a729e930f5a529e3c6c6adbd05c93e47429",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n16_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n16_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N16_OC4=1",
-                ],
-                "identity": "0385745419d8c9a36e543060694c1a53d752acf15e28fae311b877f8238c1a27",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n16_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n32_oc1": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N32_OC1=1",
-                ],
-                "identity": "2686a9baf5d8d8791bdb866989f087fcd8619048738ee9f12d3a43941cb6a569",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n32_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n32_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N32_OC2=1",
-                ],
-                "identity": "5eb42d803c7e710fd698cb52bcdc8ffcbfc8f51efe62e334397b3df840df14a2",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n32_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_swap_n32_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_SWAP_N32_OC4=1",
-                ],
-                "identity": "948363dfaeed4cfe1b23c76ae1b2d21d65f8a2d6e10fa5c18522deceaf4fa32f",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_swap_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_swap_n32_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_decode_t64_n64_oc1": {
-                "arg_plan": _PLAN_NVFP4_G4 + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "9be19d7c73a37b35a0c0e174c575785087ae89dea9ed082419d849a8a0f9b160",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_t64_n64_oc1_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_t64_n64_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_h64_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_OC2=1",
-                ],
-                "identity": "40b2368796b39f6eeb2cff3fdf3a0b6561ccc8079dbb67b83be8fc00c8dc1602",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_h64_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_H64_OC4=1",
-                ],
-                "identity": "bce172d7ad6ce6fae32984c60f65c165e43b5d85b81a645d5985e8dba6ea3262",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_h64_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_oc1": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_OC1=1",
-                ],
-                "identity": "64a4fb5ab31dc90a6ac00e6c81552c56c0966c9e32fceea013dca7b6169160c4",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_oc1_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_oc2": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_OC2=1",
-                ],
-                "identity": "92f16b7b832c8b9504985d144c84888ca32fd45da5eecd4cc93fb154906eb216",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_oc2_binding.cu",
-                ],
-            },
-            "nvfp4_decode_tile_oc4": {
-                "arg_plan": _PLAN_NVFP4_TILE + _GRID,
-                "compile_flags": [
-                    "--use_fast_math",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_SELECT=1",
-                    "-DCAKE_DSV4_NVFP4_DECODE_TILE_OC4=1",
-                ],
-                "identity": "f5a24fd8fcbf4ec5ddc74fc494db3f6037fb118b9c9067b80fafd873eec9bd36",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_decode_tile_kernel.cu",
-                    "common/cake_dsv4_nvfp4_decode_tile_oc4_binding.cu",
-                ],
-            },
-            "nvfp4_merge": {
-                "arg_plan": _PLAN_NVFP4_MERGE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "identity": "7185d93fad5a359ea5d0a6dde1ba857d6f14b337d2e1e774339eedc198e9f263",
-                "min_cuda_version": "13.4",
-                "sources": [
-                    "common/cake_dsv4_nvfp4_merge_kernel.cu",
-                    "common/cake_dsv4_nvfp4_merge_binding.cu",
-                ],
-            },
-            "split_reduce": {
-                "arg_plan": _PLAN_SPLIT_REDUCE + _GRID,
-                "compile_flags": ["--use_fast_math"],
-                "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
-                "identity": "8ccc3d6808d9dcee8c6c4d92e196f8155df2ee933b07ccf06ae380bff2d93b0d",
-                "sources": [
-                    "common/cake_dsv4_split_reduce_kernel.cu",
-                    "common/cake_dsv4_split_reduce_binding.cu",
-                ],
-            },
+        "nvfp4_h128_prefill": {
+            "arg_plan": _PLAN_NVFP4_H128_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "ed7af9522b27ceebfda98a94ff6a539d6ab4e4fbb496c7233b1454950f8a2f05",
+            "sources": [
+                "sm_103a/cake_dsv4_nvfp4_h128_prefill_kernel.cu",
+                "sm_103a/cake_dsv4_nvfp4_h128_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h128_v_unit_pairs_prefill": {
+            "arg_plan": _PLAN_NVFP4_H128_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "b2d59a9f2b335ba02323931d610231f3ecedffa333f01cc2ad99aec7824e87e9",
+            "sources": [
+                "sm_103a/cake_dsv4_nvfp4_h128_v_unit_pairs_prefill_kernel.cu",
+                "sm_103a/cake_dsv4_nvfp4_h128_v_unit_pairs_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_early_gather_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "7e91d763042f530abc6b9c841e509c67207c7df2d7b5f48a5043964db2bcafa7",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_early_gather_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_early_gather_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_o_boxes_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "334950df8fa71d834bc63b134fe8fda8e006e577eef4d21e447f4caa6be17e3f",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_o_boxes_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_o_boxes_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_q_prefetch_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "31c39fd7028d454021cd8fb7448f266a0cf9ee6eb576547dbec95362b302d452",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_q_prefetch_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_q_prefetch_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_tmem_v_early_gather_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "3dd4d7634d90d1c6e0307047bb7788b8ca49249d0a2812d6fa9cfa87a4c11b2a",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_tmem_v_early_gather_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_tmem_v_early_gather_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_h64_tmem_v_prefill": {
+            "arg_plan": _PLAN_NVFP4_H64_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "2d26ae3a41a6cfcde2faa77df100ca8152b65dca438747e880896d47802aad60",
+            "sources": [
+                "common/cake_dsv4_nvfp4_h64_tmem_v_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_h64_tmem_v_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h16_breaks_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "3dc76e9741876defe00c794e8d13e67da682194a0ffdb56e08c03b44be27de6f",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h16_breaks_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h16_breaks_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h16_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "4a91e246cd958c8be9889538ade592ab27d8d5927a01ab65b3c29a495744c176",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h16_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h16_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h32_late_claim_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "d9203869bbc18c44376f4d122f23c824725c36c10264acaf3a8b3db96d8bd0e4",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h32_late_claim_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h32_late_claim_prefill_binding.cu",
+            ],
+        },
+        "nvfp4_qb_h32_prefill": {
+            "arg_plan": _PLAN_NVFP4_QB_PREFILL + _GRID,
+            "compile_flags": ["--use_fast_math"],
+            "identity": "276d2888199f80656f5292c8c6fd9301fd3c52abbebded52db269c26f850632b",
+            "sources": [
+                "common/cake_dsv4_nvfp4_qb_h32_prefill_kernel.cu",
+                "common/cake_dsv4_nvfp4_qb_h32_prefill_binding.cu",
+            ],
         },
     },
-}  # type: dict[str, dict[str, dict[str, dict[str, object]]]]
+}
+
+
+def _nvfp4_variants(arch: str) -> dict[str, dict[str, object]]:
+    """The NVFP4 records of one architecture (CUDA 13.4: PTX ISA 9.4 QMUL4)."""
+    variants: dict[str, dict[str, object]] = {
+        variant: {
+            **record,
+            "compile_flags": ["--use_fast_math"],
+            "identity": _NVFP4_IDENTITIES[arch][variant],
+            "min_cuda_version": "13.4",
+        }
+        for variant, record in _NVFP4_RECORDS.items()
+    }
+    for variant, record in _NVFP4_PREFILL_RECORDS[arch].items():
+        variants[variant] = {**record, "min_cuda_version": "13.4"}
+    return variants
+
+
+# The BF16 / FP8 argument plans, programs and variant routes (see the module
+# docstring). Keep each table a plain literal (no name, call or operator inside)
+# so that it can be read and rewritten as data.
+ARG_PLANS: dict[str, list[list[str]]] = {
+    "bf16_h128_persistent_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_k"],
+        ["tma_buffer", "tmap_compressed_k"],
+        ["tma_buffer", "tmap_swa_v"],
+        ["tma_buffer", "tmap_compressed_v"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_h128_persistent_tma_o_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_k"],
+        ["tma_buffer", "tmap_compressed_k"],
+        ["tma_buffer", "tmap_swa_v"],
+        ["tma_buffer", "tmap_compressed_v"],
+        ["tma_buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_h128_swa_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["buffer", "O"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "num_head_tiles"],
+        ["parameter", "has_sinks"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_h32_merge_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "partial_O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "O"],
+        ["buffer", "partition_arrivals"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "num_splits"],
+        ["parameter", "num_head_tiles"],
+        ["parameter", "has_sinks"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_h64_guard_tma_o": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["tma_buffer", "O"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "batch_size"],
+        ["parameter", "max_q_len"],
+        ["parameter", "ragged_query"],
+        ["parameter", "has_sinks"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_h64_prefill_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "O"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "has_sinks"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_h64_split_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "partial_O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "num_splits"],
+        ["parameter", "has_sinks"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "bf16_swa_decode_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["buffer", "O"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h128_prefill_source_persistent_no_pdl": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["tma_buffer", "tmap_o"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h128_prefill_source_persistent_uniform": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["tma_buffer", "tmap_o"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["launch", "enable_pdl"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h128_prefill_source_persistent_uniform_k64_split": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["tma_buffer", "tmap_o"],
+        ["tma_buffer", "tmap_partial_o"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["parameter", "num_whole_items"],
+        ["parameter", "num_splits"],
+        ["launch", "enable_pdl"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce": [
+        ["buffer", "partial_O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "O"],
+        ["parameter", "num_heads"],
+        ["parameter", "num_splits"],
+        ["launch", "enable_pdl"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h64_prefill_source_persistent_m64_multi_tile": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["tma_buffer", "tmap_swa_k"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["launch", "enable_pdl"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_l2pf": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["tma_buffer", "tmap_swa_k"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["buffer", "compressed_KV_cache"],
+        ["parameter", "compressed_KV_rows"],
+        ["launch", "enable_pdl"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_h64_source_exact_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "O"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "seq_lens"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["parameter", "num_query_tokens"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_lowhead_prefill": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["launch", "enable_pdl"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "fp8_lowhead_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "num_heads"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "num_query_tokens"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "has_sinks"],
+        ["parameter", "total_work_items"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "h64_reduce": [
+        ["buffer", "partial_O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "O"],
+        ["parameter", "num_heads"],
+        ["parameter", "num_splits"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "h8_h16_source_exact_tokens_qlayout": [
+        ["tma_buffer", "tmap_q"],
+        ["tma_buffer", "tmap_swa_kv"],
+        ["tma_buffer", "tmap_compressed_kv"],
+        ["buffer", "O"],
+        ["buffer", "swa_indices"],
+        ["buffer", "compressed_indices"],
+        ["buffer", "sparse_topk_lens"],
+        ["buffer", "seq_lens"],
+        ["buffer", "cum_seq_lens_q"],
+        ["buffer", "sinks"],
+        ["buffer", "bmm1_scale"],
+        ["buffer", "bmm2_scale"],
+        ["parameter", "swa_index_stride"],
+        ["parameter", "compressed_index_stride"],
+        ["parameter", "sparse_topk_lens_offset"],
+        ["parameter", "sparse_topk"],
+        ["parameter", "ragged_query"],
+        ["parameter", "max_q_len"],
+        ["parameter", "batch_size"],
+        ["parameter", "has_sinks"],
+        ["parameter", "num_query_tokens"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+    "split_reduce": [
+        ["buffer", "partial_O"],
+        ["buffer", "partial_lse"],
+        ["buffer", "O"],
+        ["parameter", "num_q_heads"],
+        ["parameter", "num_split"],
+        ["grid", "grid_x"],
+        ["grid", "grid_y"],
+        ["grid", "grid_z"],
+    ],
+}
+
+MODULES: dict[str, dict[str, Any]] = {
+    "cake_dsv4_009fa784c7206613d7b7": {
+        "sources": [
+            "sm_100a/cake_dsv4_009fa784c7206613d7b7_kernel.cu",
+            "sm_100a/cake_dsv4_009fa784c7206613d7b7_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "8287bd3483e9062481662126c66084f46bc4d7e05eebf9b9405e95fd3147c59d",
+        },
+    },
+    "cake_dsv4_089147c4b5a5062fab1b": {
+        "sources": [
+            "sm_103a/cake_dsv4_089147c4b5a5062fab1b_kernel.cu",
+            "sm_103a/cake_dsv4_089147c4b5a5062fab1b_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "h8_h16_source_exact_tokens_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "723d365e77682461f22ae691dee3ad828a7a71656d4e47c9dbabc2edd5aa7cdd",
+        },
+    },
+    "cake_dsv4_13091b5bf0612783f02d": {
+        "sources": [
+            "sm_103a/cake_dsv4_13091b5bf0612783f02d_kernel.cu",
+            "sm_103a/cake_dsv4_13091b5bf0612783f02d_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "360a43167438aa6a30d1bf22a05714251a71a66dba5b5384927ffdaa0e16dbfc",
+        },
+    },
+    "cake_dsv4_132f453f8df4a8300d5c": {
+        "sources": [
+            "sm_103a/cake_dsv4_132f453f8df4a8300d5c_kernel.cu",
+            "sm_103a/cake_dsv4_132f453f8df4a8300d5c_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math", "-Xptxas=--register-usage-level=10"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_no_pdl",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "37774c143b12b6115f2d994229deeae6ecc1af06d63a49bcd15b53da12aa3d69",
+        },
+    },
+    "cake_dsv4_13f0ca13f90a32070cfe": {
+        "sources": [
+            "sm_103a/cake_dsv4_13f0ca13f90a32070cfe_kernel.cu",
+            "sm_103a/cake_dsv4_13f0ca13f90a32070cfe_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_swa_decode_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "091b8f6bfe8cf234842a92a89c28682895fb7d827a1d6baf9ae769b196d83a5e",
+        },
+    },
+    "cake_dsv4_16749fca629bdea1d909": {
+        "sources": [
+            "common/cake_dsv4_16749fca629bdea1d909_kernel.cu",
+            "common/cake_dsv4_16749fca629bdea1d909_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_h128_swa_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "714a2d5448946e564c05763ab2e3e544c54aad5debc776816a56164e4a83bc2c",
+            "sm_103a": "cc76fb79e0c274e4268ad05b2da855b22cfab8cc2475ef6c7b2226c0debac50f",
+        },
+    },
+    "cake_dsv4_1aefb39e2f65a24b1628": {
+        "sources": [
+            "sm_103a/cake_dsv4_1aefb39e2f65a24b1628_kernel.cu",
+            "sm_103a/cake_dsv4_1aefb39e2f65a24b1628_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_tma_o_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "9ae633cce8741795babfaf5912348720c7f0e8c9309fbef76d4bdce174b67e0b",
+        },
+    },
+    "cake_dsv4_1cd047de4a9a94e4f214": {
+        "sources": [
+            "common/cake_dsv4_1cd047de4a9a94e4f214_kernel.cu",
+            "common/cake_dsv4_1cd047de4a9a94e4f214_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_h64_guard_tma_o",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "0532d16cc54ca4386865fd4d774849cf79948647db5edcf8a207cc1234bccda0",
+            "sm_103a": "e5fecce40a647b75e935879b7f15fbe69116019cac20b5551c10501c5a2e8c7e",
+        },
+    },
+    "cake_dsv4_25addc7a80a1e13c3ece": {
+        "sources": [
+            "sm_107a/cake_dsv4_25addc7a80a1e13c3ece_kernel.cu",
+            "sm_107a/cake_dsv4_25addc7a80a1e13c3ece_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_prefill",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "af63049e241f0893c206390c9119f3be022bf32513fb73a58f1f6a221a8e1ba2",
+        },
+    },
+    "cake_dsv4_27a5d41ecb0fd5ecec7b": {
+        "sources": [
+            "sm_107a/cake_dsv4_27a5d41ecb0fd5ecec7b_kernel.cu",
+            "sm_107a/cake_dsv4_27a5d41ecb0fd5ecec7b_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "380d1866f35e1ee80c88cbe92d4d95a59e513d55684e6829923236b5013444e3",
+        },
+    },
+    "cake_dsv4_289be7e9a77a8bb87264": {
+        "sources": [
+            "sm_100a/cake_dsv4_289be7e9a77a8bb87264_kernel.cu",
+            "sm_100a/cake_dsv4_289be7e9a77a8bb87264_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "split_reduce",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "793778812017819a450fc6bb83c6fa86bbdcfb731fcba674313f230845f96f5f",
+        },
+    },
+    "cake_dsv4_30ff1ef182cbae9bfba3": {
+        "sources": [
+            "sm_100a/cake_dsv4_30ff1ef182cbae9bfba3_kernel.cu",
+            "sm_100a/cake_dsv4_30ff1ef182cbae9bfba3_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "9c5c537b7f73afb40a1f698063646e3d595733991bd82bd986dc314b1a0e1812",
+        },
+    },
+    "cake_dsv4_36c80272414ea39a56d2": {
+        "sources": [
+            "common/cake_dsv4_36c80272414ea39a56d2_kernel.cu",
+            "common/cake_dsv4_36c80272414ea39a56d2_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "8933a25c10455d1c266216d5fe0069367b3f3578d45c4c2bc2877311961b7267",
+            "sm_103a": "25e23b357ee5a9141c42b933e73f0f639af8ed1bd695505068e7a82fe77da22a",
+        },
+    },
+    "cake_dsv4_384b6be5c7906a440e61": {
+        "sources": [
+            "sm_107a/cake_dsv4_384b6be5c7906a440e61_kernel.cu",
+            "sm_107a/cake_dsv4_384b6be5c7906a440e61_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "3330858123876de4edfe2d533dbfe2cede2316e6c042f33edad13be9e428fe67",
+        },
+    },
+    "cake_dsv4_3eaffaa117944ce5e14e": {
+        "sources": [
+            "common/cake_dsv4_3eaffaa117944ce5e14e_kernel.cu",
+            "common/cake_dsv4_3eaffaa117944ce5e14e_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_tma_o_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "02d6144a16ca4404bced3edf9b68d7cb427c3bce22c658f1f497c89eb30cb049",
+            "sm_103a": "ac53ab1e19758d2c0156cec8c965169f58ca0a12020bdb3a331866dba7f913f2",
+        },
+    },
+    "cake_dsv4_3fce080f96f6dc5e9f8c": {
+        "sources": [
+            "sm_103a/cake_dsv4_3fce080f96f6dc5e9f8c_kernel.cu",
+            "sm_103a/cake_dsv4_3fce080f96f6dc5e9f8c_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "147e82a37af4791b7565ff78a576b41ffbbf525226f841b3d67002c4a118750e",
+        },
+    },
+    "cake_dsv4_40932cb442b76026206f": {
+        "sources": [
+            "sm_103a/cake_dsv4_40932cb442b76026206f_kernel.cu",
+            "sm_103a/cake_dsv4_40932cb442b76026206f_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "bcf8fc2f3320ca8a1f2a6fa0991e0cd402ee461bf286e8fcd92b4ae3df24a689",
+        },
+    },
+    "cake_dsv4_4869e52499bb527f3e84": {
+        "sources": [
+            "sm_100a/cake_dsv4_4869e52499bb527f3e84_kernel.cu",
+            "sm_100a/cake_dsv4_4869e52499bb527f3e84_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_swa_decode_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "56e39a54a6c54528942d4755a15a8e1e8e4e00d1cfbb3656da64042c9cb255ca",
+        },
+    },
+    "cake_dsv4_4a6718b7a2ca825d8800": {
+        "sources": [
+            "sm_107a/cake_dsv4_4a6718b7a2ca825d8800_kernel.cu",
+            "sm_107a/cake_dsv4_4a6718b7a2ca825d8800_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "954684e567b70122d1e315f5b6ed7a98f1ee4b272f7586676147da5cfbdfa388",
+        },
+    },
+    "cake_dsv4_506e02d3d583a84bacdd": {
+        "sources": [
+            "sm_100a/cake_dsv4_506e02d3d583a84bacdd_kernel.cu",
+            "sm_100a/cake_dsv4_506e02d3d583a84bacdd_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math", "-Xptxas=--register-usage-level=10"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_no_pdl",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "e89081fea2e8534c42cfee9b5eceb944bc861b6a9ef4b8dd692016a829ff5a91",
+        },
+    },
+    "cake_dsv4_50a2c6ca93259d30db6b": {
+        "sources": [
+            "common/cake_dsv4_50a2c6ca93259d30db6b_kernel.cu",
+            "common/cake_dsv4_50a2c6ca93259d30db6b_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "h64_reduce",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "254641199b600346536f0178bd47d30e956c6a3bddcf968102de840ec92c3f6f",
+            "sm_103a": "7c66d36bbb6e1e4e7aa1ffc910352b2a20936732a9766ad55e47dd14e35ee73e",
+        },
+    },
+    "cake_dsv4_51eee53d2d4f8b5344e9": {
+        "sources": [
+            "common/cake_dsv4_51eee53d2d4f8b5344e9_kernel.cu",
+            "common/cake_dsv4_51eee53d2d4f8b5344e9_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "996d876b90eb9a70eb3d0a749b6bb365cc7ca986890d74de1bd9be534405544e",
+            "sm_103a": "97c93ae7199cc266045d634d4ac0019f43a413b75dd4aec2e016ab1b7a9c0bfc",
+        },
+    },
+    "cake_dsv4_5a02e8137c1b1bc7c58a": {
+        "sources": [
+            "sm_100a/cake_dsv4_5a02e8137c1b1bc7c58a_kernel.cu",
+            "sm_100a/cake_dsv4_5a02e8137c1b1bc7c58a_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "cb4870c193fc1110579dc4b36247f42d7fcffbdb0f18b674ed3cd5033a4d406d",
+        },
+    },
+    "cake_dsv4_5b9d14c8ac3031e13487": {
+        "sources": [
+            "sm_107a/cake_dsv4_5b9d14c8ac3031e13487_kernel.cu",
+            "sm_107a/cake_dsv4_5b9d14c8ac3031e13487_binding.cu",
+        ],
+        "compile_flags": [],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "73032944ab872ff1ac8943d65f3222154d47e111c2c7857789476a400df08237",
+        },
+    },
+    "cake_dsv4_5f640d72462f26d33803": {
+        "sources": [
+            "common/cake_dsv4_5f640d72462f26d33803_kernel.cu",
+            "common/cake_dsv4_5f640d72462f26d33803_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "split_reduce",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "00c1f03b2b547713d533e73462ebe845b856a21adc732d2ca3c02b0e7b9527c0",
+            "sm_103a": "56980013bb3fe4bba3c55e9c737cc2c2ef6a172363e374108b2b77d67013c23a",
+        },
+    },
+    "cake_dsv4_7505ea6a749435f33f86": {
+        "sources": [
+            "sm_107a/cake_dsv4_7505ea6a749435f33f86_kernel.cu",
+            "sm_107a/cake_dsv4_7505ea6a749435f33f86_binding.cu",
+        ],
+        "compile_flags": [],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "80ec9856b7d8aedb27d60b4b80481640121ca6668b5933ebf2d5b294d886720d",
+        },
+    },
+    "cake_dsv4_750835d54fe97cfc7ad4": {
+        "sources": [
+            "common/cake_dsv4_750835d54fe97cfc7ad4_kernel.cu",
+            "common/cake_dsv4_750835d54fe97cfc7ad4_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_swa_decode_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "25c1f4c3f2c15aa0deead6e08dfd9695d2d41dae60459d3e5f9d48bda66aeaf9",
+            "sm_103a": "e6e5b87fd8a983b27441821bef344529d5ee4590768197309b782583f469a393",
+        },
+    },
+    "cake_dsv4_77fc7066e2ba5bebb062": {
+        "sources": [
+            "sm_107a/cake_dsv4_77fc7066e2ba5bebb062_kernel.cu",
+            "sm_107a/cake_dsv4_77fc7066e2ba5bebb062_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math", "-Xptxas=--register-usage-level=10"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "e1e02c8bf09123ce9837336807bb88ecd36a0509d1ba018a72ffc2c179065474",
+        },
+    },
+    "cake_dsv4_7850190a53cc07aba85a": {
+        "sources": [
+            "sm_103a/cake_dsv4_7850190a53cc07aba85a_kernel.cu",
+            "sm_103a/cake_dsv4_7850190a53cc07aba85a_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_swa_decode_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "f628532d65dd1875e01123a77a8871a269168fdc6d63dfa6ffaf76b1d841a58e",
+        },
+    },
+    "cake_dsv4_7a104353fbcabeae6af8": {
+        "sources": [
+            "sm_107a/cake_dsv4_7a104353fbcabeae6af8_kernel.cu",
+            "sm_107a/cake_dsv4_7a104353fbcabeae6af8_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_l2pf",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "d4ce9398f53bd222d2368a09a1ecde458a371cdc91091c7872c44b1915bfa3d0",
+        },
+    },
+    "cake_dsv4_7c51b4b6d5b345d4fe03": {
+        "sources": [
+            "sm_103a/cake_dsv4_7c51b4b6d5b345d4fe03_kernel.cu",
+            "sm_103a/cake_dsv4_7c51b4b6d5b345d4fe03_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math", "-Xptxas=--register-usage-level=10"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "ac44c636adbd64873e4ca15fa914f27e95c8c90c6ec571f663ee5c3446c58e8d",
+        },
+    },
+    "cake_dsv4_7d6d09e037a1a9e99d87": {
+        "sources": [
+            "common/cake_dsv4_7d6d09e037a1a9e99d87_kernel.cu",
+            "common/cake_dsv4_7d6d09e037a1a9e99d87_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_h64_prefill_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "8261fffc7484344ede9441c1c7e6326e43234bb51f0f527e4cfacf82b60d7703",
+            "sm_103a": "4370ff7b8f887d3169f5c53b17aa4349343535acfe96d748bdd7fb5727f01e1d",
+        },
+    },
+    "cake_dsv4_82ca6fee14338e07ece4": {
+        "sources": [
+            "common/cake_dsv4_82ca6fee14338e07ece4_kernel.cu",
+            "common/cake_dsv4_82ca6fee14338e07ece4_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_h64_split_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "fac9b6db2449cb8fa4785c8aeca7d00afe97b124b658e270722501c329897125",
+            "sm_103a": "6b8c4d478b03aeef864d7ddf8afcc8d33aa8e5261a64bac2cd0a66e58ffb6be2",
+        },
+    },
+    "cake_dsv4_8625d6529808d0d51fc2": {
+        "sources": [
+            "sm_107a/cake_dsv4_8625d6529808d0d51fc2_kernel.cu",
+            "sm_107a/cake_dsv4_8625d6529808d0d51fc2_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_prefill",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "e524e06c9e670a135bc145055678ae3274c88f3f94f4e2695c12069b101a52db",
+        },
+    },
+    "cake_dsv4_88757d413062636b5640": {
+        "sources": [
+            "sm_100a/cake_dsv4_88757d413062636b5640_kernel.cu",
+            "sm_100a/cake_dsv4_88757d413062636b5640_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_tma_o_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "4290339dd401a14f7bed380842fadadbc7b670f9542f1d4af4088f929422ccc3",
+        },
+    },
+    "cake_dsv4_8afa079cbcc688b8b5b9": {
+        "sources": [
+            "sm_107a/cake_dsv4_8afa079cbcc688b8b5b9_kernel.cu",
+            "sm_107a/cake_dsv4_8afa079cbcc688b8b5b9_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "56a081bf317abfb7ff19f1270b24eb569d5bee93181c46f8131f5462a4badede",
+        },
+    },
+    "cake_dsv4_8bcdc9f41a3d74231d15": {
+        "sources": [
+            "sm_103a/cake_dsv4_8bcdc9f41a3d74231d15_kernel.cu",
+            "sm_103a/cake_dsv4_8bcdc9f41a3d74231d15_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "0409e5938c08aec662525ad558b0c68bbb2509892019bc75f69bf2cfcbe43c1a",
+        },
+    },
+    "cake_dsv4_8e21f3bf00b9778e08c2": {
+        "sources": [
+            "sm_100a/cake_dsv4_8e21f3bf00b9778e08c2_kernel.cu",
+            "sm_100a/cake_dsv4_8e21f3bf00b9778e08c2_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "h8_h16_source_exact_tokens_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "a7e68188ce894ea1ae2c0ba4babb168b040877227741c7da89d7689561757d2d",
+        },
+    },
+    "cake_dsv4_9daa9c5ff43490ad80ac": {
+        "sources": [
+            "sm_100a/cake_dsv4_9daa9c5ff43490ad80ac_kernel.cu",
+            "sm_100a/cake_dsv4_9daa9c5ff43490ad80ac_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "1d5ffeeaa9987a7064927cfc2f184984605d45ff8521c27ad86d325b7a8bbbeb",
+        },
+    },
+    "cake_dsv4_9f75cb272ce8994420ff": {
+        "sources": [
+            "sm_100a/cake_dsv4_9f75cb272ce8994420ff_kernel.cu",
+            "sm_100a/cake_dsv4_9f75cb272ce8994420ff_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math", "-Xptxas=--register-usage-level=10"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "eed23e81f47b3907beab754067a37f0f5b40d6902187e8f2a5dd5a0210d61ec5",
+        },
+    },
+    "cake_dsv4_b78d35b605cb10daf20f": {
+        "sources": [
+            "sm_103a/cake_dsv4_b78d35b605cb10daf20f_kernel.cu",
+            "sm_103a/cake_dsv4_b78d35b605cb10daf20f_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "31977e5437b6c3f2792cc92d967c421a8307d8e139f222dd522846103e5c22c1",
+        },
+    },
+    "cake_dsv4_b7c345c94f3a216b24e5": {
+        "sources": [
+            "sm_100a/cake_dsv4_b7c345c94f3a216b24e5_kernel.cu",
+            "sm_100a/cake_dsv4_b7c345c94f3a216b24e5_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math", "-Xptxas=--register-usage-level=10"],
+        "arg_plan": "fp8_lowhead_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "fe482c106d746eb25e14b0e92414600c7894c848f56e6e2397c560edf962beec",
+        },
+    },
+    "cake_dsv4_c51bf1f09fbe07ac3be6": {
+        "sources": [
+            "sm_107a/cake_dsv4_c51bf1f09fbe07ac3be6_kernel.cu",
+            "sm_107a/cake_dsv4_c51bf1f09fbe07ac3be6_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_prefill",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "be235b6174a4e79388b4ab2221712ff4ed8006954ab3fa6fa366e3574e100ece",
+        },
+    },
+    "cake_dsv4_cbf3168c696847fd3f69": {
+        "sources": [
+            "common/cake_dsv4_cbf3168c696847fd3f69_kernel.cu",
+            "common/cake_dsv4_cbf3168c696847fd3f69_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_prefill",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "1805f23a2001fe8a9e6bfa4efdc9104c9df345bbc6a59d051483372e126a5534",
+            "sm_103a": "1408f1cf42e4f32c795d4f4bcaefcba78e6ddc86d6037717ffdc4df8b49e0a04",
+        },
+    },
+    "cake_dsv4_cf7e7f261a5e1c42f98f": {
+        "sources": [
+            "sm_103a/cake_dsv4_cf7e7f261a5e1c42f98f_kernel.cu",
+            "sm_103a/cake_dsv4_cf7e7f261a5e1c42f98f_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "bf16_h128_persistent_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "f2d06b61a833bf2e255a7d37066f4f676ffd1afc6b55920f6312bc6e72b529ec",
+        },
+    },
+    "cake_dsv4_d01ae8250de69f1360ee": {
+        "sources": [
+            "sm_107a/cake_dsv4_d01ae8250de69f1360ee_kernel.cu",
+            "sm_107a/cake_dsv4_d01ae8250de69f1360ee_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform_k64_split",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "6a6fc3dd2ff14e8001d87ccf001159cc6c7397a870c614bc2abc0082e54cc4d8",
+        },
+    },
+    "cake_dsv4_d0233d0d9fe44a645212": {
+        "sources": [
+            "sm_100a/cake_dsv4_d0233d0d9fe44a645212_kernel.cu",
+            "sm_100a/cake_dsv4_d0233d0d9fe44a645212_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_swa_decode_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "717635d85e956dc8f0332111940fa97d38f58e7f5ef22506b91e148cfb9e6a8c",
+        },
+    },
+    "cake_dsv4_d9d623599c9697a9ccf3": {
+        "sources": [
+            "sm_100a/cake_dsv4_d9d623599c9697a9ccf3_kernel.cu",
+            "sm_100a/cake_dsv4_d9d623599c9697a9ccf3_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_prefill",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "b1b2c3108dcfb7ea8b54a57f7dde80f561fff8fd5010c93fa4b1ee3a738bdb18",
+        },
+    },
+    "cake_dsv4_df5d069562864950e48b": {
+        "sources": [
+            "sm_107a/cake_dsv4_df5d069562864950e48b_kernel.cu",
+            "sm_107a/cake_dsv4_df5d069562864950e48b_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "e8e84bca5329e94abf29f10e4e48b2748eb9fb4900579c27dfae0ccbce55464e",
+        },
+    },
+    "cake_dsv4_e1ae8472ce68a65facf8": {
+        "sources": [
+            "sm_107a/cake_dsv4_e1ae8472ce68a65facf8_kernel.cu",
+            "sm_107a/cake_dsv4_e1ae8472ce68a65facf8_binding.cu",
+        ],
+        "compile_flags": [],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "2b5d6bd75ea859582fbfc9629e52009155c43d289b6b4e6cc4f6f8bced57a328",
+        },
+    },
+    "cake_dsv4_e21760e2024d7c1e85c9": {
+        "sources": [
+            "sm_103a/cake_dsv4_e21760e2024d7c1e85c9_kernel.cu",
+            "sm_103a/cake_dsv4_e21760e2024d7c1e85c9_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_lowhead_prefill",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "bbaa5da7cb0f8fc63684d3daf1d5d2156b9c441e87068d2c666b6361df61b840",
+        },
+    },
+    "cake_dsv4_e2c23db7ef9c580df1c5": {
+        "sources": [
+            "sm_107a/cake_dsv4_e2c23db7ef9c580df1c5_kernel.cu",
+            "sm_107a/cake_dsv4_e2c23db7ef9c580df1c5_binding.cu",
+        ],
+        "compile_flags": [],
+        "arg_plan": "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "8d8a0dcef58fed3bff5e1726e717dd789a10ecb2a3d8458f9ac4e5935cf495fc",
+        },
+    },
+    "cake_dsv4_e5e9d7f2a2798aec29ff": {
+        "sources": [
+            "common/cake_dsv4_e5e9d7f2a2798aec29ff_kernel.cu",
+            "common/cake_dsv4_e5e9d7f2a2798aec29ff_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_source_exact_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "13f4a547c0061816d07cdbe46b7ee77dfcad4f12a4ac9b6f9de44f32038530a4",
+            "sm_103a": "16676f60a97e85568291e8efbd7eec3750189512899b6b3721c8bd98eabf3dc1",
+        },
+    },
+    "cake_dsv4_e880e7c12a67fe035a37": {
+        "sources": [
+            "sm_103a/cake_dsv4_e880e7c12a67fe035a37_kernel.cu",
+            "sm_103a/cake_dsv4_e880e7c12a67fe035a37_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "host_linkage_flags": ["--device-entity-has-hidden-visibility=false"],
+        "arg_plan": "split_reduce",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "1712237fc719cb0c2f32d750eacd1dda44c264a5fd3a2f330c46883c30f4eaee",
+        },
+    },
+    "cake_dsv4_f647b239789ffbbdbd90": {
+        "sources": [
+            "sm_100a/cake_dsv4_f647b239789ffbbdbd90_kernel.cu",
+            "sm_100a/cake_dsv4_f647b239789ffbbdbd90_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "fec7317ee77f3bdab4feb97b72525afa540dd36c2d5855511e3e7d99d2b1be72",
+        },
+    },
+    "cake_dsv4_f81486848bf3b4e05349": {
+        "sources": [
+            "common/cake_dsv4_f81486848bf3b4e05349_kernel.cu",
+            "common/cake_dsv4_f81486848bf3b4e05349_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "bf16_h32_merge_qlayout",
+        "arches": ["sm_100a", "sm_103a"],
+        "identity": {
+            "sm_100a": "e8b2b84eb0152f83cf97526d156d5619b819e67c79827eeb1a83d5b564d07020",
+            "sm_103a": "b4a3936030565653e447cc2706a138b67cf8158707b131f4abf53ecfc32a1a1c",
+        },
+    },
+    "cake_dsv4_fee38be0a1a558bc4cf4": {
+        "sources": [
+            "sm_100a/cake_dsv4_fee38be0a1a558bc4cf4_kernel.cu",
+            "sm_100a/cake_dsv4_fee38be0a1a558bc4cf4_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "h8_h16_source_exact_tokens_qlayout",
+        "arches": ["sm_100a"],
+        "identity": {
+            "sm_100a": "b00e7ecf066310de780d1784a65726bdc931ec8e237c9a47a0e3ea7a065ad199",
+        },
+    },
+    "cake_dsv4_ff4aa022aa97fded6032": {
+        "sources": [
+            "sm_103a/cake_dsv4_ff4aa022aa97fded6032_kernel.cu",
+            "sm_103a/cake_dsv4_ff4aa022aa97fded6032_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "h8_h16_source_exact_tokens_qlayout",
+        "arches": ["sm_103a"],
+        "identity": {
+            "sm_103a": "832dacc9ff00ef248b7be596da51588a6aca20c85fd17b4fdd25cbf7064f09b2",
+        },
+    },
+    "cake_dsv4_ffa4216b35dae8d46543": {
+        "sources": [
+            "sm_107a/cake_dsv4_ffa4216b35dae8d46543_kernel.cu",
+            "sm_107a/cake_dsv4_ffa4216b35dae8d46543_binding.cu",
+        ],
+        "compile_flags": ["--use_fast_math"],
+        "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
+        "arches": ["sm_107a"],
+        "identity": {
+            "sm_107a": "0f5ba42603e09cc45e0da9e7cd30c76c47d630c64d0bd6018cdb2c8b5a09caea",
+        },
+    },
+}
+
+VARIANTS: dict[str, dict[str, str]] = {
+    "sm_100a": {
+        "bf16_h128_prefill_v42": "cake_dsv4_30ff1ef182cbae9bfba3",
+        "bf16_h128_prefill_v42_snake": "cake_dsv4_9daa9c5ff43490ad80ac",
+        "bf16_h128_split5_reduce": "cake_dsv4_289be7e9a77a8bb87264",
+        "bf16_h128_swa128": "cake_dsv4_16749fca629bdea1d909",
+        "bf16_h128_topk128x_row_first": "cake_dsv4_36c80272414ea39a56d2",
+        "bf16_h128_topk128x_row_first_vsplit": "cake_dsv4_51eee53d2d4f8b5344e9",
+        "bf16_h128_topk128x_split4_sm100": "cake_dsv4_3eaffaa117944ce5e14e",
+        "bf16_h128_topk4x_v52": "cake_dsv4_88757d413062636b5640",
+        "bf16_h16_h32_swa128_v44": "cake_dsv4_750835d54fe97cfc7ad4",
+        "bf16_h32_topk128x_early_v47": "cake_dsv4_f81486848bf3b4e05349",
+        "bf16_h64_compressed_q8_v38": "cake_dsv4_82ca6fee14338e07ece4",
+        "bf16_h64_compressed_reduce": "cake_dsv4_50a2c6ca93259d30db6b",
+        "bf16_h64_guard_q_tma_batch_r25": "cake_dsv4_1cd047de4a9a94e4f214",
+        "bf16_h64_prefill": "cake_dsv4_7d6d09e037a1a9e99d87",
+        "bf16_h8_h16_source_exact": "cake_dsv4_8e21f3bf00b9778e08c2",
+        "bf16_h8_swa128_v43": "cake_dsv4_4869e52499bb527f3e84",
+        "bf16_swa128_single_cta": "cake_dsv4_d0233d0d9fe44a645212",
+        "fp8_h128_prefill_source_persistent": "cake_dsv4_9f75cb272ce8994420ff",
+        "fp8_h128_prefill_source_persistent_no_pdl": "cake_dsv4_506e02d3d583a84bacdd",
+        "fp8_h128_prefill_source_persistent_uniform": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h128_prefill_source_persistent_uniform_k64": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_c5": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_c9": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_s3": "cake_dsv4_009fa784c7206613d7b7",
+        "fp8_h64_prefill_source_persistent_m64": "cake_dsv4_5a02e8137c1b1bc7c58a",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile": "cake_dsv4_f647b239789ffbbdbd90",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4": "cake_dsv4_f647b239789ffbbdbd90",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_bcl": "cake_dsv4_f647b239789ffbbdbd90",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_l2pf": "cake_dsv4_f647b239789ffbbdbd90",
+        "fp8_h64_source_exact": "cake_dsv4_e5e9d7f2a2798aec29ff",
+        "fp8_h8_h16_source_exact": "cake_dsv4_fee38be0a1a558bc4cf4",
+        "fp8_lowhead_h64": "cake_dsv4_cbf3168c696847fd3f69",
+        "fp8_lowhead_one_partition": "cake_dsv4_b7c345c94f3a216b24e5",
+        "fp8_lowhead_prefill": "cake_dsv4_d9d623599c9697a9ccf3",
+        "fp8_lowhead_prefill_overlap": "cake_dsv4_d9d623599c9697a9ccf3",
+        "fp8_lowhead_prefill_vblock": "cake_dsv4_d9d623599c9697a9ccf3",
+        "split_reduce": "cake_dsv4_5f640d72462f26d33803",
+    },
+    "sm_103a": {
+        "bf16_h128_prefill_v42": "cake_dsv4_13091b5bf0612783f02d",
+        "bf16_h128_prefill_v42_snake": "cake_dsv4_cf7e7f261a5e1c42f98f",
+        "bf16_h128_split5_reduce": "cake_dsv4_e880e7c12a67fe035a37",
+        "bf16_h128_swa128": "cake_dsv4_16749fca629bdea1d909",
+        "bf16_h128_topk128x_row_first": "cake_dsv4_36c80272414ea39a56d2",
+        "bf16_h128_topk128x_row_first_vsplit": "cake_dsv4_51eee53d2d4f8b5344e9",
+        "bf16_h128_topk128x_split4_sm100": "cake_dsv4_3eaffaa117944ce5e14e",
+        "bf16_h128_topk4x_v52": "cake_dsv4_1aefb39e2f65a24b1628",
+        "bf16_h16_h32_swa128_v44": "cake_dsv4_750835d54fe97cfc7ad4",
+        "bf16_h32_topk128x_early_v47": "cake_dsv4_f81486848bf3b4e05349",
+        "bf16_h64_compressed_q8_v38": "cake_dsv4_82ca6fee14338e07ece4",
+        "bf16_h64_compressed_reduce": "cake_dsv4_50a2c6ca93259d30db6b",
+        "bf16_h64_guard_q_tma_batch_r25": "cake_dsv4_1cd047de4a9a94e4f214",
+        "bf16_h64_prefill": "cake_dsv4_7d6d09e037a1a9e99d87",
+        "bf16_h8_h16_source_exact": "cake_dsv4_089147c4b5a5062fab1b",
+        "bf16_h8_swa128_v43": "cake_dsv4_7850190a53cc07aba85a",
+        "bf16_swa128_single_cta": "cake_dsv4_13f0ca13f90a32070cfe",
+        "fp8_h128_prefill_source_persistent": "cake_dsv4_7c51b4b6d5b345d4fe03",
+        "fp8_h128_prefill_source_persistent_no_pdl": "cake_dsv4_132f453f8df4a8300d5c",
+        "fp8_h128_prefill_source_persistent_uniform": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h128_prefill_source_persistent_uniform_k64": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_c5": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_c9": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_s3": "cake_dsv4_8bcdc9f41a3d74231d15",
+        "fp8_h64_prefill_source_persistent_m64": "cake_dsv4_40932cb442b76026206f",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile": "cake_dsv4_3fce080f96f6dc5e9f8c",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4": "cake_dsv4_3fce080f96f6dc5e9f8c",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_bcl": "cake_dsv4_3fce080f96f6dc5e9f8c",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_l2pf": "cake_dsv4_3fce080f96f6dc5e9f8c",
+        "fp8_h64_source_exact": "cake_dsv4_e5e9d7f2a2798aec29ff",
+        "fp8_h8_h16_source_exact": "cake_dsv4_ff4aa022aa97fded6032",
+        "fp8_lowhead_h64": "cake_dsv4_cbf3168c696847fd3f69",
+        "fp8_lowhead_one_partition": "cake_dsv4_b78d35b605cb10daf20f",
+        "fp8_lowhead_prefill": "cake_dsv4_e21760e2024d7c1e85c9",
+        "fp8_lowhead_prefill_overlap": "cake_dsv4_e21760e2024d7c1e85c9",
+        "fp8_lowhead_prefill_vblock": "cake_dsv4_e21760e2024d7c1e85c9",
+        "split_reduce": "cake_dsv4_5f640d72462f26d33803",
+    },
+    "sm_107a": {
+        "fp8_h128_prefill_source_persistent": "cake_dsv4_77fc7066e2ba5bebb062",
+        "fp8_h128_prefill_source_persistent_uniform": "cake_dsv4_4a6718b7a2ca825d8800",
+        "fp8_h128_prefill_source_persistent_uniform_k64": "cake_dsv4_384b6be5c7906a440e61",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split": "cake_dsv4_d01ae8250de69f1360ee",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce": "cake_dsv4_e2c23db7ef9c580df1c5",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_c5": "cake_dsv4_5b9d14c8ac3031e13487",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_c9": "cake_dsv4_7505ea6a749435f33f86",
+        "fp8_h128_prefill_source_persistent_uniform_k64_split_reduce_s3": "cake_dsv4_e1ae8472ce68a65facf8",
+        "fp8_h64_prefill_source_persistent_m64": "cake_dsv4_df5d069562864950e48b",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile": "cake_dsv4_ffa4216b35dae8d46543",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4": "cake_dsv4_8afa079cbcc688b8b5b9",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_bcl": "cake_dsv4_27a5d41ecb0fd5ecec7b",
+        "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_l2pf": "cake_dsv4_7a104353fbcabeae6af8",
+        "fp8_lowhead_prefill": "cake_dsv4_8625d6529808d0d51fc2",
+        "fp8_lowhead_prefill_overlap": "cake_dsv4_25addc7a80a1e13c3ece",
+        "fp8_lowhead_prefill_vblock": "cake_dsv4_c51bf1f09fbe07ac3be6",
+    },
+}
+
+
+def _registration(arch: str, variant: str) -> dict[str, object]:
+    """The registration of one BF16 / FP8 variant on ``arch``, read from the tables."""
+    program = VARIANTS[arch][variant]
+    record = MODULES[program]
+    if arch not in record["arches"]:
+        raise ValueError(
+            f"CAKE DSv4 variant {variant} ({arch}) names {program}, "
+            f"which is built for {record['arches']} only"
+        )
+    registration: dict[str, object] = {
+        "arg_plan": tuple(tuple(pair) for pair in ARG_PLANS[record["arg_plan"]]),
+        "compile_flags": list(record["compile_flags"]),
+    }
+    if "host_linkage_flags" in record:
+        registration["host_linkage_flags"] = list(record["host_linkage_flags"])
+    registration["identity"] = record["identity"][arch]
+    registration["sources"] = list(record["sources"])
+    return registration
+
+
+def _arch_registration(arch: str) -> dict[str, dict[str, dict[str, object]]]:
+    """Every variant of ``arch`` (BF16 / FP8 and, where it has them, NVFP4), in key order."""
+    variants = {
+        variant: _registration(arch, variant) for variant in VARIANTS.get(arch, {})
+    }
+    nvfp4 = _nvfp4_variants(arch) if arch in _NVFP4_IDENTITIES else {}
+    shared = sorted(set(variants) & set(nvfp4))
+    if shared:
+        raise ValueError(f"CAKE DSv4 variant keys registered twice on {arch}: {shared}")
+    variants.update(nvfp4)
+    return {"variants": dict(sorted(variants.items()))}
+
+
+_ARCH_REGISTRATIONS = {arch: _arch_registration(arch) for arch in _ARCH_NVCC_FLAGS}
 
 
 def _get_csrc_dir() -> Path:
@@ -1519,7 +2039,13 @@ def get_cake_dsv4_spec(variant: str, *, arch: str) -> dict:
         return _ARCH_REGISTRATIONS[arch]["variants"][variant]
     except KeyError as exc:
         raise ValueError(
-            f"CAKE DSv4 variant has no generated source contract: {variant}"
+            f"CAKE DSv4 variant has no generated source contract: {variant} ({arch})"
+            + (
+                " (SM107 runs the FP8 decode route's persistent, M64 and low-head "
+                "prefill programs only)"
+                if arch == "sm_107a"
+                else ""
+            )
         ) from exc
 
 

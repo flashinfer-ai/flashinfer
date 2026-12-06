@@ -1,4 +1,7 @@
-"""EP2/EP4/EP8 SM107 block-scaled MegaMoE: MoEEpLayer vs Torch oracle.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""EP2/EP4/EP8/EP16/EP32 SM107 MegaMoE: MoEEpLayer vs Torch oracle.
 
 Runs ONLY under its own torchrun invocation (``run_tests.sh mega_sm107``)::
 
@@ -18,11 +21,12 @@ NVFP4, MXFP8 E4M3/E5M2, and MXFP4 weights with MXFP8 E4M3 activations.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
 
-pytest.importorskip("flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe")
+pytest.importorskip("flashinfer.moe_ep.shims.sm107.cutedsl_megamoe")
 
 from flashinfer.moe_ep import (  # noqa: E402
     BootstrapConfig,
@@ -33,6 +37,7 @@ from flashinfer.moe_ep import (  # noqa: E402
     MoEWeightPack,
     Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+    Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     bootstrap_moe_ep_runtime,
     ensure_moe_ep_cuda_device,
@@ -52,7 +57,14 @@ NUM_TOKENS = 96
 MAX_TOKENS = 128
 
 # Relative L2 limits for kernel vs Torch outputs, not per-element error bounds.
-_REL_L2_BAND = {"mxfp8_e4m3": 0.02, "mxfp8_e5m2": 0.02, "nvfp4": 0.06}
+_REL_L2_BAND = {"mxfp8_e4m3": 0.02, "mxfp8_e5m2": 0.02, "nvfp4": 0.06, "mxfp4": 0.06}
+
+
+@pytest.fixture(autouse=True)
+def ep_geometry(monkeypatch):
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world > NUM_EXPERTS:
+        monkeypatch.setitem(globals(), "NUM_EXPERTS", max(64, world))
 
 
 def _require_cuda() -> None:
@@ -137,6 +149,10 @@ def _megakernel_config(quant_kind: str, **overrides):
         return Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
             intermediate_size=INTERMEDIATE, top_k=TOP_K, **overrides
         )
+    if quant_kind == "mxfp4":
+        return Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=INTERMEDIATE, top_k=TOP_K, **overrides
+        )
     if quant_kind == "mxfp4_mxfp8":
         return Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(
             intermediate_size=INTERMEDIATE, top_k=TOP_K, **overrides
@@ -148,16 +164,19 @@ def _megakernel_config(quant_kind: str, **overrides):
 
 @pytest.mark.gpu_2
 @pytest.mark.arch_rubin
+@pytest.mark.parametrize("family", ["inference", "genphase"])
 @pytest.mark.parametrize("ikr,early", [(False, True), (False, False), (True, True)])
 @pytest.mark.parametrize(
     "kind,situ,scaled",
     [
         (kind, True, False)
-        for kind in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8")
+        for kind in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "mxfp4_mxfp8")
     ]
     + [("nvfp4", situ, True) for situ in (False, True)],
 )
-def test_prequantized_situ_and_scaling_multirank(kind, situ, scaled, ikr, early):
+def test_prequantized_situ_and_scaling_multirank(
+    family, kind, situ, scaled, ikr, early
+):
     from flashinfer.moe_ep import PrequantizedMoEWeights
     from tests.moe_ep.sm107_test_utils import (
         assert_reference,
@@ -178,7 +197,15 @@ def test_prequantized_situ_and_scaling_multirank(kind, situ, scaled, ikr, early)
     local_pack = PrequantizedMoEWeights(
         *(getattr(pack, name)[local] for name in ("w13", "w2", "w13_scale", "w2_scale"))
     )
-    kwargs = dict(in_kernel_fc2_reduce=ikr, apply_topk_in_fc1=early)
+    kwargs = dict(in_kernel_fc2_reduce=ikr, apply_routing_weights_before_fc2=early)
+    if family == "genphase":
+        # Exercise the multi-rank reset path with the standard N128 geometry,
+        # all four formats, and both separate and in-kernel reduction.
+        kwargs.update(
+            kernel_variant="genphase",
+            cluster_shape_mn=(4, 1),
+            fc2_use_bulk=True,
+        )
     if situ:
         kwargs.update(activation="situ", situ_beta=1.25, situ_linear_beta=0.75)
     if kind == "nvfp4":
@@ -208,11 +235,15 @@ def test_prequantized_situ_and_scaling_multirank(kind, situ, scaled, ikr, early)
             live = 0 if prequantized_input and rank == 0 else NUM_TOKENS
             current_ids = ids[rank, :live].clone()
             current_ids[::3, 0] = -1
+            current_ids[1::7] = -1
+            current_scores = scores[rank, :live].clone()
+            current_scores[::3, 0] = float("nan")
+            current_scores[1::7] = float("inf")
             xq, xsf = quantize(x[rank, :live], kind, norm)
             t = MoEEpTensors(
                 xq if prequantized_input else x[rank, :live],
                 current_ids,
-                scores[rank, :live],
+                current_scores,
                 scales=xsf if prequantized_input else None,
                 **{name: value[local] for name, value in scalars.items()},
             )
@@ -227,7 +258,10 @@ def test_prequantized_situ_and_scaling_multirank(kind, situ, scaled, ikr, early)
                 early=early,
                 scalars=scalars,
             )
-            assert_reference(layer.forward(t), reference, kind)
+            # An odd repeat count exercises the GenPhase grid phase across
+            # calls before the shared workspace changes input/routing state.
+            for _ in range(3 if family == "genphase" else 1):
+                assert_reference(layer.forward(t), reference, kind)
         assert layers[0]._workspace is layers[1]._workspace
     finally:
         for layer in layers:
@@ -237,7 +271,9 @@ def test_prequantized_situ_and_scaling_multirank(kind, situ, scaled, ikr, early)
 
 @pytest.mark.gpu_2
 @pytest.mark.arch_rubin
-@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"])
+@pytest.mark.parametrize(
+    "kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "mxfp4_mxfp8"]
+)
 def test_prequantized_situ_pooled_graph_with_scaling(kind):
     import torch.distributed as dist
     from flashinfer.moe_ep import PrequantizedMoEWeights
@@ -344,12 +380,18 @@ def test_prequantized_situ_pooled_graph_with_scaling(kind):
 
 
 def _torch_oracle(
-    x_rank, topk_ids_rank, topk_weights_rank, w13, w2, quant_kind, apply_topk_at_fc1
+    x_rank,
+    topk_ids_rank,
+    topk_weights_rank,
+    w13,
+    w2,
+    quant_kind,
+    apply_routing_weights_before_fc2,
 ):
     """Full-bank oracle for one rank's tokens over the layer's exact quant path."""
     if x_rank.shape[0] == 0:
         return torch.empty((0, HIDDEN), device=x_rank.device, dtype=torch.bfloat16)
-    import flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe as pkg
+    import flashinfer.moe_ep.shims.sm107.cutedsl_megamoe as pkg
 
     w13_interleaved = pkg.interleave_gate_up_16(
         w13.to(torch.float32), intermediate_size=INTERMEDIATE
@@ -359,6 +401,10 @@ def _torch_oracle(
         x_q, x_sf = pkg.quantize_nvfp4_block16(x_rank.to(torch.float32))
         w13_q, w13_sf = pkg.quantize_nvfp4_block16(w13_interleaved)
         w2_q, w2_sf = pkg.quantize_nvfp4_block16(w2_f32)
+    elif quant_kind == "mxfp4":
+        x_q, x_sf = pkg.quantize_mxfp4_block32(x_rank.float())
+        w13_q, w13_sf = pkg.quantize_mxfp4_block32(w13_interleaved)
+        w2_q, w2_sf = pkg.quantize_mxfp4_block32(w2_f32)
     else:
         x_q, x_sf = pkg.quantize_mxfp8_block32(
             x_rank.to(torch.float32),
@@ -384,14 +430,14 @@ def _torch_oracle(
         quant_kind=quant_kind,
         local_expert_offset=0,
         gate_up_clamp=None,
-        apply_topk_at_fc1=apply_topk_at_fc1,
+        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
     )
 
 
 def test_sm107_mega_kernels_are_registered():
     assert "sm107_mxfp8_mxfp8_bf16_cutedsl" in _MEGA_KERNEL_REGISTRY
     assert "sm107_nvfp4_nvfp4_bf16_cutedsl" in _MEGA_KERNEL_REGISTRY
-    for kind in ("mxfp8_e4m3", "mxfp8_e5m2", "nvfp4"):
+    for kind in ("mxfp8_e4m3", "mxfp8_e5m2", "nvfp4", "mxfp4"):
         backend = create_mega_kernel(_megakernel_config(kind))
         assert backend.kernel_name().startswith("sm107_")
 
@@ -435,15 +481,15 @@ def test_sm107_preprocess_mega_weights_from_bf16(quant_kind):
 @pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
-    "quant_kind, in_kernel_fc2_reduce, apply_topk_in_fc1",
+    "quant_kind, in_kernel_fc2_reduce, apply_routing_weights_before_fc2",
     [
         (kind, ikr, early)
-        for kind in ("mxfp8_e4m3", "mxfp8_e5m2", "nvfp4")
+        for kind in ("mxfp8_e4m3", "mxfp8_e5m2", "nvfp4", "mxfp4")
         for ikr, early in ((False, True), (False, False), (True, True))
     ],
 )
 def test_moe_ep_sm107_block_scaled_mega_multirank_torch_oracle(
-    quant_kind, in_kernel_fc2_reduce, apply_topk_in_fc1
+    quant_kind, in_kernel_fc2_reduce, apply_routing_weights_before_fc2
 ):
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -459,7 +505,7 @@ def test_moe_ep_sm107_block_scaled_mega_multirank_torch_oracle(
     cfg = _megakernel_config(
         quant_kind,
         in_kernel_fc2_reduce=in_kernel_fc2_reduce,
-        apply_topk_in_fc1=apply_topk_in_fc1,
+        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
     )
     kernel = create_mega_kernel(cfg)
     runtime = bootstrap_moe_ep_runtime(
@@ -504,7 +550,7 @@ def test_moe_ep_sm107_block_scaled_mega_multirank_torch_oracle(
                 w13,
                 w2,
                 quant_kind,
-                apply_topk_at_fc1=cfg.apply_topk_in_fc1,
+                apply_routing_weights_before_fc2=(cfg.apply_routing_weights_before_fc2),
             )[:live]
             yk = y[:live].to(torch.float32)
             yr = y_ref.to(torch.float32)
@@ -526,8 +572,9 @@ def test_moe_ep_sm107_block_scaled_mega_multirank_torch_oracle(
 
 @pytest.mark.gpu_2
 @pytest.mark.arch_rubin
-@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2"])
-def test_sm107_pooled_layers_graph_rebinds_weights_and_stream(kind):
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"])
+@pytest.mark.parametrize("variant", ["standard", "genphase"])
+def test_sm107_pooled_layers_graph_rebinds_weights_and_stream(kind, variant):
     import torch.distributed as dist
 
     rank, world = _launcher_ranks()
@@ -538,7 +585,14 @@ def test_sm107_pooled_layers_graph_rebinds_weights_and_stream(kind):
     w13, w2, x, ids, scores = _global_problem(world)
     local_experts = NUM_EXPERTS // world
     local = slice(rank * local_experts, (rank + 1) * local_experts)
-    cfg = _megakernel_config(kind)
+    cfg = _megakernel_config(
+        kind,
+        **(
+            dict(kernel_variant="genphase", cluster_shape_mn=(4, 1), fc2_use_bulk=True)
+            if variant == "genphase"
+            else {}
+        ),
+    )
     kernel = create_mega_kernel(cfg)
     runtime = bootstrap_moe_ep_runtime(
         bootstrap, kernel.runtime_requirements(bootstrap)
@@ -573,6 +627,9 @@ def test_sm107_pooled_layers_graph_rebinds_weights_and_stream(kind):
             tensors.topk_ids.copy_((ids[rank] + iteration) % NUM_EXPERTS)
             tensors.topk_ids[::3, 0] = -1
             tensors.topk_weights.copy_(scores[rank] * (1 + iteration * 0.1))
+            tensors.topk_ids[1::7] = -1
+            tensors.topk_weights[::3, 0] = float("nan")
+            tensors.topk_weights[1::7] = float("inf")
             dist.barrier()
             graph.replay()
             torch.cuda.synchronize()
@@ -608,3 +665,354 @@ def test_mxfp4_k3_routed_expert_geometry_multirank():
     if world < 2:
         pytest.skip("requires torchrun with >= 2 ranks")
     run_mxfp4_k3_geometry(rank, world)
+
+
+@pytest.mark.gpu_2
+@pytest.mark.arch_rubin
+@pytest.mark.parametrize(
+    "kind,variant,combine,early,ikr",
+    [
+        (kind, variant, "bf16", early, ikr)
+        for kind in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "mxfp4_mxfp8")
+        for variant in ("inference", "genphase")
+        for early, ikr in ((False, False), (True, False), (True, True))
+    ]
+    + [
+        (kind, "inference", combine, early, False)
+        for kind in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "mxfp4_mxfp8")
+        for combine in ("nvfp4", "mxfp8")
+        for early in (False, True)
+    ],
+)
+def test_masked_nonfinite_scores_pooled_graph(kind, variant, combine, early, ikr):
+    import torch.distributed as dist
+    from tests.moe_ep.sm107_test_utils import quantize, weight_pack
+
+    def check_output(output, reference):
+        assert torch.isfinite(output).all()
+        if ikr:
+            # Atomic accumulation need not reproduce the same addition order.
+            error = (output.float() - reference.float()).norm()
+            assert float(error / reference.float().norm().clamp_min(1e-6)) < 0.02
+        else:
+            torch.testing.assert_close(output, reference, rtol=0, atol=0)
+
+    rank, world = _launcher_ranks()
+    if world < 2:
+        pytest.skip("requires torchrun with at least two ranks")
+    bootstrap = BootstrapConfig(rank=rank, world_size=world)
+    ensure_moe_ep_cuda_device(bootstrap)
+    w13, w2, x, ids, scores = _global_problem(world)
+    cfg = _megakernel_config(
+        kind,
+        kernel_variant=variant,
+        combine_dtype=combine,
+        apply_routing_weights_before_fc2=early,
+        in_kernel_fc2_reduce=ikr,
+        **(
+            dict(cluster_shape_mn=(4, 1), fc2_use_bulk=True)
+            if variant == "genphase"
+            else {}
+        ),
+    )
+    runtime = bootstrap_moe_ep_runtime(
+        bootstrap, create_mega_kernel(cfg).runtime_requirements(bootstrap)
+    )
+    count = NUM_EXPERTS // world
+    local = slice(rank * count, (rank + 1) * count)
+    layers, inputs = [], []
+    graph = None
+    try:
+        pack, _, _ = weight_pack(w13, w2, kind)
+        local_pack = type(pack)(
+            *(
+                getattr(pack, name)[local]
+                for name in ("w13", "w2", "w13_scale", "w2_scale")
+            )
+        )
+        for prequantized in (False, True):
+            layer = MoEEpLayer(
+                bootstrap=BootstrapConfig(
+                    rank=rank, world_size=world, auto_bootstrap=False
+                ),
+                fleet_params=FleetParams(
+                    num_experts=NUM_EXPERTS,
+                    max_tokens_per_rank=MAX_TOKENS,
+                    token_hidden_size=HIDDEN,
+                ),
+                weights=local_pack,
+                backend=MegaConfig(megakernel=cfg, quantize_input=not prequantized),
+            )
+            layers.append(layer)
+            xq, sf = quantize(x[rank], kind)
+            t = MoEEpTensors(
+                xq if prequantized else x[rank].clone(),
+                ids[rank].clone(),
+                scores[rank].clone(),
+                scales=sf if prequantized else None,
+            )
+            inputs.append(t)
+            layer.warmup(t)
+        assert layers[0]._workspace is layers[1]._workspace
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = [
+                layer.forward(t) for layer, t in zip(layers, inputs, strict=True)
+            ]
+        for iteration, value in enumerate((float("nan"), float("inf"), -float("inf"))):
+            for t in inputs:
+                t.topk_ids.copy_((ids[rank] + iteration) % NUM_EXPERTS)
+                t.topk_ids[::3, 0] = -1
+                t.topk_ids[1::7] = -1
+                if iteration == 2 and rank == 0:
+                    t.topk_ids.fill_(-1)
+                t.topk_weights.copy_(scores[rank])
+                t.topk_weights.masked_fill_(t.topk_ids == -1, 0)
+            expected = [
+                layer.forward(t).clone()
+                for layer, t in zip(layers, inputs, strict=True)
+            ]
+            for t in inputs:
+                t.topk_weights.masked_fill_(t.topk_ids == -1, value)
+            if combine != "bf16":
+                # Masked return slots are not written by FC2 or cleared by launch.
+                ws = layers[0]._workspace
+                assert ws.kernel.masks_invalid_combine_slots
+                ws._pre_reduced_activation.view(torch.uint8).fill_(255)
+                ws._pre_reduced_activation_sf.view(torch.uint8).fill_(255)
+            for layer, t, reference in zip(layers, inputs, expected, strict=True):
+                check_output(layer.forward(t), reference)
+                torch.testing.assert_close(
+                    layer._workspace.topk_weights[: t.topk_ids.shape[0]],
+                    t.topk_weights.float(),
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                )
+            for _ in range(3):
+                graph.replay()
+                torch.cuda.synchronize()
+                for output, reference in zip(outputs, expected, strict=True):
+                    check_output(output, reference)
+    finally:
+        if graph is not None:
+            graph.reset()
+        for layer in layers:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)
+
+
+def _assert_collective_reference(actual, expected, kind):
+    import torch.distributed as dist
+
+    from tests.moe_ep.sm107_test_utils import assert_reference
+
+    failure = None
+    try:
+        assert_reference(actual, expected, kind)
+    except AssertionError as error:
+        failure = str(error)
+    failed = torch.tensor(int(failure is not None), device="cuda", dtype=torch.int32)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    assert not failed.item(), failure or "reference failed on another rank"
+
+
+@pytest.mark.gpu_2
+@pytest.mark.arch_rubin
+@pytest.mark.parametrize("family", ["inference", "genphase"])
+@pytest.mark.parametrize(
+    "kind,quantize_input,eplb",
+    [("mxfp4_mxfp8", True, False)]
+    + [
+        (kind, quantize_input, True)
+        for kind in ("nvfp4", "mxfp4_mxfp8", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2")
+        for quantize_input in (True, False)
+    ],
+)
+def test_transformed_expert_updates_in_captured_graph(
+    kind, family, quantize_input, eplb, monkeypatch
+):
+    """Replicate experts into physical slots and update their captured weights."""
+    import torch.distributed as dist
+
+    from flashinfer.moe_ep import EplbRouting, PrequantizedMoEWeights
+    from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
+    from tests.moe_ep.sm107_test_utils import canonical_reference, quantize, weight_pack
+
+    rank, world = _launcher_ranks()
+    if world < 2:
+        pytest.skip("requires torchrun with at least two ranks")
+    if eplb:
+        monkeypatch.setenv("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0")
+        monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
+    # Keep the same replicated expert bank at every EP width.
+    for name, value in dict(
+        HIDDEN=512,
+        INTERMEDIATE=256,
+        NUM_EXPERTS=64,
+        TOP_K=4,
+        NUM_TOKENS=16,
+        MAX_TOKENS=32,
+    ).items():
+        monkeypatch.setitem(globals(), name, value)
+    bootstrap = BootstrapConfig(rank=rank, world_size=world)
+    ensure_moe_ep_cuda_device(bootstrap)
+    cfg = _megakernel_config(
+        kind,
+        kernel_variant=family,
+        apply_routing_weights_before_fc2=False,
+        **(
+            dict(cluster_shape_mn=(4, 1), fc2_use_bulk=True)
+            if family == "genphase"
+            else {}
+        ),
+    )
+    kernel = create_mega_kernel(cfg)
+    runtime = bootstrap_moe_ep_runtime(
+        bootstrap, kernel.runtime_requirements(bootstrap)
+    )
+    layer = None
+    graph = None
+    try:
+        w13, w2, x, _, scores = _global_problem(world)
+        logical_experts = NUM_EXPERTS // 2
+        ids = (
+            torch.arange(world * NUM_TOKENS * TOP_K, device="cuda").reshape(
+                world, NUM_TOKENS, TOP_K
+            )
+            % logical_experts
+        )
+        count = NUM_EXPERTS // world
+        local = slice(rank * count, (rank + 1) * count)
+        fleet = FleetParams(
+            num_experts=NUM_EXPERTS,
+            max_tokens_per_rank=MAX_TOKENS,
+            token_hidden_size=HIDDEN,
+        )
+
+        def prepare(a, b):
+            pack, _, _ = weight_pack(a, b, kind)
+            local_pack = PrequantizedMoEWeights(
+                *(
+                    getattr(pack, name)[local]
+                    for name in ("w13", "w2", "w13_scale", "w2_scale")
+                )
+            )
+            return pack, kernel.preprocess_weights(local_pack, fleet)
+
+        original_pack, transformed = prepare(w13, w2)
+        replica_w13 = torch.cat((w13[:logical_experts], w13[:logical_experts]))
+        replica_w2 = torch.cat((w2[:logical_experts], w2[:logical_experts]))
+        replica_pack, replica_weights = prepare(replica_w13, replica_w2)
+        changed_w2 = replica_w2.clone()
+        changed_w2[logical_experts:] *= 0.5
+        changed_pack, changed_weights = prepare(replica_w13, changed_w2)
+        pointers = tuple(t.data_ptr() for pair in transformed for t in pair)
+        layer = MoEEpLayer(
+            bootstrap=BootstrapConfig(
+                rank=rank, world_size=world, auto_bootstrap=False
+            ),
+            fleet_params=fleet,
+            weights=None,
+            backend=MegaConfig(
+                megakernel=cfg,
+                transformed_weights=transformed,
+                quantize_input=quantize_input,
+            ),
+        )
+        transformed = layer.get_transformed_weights()
+        rows = 0 if eplb and family == "inference" and rank == 0 else NUM_TOKENS
+        activations = x[rank, :rows].clone()
+        xq, sf = quantize(activations, kind)
+        t = MoEEpTensors(
+            activations if quantize_input else xq,
+            ids[rank, :rows].clone(),
+            scores[rank, :rows].clone(),
+            scales=None if quantize_input else sf,
+        )
+        physical_ids = t.topk_ids.clone() if eplb else t.topk_ids
+        eplb_routing = None
+        if eplb:
+            physical = torch.arange(logical_experts, device="cuda", dtype=torch.int64)
+            eplb_routing = EplbRouting(
+                logical_to_physical_map=torch.stack((physical, physical), dim=1),
+                logical_replica_count=torch.ones_like(physical),
+                expert_load=torch.zeros(NUM_EXPERTS, dtype=torch.int32, device="cuda"),
+                should_record=torch.tensor(False, device="cuda"),
+                num_unpadded_tokens=torch.tensor(
+                    rows, dtype=torch.int32, device="cuda"
+                ),
+            )
+            for flag, value in (
+                ("FLASHINFER_MEGA_FUSED_STAGE", "0"),
+                ("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "1"),
+            ):
+                with monkeypatch.context() as env:
+                    env.setenv(flag, value)
+                    with pytest.raises(
+                        MoEEpConfigError, match="requires fixed SM107 fused"
+                    ):
+                        layer.forward(t, eplb_routing=eplb_routing)
+        layer.warmup(t, eplb_routing=eplb_routing)
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+            output = layer.forward(t, eplb_routing=eplb_routing)
+
+        def replay(pack):
+            if eplb_routing is not None:
+                eplb_routing.expert_load.zero_()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            reference = torch.empty_like(output)
+            if rows:
+                reference = canonical_reference(
+                    xq, sf, physical_ids, t.topk_weights, pack, kind, early=False
+                )
+            _assert_collective_reference(output, reference, kind)
+            if eplb_routing is not None:
+                load = torch.zeros_like(eplb_routing.expert_load)
+                if eplb_routing.should_record.item():
+                    live = eplb_routing.num_unpadded_tokens.item()
+                    load = torch.bincount(
+                        physical_ids[:live].flatten(), minlength=NUM_EXPERTS
+                    ).to(torch.int32)
+                bad_load = (load != eplb_routing.expert_load).any().to(torch.int32)
+                dist.all_reduce(bad_load, op=dist.ReduceOp.MAX)
+                assert not bad_load.item()
+                physical_output = layer.forward(replace(t, topk_ids=physical_ids))
+                _assert_collective_reference(output, physical_output, kind)
+
+        if eplb_routing is not None:
+            eplb_routing.should_record.fill_(True)
+        replay(original_pack)
+        baseline = output.clone()
+        physical_ids[::2].add_(logical_experts)
+        for pack, replacement in (
+            (replica_pack, replica_weights),
+            (changed_pack, changed_weights),
+        ):
+            for dst_pair, src_pair in zip(transformed, replacement, strict=True):
+                for dst, src in zip(dst_pair, src_pair, strict=True):
+                    dst.view(torch.uint8).copy_(src.view(torch.uint8))
+            assert tuple(v.data_ptr() for pair in transformed for v in pair) == pointers
+            if eplb_routing is not None:
+                # The multiplicative hash is odd, so even rows choose replica 0.
+                eplb_routing.logical_to_physical_map[:, 0].copy_(
+                    physical + logical_experts
+                )
+                eplb_routing.logical_replica_count.fill_(2)
+                eplb_routing.num_unpadded_tokens.fill_(max(0, rows - 3))
+                eplb_routing.should_record.fill_(pack is replica_pack)
+            replay(pack)
+            _assert_collective_reference(output[1::2], baseline[1::2], kind)
+            if pack is replica_pack:
+                _assert_collective_reference(output, baseline, kind)
+    finally:
+        if graph is not None:
+            graph.reset()
+        if layer is not None:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)

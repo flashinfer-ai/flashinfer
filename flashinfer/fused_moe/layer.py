@@ -40,6 +40,8 @@ from .api import (
     CudnnFrostMxfp8Mxfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
+    SpecializedW4A16Config,
+    CakeStepFunConfig,
     CakeWarpDecodeConfig,
     CudnnGroupedGemmBf16Config,
     CudnnGroupedGemmFp8PerTensorConfig,
@@ -65,22 +67,34 @@ from .api import (
     CuTileNvfp4Bf16Config,
     CuTileNvfp4Config,
     CuteDslConfig,
+    FireflyNvfp4Config,
+    BatchInvariantBf16Config,
+    BatchInvariantFp8BlockConfig,
+    BatchInvariantFp8PerTensorConfig,
+    BatchInvariantFp4Config,
+    FrostLowLatencyConfig,
     MoEActivationPack,
     MoEConfig,
     MoEWeightPack,
     PrimsTsConfig,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
+    SM12xNvfp4Config,
+    SpecializedFp8BlockSmallTConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
     TrtllmFp8PerTensorConfig,
     TrtllmMxInt4Config,
+    W4A16MxFp4LatentConfig,
 )
 from .runners import (
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    SpecializedW4A16Runner,
+    CakeStepFunRunner,
     CakeWarpDecodeRunner,
     CudnnGroupedGemmBf16Runner,
     CudnnGroupedGemmFp8PerTensorRunner,
@@ -106,25 +120,40 @@ from .runners import (
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
+    SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTRunner,
     TrtllmBf16RoutedRunner,
     TrtllmFp4RoutedRunner,
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+    W4A16MxFp4LatentRunner,
 )
 from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner
 from .backends.cudnn_frost.nvfp4.moe import CudnnFrostNvfp4MoeRunner
 from .backends.cudnn_frost.mxfp8_mxfp4.moe import CudnnFrostMxfp8Mxfp4MoeRunner
+from .backends.frost_low_latency.runner import FrostLowLatencyRunner
+from .batch_invariant.runner import BatchInvariantMoeRunner
+from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
+from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
+from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from .utils import map_to_hybrid_bucket
 
-# Concrete host runners for explicit configs. Additional candidates use the
-# auto_candidates registration contract; device kernel loading stays deferred.
+# Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
+    SpecializedW4A16Runner,
+    W4A16MxFp4LatentRunner,
+    BatchInvariantMoeRunner,
+    BatchInvariantFp8PerTensorRunner,
+    FrostLowLatencyRunner,
+    CakeStepFunRunner,
     CudnnFrostBf16MoeRunner,
     CudnnFrostMxfp8MoeRunner,
     CudnnFrostNvfp4MoeRunner,
@@ -154,10 +183,14 @@ _RunnerT = Union[
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
+    SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTRunner,
     TrtllmFp4RoutedRunner,
     TrtllmBf16RoutedRunner,
     TrtllmFp8BlockRunner,
@@ -165,10 +198,17 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    BatchInvariantFp8BlockRunner,
+    BatchInvariantFp4Runner,
 ]
 
 # Map backend-config class -> runner class
 _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
+    SpecializedW4A16Config: SpecializedW4A16Runner,
+    W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
+    BatchInvariantBf16Config: BatchInvariantMoeRunner,
+    FrostLowLatencyConfig: FrostLowLatencyRunner,
+    CakeStepFunConfig: CakeStepFunRunner,
     CudnnFrostBf16Config: CudnnFrostBf16MoeRunner,
     CudnnFrostMxfp8Config: CudnnFrostMxfp8MoeRunner,
     CudnnFrostNvfp4Config: CudnnFrostNvfp4MoeRunner,
@@ -198,10 +238,14 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     CuTileNvfp4Bf16Config: CuTileNvfp4Bf16Runner,
     CuTileNvfp4Config: CuTileNvfp4Runner,
     CuteDslConfig: CuteDslRunner,
+    FireflyNvfp4Config: FireflyNvfp4Runner,
     PrimsTsConfig: PrimsTsRunner,
     SM12xFp8Config: SM12xFp8Runner,
+    SpecializedFp8BlockConfig: SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Config: SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Config: SM12xNvfp4Bf16Runner,
+    SM12xNvfp4Config: SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTConfig: SpecializedFp8BlockSmallTRunner,
     TrtllmFp4Config: TrtllmFp4RoutedRunner,
     TrtllmBf16Config: TrtllmBf16RoutedRunner,
     TrtllmFp8BlockConfig: TrtllmFp8BlockRunner,
@@ -209,7 +253,14 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     TrtllmMxInt4Config: TrtllmMxInt4RoutedRunner,
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
+    BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
+    BatchInvariantFp8BlockConfig: BatchInvariantFp8BlockRunner,
+    BatchInvariantFp4Config: BatchInvariantFp4Runner,
 }
+
+
+class NoEligibleBackend(RuntimeError):
+    """No configured backend supports the requested MoE configuration."""
 
 
 class MoELayer:
@@ -231,8 +282,8 @@ class MoELayer:
     def __init__(self, config: MoEConfig, device: Optional[torch.device] = None):
         """Build the layer and the set of backend runners it will autotune over.
 
-        Every backend in ``config.backend`` whose hardware preconditions the
-        target device satisfies gets a runner; the rest are skipped here rather
+        Every backend in ``config.backend`` whose hardware preconditions are
+        satisfied by the target device gets a runner; the rest are skipped here rather
         than at call time, so an unsupported backend costs nothing per call.
 
         Parameters
@@ -256,15 +307,14 @@ class MoELayer:
 
         major, minor = get_compute_capability(self.device)
         arch = major * 10 + minor
-        self._arch = arch
-        self._automatic_runners: Dict[str, Any] = {}
 
         # Build one runner per compatible backend
         self.runners: List[_RunnerT] = []
+        self._tuning_runner_ids: list[int] = []
         # check_support() raises a precise reason; keep it instead of letting
         # the filter swallow it, or every rejection reads "no usable backend".
         rejected: List[str] = []
-        for backend_cfg in config.backend:
+        for backend_index, backend_cfg in enumerate(config.backend):
             if not backend_cfg.supported(arch):
                 continue
             runner_cls = _BACKEND_RUNNERS.get(type(backend_cfg))
@@ -288,6 +338,7 @@ class MoELayer:
                 continue
             runner.build()
             self.runners.append(runner)
+            self._tuning_runner_ids.append(backend_index)
 
         if not self.runners:
             mvp = ", ".join(c.__name__ for c in _BACKEND_RUNNERS)
@@ -351,15 +402,16 @@ class MoELayer:
                 reasons = " Backends rejected this configuration: " + "; ".join(
                     rejected
                 )
-            raise RuntimeError(
+            raise NoEligibleBackend(
                 f"MoELayer: none of the configured backends "
                 f"{[type(c).__name__ for c in config.backend]} are usable on "
                 f"arch sm{arch} for this configuration. Registered unified "
                 f"runners: [{mvp}].{hint}{reasons}"
             )
 
-        # Cross-backend winner cache, keyed by (num_tokens tuning bucket,
-        # routing input mode).  See the MoELayer reuse contract (CR4): the
+        # Cross-backend winner cache, keyed by token-count bucket, routing
+        # mode, eligible runners, and Prims-TS layout, bias, and finalization.
+        # See the MoELayer reuse contract (CR4): the
         # fastest backend can differ across token-count buckets, so each bucket
         # caches its own winner; the mode qualifier keeps a winner tuned for
         # one routing input style (e.g. pre-routed → CuteDSL) from being
@@ -380,7 +432,10 @@ class MoELayer:
 
         Only runners that support this pack's ``routing_input_mode`` compete —
         not every backend has an in-kernel router — and the winner is cached
-        per ``(token-count bucket, mode)`` so repeated calls skip reselection.
+        per token-count bucket, routing mode, eligible runners, and effective
+        Prims-TS layout, bias, and finalization mode. Repeated calls reuse the winner.
+        Candidate pools containing Frost low-latency use exact token counts
+        because their bounded tactics need not cover every row in a bucket.
 
         Parameters
         ----------
@@ -408,6 +463,59 @@ class MoELayer:
         NotImplementedError
             If no usable backend supports this pack's ``routing_input_mode``.
         """
+        eligible = self._eligible_runners(act_pack, weight_pack)
+        runners = [self.runners[index] for index in eligible]
+        ceiling = self.config.execution.tune_max_num_tokens
+        mode = act_pack.routing_input_mode
+
+        bucket = map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
+        # Frost's bounded decode tactics can require exactly T=4 or T=8.
+        # Sharing their winner with T=3 or T=5..7 is not a valid specialization.
+        # Other candidate pools retain hybrid bucketing; Frost admits at most
+        # eight token counts, so exact keys remain bounded.
+        if any(isinstance(runner, FrostLowLatencyRunner) for runner in runners):
+            bucket = act_pack.num_tokens
+        # Candidate positions distinguish different options for the same backend
+        # and prevent changing weight views or shape eligibility from reusing a winner.
+        # Prims-TS derives the layout from the current weight pack. Rubin's
+        # fused-only tactics also depend on the effective finalization mode.
+        prims_modes = tuple(
+            (
+                runner._weight_layout(view := weight_pack.get_view(runner.backend_key)),
+                runner._expert_bias_key(view),
+                runner._effective_fused_finalize(
+                    zero_rows_without_local_expert=act_pack.zero_rows_without_local_expert
+                ),
+            )
+            for runner in runners
+            if isinstance(runner, PrimsTsRunner)
+        )
+        winner_key = (bucket, mode, eligible, prims_modes)
+        winner = self._winners.get(winner_key)
+        inputs = None
+        if winner is not None and isinstance(cached_runner := winner[0], PrimsTsRunner):
+            inputs = cached_runner.pack_inputs(act_pack, weight_pack)
+            if not cached_runner.validate_tactic(inputs, winner[1]):
+                winner = None
+                inputs = None
+        if winner is None:
+            winner = self._select_winner(act_pack, weight_pack, runners)
+            self._winners[winner_key] = winner
+            if len(self._winners) > 128:
+                self._winners.popitem(last=False)
+        else:
+            self._winners.move_to_end(winner_key)
+        runner, tactic = winner
+        self._last_winner_backend = runner.backend_key
+        if inputs is None:
+            inputs = runner.pack_inputs(act_pack, weight_pack)
+        return runner.forward(
+            inputs,
+            tactic=tactic,
+            **runner.launch_kwargs_for(inputs),
+        )
+
+    def _eligible_runners(self, act_pack, weight_pack) -> tuple[int, ...]:
         ceiling = self.config.execution.tune_max_num_tokens
         if act_pack.num_tokens > ceiling:
             raise ValueError(
@@ -422,91 +530,87 @@ class MoELayer:
         # here nor via a winner cached under the other mode, hence the
         # mode-qualified cache key below.
         mode = act_pack.routing_input_mode
-        exact_shape = any(
-            getattr(r, "requires_exact_shape", False) for r in self.runners
+        eligible = tuple(
+            index
+            for index, runner in enumerate(self.runners)
+            if mode in runner.supported_routing_modes
+            and runner.accepts(act_pack, weight_pack)
         )
-        configured = [
-            (index, r)
-            for index, r in enumerate(self.runners)
-            if mode in r.supported_routing_modes
-            and (
-                not getattr(r, "requires_exact_shape", False)
-                or r.accepts(act_pack, weight_pack)
-            )
-        ]
-        runners = [r for _, r in configured]
-        additional = self._additional_candidates(act_pack, weight_pack)
-        runners.extend(additional)
-        if not runners:
+        if not eligible:
             raise NotImplementedError(
                 f"MoELayer: none of the usable backends "
                 f"{[r.backend_key for r in self.runners]} support "
                 f"routing_input_mode={mode!r} with these input/weight packs."
             )
 
-        bucket = map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
-        # Optional plans can have exact geometry. Qualify their cache by both
-        # shape and eligible candidate set; rejected per-call layouts must not
-        # reuse a winner from a different set. Original bucket keys stay intact.
-        winner_key: tuple[Any, ...] = (
-            (
-                bucket,
-                mode,
-                "automatic",
-                tuple(r.backend_key for r in additional),
-                tuple(act_pack.hidden_states_q.shape),
-            )
-            if additional
-            else (bucket, mode)
+        return eligible
+
+    def _tuning_candidates(self, act_pack, weight_pack):
+        """Enumerate tactics on the actual inputs without compute-only selection."""
+        from ..autotuner.autotuner import (
+            OptimizationProfile,
+            StaticDim,
+            _tactic_to_json_hashable,
         )
-        if exact_shape:
-            # Include configured positions so filtering one of two exact-shape
-            # runners with the same key cannot reuse the other's cached winner.
-            winner_key = (
-                bucket,
-                mode,
-                "exact",
-                tuple(index for index, _ in configured),
-                tuple(r.backend_key for r in additional),
-                tuple(act_pack.hidden_states_q.shape),
+
+        candidates = []
+        eligible = self._eligible_runners(act_pack, weight_pack)
+        for index in eligible:
+            runner = self.runners[index]
+            inputs = runner.pack_inputs(act_pack, weight_pack)
+            profile = OptimizationProfile(
+                [
+                    [StaticDim(d) for d in t.shape]
+                    if isinstance(t, torch.Tensor)
+                    else [StaticDim(0)]
+                    for t in inputs
+                ],
+                [None] * len(inputs),
             )
-        winner = self._winners.get(winner_key)
-        if winner is None:
-            winner = self._select_winner(act_pack, weight_pack, runners)
-            self._winners[winner_key] = winner
-            if len(self._winners) > 128:
-                self._winners.popitem(last=False)
-        else:
-            self._winners.move_to_end(winner_key)
-        runner, tactic = winner
-        self._last_winner_backend = runner.backend_key
-        if any(runner is candidate for candidate in additional):
-            from .auto_candidates import is_experimental_candidate
-            from ..api_logging import warn_experimental_backend_once
+            tactics = [
+                _tactic_to_json_hashable(tactic)
+                for tactic in self.tuner._blocklist.filter(
+                    f"moe_{runner.backend_key}",
+                    runner,
+                    runner.get_valid_tactics(inputs, profile),
+                )
+            ]
+            candidates.append(
+                {
+                    "runner": self._tuning_runner_ids[index],
+                    "backend": runner.backend_key,
+                    "implementation": type(runner).__name__,
+                    "extras": runner.get_cache_key_extras(inputs),
+                    "tactics": tactics,
+                }
+            )
+        return candidates
 
-            if is_experimental_candidate(runner.backend_key):
-                warn_experimental_backend_once("MoELayer", runner.backend_key)
+    def _prepare_tactic(self, act_pack, weight_pack, selection):
+        from ..autotuner.autotuner import OptimizationProfile, StaticDim
 
+        backend_index, tactic = selection
+        runner = self.runners[self._tuning_runner_ids.index(backend_index)]
         inputs = runner.pack_inputs(act_pack, weight_pack)
-        return runner.forward(
-            inputs,
-            tactic=tactic,
-            **runner.launch_kwargs_for(inputs),
+        profile = OptimizationProfile(
+            [
+                [StaticDim(d) for d in t.shape]
+                if isinstance(t, torch.Tensor)
+                else [StaticDim(0)]
+                for t in inputs
+            ],
+            [None] * len(inputs),
         )
+        kwargs = runner.launch_kwargs_for(inputs)
+        if not runner.precompile_tactics(inputs, [tactic], profile, **kwargs):
+            runner.forward(inputs, tactic=tactic, do_preparation=True, **kwargs)
 
-    def _additional_candidates(self, act_pack, weight_pack):
-        from .auto_candidates import additional_candidates
-
-        return additional_candidates(
-            self.config,
-            self.device,
-            getattr(self, "_arch", None),
-            act_pack,
-            weight_pack,
-            tuning=self.tuner.is_tuning_mode,
-            cache=getattr(self, "_automatic_runners", {}),
-            exclude={r.backend_key for r in self.runners},
-        )
+    def _run_tactic(self, act_pack, weight_pack, selection):
+        """Pack and execute an already selected runner/tactic."""
+        backend_index, tactic = selection
+        runner = self.runners[self._tuning_runner_ids.index(backend_index)]
+        inputs = runner.pack_inputs(act_pack, weight_pack)
+        return runner.forward(inputs, tactic=tactic, **runner.launch_kwargs_for(inputs))
 
     def _select_winner(
         self,
@@ -582,3 +686,21 @@ class MoELayer:
         """Clear all cached per-bucket winners — next call re-tunes."""
         self._winners.clear()
         self._last_winner_backend = None
+
+    def refresh_backends(self) -> None:
+        """Refresh backend preparation and clear cached winners.
+
+        Call outside CUDA Graph capture after changing compiler or artifact
+        configuration. Backends with fixed preparation snapshots adopt the
+        current configuration; active packed calls and captured graphs keep
+        their existing resources. The next layer call selects a winner again.
+        """
+        self.reset_winner()
+        seen = set()
+        for runner in self.runners:
+            if id(runner) in seen:
+                continue
+            seen.add(id(runner))
+            refresh = getattr(runner, "refresh", None)
+            if refresh is not None:
+                refresh()

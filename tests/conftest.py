@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import traceback
 import types
 from pathlib import Path
@@ -37,9 +39,12 @@ def _patch_cutlass_dsl_operand_major_mode():
 _patch_cutlass_dsl_operand_major_mode()
 
 import flashinfer
-from flashinfer.jit import MissingJITCacheError
+from flashinfer.jit import JitSpec, JitSpecNvcc, MissingJITCacheError
 
-pytest_plugins = ["tests.test_helpers.parametrize"]
+pytest_plugins = [
+    "tests.infra.test_helpers.parametrize",
+    "tests.infra.test_helpers.cuda_matmul",
+]
 
 # Global tracking for JIT cache coverage
 # Store tuples of (test_name, module_name, spec_info)
@@ -92,6 +97,21 @@ TORCH_COMPILE_FNS = [
 ]
 
 _TORCH_COMPILE_CACHE: Dict[str, Any] = dict()
+
+
+def _missing_jit_cache_spec_info(spec: JitSpec) -> Dict[str, Any]:
+    """Return report metadata without assuming a particular JIT backend."""
+    if isinstance(spec, JitSpecNvcc):
+        return {
+            "name": spec.name,
+            "sources": [str(s) for s in spec.sources],
+            "needs_device_linking": spec.needs_device_linking,
+            "aot_path": str(spec.aot_path),
+        }
+    return {
+        "name": spec.name,
+        "artifact_path": str(spec.get_library_path()),
+    }
 
 
 def _set_torch_compile_options():
@@ -165,6 +185,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    _install_guardword_checks(config)
     if os.environ.get("FLASHINFER_TEST_TORCH_COMPILE", "0") == "1":
         if torch_version < TorchVersion("2.4"):
             pytest.skip("torch.compile requires torch >= 2.4")
@@ -187,10 +208,19 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "long_running: front-load this test file at the start of the parallel CI queue",
+        "long_running: prioritize runnable units from this source over normal work",
     )
     config.addinivalue_line(
-        "markers", "solo: run this whole test file alone (memory-heavy)"
+        "markers",
+        "node_exclusive: run this whole file alone across the allocation, after "
+        "parallel work, with all GPUs visible; use only for allocation-wide "
+        "requirements such as multi-GPU execution or host-memory OOM risk",
+    )
+    config.addinivalue_line(
+        "markers", "gpu_exclusive: run this whole test file alone on its assigned GPU"
+    )
+    config.addinivalue_line(
+        "markers", "host_memory_heavy: serialize this file with other host-heavy files"
     )
     config.addinivalue_line(
         "markers",
@@ -198,8 +228,53 @@ def pytest_configure(config):
     )
 
 
+# What installing the guardword checks printed, for the report header.
+_GUARDWORD_LINES = []
+
+
+def _install_guardword_checks(config):
+    # Does nothing outside NVIDIA; see "Guardword Hooks" in CONTRIBUTING.md.
+    # Not in the report header, which -q and --no-header skip; once per run,
+    # not in each pytest-xdist worker.
+    if hasattr(config, "workerinput"):
+        return
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "infra" / "guardword_hooks.py"
+    if not script.is_file():
+        return
+    result = subprocess.run(
+        [sys.executable, str(script), "ensure"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _GUARDWORD_LINES[:] = result.stderr.splitlines()
+
+
+def pytest_report_header(config):
+    return _GUARDWORD_LINES or None
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Skip moe_ep tests on hosts that lack the requisite env / GPUs / arch."""
+    """Deselect incompatible EP runtimes and skip unavailable GPU configurations."""
+    # Deselect before the sharding plugin exports collected nodes.
+    cuda_version = torch.version.cuda
+    try:
+        cuda_major = int(cuda_version.split(".")[0]) if cuda_version else None
+    except ValueError:
+        cuda_major = None
+    if cuda_major is not None and cuda_major < 13:
+        deselected = [
+            item for item in items if "require_ep_cuda13" in item.fixturenames
+        ]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = [
+                item for item in items if "require_ep_cuda13" not in item.fixturenames
+            ]
+
     nvep_built = False
     try:
         from importlib import import_module
@@ -228,6 +303,13 @@ def pytest_collection_modifyitems(config, items):
             if mk not in item.keywords:
                 continue
             if "WORLD_SIZE" not in os.environ:
+                # Runners that exist only to run multi-rank tests set this so
+                # that a missing launcher fails instead of skipping silently.
+                if os.environ.get("FAIL_ON_DISTRIBUTED_SKIP") == "1":
+                    raise pytest.UsageError(
+                        f"{item.nodeid} needs a torchrun or MPI launch "
+                        "(WORLD_SIZE unset)"
+                    )
                 # Multi-rank tests must be launched via torchrun (see
                 # tests/moe_ep/run_tests.sh); under plain pytest auto-discovery
                 # (e.g. CI unit-test sweeps) they would hang on dist init.
@@ -249,6 +331,17 @@ def pytest_collection_modifyitems(config, items):
         # Exactly sm_107: the Rubin mega kernels compile for sm_107a only.
         if "arch_rubin" in item.keywords and cc != (10, 7):
             item.add_marker(pytest.mark.skip(reason="needs sm_107 (Rubin)"))
+        elif "arch_rubin" in item.keywords:
+            from flashinfer.cute_dsl.availability import (
+                is_cute_dsl_arch_supported,
+            )
+
+            if not is_cute_dsl_arch_supported(10, 7, native_only=True):
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason="installed CuTe DSL cannot natively target sm_107"
+                    )
+                )
         # Exactly sm_90: the SM90 mega kernels are Hopper-only (Blackwell
         # hosts use the sm_100 tree's kernels instead).
         if "arch_hopper" in item.keywords and cc != (9, 0):
@@ -307,14 +400,7 @@ def pytest_runtest_call(item):
             module_name = spec.name if spec else "unknown"
 
             # Create a dict with module info for reporting
-            spec_info = None
-            if spec:
-                spec_info = {
-                    "name": spec.name,
-                    "sources": [str(s) for s in spec.sources],
-                    "needs_device_linking": spec.needs_device_linking,
-                    "aot_path": str(spec.aot_path),
-                }
+            spec_info = _missing_jit_cache_spec_info(spec) if spec else None
 
             _MISSING_JIT_CACHE_MODULES.add((test_name, module_name, str(spec_info)))
             pytest.skip(f"Skipping due to missing JIT cache for module: {module_name}")

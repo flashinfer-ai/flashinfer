@@ -19,7 +19,7 @@ weight-memory budget so one config never hogs the GPU (parallel-CI-friendly), pl
 larger-end shapes. Large expert counts are reached with small H/I and/or **expert-parallel shards**
 (global>local + ``local_expert_offset``, the real deployment shape), not by filling the GPU.
 
-A shared ledger (``tests/test_helpers/fuzz_ledger.py``) manages tracked
+A shared ledger (``tests/infra/test_helpers/fuzz_ledger.py``) manages tracked
 wrong-answer and crash-class findings. It is currently empty because gh #3547
 and #3957 are fixed and covered by regressions.
 
@@ -246,7 +246,7 @@ from flashinfer.tllm_enums import RoutingMethodType
 from flashinfer.utils import get_compute_capability
 from tests.moe.utils import fp8_per_tensor_global_scale, fp8_per_tensor_requant_hook
 
-from tests.test_helpers.fuzz_ledger import FuzzLedger
+from tests.infra.test_helpers.fuzz_ledger import FuzzLedger
 
 NUM_TESTS = int(os.environ.get("FLASHINFER_UMOE_FUZZ_NUM_TESTS", "160"))
 # Debug knob: comma-separated backend_key allowlist (e.g. "cute_dsl") to run a
@@ -279,10 +279,14 @@ _ONLY_SEEDS = os.environ.get("FLASHINFER_UMOE_FUZZ_ONLY_SEED", "")
 # sequence enabled is its regression coverage.
 # Set FLASHINFER_UMOE_FUZZ=0 to disable in an emergency; FLASHINFER_UMOE_FUZZ=1 (the old opt-in
 # value) still enables and is now a no-op.
-pytestmark = pytest.mark.skipif(
-    os.environ.get("FLASHINFER_UMOE_FUZZ", "1") == "0",
-    reason="unified MoE fuzzer disabled via FLASHINFER_UMOE_FUZZ=0",
-)
+# H100 CI peak host RSS: 313.6 GiB, including cold JIT compilation.
+pytestmark = [
+    pytest.mark.host_memory_heavy,
+    pytest.mark.skipif(
+        os.environ.get("FLASHINFER_UMOE_FUZZ", "1") == "0",
+        reason="unified MoE fuzzer disabled via FLASHINFER_UMOE_FUZZ=0",
+    ),
+]
 
 # Per-backend determinism contract, established empirically (CRC across reruns) + confirmed against
 # code. A "True" backend MUST reproduce bitwise; flip to False only with evidence (and ideally an
@@ -300,7 +304,7 @@ _DETERMINISTIC = {
 # absent until repeated-run bitwise calibration is completed on SM90 and
 # SM120/SM121 respectively.
 
-# Known-bug ledger (shared mechanism: tests/test_helpers/fuzz_ledger.py). Two severities:
+# Known-bug ledger (shared mechanism: tests/infra/test_helpers/fuzz_ledger.py). Two severities:
 # quarantine=False entries are RUN with a tolerated wrong answer (xpass flags the fix);
 # quarantine=True entries are xfailed up front and never launch (crash / device-state class --
 # one such config poisons the CUDA context for every later test in the process).
@@ -1044,7 +1048,10 @@ def _cutlass_post_reference(backend_key):
             w2_ref = _dequant_cutlass_nvfp4_experts(
                 view["fc2_expert_weights"], view["fc2_weight_block_scale"], x.device
             )
-        elif backend_key == "cutlass_fp8_per_tensor":
+        elif backend_key in (
+            "cutlass_fp8_per_tensor",
+            "cudnn_grouped_gemm_fp8_per_tensor",
+        ):
             # Canonical TRTLLM pack: static multipliers live in the view and the
             # pack carries no scale; GEMM1 output is requantized with the
             # static intermediate multiplier before GEMM2.
@@ -1055,27 +1062,6 @@ def _cutlass_post_reference(backend_key):
             )
             w1_ref = (
                 view["fc1_expert_weights"].float() * view["fc1_dequant"][:, None, None]
-            )
-            w2_ref = (
-                view["fc2_expert_weights"].float() * view["fc2_dequant"][:, None, None]
-            )
-        elif backend_key == "cudnn_grouped_gemm_fp8_per_tensor":
-            # Canonical TRTLLM pack: static multipliers live in the view and the
-            # pack carries no scale; GEMM1 output is requantized with the
-            # static intermediate multiplier before GEMM2.
-            assert view["_activation_scale"] is None
-            x_ref = view["_activation_q"].float() / view["hidden_states_scale_global"]
-            intermediate_hook = fp8_per_tensor_requant_hook(
-                view["intermediate_scale_global"]
-            )
-            w1_ref = (
-                view["fc1_expert_weights"].float() * view["fc1_dequant"][:, None, None]
-            )
-            # The cuDNN view stores fc1 rows as [gate, up]; the reference
-            # wants [up, gate].
-            w1_ref = torch.cat(
-                (w1_ref[:, intermediate_size:], w1_ref[:, :intermediate_size]),
-                dim=1,
             )
             w2_ref = (
                 view["fc2_expert_weights"].float() * view["fc2_dequant"][:, None, None]
@@ -1157,9 +1143,6 @@ def _cutlass_post_reference(backend_key):
                 .to(x.device)
             )
             w1_ref = _dequant_cudnn_nvfp4_experts(view, "fc1", x.device)
-            w1_ref = torch.cat(
-                (w1_ref[:, intermediate_size:], w1_ref[:, :intermediate_size]), dim=1
-            )
             w2_ref = _dequant_cudnn_nvfp4_experts(view, "fc2", x.device)
         elif backend_key == "cutlass_w4a8":
             from flashinfer.fused_moe.prepare import _quantize_int4_grouped
@@ -1975,9 +1958,10 @@ _CURATED = [
         topk_group=2,
         routed_scaling=1.0,
     ),  # BF16 FromLogits bias/group routing
-    # Deterministic typed-activation coverage. Keep CUTLASS-only activations
-    # pre-routed so they have an executable candidate.
+    # Deterministic typed-activation coverage. Keep activations not shared by
+    # every BF16 routing backend pre-routed so they have an executable candidate.
     Cfg(8, 256, 256, 8, 2, "bf16", "uniform", 900_014, activation="relu2"),
+    Cfg(8, 256, 256, 8, 2, "bf16", "uniform", 900_025, activation="silu"),
     Cfg(
         8,
         256,
@@ -2355,9 +2339,8 @@ _CURATED = [
         )
     ],
     # cuDNN grouped-GEMM runners: the unfinalized triple through the host
-    # recombination and the finalized output (the moe_utils kernel where the
-    # runner uses it, torch ops elsewhere). The imbalanced routes leave experts
-    # empty.
+    # recombination and the finalized output (the moe_unpermute kernel). The
+    # imbalanced routes leave experts empty.
     *[
         Cfg(
             16,

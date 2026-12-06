@@ -159,7 +159,7 @@ static_assert(3 * 16 * 8 <= kSmemWtOff, "mbarriers must fit below the weight rin
 // STAGES/4 ring passes per loader warp use the mbarrier phase bit.
 template <int STAGES, bool USE_PDL>
 __global__ __launch_bounds__(384, 1) void
-tinygemm2_kernel(__nv_bfloat16* __restrict__ output, __nv_bfloat16* __restrict__ bias, int M, int N, int K, __grid_constant__ TensorMapPack<2> const tma_params)
+tinygemm2_kernel(__nv_bfloat16* output, __nv_bfloat16* bias, int M, int N, int K, __grid_constant__ TensorMapPack<2> const tma_params)
 {
     static_assert(STAGES == 4 || STAGES == 8 || STAGES == 16, "ring depth must be 4, 8 or 16");
     constexpr int kRing = STAGES / 4;  // ring passes per loader warp
@@ -223,6 +223,12 @@ tinygemm2_kernel(__nv_bfloat16* __restrict__ output, __nv_bfloat16* __restrict__
             int k_loops_c = (K + 1024 - 1) / 1024;
             int mib_c = blockIdx.x * 16;
             int ni_c = blockIdx.y * 8;
+            // The bias can be produced by the preceding kernel.  The activation
+            // loader's wait only orders that thread's TMA operations. The
+            // bias pointer must allow a coherent load in the PDL path.
+            if constexpr (USE_PDL) {
+                asm volatile("griddepcontrol.wait;" ::: "memory");
+            }
             if (tid < 16) {
                 smem_bias[tid] = bias[mib_c + tid];
             }
@@ -286,6 +292,9 @@ tinygemm2_kernel(__nv_bfloat16* __restrict__ output, __nv_bfloat16* __restrict__
                 }
                 int tm = mib_c + lane / 4;
                 int tn = ni_c + 2 * (lane % 4);
+                // The output holds batch_size * output_features (N * M) elements, which can exceed 2^31.
+                int64_t row0 = static_cast<int64_t>(tn) * M;
+                int64_t row1 = row0 + M;
                 float bias_lo = smem_bias[lane / 4];
                 float bias_hi = smem_bias[lane / 4 + 8];
                 float o00 = accum[0] + bias_lo;
@@ -294,22 +303,22 @@ tinygemm2_kernel(__nv_bfloat16* __restrict__ output, __nv_bfloat16* __restrict__
                 float o11 = accum[3] + bias_hi;
                 if (tn < N) {
                     if (tm < M) {
-                        *(reinterpret_cast<__nv_bfloat16*>(output + (tn * M + tm)) + (0)) = __float2bfloat16_rn(o00);
+                        *(reinterpret_cast<__nv_bfloat16*>(output + (row0 + tm)) + (0)) = __float2bfloat16_rn(o00);
                     }
                 }
                 if (tn + 1 < N) {
                     if (tm < M) {
-                        *(reinterpret_cast<__nv_bfloat16*>(output + ((tn + 1) * M + tm)) + (0)) = __float2bfloat16_rn(o01);
+                        *(reinterpret_cast<__nv_bfloat16*>(output + (row1 + tm)) + (0)) = __float2bfloat16_rn(o01);
                     }
                 }
                 if (tn < N) {
                     if (tm + 8 < M) {
-                        *(reinterpret_cast<__nv_bfloat16*>(output + (tn * M + tm + 8)) + (0)) = __float2bfloat16_rn(o10);
+                        *(reinterpret_cast<__nv_bfloat16*>(output + (row0 + tm + 8)) + (0)) = __float2bfloat16_rn(o10);
                     }
                 }
                 if (tn + 1 < N) {
                     if (tm + 8 < M) {
-                        *(reinterpret_cast<__nv_bfloat16*>(output + ((tn + 1) * M + tm + 8)) + (0)) = __float2bfloat16_rn(o11);
+                        *(reinterpret_cast<__nv_bfloat16*>(output + (row1 + tm + 8)) + (0)) = __float2bfloat16_rn(o11);
                     }
                 }
             }

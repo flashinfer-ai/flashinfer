@@ -138,11 +138,15 @@ def _create_canonical_inputs(
     max_tokens: int,
     live_tokens: int,
     initial_tactic: dict[str, Any],
+    *,
+    create_weights=None,
+    preprocess_weights=None,
+    allocate_workspace=None,
 ):
     """Build canonical raw weights, preprocess them, and stage live inputs."""
     import torch
 
-    from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         get_symm_buffer_for_hopper_mxfp4_mega_moe,
     )
     from .staging import stage_mega_moe_inputs
@@ -155,7 +159,10 @@ def _create_canonical_inputs(
 
     device = torch.device("cuda", torch.cuda.current_device())
     local_experts = args.num_experts // world_size
-    raw = create_tuning_weights(
+    create_weights = create_weights or create_tuning_weights
+    preprocess_weights = preprocess_weights or preprocess_mega_weights
+    allocate_workspace = allocate_workspace or get_symm_buffer_for_hopper_mxfp4_mega_moe
+    raw = create_weights(
         local_experts=local_experts,
         hidden=args.hidden,
         intermediate=args.intermediate,
@@ -163,7 +170,7 @@ def _create_canonical_inputs(
         device=device,
         seed=args.seed,
     )
-    transformed_l1, transformed_l2 = preprocess_mega_weights(
+    transformed_l1, transformed_l2 = preprocess_weights(
         raw,
         intermediate_size=args.intermediate,
         hidden_size=args.hidden,
@@ -183,7 +190,7 @@ def _create_canonical_inputs(
             rank,
             world_size,
         )
-        symm_buffer = get_symm_buffer_for_hopper_mxfp4_mega_moe(
+        symm_buffer = allocate_workspace(
             *common,
             fp8_scale_mode=_MXFP4_SCALE_MODE,
             knobs=initial_tactic,
@@ -241,7 +248,7 @@ def _create_canonical_inputs(
 
 
 def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
-    from ......kernel_src.sm90 import pull_style_cutedsl_megakernel as pkg
+    from flashinfer.moe_ep.shims.sm90 import cutedsl_megamoe as pkg
 
     mode = "fused"
     pkg.require_hopper_mxfp4_fused_tuning_device()
@@ -308,7 +315,7 @@ def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
 
 
 def run_tuning(args) -> int:
-    from ......kernel_src.sm90 import pull_style_cutedsl_megakernel as pkg
+    from flashinfer.moe_ep.shims.sm90 import cutedsl_megamoe as pkg
 
     return _run_tuning(args, tune_one, pkg=pkg)
 

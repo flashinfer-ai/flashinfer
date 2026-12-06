@@ -38,11 +38,19 @@ from cutlass.experimental.task_scheduling.resources import (
 from .batched_gemm_config import (
     MAX_PRODUCER_COMMIT_PREFETCH_DEPTH,
     BatchedGemmConfig,
-    SfLayout,
-    SfSmemToTmemCopy,
     TMEM_SF_PACK_SIZE_BYTES,
 )
+from .batched_gemm_cga import (
+    CgaPolicy,
+    load_input_tma,
+    has_multiple_umma_atoms,
+    tma_y_partition_offset,
+    _retained_a_cache_policy,
+)
+from .mixed_cga_ts import create_input_tma_pipeline, override_umma_atom_pipeline
+from .cache_policy import make_weight_l2_cache_hint
 from .gmem_ab_resources import nonnegative_div, nonnegative_mod
+from .smem_descriptor import build_tcgen05_smem_desc
 from cutlass.experimental import primitives as prims
 
 Constexpr = cutlass.Constexpr
@@ -54,16 +62,24 @@ class SmemSfAResource(MemoryResource):
 
     cfg: Constexpr[BatchedGemmConfig]
     tma_sfa_desc: Any = None
+    weight_tile_idx_view: Any = None
+    weight_num_token_tiles_view: Any = None
+    weight_l2_cache_hint: Any = None
     smem_buf: Any = None
     _alloc_sfa: Constexpr[Optional[SmemAllocation]] = None
     desc_a_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     smem_sfa_stage_ptr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    mixed_cga_policy: Constexpr[int] = int(CgaPolicy.MCAST_A)
+    mixed_cga_kind: Constexpr[str] = "sfa"
+
+    def create_pipeline(self, pipeline_config):
+        return create_input_tma_pipeline(self, pipeline_config)
 
     def __post_init__(self):
         if self._alloc_sfa is None:
             self._alloc_sfa = SmemAllocation(
                 f"{self.name}_sfa",
-                size_bytes=self.cfg.num_bytes_sfa_per_stage
+                size_bytes=self.cfg.smem_sfa_stage_stride_bytes
                 * self.cfg.num_stages_smem_sfa,
                 alignment=1024,
             )
@@ -90,6 +106,10 @@ class SmemSfAResource(MemoryResource):
     @cute.jit
     def init_load_state(self, stage_info: StageInfo) -> None:
         self._init_smem_sfa(stage_info.context)
+        if cutlass.const_expr(self.cfg.weight_l2_evict_first):
+            # Match the operand loader's persistent-loop state initialization.
+            # prepare_sfa_tile replaces it before any scale-factor load.
+            self.weight_l2_cache_hint = Int64(0)
 
     @consumer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
@@ -99,7 +119,12 @@ class SmemSfAResource(MemoryResource):
     @producer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
     def prepare_sfa_tile(self, stage_info: StageInfo) -> None:
-        pass
+        self.weight_l2_cache_hint = make_weight_l2_cache_hint(
+            self.cfg.weight_l2_evict_first,
+            self.weight_tile_idx_view,
+            self.weight_num_token_tiles_view,
+            stage_info.work_tile.tile_idx[1],
+        )
 
     @producer_work
     @cute.jit
@@ -113,97 +138,69 @@ class SmemSfAResource(MemoryResource):
         """TMA load SFA into SMEM using the descriptor's coordinate rank."""
         # Split R128c4 coords: (0, 0, sfk_block, outer_tile). The generated
         # descriptor uses a split (256, 2) leading tile to satisfy TMA.
-        sf_vec_size = self.cfg.sf_vec_size
+        sf_vec_size = self.cfg.input_sf_block_size_a
         sfk_block = coord_sfa_k * Int32(
             self.cfg.tile_k // sf_vec_size // TMEM_SF_PACK_SIZE_BYTES
         )
-        stage_base = self.smem_buf.subview(
-            self.cfg.num_bytes_sfa_per_stage * stage_info.stage_idx
-        )
-        if prims.elect_sync():
-            if cutlass.const_expr(
-                self.cfg.use_tile256_tmem_overlap
-                or self.cfg.is_mx_mma
-                or self.cfg.has_cast_a
-                or self.cfg.is_nvfp4_mma
-            ):
-                # Generated R128c4 SF TMA uses [256, 2, K/(sfBlock*4), outer/128].
-                self._tma_load(
-                    stage_base,
-                    self.tma_sfa_desc,
-                    (Int32(0), Int32(0), sfk_block, coord_sfa_mn),
-                    stage_info.barrier,
-                )
-            else:
-                self._tma_load(
-                    stage_base,
-                    self.tma_sfa_desc,
-                    (Int32(0), sfk_block, coord_sfa_mn),
-                    stage_info.barrier,
-                )
+        sfk_partition = sfk_block + tma_y_partition_offset(self.cfg, 4)
+        # Each 128-row fragment retains the R128c4 layout. Y issuers
+        # multicast disjoint K blocks in both fragments; both loads count
+        # toward the shared full barrier before either MMA consumes them.
+        fragment_bytes = self.cfg.num_bytes_sfa_per_stage // self.cfg.dense_m_repeats
+        for m_fragment in cutlass.range_constexpr(self.cfg.dense_m_repeats):
+            stage_base = self.smem_buf.subview(
+                self.cfg.smem_sfa_stage_stride_bytes * stage_info.stage_idx
+                + tma_y_partition_offset(self.cfg, fragment_bytes)
+                + m_fragment * fragment_bytes
+            )
+            if prims.elect_sync():
+                if cutlass.const_expr(
+                    self.cfg.use_tile256_tmem_overlap
+                    or self.cfg.is_mx_mma
+                    or self.cfg.has_cast_a
+                    or self.cfg.is_nvfp4_mma
+                ):
+                    # Generated R128c4 SF TMA uses [256, 2, K/(sfBlock*4), outer/128].
+                    self._tma_load(
+                        stage_base,
+                        self.tma_sfa_desc,
+                        (
+                            Int32(0),
+                            Int32(0),
+                            sfk_partition,
+                            (coord_sfa_mn + m_fragment),
+                        ),
+                        stage_info.barrier,
+                    )
+                else:
+                    self._tma_load(
+                        stage_base,
+                        self.tma_sfa_desc,
+                        (Int32(0), sfk_block, (coord_sfa_mn + m_fragment)),
+                        stage_info.barrier,
+                    )
 
     @cute.jit
     def _tma_load(self, smem_dst, tma_desc, coords, barrier):
-        """Single-CTA or per-CTA cluster TMA load for SFA."""
-        if cutlass.const_expr(self.cfg.has_cast_a):
-            prims.cp_async_bulk_tensor_shared_cluster_global(
-                smem_dst,
-                tma_desc,
-                coords,
-                barrier,
-                [],
-            )
-        elif cutlass.const_expr(self.cfg.has_cluster):
-            if cutlass.const_expr(self.cfg.is_mx_mma):
-                cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-                mcast_mask = Int32(1) << cta_rank
-                lead_cta_rank = nonnegative_div(cta_rank, self.cfg.cluster_m) * Int32(
-                    self.cfg.cluster_m
-                )
-                barrier = prims.mapa(barrier, lead_cta_rank)
-                barrier = prims.cvta_to(barrier, prims.CvtaSpace.SHARED)
-                prims.cp_async_bulk_tensor_shared_cluster_global(
-                    smem_dst,
-                    tma_desc,
-                    coords,
-                    barrier,
-                    [],
-                    multicast_mask=mcast_mask,
-                    group=self.cfg.cta_group,
-                )
-                return
-            cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-            mcast_mask = Int32(1) << cta_rank
-            lead_cta_rank = nonnegative_div(cta_rank, self.cfg.cluster_m) * Int32(
-                self.cfg.cluster_m
-            )
-            barrier = prims.mapa(barrier, lead_cta_rank)
-            barrier = prims.cvta_to(barrier, prims.CvtaSpace.SHARED)
-            prims.cp_async_bulk_tensor_shared_cluster_global(
-                smem_dst,
-                tma_desc,
-                coords,
-                barrier,
-                [],
-                multicast_mask=mcast_mask,
-                group=self.cfg.cta_group,
-            )
-        else:
-            prims.cp_async_bulk_tensor_shared_cta_global(
-                smem_dst,
-                tma_desc,
-                coords,
-                barrier,
-            )
+        load_input_tma(
+            self.cfg,
+            "sfa",
+            smem_dst,
+            tma_desc,
+            coords,
+            barrier,
+            l2_cache_hint=self.weight_l2_cache_hint,
+        )
 
     @consumer_work(returns=(desc_a_s2t_base, smem_sfa_stage_ptr))
     @cute.jit
     def build_sfa_s2t_desc(self, stage_info: StageInfo) -> tuple[Int64, Int64]:
         """Build SMEM descriptor for S2T copy of SFA."""
         stage_base = self.smem_buf.subview(
-            self.cfg.num_bytes_sfa_per_stage * stage_info.stage_idx
+            self.cfg.smem_sfa_stage_stride_bytes * stage_info.stage_idx
         )
-        desc_s2t = prims.Tcgen05SmemDesc.build(
+        desc_s2t = build_tcgen05_smem_desc(
+            self.cfg,
             stage_base,
             leading_byte_offset=16,
             stride_byte_offset=128,
@@ -221,17 +218,26 @@ class SmemSfBResource(MemoryResource):
     smem_buf: Any = None
     _alloc_sfb: Constexpr[Optional[SmemAllocation]] = None
     desc_b_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    smem_sfb_stage_ptr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    mixed_cga_policy: Constexpr[int] = int(CgaPolicy.MCAST_SFB)
+    mixed_cga_kind: Constexpr[str] = "sfb"
+
+    def create_pipeline(self, pipeline_config):
+        return create_input_tma_pipeline(self, pipeline_config)
 
     def __post_init__(self):
         if self._alloc_sfb is None:
             self._alloc_sfb = SmemAllocation(
                 f"{self.name}_sfb",
-                size_bytes=self.cfg.num_bytes_sfb_per_stage
+                size_bytes=self.cfg.smem_sfb_stage_stride_bytes
                 * self.cfg.num_stages_smem_sfb,
                 alignment=1024,
             )
         self.desc_b_s2t_base = TaskLocalVariable(
             dtype=Int64, default=Int64(0), docs="S2T descriptor for SFB."
+        )
+        self.smem_sfb_stage_ptr = TaskLocalVariable(
+            dtype=Int64, default=Int64(0), docs="SMEM stage pointer for SFB."
         )
 
     def get_smem_requirements(self):
@@ -272,16 +278,26 @@ class SmemSfBResource(MemoryResource):
     ) -> None:
         """TMA load SFB into SMEM using the descriptor's coordinate rank."""
         # MX uses 32 elements per scale, NVFP4 uses 16.
-        sf_vec_size = self.cfg.sf_vec_size
+        sf_vec_size = self.cfg.input_sf_block_size_a
         sfk_block = coord_sfb_k * Int32(
             self.cfg.tile_k // sf_vec_size // TMEM_SF_PACK_SIZE_BYTES
         )
         stage_base = self.smem_buf.subview(
-            self.cfg.num_bytes_sfb_per_stage * stage_info.stage_idx
+            self.cfg.smem_sfb_stage_stride_bytes * stage_info.stage_idx
         )
+        x_partition = Int32(0)
+        if cutlass.const_expr(self.cfg.dense_partition_tma_loads):
+            x_partition = cute.arch.make_warp_uniform(
+                cute.arch.block_idx_in_cluster()
+            ) & Int32(1)
+            stage_base = stage_base.subview(
+                x_partition * Int32(self.cfg.num_bytes_sfb_per_stage // 2)
+            )
         if prims.elect_sync():
-            if cutlass.const_expr(self.cfg.use_tile256_tmem_overlap):
-                outer_tile = coord_sfb_mn * Int32((self.cfg.tile_n + 127) // 128)
+            if cutlass.const_expr(self.cfg.uses_split_r128c4_sfb_tma_desc):
+                outer_tile = (
+                    coord_sfb_mn * Int32((self.cfg.tile_n + 127) // 128) + x_partition
+                )
                 self._tma_load(
                     stage_base,
                     self.tma_sfb_desc,
@@ -296,14 +312,6 @@ class SmemSfBResource(MemoryResource):
                     (Int32(0), sfk_block, outer_tile),
                     stage_info.barrier,
                 )
-            elif cutlass.const_expr(self.cfg.is_mx_mma):
-                outer_tile = coord_sfb_mn * Int32((self.cfg.tile_n + 127) // 128)
-                self._tma_load(
-                    stage_base,
-                    self.tma_sfb_desc,
-                    (Int32(0), Int32(0), sfk_block, outer_tile),
-                    stage_info.barrier,
-                )
             else:
                 self._tma_load(
                     stage_base,
@@ -314,79 +322,23 @@ class SmemSfBResource(MemoryResource):
 
     @cute.jit
     def _tma_load(self, smem_dst, tma_desc, coords, barrier):
-        """Single-CTA or per-CTA cluster TMA load for SFB."""
-        if cutlass.const_expr(self.cfg.has_cluster):
-            if cutlass.const_expr(
-                self.cfg.sfb_smem_to_tmem_copy == int(SfSmemToTmemCopy.LDS_STTM)
-                and self.cfg.smem_sfb_layout == int(SfLayout.R8c4)
-            ):
-                # Generated compact-SFB kernels use per-CTA cluster-space TMA
-                # without CTA-group multicast, so each CTA's local mbarrier is
-                # completed independently.
-                prims.cp_async_bulk_tensor_shared_cluster_global(
-                    smem_dst,
-                    tma_desc,
-                    coords,
-                    barrier,
-                    [],
-                )
-                return
-            if cutlass.const_expr(self.cfg.is_mx_mma):
-                cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-                mcast_mask = Int32(1) << cta_rank
-                lead_cta_rank = nonnegative_div(cta_rank, self.cfg.cluster_m) * Int32(
-                    self.cfg.cluster_m
-                )
-                barrier = prims.mapa(barrier, lead_cta_rank)
-                barrier = prims.cvta_to(barrier, prims.CvtaSpace.SHARED)
-                prims.cp_async_bulk_tensor_shared_cluster_global(
-                    smem_dst,
-                    tma_desc,
-                    coords,
-                    barrier,
-                    [],
-                    multicast_mask=mcast_mask,
-                    group=self.cfg.cta_group,
-                )
-                return
-            cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-            mcast_mask = Int32(1) << cta_rank
-            lead_cta_rank = nonnegative_div(cta_rank, self.cfg.cluster_m) * Int32(
-                self.cfg.cluster_m
-            )
-            barrier = prims.mapa(barrier, lead_cta_rank)
-            barrier = prims.cvta_to(barrier, prims.CvtaSpace.SHARED)
-            prims.cp_async_bulk_tensor_shared_cluster_global(
-                smem_dst,
-                tma_desc,
-                coords,
-                barrier,
-                [],
-                multicast_mask=mcast_mask,
-                group=self.cfg.cta_group,
-            )
-        else:
-            prims.cp_async_bulk_tensor_shared_cta_global(
-                smem_dst,
-                tma_desc,
-                coords,
-                barrier,
-            )
+        load_input_tma(self.cfg, "sfb", smem_dst, tma_desc, coords, barrier)
 
-    @consumer_work(returns=desc_b_s2t_base)
+    @consumer_work(returns=(desc_b_s2t_base, smem_sfb_stage_ptr))
     @cute.jit
-    def build_sfb_s2t_desc(self, stage_info: StageInfo) -> Int64:
+    def build_sfb_s2t_desc(self, stage_info: StageInfo) -> tuple[Int64, Int64]:
         """Build SMEM descriptor for S2T copy of SFB."""
         stage_base = self.smem_buf.subview(
-            self.cfg.num_bytes_sfb_per_stage * stage_info.stage_idx
+            self.cfg.smem_sfb_stage_stride_bytes * stage_info.stage_idx
         )
-        desc_s2t = prims.Tcgen05SmemDesc.build(
+        desc_s2t = build_tcgen05_smem_desc(
+            self.cfg,
             stage_base,
             leading_byte_offset=16,
             stride_byte_offset=128,
             layout=0,
         )
-        return desc_s2t
+        return desc_s2t, Int64(stage_base.data_ptr().toint())
 
 
 # Module-level TMA gather4 helpers (shared with smem_ab_resources)
@@ -433,18 +385,23 @@ class SmemSfGatherResource(MemoryResource):
     desc_a_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     smem_sfa_stage_ptr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     desc_b_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    smem_sfb_stage_ptr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+
+    @property
+    def mixed_cga_kind(self):
+        return "sf" + self._operand
 
     def __post_init__(self):
         if self._alloc_sf is None:
             is_b = self._operand == "b"
-            nbytes = (
-                self.cfg.num_bytes_sfb_per_stage
+            stage_stride = (
+                self.cfg.smem_sfb_stage_stride_bytes
                 if is_b
-                else self.cfg.num_bytes_sfa_per_stage
+                else self.cfg.smem_sfa_stage_stride_bytes
             )
             self._alloc_sf = SmemAllocation(
                 f"{self.name}_sf_g4",
-                size_bytes=nbytes
+                size_bytes=stage_stride
                 * (
                     self.cfg.num_stages_smem_sfb
                     if is_b
@@ -460,6 +417,9 @@ class SmemSfGatherResource(MemoryResource):
         )
         self.desc_b_s2t_base = TaskLocalVariable(
             dtype=Int64, default=Int64(0), docs="S2T descriptor for gathered SFB."
+        )
+        self.smem_sfb_stage_ptr = TaskLocalVariable(
+            dtype=Int64, default=Int64(0), docs="SMEM stage pointer for gathered SFB."
         )
 
     def get_smem_requirements(self):
@@ -477,7 +437,9 @@ class SmemSfGatherResource(MemoryResource):
         tile_rows = self.cfg.tile_n if is_b else self.cfg.tile_m
         num_gather4 = tile_rows // 4
         num_load_warps = (
-            self.cfg.num_load_sfb_warps if is_b else self.cfg.num_load_sfa_warps
+            self.cfg.warp_layout.num_load_sfb_warps
+            if is_b
+            else self.cfg.warp_layout.num_load_sfa_warps
         )
         route_cache_groups = max(
             1, (num_gather4 + num_load_warps - 1) // num_load_warps
@@ -509,8 +471,10 @@ class SmemSfGatherResource(MemoryResource):
         return local_limit
 
     @cute.jit
-    def _load_routed_row_or_zero(self, route_idx, row_in_tile, tile_limit):
-        routed_row = Int32(0)
+    def _load_routed_row_or_oob(self, route_idx, row_in_tile, tile_limit):
+        # An out-of-bounds coordinate requests TMA zero-fill for padding.
+        # Reusing token 0 creates concentrated reads that can slow down FC1.
+        routed_row = Int32(-1)
         if row_in_tile < tile_limit:
             routed_row = self.route_map.load(idx=route_idx, vector_size=1)[0]
         return cute.arch.make_warp_uniform(routed_row)
@@ -527,22 +491,23 @@ class SmemSfGatherResource(MemoryResource):
                 coord_mn = tile_coord_n * Int32(self.cfg.tile_n)
             else:
                 coord_mn = tile_coord_n
-            num_load_warps = self.cfg.num_load_sfb_warps
-            load_warp_idx = self.cfg.load_sfb_warp_idx
+            num_load_warps = self.cfg.warp_layout.num_load_sfb_warps
+            load_warp_idx = self.cfg.warp_layout.load_sfb_warp_idx
         else:
             coord_mn = tile_coord_m * Int32(self.cfg.tile_m)
-            num_load_warps = self.cfg.num_load_sfa_warps
-            load_warp_idx = self.cfg.load_sfa_warp_idx
+            num_load_warps = self.cfg.warp_layout.num_load_sfa_warps
+            load_warp_idx = self.cfg.warp_layout.load_sfa_warp_idx
 
         num_gather4 = tile_rows // 4
         route_cache_groups = max(
             1, (num_gather4 + num_load_warps - 1) // num_load_warps
         )
         token_tile = coord_mn // Int32(tile_rows)
+        token_cga = token_tile // Int32(self.cfg.token_cluster_dim)
         tile_limit = Int32(tile_rows)
         if cutlass.const_expr(self.mn_limit is not None):
             tile_limit = self._local_tile_limit(
-                self.mn_limit.load(idx=token_tile, vector_size=1)[0],
+                self.mn_limit.load(idx=token_cga, vector_size=1)[0],
                 token_tile,
                 tile_rows,
             )
@@ -557,16 +522,16 @@ class SmemSfGatherResource(MemoryResource):
             if is_valid_gather:
                 base_row = coord_mn + gi * Int32(4)
                 row_base = gi * Int32(4)
-                self.routed_rows[wi * 4] = self._load_routed_row_or_zero(
+                self.routed_rows[wi * 4] = self._load_routed_row_or_oob(
                     base_row, row_base, tile_limit
                 )
-                self.routed_rows[wi * 4 + 1] = self._load_routed_row_or_zero(
+                self.routed_rows[wi * 4 + 1] = self._load_routed_row_or_oob(
                     base_row + Int32(1), row_base + Int32(1), tile_limit
                 )
-                self.routed_rows[wi * 4 + 2] = self._load_routed_row_or_zero(
+                self.routed_rows[wi * 4 + 2] = self._load_routed_row_or_oob(
                     base_row + Int32(2), row_base + Int32(2), tile_limit
                 )
-                self.routed_rows[wi * 4 + 3] = self._load_routed_row_or_zero(
+                self.routed_rows[wi * 4 + 3] = self._load_routed_row_or_oob(
                     base_row + Int32(3), row_base + Int32(3), tile_limit
                 )
 
@@ -574,16 +539,15 @@ class SmemSfGatherResource(MemoryResource):
     def _producer_work_impl(self, stage_info: StageInfo, coord_k, coord_mn) -> None:
         """TMA gather4 for SF: load routed SF rows."""
         is_b = cutlass.const_expr(self._operand == "b")
-        tile_rows = self.cfg.tile_n if is_b else self.cfg.tile_m
-        bytes_per_stage = (
-            self.cfg.num_bytes_sfb_per_stage
+        stage_stride = (
+            self.cfg.smem_sfb_stage_stride_bytes
             if is_b
-            else self.cfg.num_bytes_sfa_per_stage
+            else self.cfg.smem_sfa_stage_stride_bytes
         )
-
-        stage_base = self.smem_buf.subview(bytes_per_stage * stage_info.stage_idx)
+        stage_base = self.smem_buf.subview(stage_stride * stage_info.stage_idx)
 
         # SF elements per row = tile_k / sf_block_size.
+        tile_rows = self.cfg.tile_n if is_b else self.cfg.tile_m
         sf_block_size = (
             self.cfg.input_sf_block_size_b if is_b else self.cfg.input_sf_block_size_a
         )
@@ -591,10 +555,14 @@ class SmemSfGatherResource(MemoryResource):
         # Each gather4 loads 4 rows × sf_k SF elements (E4M3 = 1 byte each)
         num_gather4 = tile_rows // 4
         num_load_warps = (
-            self.cfg.num_load_sfb_warps if is_b else self.cfg.num_load_sfa_warps
+            self.cfg.warp_layout.num_load_sfb_warps
+            if is_b
+            else self.cfg.warp_layout.num_load_sfa_warps
         )
         load_warp_idx = (
-            self.cfg.load_sfb_warp_idx if is_b else self.cfg.load_sfa_warp_idx
+            self.cfg.warp_layout.load_sfb_warp_idx
+            if is_b
+            else self.cfg.warp_layout.load_sfa_warp_idx
         )
         warp_batches = (num_gather4 + num_load_warps - 1) // num_load_warps
 
@@ -635,13 +603,14 @@ class SmemSfGatherResource(MemoryResource):
     def _build_desc_impl(self, stage_info: StageInfo):
         """Build SMEM descriptor for S2T copy of gathered SF."""
         is_b = cutlass.const_expr(self._operand == "b")
-        bytes_per_stage = (
-            self.cfg.num_bytes_sfb_per_stage
+        stage_stride = (
+            self.cfg.smem_sfb_stage_stride_bytes
             if is_b
-            else self.cfg.num_bytes_sfa_per_stage
+            else self.cfg.smem_sfa_stage_stride_bytes
         )
-        stage_base = self.smem_buf.subview(bytes_per_stage * stage_info.stage_idx)
-        desc_s2t = prims.Tcgen05SmemDesc.build(
+        stage_base = self.smem_buf.subview(stage_stride * stage_info.stage_idx)
+        desc_s2t = build_tcgen05_smem_desc(
+            self.cfg,
             stage_base,
             leading_byte_offset=16,
             stride_byte_offset=128,
@@ -682,12 +651,12 @@ class SmemSfGatherAResource(SmemSfGatherResource):
     def build_sfa_s2t_desc(self, stage_info: StageInfo) -> tuple[Int64, Int64]:
         desc = self._build_desc_impl(stage_info)
         is_b = cutlass.const_expr(self._operand == "b")
-        nbytes = (
-            self.cfg.num_bytes_sfb_per_stage
+        stage_stride = (
+            self.cfg.smem_sfb_stage_stride_bytes
             if is_b
-            else self.cfg.num_bytes_sfa_per_stage
+            else self.cfg.smem_sfa_stage_stride_bytes
         )
-        stage_base = self.smem_buf.subview(nbytes * stage_info.stage_idx)
+        stage_base = self.smem_buf.subview(stage_stride * stage_info.stage_idx)
         return desc, Int64(stage_base.data_ptr().toint())
 
 
@@ -713,10 +682,19 @@ class SmemSfGatherBResource(SmemSfGatherResource):
     ) -> None:
         self._producer_work_impl(stage_info, coord_sfb_k, coord_sfb_mn)
 
-    @consumer_work(returns=SmemSfGatherResource.desc_b_s2t_base)
+    @consumer_work(
+        returns=(
+            SmemSfGatherResource.desc_b_s2t_base,
+            SmemSfGatherResource.smem_sfb_stage_ptr,
+        )
+    )
     @cute.jit
-    def build_sfb_s2t_desc(self, stage_info: StageInfo) -> Int64:
-        return self._build_desc_impl(stage_info)
+    def build_sfb_s2t_desc(self, stage_info: StageInfo) -> tuple[Int64, Int64]:
+        desc = self._build_desc_impl(stage_info)
+        stage_base = self.smem_buf.subview(
+            self.cfg.smem_sfb_stage_stride_bytes * stage_info.stage_idx
+        )
+        return desc, Int64(stage_base.data_ptr().toint())
 
 
 # ---------------------------------------------------------------------------
@@ -749,6 +727,13 @@ class SmemSfLdgstsResource(MemoryResource):
     desc_a_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     smem_sfa_stage_ptr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     desc_b_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    smem_sfb_stage_ptr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+
+    def create_pipeline(self, pipeline_config):
+        result = super().create_pipeline(pipeline_config)
+        if has_multiple_umma_atoms(self.cfg):
+            return override_umma_atom_pipeline(result)
+        return result
 
     @property
     def uses_async_load_pipeline(self) -> bool:
@@ -869,14 +854,14 @@ class SmemSfLdgstsResource(MemoryResource):
                 )
         if self._alloc_sf is None:
             is_b = self._operand == "b"
-            nbytes = (
-                self.cfg.num_bytes_sfb_per_stage
+            stage_stride = (
+                self.cfg.smem_sfb_stage_stride_bytes
                 if is_b
-                else self.cfg.num_bytes_sfa_per_stage
+                else self.cfg.smem_sfa_stage_stride_bytes
             )
             self._alloc_sf = SmemAllocation(
                 f"{self.name}_sf_ldg",
-                size_bytes=nbytes
+                size_bytes=stage_stride
                 * (
                     self.cfg.num_stages_smem_sfb
                     if is_b
@@ -892,6 +877,9 @@ class SmemSfLdgstsResource(MemoryResource):
         )
         self.desc_b_s2t_base = TaskLocalVariable(
             dtype=Int64, default=Int64(0), docs="S2T descriptor for LDGSTS SFB."
+        )
+        self.smem_sfb_stage_ptr = TaskLocalVariable(
+            dtype=Int64, default=Int64(0), docs="SMEM stage pointer for LDGSTS SFB."
         )
 
     def get_smem_requirements(self):
@@ -912,10 +900,12 @@ class SmemSfLdgstsResource(MemoryResource):
         )
         sf_k = self.cfg.tile_k // sf_block_size
         num_load_warps = (
-            self.cfg.num_load_sfb_warps if is_b else self.cfg.num_load_sfa_warps
+            self.cfg.warp_layout.num_load_sfb_warps
+            if is_b
+            else self.cfg.warp_layout.num_load_sfa_warps
         )
         num_threads = max(1, num_load_warps) * 32
-        elts_per_load = 4
+        elts_per_load = 16 if self.cfg.routed_native_sfa and not is_b else 4
         total_elts = tile_rows * sf_k
         loads_per_thread = (total_elts + num_threads * elts_per_load - 1) // (
             num_threads * elts_per_load
@@ -957,7 +947,7 @@ class SmemSfLdgstsResource(MemoryResource):
             self.cfg.input_sf_block_size_b if is_b else self.cfg.input_sf_block_size_a
         )
         sf_k = self.cfg.tile_k // sf_block_size
-        elts_per_load = 4
+        elts_per_load = 16 if self.cfg.routed_native_sfa and not is_b else 4
         total_elts = tile_rows * sf_k
 
         if cutlass.const_expr(is_b):
@@ -965,12 +955,12 @@ class SmemSfLdgstsResource(MemoryResource):
                 coord_mn = tile_coord_n * Int32(self.cfg.tile_n)
             else:
                 coord_mn = tile_coord_n
-            load_warp_idx = self.cfg.load_sfb_warp_idx
-            num_load_warps = self.cfg.num_load_sfb_warps
+            load_warp_idx = self.cfg.warp_layout.load_sfb_warp_idx
+            num_load_warps = self.cfg.warp_layout.num_load_sfb_warps
         else:
             coord_mn = tile_coord_m
-            load_warp_idx = self.cfg.load_sfa_warp_idx
-            num_load_warps = self.cfg.num_load_sfa_warps
+            load_warp_idx = self.cfg.warp_layout.load_sfa_warp_idx
+            num_load_warps = self.cfg.warp_layout.num_load_sfa_warps
 
         num_threads = max(1, num_load_warps) * 32
         loads_per_thread = (total_elts + num_threads * elts_per_load - 1) // (
@@ -982,8 +972,9 @@ class SmemSfLdgstsResource(MemoryResource):
             tile_limit_idx = nonnegative_div(coord_mn, tile_rows)
         else:
             tile_limit_idx = coord_mn
+        tile_limit_cga_idx = nonnegative_div(tile_limit_idx, self.cfg.token_cluster_dim)
         self.tile_limit = self._local_tile_limit(
-            self.mn_limit.load(idx=tile_limit_idx, vector_size=1)[0],
+            self.mn_limit.load(idx=tile_limit_cga_idx, vector_size=1)[0],
             tile_limit_idx,
             tile_rows,
         )
@@ -1020,10 +1011,10 @@ class SmemSfLdgstsResource(MemoryResource):
         the following tcgen05_cp path can consume it.
         """
         is_b = cutlass.const_expr(self._operand == "b")
-        bytes_per_stage = (
-            self.cfg.num_bytes_sfb_per_stage
+        stage_stride = (
+            self.cfg.smem_sfb_stage_stride_bytes
             if is_b
-            else self.cfg.num_bytes_sfa_per_stage
+            else self.cfg.smem_sfa_stage_stride_bytes
         )
         tile_rows = self.cfg.tile_n if is_b else self.cfg.tile_m
         sf_block_size = (
@@ -1036,21 +1027,25 @@ class SmemSfLdgstsResource(MemoryResource):
         use_r128c4 = cutlass.const_expr((not is_b) or self.cfg.tile_n >= 128)
 
         stage_idx = stage_info.stage_idx
-        stage_base = self.smem_buf.subview(bytes_per_stage * stage_idx)
+        stage_base = self.smem_buf.subview(stage_stride * stage_idx)
 
         tidx, _, _ = cute.arch.thread_idx()
         load_warp_idx = (
-            self.cfg.load_sfb_warp_idx if is_b else self.cfg.load_sfa_warp_idx
+            self.cfg.warp_layout.load_sfb_warp_idx
+            if is_b
+            else self.cfg.warp_layout.load_sfa_warp_idx
         )
         num_load_warps = (
-            self.cfg.num_load_sfb_warps if is_b else self.cfg.num_load_sfa_warps
+            self.cfg.warp_layout.num_load_sfb_warps
+            if is_b
+            else self.cfg.warp_layout.num_load_sfa_warps
         )
         local_tid = tidx - Int32(load_warp_idx * 32)
 
         k_sf_offset = coord_k * Int32(sf_k)
         num_col_blocks = sf_k // TMEM_SF_PACK_SIZE_BYTES
         total_elts = tile_rows * sf_k
-        elts_per_load = 4
+        elts_per_load = 16 if self.cfg.routed_native_sfa and not is_b else 4
         num_threads = max(1, num_load_warps) * 32
         loads_per_thread = (total_elts + num_threads * elts_per_load - 1) // (
             num_threads * elts_per_load
@@ -1076,7 +1071,9 @@ class SmemSfLdgstsResource(MemoryResource):
             gmem_offset = routed_row * self.sf_gmem_stride + k_sf_offset + col_in_tile
             gmem_src = self.sf_gmem_ptr.data_ptr() + gmem_offset
 
-            if cutlass.const_expr(use_r128c4):
+            if cutlass.const_expr(self.cfg.routed_native_sfa and not is_b):
+                smem_offset = thread_base
+            elif cutlass.const_expr(use_r128c4):
                 data_blk_row = nonnegative_div(row_in_tile, 128)
                 data_blk_col = nonnegative_div(col_in_tile, 4)
                 row_in_blk = nonnegative_mod(row_in_tile, 128)
@@ -1099,18 +1096,37 @@ class SmemSfLdgstsResource(MemoryResource):
 
             # BS=1 leaves most routed rows padded. Predicate invalid rows so
             # they do not issue zero-byte cp.async instructions.
-            prims.inline_ptx_hl(
-                "cp.async.ca.shared.global.L2::128B [{$r0}], [{$r1}], 4;",
-                read_only_args=[smem_dst.data_ptr(), gmem_src],
-                pred=is_valid,
-            )
+            if cutlass.const_expr(self.cfg.routed_native_sfa and not is_b):
+                # One contiguous 16-byte scale row per lane; 128dp UTCCP
+                # consumes this layout directly without the R128c4 shuffle.
+                prims.inline_ptx_hl(
+                    "cp.async.cg.shared.global [{$r0}], [{$r1}], 16;",
+                    read_only_args=[smem_dst.data_ptr(), gmem_src],
+                    pred=is_valid,
+                )
+            elif cutlass.const_expr(self.cfg.dense_retain_a and not is_b):
+                prims.inline_ptx_hl(
+                    "cp.async.ca.shared.global.L2::cache_hint.L2::128B [{$r0}], [{$r1}], 4, {$r2};",
+                    read_only_args=[
+                        smem_dst.data_ptr(),
+                        gmem_src,
+                        _retained_a_cache_policy(),
+                    ],
+                    pred=is_valid,
+                )
+            else:
+                prims.inline_ptx_hl(
+                    "cp.async.ca.shared.global.L2::128B [{$r0}], [{$r1}], 4;",
+                    read_only_args=[smem_dst.data_ptr(), gmem_src],
+                    pred=is_valid,
+                )
 
         # Non-cluster route-SF LDGSTS uses an AsyncLoad full barrier, so the
         # following producer_commit lowers to cp.async.mbarrier.arrive.noinc.
         # Clustered AsyncThread commits the cp.async group here, on the issue
         # side.  The named producer work "drain_loop"/"drain_tail" throttles/
         # drains before publishing the lagging stage.
-        if cutlass.const_expr(self.cfg.has_cluster):
+        if cutlass.const_expr(self.cfg.uses_two_cta_mma):
             if cutlass.const_expr(self.uses_async_load_pipeline):
                 pass
             else:
@@ -1121,7 +1137,7 @@ class SmemSfLdgstsResource(MemoryResource):
     def drain_loop(self, stage_info: StageInfo) -> None:
         """Drain producer cp.async work before producer_commit (loop phase)."""
         del stage_info
-        if cutlass.const_expr(self.cfg.has_cluster):
+        if cutlass.const_expr(self.cfg.uses_two_cta_mma):
             if cutlass.const_expr(self.uses_async_load_pipeline):
                 pass
             else:
@@ -1131,6 +1147,11 @@ class SmemSfLdgstsResource(MemoryResource):
                     cute.arch.cp_async_wait_group(1)
                 else:
                     cute.arch.cp_async_wait_group(2)
+                # The following AsyncThread producer commit is routed to the
+                # leading CTA and releases a 2-CTA UMMA consumer.  Publish the
+                # completed cp.async writes to that cluster-scoped async proxy
+                # before contributing this thread's full-barrier arrival.
+                prims.fence_proxy_async_release_sync_restrict()
         else:
             cute.arch.fence_view_async_shared()
 
@@ -1140,11 +1161,12 @@ class SmemSfLdgstsResource(MemoryResource):
         self, stage_info: StageInfo, *, prefetch_idx: cutlass.Constexpr[int]
     ) -> None:
         """Drain producer cp.async work before producer_commit (tail phase)."""
-        if cutlass.const_expr(self.cfg.has_cluster):
+        if cutlass.const_expr(self.cfg.uses_two_cta_mma):
             if cutlass.const_expr(self.uses_async_load_pipeline):
                 pass
             else:
                 self._tail_cp_async_wait_group(stage_info, prefetch_idx)
+                prims.fence_proxy_async_release_sync_restrict()
         else:
             cute.arch.fence_view_async_shared()
 
@@ -1152,22 +1174,24 @@ class SmemSfLdgstsResource(MemoryResource):
     def _build_desc_impl(self, stage_info: StageInfo):
         """Build SMEM descriptor for S2T copy of gathered SF (block-shuffled layout)."""
         is_b = cutlass.const_expr(self._operand == "b")
-        bytes_per_stage = (
-            self.cfg.num_bytes_sfb_per_stage
+        stage_stride = (
+            self.cfg.smem_sfb_stage_stride_bytes
             if is_b
-            else self.cfg.num_bytes_sfa_per_stage
+            else self.cfg.smem_sfa_stage_stride_bytes
         )
-        stage_base = self.smem_buf.subview(bytes_per_stage * stage_info.stage_idx)
+        stage_base = self.smem_buf.subview(stage_stride * stage_info.stage_idx)
         use_r128c4 = cutlass.const_expr((not is_b) or self.cfg.tile_n >= 128)
         if cutlass.const_expr(use_r128c4):
-            desc_s2t = prims.Tcgen05SmemDesc.build(
+            desc_s2t = build_tcgen05_smem_desc(
+                self.cfg,
                 stage_base,
                 leading_byte_offset=16,
                 stride_byte_offset=128,
                 layout=0,
             )
         else:
-            desc_s2t = prims.Tcgen05SmemDesc.build(
+            desc_s2t = build_tcgen05_smem_desc(
+                self.cfg,
                 stage_base,
                 leading_byte_offset=16,
                 stride_byte_offset=128,
@@ -1208,12 +1232,12 @@ class SmemSfLdgstsAResource(SmemSfLdgstsResource):
     def build_sfa_s2t_desc(self, stage_info: StageInfo) -> tuple[Int64, Int64]:
         desc = self._build_desc_impl(stage_info)
         is_b = cutlass.const_expr(self._operand == "b")
-        nbytes = (
-            self.cfg.num_bytes_sfb_per_stage
+        stage_stride = (
+            self.cfg.smem_sfb_stage_stride_bytes
             if is_b
-            else self.cfg.num_bytes_sfa_per_stage
+            else self.cfg.smem_sfa_stage_stride_bytes
         )
-        stage_base = self.smem_buf.subview(nbytes * stage_info.stage_idx)
+        stage_base = self.smem_buf.subview(stage_stride * stage_info.stage_idx)
         return desc, Int64(stage_base.data_ptr().toint())
 
 
@@ -1239,7 +1263,16 @@ class SmemSfLdgstsBResource(SmemSfLdgstsResource):
     ) -> None:
         self._producer_work_impl(stage_info, coord_sfb_k, coord_sfb_mn)
 
-    @consumer_work(returns=SmemSfLdgstsResource.desc_b_s2t_base)
+    @consumer_work(
+        returns=(
+            SmemSfLdgstsResource.desc_b_s2t_base,
+            SmemSfLdgstsResource.smem_sfb_stage_ptr,
+        )
+    )
     @cute.jit
-    def build_sfb_s2t_desc(self, stage_info: StageInfo) -> Int64:
-        return self._build_desc_impl(stage_info)
+    def build_sfb_s2t_desc(self, stage_info: StageInfo) -> tuple[Int64, Int64]:
+        desc = self._build_desc_impl(stage_info)
+        stage_base = self.smem_buf.subview(
+            self.cfg.smem_sfb_stage_stride_bytes * stage_info.stage_idx
+        )
+        return desc, Int64(stage_base.data_ptr().toint())

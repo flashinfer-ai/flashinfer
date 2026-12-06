@@ -49,6 +49,7 @@ from flashinfer.gdn_kernels.gdn_decode_nontranspose import (  # noqa: E402
     _nontranspose_kernel_name,
 )
 from flashinfer.gdn_kernels.gdn_decode_pretranspose import (  # noqa: E402
+    _decode_launch_config,
     _get_compiled_decode_kernel,
     _pretranspose_kernel_name,
 )
@@ -119,7 +120,18 @@ NONTRANSPOSE_BASELINE = {
     "HV": 32,
     "K": 128,
     "V": 128,
-    "dtype": torch.bfloat16,
+    # (h0_source, A_log, a, dt_bias, q, k, v, b, output)
+    "dtype_key": (
+        torch.float32,
+        torch.float32,
+        torch.bfloat16,
+        torch.float32,
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.bfloat16,
+    ),
     "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
 }
@@ -131,7 +143,16 @@ PRETRANSPOSE_BASELINE = {
     "HV": 32,
     "K": 128,
     "V": 128,
-    "dtype": torch.bfloat16,
+    # q/k/v are pinned to bf16 on this path, so they are absent by design.
+    # (h0_source, A_log, a, dt_bias, b, output)
+    "dtype_key": (
+        torch.float32,
+        torch.float32,
+        torch.bfloat16,
+        torch.float32,
+        torch.bfloat16,
+        torch.bfloat16,
+    ),
     "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
     "use_pool_indexing": False,
@@ -165,6 +186,7 @@ MTP_BASELINE = {
 }
 
 PREFILL_BASELINE = {
+    "kernel_variant": "sm100",
     "target_key": (0, "sm100a"),
     "io_dtype_str": "torch.bfloat16",
     "state_dtype_str": "torch.float32",
@@ -180,6 +202,7 @@ PREFILL_BASELINE = {
     "cu_checkpoints_dtype_str": "none",
     "initial_state_inner_strides": None,
     "output_state_inner_strides": None,
+    "state_stride_divisibility": 1,
     "num_sm": 148,
 }
 
@@ -261,6 +284,18 @@ BF16_STATE_BASELINES = {
 }
 
 
+def _with_dtype(baseline: dict, index: int, dtype) -> tuple:
+    """The baseline dtype key with one operand's dtype changed.
+
+    Varying the whole key would pass even if the name rendered only part of it,
+    and it is a single element -- the caller-supplied ``output`` -- that collided
+    on disk before these keys were completed (GDN-C3b, #4214).
+    """
+    key = list(baseline["dtype_key"])
+    key[index] = dtype
+    return tuple(key)
+
+
 # ---------------------------------------------------------------------------
 # 1. Signature coverage
 # ---------------------------------------------------------------------------
@@ -309,7 +344,21 @@ def test_kernel_name_signature_covers_getter_params(getter, name_fn):
         ("HV", 64),
         ("K", 64),
         ("V", 64),
-        ("dtype", torch.float16),
+        pytest.param(
+            "dtype_key",
+            _with_dtype(NONTRANSPOSE_BASELINE, 8, torch.float16),
+            id="dtype_key-output",
+        ),
+        pytest.param(
+            "dtype_key",
+            _with_dtype(NONTRANSPOSE_BASELINE, 3, torch.bfloat16),
+            id="dtype_key-dt_bias",
+        ),
+        pytest.param(
+            "dtype_key",
+            _with_dtype(NONTRANSPOSE_BASELINE, 2, torch.float16),
+            id="dtype_key-a",
+        ),
         ("scale", 0.0625),
         ("use_qk_l2norm", False),
     ],
@@ -332,13 +381,24 @@ def test_nontranspose_name_varies_with_every_argument(param, alternate):
         ("HV", 64),
         ("K", 64),
         ("V", 64),
-        ("dtype", torch.float16),
+        pytest.param(
+            "dtype_key",
+            _with_dtype(PRETRANSPOSE_BASELINE, 5, torch.float16),
+            id="dtype_key-output",
+        ),
+        pytest.param(
+            "dtype_key",
+            _with_dtype(PRETRANSPOSE_BASELINE, 3, torch.bfloat16),
+            id="dtype_key-dt_bias",
+        ),
         ("scale", 0.0625),
         ("use_qk_l2norm", False),
         ("use_pool_indexing", True),
         ("stride1", 16384),
         ("stride2", 128),
         ("stride3", 1),
+        ("num_stages", 5),
+        ("blocks_per_state", 4),
     ],
 )
 def test_pretranspose_name_varies_with_every_argument(param, alternate):
@@ -400,8 +460,10 @@ def test_mtp_name_varies_with_every_argument(param, alternate):
         ("cu_checkpoints_dtype_str", "torch.int32"),
         ("initial_state_inner_strides", (16384, 128, 1)),
         ("output_state_inner_strides", (16384, 128, 1)),
+        ("state_stride_divisibility", 128),
         ("num_sm", 132),
         ("target_key", (0, "sm90a")),
+        ("kernel_variant", "sm107"),
     ],
 )
 def test_prefill_name_varies_with_every_argument(param, alternate):
@@ -574,3 +636,38 @@ def test_nontranspose_disk_cache_round_trip(monkeypatch, tmp_path):
     )
     torch.testing.assert_close(out1, out2, atol=0, rtol=0)
     torch.testing.assert_close(state1, state2, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "cc,B,HV,V,expected",
+    [
+        ((10, 0), 1, 24, 128, (2, 16)),
+        ((9, 0), 2, 32, 128, (2, 16)),
+        ((10, 0), 1, 40, 320, (2, 8)),
+        ((12, 0), 1, 24, 128, (2, 16)),
+        ((10, 3), 1, 24, 128, (2, 16)),
+        ((8, 9), 8, 24, 128, (2, 8)),
+        ((9, 0), 128, 24, 128, (2, 8)),
+        ((12, 0), 128, 24, 128, (2, 8)),
+        ((10, 3), 128, 24, 128, (3, 4)),
+        ((10, 0), 8, 48, 128, (3, 4)),
+        ((10, 0), 128, 24, 128, (3, 4)),
+        ((10, 7), 1, 24, 128, (2, 8)),
+        ((10, 7), 32, 24, 128, (3, 4)),
+        ((10, 7), 128, 24, 128, (5, 4)),
+    ],
+)
+def test_pretranspose_launch_config_by_state_count(cc, B, HV, V, expected):
+    assert _decode_launch_config(*cc, B, HV, V) == expected
+
+
+def test_pretranspose_decode_rejects_uncovered_v():
+    from flashinfer.gdn_kernels.gdn_decode_pretranspose import run_pretranspose_decode
+
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("pretranspose decode requires SM90 or later")
+    t = torch.empty(1, device="cuda")
+    with pytest.raises(AssertionError, match="not covered"):
+        run_pretranspose_decode(
+            t, t, t, t, t, t, t, t, t, 1, 1, 8, 8, 128, 136, 1.0, True
+        )

@@ -1,9 +1,9 @@
 {
   "dependency_policy": {
     "nvidia-cutlass-dsl": {
-      "provider_build_specifier": ">=4.6.2a0",
-      "cuda_extra_specifier": ">=4.7.0a0",
-      "ci_image_specifier": "==4.7.0",
+      "provider_build_specifier": ">=4.8.0",
+      "cuda_extra_specifier": ">=4.8.0",
+      "ci_image_specifier": "==4.8.0",
       "cuda_major_extras": {
         "13": ["cu13"]
       }
@@ -30,6 +30,13 @@
       "image": "nvidia/cuda:13.4.1-devel-ubuntu24.04",
       "pytorch_index": "nightly/cu134",
       "cudnn_version": "9.26.0.51"
+    },
+    {
+      "label": "cu135",
+      "version": "13.5",
+      "image": "nvidia/cuda:13.5.0-devel-ubuntu24.04",
+      "pytorch_index": "nightly/cu135",
+      "cudnn_version": "9.28.1.4"
     }
   ],
   "jit_cache": [
@@ -81,6 +88,31 @@
       "label": "cu134",
       "version": "13.4",
       "pytorch_index": "nightly/cu134",
+      "x86_64_provider_architectures": [
+        "8.0",
+        "8.9",
+        "9.0a",
+        "10.0a",
+        "10.3a",
+        "10.7a",
+        "12.0f"
+      ],
+      "aarch64_provider_architectures": [
+        "8.0",
+        "8.9",
+        "9.0a",
+        "10.0a",
+        "10.3a",
+        "10.7a",
+        "11.0a",
+        "12.0f",
+        "12.1a"
+      ]
+    },
+    {
+      "label": "cu135",
+      "version": "13.5",
+      "pytorch_index": "nightly/cu135",
       "x86_64_provider_architectures": [
         "8.0",
         "8.9",

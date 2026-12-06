@@ -253,6 +253,75 @@ struct SigmoidBiasPreprocess {
   }
 };
 
+/// LogitBias: applies score + bias[expertIdx] for topK selection, with the bias in logit space.
+/// Paired with LogitBiasScaledSumPostprocess, whose final weights are the un-biased
+/// sigmoid(score): the selection key needs no transcendental, so sigmoid is evaluated only for
+/// the K selected experts on the warp-per-token path.
+struct LogitBiasPreprocess {
+  /// Opts into the block-per-token kernel (provides applyToSmem below).
+  static constexpr bool kSupportsBlockPerToken = true;
+
+  /// BaseType: the bias add is computed in float, matching `logits.float() + bias`.
+  template <typename InputT>
+  using BaseType = float;
+
+  template <typename OutputT>
+  struct Params {
+    // Store as void const* to support any bias dtype (float, bfloat16, etc.) without conversion.
+    void const* ptrRoutingBias = nullptr;
+    batchedGemm::trtllm::gen::Dtype dtypeBias = batchedGemm::trtllm::gen::Dtype::Bfloat16;
+
+    void set(routingCustom::Data const& data) {
+      ptrRoutingBias = data.mPtrRoutingBias;
+      dtypeBias = data.mDtypeBias;
+    }
+  };
+
+  template <typename DataType, int VecSize, typename ParamsT>
+  __forceinline__ __device__ static void apply(cg::thread_block_tile<WarpSize> const& /*warp*/,
+                                               DataType (&score)[VecSize],
+                                               int32_t const (&idx)[VecSize], int32_t numExperts,
+                                               ParamsT const& params) {
+    // Branch on the bias dtype once rather than per element (loadScalar), which keeps the
+    // per-element work to the bounds check, the load and the add.
+    if (params.dtypeBias == batchedGemm::trtllm::gen::Dtype::Fp32) {
+      applyTyped(score, idx, numExperts, static_cast<float const*>(params.ptrRoutingBias));
+    } else {
+      applyTyped(score, idx, numExperts, static_cast<__nv_bfloat16 const*>(params.ptrRoutingBias));
+    }
+  }
+
+  template <typename DataType, int VecSize, typename BiasT>
+  __forceinline__ __device__ static void applyTyped(DataType (&score)[VecSize],
+                                                    int32_t const (&idx)[VecSize],
+                                                    int32_t numExperts, BiasT const* ptrBias) {
+#pragma unroll
+    for (int i = 0; i < VecSize; i++) {
+      float const bias =
+          idx[i] < numExperts ? static_cast<float>(ptrBias[idx[i]]) : float{-INFINITY};
+      score[i] = static_cast<DataType>(static_cast<float>(score[i]) + bias);
+    }
+  }
+
+  /// Block-per-token interface: compute (sigmoid, score+bias) per expert.
+  /// `smemAux[e] = sigmoid(score[e])`   — read by LogitBiasScaledSumPostprocess (sigmoid_exp,
+  ///   which keeps very negative logits nonzero when they are selected through the bias)
+  /// `smemBiased[e] = score[e] + bias[e]` — used as the topK selection key
+  /// The two arrays must be distinct (cannot alias).
+  template <typename SmemT, typename InputT, typename ParamsT>
+  __forceinline__ __device__ static void applyToSmem(cg::thread_block const& block,
+                                                     InputT const* ptrScores, int32_t numExperts,
+                                                     SmemT* smemBiased, SmemT* smemAux,
+                                                     ParamsT const& params) {
+    for (int e = block.thread_rank(); e < numExperts; e += block.size()) {
+      float raw = static_cast<float>(ptrScores[e]);
+      float bias = loadScalar(params.ptrRoutingBias, e, params.dtypeBias);
+      smemAux[e] = static_cast<SmemT>(sigmoid_exp(raw));
+      smemBiased[e] = static_cast<SmemT>(raw + bias);
+    }
+  }
+};
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Postprocess policies: applied to the top-K scores AFTER topK selection.
 //
@@ -433,14 +502,21 @@ struct SigmoidPostprocess {
 /// same un-biased sigmoid from smemAux.
 /// Used by DeepSeek-style routing: final_weight = sigmoid(raw) * routeScale / (sum + epsilon).
 /// The DeepSeek and MiniMax2 runners use epsilon=1e-20 to prevent division by zero.
-struct ScaledSumNormalizePostprocess {
+/// RuntimeNormalize: whether Data::mNormTopkProb selects between that and
+/// final_weight = sigmoid(raw) * routeScale (no renormalization). Without it the weights are
+/// always renormalized, with no runtime check in the kernels.
+/// ExpSigmoid: recompute sigmoid(raw) with sigmoid_exp instead of sigmoid_accurate. LogitBias
+/// selects on raw + bias, so a large bias can select experts whose raw logits are below about
+/// -18, where sigmoid_accurate returns 0 and the renormalized weights would all be 0.
+template <bool RuntimeNormalize, bool ExpSigmoid>
+struct ScaledSigmoidPostprocessBase {
   /// Opts into the block-per-token kernel (provides applyWithAux below).
   static constexpr bool kSupportsBlockPerToken = true;
   static constexpr bool kSupportsLaneOwnedTopK = true;
   static constexpr bool kNeedsRawScores = true;
 
   /// Needs per-expert aux data (un-biased sigmoid) in the block-per-token
-  /// kernel — paired with SigmoidBiasPreprocess, which writes the un-biased
+  /// kernel — paired with SigmoidBiasPreprocess or LogitBiasPreprocess, which write the un-biased
   /// sigmoid to smemAux[e].  The kernel allocates a distinct smemAux array
   /// instead of aliasing it to smemBiased.
   static constexpr bool kNeedsAux = true;
@@ -449,12 +525,37 @@ struct ScaledSumNormalizePostprocess {
   struct Params {
     float routeScale = 1.0f;
     float sumEpsilon = 0.0f;
+    // Read only with RuntimeNormalize. false: final_weight = sigmoid(raw) * routeScale.
+    bool normalize = true;
 
     void set(routingCustom::Data const& data) {
       routeScale = data.mRouteScale;
       sumEpsilon = data.mSumEpsilon;
+      if constexpr (RuntimeNormalize) {
+        normalize = data.mNormTopkProb;
+      }
     }
   };
+
+  __forceinline__ __device__ static float sigmoid(float raw) {
+    if constexpr (ExpSigmoid) {
+      return sigmoid_exp(raw);
+    } else {
+      return sigmoid_accurate(raw);
+    }
+  }
+
+  /// Final weight of one selected expert from its un-biased sigmoid and the top-K sum.
+  template <typename ParamsT>
+  __forceinline__ __device__ static float finalWeight(float sigmoidScore, float sum,
+                                                      ParamsT const& params) {
+    if constexpr (RuntimeNormalize) {
+      if (!params.normalize) {
+        return sigmoidScore * params.routeScale;
+      }
+    }
+    return sigmoidScore * params.routeScale / (sum + params.sumEpsilon);
+  }
 
   /// Warp-per-token variant with access to the original raw scores. SigmoidBias
   /// selection uses sigmoid(raw) + bias as the topK key, but final weights must
@@ -468,13 +569,12 @@ struct ScaledSumNormalizePostprocess {
     float sigmoidScore = 0.f;
     if (laneIdx < topK) {
       int32_t const expertIdx = warpTopKExpertIdx[laneIdx];
-      sigmoidScore = sigmoid_accurate(static_cast<float>(ptrScores[expertIdx]));
+      sigmoidScore = sigmoid(static_cast<float>(ptrScores[expertIdx]));
     }
 
     float sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
     if (laneIdx < topK) {
-      warpTopKScore[laneIdx] =
-          static_cast<DataType>(sigmoidScore * params.routeScale / (sum + params.sumEpsilon));
+      warpTopKScore[laneIdx] = static_cast<DataType>(finalWeight(sigmoidScore, sum, params));
     }
   }
 
@@ -486,11 +586,10 @@ struct ScaledSumNormalizePostprocess {
       int32_t laneTopKExpertIdx, int32_t laneIdx, int32_t topK, InputType const* ptrScores,
       ParamsT const& params) {
     float const sigmoidScore =
-        laneIdx < topK ? sigmoid_accurate(static_cast<float>(ptrScores[laneTopKExpertIdx])) : 0.f;
+        laneIdx < topK ? sigmoid(static_cast<float>(ptrScores[laneTopKExpertIdx])) : 0.f;
     float const sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
     if (laneIdx < topK) {
-      laneTopKScore =
-          static_cast<DataType>(sigmoidScore * params.routeScale / (sum + params.sumEpsilon));
+      laneTopKScore = static_cast<DataType>(finalWeight(sigmoidScore, sum, params));
     }
   }
 
@@ -505,14 +604,13 @@ struct ScaledSumNormalizePostprocess {
         laneIdx < topK ? static_cast<float>(smemAux[laneTopKExpertIdx]) : 0.f;
     float const sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
     if (laneIdx < topK) {
-      laneTopKScore =
-          static_cast<DataType>(sigmoidScore * params.routeScale / (sum + params.sumEpsilon));
+      laneTopKScore = static_cast<DataType>(finalWeight(sigmoidScore, sum, params));
     }
   }
 
   /// Block-per-token variant: read un-biased sigmoid directly from smemAux
-  /// (written by SigmoidBiasPreprocess::applyToSmem) instead of reloading bias
-  /// and subtracting.  Saves one global memory read + one FMA per top-K lane.
+  /// (written by SigmoidBiasPreprocess or LogitBiasPreprocess::applyToSmem) instead of reloading
+  /// bias and subtracting.  Saves one global memory read + one FMA per top-K lane.
   template <typename DataType, int K, typename SmemT, typename ParamsT>
   __forceinline__ __device__ static void applyWithAux(cg::thread_block_tile<WarpSize> const& warp,
                                                       DataType (&warpTopKScore)[K],
@@ -523,11 +621,18 @@ struct ScaledSumNormalizePostprocess {
         laneIdx < topK ? static_cast<float>(smemAux[warpTopKExpertIdx[laneIdx]]) : 0.f;
     float sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
     if (laneIdx < topK) {
-      warpTopKScore[laneIdx] =
-          static_cast<DataType>(sigmoidScore * params.routeScale / (sum + params.sumEpsilon));
+      warpTopKScore[laneIdx] = static_cast<DataType>(finalWeight(sigmoidScore, sum, params));
     }
   }
 };
+
+/// SigmoidBias (DeepSeek-style, MiniMax2): always renormalized.
+struct ScaledSumNormalizePostprocess
+    : ScaledSigmoidPostprocessBase</*RuntimeNormalize=*/false, /*ExpSigmoid=*/false> {};
+
+/// LogitBias (LogitBiasSigmoidRenorm / LogitBiasSigmoid): renormalized iff Data::mNormTopkProb.
+struct LogitBiasScaledSumPostprocess
+    : ScaledSigmoidPostprocessBase</*RuntimeNormalize=*/true, /*ExpSigmoid=*/true> {};
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // ExpertSelectPolicy: encapsulates the entire expert selection logic.
@@ -552,7 +657,7 @@ struct ScaledSumNormalizePostprocess {
 /// the block-per-token kernel?  This is purely a postprocess-side property:
 /// true iff the postprocess policy reads per-expert auxiliary data that
 /// differs from the topK selection key (via its `kNeedsAux` member).  Today
-/// only `ScaledSumNormalize` sets `kNeedsAux = true`.  For every other
+/// only the ScaledSigmoidPostprocessBase policies set `kNeedsAux = true`.  For every other
 /// postprocess, `smemAux` aliases `smemBiased` and no extra smem is
 /// allocated. Postprocess policies that don't declare `kNeedsAux` are treated
 /// as not needing it (safe default).
@@ -673,6 +778,81 @@ struct TopKExpertSelect {
     }
   }
 
+  /// Same selection as apply(), computed with topk::reduceTopKPrefiltered (falling back to
+  /// topk::reduceTopK when its prefilter does not apply). `scratch` is a warp-private buffer of
+  /// topk::PrefilterTopKMaxCandidates packed keys.
+  template <typename DataType, typename InputType, int VecSize, int K, typename KP>
+  __forceinline__ __device__ static void applyPrefiltered(
+      cg::thread_block_tile<WarpSize> const& warp, DataType (&warpTopKScore)[K],
+      int32_t (&warpTopKExpertIdx)[K], int32_t const laneIdx, int32_t const numExperts,
+      int32_t topK, InputType const* ptrScores, KP const& params,
+      typename topk::TopKRedType<DataType>::TypeCmp* scratch) {
+    DataType minScore = DataType{-INFINITY};
+    DataType score[VecSize];
+    int32_t idx[VecSize];
+
+#pragma unroll
+    for (int i = 0; i < VecSize; i++) {
+      auto expertIdx = i * WarpSize + laneIdx;
+      score[i] = expertIdx < numExperts ? static_cast<DataType>(ptrScores[expertIdx]) : minScore;
+      idx[i] = expertIdx;
+    }
+
+    PreprocessPolicy_::apply(warp, score, idx, numExperts,
+                             params.mExpertSelectParams.mPreprocessParams);
+
+    if (!topk::reduceTopKPrefiltered(warp, warpTopKScore, warpTopKExpertIdx, score, idx, minScore,
+                                     topK, scratch)) {
+      topk::reduceTopK(warp, warpTopKScore, warpTopKExpertIdx, score, idx, minScore, topK);
+    }
+
+    if constexpr (PostprocessNeedsRawScores<PostprocessPolicy_>::value) {
+      PostprocessPolicy_::template applyWithScores<DataType, InputType, K>(
+          warp, warpTopKScore, warpTopKExpertIdx, laneIdx, topK, ptrScores,
+          params.mExpertSelectParams.mPostprocessParams);
+    } else {
+      PostprocessPolicy_::apply(warp, warpTopKScore, warpTopKExpertIdx, laneIdx, topK,
+                                params.mExpertSelectParams.mPostprocessParams);
+    }
+  }
+
+  /// Same selection as applyForLane(), computed with topk::reduceTopKPrefilteredForLane
+  /// (falling back to topk::reduceTopKForLane when its prefilter does not apply). `scratch` is a
+  /// warp-private buffer of topk::PrefilterTopKMaxCandidates packed keys.
+  template <typename DataType, typename InputType, int VecSize, int K, typename KP>
+  __forceinline__ __device__ static void applyForLanePrefiltered(
+      cg::thread_block_tile<WarpSize> const& warp, DataType& laneTopKScore,
+      int32_t& laneTopKExpertIdx, int32_t laneIdx, int32_t numExperts, int32_t topK,
+      InputType const* ptrScores, KP const& params,
+      typename topk::TopKRedType<DataType>::TypeCmp* scratch) {
+    DataType const minScore = DataType{-INFINITY};
+    DataType score[VecSize];
+    int32_t idx[VecSize];
+
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      int32_t const expertIdx = i * WarpSize + laneIdx;
+      score[i] = expertIdx < numExperts ? static_cast<DataType>(ptrScores[expertIdx]) : minScore;
+      idx[i] = expertIdx;
+    }
+
+    PreprocessPolicy_::apply(warp, score, idx, numExperts,
+                             params.mExpertSelectParams.mPreprocessParams);
+    if (!topk::reduceTopKPrefilteredForLane(warp, laneTopKScore, laneTopKExpertIdx, score, idx,
+                                            minScore, topK, scratch)) {
+      topk::reduceTopKForLane<K>(warp, laneTopKScore, laneTopKExpertIdx, score, idx, minScore,
+                                 laneIdx);
+    }
+    if constexpr (PostprocessNeedsRawScores<PostprocessPolicy_>::value) {
+      PostprocessPolicy_::template applyForLaneWithScores<DataType, InputType>(
+          warp, laneTopKScore, laneTopKExpertIdx, laneIdx, topK, ptrScores,
+          params.mExpertSelectParams.mPostprocessParams);
+    } else {
+      PostprocessPolicy_::applyForLane(warp, laneTopKScore, laneTopKExpertIdx, laneIdx, topK,
+                                       params.mExpertSelectParams.mPostprocessParams);
+    }
+  }
+
   /// Lane-owned TopK variant. It shares the generic preprocess and exact
   /// comparison/tie-breaking logic, but returns only the result consumed by
   /// laneIdx. Callers gate this method with PostprocessSupportsLaneOwnedTopK.
@@ -737,6 +917,8 @@ static constexpr int NumThreads = 1024;
 static constexpr int NumWarps = NumThreads / WarpSize;
 
 static constexpr int MaxNumTokensSingleCluster = NumBlocksPerCluster * NumThreads;
+// CTAs of the smaller cluster that permutes mid-sized batches of precomputed top-k ids.
+static constexpr int NumBlocksPerSmallCluster = 4;
 static constexpr int MaxNumTokensSingleClusterScores = NumBlocksPerCluster * NumWarps;
 
 static constexpr int BlockKernelMaxNumTokens = 4;
@@ -876,6 +1058,20 @@ struct PolicyTraits<SigmoidBiasPreprocess, ScaledSumNormalizePostprocess> {
                          Tier<512, 22>,  // Nemotron Super V3 (512 experts, topK=22, nGroup≤1)
                          Tier<896, 16>,  // 513..896 experts with topK <=16
                          Tier<1024, 32>  // Default fallback (expert count may grow beyond 896)
+                         >;
+};
+
+/// LogitBias + ScaledSumNormalize (LogitBiasSigmoid / LogitBiasSigmoidRenorm: TopK on
+/// logits + bias, un-biased sigmoid weights). Mirrors the SigmoidBias tiers.
+template <>
+struct PolicyTraits<LogitBiasPreprocess, LogitBiasScaledSumPostprocess> {
+  using Pairs = TierList<Tier<128, 8>,   // Small expert counts (≤128 experts)
+                         Tier<256, 8>,   // Medium expert counts (≤256 experts)
+                         Tier<384, 8>,   // ≤384 experts with topK ≤8
+                         Tier<512, 8>,   // ≤512 experts with topK ≤8
+                         Tier<512, 22>,  // ≤512 experts with topK ≤22
+                         Tier<896, 16>,  // 513..896 experts with topK ≤16
+                         Tier<1024, 32>  // Default fallback
                          >;
 };
 
@@ -1045,6 +1241,9 @@ inline void dispatchRoutingPolicy(Data const& data, Fn&& fn) {
   if (data.mPreprocessType == RoutingPreprocessType::SigmoidBias)
     fn(SigmoidBiasPreprocess{}, ScaledSumNormalizePostprocess{},
        "SigmoidBiasPreprocess+ScaledSumNormalizePostprocess");
+  else if (data.mPreprocessType == RoutingPreprocessType::LogitBias)
+    fn(LogitBiasPreprocess{}, LogitBiasScaledSumPostprocess{},
+       "LogitBiasPreprocess+LogitBiasScaledSumPostprocess");
   else if (data.mPreprocessType == RoutingPreprocessType::Sigmoid)
     fn(SigmoidPreprocess{}, SumNormalizePostprocess{}, "SigmoidPreprocess+SumNormalizePostprocess");
   else if (data.mPreprocessType == RoutingPreprocessType::Softmax &&

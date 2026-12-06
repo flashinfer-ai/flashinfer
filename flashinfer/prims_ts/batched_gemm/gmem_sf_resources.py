@@ -55,7 +55,6 @@ from cutlass.experimental.task_scheduling.resources import (
 
 from .batched_gemm_config import (
     BatchedGemmConfig,
-    BatchMode,
 )
 
 Constexpr = cutlass.Constexpr
@@ -111,7 +110,8 @@ class GmemSfAResource(MemoryResource):
                     token_tile = tile_coord_n
                 else:
                     token_tile = tile_coord_m
-                expert_idx = self.tile_idx_view.load(idx=token_tile, vector_size=1)[0]
+                token_cga = token_tile // Int32(self.cfg.token_cluster_dim)
+                expert_idx = self.tile_idx_view.load(idx=token_cga, vector_size=1)[0]
         self.tile_expert_idx = expert_idx
 
         if cutlass.const_expr(self.cfg.is_swap_ab):
@@ -120,7 +120,7 @@ class GmemSfAResource(MemoryResource):
                 problem_m_tiles = Int32(1)
             coord_sfa_mn = expert_idx * problem_m_tiles + tile_coord_m
         else:
-            coord_sfa_mn = tile_coord_m
+            coord_sfa_mn = tile_coord_m * Int32(self.cfg.dense_m_repeats)
         return coord_sfa_mn
 
     # Head vs loop differ only in the K coordinate: the head call uses its
@@ -193,20 +193,17 @@ class GmemSfBResource(MemoryResource):
         """Compute the SFB M/N coordinate and cache the per-tile expert index."""
         tile_coord_m, tile_coord_n, _ = stage_info.work_tile.tile_idx
         self.tile_expert_idx = Int32(0)
-        if cutlass.const_expr(not self.cfg.is_swap_ab):
+        if cutlass.const_expr(
+            not self.cfg.is_swap_ab and not self.cfg.dense_single_expert
+        ):
+            token_cga = tile_coord_m // Int32(self.cfg.token_cluster_dim)
             if cutlass.const_expr(self.tile_idx_view is not None):
                 self.tile_expert_idx = self.tile_idx_view.load(
-                    idx=tile_coord_m, vector_size=1
+                    idx=token_cga, vector_size=1
                 )[0]
             elif cutlass.const_expr(self.tile_idx_ptr is not None):
-                if cutlass.const_expr(self.cfg.batch_mode == int(BatchMode.BATCH_N)):
-                    self.tile_expert_idx = (
-                        self.tile_idx_arr.subview(tile_coord_m)
-                    ).load()
-                else:
-                    self.tile_expert_idx = (
-                        self.tile_idx_arr.subview(tile_coord_n)
-                    ).load()
+                self.tile_expert_idx = self.tile_idx_arr.subview(token_cga).load()
+
         if cutlass.const_expr(self.cfg.has_routed_sfs and self.cfg.is_swap_ab):
             coord_sfb_mn = tile_coord_n * Int32(self.cfg.tile_n)
         elif cutlass.const_expr(not self.cfg.is_swap_ab):

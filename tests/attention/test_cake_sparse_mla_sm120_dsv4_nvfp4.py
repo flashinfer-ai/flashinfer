@@ -19,10 +19,7 @@ NVFP4 operands at the SM120 NVFP4 tolerances (output atol=rtol=5e-2, LSE
 atol=rtol=2e-2).
 """
 
-import importlib
-import itertools
 import math
-import os
 
 import pytest
 import torch
@@ -50,8 +47,6 @@ from tests.attention.sparse_mla_test_utils import (
 
 _D = _D_NOPE + _D_ROPE
 _BYTES = 384
-# Dotted name of the generating kernel module (planner parity test); unset -> skipped.
-_KERNEL_MODULE_ENV = "CAKE_SPARSE_MLA_SM120_DSV4_KERNEL_MODULE"
 _OUT_TOL = dict(atol=5e-2, rtol=5e-2)
 _LSE_TOL = dict(atol=2e-2, rtol=2e-2)
 
@@ -291,61 +286,6 @@ def test_cake_plan_head_tiles_rules() -> None:
     assert plan(num_tokens=2, num_heads=64, topk=512, num_sms=48) == 1
     assert plan(num_tokens=8, num_heads=32, topk=512, num_sms=48) == 2
     assert plan(num_tokens=1, num_heads=128, topk=512, num_sms=48) == 1
-
-
-def test_cake_planner_parity_with_kernel_module() -> None:
-    """The Python planners mirror the generating kernel module exactly.
-
-    Set ``CAKE_SPARSE_MLA_SM120_DSV4_KERNEL_MODULE`` to the module's dotted name to run it.
-    """
-
-    name = os.environ.get(_KERNEL_MODULE_ENV)
-    if not name:
-        pytest.skip(f"{_KERNEL_MODULE_ENV} not set")
-    try:
-        mod = importlib.import_module(name)
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        pytest.skip(f"kernel module {name} unavailable: {exc}")
-    info = cake_sparse_mla_sm120_dsv4_nvfp4_format_info()
-    assert info["heads_per_block"] == mod.HPB
-    assert info["max_chunks_per_block"] == mod.MAX_CPB
-    assert tuple(mod.SUPPORTED_HEAD_COUNTS) == info["heads"]
-    max_cpb = info["max_chunks_per_block"]
-    grid = itertools.product(
-        (1, 2, 4, 8, 16, 32, 64, 128),
-        info["heads"],
-        (64, 128, 256, 512, 1024),
-        (0, 128, 512),
-        (48, 170, 188),
-    )
-    for num_tokens, num_heads, topk, extra_topk, num_sms in grid:
-        chunks = cake_sparse_mla_sm120_dsv4_nvfp4_num_chunks(topk, extra_topk)
-        assert chunks == mod.max_chunks(topk, extra_topk)
-        kwargs = dict(
-            num_tokens=num_tokens,
-            num_heads=num_heads,
-            topk=topk,
-            extra_topk=extra_topk,
-            num_sms=num_sms,
-        )
-        tiles = cake_sparse_mla_sm120_dsv4_nvfp4_plan_head_tiles(**kwargs)
-        assert tiles == mod.plan_head_tiles(**kwargs), kwargs
-        plan = cake_sparse_mla_sm120_dsv4_nvfp4_plan_splits(
-            **kwargs, max_splits=16, head_tiles=tiles
-        )
-        assert plan == mod.plan_splits(**kwargs, max_splits=16, head_tiles=tiles), (
-            kwargs
-        )
-        splits, cpb = plan
-        assert cpb <= max_cpb and splits >= -(-chunks // max_cpb)
-        if chunks > max_cpb:
-            # > 1024 candidates: both sides refuse a max_splits below ceil(chunks / 16).
-            with pytest.raises(ValueError):
-                mod.plan_splits(**kwargs, max_splits=1, head_tiles=tiles)
-            with pytest.raises(ValueError):
-                cake_sparse_mla_sm120_dsv4_nvfp4_plan_splits(
-                    **kwargs, max_splits=1, head_tiles=tiles
-                )
 
 
 @pytest.mark.parametrize("topk", [128, 512])
@@ -1076,3 +1016,75 @@ def test_cake_wrapper_run(num_tokens: int) -> None:
         )
     with pytest.raises(ValueError, match="nvfp4"):
         flashinfer.mla.SparseMLASm120Wrapper(backend="cake")
+
+
+def test_cake_front_graph_replay_after_eager_arena_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require_sm120()
+    from flashinfer.mla import _sparse_decode
+    from flashinfer.mla._sparse_mla_sm120 import _cake_dsv4_nvfp4 as cake
+
+    num_tokens, num_heads, topk = 5, 16, 512
+    torch.manual_seed(20261010)
+    q = _query(num_tokens, num_heads)
+    cache = nvfp4_quantize_pack_sparse_mla_cache(_latent(8, 64))
+    indices = torch.randint(
+        0, 8 * 64, (num_tokens, topk), dtype=torch.int32, device=q.device
+    )
+    small_q, small_indices = q[:1], indices[:1]
+    small_out, large_out = torch.empty_like(small_q), torch.empty_like(q)
+    backend_args = {
+        "kv_cache_format": "nvfp4",
+        "max_num_tokens": num_tokens,
+        "max_num_heads": num_heads,
+    }
+    monkeypatch.setattr(_sparse_decode, "_sm120_runners", {})
+    arena = cake._arena
+    addresses: dict[str, int] = {}
+
+    def record_arena(wrapper, name, numel, dtype, device, **kwargs):
+        buffer = arena(wrapper, name, numel, dtype, device, **kwargs)
+        addresses[name] = buffer.data_ptr()
+        return buffer
+
+    monkeypatch.setattr(cake, "_arena", record_arena)
+
+    def run(query: torch.Tensor, slots: torch.Tensor, out: torch.Tensor) -> None:
+        flashinfer.mla.sparse_mla_decode(
+            query,
+            cache,
+            slots,
+            sm_scale=_D**-0.5,
+            out=out,
+            backend="cake",
+            backend_args=backend_args,
+        )
+
+    stream = torch.cuda.Stream(device=q.device)
+    stream.wait_stream(torch.cuda.current_stream(q.device))
+    with torch.cuda.stream(stream):
+        run(small_q, small_indices, small_out)
+        expected = small_out.clone()
+    eager_addresses = addresses.copy()
+    assert set(eager_addresses) == {"lse", "mid_out", "mid_lse"}
+
+    addresses.clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(small_q, small_indices, small_out)
+    captured_addresses = addresses.copy()
+    assert captured_addresses.keys() == eager_addresses.keys()
+    # Record only addresses so the test cannot keep a released arena alive.
+    for name, address in captured_addresses.items():
+        assert address != eager_addresses[name], name
+
+    addresses.clear()
+    with torch.cuda.stream(stream):
+        run(q, indices, large_out)
+        assert addresses["lse"] != eager_addresses["lse"]
+        assert addresses["lse"] != captured_addresses["lse"]
+        small_out.zero_()
+        graph.replay()
+    stream.synchronize()
+    torch.testing.assert_close(small_out, expected, atol=0, rtol=0)

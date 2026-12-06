@@ -18,8 +18,8 @@ _NIXL_EP_SUPPORTED_HIDDEN_SIZES = frozenset(
 )
 _NIXL_EP_MAX_TOKENS_PER_RANK = 1024
 
-# NCCL-EP group-create fails on Blackwell (B200) with older NCCL
-# (2.27.x/2.29.x, at nccl_ep.cc:1438); >=2.30.7 carries the B200 EP support.
+# NCCL-EP group creation needs the validated NCCL runtime floor.
+# Older NCCL 2.27.x/2.29.x runtimes fail at nccl_ep.cc:1438.
 # This floor is enforced HERE rather than as a base-dependency pin because
 # torch's cu13 wheels pin nvidia-nccl-cu13 exactly (e.g. ==2.29.7) — a
 # metadata floor makes pip evict torch (see requirements.txt). The build hook
@@ -232,31 +232,41 @@ def validate_arch_for_backend(backend: str) -> None:
             )
 
 
-# nccl_ep instantiates its low-latency kernels only for these hidden sizes
+# Legacy nccl_ep instantiates its low-latency kernels only for these hidden sizes
 # (contrib/nccl_ep/device/macros.cuh, SWITCH_HIDDEN). Anything else reaches
 # EP_HOST_ASSERT(false and "Unsupported hidden") in device/low_latency.cu, which
 # aborts the process from C++ with no Python traceback -- under a test harness
 # that surfaces only as the worker dying on a signal.
 _NCCL_EP_LL_HIDDEN_SIZES = (2048, 2560, 4096, 5120, 6144, 7168, 8192)
+_NCCL_EP_03_LL_HIDDEN_SIZES = tuple(sorted((*_NCCL_EP_LL_HIDDEN_SIZES, 3072, 3584)))
 
 
-def validate_ll_hidden_size(params: FleetParams, backend: str) -> None:
-    """Reject hidden sizes the LL kernels were never instantiated for.
+def validate_ll_hidden_size(
+    params: FleetParams, backend: str, *, nccl_ep_version=None
+) -> None:
+    """Reject LL hidden sizes outside the adapter's admitted set.
 
     LL only; HT is not hidden-size specialized. Raises rather than letting the
     device-side host assert abort the process.
     """
     if backend != "nccl_ep" or params.algorithm is not EpAlgorithm.LOW_LATENCY:
         return
+    from packaging.version import Version
+
+    sizes: tuple[int, ...] = _NCCL_EP_LL_HIDDEN_SIZES
+    if nccl_ep_version is not None and Version(str(nccl_ep_version)) >= Version(
+        "0.3.0"
+    ):
+        sizes = _NCCL_EP_03_LL_HIDDEN_SIZES
     hidden = params.token_hidden_size
-    if hidden in _NCCL_EP_LL_HIDDEN_SIZES:
+    if hidden in sizes:
         return
-    supported = ", ".join(str(h) for h in _NCCL_EP_LL_HIDDEN_SIZES)
+    supported = ", ".join(str(h) for h in sizes)
     raise MoEEpConfigError(
         f"nccl_ep low-latency does not support token_hidden_size={hidden}. "
-        f"Its kernels are instantiated only for: {supported} "
-        "(contrib/nccl_ep/device/macros.cuh SWITCH_HIDDEN); any other value "
-        "aborts the process in device/low_latency.cu. Round the layer's hidden "
+        f"FlashInfer admits the LL sizes: {supported}. "
+        "Other JIT specializations are not qualified by this adapter. "
+        "Round the layer's hidden "
         "size up to one of the supported values, or use "
         "EpAlgorithm.HIGH_THROUGHPUT, which is not hidden-size specialized."
     )
@@ -296,9 +306,10 @@ def validate_mega_arch() -> None:
 def validate_mega_arch_sm90() -> None:
     """Arch gate for the SM90 (Hopper) mega kernels.
 
-    The Hopper FP8 CuTeDSL mega kernel is compiled for sm_90 exactly (WGMMA
-    warp specialization; the fork is 1-CTA-only and does not target Blackwell
-    — Blackwell hosts use the sm_100 tree's kernels instead).
+    The Hopper pull-style CuTeDSL mega kernels (FP8 and BF16) are compiled
+    for sm_90 exactly (WGMMA warp specialization; the fork is 1-CTA-only and
+    does not target Blackwell — Blackwell hosts use the sm_100 tree's kernels
+    instead).
     """
     import torch
 
@@ -307,7 +318,7 @@ def validate_mega_arch_sm90() -> None:
     cc = _device_capability()
     if cc != (9, 0):
         raise MoEEpArchError(
-            f"sm90_fp8_fp8_bf16_pull_cutedsl mega kernel requires sm_90 (Hopper); host has "
+            "the sm90_*_pull_cutedsl mega kernels require sm_90 (Hopper); host has "
             f"sm_{cc[0]}{cc[1]}"
         )
 
@@ -352,7 +363,11 @@ def validate_mega_arch_sm120() -> None:
 
 
 def validate_fleet_weights(
-    weights: MoEWeightPack, params: FleetParams, world_size: int
+    weights: MoEWeightPack,
+    params: FleetParams,
+    world_size: int,
+    *,
+    allow_shared_expert: bool = False,
 ) -> None:
     """Check canonical weight layout matches EP sizing for this rank."""
     if world_size <= 0:
@@ -369,6 +384,8 @@ def validate_fleet_weights(
             f"layer weights must be MoEWeightPack, got {type(pack).__name__}"
         )
     hidden = params.token_hidden_size
+    if getattr(pack, "shared_expert", None) is not None and not allow_shared_expert:
+        raise MoEEpConfigError("This backend does not support shared-expert weights")
     for name in ("w13", "w2"):
         t = getattr(pack, name)
         if t.ndim < 2:
@@ -401,6 +418,7 @@ def validate_mega_fleet_params(
     intermediate_size: int,
     top_k: int,
     alignment: int = 128,
+    hidden_alignment: int | None = None,
 ) -> None:
     # ``alignment`` is backend-specific: deep_gemm's wire format stores scale
     # factors 4-per-int32 word (hidden/128 columns, static-asserted host and
@@ -408,6 +426,11 @@ def validate_mega_fleet_params(
     # TMA zero-fill and predicated epilogue tails; their true bound is the
     # 16B TMA row alignment and SF-word packing, i.e. 64 (verified 2026-07-21
     # against gpt-oss-120b geometry, hidden=inter=2880).
+    # ``hidden_alignment`` overrides ``alignment`` for token_hidden_size only,
+    # for backends whose hidden bound (e.g. the fc2 N tile) is stricter than
+    # their intermediate bound.
+    if hidden_alignment is None:
+        hidden_alignment = alignment
     if world_size <= 0:
         raise MoEEpConfigError(f"world_size must be positive, got {world_size}")
     if params.num_experts % world_size != 0:
@@ -415,10 +438,10 @@ def validate_mega_fleet_params(
             f"num_experts ({params.num_experts}) must be divisible by "
             f"world_size ({world_size})"
         )
-    if params.token_hidden_size % alignment != 0:
+    if params.token_hidden_size % hidden_alignment != 0:
         raise MoEEpConfigError(
             f"token_hidden_size ({params.token_hidden_size}) must be a "
-            f"multiple of {alignment}"
+            f"multiple of {hidden_alignment}"
         )
     if intermediate_size % alignment != 0:
         raise MoEEpConfigError(

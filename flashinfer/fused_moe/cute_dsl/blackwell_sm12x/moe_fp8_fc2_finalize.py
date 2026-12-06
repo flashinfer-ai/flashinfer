@@ -63,6 +63,7 @@ class CuteDslSm120GroupedFp8Fc2FinalizeOp:
             epi,
             enable_pdl,
         )
+        self.use_cp_async = self.tile == (64, 128, 128) and k in (384, 512)
         self.ab_stage = resolve_stage(self.tile, epi)
         self.tactic = (self.tile[0], self.tile[1], epi)
         self.cfg = make_cfg(self.tile, self.ab_stage, epi=epi, enable_pdl=enable_pdl)
@@ -95,15 +96,25 @@ class CuteDslSm120GroupedFp8Fc2FinalizeOp:
         ) and cls.is_constructible(t, epi)
 
     def build(self, grid_x: int):
-        return CuteDslSm120MoeFp8Fc2Finalize(self.cfg, grid_x)
+        return CuteDslSm120MoeFp8Fc2Finalize(self.cfg, grid_x, self.use_cp_async)
 
 
-TACTICS = tuple(
-    (bm, bn, epi)
-    for bm, bn in CuteDslSm120GroupedFp8Fc2FinalizeOp.TILES
-    for epi in EPIS
-    if CuteDslSm120GroupedFp8Fc2FinalizeOp.is_constructible((bm, bn, BK), epi)
-)
+# Built on first use: the entries instantiate kernels, which ask CuTe DSL for the
+# target arch through cuInit and would break fork() after import (#4889).
+@functools.cache
+def _tactics():
+    return tuple(
+        (bm, bn, epi)
+        for bm, bn in CuteDslSm120GroupedFp8Fc2FinalizeOp.TILES
+        for epi in EPIS
+        if CuteDslSm120GroupedFp8Fc2FinalizeOp.is_constructible((bm, bn, BK), epi)
+    )
+
+
+def __getattr__(name):
+    if name == "TACTICS":
+        return _tactics()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def split_tactic(tactic):
@@ -121,7 +132,7 @@ def compiled_kernel(
     grid_x: int,
     sm_version: str,
 ):
-    key = (op.tactic, op.enable_pdl, grid_x, sm_version)
+    key = (op.tactic, op.enable_pdl, op.use_cp_async, grid_x, sm_version)
     hit = _COMPILED.get(key)
     if hit is None:
         hit = cute.compile(op.build(grid_x), *sample_args)

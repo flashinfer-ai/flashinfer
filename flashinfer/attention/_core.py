@@ -16,7 +16,7 @@ limitations under the License.
 
 import functools
 import math
-from typing import Literal, Optional, Tuple, Union, overload
+from typing import Any, Literal, Optional, Tuple, Union, overload
 
 import torch
 
@@ -37,13 +37,14 @@ from ..utils import (
     _unpack_paged_kv_cache,
     determine_attention_backend,
 )
+from ..decode import BatchDecodeWithPagedKVCacheWrapper
 from ..prefill import BatchPrefillWithPagedKVCacheWrapper
 from ..jit.attention.variants import attention_sink_decl
 from ..jit.attention.modules import (
     batch_prefill_bidirectional_ranges_jit_args,
     get_batch_prefill_bidirectional_ranges_spec,
 )
-from ..jit.utils import filename_safe_dtype_map
+from ..jit.utils import filename_safe_dtype_map, filename_safe_dtype_map_kv
 
 
 @functools.cache
@@ -125,7 +126,7 @@ class BatchAttention:
         head_dim_vo: int,
         page_size: int,
         causal: bool = False,
-        sm_scale: float = None,
+        sm_scale: Optional[float] = None,
         logits_soft_cap: Optional[float] = None,
         q_data_type: torch.dtype = torch.bfloat16,
         kv_data_type: torch.dtype = torch.bfloat16,
@@ -162,7 +163,7 @@ class BatchAttention:
             Page size of the paged KV-cache.
         causal : bool
             Whether to apply a causal mask.  Defaults to ``False``.
-        sm_scale : float
+        sm_scale : Optional[float]
             Softmax scale.  If ``None``, defaults to ``1/sqrt(head_dim_qk)``.
         logits_soft_cap : Optional[float]
             Logits soft-cap value.  ``None`` or ``0`` disables capping.
@@ -383,6 +384,19 @@ class BatchAttention:
         return out, lse
 
 
+def _fold_qk_scale(args: tuple, q_scale: Any, k_scale: Any) -> Tuple[tuple, Any, Any]:
+    # The sink kernel reads sm_scale from run(q, paged_kv_cache, sinks, sm_scale). The parents
+    # fold q_scale and k_scale only into their own sm_scale, which the kernel never sees once
+    # the caller passes one, so the positional sm_scale has to carry them.
+    if len(args) < 2:
+        return args, q_scale, k_scale
+    sm_scale = args[1]
+    for scale in (q_scale, k_scale):
+        if scale is not None:
+            sm_scale *= scale
+    return (args[0], sm_scale, *args[2:]), None, None
+
+
 class BatchAttentionWithAttentionSinkWrapper(BatchPrefillWithPagedKVCacheWrapper):
     r"""
     Wrapper for prefill and decode attention with paged KV-cache that adds support for
@@ -412,43 +426,57 @@ class BatchAttentionWithAttentionSinkWrapper(BatchPrefillWithPagedKVCacheWrapper
         head_dim_vo: int = 128,
         window_left: int = -1,
     ) -> None:
-        # trtllm is separate code path
-        assert backend in ["fa2", "fa3", "auto"]
-        if backend == "auto":
-            # dispatch backend before init jit module
-            backend = determine_attention_backend(
-                float_workspace_buffer.device,
-                PosEncodingMode[pos_encoding_mode].value,
-                use_fp16_qk_reduction,  # use_fp16_qk_reduction
-                custom_mask_buf is not None,  # use_custom_mask
-                q_data_type,
-                kv_data_type,
-                head_dim_qk=head_dim_qk,
-                head_dim_vo=head_dim_vo,
-            )
+        r"""Create an attention-sink wrapper with a sink-specific JIT variant.
 
-        jit_args = [
-            f"batch_prefill_attention_sink_{filename_safe_dtype_map[q_data_type]}_swa_{window_left >= 0}_{backend}",  # uri
-            q_data_type,  # dtype_q
-            kv_data_type,  # dtype_kv
-            q_data_type,  # dtype_o
-            torch.int32,  # idtype
-            head_dim_qk,  # hidden_dim_qk
-            head_dim_vo,  # hidden_dim_vo
-            ["sink"],  # additional_tensor_names
-            ["float"],  # additional_tensor_dtypes
-            ["sm_scale"],  # additional_scalar_names
-            ["double"],  # additional_scalar_dtypes
-            "AttentionSink",
-            attention_sink_decl[backend],
-        ]
-        jit_kwargs = {
-            "use_sliding_window": window_left >= 0,
-            "use_fp16_qk_reduction": use_fp16_qk_reduction,
-            "pos_encoding_mode": PosEncodingMode[pos_encoding_mode].value,
-            "paged_kv_stride_mode": ("independent" if backend == "fa2" else "runtime"),
-            "module_surface": "full",
-        }
+        Parameters
+        ----------
+        float_workspace_buffer : torch.Tensor
+            Workspace buffer for split-K intermediate results.
+        kv_layout : str
+            KV-cache layout, either ``"NHD"`` or ``"HND"``.
+        use_cuda_graph : bool
+            Whether the wrapper will be used with CUDA Graph capture.
+        qo_indptr_buf : torch.Tensor, optional
+            CUDA Graph buffer for the query/output indptr array.
+        paged_kv_indptr_buf : torch.Tensor, optional
+            CUDA Graph buffer for the paged-KV indptr array.
+        paged_kv_indices_buf : torch.Tensor, optional
+            CUDA Graph buffer for the paged-KV indices array.
+        paged_kv_last_page_len_buf : torch.Tensor, optional
+            CUDA Graph buffer for last-page lengths.
+        custom_mask_buf : torch.Tensor, optional
+            CUDA Graph buffer for a packed custom mask.
+        mask_indptr_buf : torch.Tensor, optional
+            CUDA Graph buffer for the custom-mask indptr array.
+        backend : str
+            Attention backend. ``"auto"`` selects a supported backend.
+        pos_encoding_mode : str
+            Positional-encoding mode for the sink attention variant.
+        use_fp16_qk_reduction : bool
+            Whether to use FP16 QK accumulation.
+        q_data_type : torch.dtype
+            Query data type used to specialize the sink attention variant.
+        kv_data_type : torch.dtype
+            KV-cache data type used to specialize the sink attention variant.
+        head_dim_qk : int
+            Query/key head dimension.
+        head_dim_vo : int
+            Value/output head dimension.
+        window_left : int
+            Left sliding-window size. ``-1`` disables sliding-window masking.
+        """
+        backend, jit_args, jit_kwargs = self._sink_jit_args(
+            float_workspace_buffer.device,
+            backend,
+            q_data_type,
+            kv_data_type,
+            head_dim_qk,
+            head_dim_vo,
+            window_left,
+            pos_encoding_mode,
+            use_fp16_qk_reduction,
+            custom_mask_buf is not None,
+        )
 
         super().__init__(
             float_workspace_buffer=float_workspace_buffer,
@@ -464,6 +492,148 @@ class BatchAttentionWithAttentionSinkWrapper(BatchPrefillWithPagedKVCacheWrapper
             jit_args=jit_args,
             jit_kwargs=jit_kwargs,
         )
+
+    @staticmethod
+    def _sink_jit_args(
+        device: torch.device,
+        backend: str,
+        q_data_type: torch.dtype,
+        kv_data_type: torch.dtype,
+        head_dim_qk: int,
+        head_dim_vo: int,
+        window_left: int,
+        pos_encoding_mode: str = "NONE",
+        use_fp16_qk_reduction: bool = False,
+        use_custom_mask: bool = False,
+    ) -> Tuple[str, list, dict]:
+        # trtllm is separate code path
+        assert backend in ["fa2", "fa3", "auto"]
+        if backend == "auto":
+            # dispatch backend before init jit module
+            backend = determine_attention_backend(
+                device,
+                PosEncodingMode[pos_encoding_mode].value,
+                use_fp16_qk_reduction,  # use_fp16_qk_reduction
+                use_custom_mask,
+                q_data_type,
+                kv_data_type,
+                head_dim_qk=head_dim_qk,
+                head_dim_vo=head_dim_vo,
+            )
+
+        tensor_names, tensor_dtypes = ["sink"], ["float"]
+        if kv_data_type == torch.uint8 and backend == "fa2":
+            # NVFP4 KV reads its block scales through these tensors.
+            tensor_names += ["maybe_k_cache_sf", "maybe_v_cache_sf"]
+            tensor_dtypes += ["uint8_t", "uint8_t"]
+        jit_args = [
+            f"batch_prefill_attention_sink_{filename_safe_dtype_map[q_data_type]}_{filename_safe_dtype_map_kv(kv_data_type)}_{head_dim_qk}_{head_dim_vo}_posenc_{PosEncodingMode[pos_encoding_mode].value}_f16qk_{use_fp16_qk_reduction}_swa_{window_left >= 0}_{backend}",  # uri
+            q_data_type,  # dtype_q
+            kv_data_type,  # dtype_kv
+            q_data_type,  # dtype_o
+            torch.int32,  # idtype
+            head_dim_qk,  # hidden_dim_qk
+            head_dim_vo,  # hidden_dim_vo
+            tensor_names,  # additional_tensor_names
+            tensor_dtypes,  # additional_tensor_dtypes
+            ["sm_scale"],  # additional_scalar_names
+            ["double"],  # additional_scalar_dtypes
+            "AttentionSink",
+            attention_sink_decl[backend],
+        ]
+        jit_kwargs = {
+            "use_sliding_window": window_left >= 0,
+            "use_fp16_qk_reduction": use_fp16_qk_reduction,
+            "pos_encoding_mode": PosEncodingMode[pos_encoding_mode].value,
+            "paged_kv_stride_mode": ("independent" if backend == "fa2" else "runtime"),
+            "module_surface": "full",
+        }
+        return backend, jit_args, jit_kwargs
+
+    def run(
+        self,
+        q: torch.Tensor,
+        paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        *args: Any,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
+        k_scale: Optional[Union[float, torch.Tensor]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        args, q_scale, k_scale = _fold_qk_scale(args, q_scale, k_scale)
+        return super().run(
+            q, paged_kv_cache, *args, q_scale=q_scale, k_scale=k_scale, **kwargs
+        )
+
+    run_return_lse = functools.partialmethod(run, return_lse=True)
+
+
+class BatchDecodeWithAttentionSinkWrapper(BatchDecodeWithPagedKVCacheWrapper):
+    r"""Decode counterpart of :class:`BatchAttentionWithAttentionSinkWrapper`.
+
+    It runs the same attention-sink kernel through the tensor-core decode path, so it is
+    planned and captured in CUDA graphs like :class:`BatchDecodeWithPagedKVCacheWrapper`,
+    which receives the remaining keyword arguments. Call
+    ``run(q, paged_kv_cache, sinks, sm_scale, ...)``.
+    """
+
+    # No @flashinfer_api here: parent class BatchDecodeWithPagedKVCacheWrapper
+    # already decorates __init__, so decorating again produces double log entries.
+    def __init__(
+        self,
+        float_workspace_buffer: torch.Tensor,
+        kv_layout: str = "NHD",
+        backend: str = "auto",
+        q_data_type: torch.dtype = torch.bfloat16,
+        kv_data_type: torch.dtype = torch.bfloat16,
+        head_dim_qk: int = 128,
+        head_dim_vo: int = 128,
+        window_left: int = -1,
+        **kwargs: Any,
+    ) -> None:
+        backend, jit_args, jit_kwargs = (
+            BatchAttentionWithAttentionSinkWrapper._sink_jit_args(
+                float_workspace_buffer.device,
+                backend,
+                q_data_type,
+                kv_data_type,
+                head_dim_qk,
+                head_dim_vo,
+                window_left,
+            )
+        )
+        super().__init__(
+            float_workspace_buffer,
+            kv_layout,
+            use_tensor_cores=True,
+            backend=backend,
+            jit_args=jit_args,
+            jit_kwargs=jit_kwargs,
+            **kwargs,
+        )
+
+    def plan(self, *args: Any, **kwargs: Any) -> None:
+        super().plan(*args, **kwargs)
+        if self._pos_encoding_mode != "NONE":
+            raise NotImplementedError(
+                "Attention-sink decode applies no position encoding; "
+                "pos_encoding_mode must be 'NONE'."
+            )
+
+    def run(
+        self,
+        q: torch.Tensor,
+        paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        *args: Any,
+        q_scale: Optional[float] = None,
+        k_scale: Optional[float] = None,
+        **kwargs: Any,
+    ) -> Any:
+        args, q_scale, k_scale = _fold_qk_scale(args, q_scale, k_scale)
+        return super().run(
+            q, paged_kv_cache, *args, q_scale=q_scale, k_scale=k_scale, **kwargs
+        )
+
+    run_return_lse = functools.partialmethod(run, return_lse=True)
 
 
 # The parent's ``run`` carries ``@flashinfer_api(trace=gqa_paged_prefill_trace)``.
@@ -530,7 +700,25 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
     output dtypes, both head dimensions and the positional-encoding mode.
     :meth:`plan` and :meth:`workspace_size` reject any value that differs from
     what was compiled, and reject the inherited options that would otherwise be
-    accepted and silently ignored.
+    accepted and silently ignored. ``v_sf_swizzled`` reads the V scale factors
+    of a packed NVFP4 cache in the trtllm-gen per-page swizzle.
+
+    ``batch_invariant=True`` (keyword-only) runs the same mask under the
+    batch-invariant attention class with ranges
+    (``flashinfer.batch_invariant``): a token's output bits depend on its own
+    position, head, windows, range and keys alone, never on the batch, and a
+    token without a range gets the bits the causal batch-invariant wrappers
+    give it. The mode takes bf16 queries, keys, values and output at head
+    dimensions 64 / 128 / 256 on SM100 / SM103 / SM107; everything else this
+    wrapper accepts (a quantized or packed NVFP4 KV cache, calibration scales
+    other than 1, CUDA-graph buffers) raises
+    :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`, and
+    nothing falls back. ``return_lse=True`` returns the class's log-sum-exp
+    member (fp32, base 2; the output bits are the same with and without it). :meth:`run` reads the range tensor back to the host
+    once per call to build the work units for it; the units of the eight most
+    recent range tensor and window pairs are kept until the next :meth:`plan`
+    or a new workspace buffer, so the layers of one forward pass plan once. The readback makes :meth:`run` an eager call under
+    the mode: capturing it in a CUDA graph raises the same error.
 
     Example
     -------
@@ -559,7 +747,28 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
         o_data_type: Optional[torch.dtype] = None,
         head_dim_qk: int = 128,
         head_dim_vo: int = 128,
+        v_sf_swizzled: bool = False,
+        *,
+        batch_invariant: bool = False,
     ) -> None:
+        if batch_invariant:
+            self._init_batch_invariant(
+                float_workspace_buffer,
+                kv_layout,
+                use_cuda_graph,
+                pos_encoding_mode,
+                q_data_type,
+                kv_data_type,
+                o_data_type,
+                head_dim_qk,
+                head_dim_vo,
+                v_sf_swizzled,
+                qo_indptr_buf=qo_indptr_buf,
+                paged_kv_indptr_buf=paged_kv_indptr_buf,
+                paged_kv_indices_buf=paged_kv_indices_buf,
+                paged_kv_last_page_len_buf=paged_kv_last_page_len_buf,
+            )
+            return
         if pos_encoding_mode != "NONE":
             # POS_ENCODING_MODE is a compile-time constant of the customize
             # config, and a rotary mode makes the kernel read rope parameters
@@ -584,6 +793,7 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
             torch.int32,
             head_dim_qk,
             head_dim_vo,
+            v_sf_swizzled,
         )
 
         super().__init__(
@@ -598,6 +808,86 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
             jit_args=batch_prefill_bidirectional_ranges_jit_args(self._spec),
             jit_kwargs=self._spec["jit_kwargs"],
             variant_owns_mask=True,
+        )
+
+    _BATCH_INVARIANT_KIND = "ranges"
+
+    def _init_batch_invariant(
+        self,
+        float_workspace_buffer: torch.Tensor,
+        kv_layout: str,
+        use_cuda_graph: bool,
+        pos_encoding_mode: str,
+        q_data_type: torch.dtype,
+        kv_data_type: torch.dtype,
+        o_data_type: Optional[torch.dtype],
+        head_dim_qk: int,
+        head_dim_vo: int,
+        v_sf_swizzled: bool,
+        **metadata_bufs: Optional[torch.Tensor],
+    ) -> None:
+        """The constructor under ``batch_invariant=True``: no fa2 module is built; the parent constructs the
+        batch-invariant delegate of kind ``"ranges"``, and what the ranged class does not cover raises its typed error."""
+        from ..batch_invariant.support import unsupported
+        from .batch_invariant.spec import HEAD_DIMS
+        from .batch_invariant.wrappers import CLASS
+
+        q_data_type = canonicalize_torch_dtype(q_data_type)
+        kv_data_type = canonicalize_torch_dtype(kv_data_type)
+        o_data_type = (
+            q_data_type
+            if o_data_type is None
+            else canonicalize_torch_dtype(o_data_type)
+        )
+        if pos_encoding_mode != "NONE":
+            raise unsupported(
+                CLASS,
+                f"pos_encoding_mode {pos_encoding_mode!r}",
+                'pos_encoding_mode "NONE" (apply RoPE to q / k beforehand)',
+            )
+        for name, dtype in (
+            ("q_data_type", q_data_type),
+            ("kv_data_type", kv_data_type),
+            ("o_data_type", o_data_type),
+        ):
+            if dtype != torch.bfloat16:
+                raise unsupported(
+                    CLASS,
+                    f"{name} {dtype}",
+                    "bf16 queries, keys, values and output (no quantized or packed NVFP4 KV cache)",
+                )
+        if v_sf_swizzled:
+            raise unsupported(
+                CLASS, "v_sf_swizzled", "a bf16 KV cache (no scale factors)"
+            )
+        if head_dim_qk not in HEAD_DIMS or head_dim_vo != head_dim_qk:
+            raise unsupported(
+                CLASS,
+                f"head_dim_qk {head_dim_qk} with head_dim_vo {head_dim_vo}",
+                f"equal query and value head dims in {list(HEAD_DIMS)}",
+            )
+        for name, buf in metadata_bufs.items():
+            if buf is not None:
+                raise unsupported(
+                    CLASS,
+                    name,
+                    "no CUDA-graph metadata buffers (the mode's run() is an eager call: it reads the range tensor back)",
+                )
+        # what plan() and workspace_size() check their arguments against (``_check_specialization``)
+        self._spec = {
+            "dtype_q": q_data_type,
+            "dtype_kv": kv_data_type,
+            "dtype_o": o_data_type,
+            "head_dim_qk": head_dim_qk,
+            "head_dim_vo": head_dim_vo,
+            "packed_fp4_kv": False,
+            "jit_kwargs": {"pos_encoding_mode": PosEncodingMode.NONE.value},
+        }
+        super().__init__(
+            float_workspace_buffer=float_workspace_buffer,
+            kv_layout=kv_layout,
+            use_cuda_graph=use_cuda_graph,
+            batch_invariant=True,
         )
 
     @staticmethod
@@ -1062,6 +1352,25 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
                 f"q has dtype {q.dtype}, but this wrapper was built for "
                 f"{self._spec['dtype_q']}."
             )
+        if self._batch_invariant is not None:
+            # The batch-invariant class checks the tensors against its own
+            # plan and raises its typed error; nothing below is reached.
+            k_cache, v_cache = _unpack_paged_kv_cache(paged_kv_cache, self._kv_layout)
+            bi_out = self._batch_invariant.run_ranges(
+                q,
+                k_cache,
+                v_cache,
+                bidirectional_ranges,
+                causal_window_left=causal_window_left,
+                range_window_left=range_window_left,
+                out=out,
+                return_lse=return_lse,
+                lse=lse,
+                scales=(q_scale, k_scale, v_scale),
+                kv_cache_sf=kv_cache_sf,
+                enable_pdl=enable_pdl,
+            )
+            return bi_out
         self._check_runtime_shapes(q, paged_kv_cache)
 
         # The kernel indexes the rows flat; the 2-D shape is the public

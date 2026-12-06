@@ -24,7 +24,7 @@ fragile backend-specific kernel-launch code lives in exactly one place.
 from __future__ import annotations
 
 import functools
-import importlib.util
+import os
 import warnings
 import weakref
 from collections import OrderedDict
@@ -52,11 +52,15 @@ from ..autotuner import (
     DynamicTensorSpec,
     TunableRunner,
     TuningConfig,
+    cake_group_tuning,
 )
+from ..jit.core import logger
 from ..quantization.nvfp4_quantization_utils import (
     _UNSET,
+    NVFP4_4OVER6_CODE_FROM_ENV,
     NVFP44Over6Config,
     nvfp4_4over6_cache_key,
+    nvfp4_4over6_code,
     resolve_nvfp4_4over6,
 )
 from ..tllm_enums import DEFAULT_SWIGLU_LIMIT
@@ -66,6 +70,7 @@ from .api import (
     _CUDNN_GROUPED_GEMM_FP4_ARCHS,
     _CUDNN_GROUPED_GEMM_FP8_ARCHS,
     _CUDNN_GROUPED_GEMM_MXFP8_ARCHS,
+    _CUTILE_SUPPORTED_ACTIVATIONS,
     _CUTLASS_BF16_ARCHS,
     _CUTLASS_FP8_ARCHS,
     _CUTLASS_FP8_BLOCK_ARCHS,
@@ -88,6 +93,7 @@ from .api import (
     GeGLU,
     GeGLUTanh,
     Identity,
+    PowLU,
     ReLU,
     ReLU2,
     SiLU,
@@ -96,6 +102,8 @@ from .api import (
     SwiGLUStep,
     # Unified config and pack types
     ActivationType,
+    CakeWarpDecodeConfig,
+    CuteDslConfig,
     MoEActivationPack,
     MoEConfig,
     MoEWeightPack,
@@ -119,10 +127,22 @@ _CUTLASS_SEMANTIC_ACTIVATIONS: tuple[type[ActivationConfig], ...] = (
     GeGLUTanh,
     ReLU2,
     SiTU,
+    PowLU,
     Identity,
     GELU,
     ReLU,
     SiLU,
+)
+
+# The CuTile backends borrowed the CUTLASS list while both supported the same
+# activations; PowLU (CUTLASS-adaptor-only) is where they diverge. Derive the
+# class tuple from the enum allowlist that cutile/activation.py and prepare.py
+# actually enforce, so a future CUTLASS-only activation cannot leak into the
+# CuTile runners' claimed support.
+_CUTILE_SEMANTIC_ACTIVATIONS: tuple[type[ActivationConfig], ...] = tuple(
+    activation
+    for activation in _CUTLASS_SEMANTIC_ACTIVATIONS
+    if activation.type in _CUTILE_SUPPORTED_ACTIVATIONS
 )
 
 _CUTILE_INT32_INDEX_LIMIT = 1 << 31
@@ -568,6 +588,19 @@ def _cutlass_activation_params(
         params["swiglu_limit"] = torch.full(
             (num_experts,), activation.limit, dtype=torch.float32, device=device
         )
+    elif isinstance(activation, PowLU):
+        # PowLUAdaptor reads ``m`` from the generic swiglu_alpha slot and the
+        # clamp from swiglu_limit (see cutlass_fused_moe_kernels.cuh). Its
+        # compile-time default matches PowLU()'s, so a default ``m`` needs no
+        # tensor; an absent limit leaves the branches unclamped.
+        if activation.m != PowLU().m:
+            params["swiglu_alpha"] = torch.full(
+                (num_experts,), activation.m, dtype=torch.float32, device=device
+            )
+        if activation.limit is not None:
+            params["swiglu_limit"] = torch.full(
+                (num_experts,), activation.limit, dtype=torch.float32, device=device
+            )
     return params
 
 
@@ -588,6 +621,7 @@ class MoERunner(TunableRunner):
     """
 
     backend_key: ClassVar[str] = ""
+    weight_view_aliases: ClassVar[tuple[str, ...]] = ()
     supported_routing_modes: tuple[RoutingInputMode, ...] = ()
     supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = ()
     supported_output_formats: ClassVar[tuple[QuantFormat, ...]] = (QuantFormat.BF16,)
@@ -651,7 +685,15 @@ class MoERunner(TunableRunner):
         self._support_checked = True
 
     def accepts(self, act: MoEActivationPack, weights: MoEWeightPack) -> bool:
-        """Return per-call eligibility; override for input-dependent constraints."""
+        """Select candidates with prepared weights and supported input geometry."""
+        if self.backend_key not in weights.native_views and not any(
+            key in weights.native_views for key in self.weight_view_aliases
+        ):
+            return False
+        return self._accepts_shape(act)
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        """Check cheap input-dependent limits before packing and kernel preparation."""
         return True
 
     def _check_support(self) -> None:
@@ -815,10 +857,7 @@ class MoERunner(TunableRunner):
             resolve_nvfp4_4over6(self.config.quant.nvfp4_4over6)
         )
 
-    # Anything the profiled tensor shapes cannot reveal has to be listed here.
-    # One stable tuple feeds both __hash__ (in-memory) and the persisted key,
-    # which excludes runner_hash. Shapes already in the profile are omitted.
-
+    # Persisted key (no runner_hash), so rank-invariant; __hash__ adds the EP offset.
     def _cache_key_extras(self) -> tuple:
         """Return stable tactic inputs absent from profiled tensor shapes."""
         routing = self.config.routing
@@ -837,7 +876,6 @@ class MoERunner(TunableRunner):
             int(routing.top_k),
             int(routing.num_experts),
             int(local_num_experts),
-            int(experts.local_expert_offset),
             int(experts.intermediate_size),
             # S changes tactic enumeration but not profiled tensor shapes.
             int(experts.num_fused_shared_experts),
@@ -857,7 +895,10 @@ class MoERunner(TunableRunner):
         )
 
     def __hash__(self) -> int:
-        return hash(self._cache_key_extras())
+        # In-memory only: EP ranks must share persisted entries (#6082).
+        return hash(
+            (self._cache_key_extras(), int(self.config.experts.local_expert_offset))
+        )
 
     def _input_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
         """Optional tactic-pool identity, stable for packed and profiling inputs."""
@@ -872,6 +913,10 @@ class MoERunner(TunableRunner):
 # ---------------------------------------------------------------------------
 # Cake exact-SM100/SM103 NVFP4 warp-decode runner
 # ---------------------------------------------------------------------------
+
+
+# Module-load failures of the default Cake warp-decode entry, by SM architecture.
+_DEFAULT_CAKE_LOAD_ERRORS: dict[int, Exception] = {}
 
 
 class CakeWarpDecodeRunner(MoERunner):
@@ -937,7 +982,6 @@ class CakeWarpDecodeRunner(MoERunner):
         SiTU(gate_scale=4.0, linear_scale=25.0): ("gemm1_alpha", "gemm1_beta"),
     }
     _MAX_STREAM_WORKSPACES: ClassVar[int] = 64
-    _MAX_TOPK_VALIDATION_RECEIPTS: ClassVar[int] = 64
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -952,6 +996,8 @@ class CakeWarpDecodeRunner(MoERunner):
         major, minor = get_compute_capability(self.device)
         self._device_arch = major * 10 + minor
         self._module: Any = None
+        # The default entry's first-use load failure; the entry then stays out.
+        self._load_error: Exception | None = None
         self._workspace_cache: OrderedDict[
             tuple[int, tuple[int, int, int, int, int]],
             tuple[Any, torch.Tensor],
@@ -967,9 +1013,6 @@ class CakeWarpDecodeRunner(MoERunner):
             tuple[int, int, tuple[int, int, int, int, int]],
             tuple[torch.Tensor, int],
         ] = {}
-        self._topk_validation_receipts: OrderedDict[
-            int, tuple[torch.Tensor, int, int | None, int]
-        ] = OrderedDict()
         # There is exactly one adaptive schedule. Exact runtime shapes are
         # profiled as-is, so the autotuner never synthesizes invalid expert ids.
         self.tuning_config = TuningConfig(use_cuda_graph=True)
@@ -977,8 +1020,26 @@ class CakeWarpDecodeRunner(MoERunner):
     def _uses_clamped_swiglu(self) -> bool:
         return self.config.activation == SwiGLU(limit=10.0)
 
+    def _is_default_candidate(self) -> bool:
+        """Whether this runner serves the default backend list's Cake entry."""
+        return any(
+            isinstance(candidate, CakeWarpDecodeConfig) and candidate.default_candidate
+            for candidate in self.config.backend
+        )
+
     def _check_support(self) -> None:
         super()._check_support()
+        default_candidate = self._is_default_candidate()
+        if default_candidate:
+            from ..api_logging import cake_auto_candidates_enabled
+
+            # Read when MoELayer builds its runners: layers built while the
+            # switch is set have no automatic Cake candidate.
+            if not cake_auto_candidates_enabled():
+                raise NotImplementedError(
+                    "Automatic Cake candidates are disabled by "
+                    "FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1."
+                )
         if self._device_arch not in (100, 103):
             raise NotImplementedError(
                 "CakeWarpDecodeRunner requires exact SM100 or SM103, "
@@ -988,7 +1049,14 @@ class CakeWarpDecodeRunner(MoERunner):
             raise NotImplementedError("Clamped E256 warp decode requires exact SM100.")
         if not self.config.finalize.do_finalize:
             raise NotImplementedError("CakeWarpDecodeRunner requires do_finalize=True.")
-        if self.config.execution.enable_pdl is not True:
+        enable_pdl = self.config.execution.enable_pdl
+        if enable_pdl is None and default_candidate:
+            # The default entry keeps ExecutionConfig's automatic PDL meaning.
+            # An explicit Cake config still requires enable_pdl=True.
+            from ..utils import device_support_pdl
+
+            enable_pdl = device_support_pdl(self.device)
+        if enable_pdl is not True:
             raise NotImplementedError(
                 "CakeWarpDecodeRunner requires ExecutionConfig(enable_pdl=True)."
             )
@@ -1036,6 +1104,19 @@ class CakeWarpDecodeRunner(MoERunner):
             )
 
     def _build(self) -> None:
+        if self._is_default_candidate():
+            # Load on first use instead (see _require_built). A default-list
+            # layer whose weight pack has no "cake" view then never compiles or
+            # loads the Cake module.
+            return
+        self._module = self._load_module()
+
+    def _require_built(self) -> None:
+        super()._require_built()
+        if self._module is None:
+            self._module = self._load_module()
+
+    def _load_module(self) -> Any:
         from ..jit.cake_fused_moe_warp_decode import (
             get_cake_fused_moe_warp_decode_module,
         )
@@ -1050,11 +1131,132 @@ class CakeWarpDecodeRunner(MoERunner):
                 "CakeWarpDecodeRunner build requires exact SM100 or SM103, "
                 f"got SM{self._device_arch}."
             )
-        self._module = get_cake_fused_moe_warp_decode_module(target, device=self.device)
+        return get_cake_fused_moe_warp_decode_module(target, device=self.device)
 
     def get_valid_tactics(self, inputs: List[torch.Tensor], profile: Any) -> List[Any]:
         self._require_built()
         return [-1]
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        if not self._is_default_candidate():
+            # An explicit Cake config keeps reporting unsupported inputs from
+            # pack_inputs.
+            return super()._accepts_shape(act)
+        # Repeat the cheap pack_inputs checks, so MoELayer skips the default
+        # entry for inputs it cannot serve instead of failing the whole call.
+        hidden_states = act.hidden_states_q
+        hidden_states_scale = act.hidden_states_scale
+        if (
+            hidden_states.ndim != 2
+            or hidden_states.dtype != torch.uint8
+            or not hidden_states.is_contiguous()
+            or not 1 <= hidden_states.shape[0] <= 32
+        ):
+            return False
+        num_tokens = int(hidden_states.shape[0])
+        hidden_size = int(hidden_states.shape[1]) * 2
+        routing = self.config.routing
+        intermediate_size = self.config.experts.intermediate_size
+        configuration = (
+            self.config.activation,
+            hidden_size,
+            intermediate_size,
+            routing.num_experts,
+            routing.top_k,
+        )
+        if configuration not in self._SUPPORTED_CONFIGURATIONS:
+            return False
+        if (
+            hidden_states_scale is None
+            or hidden_states_scale.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or tuple(hidden_states_scale.shape) != (num_tokens, hidden_size // 16)
+            or not hidden_states_scale.is_contiguous()
+            or act.topk_ids is None
+            or act.topk_weights is None
+            or act.topk_weights.dtype != torch.bfloat16
+            or not act.topk_ids.is_contiguous()
+            or not act.topk_weights.is_contiguous()
+        ):
+            return False
+        # Group tuning requires every rank to tune the same runners, and this
+        # entry's eligibility depends on the rank-local token count.
+        if cake_group_tuning():
+            return False
+        geometry = (
+            num_tokens,
+            hidden_size,
+            intermediate_size,
+            routing.num_experts,
+            routing.top_k,
+        )
+        # Stream workspaces are never evicted. Leave the default entry out
+        # before that limit is reached instead of failing the call. One winner
+        # selection can add two stream workspaces: the caller stream and the
+        # timing warmup stream. A stream that already holds a workspace for
+        # this geometry adds at most the warmup stream's, so it stays eligible
+        # while one more workspace fits.
+        cached = len(self._workspace_cache)
+        if cached > self._MAX_STREAM_WORKSPACES - 2 and (
+            cached >= self._MAX_STREAM_WORKSPACES
+            or (self._stream_token(self._current_stream()), geometry)
+            not in self._workspace_cache
+        ):
+            return False
+        if self._is_current_stream_capturing() and not self._capture_ready(geometry):
+            return False
+        # The default entry loads its module on first use. A failed load leaves
+        # the entry out, so another eligible runner serves the call.
+        return self._module is not None or self._load_default_module()
+
+    def _load_default_module(self) -> bool:
+        """Load the default entry's module once; return whether it is loaded."""
+        if getattr(self, "_load_error", None) is not None:
+            return False
+        # One failed load per architecture leaves every layer's default entry
+        # out, so a model does not rebuild the failing module once per layer.
+        failed = _DEFAULT_CAKE_LOAD_ERRORS.get(self._device_arch)
+        if failed is not None:
+            self._load_error = failed
+            return False
+        try:
+            self._module = self._load_module()
+        except Exception as error:  # noqa: BLE001 - any load failure leaves the entry out
+            self._load_error = error
+            _DEFAULT_CAKE_LOAD_ERRORS[self._device_arch] = error
+            logger.warning(
+                "The default Cake warp-decode MoE entry is left out: its module "
+                "failed to load (%s: %s).",
+                type(error).__name__,
+                error,
+            )
+            return False
+        return True
+
+    def _capture_ready(self, geometry: tuple[int, int, int, int, int]) -> bool:
+        """Whether pack_inputs can serve this geometry during CUDA Graph capture.
+
+        Capture cannot allocate or prepare a workspace, so a prepared workspace
+        for this exact geometry must exist from an eager call.
+        """
+        cached = self._workspace_cache.get(
+            (self._stream_token(self._current_stream()), geometry)
+        )
+        candidates = (
+            [cached]
+            if cached is not None
+            else [
+                entry
+                for cached_key, entry in self._workspace_cache.items()
+                if cached_key[1] == geometry
+            ]
+        )
+        for _, workspace in candidates:
+            prepared = self._prepared_workspaces.get(
+                self._workspace_identity(workspace, geometry)
+            )
+            if prepared is not None and prepared[0] is workspace:
+                return True
+        return False
 
     @staticmethod
     def _workspace_identity(
@@ -1129,67 +1331,6 @@ class CakeWarpDecodeRunner(MoERunner):
     @staticmethod
     def _stream_token(stream: Any) -> int:
         return 0 if stream is None else int(stream.cuda_stream)
-
-    @staticmethod
-    def _topk_version(topk_ids: torch.Tensor) -> int | None:
-        try:
-            return int(topk_ids._version)
-        except RuntimeError:
-            # Inference tensors do not expose a version counter. Their receipt
-            # is therefore identity-only; callers retain the same obligation
-            # to keep graph-time mutations in range as on graph replay.
-            return None
-
-    def _validate_expert_id_range(
-        self, topk_ids: torch.Tensor, num_experts: int
-    ) -> None:
-        # The adaptive direct schedules use each ID as an expert-array/TMA
-        # coordinate. Validate while inputs are packed, never in the timed or
-        # captured launch path. CUDA Graph callers must keep later mutations in
-        # the same documented range.
-        if not torch.is_tensor(topk_ids):
-            return
-        cache_key = id(topk_ids)
-        data_ptr = topk_ids.data_ptr()
-        version = self._topk_version(topk_ids)
-        receipt = self._topk_validation_receipts.get(cache_key)
-        if (
-            receipt is not None
-            and receipt[0] is topk_ids
-            and receipt[1] == data_ptr
-            and receipt[2] == version
-            and receipt[3] == num_experts
-        ):
-            self._topk_validation_receipts.move_to_end(cache_key)
-            return
-        if self._is_current_stream_capturing():
-            raise RuntimeError(
-                "Cake warp decode topk_ids must be range-validated before CUDA "
-                "Graph capture; warm up this exact tensor version first."
-            )
-        in_range = torch.logical_and(topk_ids >= 0, topk_ids < num_experts).all()
-        if not bool(in_range.item()):
-            raise ValueError(
-                "CakeWarpDecodeRunner requires every topk_ids value to satisfy "
-                f"0 <= id < {num_experts}."
-            )
-        if (
-            cache_key not in self._topk_validation_receipts
-            and len(self._topk_validation_receipts)
-            >= self._MAX_TOPK_VALIDATION_RECEIPTS
-        ):
-            raise RuntimeError(
-                "Cake warp decode supports at most 64 live routing-validation "
-                "receipts; construct a new runner before validating another "
-                "topk_ids tensor."
-            )
-        self._topk_validation_receipts[cache_key] = (
-            topk_ids,
-            data_ptr,
-            version,
-            num_experts,
-        )
-        self._topk_validation_receipts.move_to_end(cache_key)
 
     def _cache_workspace_for_stream(
         self,
@@ -1425,7 +1566,9 @@ class CakeWarpDecodeRunner(MoERunner):
             allowed_weights_dtypes=(torch.bfloat16,),
             require_contiguous=True,
         )
-        self._validate_expert_id_range(act.topk_ids, routing.num_experts)
+        # Expert ids outside [0, num_experts) are dropped inside the kernels;
+        # the host never reads topk_ids, so capture and replay need no receipt.
+        topk_ids, topk_weights = act.topk_ids, act.topk_weights
         device = act.hidden_states_q.device
         if device != self.device:
             raise ValueError(
@@ -1556,8 +1699,8 @@ class CakeWarpDecodeRunner(MoERunner):
             workspace,
             act.hidden_states_q,
             act.hidden_states_scale,
-            act.topk_ids,
-            act.topk_weights,
+            topk_ids,
+            topk_weights,
             view["gemm1_weights"],
             view["gemm1_weights_scale"],
             view["gemm2_weights"],
@@ -1867,7 +2010,15 @@ class _CutlassRunnerBase(MoERunner):
                     f"{type(self).__name__}: SwiGLUStep does not consume "
                     f"per-expert overrides {ignored}; only gemm1_clamp_limit is valid."
                 )
-        if present and not isinstance(activation, (SwiGLU, SwiGLUStep, SiTU)):
+        # PowLU reads m from gemm1_alpha and its clamp from gemm1_clamp_limit;
+        # gemm1_beta has no PowLU meaning.
+        if isinstance(activation, PowLU) and "gemm1_beta" in view:
+            raise ValueError(
+                f"{type(self).__name__}: PowLU does not consume the per-expert "
+                "override gemm1_beta; only gemm1_alpha (the exponent m) and "
+                "gemm1_clamp_limit are valid."
+            )
+        if present and not isinstance(activation, (SwiGLU, SwiGLUStep, SiTU, PowLU)):
             raise ValueError(
                 f"{type(self).__name__}: per-expert activation overrides {present} "
                 f"are invalid for {type(activation).__name__}."
@@ -2318,6 +2469,9 @@ class _CutlassRunnerBase(MoERunner):
             profile_ids=profile_ids,
             workspace_buffer=self._workspace,
             **self._activation_params,
+            # Unset everywhere except on CutlassNvfp4Runner (QuantConfig
+            # rejects an explicit value for other activations).
+            nvfp4_4over6=self.config.quant.nvfp4_4over6,
         )
         return inputs[0]
 
@@ -2439,6 +2593,9 @@ class CutlassNvfp4Runner(_CutlassRunnerBase):
     """
 
     backend_key = "cutlass_nvfp4"
+    # Threaded as QuantParams::FP4 nvfp4_4over6_code; both of CUTLASS's NVFP4
+    # activation quantizations have 4over6 variants, so no per-token rule.
+    supports_nvfp4_4over6 = True
     supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
     supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
     _supported_archs = _CUTLASS_NVFP4_ARCHS
@@ -2675,6 +2832,277 @@ class CutlassFp8BlockRunner(_CutlassRunnerBase):
 
     def _quant_scales(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
         return [inputs[6], inputs[7]]
+
+
+class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
+    """Unified adapter for the specialized SM90 small-T dsfp8 MoE kernel
+    (:mod:`flashinfer.fused_moe.smallt_sm90`; an agent-generated kernel).
+
+    ``forward`` calls the kernel's own module directly
+    (:func:`~flashinfer.fused_moe.smallt_sm90._moe_smallt_sm90_dispatch`) —
+    the kernel is not a CUTLASS kernel and does not route through
+    ``cutlass_fused_moe``. The runner serves EXACTLY the kernel's measured
+    domain: ``_accepts_shape`` admits only the won token bands (T <= 16 and
+    256 <= T <= 4096) with each band's geometry, so ``MoELayer``'s
+    ``backend=auto`` per-token-bucket shootout times the specialized kernel
+    on in-band buckets — as a first-class named candidate — and never routes
+    an out-of-band call here. A declined dispatch after acceptance raises
+    rather than silently serving the call with another kernel (a backend
+    carries only its own behavior).
+
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the runner at
+    support-check time (layer construction) and, read per call, makes
+    ``_accepts_shape`` decline every call, so auto selects among the
+    remaining backends. The support check also rejects the runner when JIT
+    compilation is disabled and the module is not in the prebuilt cache.
+    Nothing is compiled by the support check; the module is compiled in
+    ``build()``, where a failure propagates and fails layer construction,
+    as for every other backend. The cross-backend shootout times this runner
+    under a CUDA graph like every other candidate.
+
+    The specialized kernel has no tactic space, so ``get_valid_tactics``
+    returns the single sentinel tactic and tactic preparation is a no-op.
+    Reuses ``CutlassFp8BlockRunner``'s packing and support checks (same
+    quant family, archs and prepared-weight view); the kernel manages its
+    own fp16 intermediate workspace, so no CUTLASS workspace is allocated.
+    """
+
+    backend_key = "specialized_fp8_block_smallt"
+    # The specialized kernel consumes the stock CUTLASS dsfp8 weight view
+    # unchanged, so a pack prepared for that backend serves this one too.
+    weight_view_aliases = ("cutlass_fp8_block",)
+    # Weight-view keys that request per-expert activation overrides — a
+    # stock-kernel feature the specialized kernel does not implement, so a
+    # view carrying any of them is declined at eligibility time.
+    _ACTIVATION_OVERRIDE_KEYS: ClassVar[tuple[str, ...]] = (
+        "gemm1_alpha",
+        "gemm1_beta",
+        "gemm1_clamp_limit",
+    )
+    # The kernel implements the canonical gated-SiLU epilogue only.
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+    )
+
+    def _check_support(self) -> None:
+        # Fused shared experts are rejected first, so the shared-experts
+        # reason is reported before this kernel's own contract reasons.
+        self._assert_shared_experts_supported()
+        super()._check_support()
+        from .smallt_sm90 import _disabled
+
+        if _disabled():
+            raise NotImplementedError(
+                "the specialized small-T dsfp8 backend is disabled by "
+                "FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 (or its deprecated "
+                "alias)."
+            )
+        # The config-static slice of the kernel's allowlist; the per-call
+        # slice (token bands and each band's geometry, contiguity, kill
+        # switch) is gated by _accepts_shape and re-validated by the
+        # dispatch itself.
+        if self.config.experts.intermediate_size % 128:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires 128-aligned intermediate_size "
+                f"(the [128,128] block-scale grid), got "
+                f"{self.config.experts.intermediate_size}."
+            )
+        if self.config.activation != SwiGLU():
+            raise NotImplementedError(
+                f"{type(self).__name__} implements only the canonical "
+                f"SwiGLU() epilogue; got {self.config.activation!r}."
+            )
+        # With JIT compilation disabled, a module absent from the prebuilt
+        # cache cannot exist in this deployment: that is "unsupported here",
+        # reported like the other rejections. Nothing is compiled by this
+        # probe; with JIT enabled the module is compiled in build(), where a
+        # failure propagates.
+        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+            from ..jit.core import MissingJITCacheError
+            from .smallt_sm90 import _load_module
+
+            try:
+                _load_module()
+            except MissingJITCacheError as exc:
+                raise NotImplementedError(
+                    f"{type(self).__name__}: FLASHINFER_DISABLE_JIT is set and "
+                    "the specialized module is not in the prebuilt JIT cache."
+                ) from exc
+
+    def _build(self) -> None:
+        # No CUTLASS inner runner: this backend launches only its own
+        # module. Build it at layer init, so no call compiles it later (the
+        # dispatch refuses to compile under a CUDA graph capture). A failed
+        # JIT build propagates and fails layer construction, as for every
+        # other backend: it is never converted into a candidate rejection.
+        from .smallt_sm90 import _load_module
+
+        _load_module()
+
+    def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
+        # The specialized kernel manages its own plan-sized scratch inside
+        # smallt_sm90; the CUTLASS workspace the base class sizes here is
+        # never consumed by this runner's forward. Sizing it anyway would
+        # load (and on first use, build) the stock CUTLASS module and retain
+        # a large per-(bucket, hidden) allocation on BOTH packing paths
+        # (pack_inputs and the tuning-input hook), so this override keeps
+        # only the token-ceiling check and binds no CUTLASS resource.
+        max_num_tokens = self.config.execution.tune_max_num_tokens
+        if num_tokens > max_num_tokens:
+            raise ValueError(
+                f"workspace num_tokens={num_tokens} exceeds tune_max_num_tokens="
+                f"{max_num_tokens}."
+            )
+
+    def _band_geometry_ok(self, num_tokens: int, hidden_size: int) -> bool:
+        from .smallt_sm90 import _BAND2_LO, _BAND2_HI, _MAX_TOKENS
+
+        routing = self.config.routing
+        intermediate = self.config.experts.intermediate_size
+        if 1 <= num_tokens <= _MAX_TOKENS:
+            if num_tokens == 1 and not (
+                hidden_size % 512 == 0 and intermediate == 256 and routing.top_k == 9
+            ):
+                return False
+            if hidden_size % 128:
+                return False
+            # The dispatch's shared-memory predicate, verbatim: without it the
+            # runner accepts small-band geometries (e.g. H=4096, I=14336,
+            # top_k=2 at T=4) whose dispatch declines, and forward then raises
+            # out of the auto shootout instead of letting the stock backend
+            # serve the call.
+            from .smallt_sm90 import _smallt_smem_reason
+
+            return (
+                _smallt_smem_reason(
+                    num_tokens, hidden_size, intermediate, routing.top_k
+                )
+                is None
+            )
+        if _BAND2_LO <= num_tokens <= _BAND2_HI:
+            return (
+                routing.top_k == 9
+                and routing.num_experts <= 288
+                and hidden_size % 256 == 0
+                and intermediate == 256
+            )
+        return False
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        from .smallt_sm90 import _VEC_ALIGN, _disabled
+
+        if _disabled():
+            return False
+        hidden = act.hidden_states_q
+        if hidden.ndim != 2 or hidden.data_ptr() % _VEC_ALIGN:
+            return False
+        return self._band_geometry_ok(act.num_tokens, hidden.shape[1])
+
+    def accepts(self, act: MoEActivationPack, weights: MoEWeightPack) -> bool:
+        if not super().accepts(act, weights):
+            return False
+        # A stock dsfp8 view may carry per-expert activation overrides
+        # (gemm1_alpha / gemm1_beta / gemm1_clamp_limit). Declining such
+        # views here lets MoELayer skip this candidate and serve the call
+        # with a backend that implements them; the pack_inputs raise below
+        # stays as a defensive check for callers that bypass eligibility.
+        for key in (self.backend_key, *self.weight_view_aliases):
+            view = weights.native_views.get(key)
+            if view is not None and any(
+                name in view for name in self._ACTIVATION_OVERRIDE_KEYS
+            ):
+                return False
+        # Validate vector-load addresses on every pack, including warm calls.
+        # These pointer checks do not repack inputs or allocate an output.
+        from .smallt_sm90 import _VEC_ALIGN
+
+        for key in (self.backend_key, *self.weight_view_aliases):
+            view = weights.native_views.get(key)
+            if view is not None:
+                if any(
+                    view[name].data_ptr() % _VEC_ALIGN
+                    for name in ("fc1_expert_weights", "fc2_expert_weights")
+                ):
+                    return False
+                break
+        return True
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        # The shared pack contract is checked first, before the alias view is
+        # registered on the caller's weight pack.
+        self._validate_pack_contract(act)
+        # Accept a pack prepared for the stock dsfp8 backend: the view is the
+        # same tensors, registered under this key on first use so the base
+        # class's exact-key lookup finds it.
+        if self.backend_key not in weights.native_views:
+            for alias in self.weight_view_aliases:
+                if alias in weights.native_views:
+                    weights.prepare_for(self.backend_key, weights.get_view(alias))
+                    break
+        inputs = super().pack_inputs(act, weights)
+        # Per-expert activation-scalar overrides are a stock-kernel feature
+        # the specialized kernel does not implement; never drop them.
+        overridden = [
+            name for name, t in self._activation_params.items() if t is not None
+        ]
+        if overridden:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not consume per-expert "
+                f"activation overrides {overridden}."
+            )
+        return inputs
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], _profile: Any) -> List[Any]:
+        self._require_built()
+        self._validate_input_count(inputs)
+        # No tactic space: the specialized kernel's launch is fully
+        # determined by the call shape.
+        return [-1]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        self._validate_input_count(inputs)
+        if do_preparation:
+            return inputs[0]  # no tactics to prepare
+
+        from .smallt_sm90 import _fallback_reasons, _moe_smallt_sm90_dispatch
+
+        before = dict(_fallback_reasons)
+        out = _moe_smallt_sm90_dispatch(
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            inputs[5],
+            torch.bfloat16,
+            self._quant_scales(inputs),
+            inputs[0],
+            flags={},
+        )
+        if out is None:
+            # _accepts_shape admitted the call, so a decline here is a
+            # call-time state change (kill switch flipped, uncompiled under
+            # capture, guard mismatch). Raising keeps the backend
+            # honest: it never serves a call with a different kernel.
+            new_reasons = [
+                reason
+                for reason, count in _fallback_reasons.items()
+                if count > before.get(reason, 0)
+            ]
+            raise RuntimeError(
+                f"{type(self).__name__}: the specialized kernel declined an "
+                f"accepted call ({'; '.join(new_reasons) or 'unknown reason'})."
+            )
+        return inputs[0]
 
 
 class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
@@ -3262,7 +3690,7 @@ class CuTileBf16Runner(MoERunner):
     backend_key = "cutile_bf16"
     supported_routing_modes = (RoutingInputMode.PackedPrecomputed,)
     supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
-    supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
+    supported_activation_classes = _CUTILE_SEMANTIC_ACTIVATIONS
     supports_expert_parallelism = False
     _block_sizes: ClassVar[tuple[int, ...]] = (32, 64, 128)
     _num_top_tactics_per_stage: ClassVar[int] = 2
@@ -4917,16 +5345,44 @@ class CuteDslRunner(MoERunner):
     supported_quant_variants = (
         (QuantFormat.NVFP4, QuantFormat.NVFP4),
         (QuantFormat.MXFP4, QuantFormat.MXFP8),
+        (QuantFormat.MXFP8, QuantFormat.MXFP8),
         (QuantFormat.NVFP4, QuantFormat.BF16),
     )
-    supported_activation_classes = (SwiGLU, GeGLUTanh, ReLU2, SiTU)
+    supported_activation_classes_by_quant: ClassVar[
+        dict[tuple[QuantFormat, QuantFormat], tuple[type[ActivationConfig], ...]]
+    ] = {
+        (QuantFormat.NVFP4, QuantFormat.NVFP4): (SwiGLU, GeGLUTanh, ReLU2, SiTU),
+        (QuantFormat.MXFP4, QuantFormat.MXFP8): (SwiGLU, GeGLUTanh, ReLU2, SiTU),
+        (QuantFormat.MXFP8, QuantFormat.MXFP8): (SwiGLU, GeGLUTanh, ReLU2, SiTU),
+        (QuantFormat.NVFP4, QuantFormat.BF16): (SwiGLU, GeGLUTanh, ReLU2, SiTU),
+    }
     # The GEMM2 input is quantized by nvfp4_quantize_per_token_cute_dsl, which
     # takes the recipe as an argument; _check_support() below narrows this to
     # the per-token path, the only one that runs that quantizer.
     supports_nvfp4_4over6 = True
 
+    @property
+    def swap_ab(self) -> bool:
+        candidates = [
+            backend
+            for backend in self.config.backend
+            if isinstance(backend, CuteDslConfig)
+        ]
+        if not candidates:
+            # Direct legacy runner construction has no backend-specific options.
+            return False
+        if len(candidates) != 1:
+            raise ValueError("CuteDslRunner requires one bound CuteDslConfig")
+        return candidates[0].swap_ab
+
     def _check_support(self) -> None:
         super()._check_support()
+        if self.swap_ab and hasattr(self, "device"):
+            from .prepare import _cute_dsl_gated_weight_group_size
+
+            _cute_dsl_gated_weight_group_size(
+                self.device, self.swap_ab, self.config.quant.pair
+            )
         if self.config.quant.swizzled_scale_factors is True:
             raise NotImplementedError(
                 f"{type(self).__name__} consumes only the linear activation "
@@ -4952,16 +5408,27 @@ class CuteDslRunner(MoERunner):
                 f"{self.config.quant.weight.name}×{self.config.quant.activation.name} "
                 "activation scales."
             )
-        mxfp4_mxfp8 = self.config.quant.pair == (QuantFormat.MXFP4, QuantFormat.MXFP8)
-        if mxfp4_mxfp8 and isinstance(self.config.activation, SiTU):
-            raise NotImplementedError("CuTe-DSL W4A8 does not support SiTU.")
-        if mxfp4_mxfp8 and not self.config.finalize.use_fused_finalize:
-            raise NotImplementedError("CuTe-DSL W4A8 requires fused finalize.")
-        if mxfp4_mxfp8 and hasattr(self, "device"):
+        # W4A8 (MXFP4 weights) and MXFP8 (MXFP8 weights) share the MXFP8
+        # activation path and its limits.
+        mxfp8_act = self.config.quant.pair in (
+            (QuantFormat.MXFP4, QuantFormat.MXFP8),
+            (QuantFormat.MXFP8, QuantFormat.MXFP8),
+        )
+        mode = (
+            "MXFP8"
+            if self.config.quant.pair == (QuantFormat.MXFP8, QuantFormat.MXFP8)
+            else "W4A8"
+        )
+        if mxfp8_act and not self.swap_ab:
+            if isinstance(self.config.activation, SiTU):
+                raise NotImplementedError(f"CuTe-DSL {mode} does not support SiTU.")
+            if not self.config.finalize.use_fused_finalize:
+                raise NotImplementedError(f"CuTe-DSL {mode} requires fused finalize.")
+        if mxfp8_act and hasattr(self, "device"):
             from ..utils import get_compute_capability
 
             if get_compute_capability(self.device) == (10, 7):
-                raise NotImplementedError("CuTe-DSL W4A8 does not support SM107.")
+                raise NotImplementedError(f"CuTe-DSL {mode} does not support SM107.")
         if (
             isinstance(self.config.quant.nvfp4_4over6, NVFP44Over6Config)
             and not self.config.quant.per_token_scale
@@ -5065,6 +5532,7 @@ class CuteDslRunner(MoERunner):
         if self.config.quant.pair in (
             (QuantFormat.NVFP4, QuantFormat.NVFP4),
             (QuantFormat.MXFP4, QuantFormat.MXFP8),
+            (QuantFormat.MXFP8, QuantFormat.MXFP8),
         ):
             self._inner = CuteDslFusedMoERunner(
                 forward_impl=_cute_dsl_fused_moe_impl,
@@ -5075,11 +5543,12 @@ class CuteDslRunner(MoERunner):
                 use_fused_finalize=self.config.finalize.use_fused_finalize,
                 enable_pdl=enable_pdl,
                 use_per_token_activation=bool(self.config.quant.per_token_scale),
-                quant_mode=(
-                    "w4a8"
-                    if self.config.quant.pair == (QuantFormat.MXFP4, QuantFormat.MXFP8)
-                    else "w4a4"
-                ),
+                quant_mode={
+                    (QuantFormat.NVFP4, QuantFormat.NVFP4): "w4a4",
+                    (QuantFormat.MXFP4, QuantFormat.MXFP8): "w4a8",
+                    (QuantFormat.MXFP8, QuantFormat.MXFP8): "mxfp8",
+                }[self.config.quant.pair],
+                swap_ab=self.swap_ab,
                 **_cute_dsl_activation_kwargs(self.config.activation),
             )
         elif self.config.quant.pair == (QuantFormat.NVFP4, QuantFormat.BF16):
@@ -5090,6 +5559,7 @@ class CuteDslRunner(MoERunner):
                 local_expert_offset=experts.local_expert_offset,
                 use_fused_finalize=self.config.finalize.use_fused_finalize,
                 enable_pdl=enable_pdl,
+                swap_ab=self.swap_ab,
                 **_cute_dsl_activation_kwargs(self.config.activation),
             )
         else:
@@ -5114,10 +5584,13 @@ class CuteDslRunner(MoERunner):
         return self._inner.get_valid_tactics(inputs, profile)
 
     def _cache_key_extras(self) -> tuple:
-        return super()._cache_key_extras() + (
+        extras = super()._cache_key_extras() + (
             bool(self._inner.use_fused_finalize),
             bool(self._inner.enable_pdl),
         )
+        if self.swap_ab:
+            extras += ("swap_ab",)
+        return extras
 
     def forward(
         self,
@@ -5167,6 +5640,16 @@ class CuteDslRunner(MoERunner):
                 f"{type(self.config.activation).__name__}; prepare the view with "
                 "the same typed activation."
             )
+        if self.config.activation.is_gated:
+            expected_group_size = 16 if self.swap_ab else 64
+            # Unannotated manual views use the original 64-row API contract.
+            group_size = v.get("gated_weight_group_size", 64)
+            if group_size != expected_group_size:
+                raise ValueError(
+                    f"CuteDslRunner: gated_weight_group_size={group_size} does "
+                    f"not match swap_ab={self.swap_ab}; prepare the weight view "
+                    "with the same swap_ab option."
+                )
 
         pair = self.config.quant.pair
         use_per_token_activation = bool(self.config.quant.per_token_scale)
@@ -5175,13 +5658,16 @@ class CuteDslRunner(MoERunner):
             in (
                 (QuantFormat.NVFP4, QuantFormat.NVFP4),
                 (QuantFormat.MXFP4, QuantFormat.MXFP8),
+                (QuantFormat.MXFP8, QuantFormat.MXFP8),
             )
             and not use_per_token_activation
             and act.hidden_states_scale is not None
             and act.per_token_scale is None
         ):
-            is_mxfp4 = pair == (QuantFormat.MXFP4, QuantFormat.MXFP8)
-            hidden_size = act.hidden_states_q.shape[1] * (1 if is_mxfp4 else 2)
+            # MXFP8 activations (W4A8 and MXFP8): one E4M3 byte per element and
+            # row-major E8M0 scales, no GEMM2 input scale.
+            mxfp8_act = pair != (QuantFormat.NVFP4, QuantFormat.NVFP4)
+            hidden_size = act.hidden_states_q.shape[1] * (1 if mxfp8_act else 2)
             moe_output = act.hidden_states_q.new_empty(
                 (num_tokens, hidden_size), dtype=torch.bfloat16
             )
@@ -5189,15 +5675,15 @@ class CuteDslRunner(MoERunner):
                 act.hidden_states_q,
                 (
                     act.hidden_states_scale
-                    if is_mxfp4
+                    if mxfp8_act
                     else act.hidden_states_scale.unsqueeze(-1)
-                ).view(torch.uint8 if is_mxfp4 else act.hidden_states_scale.dtype),
+                ).view(torch.uint8 if mxfp8_act else act.hidden_states_scale.dtype),
                 act.topk_ids,
                 act.topk_weights,
                 v["w1_weight"],
                 v["w1_weight_sf"],
                 v["w1_alpha"],
-                None if is_mxfp4 else v["fc2_input_scale"],
+                None if mxfp8_act else v["fc2_input_scale"],
                 v["w2_weight"],
                 v["w2_weight_sf"],
                 v["w2_alpha"],
@@ -5257,6 +5743,224 @@ class CuteDslRunner(MoERunner):
 
 
 # ---------------------------------------------------------------------------
+# Firefly — experimental per-token NVFP4 MoE for SM100/SM103 (CuTe DSL)
+# ---------------------------------------------------------------------------
+
+
+class FireflyNvfp4Runner(MoERunner):
+    """Run :mod:`flashinfer.experimental.firefly` from the unified packs.
+
+    One ``CuteMoE`` per hidden size serves every batch size up to
+    ``tune_max_num_tokens`` with one workspace; its kernels choose their
+    schedule from the batch size, so there is a single tactic. The weights
+    come with each call (the ``"firefly_nvfp4"`` view), so the runners of all
+    the layers of a configuration share one ``CuteMoE`` and its workspace
+    (``firefly.moe.shared_moe``), allocated on the first forward. Per-token or per-tensor activations
+    (``QuantConfig(per_token_scale=)``; ``None`` is per-tensor), one ``CuteMoE``
+    mode per runner.
+    """
+
+    backend_key = "firefly_nvfp4"
+    supports_per_token_scale = True
+    # The kernels read topk_ids / topk_weights as given; no in-kernel router.
+    supported_routing_modes = (
+        RoutingInputMode.PackedPrecomputed,
+        RoutingInputMode.UnpackedPrecomputed,
+    )
+    supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+        SwiGLUStep,
+        GeGLU,
+        GeGLUTanh,
+        SiTU,
+        ReLU2,
+    )
+    # The kernels never read the FLASHINFER_NVFP4_4OVER6* environment, so an
+    # explicit ``None`` is honored; _check_support() rejects a resolved recipe.
+    supports_nvfp4_4over6 = True
+
+    def __init__(self, config: MoEConfig, device: torch.device):
+        super().__init__()
+        self.config = config
+        self.device = torch.device(device)
+        self._moes: dict[int, Any] = {}
+        self.tuning_config = TuningConfig()
+
+    def _check_support(self) -> None:
+        super()._check_support()
+        from ..experimental.firefly.activation import as_activation
+        from ..experimental.firefly.moe import check_support
+        from ..experimental.firefly.weights import check_nvfp4_4over6
+
+        quant = self.config.quant
+        if quant.swizzled_scale_factors is True:
+            raise NotImplementedError(
+                f"{type(self).__name__} consumes only the linear activation "
+                "block-scale layout."
+            )
+        if not self.config.finalize.do_finalize:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires do_finalize=True."
+            )
+        check_nvfp4_4over6(quant.nvfp4_4over6)
+        as_activation(self.config.activation)  # e.g. SiTU's clamp_limit
+        routing = self.config.routing
+        # H comes with the pack; 256 passes the hidden-size rule here.
+        try:
+            check_support(
+                routing.num_experts,
+                routing.top_k,
+                256,
+                self.config.experts.intermediate_size,
+            )
+        except ValueError as e:
+            raise NotImplementedError(f"{type(self).__name__}: {e}") from None
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        # The hidden size comes with the pack: one that CuteMoE rejects
+        # (H % 256 != 0) drops this candidate before packing.
+        q = act.hidden_states_q
+        return q.ndim == 2 and q.shape[1] * 2 % 256 == 0
+
+    def _build(self) -> None:
+        from ..api_logging import warn_experimental_backend_once
+        from ..experimental.firefly.weights import KernelWeights
+
+        self._kernel_weights = KernelWeights
+        warn_experimental_backend_once("fused_moe", self.backend_key)
+
+    def _moe_for(self, hidden_size: int) -> Any:
+        """The ``CuteMoE`` of this hidden size, on the first forward of that
+        size: the one shared by every runner of the same configuration and
+        device (its workspace is allocated once for all the layers)."""
+        moe = self._moes.get(hidden_size)
+        if moe is None:
+            from ..experimental.firefly.moe import shared_moe
+
+            experts = self.config.experts
+            moe = shared_moe(
+                self.config.routing.num_experts,
+                self.config.routing.top_k,
+                hidden_size,
+                experts.intermediate_size,
+                max_tokens=self.config.execution.tune_max_num_tokens,
+                use_fused_finalize=self.config.finalize.use_fused_finalize,
+                activation=self.config.activation,
+                enable_pdl=self.config.execution.enable_pdl,
+                per_token_scale=bool(self.config.quant.per_token_scale),
+                local_expert_offset=experts.local_expert_offset,
+                local_num_experts=experts.local_num_experts,
+                device=self.device,
+            )
+            self._moes[hidden_size] = moe
+        return moe
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], profile: Any) -> List[Any]:
+        self._require_built()
+        return [0]
+
+    def _cache_key_extras(self) -> tuple:
+        return super()._cache_key_extras() + (
+            bool(self.config.finalize.use_fused_finalize),
+            self.config.execution.enable_pdl is not False,
+            bool(self.config.quant.per_token_scale),
+        )
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        """Inputs: hidden_states_q, hidden_states_scale, per_token_scale (None
+        for per-tensor activations), topk_ids, topk_weights, the six view
+        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs), the view's split copies
+        (w1d, w1d_sf, w2d, w2d_sf; None without, see
+        ``FireflyNvfp4Config.prepare_weights(localize=)``) and the BF16 output
+        buffer."""
+        self._require_built()
+        self._validate_pack_contract(act)
+        v = weights.get_view(self.backend_key)
+        num_tokens = act.hidden_states_q.shape[0]
+        _validate_prerouted_inputs(
+            act,
+            num_tokens,
+            self.config.routing.top_k,
+            type(self).__name__,
+            allowed_weights_dtypes=(torch.float32, torch.bfloat16, torch.float16),
+        )
+        per_token = bool(self.config.quant.per_token_scale)
+        if act.hidden_states_scale is None or (
+            per_token and act.per_token_scale is None
+        ):
+            raise ValueError(
+                f"{type(self).__name__} requires hidden_states_scale"
+                + (
+                    " and per_token_scale (per-token NVFP4 activations)."
+                    if per_token
+                    else " (per-tensor NVFP4 activations, unit global scale)."
+                )
+            )
+        if bool(v.get("gated", True)) != self.config.activation.is_gated:
+            raise ValueError(
+                f"{type(self).__name__}: the weight view was prepared for a "
+                f"{'gated' if v.get('gated', True) else 'non-gated'} activation, "
+                f"the layer uses {type(self.config.activation).__name__}; "
+                "prepare it with the same activation."
+            )
+        hidden_size = act.hidden_states_q.shape[1] * 2
+        out = act.hidden_states_q.new_empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16
+        )
+        return [
+            act.hidden_states_q,
+            act.hidden_states_scale,
+            act.per_token_scale,
+            act.topk_ids,
+            act.topk_weights,
+            v["w1"],
+            v["w1_sf"],
+            v["w1_gs"],
+            v["w2"],
+            v["w2_sf"],
+            v["w2_gs"],
+            v.get("w1d"),
+            v.get("w1d_sf"),
+            v.get("w2d"),
+            v.get("w2d_sf"),
+            out,
+        ]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        q, sf, gs, ids, wts, *w, out = inputs
+        moe = self._moe_for(q.shape[1] * 2)
+        if do_preparation:
+            # Build the batch size's plan (compiling its kernels) and the direct
+            # path's descriptors of these weights without a launch.
+            if q.shape[0] > 0:
+                moe.warmup(
+                    [q.shape[0]],
+                    weights_dtypes=(wts.dtype,),
+                    weights=self._kernel_weights(*w),
+                )
+            return out
+        return moe(
+            q,
+            sf,
+            gs,
+            self._kernel_weights(*w),
+            topk_ids=ids,
+            topk_weights=wts,
+            out=out,
+        )
+
+
+# ---------------------------------------------------------------------------
 # TRTLLM runners — shared module lifecycle, shape-specific inner runners
 # ---------------------------------------------------------------------------
 
@@ -5313,6 +6017,20 @@ class _TrtllmRunnerBase(MoERunner):
     _pair: tuple[QuantFormat, QuantFormat]
     _num_weight_rows: int
     _intermediate_size: int
+    device: torch.device
+    # Whether packed FP4 weights may also come BlockMajorK,
+    # ``[experts, K_bytes / block, Mn, block]`` with 64- or 128-byte blocks.
+    accepts_block_major_k_fp4_weights: ClassVar[bool] = False
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        """Pack the activation and weight views into the positional launch list.
+
+        Every concrete TRT-LLM runner defines its own packing; this declaration
+        is the interface a mixin layered over them can rely on.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not define pack_inputs")
 
     def _check_support(self) -> None:
         super()._check_support()
@@ -5426,12 +6144,22 @@ class _TrtllmRunnerBase(MoERunner):
                 self._intermediate_size // 2,
             ),
         }
-        for name, expected in expected_weights.items():
+        for name, (num_experts, mn, k_bytes) in expected_weights.items():
             tensor = view[name]
-            if tensor.dtype != torch.uint8 or tuple(tensor.shape) != expected:
+            shape = tuple(tensor.shape)
+            expected: tuple[int, ...] = (num_experts, mn, k_bytes)
+            if self.accepts_block_major_k_fp4_weights and tensor.dim() == 4:
+                block = shape[-1]
+                if block not in (64, 128) or k_bytes % block != 0:
+                    raise ValueError(
+                        f"{name} BlockMajorK blocks must be 64 or 128 bytes "
+                        f"dividing {k_bytes}, got {tensor.dtype} {shape}."
+                    )
+                expected = (num_experts, k_bytes // block, mn, block)
+            if tensor.dtype != torch.uint8 or shape != expected:
                 raise ValueError(
                     f"{name} must be packed uint8 with shape {expected}, got "
-                    f"{tensor.dtype} {tuple(tensor.shape)}."
+                    f"{tensor.dtype} {shape}."
                 )
 
         for name, expected in (
@@ -5520,12 +6248,15 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
 
     backend_key = "trtllm_fp4_routed"
     supports_per_token_scale = True
-    supported_routing_modes = (
+    # Threaded as MoERunnerArgs.nvfp4_4over6_code; _check_support() narrows
+    # it to the per-token path, the only one that requantizes the GEMM2 input.
+    supports_nvfp4_4over6 = True
+    supported_routing_modes: tuple[RoutingInputMode, ...] = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
         RoutingInputMode.FromLogits,
     )
-    supported_quant_variants = (
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
         (QuantFormat.NVFP4, QuantFormat.NVFP4),
         (QuantFormat.MXFP4, QuantFormat.MXFP8),
         (QuantFormat.MXFP4, QuantFormat.BF16),
@@ -5564,6 +6295,17 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
                 raise NotImplementedError(
                     f"{type(self).__name__} does not support per-token scale for "
                     f"{pair[0].name}×{pair[1].name}."
+                )
+            if (
+                isinstance(self.config.quant.nvfp4_4over6, NVFP44Over6Config)
+                and not self.config.quant.per_token_scale
+            ):
+                # Only a pinned recipe is rejected: ``None`` is what GEMM1's
+                # NVFP4 epilogue (no 4over6 variant) already does.
+                raise NotImplementedError(
+                    f"{type(self).__name__} honors a pinned QuantConfig.nvfp4_4over6 "
+                    "only with per_token_scale=True, the one path that requantizes "
+                    "the GEMM2 input."
                 )
 
             from ..utils import get_compute_capability
@@ -5664,6 +6406,12 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
             use_per_token_scaling=self._per_token,
             num_experts=self.config.routing.num_experts,
             num_fused_shared_experts=self._num_fused_shared_experts,
+            # Unset reads the environment per call, like the flat API.
+            nvfp4_4over6_code=NVFP4_4OVER6_CODE_FROM_ENV
+            if self.config.quant.nvfp4_4over6 is _UNSET
+            else nvfp4_4over6_code(
+                resolve_nvfp4_4over6(self.config.quant.nvfp4_4over6)
+            ),
         )
 
     def get_valid_tactics(  # type: ignore[override]
@@ -5713,7 +6461,17 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
         self._require_built()
         self._validate_pack_contract(act)
         from ..tllm_enums import SfLayout
-        from .core import MoeRunnerInputs, RoutingInputMode
+        from .core import (
+            MoeRunnerInputs,
+            RoutingInputMode,
+            _validate_fp4_nvfp4_hidden_size,
+        )
+
+        if self._pair == (QuantFormat.NVFP4, QuantFormat.NVFP4):
+            # Same check as the flat trtllm_fp4_block_scale_* entry points (#9333).
+            _validate_fp4_nvfp4_hidden_size(
+                act.hidden_states_q, act.hidden_states_scale
+            )
 
         v = weights.get_view(self.backend_key)
         _validate_prepared_activation_params(
@@ -5906,6 +6664,11 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
 
 
 # ---------------------------------------------------------------------------
+# Cake StepFun FC1 inside the trtllm-gen fused-MoE pipeline (exact SM100/SM103)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
 # TRTLLM block-FP8 runner — DeepSeek FP8 and MXFP8
 # ---------------------------------------------------------------------------
 
@@ -5920,12 +6683,12 @@ class TrtllmFp8BlockRunner(_TrtllmRunnerBase):
     """
 
     backend_key = "trtllm_fp8_block"
-    supported_routing_modes = (
+    supported_routing_modes: tuple[RoutingInputMode, ...] = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
         RoutingInputMode.FromLogits,
     )
-    supported_quant_variants = (
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
         (QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8),
         (QuantFormat.MXFP8, QuantFormat.MXFP8),
     )
@@ -6282,14 +7045,20 @@ class TrtllmFp8PerTensorRunner(_TrtllmRunnerBase):
     """
 
     backend_key = "trtllm_fp8_per_tensor"
-    supported_routing_modes = (
+    supported_routing_modes: tuple[RoutingInputMode, ...] = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
         RoutingInputMode.FromLogits,
     )
-    supported_quant_variants = ((QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),)
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
+        (QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),
+    )
     # GeGLU is representable by the enum but has no matching generated kernel.
-    supported_activation_classes = (SwiGLU, SwiGLUStep, ReLU2)
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+        SwiGLUStep,
+        ReLU2,
+    )
 
     def _check_activation_parameters(self) -> None:
         if (
@@ -6605,9 +7374,15 @@ class TrtllmBf16RoutedRunner(_TrtllmRunnerBase):
         RoutingInputMode.UnpackedPrecomputed,
         RoutingInputMode.FromLogits,
     )
-    supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
+        (QuantFormat.BF16, QuantFormat.BF16),
+    )
     # GeGLU and SiTU are represented by the launcher enum but have no matching kernels.
-    supported_activation_classes = (SwiGLU, SwiGLUStep, ReLU2)
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+        SwiGLUStep,
+        ReLU2,
+    )
 
     def _check_support(self) -> None:
         super()._check_support()
@@ -6824,6 +7599,442 @@ class TrtllmBf16RoutedRunner(_TrtllmRunnerBase):
 
 
 # ---------------------------------------------------------------------------
+# Cake StepFun runners (exported Cake FC1 kernels inside the trtllm-gen pipeline)
+# ---------------------------------------------------------------------------
+class _CakeStepFunTuningModule:
+    """What the native family's ``_ensure_inner`` reads from ``self._module``.
+
+    The Cake backend loads no trtllm-gen module: ``MoERunner`` is the trtllm-gen
+    runner class used only as the tuning-config builder of the inherited
+    ``pack_inputs`` (its ``_make_tuning_config`` needs no kernel), and ``moe_op``
+    is ``None`` because every kernel of the forward is an exported Cake program.
+    """
+
+    moe_op = None
+
+    def __init__(self, runner_cls: type) -> None:
+        self.MoERunner = runner_cls
+
+
+class CakeStepFunRunner(_TrtllmRunnerBase):
+    """StepFun fused MoE on the exported Cake programs
+    (:mod:`flashinfer.experimental.cake_stepfun_moe`).
+
+    Instantiating this class returns the per-precision subclass for the
+    configured quantization: :class:`CakeStepFunNvfp4Runner` (NVFP4; with
+    ``per_token_scale`` the ``nvfp4_bf16tok`` family), :class:`CakeStepFunBf16Runner`,
+    :class:`CakeStepFunFp8PerTensorRunner` and :class:`CakeStepFunMxfp8Runner`.
+    Each inherits the input packing and validation of the matching
+    ``Trtllm*Runner`` (the physical weight and activation layouts are identical)
+    and runs every stage of the forward -- routing (Renormalize), FC1 with the
+    StepFun epilogue, the NVFP4 per-token requantization, FC2 and finalize --
+    through :func:`cake_backend.prepare_stepfun_moe`; no trtllm-gen kernel is
+    launched and nothing falls back to one. A tactic is the FC1 / FC2 tile:
+    :meth:`get_valid_tactics` enumerates ``cake_backend.plans_for`` (the tiles
+    exported for the family in both stages that pass the shape rules) and
+    ``tactic=-1`` runs ``cake_backend.default_plan`` (the planner's centre tile
+    on that ladder).
+
+    The Cake router reads routing logits (``RoutingInputMode.FromLogits``) or
+    unpacked pre-computed top-k ids + weights
+    (``RoutingInputMode.UnpackedPrecomputed``), each only when the generated
+    inventory exports that routing variant (and, for pre-computed weights, a
+    finalize variant of their dtype); routing biases, fused shared experts and
+    LoRA deltas are not supported. The weight view must come from
+    :meth:`CakeStepFunConfig.prepare_weights`: the kernels read the per-expert
+    ``gemm1_clamp_limit`` and have no implicit default limit. The knobs
+    (``FLASHINFER_CAKE_STEPFUN_FULL_PATH``,
+    ``FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS``, the NVFP4 4over6 recipe) are
+    resolved once in :meth:`check_support` through
+    :func:`flashinfer.fused_moe.api._resolve_cake_stepfun_knobs`; the package
+    itself reads no environment variable.
+    """
+
+    backend_key = "cake_stepfun"
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLUStep,
+    )
+    supported_routing_modes: tuple[RoutingInputMode, ...] = (
+        RoutingInputMode.FromLogits,
+        RoutingInputMode.UnpackedPrecomputed,
+    )
+    supports_fused_shared_experts = False
+    # Assigned by the ``Trtllm*Runner`` ``__init__`` of the per-precision subclass.
+    _num_local_experts: int
+    # The Cake family a subclass serves; NVFP4 resolves its per-token variant
+    # from the configuration (``family()``).
+    cake_family: ClassVar[str] = ""
+
+    def __new__(
+        cls,
+        config: MoEConfig | None = None,
+        device: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ):
+        if cls is CakeStepFunRunner:
+            # The dispatcher is abstract (input packing comes from the family's
+            # trtllm-gen parent). Without a config, as the registry lifecycle
+            # tests build bare instances, use the first family: before build()
+            # only the lifecycle guard is reachable, so the choice is immaterial.
+            cls = (
+                cls.runner_class_for(config.quant)
+                if config is not None
+                else _CAKE_STEPFUN_RUNNERS[0]
+            )
+        return super().__new__(cls)
+
+    @classmethod
+    def runner_class_for(cls, quant: QuantConfig) -> type["CakeStepFunRunner"]:
+        for runner_cls in _CAKE_STEPFUN_RUNNERS:
+            if runner_cls.supports_quant(quant):
+                return runner_cls
+        raise NotImplementedError(
+            f"CakeStepFunRunner has no family for {quant!r}; supported pairs: "
+            + ", ".join(f"{w.name}x{a.name}" for w, a in cls.supported_quant_variants)
+        )
+
+    @classmethod
+    def supports_quant(cls, quant: QuantConfig) -> bool:
+        if cls is CakeStepFunRunner:
+            return any(r.supports_quant(quant) for r in _CAKE_STEPFUN_RUNNERS)
+        return super().supports_quant(quant)
+
+    def family(self) -> str:
+        """Cake family of this configuration: ``nvfp4``, ``nvfp4_bf16tok``, ``bf16``,
+        ``fp8`` or ``mxfp8``."""
+        if self.cake_family == "nvfp4" and self.config.quant.per_token_scale:
+            return "nvfp4_bf16tok"
+        return self.cake_family
+
+    def _check_support(self) -> None:
+        # Fused shared experts are rejected before the base checks so the
+        # rejection reads like every other non-supporting backend's whatever
+        # activation the configuration names: the Cake family serves SwiGLUStep
+        # only, and the base order would report the activation first.
+        self._assert_shared_experts_supported()
+        super()._check_support()
+        from ..tllm_enums import RoutingMethodType
+        from .api import _resolve_cake_stepfun_knobs
+
+        compute_capability = get_compute_capability(self.device)
+        if compute_capability not in ((10, 0), (10, 3)):
+            raise NotImplementedError(
+                f"{type(self).__name__} supports exact SM100 and SM103 only, "
+                f"got SM{compute_capability[0]}{compute_capability[1]}."
+            )
+        # The Cake routing stage serves Renormalize (top-k then softmax) with
+        # routed experts only; nothing falls back to the native router.
+        routing = self.config.routing
+        if routing.method != RoutingMethodType.Renormalize:
+            raise NotImplementedError(
+                f"{type(self).__name__} routes with RoutingMethodType.Renormalize "
+                f"only, got {routing.method!r}."
+            )
+        # FLASHINFER_CAKE_STEPFUN_FULL_PATH (``0`` names the removed FC1-only
+        # hybrid and raises), the reserved overlap SMs of the cooperative router
+        # and the NVFP4 4over6 recipe, resolved once per runner.
+        self._cake_knobs = _resolve_cake_stepfun_knobs(self.config)
+
+    def _build(self) -> None:
+        from ..api_logging import warn_experimental_backend_once
+        from ..experimental.cake_stepfun_moe import cake_backend
+        from .backends.trtllm.sm100_runner import MoERunner as _TuningRunner
+
+        self._cake = cake_backend
+        self._cake_arch = cake_backend.arch_for(self.device)
+        self._module = _CakeStepFunTuningModule(_TuningRunner)
+        warn_experimental_backend_once("fused_moe", "cake_stepfun")
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        self._validate_pack_contract(act)
+        view = weights.get_view(self.backend_key)
+        if view.get("gemm1_clamp_limit") is None:
+            raise ValueError(
+                f"{type(self).__name__} requires the per-expert gemm1_clamp_limit "
+                "produced by CakeStepFunConfig.prepare_weights in the 'cake_stepfun' view."
+            )
+        self._check_routing_protocol(act)
+        return super().pack_inputs(act, weights)
+
+    def _check_routing_protocol(self, act: MoEActivationPack) -> None:
+        """Reject routing protocols the exported Cake routing / finalize kernels do not serve."""
+        name = type(self).__name__
+        mode = act.routing_input_mode
+        if mode is RoutingInputMode.FromLogits:
+            kind = "scores"
+        elif mode is RoutingInputMode.UnpackedPrecomputed:
+            kind = "topk_ids"
+        else:
+            raise NotImplementedError(
+                f"{name} routes from logits (RoutingInputMode.FromLogits) or from "
+                "unpacked pre-computed top-k ids and weights "
+                "(RoutingInputMode.UnpackedPrecomputed); the Cake router has no "
+                f"variant for routing_input_mode={mode!r}."
+            )
+        if act.routing_bias is not None:
+            raise NotImplementedError(
+                f"{name}: the Cake router takes no routing bias (Renormalize)."
+            )
+        inputs = self._cake.routing_inputs()
+        if kind not in inputs:
+            raise NotImplementedError(
+                f"{name}: the generated inventory has no routing kernel reading "
+                f"{kind} (exported routing inputs: {', '.join(inputs) or 'none'}), "
+                f"so routing_input_mode={mode!r} is unavailable."
+            )
+        if (
+            mode is RoutingInputMode.UnpackedPrecomputed
+            and act.topk_weights is not None
+        ):
+            weights_dtype = {
+                torch.float32: "float32",
+                torch.bfloat16: "bfloat16",
+            }.get(act.topk_weights.dtype, str(act.topk_weights.dtype))
+            dtypes = self._cake.finalize_weight_dtypes()
+            if weights_dtype not in dtypes:
+                raise NotImplementedError(
+                    f"{name}: the generated inventory has no finalize kernel reading "
+                    f"{weights_dtype} expert weights (exported: "
+                    f"{', '.join(dtypes) or 'none'}); pass topk_weights in an "
+                    "exported dtype."
+                )
+
+    def _problem_size(self, inputs: List[torch.Tensor]) -> tuple[int, int]:
+        """``(num_tokens, hidden_size)`` of a packed (or autotuner-bucketed) input list."""
+        from .core import MoeRunnerInputs
+
+        moe_inputs = MoeRunnerInputs.from_list(list(inputs))
+        per_byte = self._cake.act_per_byte(self.family())
+        return (
+            int(moe_inputs.hidden_states.shape[0]),
+            int(moe_inputs.hidden_states.shape[1]) * per_byte,
+        )
+
+    def get_valid_tactics(  # type: ignore[override]
+        self, inputs: List[torch.Tensor], profile: Any
+    ) -> List[Any]:
+        """The tiles exported for the family in both GEMM stages that pass the shape
+        rules (``cake_backend.plans_for``); empty when no tile is servable."""
+        self._require_built()
+        num_tokens, hidden_size = self._problem_size(inputs)
+        try:
+            plans = self._cake.plans_for(
+                self.family(), num_tokens, hidden_size, self._intermediate_size
+            )
+        except ValueError:
+            return []
+        return [plan.tile_n for plan in plans]
+
+    def default_tactic(self, inputs: List[torch.Tensor]) -> Any:
+        """Tactic ``forward`` runs for ``tactic=-1``: ``cake_backend.default_plan``, the
+        planner's centre tile applied to the exported ladder."""
+        self._require_built()
+        num_tokens, hidden_size = self._problem_size(inputs)
+        try:
+            plan = self._cake.default_plan(
+                self.family(), num_tokens, hidden_size, self._intermediate_size
+            )
+        except ValueError as error:
+            raise NotImplementedError(
+                f"{type(self).__name__} has no exported Cake kernel for this problem: "
+                f"{error}"
+            ) from None
+        return plan.tile_n
+
+    def _resolve_tactic(self, inputs: List[torch.Tensor], tactic: Any) -> int:
+        if tactic == -1:
+            return int(self.default_tactic(inputs))
+        return int(tactic)
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor | List[torch.Tensor]:
+        self._require_built()
+        return self._forward_inner(
+            inputs, tactic, do_preparation, kwargs.pop("launch_state", None)
+        )
+
+    def _forward_inner(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any,
+        do_preparation: bool,
+        launch_state: _TrtllmLaunchState | None = None,
+    ) -> torch.Tensor | List[torch.Tensor]:
+        from .core import MoeRunnerInputs
+
+        if launch_state is None:
+            launch_state = getattr(inputs, "launch_state", None)
+        if not isinstance(launch_state, _TrtllmLaunchState):
+            raise RuntimeError(
+                "Cake StepFun forward requires the launch state returned by pack_inputs."
+            )
+        # The Cake path has no separate preparation step: every call prepares
+        # (validation, buffer set, binding) and launches.
+        del do_preparation
+        static = launch_state.static_kwargs
+        moe_inputs = MoeRunnerInputs.from_list(list(inputs))
+        mode = static["routing_input_mode"]
+        if static.get("routing_bias") is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__}: the Cake router takes no routing bias."
+            )
+        if moe_inputs.gemm1_lora_delta is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support gemm1_lora_delta."
+            )
+        if mode is RoutingInputMode.FromLogits:
+            routing_logits = moe_inputs.routing_logits
+            topk_ids = topk_weights = None
+        elif mode is RoutingInputMode.UnpackedPrecomputed:
+            routing_logits = None
+            topk_ids = moe_inputs.topk_ids
+            topk_weights = moe_inputs.expert_weights
+        else:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support routing_input_mode={mode!r}."
+            )
+        do_finalize = bool(static["do_finalize"])
+
+        def scalar(name: str, fp8_name: str) -> torch.Tensor | None:
+            # The per-tensor FP8 view spells the activation scalars ``output*_scales_*``.
+            value = static.get(name)
+            return value if value is not None else static.get(fp8_name)
+
+        launch = self._cake.prepare_stepfun_moe(
+            family=self.family(),
+            hidden_states=moe_inputs.hidden_states,
+            hidden_states_scale=moe_inputs.hidden_states_scale,
+            gemm1_weights=static["gemm1_weights"],
+            gemm1_weights_scale=static.get("gemm1_weights_scale"),
+            output1_scale_scalar=scalar(
+                "output1_scale_scalar", "output1_scales_scalar"
+            ),
+            output1_scale_gate_scalar=scalar(
+                "output1_scale_gate_scalar", "output1_scales_gate_scalar"
+            ),
+            gemm1_clamp_limit=static["gemm1_clamp_limit"],
+            per_token_scale=moe_inputs.per_token_scale,
+            gemm2_weights=static["gemm2_weights"],
+            gemm2_weights_scale=static.get("gemm2_weights_scale"),
+            output2_scale_scalar=scalar(
+                "output2_scale_scalar", "output2_scales_scalar"
+            ),
+            routing_logits=routing_logits,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            num_experts=int(static["num_experts"]),
+            top_k=int(self.config.routing.top_k),
+            local_expert_offset=int(static["local_expert_offset"]),
+            local_num_experts=int(self._num_local_experts),
+            plan=self._resolve_tactic(inputs, tactic),
+            output=moe_inputs.output if do_finalize else None,
+            do_finalize=do_finalize,
+            enable_pdl=bool(static["enable_pdl"]),
+            reserved_sms=int(self._cake_knobs["reserved_sms"]),
+            global_scale_inv=float(self._cake_knobs["global_scale_inv"]),
+        )
+        launch.launch()
+        if do_finalize:
+            return moe_inputs.output
+        return launch.outputs()
+
+    def _cache_key_extras(self) -> tuple:
+        # The runner name and the Cake family keep the tactic spaces apart.
+        return (type(self).__name__, self.family()) + super()._cache_key_extras()
+
+
+class CakeStepFunNvfp4Runner(CakeStepFunRunner, TrtllmFp4RoutedRunner):
+    """NVFP4 StepFun on the Cake programs (E2m1 output; bf16 output with fp32
+    per-token scales as the ``nvfp4_bf16tok`` family)."""
+
+    cake_family: ClassVar[str] = "nvfp4"
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
+        (QuantFormat.NVFP4, QuantFormat.NVFP4),
+    )
+    supported_activation_classes_by_quant: ClassVar[
+        dict[tuple[QuantFormat, QuantFormat], tuple[type[ActivationConfig], ...]]
+    ] = {
+        (QuantFormat.NVFP4, QuantFormat.NVFP4): (SwiGLUStep,),
+    }
+    supports_fused_shared_experts = False
+    supports_per_token_scale = True
+
+
+class CakeStepFunBf16Runner(CakeStepFunRunner, TrtllmBf16RoutedRunner):
+    """BF16 StepFun on the Cake programs (BlockMajorK weights)."""
+
+    cake_family: ClassVar[str] = "bf16"
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
+        (QuantFormat.BF16, QuantFormat.BF16),
+    )
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLUStep,
+    )
+    supports_fused_shared_experts = False
+    supports_per_token_scale = False
+
+
+class CakeStepFunFp8PerTensorRunner(CakeStepFunRunner, TrtllmFp8PerTensorRunner):
+    """Per-tensor FP8 StepFun on the Cake programs (raw-unit clamp limits)."""
+
+    cake_family: ClassVar[str] = "fp8"
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
+        (QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),
+    )
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLUStep,
+    )
+    supports_fused_shared_experts = False
+    supports_per_token_scale = False
+
+
+class CakeStepFunMxfp8Runner(CakeStepFunRunner, TrtllmFp8BlockRunner):
+    """MXFP8 StepFun on the Cake programs (UE8M0 block scales)."""
+
+    cake_family: ClassVar[str] = "mxfp8"
+    supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
+        (QuantFormat.MXFP8, QuantFormat.MXFP8),
+    )
+    supported_activation_classes_by_quant: ClassVar[
+        dict[tuple[QuantFormat, QuantFormat], tuple[type[ActivationConfig], ...]]
+    ] = {
+        (QuantFormat.MXFP8, QuantFormat.MXFP8): (SwiGLUStep,),
+    }
+    supports_fused_shared_experts = False
+    supports_per_token_scale = False
+
+
+_CAKE_STEPFUN_RUNNERS: tuple[type[CakeStepFunRunner], ...] = (
+    CakeStepFunNvfp4Runner,
+    CakeStepFunBf16Runner,
+    CakeStepFunFp8PerTensorRunner,
+    CakeStepFunMxfp8Runner,
+)
+CakeStepFunRunner.supported_quant_variants = tuple(
+    variant
+    for runner in _CAKE_STEPFUN_RUNNERS
+    for variant in runner.supported_quant_variants
+)
+CakeStepFunRunner.supports_per_token_scale = any(
+    runner.supports_per_token_scale for runner in _CAKE_STEPFUN_RUNNERS
+)
+CakeStepFunRunner.supported_activation_classes_by_quant = {
+    pair: (SwiGLUStep,)
+    for runner in _CAKE_STEPFUN_RUNNERS
+    for pair in runner.supported_quant_variants
+}
+
+
+# ---------------------------------------------------------------------------
 # Prims-TS runner — TRT-LLM routing/finalize + Prims-TS GEMM
 # ---------------------------------------------------------------------------
 
@@ -6831,15 +8042,19 @@ class TrtllmBf16RoutedRunner(_TrtllmRunnerBase):
 class PrimsTsRunner(_TrtllmRunnerBase):
     """Unified adapter over the inner ``PrimsTs*MoERunner`` classes.
 
-    Routing and finalize stay on the TRT-LLM Gen module loaded by
-    ``_TrtllmRunnerBase._build``. The middle GEMM is the Prims-TS CuTe-DSL
+    Routing uses the TRT-LLM Gen module. Rubin non-swap-AB 512/1024 tactics
+    can fuse finalize into FC2.
+    Other tactics retain the separate finalizer. GEMMs use the Prims-TS CuTe-DSL
     batched path. Weight and activation layouts match the corresponding
     TRT-LLM prepare helpers, except DeepSeekFp8 weight payloads, which are
-    shuffled with epilogue tile 64.
+    shuffled with epilogue tile 64, and the BlockMajorK MXFP4×MXFP8 weights
+    of ``PrimsTsConfig.prepare_weights``. FP4 weights are accepted in either
+    layout.
     """
 
     backend_key = "prims_ts"
     supports_per_token_scale = True
+    accepts_block_major_k_fp4_weights = True
     supported_routing_modes = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
@@ -6858,18 +8073,42 @@ class PrimsTsRunner(_TrtllmRunnerBase):
     supported_activation_classes_by_quant: ClassVar[
         dict[tuple[QuantFormat, QuantFormat], tuple[type[ActivationConfig], ...]]
     ] = {
-        (QuantFormat.NVFP4, QuantFormat.NVFP4): (SwiGLU, GeGLU, SiTU, ReLU2),
-        (QuantFormat.MXFP4, QuantFormat.MXFP8): (SwiGLU, GeGLU, SiTU, ReLU2),
+        (QuantFormat.NVFP4, QuantFormat.NVFP4): (
+            SwiGLU,
+            GeGLU,
+            SiTU,
+            ReLU2,
+            SiLU,
+        ),
+        (QuantFormat.MXFP4, QuantFormat.MXFP8): (
+            SwiGLU,
+            GeGLU,
+            SiTU,
+            ReLU2,
+            SiLU,
+        ),
         (QuantFormat.MXFP4, QuantFormat.BF16): (SwiGLU,),
-        (QuantFormat.BF16, QuantFormat.BF16): (SwiGLU, ReLU2),
-        (QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor): (SwiGLU, ReLU2),
+        (QuantFormat.BF16, QuantFormat.BF16): (SwiGLU, ReLU2, SiLU),
+        (QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor): (
+            SwiGLU,
+            ReLU2,
+            SiLU,
+        ),
         (QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8): (SwiGLU,),
-        (QuantFormat.MXFP8, QuantFormat.MXFP8): (SwiGLU, GeGLU, ReLU2),
+        (QuantFormat.MXFP8, QuantFormat.MXFP8): (
+            SwiGLU,
+            GeGLU,
+            ReLU2,
+            SiLU,
+        ),
     }
 
     def _check_support(self) -> None:
         super()._check_support()
-        from flashinfer.prims_ts.utils import is_prims_ts_available
+        from flashinfer.prims_ts.utils import (
+            is_prims_ts_arch_available,
+            is_prims_ts_available,
+        )
         from flashinfer.tllm_enums import RoutingMethodType
         from flashinfer.utils import get_compute_capability
 
@@ -6882,8 +8121,19 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         arch = compute_capability[0] * 10 + compute_capability[1]
         if arch not in _PRIMS_TS_ARCHS:
             raise NotImplementedError(
-                f"{type(self).__name__} is enabled only on SM100/SM103, "
+                f"{type(self).__name__} is enabled only on SM100/SM103/SM107, "
                 f"got SM{compute_capability[0]}{compute_capability[1]}."
+            )
+        if arch == 107 and not is_prims_ts_arch_available(*compute_capability):
+            raise RuntimeError(
+                f"PrimsTsRunner requires a CuTe DSL that natively targets SM{arch}."
+            )
+        if arch == 107 and self.config.quant.pair != (
+            QuantFormat.NVFP4,
+            QuantFormat.NVFP4,
+        ):
+            raise NotImplementedError(
+                "PrimsTsRunner on SM107 is qualified for NVFP4×NVFP4 only."
             )
         if self.config.experts.intermediate_size % 128 != 0:
             raise NotImplementedError(
@@ -6973,14 +8223,115 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         self._enable_pdl = enable_pdl
         self._inner: Any = None
 
-    def _weight_layout(self) -> int:
+    def _cache_key_extras(self) -> tuple:
+        extras = super()._cache_key_extras()
+        if self._is_rubin_nvfp4():
+            extras += (self.config.finalize.use_fused_finalize,)
+        return (*extras, get_compute_capability(self.device))
+
+    def legacy_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+        """Older Blackwell entries used the base MoE key without architecture or layout."""
+        if get_compute_capability(self.device) in ((10, 0), (10, 3)):
+            return (super()._cache_key_extras(),)
+        return ()
+
+    def validate_cached_tactic(self, inputs, tactic) -> bool:
+        """Check launch compatibility, including tactics outside today's tuning shortlist."""
+        from .shared.inputs import MoeRunnerInputs
+
+        state = self.launch_state_for(inputs)
+        if not isinstance(state, _TrtllmLaunchState) or self._inner is None:
+            return False
+        try:
+            self._inner._check_tactic_geometry(
+                tactic, MoeRunnerInputs.from_list(inputs), state.static_kwargs
+            )
+        except (TypeError, ValueError, IndexError):
+            return False
+        return True
+
+    def validate_tactic(self, inputs, tactic) -> bool:
+        state = self.launch_state_for(inputs)
+        if isinstance(state, _TrtllmLaunchState) and self._expert_bias_key(
+            state.static_kwargs
+        ):
+            return self.validate_cached_tactic(inputs, tactic)
+        return True
+
+    def _expert_bias_key(self, options: Mapping[str, Any]) -> tuple:
+        fc1 = options.get("gemm1_bias") is not None
+        fc2 = options.get("gemm2_bias") is not None
+        if (fc1 or fc2) and self._is_rubin_nvfp4():
+            return ("expert_bias", fc1, fc2)
+        return ()
+
+    def _effective_fused_finalize(self, **overrides) -> bool:
+        """Resolve the call mode before packing with the execution predicate."""
+        if not self._is_rubin_nvfp4():
+            return False
+        from flashinfer.prims_ts.moe.epilogue_policy import fused_finalize_requested
+
+        options = dict(
+            use_fused_finalize=self.config.finalize.use_fused_finalize,
+            do_finalize=self.config.finalize.do_finalize,
+        )
+        options.update(overrides)
+        return fused_finalize_requested(self._inner or self, options)
+
+    def _input_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+        if self._pair != (QuantFormat.NVFP4, QuantFormat.NVFP4):
+            return ()
+        state = self.launch_state_for(inputs)
+        options = state.static_kwargs if isinstance(state, _TrtllmLaunchState) else {}
+        extras: tuple = ("weight_layout", options["weight_layout"]) if options else ()
+        if self._is_rubin_nvfp4():
+            extras += (
+                "effective_fused_finalize",
+                self._effective_fused_finalize(**options),
+            ) + self._expert_bias_key(options)
+        return extras
+
+    def _is_rubin_nvfp4(self) -> bool:
+        return self._pair == (
+            QuantFormat.NVFP4,
+            QuantFormat.NVFP4,
+        ) and get_compute_capability(self.device) == (10, 7)
+
+    def _weight_layout(self, view: dict) -> int:
         from flashinfer.tllm_enums import WeightLayout
 
         if self._pair == (QuantFormat.BF16, QuantFormat.BF16):
             return int(WeightLayout.BlockMajorK)
+        # FP4 weights are MajorK [experts, Mn, K_bytes] or BlockMajorK
+        # [experts, K_bytes / block, Mn, block]; the rank tells them apart.
+        if (
+            self._pair[0] in (QuantFormat.NVFP4, QuantFormat.MXFP4)
+            and view["gemm1_weights"].dim() == 4
+        ):
+            return int(WeightLayout.BlockMajorK)
         return int(WeightLayout.MajorK)
 
-    def _ensure_inner(self, hidden_size: int) -> None:
+    def _validate_fp4_tensors(self, act, view, hidden_size):
+        if self._is_rubin_nvfp4():
+            if view["gemm1_weights"].dim() != view["gemm2_weights"].dim():
+                raise ValueError(
+                    "gemm1_weights and gemm2_weights must use the same layout."
+                )
+            for name, k in (
+                ("gemm1_weights", hidden_size),
+                ("gemm2_weights", self._intermediate_size),
+            ):
+                weight = view[name]
+                if weight.dim() == 4 and (
+                    k % 256 or weight.size(-1) != 128 or not weight.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"{name} must have contiguous BlockMajorK storage with "
+                        "128-byte K blocks and K divisible by 256."
+                    )
+        return super()._validate_fp4_tensors(act, view, hidden_size)
+
+    def _ensure_inner(self, hidden_size: int, weight_layout: int) -> None:
         self._require_built()
         if self._inner is not None:
             return
@@ -7005,7 +8356,7 @@ class PrimsTsRunner(_TrtllmRunnerBase):
             intermediate_size=self._intermediate_size,
             activation_type=self._activation_type,
             use_shuffled_weight=True,
-            weight_layout=self._weight_layout(),
+            weight_layout=weight_layout,
             num_experts=self.config.routing.num_experts,
         )
         pair = self._pair
@@ -7015,6 +8366,7 @@ class PrimsTsRunner(_TrtllmRunnerBase):
             self._inner = PrimsTsNvfp4MoERunner(
                 **common,
                 use_per_token_scaling=self._per_token,
+                use_fused_finalize=self.config.finalize.use_fused_finalize,
             )
         elif pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
             self._inner = PrimsTsMxfp4Mxfp8MoERunner(**common)
@@ -7042,8 +8394,8 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         self, inputs: List[torch.Tensor], profile: Any
     ) -> List[Any]:
         self._require_built()
-        # Under autotune the pack's ``inputs_pre_hook`` has already synced the
-        # inner extras; a direct call with the packed list syncs here.
+        # Profiling inputs retain the candidate's immutable launch state, even
+        # if another forward has updated the inner runner since preparation.
         self._sync_inner_static_extras(getattr(inputs, "launch_state", None))
         return self._inner.get_valid_tactics(inputs, profile)
 
@@ -7053,7 +8405,50 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         # launch state of the call being tuned or launched, never from a
         # previous pack.
         if isinstance(launch_state, _TrtllmLaunchState) and self._inner is not None:
+            from flashinfer.tllm_enums import WeightLayout
+
             self._inner.set_cache_key_static_extras(**launch_state.static_kwargs)
+            # The weight layout follows the view, so the tactics are enumerated
+            # and launched for the weights of this call.
+            self._inner.weight_layout = WeightLayout(
+                launch_state.static_kwargs["weight_layout"]
+            )
+
+    def _bind_tuning_config(
+        self, tuning_config: TuningConfig, launch_state: _TrtllmLaunchState
+    ) -> TuningConfig:
+        # The autotuner calls get_valid_tactics(tensors, profile) with no
+        # launch kwargs, but runs inputs_pre_hook first; retain this pack's
+        # static extras on the synthesized inputs through the cache write.
+        inner, inner_hook = self._inner, tuning_config.inputs_pre_hook
+
+        def _bind_static_extras(tensors: List[torch.Tensor]) -> List[torch.Tensor]:
+            inner.set_cache_key_static_extras(**launch_state.static_kwargs)
+            tensors = inner_hook(tensors) if inner_hook is not None else tensors
+            return _TrtllmPackedInputs(
+                tensors, tuning_config=tuning_config, launch_state=launch_state
+            )
+
+        return dataclasses.replace(tuning_config, inputs_pre_hook=_bind_static_extras)
+
+    def precompile_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        tactics: List[Any],
+        profile: Any,
+        **kwargs: Any,
+    ) -> bool:
+        """Compile the GEMMs of every tactic before the autotuner profiles them."""
+        self._require_built()
+        launch_state = kwargs.pop("launch_state", None)
+        if launch_state is None:
+            launch_state = getattr(inputs, "launch_state", None)
+        if not isinstance(launch_state, _TrtllmLaunchState) or self._inner is None:
+            return False
+        self._sync_inner_static_extras(launch_state)
+        return self._inner.precompile_tactics(
+            inputs, tactics, profile, **launch_state.static_kwargs
+        )
 
     def forward(
         self,
@@ -7211,22 +8606,9 @@ class PrimsTsRunner(_TrtllmRunnerBase):
 
         per_token_scale = None
         if is_fp4:
+            # MXFP4xMXFP8 keeps the compact TRT-LLM UE8M0 row here;
+            # PrimsTsMxfp4Mxfp8MoERunner pads it to the GEMM's row stride.
             hidden_states_scale = self._validate_fp4_tensors(act, v, hidden_size)
-            if pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
-                # TRT-LLM stores a compact linear UE8M0 row. The Prims-TS
-                # MXFP8 activation GEMM reads K-blocks rounded up to 16.
-                # Padding happens on every pack_inputs, including the hot
-                # forward path: one allocation, fill, and copy per call, so
-                # the public activation pack can stay the shared TRT-LLM layout.
-                from flashinfer.prims_ts.moe.runner import (
-                    _pad_mxfp8_linear_scale_for_prims,
-                )
-
-                hidden_states_scale = _pad_mxfp8_linear_scale_for_prims(
-                    hidden_states_scale,
-                    num_tokens=num_tokens,
-                    hidden_size=hidden_size,
-                ).view(torch.float8_e4m3fn)
             if is_nvfp4:
                 if self._per_token and act.per_token_scale is None:
                     raise RuntimeError(
@@ -7261,13 +8643,30 @@ class PrimsTsRunner(_TrtllmRunnerBase):
 
         routing_logits, routing_bias, topk_ids, expert_weights = self._pack_routing(act)
 
-        output = act.hidden_states_q.new_empty(
-            (
-                num_tokens,
-                hidden_size if self.config.finalize.do_finalize else 0,
-            ),
-            dtype=torch.bfloat16,
-        )
+        output = act.output if self.config.finalize.do_finalize else None
+        if output is None:
+            output = act.hidden_states_q.new_empty(
+                (
+                    num_tokens,
+                    hidden_size if self.config.finalize.do_finalize else 0,
+                ),
+                dtype=torch.bfloat16,
+            )
+        elif (
+            output.dtype != torch.bfloat16
+            or tuple(output.shape) != (num_tokens, hidden_size)
+            or not output.is_contiguous()
+            or output.device != act.hidden_states_q.device
+            # The finalize kernels store 16-byte vectors.
+            or output.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"{type(self).__name__} output must be a contiguous, 16-byte "
+                f"aligned bfloat16 [{num_tokens}, {hidden_size}] tensor on "
+                f"{act.hidden_states_q.device}, got {output.dtype} "
+                f"{tuple(output.shape)} on {output.device} at "
+                f"{output.data_ptr():#x}."
+            )
         moe_inputs = MoeRunnerInputs(
             output=output,
             routing_logits=routing_logits,
@@ -7296,8 +8695,9 @@ class PrimsTsRunner(_TrtllmRunnerBase):
             routed_scaling_factor=routing.routed_scaling_factor,
             routing_method_type=int(routing.method),
             use_shuffled_weight=True,
-            weight_layout=self._weight_layout(),
+            weight_layout=self._weight_layout(v),
             do_finalize=self.config.finalize.do_finalize,
+            zero_rows_without_local_expert=act.zero_rows_without_local_expert,
             enable_pdl=self._enable_pdl,
             activation_type=self._activation_type,
             norm_topk_prob=True,
@@ -7328,7 +8728,7 @@ class PrimsTsRunner(_TrtllmRunnerBase):
                 ),
             )
 
-        self._ensure_inner(hidden_size)
+        self._ensure_inner(hidden_size, static_kwargs["weight_layout"])
         if is_nvfp4:
             support_fn = is_prims_ts_nvfp4_supported
         elif pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
@@ -7357,18 +8757,7 @@ class PrimsTsRunner(_TrtllmRunnerBase):
             tuning_kwargs["act_sf_layout"] = SfLayout.layout_linear
         tuning_config = self._inner._make_tuning_config(moe_inputs, **tuning_kwargs)
         launch_state = _TrtllmLaunchState(static_kwargs)
-        # The autotuner calls get_valid_tactics(tensors, profile) with no
-        # launch kwargs, but runs inputs_pre_hook first; bind this pack's
-        # static extras there so tuning never reads another pack's state.
-        inner, inner_hook = self._inner, tuning_config.inputs_pre_hook
-
-        def _bind_static_extras(tensors: List[torch.Tensor]) -> List[torch.Tensor]:
-            inner.set_cache_key_static_extras(**launch_state.static_kwargs)
-            return inner_hook(tensors) if inner_hook is not None else tensors
-
-        tuning_config = dataclasses.replace(
-            tuning_config, inputs_pre_hook=_bind_static_extras
-        )
+        tuning_config = self._bind_tuning_config(tuning_config, launch_state)
         return _TrtllmPackedInputs(
             moe_inputs.to_list(),
             tuning_config=tuning_config,
@@ -7848,6 +9237,7 @@ class SM12xFp8Runner(MoERunner):
             topk_weights,
             self.config.routing.num_experts,
             workspace=workspace,
+            token_only=True,
         )
         self._fc1(
             a_q,
@@ -7858,6 +9248,7 @@ class SM12xFp8Runner(MoERunner):
             enable_pdl=enable_pdl,
             out_q=q1,
             out_sf=sf1,
+            token_map=token_map,
             **act_kwargs,
         )
         self._fc2(
@@ -7873,6 +9264,283 @@ class SM12xFp8Runner(MoERunner):
             out=output,
         )
         return output
+
+
+# ---------------------------------------------------------------------------
+# Specialized SM120 FP8 block-scale runner - agent-generated kernels,
+# fixed tactic
+# ---------------------------------------------------------------------------
+
+
+def _specialized_jit_nvcc_release() -> Optional[tuple]:
+    """CUDA release of the compiler the JIT build will actually invoke
+    (``FLASHINFER_NVCC`` override, else ``$cuda_home/bin/nvcc``), or ``None``
+    when that compiler cannot be run. Never substitutes torch's CUDA build
+    version: this probe gates a source build, not the runtime."""
+    import re
+    import subprocess
+
+    nvcc = os.environ.get("FLASHINFER_NVCC", "$cuda_home/bin/nvcc")
+    if "$cuda_home" in nvcc:
+        try:
+            from ..jit.cpp_ext import get_cuda_path
+
+            nvcc = nvcc.replace("$cuda_home", str(get_cuda_path()))
+        except Exception:
+            return None
+    try:
+        txt = subprocess.check_output([nvcc, "--version"], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    match = re.search(r"release (\d+)\.(\d+)", txt)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
+class SpecializedFp8BlockRunner(MoERunner):
+    """Adapter for the specialized (agent-generated) SM120 DeepSeek FP8 kernels.
+
+    Calls the kernels' own module
+    (``flashinfer.fused_moe.specialized.fp8_blockscale_moe_sm120``) directly
+    — the kernels are not CUTLASS kernels and do not route through
+    ``cutlass_fused_moe`` — so ``MoELayer``'s ``backend=auto`` cross-backend
+    autotune times and dispatches them as a first-class named candidate. The
+    module's shipped dispatch surface stays authoritative: its workload
+    allowlist gates construction (contract + validated device profile) and
+    per-call acceptance (``num_tokens``), its kill switch
+    (``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``) rejects the backend at
+    ``check_support`` and again inside the launch, and every launch goes
+    through ``maybe_run_specialized`` so the module's guard order and
+    dispatch statistics apply unchanged.
+    """
+
+    backend_key = "specialized_fp8_block"
+    supported_routing_modes = (RoutingInputMode.PackedPrecomputed,)
+    supported_quant_variants = ((QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8),)
+    supported_activation_classes = (SwiGLU,)
+    supports_expert_parallelism = False
+    required_weight_keys = (
+        "w13_weight",
+        "w13_weight_sf",
+        "w2_weight",
+        "w2_weight_sf",
+    )
+
+    def __init__(self, config: MoEConfig, device: torch.device):
+        super().__init__()
+        self.config = config
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        self.tuning_config = TuningConfig()
+
+    @staticmethod
+    def _spec_module():
+        from .specialized import fp8_blockscale_moe_sm120
+
+        return fp8_blockscale_moe_sm120
+
+    def _check_activation_parameters(self) -> None:
+        default = SwiGLU()
+        activation = self.config.activation
+        if not isinstance(activation, SwiGLU) or (
+            activation.alpha,
+            activation.beta,
+            activation.limit,
+        ) != (
+            default.alpha,
+            default.beta,
+            default.limit,
+        ):
+            raise NotImplementedError(
+                "the specialized SM120 FP8 block-scale backend supports only "
+                "default SwiGLU parameters."
+            )
+
+    def _check_support(self) -> None:
+        super()._check_support()
+        spec = self._spec_module()
+        # GPU-free checks first (kill switch, dispatch surface, contract), so
+        # a disabled or mis-configured backend is rejected without touching
+        # the device.
+        if os.environ.get(spec._DISABLE_ENV, "0") == "1":
+            raise RuntimeError(
+                "the specialized SM120 FP8 block-scale backend is disabled "
+                f"by {spec._DISABLE_ENV}=1."
+            )
+        allow = spec._load_allowlist()
+        if allow is None:
+            raise RuntimeError(
+                "the specialized SM120 FP8 block-scale dispatch surface "
+                "(workload allowlist) is unavailable."
+            )
+        routing = self.config.routing
+        contract = (
+            routing.num_experts,
+            routing.top_k,
+            self.config.experts.intermediate_size,
+        )
+        if contract != (spec._E, spec._TOPK, spec._I):
+            raise NotImplementedError(
+                "the specialized SM120 FP8 block-scale kernels serve only "
+                f"their generated contract num_experts={spec._E}, "
+                f"top_k={spec._TOPK}, intermediate_size={spec._I}; got "
+                f"num_experts={routing.num_experts}, top_k={routing.top_k}, "
+                f"intermediate_size={self.config.experts.intermediate_size}."
+            )
+        if not self.config.finalize.do_finalize:
+            raise NotImplementedError(
+                "the specialized SM120 FP8 block-scale backend requires "
+                "do_finalize=True."
+            )
+        if not self.config.finalize.use_fused_finalize:
+            raise NotImplementedError(
+                "the specialized SM120 FP8 block-scale backend requires "
+                "use_fused_finalize=True (finalize is fused into its FC2 "
+                "accumulation)."
+            )
+        # The JIT build happens on the dispatch path (outside check_support),
+        # so the toolchain must be rejected here: the kernels use
+        # cvt.rn.bf16x2.e4m3x2, which needs PTX ISA 9.2 (CUDA 13.2+). CUDA
+        # 13.0/13.1 would otherwise pass candidate selection and fail at the
+        # first forward's JIT build with no handler. A cached module artifact
+        # needs no compiler and is accepted as-is; otherwise the compiler the
+        # build will actually invoke (FLASHINFER_NVCC override, else
+        # $cuda_home/bin/nvcc) is probed directly — never torch's CUDA build
+        # version, which get_cuda_version substitutes when nvcc is missing
+        # and which says nothing about the ability to build.
+        if not spec.gen_specialized_fused_moe_fp8_blockscale_sm120_module().is_compiled:
+            toolkit = _specialized_jit_nvcc_release()
+            if toolkit is None:
+                raise RuntimeError(
+                    "the specialized SM120 FP8 block-scale backend has no "
+                    "cached module artifact and the JIT compiler "
+                    "(FLASHINFER_NVCC, else $CUDA_HOME/bin/nvcc) is "
+                    "unavailable; the module cannot be built."
+                )
+            if toolkit < (13, 2):
+                raise NotImplementedError(
+                    "the specialized SM120 FP8 block-scale backend JIT-builds "
+                    "an sm_120a module that requires the CUDA 13.2+ toolkit "
+                    "(PTX ISA 9.2 for cvt.rn.bf16x2.e4m3x2); the JIT-selected "
+                    f"nvcc is CUDA {toolkit[0]}.{toolkit[1]}."
+                )
+        # Device guards, mirroring the module's shipped dispatch surface.
+        cc = tuple(get_compute_capability(self.device))
+        if not (allow["min_cc"] <= cc <= allow["max_cc"]):
+            raise RuntimeError(
+                "the specialized SM120 FP8 block-scale kernels require "
+                f"compute capability {allow['min_cc']}..{allow['max_cc']}, "
+                f"got {cc}."
+            )
+        props = torch.cuda.get_device_properties(self.device)
+        if props.multi_processor_count != allow["sm_count"]:
+            raise RuntimeError(
+                "the specialized SM120 FP8 block-scale kernels are validated "
+                f"only for the {allow['sm_count']}-SM device profile; got "
+                f"{props.multi_processor_count} SMs."
+            )
+
+    def _build(self) -> None:
+        # Bind the module only; the sm_120a device module JIT-builds on the
+        # first dispatch (never under CUDA-graph capture — the flat guard's
+        # warmed-variant rule enforces that).
+        self._spec = self._spec_module()
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], profile: Any) -> List[Any]:
+        self._require_built()
+        return [-1]
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        allow = self._spec._load_allowlist()
+        x = act.hidden_states_q
+        return (
+            allow is not None
+            and x.ndim == 2
+            and x.shape[1] == self._spec._H
+            and act.num_tokens in allow["tokens"]
+        )
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        self._validate_pack_contract(act)
+        if act.hidden_states_q.dtype is not torch.bfloat16:
+            raise TypeError(
+                "the specialized SM120 FP8 block-scale backend requires BF16 "
+                "hidden states."
+            )
+        if act.hidden_states_scale is not None:
+            raise ValueError(
+                "the specialized SM120 FP8 block-scale backend requires "
+                "hidden_states_scale to be None."
+            )
+        _validate_prerouted_inputs(
+            act,
+            act.hidden_states_q.shape[0],
+            self.config.routing.top_k,
+            type(self).__name__,
+            allowed_weights_dtypes=(torch.float32,),
+            require_contiguous=True,
+        )
+        view = weights.get_view(self.backend_key)
+        missing = [key for key in self.required_weight_keys if key not in view]
+        if missing:
+            raise KeyError(
+                f"{self.backend_key} prepared weights are missing {missing}."
+            )
+        x = act.hidden_states_q
+        # The launch re-validates every operand through the module's guard
+        # (maybe_run_specialized); the output buffer is zeroed there.
+        output = torch.empty(
+            x.shape[0], x.shape[1], dtype=torch.bfloat16, device=x.device
+        )
+        return [
+            x,
+            act.topk_ids,
+            act.topk_weights,
+            view["w13_weight"],
+            view["w13_weight_sf"],
+            view["w2_weight"],
+            view["w2_weight_sf"],
+            output,
+        ]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if tactic != -1:
+            raise ValueError(
+                "the specialized SM120 FP8 block-scale backend supports only tactic -1."
+            )
+        x, ids, topk_weights, w13, w13_sf, w2, w2_sf, output = inputs
+        out, reason = self._spec.maybe_run_specialized(
+            input=x,
+            token_selected_experts=ids,
+            token_final_scales=topk_weights,
+            fc1_expert_weights=w13,
+            fc2_expert_weights=w2,
+            quant_scales=[w13_sf, w2_sf],
+            output=output,
+            context_ok=True,
+        )
+        if out is None:
+            # check_support and _accepts_shape admit only guard-passing
+            # calls, so a refusal here is a call-time state change (e.g. the
+            # kill switch flipped after layer construction); fail loudly
+            # rather than silently serve another kernel.
+            raise RuntimeError(
+                "the specialized SM120 FP8 block-scale backend refused the "
+                f"call: {reason}."
+            )
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -8094,6 +9762,7 @@ class SM12xMxfp8Mxfp4Runner(MoERunner):
             self.config.routing.num_experts,
             workspace=workspace,
             enable_pdl=enable_pdl,
+            token_only=True,
         )
         self._fc1(
             a_q,
@@ -8105,6 +9774,7 @@ class SM12xMxfp8Mxfp4Runner(MoERunner):
             enable_pdl=enable_pdl,
             out_q=q1,
             out_sf=sf1,
+            token_map=token_map,
             **act_kwargs,
         )
         self._fc2(
@@ -8124,6 +9794,36 @@ class SM12xMxfp8Mxfp4Runner(MoERunner):
 
 
 # ---------------------------------------------------------------------------
+def _sm12x_nvfp4_activation_kwargs(activation: ActivationConfig) -> dict[str, Any]:
+    if isinstance(activation, ReLU2):
+        return {"activation": ActivationType.Relu2}
+    if isinstance(activation, SwiGLU):
+        default = SwiGLU()
+        if activation.alpha != default.alpha or activation.beta != default.beta:
+            raise NotImplementedError(
+                "SM12x NVFP4 supports only default SwiGLU alpha and beta."
+            )
+        return {
+            "activation": ActivationType.Swiglu,
+            "swiglu_limit": (
+                None if activation.limit == default.limit else activation.limit
+            ),
+        }
+    if isinstance(activation, SiTU):
+        if activation.linear_scale is None or activation.clamp_limit is not None:
+            raise NotImplementedError(
+                "SM12x NVFP4 requires a finite SiTU linear scale and no clamp limit."
+            )
+        return {
+            "activation": ActivationType.Situ,
+            "situ_beta": activation.gate_scale,
+            "situ_linear_beta": activation.linear_scale,
+        }
+    raise NotImplementedError(
+        f"SM12x NVFP4 does not support {type(activation).__name__}."
+    )
+
+
 # SM12x NVFP4 x BF16 runner - shared cuTile NVFP4 weight view, fixed tactic
 # ---------------------------------------------------------------------------
 
@@ -8144,10 +9844,14 @@ class SM12xNvfp4Bf16Runner(MoERunner):
 
     backend_key = "sm12x_nvfp4_bf16"
     # A view prepared for the cuTile NVFP4 runners is the same tensors.
-    weight_view_keys = (backend_key, "cutile_nvfp4")
+    weight_view_aliases = ("cutile_nvfp4",)
+    weight_view_keys = (backend_key, *weight_view_aliases)
     supported_routing_modes = (RoutingInputMode.PackedPrecomputed,)
     supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.BF16),)
-    supported_activation_classes = (SwiGLU, ReLU2)
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+        ReLU2,
+    )
     supports_expert_parallelism = False
 
     def __init__(self, config: MoEConfig, device: torch.device):
@@ -8349,6 +10053,323 @@ class SM12xNvfp4Bf16Runner(MoERunner):
         return out[: getattr(inputs, "num_tokens", out.shape[0])]
 
 
+class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+    """Shape-aware CuTe-DSL W4A4 over canonical weights shared with W4A16.
+
+    BF16 hidden states are quantized to NVFP4 inside the op with the per-layer
+    activation global scales of the weight view (default 1). Default SwiGLU
+    and ReLU2 select between the monolithic and modular implementations on
+    188-SM devices. Non-default SwiGLU limits, SiTU and explicit PDL requests
+    use the modular operators. Calls retain hybrid token-bucket padding with
+    expert id -1 rows, which the router drops.
+    """
+
+    backend_key = "sm12x_nvfp4"
+    weight_view_keys = (backend_key, "cutile_nvfp4")
+    supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
+    supported_activation_classes = (SwiGLU, SiTU, ReLU2)
+
+    def __init__(self, config: MoEConfig, device: torch.device):
+        super().__init__(config, device)
+        self._unit_scale: Optional[torch.Tensor] = None
+        self._native_workspaces: dict[tuple[int, int], tuple[Any, ...]] = {}
+
+    def _check_activation_parameters(self) -> None:
+        _sm12x_nvfp4_activation_kwargs(self.config.activation)
+
+    def _check_support(self) -> None:
+        MoERunner._check_support(self)
+        from ..cute_dsl import is_cute_dsl_available
+        from ..jit.cpp_ext import get_cuda_version
+        from ..utils import get_compute_capability
+
+        if get_cuda_version().major < 13:
+            raise ValueError("SM12x NVFP4 requires CUDA 13 or later.")
+        if not is_cute_dsl_available():
+            raise RuntimeError("SM12x NVFP4 requires the CuTe DSL package.")
+        if get_compute_capability(self.device) not in ((12, 0), (12, 1)):
+            raise RuntimeError("SM12x NVFP4 requires SM120 or SM121.")
+        if not self.config.finalize.do_finalize:
+            raise NotImplementedError("SM12x NVFP4 requires do_finalize=True.")
+        if self.config.quant.per_token_scale:
+            raise NotImplementedError(
+                "SM12x NVFP4 quantizes BF16 inputs and takes no per-token scales."
+            )
+        inter = self.config.experts.intermediate_size
+        if inter % 64:
+            raise NotImplementedError(
+                f"SM12x NVFP4 requires intermediate_size % 64 == 0, got {inter}."
+            )
+        if self.config.activation.is_gated and inter % 128 and self._requires_native():
+            raise NotImplementedError(
+                "SM12x NVFP4 modular gated activations require "
+                "intermediate_size % 128 == 0."
+            )
+        if not self.config.activation.is_gated and inter < 128:
+            raise NotImplementedError(
+                f"SM12x NVFP4 ReLU2 requires intermediate_size >= 128, got {inter}."
+            )
+
+    def _build(self) -> None:
+        from ..utils import get_device_sm_count
+        from .cute_dsl.blackwell_sm12x import (
+            moe_fp4_fc1_act_q1,
+            moe_fp4_fc2_finalize,
+            moe_fp4_q0_route_triton,
+        )
+        from .cute_dsl.blackwell_sm12x.moe_nvfp4_w4a4 import (
+            allocate_workspace,
+            run_moe_w4a4,
+        )
+
+        self._run = run_moe_w4a4
+        self._allocate_workspace = allocate_workspace
+        self._fc1_module = moe_fp4_fc1_act_q1
+        self._fc2_module = moe_fp4_fc2_finalize
+        self._route_module = moe_fp4_q0_route_triton
+        self._num_sms = get_device_sm_count(self.device)
+
+    def _requires_native(self) -> bool:
+        activation = self.config.activation
+        return (
+            self.config.execution.enable_pdl is True
+            or isinstance(activation, SiTU)
+            or (isinstance(activation, SwiGLU) and activation != SwiGLU())
+        )
+
+    def _use_native(self, x: torch.Tensor, ids: torch.Tensor) -> bool:
+        if self._requires_native():
+            return True
+        activation = self.config.activation
+        inter = self.config.experts.intermediate_size
+        if activation.is_gated and inter % 128:
+            return False
+        if self._num_sms != 188:
+            return False
+        if isinstance(activation, ReLU2):
+            return True
+        experts = self.config.routing.num_experts
+        tile, _ = self._fc1_module.select_tactic(
+            total_rows=ids.numel(),
+            n=inter,
+            k=x.shape[1],
+            num_experts=experts,
+            num_sms=self._num_sms,
+        )
+        return tile[0] != 8 and (inter < 1024 or ids.numel() >= 96 * experts)
+
+    def _native_workspace(self, x: torch.Tensor, ids: torch.Tensor) -> tuple[Any, ...]:
+        key = tuple(x.shape)
+        scratch = self._native_workspaces.get(key)
+        if scratch is not None:
+            return scratch
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"{type(self).__name__} native workspace for token bucket "
+                f"{x.shape[0]} must be allocated before CUDA Graph capture; "
+                "warm this bucket first."
+            )
+        inter = self.config.experts.intermediate_size
+        experts = self.config.routing.num_experts
+        activation = _sm12x_nvfp4_activation_kwargs(self.config.activation)[
+            "activation"
+        ]
+        fc1_tile, gather = self._fc1_module.select_tactic(
+            total_rows=ids.numel(),
+            n=inter,
+            k=x.shape[1],
+            num_experts=experts,
+            num_sms=self._num_sms,
+            activation=activation,
+        )
+        fc2_tile = self._fc2_module.select_tile(
+            total_rows=ids.numel(),
+            n=x.shape[1],
+            k=inter,
+            num_experts=experts,
+            num_sms=self._num_sms,
+        )
+        if self._fc1_module.is_swapab(fc1_tile):
+            workspace = self._route_module.make_nvfp4_route_meta_workspace(
+                ids, experts, tile_m=fc1_tile[0]
+            )
+        elif gather:
+            workspace = self._route_module.make_nvfp4_route_meta_workspace(ids, experts)
+        else:
+            workspace = self._route_module.make_nvfp4_q0_route_workspace(
+                x, ids, experts
+            )
+        work = None
+        if self._fc2_module.is_swapab(fc2_tile):
+            if self._fc1_module.is_swapab(fc1_tile) and fc1_tile[0] == fc2_tile[0]:
+                work = (workspace.worklist, workspace.workcount)
+            else:
+                work = self._route_module.make_nvfp4_worklist_workspace(
+                    ids.numel(), experts, fc2_tile[0], self.device
+                )
+        q = torch.empty(
+            (ids.numel(), inter // 2), dtype=torch.uint8, device=self.device
+        )
+        sf = torch.zeros(
+            self._fc1_module.out_sf_shape(ids.numel(), inter, experts),
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        scratch = (workspace, q, sf, fc1_tile, fc2_tile, work)
+        self._native_workspaces[key] = scratch
+        return scratch
+
+    def _forward_native(self, inputs: List[torch.Tensor]) -> None:
+        out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
+        with torch.cuda.device(x.device):
+            workspace, q, sf, fc1_tile, fc2_tile, work = self._native_workspace(x, ids)
+            enable_pdl = self.config.execution.enable_pdl is not False
+            out.zero_()
+            offsets, token_map, route_weights, q, sf = (
+                self._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+                    x,
+                    ids,
+                    topk_weights,
+                    w1,
+                    s1,
+                    a1,
+                    g1,
+                    a2,
+                    tile=fc1_tile,
+                    workspace=workspace,
+                    enable_pdl=enable_pdl,
+                    out_q=q,
+                    out_sf=sf,
+                    **_sm12x_nvfp4_activation_kwargs(self.config.activation),
+                )
+            )
+            work_args = {}
+            if work is not None:
+                worklist, workcount = work
+                if worklist is not getattr(workspace, "worklist", None):
+                    self._route_module.build_nvfp4_worklist(
+                        offsets,
+                        worklist,
+                        workcount,
+                        fc2_tile[0],
+                        total_rows=ids.numel(),
+                    )
+                work_args = dict(worklist=worklist, workcount=workcount)
+            self._fc2_module.cute_dsl_sm12x_fc2_finalize_nvfp4(
+                q,
+                sf,
+                w2,
+                s2,
+                offsets,
+                token_map,
+                route_weights,
+                g2,
+                a2,
+                x.shape[0],
+                tile=fc2_tile,
+                tune=False,
+                enable_pdl=enable_pdl,
+                out=out,
+                **work_args,
+            )
+
+    def _activation_global_scale(
+        self, view: dict[str, torch.Tensor], key: str
+    ) -> torch.Tensor:
+        scale = view.get(key)
+        if scale is None:
+            if self._unit_scale is None:
+                self._unit_scale = torch.ones(
+                    1, dtype=torch.float32, device=self.device
+                )
+            return self._unit_scale
+        if scale.numel() != 1 or scale.dtype is not torch.float32:
+            raise ValueError(
+                f"{self.backend_key}: {key} must be a one-element FP32 tensor, got "
+                f"{scale.dtype} {tuple(scale.shape)}."
+            )
+        if scale.device != self.device:
+            raise ValueError(f"{self.backend_key}: {key} must be on {self.device}.")
+        return scale.reshape(1)
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        self._validate_pack_contract(act)
+        x = act.hidden_states_q
+        if x.ndim != 2 or x.dtype is not torch.bfloat16 or not x.is_contiguous():
+            raise TypeError(
+                f"{type(self).__name__} requires contiguous 2D BF16 hidden states."
+            )
+        if act.hidden_states_scale is not None or act.per_token_scale is not None:
+            raise ValueError(
+                f"{type(self).__name__} quantizes BF16 inputs itself and requires "
+                "activation scales None."
+            )
+        num_tokens, hidden_size = x.shape
+        if num_tokens == 0:
+            raise NotImplementedError(
+                f"{type(self).__name__} needs at least one token."
+            )
+        if hidden_size % 128:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires hidden_size % 128 == 0, "
+                f"got {hidden_size}."
+            )
+        _validate_prerouted_inputs(
+            act,
+            num_tokens,
+            self.config.routing.top_k,
+            type(self).__name__,
+            allowed_weights_dtypes=(torch.float32,),
+            require_contiguous=True,
+        )
+        ceiling = self.config.execution.tune_max_num_tokens
+        if num_tokens > ceiling:
+            raise ValueError(
+                f"num_tokens={num_tokens} exceeds tune_max_num_tokens={ceiling}."
+            )
+        view = self._weight_view(weights)
+        w1, s1, g1, w2, s2, g2 = self._canonical_weights(view, hidden_size)
+        a1 = self._activation_global_scale(view, "w1_input_global_scale")
+        a2 = self._activation_global_scale(view, "w2_input_global_scale")
+        ids, topk_weights = act.topk_ids, act.topk_weights
+        capacity = map_to_hybrid_bucket(num_tokens, ceiling)
+        if capacity != num_tokens:
+            pad_rows = capacity - num_tokens
+            x = torch.cat((x, x.new_zeros(pad_rows, hidden_size)))
+            ids = torch.cat((ids, ids.new_full((pad_rows, ids.shape[1]), -1)))
+            topk_weights = torch.cat(
+                (topk_weights, topk_weights.new_zeros(pad_rows, topk_weights.shape[1]))
+            )
+        packed = _SM12xNvfp4Bf16Inputs(
+            [x.new_empty(x.shape), x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2]
+        )
+        packed.num_tokens = num_tokens
+        return packed
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if tactic != -1:
+            raise ValueError(f"{type(self).__name__} supports only tactic -1.")
+        out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
+        if self._use_native(x, ids):
+            self._forward_native(inputs)
+        else:
+            workspace = self._workspace(x.shape[0], x.shape[1])
+            self._run(
+                x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2, out, workspace
+            )
+        return out[: getattr(inputs, "num_tokens", out.shape[0])]
+
+
 # ---------------------------------------------------------------------------
 # SM12x b12x runners - fixed tactic, existing wrapper delegation
 # ---------------------------------------------------------------------------
@@ -8520,12 +10541,23 @@ class _B12xRunner(MoERunner):
             source_format="modelopt",
         )
 
+    def _weight_view(self, weights: MoEWeightPack) -> dict[str, torch.Tensor]:
+        """The native view under ``backend_key``, or an identical-layout
+        alias (``weight_view_aliases``); the plain lookup's KeyError (listing
+        the available keys) is kept when none is registered."""
+        for key in self.weight_view_aliases:
+            if self.backend_key not in weights.native_views and key in (
+                weights.native_views
+            ):
+                return weights.get_view(key)
+        return weights.get_view(self.backend_key)
+
     def pack_inputs(
         self, act: MoEActivationPack, weights: MoEWeightPack
     ) -> List[torch.Tensor]:
         self._require_built()
         self._validate_pack_contract(act)
-        v = weights.get_view(self.backend_key)
+        v = self._weight_view(weights)
         self._validate_prepared_weights(v)
         # Only the packed weights are expert-major; SFs are swizzled, alphas may broadcast.
         for key in ("w1_weight", "w2_weight"):
@@ -8579,6 +10611,9 @@ class _B12xRunner(MoERunner):
         )
         if act.topk_weights.dtype != torch.float32:
             raise TypeError("b12x topk_weights must use torch.float32.")
+        return self._pack_validated(hidden_states, act, v)
+
+    def _pack_validated(self, hidden_states, act, v):
         self._prepared_weights = v
         self._ensure_inner(hidden_states.shape[1], hidden_states.shape[0])
         return [hidden_states, act.topk_ids, act.topk_weights]
@@ -8637,14 +10672,22 @@ class B12xW4A16Runner(_B12xRunner):
     Supports expert parallelism over a contiguous expert shard
     (``ExpertConfig.local_expert_offset`` / ``local_num_experts``): each rank
     computes a zero-filled partial that the caller sums across the EP group.
+
+    Weights: the ``b12x_w4a16`` view only (swizzled 128-row-padded block
+    scales). The ``specialized_w4a16`` view stores scales row-major and
+    unpadded, so it is NOT an alias: each candidate needs its own prepared
+    view.
     """
 
     backend_key = "b12x_w4a16"
     supported_routing_modes = (RoutingInputMode.PackedPrecomputed,)
     supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.BF16),)
-    supported_activation_classes = (SwiGLU, ReLU2)
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+        ReLU2,
+    )
     supports_expert_parallelism = True
-    required_weight_keys = (
+    required_weight_keys: ClassVar[tuple[str, ...]] = (
         "w1_weight",
         "w1_weight_sf",
         "w1_alpha",
@@ -8652,6 +10695,522 @@ class B12xW4A16Runner(_B12xRunner):
         "w2_weight_sf",
         "w2_alpha",
     )
+
+
+class SpecializedW4A16Runner(B12xW4A16Runner):
+    """Unified SM120 adapter that calls the specialized agent-generated
+    NVFP4-W4A16 MoE kernels' own module directly
+    (:mod:`flashinfer.fused_moe.specialized_moe_nvfp4_w4a16_sm120`); the
+    kernels are not b12x kernels and do not route through ``b12x_fused_moe``
+    or ``B12xMoEWrapper``.
+
+    The runner serves EXACTLY the kernels' measured domain:
+    ``check_support`` gates the fixed contract (E=128, top_k=6, hidden=2688,
+    intermediate=1856, ReLU^2, SM120, CUDA >= 13.2 toolkit) and
+    ``_accepts_shape`` admits only the allowlisted token counts, so
+    ``MoELayer``'s ``backend=auto`` per-token-bucket shootout times the
+    specialized kernels on matching buckets — as a first-class named
+    candidate, including under autotune tuning mode — and never routes an
+    out-of-allowlist call here. A refusal after acceptance raises (with the
+    CUDA-graph warmup instruction for capture-state refusals) rather than
+    silently serving the call with another kernel: a backend carries only
+    its own behavior. The shootout times this runner under a CUDA graph like
+    every other candidate: the timing helper runs each candidate eagerly
+    before capturing it, which records the launch receipt capture requires.
+
+    The ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` kill switch rejects the
+    runner at support-check time and makes ``_accepts_shape`` decline every
+    call. Weights: the ``specialized_w4a16`` view only (row-major group-16
+    scales at the exact unpadded geometry, from
+    :meth:`SpecializedW4A16Config.prepare_weights`). The stock
+    ``b12x_w4a16`` view stores scales swizzled and 128-row-padded, so it is
+    NOT an alias; ``accepts`` additionally verifies the registered view's
+    shapes/dtypes/contiguity so an incompatible pack leaves this candidate
+    ineligible instead of raising while the shootout profiles it.
+
+    Weights travel with each packed call. Output and scratch are allocated
+    on the forward stream, including in the graph-private pool at capture.
+    """
+
+    backend_key = "specialized_w4a16"
+    single_flight_graph_replay: ClassVar[bool] = False
+    supported_routing_modes = (RoutingInputMode.PackedPrecomputed,)
+    supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.BF16),)
+    # The kernels' contract is the non-gated ReLU^2 geometry only.
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        ReLU2,
+    )
+    supports_expert_parallelism = False
+
+    def _check_support(self) -> None:
+        # Generic checks only (quant pair, activation class, routing mode,
+        # EP rejection): deliberately skip _B12xRunner's stock-path
+        # requirements — the specialized kernels need neither the CuTe DSL
+        # package nor SM121 support.
+        # Fused shared experts are rejected first, as the Cake runner does:
+        # these kernels serve ReLU2 only, and the base order would report
+        # the activation before the shared-experts rejection.
+        self._assert_shared_experts_supported()
+        super(_B12xRunner, self)._check_support()
+
+        from ..utils import get_compute_capability
+        from .specialized_moe_nvfp4_w4a16_sm120 import _C, _disabled
+
+        if _disabled():
+            raise NotImplementedError(
+                "the specialized W4A16 backend is disabled by "
+                "FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1."
+            )
+        routing = self.config.routing
+        intermediate = self.config.experts.intermediate_size
+        if (
+            routing.num_experts != _C["num_experts"]
+            or routing.top_k != _C["top_k"]
+            or intermediate != _C["intermediate_size"]
+        ):
+            raise NotImplementedError(
+                f"the specialized W4A16 kernels serve only the contract "
+                f"E={_C['num_experts']}, top_k={_C['top_k']}, "
+                f"intermediate_size={_C['intermediate_size']}; got "
+                f"E={routing.num_experts}, top_k={routing.top_k}, "
+                f"intermediate_size={intermediate}."
+            )
+        if list(get_compute_capability(self.device)) != _C["compute_capability"]:
+            raise RuntimeError(
+                f"the specialized W4A16 kernels require "
+                f"SM{_C['compute_capability'][0]}{_C['compute_capability'][1]}."
+            )
+        # cvt.rn.bf16x2.e2m1x2 needs a CUDA >= 13.2-line ptxas: reject the
+        # backend here so MoELayer reports the reason and auto selects among
+        # the remaining candidates instead of failing the JIT build later.
+        try:
+            from ..jit.cpp_ext import get_cuda_version
+
+            _v = get_cuda_version()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"{type(self).__name__}: CUDA toolkit version probe failed "
+                f"({type(exc).__name__})."
+            ) from exc
+        if (_v.major, _v.minor) < (13, 2):
+            raise RuntimeError(
+                f"{type(self).__name__} requires a CUDA >= 13.2 toolkit "
+                f"(cvt.rn.bf16x2.e2m1x2); got {_v.major}.{_v.minor}."
+            )
+        if not self.config.finalize.do_finalize:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires do_finalize=True."
+            )
+        # With JIT compilation disabled, a module absent from the prebuilt
+        # cache cannot exist in this deployment: that is "unsupported here",
+        # reported like the other rejections. Nothing is compiled by this
+        # probe; with JIT enabled the module is compiled in build(), where a
+        # failure propagates.
+        import os
+
+        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+            from ..jit.core import MissingJITCacheError
+            from .specialized_moe_nvfp4_w4a16_sm120 import _module
+
+            try:
+                _module()
+            except MissingJITCacheError as exc:
+                raise NotImplementedError(
+                    f"{type(self).__name__}: FLASHINFER_DISABLE_JIT is set and "
+                    "the specialized module is not in the prebuilt JIT cache."
+                ) from exc
+        self.activation = "relu2"
+
+    def _build(self) -> None:
+        """No b12x wrapper: forward drives the specialized module directly.
+        Build it at layer init, never inside a CUDA-graph capture. A failed
+        JIT build propagates and fails layer construction, as for every
+        other backend: it is never converted into a candidate rejection."""
+        self._wrapper_cls = None
+        from . import specialized_moe_nvfp4_w4a16_sm120 as _spec
+
+        if _spec._is_capturing(self.device):
+            raise RuntimeError(
+                "construct SpecializedW4A16Runner before CUDA-graph capture"
+            )
+        _spec._module()
+
+    @staticmethod
+    def _view_matches_contract(view: Any) -> bool:
+        """Cheap metadata check that ``view`` carries the kernels' documented
+        row-major unpadded layout (shapes, dtypes, contiguity). Memory
+        contents are unverifiable from metadata for any backend; this
+        excludes every structurally incompatible view (in particular the
+        swizzled 128-row-padded ``b12x_w4a16`` storage) at eligibility time."""
+        from . import specialized_moe_nvfp4_w4a16_sm120 as _spec
+
+        c = _spec._C
+        E, H, I = c["num_experts"], c["hidden_size"], c["intermediate_size"]
+
+        def _ok(t: Any, shape: tuple, dtype: torch.dtype) -> bool:
+            return (
+                isinstance(t, torch.Tensor)
+                and tuple(t.shape) == shape
+                and t.dtype == dtype
+                and t.is_contiguous()
+            )
+
+        try:
+            return (
+                _ok(view["w1_weight"], (E, I, H // 2), torch.uint8)
+                and _ok(view["w1_weight_sf"], (E, I, H // 16), torch.float8_e4m3fn)
+                and _ok(view["w1_alpha"], (E,), torch.float32)
+                and _ok(view["w2_weight"], (E, H, I // 2), torch.uint8)
+                and _ok(view["w2_weight_sf"], (E, H, I // 16), torch.float8_e4m3fn)
+                and _ok(view["w2_alpha"], (E,), torch.float32)
+            )
+        except (KeyError, TypeError):
+            return False
+
+    def accepts(self, act: MoEActivationPack, weights: MoEWeightPack) -> bool:
+        """Eligible only with a registered, layout-compatible
+        ``specialized_w4a16`` view: an absent or incompatible view declines
+        the candidate before the cross-backend shootout profiles it."""
+        view = weights.native_views.get(self.backend_key)
+        if view is None or not self._view_matches_contract(view):
+            return False
+        return self._accepts_shape(act)
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        from . import specialized_moe_nvfp4_w4a16_sm120 as _spec
+
+        if _spec._disabled():
+            return False
+        # Decline any pack the call-time guard would refuse, so it is
+        # excluded before profiling and winner selection instead of raising
+        # in forward (NVFP4xBF16 packs carry raw bf16 [T, H] activations).
+        x = act.hidden_states_q
+        if (
+            x.dim() != 2
+            or x.shape[1] != _spec._C["hidden_size"]
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+        ):
+            return False
+        t = act.num_tokens
+        return t in _spec._T_EXACT or t >= _spec._T_MIN_LARGE
+
+    def _pack_validated(self, hidden_states, act, v):
+        return [
+            hidden_states,
+            act.topk_ids,
+            act.topk_weights,
+            *(v[key] for key in self.required_weight_keys),
+        ]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if tactic != -1:
+            raise ValueError(f"{self.backend_key} supports only tactic -1.")
+        if len(inputs) != 3 + len(self.required_weight_keys):
+            raise ValueError(f"{self.backend_key}: expected inputs from pack_inputs.")
+        x, expert_ids, routing_weights = inputs[:3]
+        v = dict(zip(self.required_weight_keys, inputs[3:], strict=True))
+        output = torch.empty_like(x)
+
+        from . import specialized_moe_nvfp4_w4a16_sm120 as _spec
+
+        ok, reasons = _spec.specialized_support_reasons(
+            x,
+            v["w1_weight"],
+            v["w1_weight_sf"],
+            v["w2_weight"],
+            v["w2_weight_sf"],
+            expert_ids,
+            routing_weights,
+            self.config.routing.num_experts,
+            self.config.routing.top_k,
+            w1_alpha=v["w1_alpha"],
+            w2_alpha=v["w2_alpha"],
+            output=output,
+            activation=self.activation,
+            quant_mode="w4a16",
+            source_format="modelopt",
+        )
+        if ok:
+            _spec.dispatch_stats["specialized"] += 1
+            return _spec.run_specialized_moe_nvfp4_w4a16(
+                x,
+                v["w1_weight"],
+                v["w1_weight_sf"],
+                v["w1_alpha"],
+                v["w2_weight"],
+                v["w2_weight_sf"],
+                v["w2_alpha"],
+                expert_ids,
+                routing_weights,
+                output,
+            )
+        if any(reason.startswith("graph_capture") for reason in reasons):
+            # Never dispatch an uncached/unwarmed variant under capture, and
+            # never silently capture the slow fallback in its place.
+            raise RuntimeError(
+                f"{self.backend_key}: cannot serve this call during CUDA-graph "
+                f"capture ({', '.join(reasons)}); run "
+                "flashinfer.fused_moe.specialized_moe_nvfp4_w4a16_sm120."
+                "warmup(...) before capturing."
+            )
+        # _accepts_shape and check_support admit only guard-passing calls,
+        # so any other refusal here is a call-time state change. Raising
+        # keeps the backend honest: it never serves a call with a different
+        # kernel (a backend carries only its own behavior).
+        _spec.fallback_reasons.append(tuple(reasons))
+        raise RuntimeError(
+            f"{self.backend_key}: the specialized kernels declined an "
+            f"accepted call ({', '.join(reasons)})."
+        )
+
+
+class _W4A16LatentPackedInputs(list):
+    """Tensor-list ABI plus the weight view local to one latent-MoE call.
+
+    ``pack_inputs`` binds the prepared weight view to the object it returns
+    (the ``MoERunner`` per-call metadata convention), so interleaved
+    ``pack_inputs -> forward`` pairs cannot exchange weights. The autotuner's
+    profiling path synthesizes plain tensor lists; ``launch_kwargs_for``
+    carries the original packed call's view to those launches.
+    """
+
+    def __init__(self, inputs: List[torch.Tensor], *, weight_view) -> None:
+        super().__init__(inputs)
+        self.w4a16_latent_weight_view = weight_view
+
+
+class W4A16MxFp4LatentRunner(MoERunner):
+    """Unified SM90 adapter for the specialized W4A16 mxfp4 latent-MoE kernel.
+
+    Adapts the flat :func:`~flashinfer.fused_moe.w4a16_mxfp4_moe.
+    w4a16_mxfp4_latent_routed_moe` entry point to the :class:`MoELayer`
+    runner protocol. Every dispatch goes through the flat op with
+    ``backend="specialized"``, so its guards (argument consistency, 16-byte
+    alignment, CUDA-graph rules, the
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE`` kill switch, dispatch stats)
+    stay the single source of truth; this adapter re-encodes none of them.
+    Under the kill switch this runner reports itself ineligible
+    (``accepts`` → False) so the layer's winner selection never times a
+    disabled backend: explicit ``backend="specialized"`` raises when killed,
+    and the composable reference path belongs to the flat op (where killed
+    ``backend="auto"`` callers are still served), not to the layer.
+
+    The kernel is a fixed-geometry specialist; ``check_support`` pins the
+    config to it (``num_experts`` = E_local, ``top_k``, ``intermediate_size``
+    read from the flat module's constants) and ``_accepts_shape`` gates the
+    per-call hidden size and token envelope, so a pack the kernel cannot
+    serve never selects this runner. Expert parallelism is rejected: the
+    flat API's global-id / rank-partial semantics are not routable through
+    the layer.
+
+    The op has a single fixed tactic (``get_valid_tactics`` → ``[-1]``).
+    Only the flat ``backend="auto"`` form refuses tuning-mode calls (it must
+    not be enumerated into flat-path tactic tables); the explicit
+    ``backend="specialized"`` this runner dispatches runs under tuning mode,
+    so ``MoELayer``'s cross-backend shootout times the real fixed-tactic
+    dispatch with no tuner-state mutation.
+    """
+
+    backend_key = "w4a16_mxfp4_latent"
+    supported_routing_modes = (
+        RoutingInputMode.PackedPrecomputed,
+        RoutingInputMode.UnpackedPrecomputed,
+    )
+    supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.BF16),)
+    supported_activation_classes = (SiTU,)
+    supports_expert_parallelism = False
+    required_weight_keys: ClassVar[tuple[str, ...]] = (
+        "w13_packed",
+        "w13_scale",
+        "w2_packed",
+        "w2_scale",
+    )
+
+    def __init__(self, config: MoEConfig, device: torch.device):
+        super().__init__()
+        self.config = config
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        self.tuning_config = TuningConfig()
+        self._flat: Any = None
+
+    def _check_activation_parameters(self) -> None:
+        if (
+            isinstance(self.config.activation, SiTU)
+            and self.config.activation != SiTU()
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} supports only the canonical SiTU() "
+                f"scales (gate_scale=4, linear_scale=25, no clamp), got "
+                f"{self.config.activation!r}."
+            )
+
+    def _check_support(self) -> None:
+        # Fused shared experts are rejected before the base checks, as the
+        # Cake runner does: this kernel serves SiTU only, and the base order
+        # would report the activation before the shared-experts rejection.
+        self._assert_shared_experts_supported()
+        super()._check_support()
+
+        from . import w4a16_mxfp4_moe as _flat
+
+        major, minor = get_compute_capability(self.device)
+        if (major, minor) != (9, 0):
+            raise RuntimeError(
+                f"{type(self).__name__} requires SM90, got SM{major}{minor}."
+            )
+        routing = self.config.routing
+        experts = self.config.experts
+        if routing.num_experts != _flat._E_LOCAL:
+            raise NotImplementedError(
+                f"{type(self).__name__} is compiled for exactly "
+                f"num_experts={_flat._E_LOCAL}, got {routing.num_experts}."
+            )
+        if routing.top_k != _flat._TOP_K:
+            raise NotImplementedError(
+                f"{type(self).__name__} is compiled for exactly "
+                f"top_k={_flat._TOP_K}, got {routing.top_k}."
+            )
+        if experts.intermediate_size != _flat._I:
+            raise NotImplementedError(
+                f"{type(self).__name__} is compiled for exactly "
+                f"intermediate_size={_flat._I}, got {experts.intermediate_size}."
+            )
+        if not self.config.finalize.do_finalize:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires do_finalize=True."
+            )
+
+    def _build(self) -> None:
+        """Bind the flat module; the JIT kernel builds on first dispatch."""
+        from . import w4a16_mxfp4_moe as _flat
+
+        self._flat = _flat
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], profile: Any) -> List[Any]:
+        self._require_built()
+        return [-1]
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        if self._flat is None:
+            return False
+        if self._flat._killed():
+            # the kill switch disables the specialized kernel; a disabled
+            # backend is ineligible rather than a winner-selection candidate
+            # that raises (or, worse, times the composable reference path)
+            return False
+        hidden = act.hidden_states_q
+        return (
+            hidden.ndim == 2
+            and hidden.shape[1] == self._flat._L
+            and 0 < hidden.shape[0] <= self._flat._MAX_TOKENS
+        )
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        self._validate_pack_contract(act)
+        view = weights.get_view(self.backend_key)
+        missing = [key for key in self.required_weight_keys if key not in view]
+        if missing:
+            raise KeyError(
+                f"{self.backend_key} prepared weights are missing {missing}."
+            )
+        flat = self._flat
+        expected = {
+            "w13_packed": (flat._E_LOCAL, 2 * flat._I, flat._L // 2),
+            "w13_scale": (flat._E_LOCAL, 2 * flat._I, flat._L // flat._GROUP),
+            "w2_packed": (flat._E_LOCAL, flat._L, flat._I // 2),
+            "w2_scale": (flat._E_LOCAL, flat._L, flat._I // flat._GROUP),
+        }
+        for key, shape in expected.items():
+            t = view[key]
+            if not isinstance(t, torch.Tensor):
+                raise TypeError(f"{self.backend_key} weight {key} must be a tensor.")
+            if tuple(t.shape) != shape or t.dtype is not torch.uint8:
+                raise ValueError(
+                    f"{self.backend_key} weight {key} must be uint8 {shape}, "
+                    f"got {t.dtype} {tuple(t.shape)} — off the kernel's fixed "
+                    "geometry. This runner never serves another kernel; "
+                    "prepare the view with "
+                    "W4A16MxFp4LatentConfig.prepare_weights."
+                )
+        hidden_states = act.hidden_states_q
+        if hidden_states.dtype != torch.bfloat16:
+            raise TypeError(
+                f"{self.backend_key} requires BF16 hidden_states, "
+                f"got {hidden_states.dtype}."
+            )
+        if hidden_states.device != self.device:
+            raise ValueError(
+                f"hidden_states is on {hidden_states.device}, expected {self.device}."
+            )
+        if hidden_states.ndim != 2 or hidden_states.shape[1] != flat._L:
+            raise ValueError(
+                f"{self.backend_key} hidden_states must be "
+                f"[num_tokens, {flat._L}], got {tuple(hidden_states.shape)}."
+            )
+        _validate_prerouted_inputs(
+            act,
+            hidden_states.shape[0],
+            self.config.routing.top_k,
+            type(self).__name__,
+            allowed_weights_dtypes=(torch.float32,),
+            require_contiguous=True,
+        )
+        return _W4A16LatentPackedInputs(
+            [hidden_states, act.topk_ids, act.topk_weights], weight_view=view
+        )
+
+    def launch_kwargs_for(self, inputs):
+        return {"w4a16_latent_weight_view": inputs.w4a16_latent_weight_view}
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if tactic != -1:
+            raise ValueError(f"{self.backend_key} supports only tactic -1.")
+        if len(inputs) != 3:
+            raise ValueError(
+                f"{self.backend_key} expects [hidden, topk_ids, topk_weights]."
+            )
+        view = getattr(inputs, "w4a16_latent_weight_view", None)
+        if view is None:
+            view = kwargs.get("w4a16_latent_weight_view")
+        if view is None:
+            raise RuntimeError(
+                "w4a16_mxfp4_latent forward requires packed inputs or the "
+                "original call's launch_kwargs_for(inputs)."
+            )
+        # The kernel module's own entry, with the backend named explicitly:
+        # only the flat "auto" form refuses tuning-mode calls (it has no
+        # tactic space to enumerate), so this runner needs no tuner-state
+        # games while MoELayer times it as a first-class candidate.
+        return self._flat.w4a16_mxfp4_latent_routed_moe(
+            inputs[0],
+            view["w13_packed"],
+            view["w13_scale"],
+            view["w2_packed"],
+            view["w2_scale"],
+            inputs[1],
+            inputs[2],
+            backend="specialized",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -8666,8 +11225,8 @@ class B12xW4A16Runner(_B12xRunner):
 #       (1) permute  sort the T*k assignments by expert (m_indptr, row maps),
 #                    then gather token rows into that order
 #       (2) gemm1    grouped_mm_*(permuted, W1, m_indptr) -> [rows, 2I | I]
-#       (3) act      typed ActivationConfig -> [rows, I]  (+ requant when quantized:
-#                    fused into the activation for FP8, a separate pass otherwise)
+#       (3) act      typed ActivationConfig -> [rows, I] bf16, requantized for a
+#                    quantized gemm2 in a separate pass
 #       (4) gemm2    grouped_mm_*(intermediate, W2, m_indptr) -> [rows, H]
 #       (5) finalize out[t] = sum_k topk_weights[t, k] * rows[token_to_row[t, k]]
 
@@ -8676,8 +11235,9 @@ class B12xW4A16Runner(_B12xRunner):
 _BLOCK_SCALE_TILE = 128
 # Expert-segment tile of the BF16 and FP8 runners: the smallest moe_sort tile.
 _PLAIN_SEGMENT_ROWS = 16
-# Architectures whose moe_utils kernels sort, permute and finalize.
-_MOE_UTILS_ARCHS: tuple[int, ...] = (90, 100, 103, 107)
+# The largest expert count and top-k moe_sort's routing kernels are compiled for.
+_MOE_SORT_MAX_EXPERTS = 2048
+_MOE_SORT_MAX_TOP_K = 32
 
 # (gemm1, gemm2) plan indices of the fallback tactic
 _FALLBACK_STAGE_TACTIC: tuple[int, int] = (-1, -1)
@@ -8689,8 +11249,6 @@ class _GroupedGemmLayout:
 
     m_indptr: torch.Tensor  # [E_local + 1] int32 segment offsets for grouped_mm_*
     token_to_row: torch.Tensor  # [T, k] int32 row of every assignment, -1 if non-local
-    # [rows] int64 source token of every row (padding -> 0); torch permute path only.
-    row_to_token: Optional[torch.Tensor] = None
     _row_expert: Optional[torch.Tensor] = None
 
     def row_expert(self, rows: int) -> torch.Tensor:
@@ -8704,56 +11262,6 @@ class _GroupedGemmLayout:
                 self.m_indptr[1:], row, right=True
             ).clamp_(max=self.m_indptr.numel() - 2)
         return self._row_expert
-
-
-def _layout_from_topk(
-    topk_ids: torch.Tensor,
-    *,
-    num_local_experts: int,
-    local_expert_offset: int,
-    num_rows: int,
-    segment_alignment: int,
-) -> _GroupedGemmLayout:
-    """Expert-sort the assignments with torch ops.
-
-    Non-local ids get no row, every expert segment is padded to
-    ``segment_alignment`` rows and unused rows read token 0.
-    """
-    num_tokens, top_k = topk_ids.shape
-    num_assignments = num_tokens * top_k
-    device = topk_ids.device
-
-    local = topk_ids.reshape(-1) - local_expert_offset
-    valid = (local >= 0) & (local < num_local_experts)
-    key = torch.where(valid, local, num_local_experts)
-    sorted_key, order = torch.sort(key, stable=True)
-    boundaries = torch.arange(num_local_experts + 1, dtype=torch.int32, device=device)
-    # Unaligned segment starts; ``starts[-1]`` counts the local assignments.
-    starts = torch.searchsorted(sorted_key, boundaries)
-    counts = starts[1:] - starts[:-1]
-    counts = (counts + segment_alignment - 1) // segment_alignment * segment_alignment
-    m_indptr = torch.cat((starts[:1], torch.cumsum(counts, 0)))
-    rank = torch.arange(num_assignments, device=device) - starts[sorted_key]
-    row_of_sorted = torch.where(
-        sorted_key < num_local_experts,
-        m_indptr[sorted_key] + rank,
-        torch.full_like(rank, num_rows),  # non-local: parked on the spare slot
-    )
-    row_of_assignment = torch.empty_like(row_of_sorted)
-    row_of_assignment[order] = row_of_sorted
-    token_to_row = torch.where(
-        row_of_assignment < num_rows,
-        row_of_assignment,
-        torch.full_like(row_of_assignment, -1),
-    )
-    # Tail entries (non-local assignments) land on the spare slot num_rows.
-    row_to_token = torch.zeros(num_rows + 1, dtype=torch.int64, device=device)
-    row_to_token[row_of_sorted] = order // top_k
-    return _GroupedGemmLayout(
-        m_indptr=m_indptr.to(torch.int32),
-        token_to_row=token_to_row.to(torch.int32).view(num_tokens, top_k),
-        row_to_token=row_to_token[:num_rows],
-    )
 
 
 def _scatter_rows(
@@ -8775,28 +11283,6 @@ def _scatter_rows(
     return out
 
 
-def _combine_rows(
-    rows: torch.Tensor,
-    token_to_row: torch.Tensor,
-    topk_weights: torch.Tensor,
-    *,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    """``out[t] = sum_j topk_weights[t, j] * rows[token_to_row[t, j]]`` over local slots.
-
-    Float32 accumulation one slot at a time; -1 slots contribute nothing.
-    """
-    local = token_to_row >= 0
-    indices = token_to_row.clamp(min=0).to(torch.int64)
-    weights = topk_weights.float()
-    acc = torch.zeros(out.shape, dtype=torch.float32, device=out.device)
-    for slot in range(indices.shape[1]):
-        gathered = rows.index_select(0, indices[:, slot]).float()
-        gathered = torch.where(local[:, slot, None], gathered, 0.0)
-        acc.addcmul_(gathered, weights[:, slot, None])
-    return out.copy_(acc)
-
-
 def _dequant_rows_by_expert(
     out: torch.Tensor, per_expert: torch.Tensor, layout: _GroupedGemmLayout
 ) -> torch.Tensor:
@@ -8809,15 +11295,17 @@ def _dequant_rows_by_expert(
 @dataclass
 class _GroupedGemmWorkspace:
     """Stage buffers of one ``(token bucket, hidden_size)``, allocated on the
-    bucket's first use, plus its ``moe_sort`` buffers. The activation and GEMM2
-    outputs are allocated per call."""
+    bucket's first use, plus its ``moe_sort`` buffers. The GEMM2 output is
+    allocated per call."""
 
     num_rows: int
     permuted_hidden_states: torch.Tensor  # [rows, H / k_pack], activation dtype
     gemm1_out: torch.Tensor  # [rows, 2I | I] bf16
-    sort: Optional[dict[str, torch.Tensor]] = (
-        None  # moe_sort out_* buffers (kernel path)
-    )
+    # [rows, I] bf16 activation output; only live rows are written, so padding
+    # rows keep finite values from earlier calls. The FP8 runner rescales it in
+    # place to requantize it.
+    intermediate: torch.Tensor
+    sort: dict[str, torch.Tensor]  # moe_sort out_* buffers
     # Block-scaled runners: token-major permuted scale rows with a spare last row
     # for the -1 slots, and their swizzled 128x4 copy that the GEMM1 graph reads.
     permuted_hidden_states_scale_rows: Optional[torch.Tensor] = None
@@ -8827,24 +11315,25 @@ class _GroupedGemmWorkspace:
 class _CudnnGroupedGemmRunnerBase(MoERunner):
     """Shared pipeline of the cuDNN grouped-GEMM MoE runners.
 
-    permute (``moe_sort`` + ``moe_permute``, or fallback to torch ops)
+    permute (``moe_sort`` + ``moe_permute``)
     -> GEMM1
-    -> fused activation
+    -> activation (``moe_activation``)
     -> GEMM2
-    -> finalize (``moe_unpermute`` or fallback to torch ops).
+    -> finalize (``moe_unpermute``).
 
     Every expert segment is padded to ``_segment_alignment`` rows; padding rows
     are computed but never read back. Stage buffers hold the token bucket's
-    worst-case row count and every stage covers all of it: cuDNN's grouped GEMM
-    takes segment starts only, so the last expert's segment runs to the end of
-    the buffer.
+    worst-case row count and every stage covers all of it: the cuDNN grouped
+    GEMM offsets (``_cudnn_moe_first_token_offset``: segment starts, or explicit
+    boundaries ending at the buffer's row count) run the last expert's segment
+    to the end of the buffer.
     """
 
     supported_routing_modes = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
     )
-    supported_activation_classes = (SwiGLU,)
+    supported_activation_classes = (SwiGLU, GeGLU, GELU, ReLU, SiLU, Identity)
     supports_expert_parallelism = True
     _num_top_tactics_per_stage: ClassVar[int] = 2
     _x_dtype: ClassVar[torch.dtype]
@@ -8855,10 +11344,9 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
     _segment_alignment: ClassVar[int] = _PLAIN_SEGMENT_ROWS
     # Packed-input index of the [E_local] float32 GEMM2 weight dequant, if any.
     _fc2_dequant_input: ClassVar[Optional[int]] = None
-    # silu_and_mul output dtype and the packed-input index of its float32
-    # multiplier, if any (FP8: the static requantization scale).
+    # GEMM2's operand dtype: the bf16 activation output, or its E4M3
+    # requantization for FP8.
     _intermediate_dtype: ClassVar[torch.dtype] = torch.bfloat16
-    _fc2_act_quant_scale_input: ClassVar[Optional[int]] = None
     _k_pack: ClassVar[int] = 1  # elements per stored byte along K (2 for packed FP4)
 
     def __init__(self, config: MoEConfig, device: torch.device) -> None:
@@ -8871,7 +11359,6 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
             self.device = torch.device("cuda", torch.cuda.current_device())
         major, minor = get_compute_capability(self.device)
         self._device_arch = major * 10 + minor
-        self._use_moe_utils = self._device_arch in _MOE_UTILS_ARCHS
         self._workspace_cache: dict[tuple[int, int], _GroupedGemmWorkspace] = {}
         self.tuning_config = TuningConfig()
 
@@ -8898,13 +11385,26 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 f"{type(self).__name__} reads token-major activation block scales "
                 "only; swizzled_scale_factors=True is not supported."
             )
+        intermediate_size = self.config.experts.intermediate_size
+        # moe_activation moves the bf16 GEMM1 rows in 16-byte (8-element) copies.
+        if intermediate_size % 8:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires intermediate_size divisible by 8 "
+                f"(the moe_activation kernel), got {intermediate_size}."
+            )
+        routing = self.config.routing
+        if (
+            routing.num_experts > _MOE_SORT_MAX_EXPERTS
+            or routing.top_k > _MOE_SORT_MAX_TOP_K
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} routes with moe_sort, which supports up to "
+                f"{_MOE_SORT_MAX_EXPERTS} experts and top_k {_MOE_SORT_MAX_TOP_K}, "
+                f"got num_experts={routing.num_experts}, top_k={routing.top_k}."
+            )
         from ..grouped_mm.cudnn import _CUDNN_MOE_MIN_VERSION, _check_cudnn_version
 
         _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, f"{self.backend_key} MoE")
-        if importlib.util.find_spec("triton") is None:
-            raise RuntimeError(
-                f"{type(self).__name__} requires Triton for its silu_and_mul kernel."
-            )
 
     def _check_activation_parameters(self) -> None:
         activation = self.config.activation
@@ -8914,28 +11414,16 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
             or activation.limit != DEFAULT_SWIGLU_LIMIT
         ):
             raise NotImplementedError(
-                f"{type(self).__name__} supports SwiGLU with default scalars only "
-                f"(the fused silu_and_mul kernel), got {activation!r}."
+                f"{type(self).__name__} requires SwiGLU with default alpha, beta "
+                f"and limit (the moe_activation kernel), got {activation!r}."
             )
 
     def _build(self) -> None:
-        """Import the activation kernel and load the ``moe_utils`` kernels; without
-        the latter the torch permute and finalize run."""
-        from ..triton.activation import silu_and_mul  # noqa: F401
+        """Load the ``moe_utils`` sort, permute, activation and finalize kernels."""
+        from .cute_dsl.moe_utils import MoeActivationType, _get_moe_utils_module
 
-        if not self._use_moe_utils:
-            return
-        from .cute_dsl.moe_utils import _get_moe_utils_module
-
-        try:
-            _get_moe_utils_module()
-        except Exception as exc:  # any load failure leaves the torch path usable
-            warnings.warn(
-                f"{type(self).__name__}: the moe_utils kernels are unavailable "
-                f"({exc}); using the torch permute and finalize path.",
-                stacklevel=2,
-            )
-            self._use_moe_utils = False
+        _get_moe_utils_module()
+        self._moe_activation_type = MoeActivationType[self.config.activation.type.name]
 
     # --- geometry and workspace -------------------------------------------
 
@@ -8988,18 +11476,7 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                     f"{type(self).__name__} workspace for token bucket {bucket} "
                     "must be allocated before CUDA Graph capture; warm this bucket first."
                 )
-            workspace = self._allocate_workspace(self._layout_rows(bucket), hidden_size)
-            if self._use_moe_utils:
-                from .cute_dsl.moe_utils import allocate_moe_sort_buffers
-
-                workspace.sort = allocate_moe_sort_buffers(
-                    bucket,
-                    self.config.routing.num_experts,
-                    self.config.routing.top_k,
-                    num_local_experts=self._num_local_experts,
-                    tile_tokens_dim=self._segment_alignment,
-                    device=self.device,
-                )
+            workspace = self._allocate_workspace(bucket, hidden_size)
             self._workspace_cache[key] = workspace
         return workspace
 
@@ -9007,12 +11484,17 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
         with torch.cuda.device(self.device):
             return torch.cuda.is_current_stream_capturing()
 
-    def _allocate_workspace(self, rows: int, hidden_size: int) -> _GroupedGemmWorkspace:
-        """Stage buffers of one bucket; the permuted rows start zeroed so padding rows are finite."""
+    def _allocate_workspace(
+        self, bucket: int, hidden_size: int
+    ) -> _GroupedGemmWorkspace:
+        """Stage and ``moe_sort`` buffers of one token bucket; the permuted and
+        activation rows start zeroed so padding rows are finite."""
+        from .cute_dsl.moe_utils import allocate_moe_sort_buffers
 
         def empty(*shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
             return torch.empty(*shape, dtype=dtype, device=self.device)
 
+        rows = self._layout_rows(bucket)
         return _GroupedGemmWorkspace(
             num_rows=rows,
             permuted_hidden_states=torch.zeros(
@@ -9022,6 +11504,20 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 device=self.device,
             ),
             gemm1_out=empty(rows, self._gemm1_rows),
+            intermediate=torch.zeros(
+                rows,
+                self.config.experts.intermediate_size,
+                dtype=torch.bfloat16,
+                device=self.device,
+            ),
+            sort=allocate_moe_sort_buffers(
+                bucket,
+                self.config.routing.num_experts,
+                self.config.routing.top_k,
+                num_local_experts=self._num_local_experts,
+                tile_tokens_dim=self._segment_alignment,
+                device=self.device,
+            ),
         )
 
     # --- pack_inputs ------------------------------------------------------
@@ -9224,7 +11720,6 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
         """Segments from ``moe_sort``'s tile tables; tiles at or beyond ``num_non_exiting_tiles`` are unused."""
         from .cute_dsl.moe_utils import moe_sort
 
-        assert workspace.sort is not None
         tile = self._segment_alignment
         num_local_experts = self._num_local_experts
         tile_expert, _, token_to_row, _, _, num_tiles = moe_sort(
@@ -9265,33 +11760,10 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
     ) -> tuple[_GroupedGemmLayout, _GroupedGemmWorkspace]:
         hidden_states, topk_ids, topk_weights = inputs[:3]
         workspace = self._ensure_workspace(*self._activation_geometry(hidden_states))
-        if not self._use_moe_utils:
-            layout = _layout_from_topk(
-                topk_ids,
-                num_local_experts=self._num_local_experts,
-                local_expert_offset=self.config.experts.local_expert_offset,
-                num_rows=workspace.num_rows,
-                segment_alignment=self._segment_alignment,
-            )
-            assert layout.row_to_token is not None
-            # permuted[r] = hidden_states[row_to_token[r]]; FP8 storage goes
-            # through an int8 view, which index_select accepts.
-            permuted = workspace.permuted_hidden_states
-            if permuted.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                torch.index_select(
-                    hidden_states.view(torch.int8),
-                    0,
-                    layout.row_to_token,
-                    out=permuted.view(torch.int8),
-                )
-            else:
-                torch.index_select(hidden_states, 0, layout.row_to_token, out=permuted)
-            return layout, workspace
         from .cute_dsl.moe_utils import moe_permute
 
         layout = self._layout_from_moe_sort(topk_ids, topk_weights, workspace)
         sort = workspace.sort
-        assert sort is not None
         moe_permute(
             hidden_states,
             workspace.permuted_hidden_states,
@@ -9361,21 +11833,26 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 "cuDNN grouped-GEMM tactic must be -1 or a (gemm1, gemm2) pair, "
                 f"got {tactic!r}."
             )
-        from ..triton.activation import silu_and_mul
+        from .cute_dsl.moe_utils import moe_activation
 
         _, topk_ids, topk_weights = inputs[:3]
         layout, workspace = self._permute(inputs)
         gemm1_out = self._gemm1(inputs, layout, workspace, gemm1_tactic)
-        intermediate = silu_and_mul(
+        sort = workspace.sort
+        # Activation of the live rows; gated activations read GEMM1's [up | gate]
+        # halves from the canonical fc1 row order.
+        moe_activation(
             gemm1_out,
-            o_scale=(
-                None
-                if self._fc2_act_quant_scale_input is None
-                else inputs[self._fc2_act_quant_scale_input]
-            ),
-            dtype=self._intermediate_dtype,
+            workspace.intermediate,
+            sort["out_tile_idx_to_mn_limit"],
+            sort["out_num_non_exiting_tiles"],
+            self._moe_activation_type,
+            workspace.num_rows,
+            self._segment_alignment,
         )
-        gemm2_out = self._gemm2(inputs, layout, workspace, intermediate, gemm2_tactic)
+        gemm2_out = self._gemm2(
+            inputs, layout, workspace, workspace.intermediate, gemm2_tactic
+        )
         fc2_dequant = (
             None if self._fc2_dequant_input is None else inputs[self._fc2_dequant_input]
         )
@@ -9392,16 +11869,13 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
                 topk_weights.float()
                 * fc2_dequant[local.clamp(0, self._num_local_experts - 1)]
             )
-        out = inputs[-1]
-        if self._use_moe_utils:
-            from .cute_dsl.moe_utils import moe_unpermute
+        from .cute_dsl.moe_utils import moe_unpermute
 
-            num_tokens, top_k = topk_ids.shape
-            moe_unpermute(
-                gemm2_out, out, layout.token_to_row, topk_weights, num_tokens, top_k
-            )
-        else:
-            _combine_rows(gemm2_out, layout.token_to_row, topk_weights, out=out)
+        out = inputs[-1]
+        num_tokens, top_k = topk_ids.shape
+        moe_unpermute(
+            gemm2_out, out, layout.token_to_row, topk_weights, num_tokens, top_k
+        )
         return out
 
     # --- autotuning -------------------------------------------------------
@@ -9491,14 +11965,12 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
         return pairs
 
     def _cache_key_extras(self) -> tuple:
-        # Plan indices are only meaningful for the cuDNN build that produced
-        # them and for the row layout of the permute path.
+        # Plan indices are only meaningful for the cuDNN build that produced them.
         import cudnn
 
         return super()._cache_key_extras() + (
             self._device_arch,
             int(cudnn.backend_version()),
-            self._use_moe_utils,
         )
 
 
@@ -9567,8 +12039,8 @@ class CudnnGroupedGemmFp8PerTensorRunner(_CudnnGroupedGemmRunnerBase):
 
     The canonical per-tensor FP8 pack (no activation scale); the view carries
     the folded static scales. GEMM1 rows are scaled by ``fc1_dequant_scale``,
-    the Triton ``silu_and_mul`` requantizes to E4M3 with ``fc2_act_quant_scale``
-    and the finalize applies ``fc2_dequant_scale``.
+    the bf16 intermediate is requantized to E4M3 with ``fc2_act_quant_scale``
+    before GEMM2, and the finalize applies ``fc2_dequant_scale``.
     Extra packed inputs: ``[fc1_dequant_scale, fc2_act_quant_scale, fc2_dequant_scale]``.
     """
 
@@ -9586,8 +12058,8 @@ class CudnnGroupedGemmFp8PerTensorRunner(_CudnnGroupedGemmRunnerBase):
     )
     _expected_num_inputs = 8
     _fc2_dequant_input = 7
+    _fc2_act_quant_scale_input = 6  # the static E4M3 requantization scale
     _intermediate_dtype = torch.float8_e4m3fn
-    _fc2_act_quant_scale_input = 6
 
     def _pack_extra_inputs(
         self, act: MoEActivationPack, view: dict[str, torch.Tensor]
@@ -9642,11 +12114,19 @@ class CudnnGroupedGemmFp8PerTensorRunner(_CudnnGroupedGemmRunnerBase):
     ) -> torch.Tensor:
         from ..grouped_mm import grouped_mm_fp8
 
+        # Requantize in place on the scratch intermediate, so the only new
+        # buffer is the E4M3 operand.
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        quantized = (
+            intermediate.mul_(inputs[self._fc2_act_quant_scale_input])
+            .clamp_(-fp8_max, fp8_max)
+            .to(torch.float8_e4m3fn)
+        )
         return self._run_plan(
             2,
             tactic,
             lambda plan: grouped_mm_fp8(
-                intermediate, inputs[4], layout.m_indptr, tactic=plan
+                quantized, inputs[4], layout.m_indptr, tactic=plan
             ),
         )
 
@@ -9678,11 +12158,22 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
         scale.fill_(127 if scale.dtype == torch.uint8 else 1.0)
         return inputs
 
-    def _allocate_workspace(self, rows: int, hidden_size: int) -> _GroupedGemmWorkspace:
+    def _allocate_workspace(
+        self, bucket: int, hidden_size: int
+    ) -> _GroupedGemmWorkspace:
         """Add the permuted scale rows with one spare row for the -1 slots."""
-        workspace = super()._allocate_workspace(rows, hidden_size)
+        workspace = super()._allocate_workspace(bucket, hidden_size)
         workspace.permuted_hidden_states_scale_rows = torch.zeros(
-            rows + 1,
+            workspace.num_rows + 1,
+            hidden_size // self._block_size,
+            dtype=self._block_scale_dtype,
+            device=self.device,
+        )
+        # Native cuDNN block-scale plans need the captured scale address to
+        # remain valid across repeated graph captures. Keep it in the bucket's
+        # workspace instead of replacing it with a new tensor on every call.
+        workspace.permuted_hidden_states_scale = torch.empty(
+            workspace.num_rows,
             hidden_size // self._block_size,
             dtype=self._block_scale_dtype,
             device=self.device,
@@ -9781,10 +12272,10 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
         from ..quantization.fp4_quantization import block_scale_interleave
 
         scale_rows = workspace.permuted_hidden_states_scale_rows[: workspace.num_rows]
-        workspace.permuted_hidden_states_scale = (
-            block_scale_interleave(scale_rows.view(torch.uint8))
-            .view(scale_rows.shape)
-            .view(self._block_scale_dtype)
+        assert workspace.permuted_hidden_states_scale is not None
+        block_scale_interleave(
+            scale_rows.view(torch.uint8),
+            out=workspace.permuted_hidden_states_scale.view(torch.uint8).view(-1),
         )
         return layout, workspace
 
@@ -10025,7 +12516,7 @@ class _GroupedGemmStageRunner(TunableRunner):
         return (*self.parent._cache_key_extras(), "stage", self.stage)
 
     def __hash__(self) -> int:
-        return hash(self.get_cache_key_extras([]))
+        return hash((hash(self.parent), "stage", self.stage))
 
 
 def __getattr__(name: str):
