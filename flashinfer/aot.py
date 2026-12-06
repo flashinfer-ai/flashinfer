@@ -97,6 +97,7 @@ from .jit.flash_kda_decode import (
 )
 from .jit.cake_flash_kda_packed_t1 import (
     FLASH_KDA_PACKED_T1_VARIANTS,
+    FlashKDAPackedT1Target,
     gen_flash_kda_packed_t1_module,
 )
 from .jit.cake_kda_packed_t1 import (
@@ -683,6 +684,20 @@ def _gen_blackwell_bf16_bmm_aot_specs(sm_capabilities: dict) -> List[JitSpec]:
     return specs
 
 
+def _gen_kda_packed_t1_aot_specs(sm_capabilities: dict) -> Iterator[JitSpec]:
+    targets: tuple[FlashKDAPackedT1Target, ...] = ("sm100a", "sm100f")
+    for target in targets:
+        if sm_capabilities.get(f"flash_kda_packed_t1_{target}", False):
+            yield from (
+                gen_flash_kda_packed_t1_module(variant, target)
+                for variant in FLASH_KDA_PACKED_T1_VARIANTS
+            )
+            yield from (
+                gen_cake_kda_packed_t1_module(variant, target)
+                for variant in CAKE_KDA_PACKED_T1_VARIANTS
+            )
+
+
 def gen_all_modules(
     f16_dtype_: List[torch.dtype],
     f8_dtype_: List[torch.dtype],
@@ -730,12 +745,6 @@ def gen_all_modules(
     has_cake_kda_decode_sm100f = sm_capabilities.get("cake_kda_decode_sm100f", False)
     has_cake_kda_decode_sm103a_direct = sm_capabilities.get(
         "cake_kda_decode_sm103a_direct", False
-    )
-    has_flash_kda_packed_t1_sm100a = sm_capabilities.get(
-        "flash_kda_packed_t1_sm100a", False
-    )
-    has_flash_kda_packed_t1_sm100f = sm_capabilities.get(
-        "flash_kda_packed_t1_sm100f", False
     )
     has_cake_megamoe_topk_reduce_sm100a = sm_capabilities.get(
         "cake_megamoe_topk_reduce_sm100a", False
@@ -930,25 +939,7 @@ def gen_all_modules(
             for variant in CAKE_KDA_DECODE_DIRECT_VARIANTS
         )
 
-    # Packed Kimi K3 decode follows the same legacy-exact/family split.
-    if has_flash_kda_packed_t1_sm100a:
-        jit_specs.extend(
-            gen_flash_kda_packed_t1_module(variant, "sm100a")
-            for variant in FLASH_KDA_PACKED_T1_VARIANTS
-        )
-        jit_specs.extend(
-            gen_cake_kda_packed_t1_module(variant, "sm100a")
-            for variant in CAKE_KDA_PACKED_T1_VARIANTS
-        )
-    if has_flash_kda_packed_t1_sm100f:
-        jit_specs.extend(
-            gen_flash_kda_packed_t1_module(variant, "sm100f")
-            for variant in FLASH_KDA_PACKED_T1_VARIANTS
-        )
-        jit_specs.extend(
-            gen_cake_kda_packed_t1_module(variant, "sm100f")
-            for variant in CAKE_KDA_PACKED_T1_VARIANTS
-        )
+    jit_specs.extend(_gen_kda_packed_t1_aot_specs(sm_capabilities))
 
     # The experimental fused GDN decode step is deliberately NOT built here.
     # Its preferred backend is CuTe-DSL, which this AOT pass does not cover at
