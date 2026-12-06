@@ -791,9 +791,17 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     }
 
     // Profile specific tactic. Assuming at least one preparation phase has been executed already.
+    TVM_FFI_ICHECK(mProfileWorkspace.has_value())
+        << "mProfileWorkspace is not initialized; runGemmProfile must be called with "
+           "do_preparation=true before profiling tactics.";
     mProfiler->runProfiler(num_rows, profile,
                            static_cast<char*>(mProfileWorkspace.value().data_ptr()),
                            expert_weights_ptr, enable_pdl, stream);
+  }
+
+  void resetProfileWorkspace() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mProfileWorkspace = std::nullopt;
   }
 
   const char* kind() const final { return "fused_moe_runner"; }
@@ -813,6 +821,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                            profile_id, do_preparation, enable_pdl,
                            static_cast<ActivationType>(activation_type));
           });
+    } else if (name == "reset_profile_workspace") {
+      return Function::FromTyped([this]() { resetProfileWorkspace(); });
     } else if (name == "get_tactic_num") {
       return Function::FromTyped([this]() -> int64_t { return getTacticNum(); });
     } else if (name == "get_gemm1_tactic_count") {
