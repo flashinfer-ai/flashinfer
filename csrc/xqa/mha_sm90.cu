@@ -454,7 +454,8 @@ __device__ void rescaleGemm1AccForNewRowMax_sync(uint32_t warpRank, ShmQWiseVec 
 template <typename DstHead>
 __device__ void finalizeAndWriteOut_sync(
     uint32_t warpRank, DstHead* dst, SharedMem::OutSwizzleBuf& swizzleBuf, Gemm1Acc& acc,
-    float xvoScale, ShmQWiseVec const& accColSum,
+    float xvoScale, ShmQWiseVec const& accColSum, ShmQWiseVec const& accColMax,
+    ShmQWiseVec const* attentionSinksVec,
     uint32_t nbKHeads /* only for final result in spec dec. set to 1 for workspace*/,
     uint32_t ctaNbValidTokens);
 #endif
@@ -1203,7 +1204,8 @@ __launch_bounds__(128 * 3)
                                    smem.gemm1AccColMax, nullptr);
 #else
           finalizeAndWriteOut_sync(warpRank, dst, smem.outSwizzleBuf(idxXBuf), acc, xvoScale,
-                                   smem.gemm1AccColSum, 1, ctaNbValidTokens);
+                                   smem.gemm1AccColSum, smem.gemm1AccColMax, nullptr, 1,
+                                   ctaNbValidTokens);
 #endif
         } else {
           uint32_t const outOffset =
@@ -1221,7 +1223,8 @@ __launch_bounds__(128 * 3)
                                              smem.gemm1AccColMax, attentionSinksVec, nbKHeads);
 #else
           finalizeAndWriteOut_sync(warpRank, dst, smem.outSwizzleBuf(idxXBuf), acc, xvoScale,
-                                   smem.gemm1AccColSum, nbKHeads, ctaNbValidTokens);
+                                   smem.gemm1AccColSum, smem.gemm1AccColMax, attentionSinksVec,
+                                   nbKHeads, ctaNbValidTokens);
 #endif
         }
       }
@@ -1500,9 +1503,13 @@ __launch_bounds__(128 * 3)
       if (attentionSinks != nullptr) {
         for (uint32_t i = 0; i < headsPerWarp; i++) {
           uint32_t const idxHead = wid + nbMathWarps * i;
-          float sink =
-              expf(attentionSinks[mha::min(idxHead, headGrpSize - 1) + idxHeadGrp * headGrpSize] -
-                   states[i].max);
+#if SPEC_DEC
+          // Rows are (q token, head) pairs: row idxHead belongs to head idxHead % headGrpSize.
+          uint32_t const idxSinkHead = idxHead % headGrpSize;
+#else
+          uint32_t const idxSinkHead = mha::min(idxHead, headGrpSize - 1);
+#endif
+          float sink = expf(attentionSinks[idxSinkHead + idxHeadGrp * headGrpSize] - states[i].max);
           states[i].sum += sink;
         }
       }
@@ -1961,9 +1968,14 @@ __device__ inline RegColWiseVec loadGmemColWiseVecWithDup(ShmQWiseVec const& gme
     uint32_t const baseOffset = (i * nbThrdsPerInstNBase + idx) * GmmaAccCoreMat::cols;
 #pragma unroll
     for (uint32_t j = 0; j < GmmaAccCoreMat::cols; j++) {
+#if SPEC_DEC
+      // Spec-dec columns are (q token, head) pairs: column c holds head c % (bound + 1).
+      ret[i][j] = gmemVec[(baseOffset + j) % (bound + 1)];
+#else
       // Clamp per element: `bound` is the max valid element index and the gmem vector holds only
       // bound+1 floats (< ShmQWiseVec::size). Padding lanes duplicate the last valid element.
       ret[i][j] = gmemVec[mha::min(baseOffset + j, bound)];
+#endif
     }
   }
   return ret;
@@ -2748,9 +2760,23 @@ __device__ inline void finalizeAndWriteOut_sync(
 template <typename DstHead>
 __device__ inline void finalizeAndWriteOut_sync(
     uint32_t warpRank, DstHead* dst, SharedMem::OutSwizzleBuf& swizzleBuf, Gemm1Acc& acc,
-    float xvoScale, ShmQWiseVec const& accRowSum,
+    float xvoScale, ShmQWiseVec const& accRowSum, ShmQWiseVec const& accRowMax,
+    ShmQWiseVec const* attentionSinksVec,
     uint32_t nbKHeads /* for spec dec. set to 1 for workspace*/, uint32_t ctaNbValidTokens) {
-  auto const regRowSum = loadShmRowWiseVecWithDup(warpRank, accRowSum);
+  auto regRowSum = loadShmRowWiseVecWithDup(warpRank, accRowSum);
+  if (attentionSinksVec != nullptr) {
+    // Rows are (q token, head) pairs: row r uses the sink of head r % headGrpSize.
+    auto const regRowMax = loadShmRowWiseVecWithDup(warpRank, accRowMax);
+    uint32_t const idxQuad = laneId() / 4;
+#pragma unroll
+    for (uint32_t m = 0; m < RegRowWiseVec::size; m++) {
+#pragma unroll
+      for (uint32_t i = 0; i < RegRowWiseVec::Elem::size; i++) {
+        uint32_t const r = gmma::instM * m + gmma::instM / 4 * warpRank + 8 * i + idxQuad;
+        regRowSum[m][i] += expf((*attentionSinksVec)[r % headGrpSize] - regRowMax[m][i]);
+      }
+    }
+  }
   auto const regOutScale = __frcp_rn(regRowSum) * xvoScale;
   rescaleAcc(acc, regOutScale);
 
