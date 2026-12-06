@@ -69,6 +69,7 @@ from .api import (
     CuteDslConfig,
     FireflyNvfp4Config,
     BatchInvariantBf16Config,
+    BatchInvariantW4A16Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
@@ -144,6 +145,7 @@ from .batch_invariant.runner import BatchInvariantMoeRunner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
 from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
+from .batch_invariant.runner_w4a16 import BatchInvariantW4A16Runner
 from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
@@ -207,6 +209,7 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     SpecializedW4A16Config: SpecializedW4A16Runner,
     W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
     BatchInvariantBf16Config: BatchInvariantMoeRunner,
+    BatchInvariantW4A16Config: BatchInvariantW4A16Runner,
     FrostLowLatencyConfig: FrostLowLatencyRunner,
     CakeStepFunConfig: CakeStepFunRunner,
     CudnnFrostBf16Config: CudnnFrostBf16MoeRunner,
