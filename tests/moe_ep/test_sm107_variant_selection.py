@@ -122,7 +122,9 @@ def protocol(monkeypatch):
     )
     protocol = selection._VariantProtocol(backend, owner, (None, None), None)
     contract = {"variants": ["inference", "genphase"]}
-    monkeypatch.setattr(backend, "_eligible", lambda fleet: contract["variants"])
+    monkeypatch.setattr(
+        backend, "_eligible", lambda fleet, kernel_variant="auto": contract["variants"]
+    )
     monkeypatch.setattr(protocol, "_contract", lambda variants, context: contract)
     monkeypatch.setattr(protocol, "_install", Mock())
     return protocol, contract

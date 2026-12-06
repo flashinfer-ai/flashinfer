@@ -752,7 +752,8 @@ handling. Weight preparation stays outside measurement.
 
 Frameworks that prepare fixed serving workspaces can call
 `layer.tune_workspace(tensors, capacity)` collectively in an `autotune_v2`
-context. Supply a representative batch for that capacity. FlashInfer reads a
+context. Pass `kernel_variant="inference"` or `"genphase"` to tune one
+variant. Supply a representative batch for that capacity. FlashInfer reads a
 compatible variant and knobs before allocating workspace storage. On a miss,
 tune mode benchmarks candidates and replay mode returns `None`. When a result
 is available, bind its variant and knobs to the serving plan and warm that plan

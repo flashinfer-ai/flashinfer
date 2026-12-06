@@ -7,7 +7,7 @@ import warnings
 import weakref
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import torch
 import torch.nn as nn
@@ -241,12 +241,19 @@ class MoEEpMegaLayer(nn.Module):
             )
         )
 
-    def tune_workspace(self, t: MoEEpTensors, max_tokens_per_rank: int) -> Any | None:
+    def tune_workspace(
+        self,
+        t: MoEEpTensors,
+        max_tokens_per_rank: int,
+        *,
+        kernel_variant: Literal["auto", "inference", "genphase"] = "auto",
+    ) -> Any | None:
         """Select fixed variant and knobs before allocating a serving workspace.
 
         Call on all EP ranks before capture with the same capacity and a
         representative local batch of physical routes. The active
         autotune_v2 context controls whether a cache miss runs a search.
+        Specify ``kernel_variant`` to search only that variant's knobs.
         Cache hits use input metadata without allocating a workspace or
         launching a forward. Trials on a miss may write to t.output.
         Returns None if the backend has no variant tuner, the operation is
@@ -272,6 +279,10 @@ class MoEEpMegaLayer(nn.Module):
                 raise TypeError("max_tokens_per_rank must be an int")
             if max_tokens_per_rank <= 0:
                 raise ValueError("max_tokens_per_rank must be positive")
+            if kernel_variant not in ("auto", "inference", "genphase"):
+                raise ValueError(
+                    "kernel_variant must be 'auto', 'inference', or 'genphase'"
+                )
             fleet = dataclasses.replace(
                 self._fleet_params,
                 max_tokens_per_rank=max_tokens_per_rank,
@@ -292,7 +303,13 @@ class MoEEpMegaLayer(nn.Module):
         kernel, fleet, weights, quantize_input = Collective(self._bootstrap).prepare(
             prepare
         )
-        return kernel.tune_workspace(fleet, t, weights, quantize_input=quantize_input)
+        return kernel.tune_workspace(
+            fleet,
+            t,
+            weights,
+            quantize_input=quantize_input,
+            kernel_variant=kernel_variant,
+        )
 
     def create_workspace(
         self,

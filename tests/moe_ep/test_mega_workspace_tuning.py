@@ -23,8 +23,9 @@ from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
         (moe_ep.Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, rubin),
     ],
 )
+@pytest.mark.parametrize("kernel_variant", ["auto", "inference"])
 def test_workspace_tuning_reads_existing_variant_record(
-    config_type, selection, monkeypatch, tmp_path
+    config_type, selection, kernel_variant, monkeypatch, tmp_path
 ):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -82,7 +83,13 @@ def test_workspace_tuning_reads_existing_variant_record(
     owner = common.VariantWorkspace(
         fleet, selector._fallback, SimpleNamespace(config=ws_config), tensors=tensors
     )
-    original = selector._protocol(owner, layer._transformed, None, install_winner=False)
+    original = selector._protocol(
+        owner,
+        layer._transformed,
+        None,
+        install_winner=False,
+        kernel_variant=kernel_variant,
+    )
     allocate = Mock(side_effect=AssertionError("temporary workspace allocation"))
     monkeypatch.setattr(type(selector._fallback), "_allocate_workspace", allocate)
 
@@ -101,7 +108,9 @@ def test_workspace_tuning_reads_existing_variant_record(
         assert key_seen is not None
         context = tuner.protocol_context(selection.NAMESPACE)
         if selection is rubin:
-            contract = original._contract(selector._eligible(fleet), context)
+            contract = original._contract(
+                selector._eligible(fleet, kernel_variant), context
+            )
             assert (
                 key_seen == hashlib.sha256(rubin._json(contract).encode()).hexdigest()
             )
@@ -126,11 +135,13 @@ def test_workspace_tuning_reads_existing_variant_record(
                 "p50_us": 1.0,
             },
         )
-        winner = layer.tune_workspace(tensors, 128)
+        winner = layer.tune_workspace(tensors, 128, kernel_variant=kernel_variant)
         assert type(winner) is config_type
         assert winner.kernel_variant == "inference"
         assert winner.knobs == knobs
-        assert layer.tune_workspace(tensors, 256) is None
+        assert layer.tune_workspace(tensors, 256, kernel_variant=kernel_variant) is None
+        other = "inference" if kernel_variant == "auto" else "auto"
+        assert layer.tune_workspace(tensors, 128, kernel_variant=other) is None
     with autotune_v2(skip_ops={selection.NAMESPACE}):
         assert layer.tune_workspace(tensors, 128) is None
     allocate.assert_not_called()

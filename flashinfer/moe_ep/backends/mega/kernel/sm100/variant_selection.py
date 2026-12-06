@@ -83,14 +83,24 @@ class BlackwellVariantBackend(VariantBackend):
             )
         super().__init__(config, backend_type)
 
-    def _protocol(self, workspace, weights, output, *, install_winner=True):
+    def _protocol(
+        self, workspace, weights, output, *, install_winner=True, kernel_variant="auto"
+    ):
         return _VariantProtocol(
-            self, workspace, weights, output, install_winner=install_winner
+            self,
+            workspace,
+            weights,
+            output,
+            install_winner=install_winner,
+            kernel_variant=kernel_variant,
         )
 
-    def _eligible(self, fleet):
+    def _eligible(self, fleet, kernel_variant="auto"):
         configs = {}
-        for variant in ("inference", "genphase"):
+        variants = (
+            ("inference", "genphase") if kernel_variant == "auto" else (kernel_variant,)
+        )
+        for variant in variants:
             cfg, error = None, None
             try:
                 kernel = self._backend(variant)
@@ -112,8 +122,8 @@ class BlackwellVariantBackend(VariantBackend):
                 configs[variant] = cfg
             elif any(not unsupported for _, unsupported in errors):
                 raise RuntimeError(f"Blackwell {variant} preparation failed: {errors}")
-            elif variant == "inference":
-                raise MoEEpConfigError(f"Blackwell inference is unsupported: {errors}")
+            elif variant == "inference" or kernel_variant != "auto":
+                raise MoEEpConfigError(f"Blackwell {variant} is unsupported: {errors}")
         return configs
 
 
@@ -130,6 +140,7 @@ class _VariantProtocol:
         timed_iters=32,
         calls_per_sample=8,
         install_winner=True,
+        kernel_variant="auto",
     ):
         if owner.tensors is None:
             raise RuntimeError("Stage inputs before selecting a variant")
@@ -143,6 +154,7 @@ class _VariantProtocol:
         self.timed_iters = timed_iters
         self.calls_per_sample = calls_per_sample
         self.install_winner = install_winner
+        self.kernel_variant = kernel_variant
         self.collective = Collective(backend._ep_bootstrap)
 
     def _execution(self, kernel):
@@ -328,6 +340,7 @@ class _VariantProtocol:
                 self.candidates,
                 self.timed_iters,
                 self.install_winner,
+                self.kernel_variant,
             ),
             "Blackwell variant tuning controls",
         )
@@ -337,7 +350,7 @@ class _VariantProtocol:
         if min(self.warmup_iters, self.timed_iters, self.calls_per_sample) < 1:
             raise ValueError("Variant tuning requires positive iteration counts")
 
-        configs = backend._eligible(owner.fleet)
+        configs = backend._eligible(owner.fleet, self.kernel_variant)
         policies = {variant: knob_cache._key(cfg) for variant, cfg in configs.items()}
         self.collective.agree(policies, "Blackwell variant workload or device")
         live_tokens = self.collective.gather(self.tensors.num_tokens)

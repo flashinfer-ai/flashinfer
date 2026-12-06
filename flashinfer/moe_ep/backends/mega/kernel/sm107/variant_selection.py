@@ -56,15 +56,22 @@ class RubinVariantBackend(VariantBackend):
     native_namespace = NATIVE_NAMESPACE
     _validate_context = staticmethod(validate_context)
 
-    def _protocol(self, workspace, weights, output, *, install_winner=True):
+    def _protocol(
+        self, workspace, weights, output, *, install_winner=True, kernel_variant="auto"
+    ):
         return _VariantProtocol(
-            self, workspace, weights, output, install_winner=install_winner
+            self,
+            workspace,
+            weights,
+            output,
+            install_winner=install_winner,
+            kernel_variant=kernel_variant,
         )
 
     def _prepare_capture(self, workspace, weights):
         workspace.kernel.ep_prepare_fixed(workspace.workspace, weights)
 
-    def _eligible(self, fleet):
+    def _eligible(self, fleet, kernel_variant="auto"):
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
             Sm107BlockScaledSymmBuffer,
             sm107_candidates,
@@ -74,7 +81,10 @@ class RubinVariantBackend(VariantBackend):
         )
 
         eligible = []
-        for variant in ("inference", "genphase"):
+        variants = (
+            ("inference", "genphase") if kernel_variant == "auto" else (kernel_variant,)
+        )
+        for variant in variants:
             backend = self._backend(variant)
             error = None
             try:
@@ -129,6 +139,7 @@ class _VariantProtocol:
         warmup_iters: int = 3,
         timed_iters: int = 10,
         install_winner: bool = True,
+        kernel_variant: str = "auto",
     ):
         if owner.tensors is None:
             raise RuntimeError("Stage inputs before selecting a variant")
@@ -138,6 +149,7 @@ class _VariantProtocol:
         self.candidates = candidates
         self.warmup_iters, self.timed_iters = warmup_iters, timed_iters
         self.install_winner = install_winner
+        self.kernel_variant = kernel_variant
 
     def _contract(self, variants, context):
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
@@ -254,6 +266,7 @@ class _VariantProtocol:
             self.warmup_iters,
             self.timed_iters,
             self.install_winner,
+            self.kernel_variant,
             # Agree on the actual scalar independently of its timing key.
             None
             if context.skipped
@@ -278,7 +291,7 @@ class _VariantProtocol:
             state.lookup_scope = (context.scope, _cache_identity(context))
             state.record_selection(None, _cache_identity(context), None)
             return TuningResult(None)
-        variants = backend._eligible(owner.fleet)
+        variants = backend._eligible(owner.fleet, self.kernel_variant)
         contract = self._contract(variants, context)
         if any(value != contract for value in backend._gather(contract)):
             raise ValueError(
