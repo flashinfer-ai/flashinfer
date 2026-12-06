@@ -36,10 +36,12 @@
 // window: no zeroing; after a first cluster barrier, which every CTA passes once all have started),
 // arrives on a second one and exits; CTA 0 waits on it and ORs the masks.
 //
-// The C program is the probe's programmatic dependent (PDL): CTA 0 lets it launch once the mode is
-// decided (the other CTAs exit before), so the C program's prologue runs beside the probe's stores,
-// and it waits for the probe's completion (griddepcontrol.wait) before its first read of a route
-// word.
+// The C program is the probe's programmatic dependent (PDL): it waits for the probe's completion
+// (griddepcontrol.wait) before its first read of a route word. On a sequence of at most
+// kEarlyTokens tokens every CTA lets it launch at its start, so the short call's C program launches
+// and runs its prologue beside the probe; on a longer one CTA 0 lets it launch once the mode is
+// decided (the other CTAs exit before), so the C program's prologue runs beside the probe's stores
+// (an early launch of a long call's C program made the call slower).
 
 #include <cuda_runtime.h>
 #include <tvm/ffi/error.h>
@@ -53,8 +55,9 @@ namespace cake_gdp_zx_probe {
 constexpr int kThreads = 512;
 constexpr int kMaxWindows = 8;  // one CTA per window in one cluster (the portable cluster size)
 constexpr int kMaxHeads = 128;
-constexpr int kSlots = 8;  // gate words per thread loaded in the first round trip
-constexpr int kCopy = 4;   // item table words per thread of CTA 0 loaded with the gates
+constexpr int kSlots = 8;           // gate words per thread loaded in the first round trip
+constexpr int kCopy = 4;            // item table words per thread of CTA 0 loaded with the gates
+constexpr int kEarlyTokens = 2048;  // the longest sequence whose C program launches at the start
 
 struct Args {
   const float* gate;    // [T, H]
@@ -68,6 +71,7 @@ struct Args {
   int32_t heads;
   int32_t win;                 // tokens of one probe window (at most the sequence's)
   int32_t bound;               // a (window, head) pair is fast iff its fixed-point sum <= bound
+  int32_t early;               // 1: the C program may launch at the probe's start
   int32_t* mode;               // the mode word (after the ZX program's tensormap slots)
   int32_t start[kMaxWindows];  // each window's first token (the host's)
 };
@@ -88,6 +92,9 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   const int head = t % H;
   const int r = t / H;
   if (t < H) sums[t] = 0;
+  // a short call's C program (this launch's programmatic dependent) may launch now: it reads no
+  // route word before its grid dependency wait, which returns after this launch completes
+  if (a.early) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   // every CTA of the cluster runs before any store into CTA 0's shared memory (arrive now, wait
   // before the store)
   asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
@@ -141,9 +148,8 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
     slow_head = (any >> (t & 31)) & 1u ? 0 : 1;
   }
   const int slow = __syncthreads_or(slow_head);
-  // the C program (this launch's programmatic dependent) may launch now: it reads no route word
-  // before its grid dependency wait, which returns after this launch completes
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  // a longer call's C program may launch now
+  if (!a.early) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   // the item table, on a slow call with every CTA's item list empty
   const int c0 = a.csr_at;
   const int c1 = a.csr_at + a.csr_words;
@@ -198,6 +204,7 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
   const int64_t len = re - rs;
   const int64_t win = window < len ? window : len;
   a.win = static_cast<int32_t>(win);
+  a.early = len <= kEarlyTokens ? 1 : 0;
   for (int k = 0; k < kMaxWindows; ++k) {
     a.start[k] = static_cast<int32_t>(
         rs + (k < windows && windows > 1 ? (len - win) * k / (windows - 1) : 0));

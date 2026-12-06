@@ -97,7 +97,8 @@ def zx_probe(
     spread evenly over the tokens ``rs .. re`` of the long sequence (the plan's host offsets; ``gate`` f32
     [T, heads] dense); on a slow call the ZX workspace's ``flag_words`` flag words at ``flags`` are zeroed. The launch
     follows every earlier launch of ``stream`` and lets the next launch (the C program, a programmatic dependent)
-    start once the mode is decided."""
+    start at once on a sequence of at most 2048 tokens, else once the mode is decided (it waits for the probe's
+    completion before its first read of a route word)."""
 
     _module(arch).run(
         gate,
