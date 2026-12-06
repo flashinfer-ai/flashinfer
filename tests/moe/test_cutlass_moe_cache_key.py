@@ -74,3 +74,17 @@ def test_cutlass_moe_cache_key_is_rank_invariant(moe_runner_cls, size, rank):
 
     assert key(**{size: 2, rank: 0}) == key(**{size: 2, rank: 1})
     assert key(**{size: 2, rank: 0}) != key(**{size: 4, rank: 0})
+
+
+def test_cutlass_moe_release_profile_workspace_preserves_runner_hash(moe_runner_cls):
+    """Releasing the profiling workspace must reset the C++ buffer in place
+    without replacing the cached runner or changing TunableRunner.__hash__."""
+    runner = _runner(moe_runner_cls)
+    runner_id_before = id(runner.fused_moe_runner)
+    hash_before = hash(runner)
+
+    runner.release_profile_workspace()
+
+    runner.fused_moe_runner.reset_profile_workspace.assert_called_once_with()
+    assert id(runner.fused_moe_runner) == runner_id_before
+    assert hash(runner) == hash_before
