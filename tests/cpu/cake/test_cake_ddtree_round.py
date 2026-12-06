@@ -623,5 +623,7 @@ def test_aot_specs_per_target(monkeypatch):
             p.module_name(target) for p in programs.PROGRAMS if target in p.targets
         ]
         assert names == expected
-        round_names = [p.module_name(target) for p in ROUND_PROGRAMS if target in p.targets]
+        round_names = [
+            p.module_name(target) for p in ROUND_PROGRAMS if target in p.targets
+        ]
         assert names[: len(round_names)] == round_names and len(round_names) == 6

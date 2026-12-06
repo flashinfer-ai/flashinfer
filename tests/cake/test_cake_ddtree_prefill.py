@@ -69,7 +69,16 @@ BOUND_TAP = 2**-10
 BOUND_DRAFT_KV = 0.011
 # (P, chunk): one row, the conv window's first rows, the 16-row tap boundary,
 # chunk boundaries at a small chunk and the target's default chunk with a tail
-CASES = [(1, None), (3, None), (5, 4), (17, None), (65, 64), (200, 64), (2049, 1024), (2064, None)]
+CASES = [
+    (1, None),
+    (3, None),
+    (5, 4),
+    (17, None),
+    (65, 64),
+    (200, 64),
+    (2049, 1024),
+    (2064, None),
+]
 ROUNDS = 8
 
 
@@ -111,19 +120,25 @@ def _garbage_state(seed: int, dev) -> dict:
 
 
 def _same(a, b) -> bool:
-    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+    return torch.equal(
+        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+    )
 
 
 def _prompt(P: int, dev) -> torch.Tensor:
     gen = torch.Generator(device="cpu").manual_seed(7000 + P)
-    return torch.randint(0, ref.HEAD_VOCAB, (P,), generator=gen, dtype=torch.int64).to(dev)
+    return torch.randint(0, ref.HEAD_VOCAB, (P,), generator=gen, dtype=torch.int64).to(
+        dev
+    )
 
 
 def _prefill(model, state, ids, chunk):
     from flashinfer import cake_ddtree_prefill as pf
 
     draft, base, _ = model
-    run = pf.prepare_prefill(base, draft, state, _workspace(chunk, ids.device), chunk=chunk)
+    run = pf.prepare_prefill(
+        base, draft, state, _workspace(chunk, ids.device), chunk=chunk
+    )
     facts = run.run(ids)
     torch.cuda.synchronize()
     return run, facts
@@ -159,9 +174,14 @@ def test_prefill_matches_the_reference(model, P, chunk):
     assert torch.isfinite(kvp).all()
     assert ref.rms_rel_err(kvp, kvr) <= BOUND_KV_RMS
     assert _same(sp["kv_cache"][:, :, :, P:], s0["kv_cache"][:, :, :, P:])
-    assert torch.isfinite(sp["gdn_state"]).all() and torch.isfinite(sp["conv_state"]).all()
+    assert (
+        torch.isfinite(sp["gdn_state"]).all() and torch.isfinite(sp["conv_state"]).all()
+    )
     if slots.numel():
-        assert ref.rel_err(sp["draft_kv"][:, :, :, slots], sr["draft_kv"][:, :, :, slots]) <= BOUND_DRAFT_KV
+        assert (
+            ref.rel_err(sp["draft_kv"][:, :, :, slots], sr["draft_kv"][:, :, :, slots])
+            <= BOUND_DRAFT_KV
+        )
     keep = torch.ones(ref.WINDOW, dtype=torch.bool, device=dev)
     keep[slots] = False
     assert _same(sp["draft_kv"][:, :, :, keep], s0["draft_kv"][:, :, :, keep])
@@ -189,7 +209,16 @@ def _kernel_rounds(model, state, rounds):
 
     draft, base, books = model
     ws = host.allocate_workspace(32, state["kv_cache"].device)
-    rnd = host.prepare(draft, base, books, state, ws, n_tree=32, vocab=ref.HEAD_VOCAB, mask_token=ref.MASK_TOKEN)
+    rnd = host.prepare(
+        draft,
+        base,
+        books,
+        state,
+        ws,
+        n_tree=32,
+        vocab=ref.HEAD_VOCAB,
+        mask_token=ref.MASK_TOKEN,
+    )
     stream = [int(state["anchor_token"][0])]
     for _ in range(rounds):
         rnd.run()

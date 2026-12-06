@@ -98,26 +98,38 @@ def main() -> None:
     dev = torch.device("cuda", 0)
     prompts = [int(p) for p in a.prompts.split(",")]
     if a.capacity % 64 or max(prompts) + 8 > a.capacity:
-        ap.error(f"--capacity {a.capacity}: needs a multiple of 64 and P + 8 <= capacity")
+        ap.error(
+            f"--capacity {a.capacity}: needs a multiple of 64 and P + 8 <= capacity"
+        )
     target = host.target_for(dev)
     chunk = a.chunk or pf.DEFAULT_CHUNK[target]
-    draft, base, _ = ref.make_model(capacity=a.capacity, gx_width=(host._gx_width("draft"), host._gx_width("verify")))
+    draft, base, _ = ref.make_model(
+        capacity=a.capacity,
+        gx_width=(host._gx_width("draft"), host._gx_width("verify")),
+    )
     L = base["layer_kind"].shape[0]
     # one activation feeds each grouped linear: its g_x are equal (as the checkpoint's)
     base["layer_gx"][:L, 1] = base["layer_gx"][:L, 0]
     base["layer_gx"][:L, 2] = base["layer_gx"][:L, 0]
     base["layer_gx"][:L, 5] = base["layer_gx"][:L, 4]
     draft["layer_gx"][:-1, 3] = draft["layer_gx"][:-1, 2]
-    state = {k: torch.zeros(s, dtype=d, device=dev) for k, (s, d) in host.state_spec(a.capacity).items()}
+    state = {
+        k: torch.zeros(s, dtype=d, device=dev)
+        for k, (s, d) in host.state_spec(a.capacity).items()
+    }
     ws = pf.allocate_prefill_workspace(chunk, dev)
-    run = pf.prepare_prefill(base, draft, state, ws, chunk=chunk, attention_backend=a.attention)
+    run = pf.prepare_prefill(
+        base, draft, state, ws, chunk=chunk, attention_backend=a.attention
+    )
     info = dict(device=torch.cuda.get_device_name(dev), target=target, chunk=chunk, attention=run.attention_backend,
                 sm_count=torch.cuda.get_device_properties(dev).multi_processor_count, capacity=a.capacity,
                 torch=torch.__version__, cuda=torch.version.cuda)  # fmt: skip
     rows = []
     for P in prompts:
         gen = torch.Generator(device="cpu").manual_seed(P)
-        ids = torch.randint(0, ref.HEAD_VOCAB, (P,), generator=gen, dtype=torch.int64).to(dev)
+        ids = torch.randint(
+            0, ref.HEAD_VOCAB, (P,), generator=gen, dtype=torch.int64
+        ).to(dev)
         cold = _timed(lambda: run.run(ids))
         for _ in range(a.warmup):
             _timed(lambda: run.run(ids))

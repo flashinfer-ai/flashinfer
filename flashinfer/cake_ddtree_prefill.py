@@ -164,9 +164,15 @@ def prefill_workspace_spec(chunk: int) -> host.Spec:
     }  # fmt: skip
 
 
-def allocate_prefill_workspace(chunk: int, device: torch.device | int) -> dict[str, torch.Tensor]:
+def allocate_prefill_workspace(
+    chunk: int, device: torch.device | int
+) -> dict[str, torch.Tensor]:
     """Zeroed tensors of :func:`prefill_workspace_spec` ``(chunk)`` on ``device``."""
-    dev = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+    dev = (
+        torch.device("cuda", device)
+        if isinstance(device, int)
+        else torch.device(device)
+    )
     return {
         name: torch.zeros(shape, dtype=dtype, device=dev)
         for name, (shape, dtype) in prefill_workspace_spec(chunk).items()
@@ -196,11 +202,15 @@ class _Program:
 
     def __init__(self, program, target: str):
         if target not in program.targets:
-            raise RuntimeError(f"{program.name} ships no {target!r} build; its targets are {list(program.targets)}")
+            raise RuntimeError(
+                f"{program.name} ships no {target!r} build; its targets are {list(program.targets)}"
+            )
         self.program, self.name = program, program.name
         self.params = tuple(program.args)
         if self.params[-3:] != ("grid_x", "grid_y", "grid_z"):
-            raise RuntimeError(f"the generated {program.name} binding takes {list(self.params)}: no grid")
+            raise RuntimeError(
+                f"the generated {program.name} binding takes {list(self.params)}: no grid"
+            )
         self.params = self.params[:-3]
         self.entry = _entry(program, target)
 
@@ -236,8 +246,13 @@ def _programs(target: str) -> dict[str, _Program]:
         for group in _E0:
             roles[f"e0_{group}"] = getattr(p, f"PREFILL_E0_{group}_SM{sm}")
     else:
-        raise RuntimeError(f"cake_ddtree_prefill: no programs for {target}; it ships for sm_110a, sm_120a, sm_121a")
-    return {role: _Program(_pick(program, target), target) for role, program in roles.items()}
+        raise RuntimeError(
+            f"cake_ddtree_prefill: no programs for {target}; it ships for sm_110a, sm_120a, sm_121a"
+        )
+    return {
+        role: _Program(_pick(program, target), target)
+        for role, program in roles.items()
+    }
 
 
 def _u32(t: torch.Tensor) -> torch.Tensor:
@@ -281,10 +296,17 @@ class DDTreePrefill:
         self.k = _programs(target)
         self.gx, self.gw = base["layer_gx"], base["layer_gw"]
         self.dgx, self.dgw = draft["layer_gx"], draft["layer_gw"]
-        self._gdn_pool = state["gdn_state"].transpose(-1, -2)  # [slot][hv][v][k]: the GDN kernel's layout
-        self._gdn_slot = [workspace["gdn_slots"][g : g + 1] for g in range(host.GDN_SLOTS)]
+        self._gdn_pool = state["gdn_state"].transpose(
+            -1, -2
+        )  # [slot][hv][v][k]: the GDN kernel's layout
+        self._gdn_slot = [
+            workspace["gdn_slots"][g : g + 1] for g in range(host.GDN_SLOTS)
+        ]
         self.scale_gdn = float(torch.tensor(DK**-0.5, dtype=_F32))
-        from .prefill import BatchPrefillWithPagedKVCacheWrapper, BatchPrefillWithRaggedKVCacheWrapper
+        from .prefill import (
+            BatchPrefillWithPagedKVCacheWrapper,
+            BatchPrefillWithRaggedKVCacheWrapper,
+        )
 
         if attention_backend == "cudnn_ragged":
             self.attn = BatchPrefillWithRaggedKVCacheWrapper(workspace["attention_float"], kv_layout="NHD",
@@ -303,7 +325,18 @@ class DDTreePrefill:
         self.k["rms"](M, x=_u32(x), delta=_u32(delta), w_eff=_u32(w), g_x=g_x, x_out=_u32(x_out),
                       packed=_u32(packed), sf=sf, M=M)  # fmt: skip
 
-    def _e0(self, group: str, X, SX, stacks, outs, M: int, slot: int, layer: int, draft: bool = False) -> None:
+    def _e0(
+        self,
+        group: str,
+        X,
+        SX,
+        stacks,
+        outs,
+        M: int,
+        slot: int,
+        layer: int,
+        draft: bool = False,
+    ) -> None:
         """sm_12x grouped linear: ``stacks`` [(W, SW)] of the group, ``outs`` their f16 outputs."""
         tiles = _cdiv(M, _E0_M) * sum(int(w.shape[1]) // _E0_N for w, _ in stacks)
         values = {"X": X, "SX": SX}
@@ -312,7 +345,15 @@ class DDTreePrefill:
         for i, y in enumerate(outs):
             values[f"y{i}"] = _u32(y)
         gx, gw = (self.dgx, self.dgw) if draft else (self.gx, self.gw)
-        self.k[f"e0_{group}"](min(self.sms, tiles), **values, layer_gx=gx, layer_gw=gw, M=M, slot=slot, layer=layer)
+        self.k[f"e0_{group}"](
+            min(self.sms, tiles),
+            **values,
+            layer_gx=gx,
+            layer_gw=gw,
+            M=M,
+            slot=slot,
+            layer=layer,
+        )
 
     def _linear(self, W, SW, X, SX, y, g_x, g_w, M: int) -> None:
         """sm_110a CTA-pair linear of one weight ``W`` ``[N, K/2]``."""
@@ -331,8 +372,18 @@ class DDTreePrefill:
                 self._e0("QKV", X, SX, [(b["q_W"], b["q_SW"]), (b["k_W"], b["k_SW"]), (b["v_W"], b["v_SW"])],
                          [ws["qg"], ws["kk"], ws["vv"]], T, a, layer)  # fmt: skip
             else:
-                for e, (nm, y) in enumerate((("q", ws["qg"]), ("k", ws["kk"]), ("v", ws["vv"]))):
-                    self._linear(b[nm + "_W"][a], b[nm + "_SW"][a], X, SX, y, *self._gx1(layer, e), T)
+                for e, (nm, y) in enumerate(
+                    (("q", ws["qg"]), ("k", ws["kk"]), ("v", ws["vv"]))
+                ):
+                    self._linear(
+                        b[nm + "_W"][a],
+                        b[nm + "_SW"][a],
+                        X,
+                        SX,
+                        y,
+                        *self._gx1(layer, e),
+                        T,
+                    )
         kv = st["kv_cache"][a]
         q_out = ws["q_out"][:T]
         with tm("qk_rope_kv"):
@@ -342,9 +393,16 @@ class DDTreePrefill:
                               qg_row_words=qg.shape[1] // 2, kv_row_words=kk.shape[1] // 2)  # fmt: skip
         o = ws["o_attn"][:T]
         with tm("attention"):
-            if self.attention_backend == "cudnn_ragged":  # K / V: [P0 + T, KV_HEADS, HEAD_DIM] views of the slot
+            if (
+                self.attention_backend == "cudnn_ragged"
+            ):  # K / V: [P0 + T, KV_HEADS, HEAD_DIM] views of the slot
                 rows = P0 + T
-                self.attn.run(q_out, kv[0, :, :rows].transpose(0, 1), kv[1, :, :rows].transpose(0, 1), out=o)
+                self.attn.run(
+                    q_out,
+                    kv[0, :, :rows].transpose(0, 1),
+                    kv[1, :, :rows].transpose(0, 1),
+                    out=o,
+                )
             else:
                 self.attn.run(q_out, st["kv_cache"][a : a + 1], out=o)
         with tm("attn_gate_quant"):
@@ -363,8 +421,18 @@ class DDTreePrefill:
                 self._e0("QKV_Z", X, SX, [(b["qkv_W"], b["qkv_SW"]), (b["z_W"], b["z_SW"])], [ws["qkv"], ws["z"]], T,
                          gs, layer)  # fmt: skip
             else:
-                self._linear(b["qkv_W"][gs], b["qkv_SW"][gs], X, SX, ws["qkv"], *self._gx1(layer, 0), T)
-                self._linear(b["z_W"][gs], b["z_SW"][gs], X, SX, ws["z"], *self._gx1(layer, 1), T)
+                self._linear(
+                    b["qkv_W"][gs],
+                    b["qkv_SW"][gs],
+                    X,
+                    SX,
+                    ws["qkv"],
+                    *self._gx1(layer, 0),
+                    T,
+                )
+                self._linear(
+                    b["z_W"][gs], b["z_SW"][gs], X, SX, ws["z"], *self._gx1(layer, 1), T
+                )
         alpha, beta = ws["alpha"][:T], ws["beta"][:T]
         with tm("gdn_ab"):
             self.k["gdn_ab"](_cdiv(T, _AB_TILE), Y=y16, WA=b["a_W"][gs], WB=b["b_W"][gs], a_log=b["a_log"][gs],
@@ -393,7 +461,9 @@ class DDTreePrefill:
         with self.timer("taps"):
             for t in range(5):
                 if m >> t & 1:
-                    self.ws["taps"][r0 - tap_lo : P0 + T - tap_lo, t * H : (t + 1) * H].copy_(xcur[r0 - P0 : T])
+                    self.ws["taps"][
+                        r0 - tap_lo : P0 + T - tap_lo, t * H : (t + 1) * H
+                    ].copy_(xcur[r0 - P0 : T])
 
     def _plan_attention(self, P0: int, T: int) -> None:
         ws, cpu = self.ws, dict(dtype=_I32, device="cpu")
@@ -414,7 +484,10 @@ class DDTreePrefill:
 
     def _chunk(self, ids, P0: int, T: int, P: int, tap_lo: int):
         b, ws, tm = self.base, self.ws, self.timer
-        xa, xb = ws["x"], ws["x2"]  # the residual stream: each norm reads one buffer and writes the other
+        xa, xb = (
+            ws["x"],
+            ws["x2"],
+        )  # the residual stream: each norm reads one buffer and writes the other
         delta = ws["delta"]
         X, SX = ws["xa"], ws["xa_sf"]
         with tm("attn_plan"):
@@ -426,12 +499,16 @@ class DDTreePrefill:
         y16 = None
         for layer in range(self.L):
             with tm("rms_quant_in"):
-                if layer == 0:  # the embedding gather, RMS_U, the quantizer and the f16 rows
+                if (
+                    layer == 0
+                ):  # the embedding gather, RMS_U, the quantizer and the f16 rows
                     self.k["rms_embed"](T, embedding=_u32(b["embedding"]), token=tok, w_eff=_u32(b["norm_in"][0]),
                                         g_x=self._gx1(0, 0)[0], x_out=_u32(nxt[:T]), y_out=_u32(ws["y16"][:T]),
                                         packed=_u32(X[:T]), sf=SX[:T], M=T, vocab=self.vocab)  # fmt: skip
                     y16 = ws["y16"][:T]
-                elif self.kind[layer] != 1:  # GDN: also the f16 rows (the a | b products read them); no taps
+                elif (
+                    self.kind[layer] != 1
+                ):  # GDN: also the f16 rows (the a | b products read them); no taps
                     self.k["rms_y16"](T, x=_u32(cur[:T]), delta=_u32(delta[:T]), w_eff=_u32(b["norm_in"][layer]),
                                       g_x=self._gx1(layer, 0)[0], x_out=_u32(nxt[:T]), y_out=_u32(ws["y16"][:T]),
                                       packed=_u32(X[:T]), sf=SX[:T], tap_mask=ws["zero_mask"].view(torch.uint32),
@@ -450,24 +527,53 @@ class DDTreePrefill:
                 self._gdn(self.slot[layer], T, layer, tm, y16)
             with tm("gemm_mix"):
                 if self.sm12:
-                    self._e0("MIX", ws["xm"], ws["xm_sf"], [(b["mix_W"], b["mix_SW"])], [delta], T, layer, layer)
+                    self._e0(
+                        "MIX",
+                        ws["xm"],
+                        ws["xm_sf"],
+                        [(b["mix_W"], b["mix_SW"])],
+                        [delta],
+                        T,
+                        layer,
+                        layer,
+                    )
                 else:
                     self._linear(b["mix_W"][layer], b["mix_SW"][layer], ws["xm"], ws["xm_sf"], delta,
                                  *self._gx1(layer, 3), T)  # fmt: skip
             with tm("rms_quant_post"):
-                self._rms(cur[:T], delta[:T], b["norm_post"][layer], self._gx1(layer, 4)[0], nxt[:T], X[:T], SX[:T], T)
+                self._rms(
+                    cur[:T],
+                    delta[:T],
+                    b["norm_post"][layer],
+                    self._gx1(layer, 4)[0],
+                    nxt[:T],
+                    X[:T],
+                    SX[:T],
+                    T,
+                )
             cur, nxt = nxt, cur
             with tm("gemm_gate_up_swiglu"):
                 if self.sm12:
                     grid = min(self.sms, _cdiv(T, _E2_M) * (INTER // _E2_F))
                 else:
-                    grid = min(2 * _cdiv(T, _PAIR_M) * (INTER // _PAIR_E2_F), self.sms // 2 * 2)
+                    grid = min(
+                        2 * _cdiv(T, _PAIR_M) * (INTER // _PAIR_E2_F), self.sms // 2 * 2
+                    )
                 self.k["e2"](grid, X=X, SX=SX, W_gate=b["gate_W"], SW_gate=b["gate_SW"], W_up=b["up_W"],
                              SW_up=b["up_SW"], packed=_u32(ws["xh"]), sf=ws["xh_sf"], layer_gx=self.gx,
                              layer_gw=self.gw, M=T, slot=layer, layer=layer)  # fmt: skip
             with tm("gemm_down"):
                 if self.sm12:
-                    self._e0("DOWN", ws["xh"], ws["xh_sf"], [(b["down_W"], b["down_SW"])], [delta], T, layer, layer)
+                    self._e0(
+                        "DOWN",
+                        ws["xh"],
+                        ws["xh_sf"],
+                        [(b["down_W"], b["down_SW"])],
+                        [delta],
+                        T,
+                        layer,
+                        layer,
+                    )
                 else:
                     self._linear(b["down_W"][layer], b["down_SW"][layer], ws["xh"], ws["xh_sf"], delta,
                                  *self._gx1(layer, 6), T)  # fmt: skip
@@ -477,7 +583,9 @@ class DDTreePrefill:
             r0 = max(P0, tap_lo)
             if r0 < P0 + T:
                 with tm("last_residual"):
-                    torch.add(cur[r0 - P0 : T], delta[r0 - P0 : T], out=nxt[r0 - P0 : T])
+                    torch.add(
+                        cur[r0 - P0 : T], delta[r0 - P0 : T], out=nxt[r0 - P0 : T]
+                    )
                 self._taps(last, nxt, P0, T, tap_lo)
         return cur, delta
 
@@ -492,13 +600,18 @@ class DDTreePrefill:
         name and returning a context manager around that op's launches."""
         import tvm_ffi
 
-        if prompt_ids.device != self.device or prompt_ids.dtype not in (torch.int32, torch.int64):
+        if prompt_ids.device != self.device or prompt_ids.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
             raise ValueError(f"prompt_ids must be an integer tensor on {self.device}, got {prompt_ids.dtype} on "
                              f"{prompt_ids.device}")  # fmt: skip
         ids = prompt_ids.flatten()
         P = int(ids.numel())
         if not 1 <= P <= self.capacity - 8:
-            raise ValueError(f"need 1 <= P <= capacity - 8, got P={P}, capacity={self.capacity}")
+            raise ValueError(
+                f"need 1 <= P <= capacity - 8, got P={P}, capacity={self.capacity}"
+            )
         self.timer = timer if timer is not None else _NoTimer()
         try:
             with torch.cuda.device(self.device), tvm_ffi.use_torch_stream():
@@ -509,7 +622,9 @@ class DDTreePrefill:
     def _run(self, ids, P: int) -> dict:
         st, ws, b, d, tm = self.state, self.ws, self.base, self.draft, self.timer
         A0 = min(P, MAX_ACCEPT)
-        lo = max(0, P - A0 - WINDOW)  # the draft ring reads the taps of [lo, P - A0), tap_hidden those of [P - A0, P)
+        lo = max(
+            0, P - A0 - WINDOW
+        )  # the draft ring reads the taps of [lo, P - A0), tap_hidden those of [P - A0, P)
         with tm("state_zero"):
             st["gdn_state"].zero_()
             st["conv_state"].zero_()
@@ -540,7 +655,9 @@ class DDTreePrefill:
                     grid = _cdiv(n, 256) * (H // 128)
                 self.k["fc"](grid, X=taps[:n], W=d["fc_W"], y=ws["fc"][:n], rows=n)
             dd = ws["d_delta"][:n]
-            with tm("draft_norm_quant"):  # RMS_P: every draft layer's input, and draft layer 0's NVFP4 codes
+            with tm(
+                "draft_norm_quant"
+            ):  # RMS_P: every draft layer's input, and draft layer 0's NVFP4 codes
                 self.k["rms_p"](max(1, min(n, 8 * self.sms)), x=ws["fc"][:n], w=_u32(d["hidden_norm"]),
                                 g_x=self._gx1(0, 2, draft=True)[0], y_out=_u32(dd), packed=_u32(ws["d_x"][:n]),
                                 sf=ws["d_sf"][:n], M=n)  # fmt: skip
@@ -598,18 +715,30 @@ def prepare_prefill(
     if not isinstance(kv, torch.Tensor):
         raise ValueError("cake_ddtree_prefill: state lacks a 'kv_cache' tensor")
     if attention_backend is not None and attention_backend not in ATTENTION_BACKENDS:
-        raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}, got {attention_backend!r}")
+        raise ValueError(
+            f"attention_backend must be one of {ATTENTION_BACKENDS}, got {attention_backend!r}"
+        )
     if chunk is not None and int(chunk) < 1:
         raise ValueError(f"chunk must be positive, got {chunk}")
     index = host._index(kv.device)
     device = torch.device("cuda", index)
     target = host.target_for(index)
     chunk = DEFAULT_CHUNK[target] if chunk is None else int(chunk)
-    backend = default_attention_backend(target) if attention_backend is None else attention_backend
+    backend = (
+        default_attention_backend(target)
+        if attention_backend is None
+        else attention_backend
+    )
     capacity = int(kv.shape[3]) if kv.dim() == 5 else -1
     if capacity < 64 or capacity % 64:
-        raise ValueError(f"cake_ddtree_prefill: the capacity (kv_cache's 4th extent) must be a positive multiple of 64, got {capacity}")
-    vocab = int(base["embedding"].shape[0]) if isinstance(base.get("embedding"), torch.Tensor) else -1
+        raise ValueError(
+            f"cake_ddtree_prefill: the capacity (kv_cache's 4th extent) must be a positive multiple of 64, got {capacity}"
+        )
+    vocab = (
+        int(base["embedding"].shape[0])
+        if isinstance(base.get("embedding"), torch.Tensor)
+        else -1
+    )
     groups = (
         (base, host.base_spec(vocab, capacity), "base"),
         (draft, host.draft_spec(vocab, capacity), "draft"),
@@ -628,7 +757,9 @@ def prepare_prefill(
            if gx[l][e] != gx[l][0 if e < 4 else 4]]  # fmt: skip
     bad += [("draft", l) for l in range(len(dgx) - 1) if dgx[l][3] != dgx[l][2]]
     if bad:
-        raise ValueError(f"cake_ddtree_prefill: grouped linears with unequal g_x (layer, entry): {bad[:8]}")
+        raise ValueError(
+            f"cake_ddtree_prefill: grouped linears with unequal g_x (layer, entry): {bad[:8]}"
+        )
     table = dict(kind=kind, slot=base["layer_slot"].tolist(), masks=base["tap_mask"].tolist(),
                  lm_gx=float(gx[L][0]), lm_gw=float(gw[L][0]))  # fmt: skip
     workspace["lm_valid"].fill_(1)
@@ -636,4 +767,6 @@ def prepare_prefill(
     workspace["gdn_slots"].copy_(torch.arange(host.GDN_SLOTS, dtype=_I32))
     workspace["cu_seqlens"][0:1].zero_()
     workspace["zero_mask"].zero_()
-    return DDTreePrefill(device, target, chunk, backend, base, draft, state, workspace, table)
+    return DDTreePrefill(
+        device, target, chunk, backend, base, draft, state, workspace, table
+    )

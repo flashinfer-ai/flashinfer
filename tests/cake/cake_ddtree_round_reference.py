@@ -1057,14 +1057,18 @@ def gdn_scan(S, kn, qn, v, gamma, beta):
     beta``, ``o = S^T qn`` (float64 dots rounded once).  ``kn``, ``qn`` f32
     ``[P, nv, dk]``, ``v`` f32 ``[P, nv, dv]``, ``gamma``, ``beta`` f32 ``[P,
     nv]``.  Returns ``o`` f32 ``[P, nv, dv]`` and the final state."""
-    o = torch.empty((kn.shape[0],) + S.shape[:1] + S.shape[2:], dtype=torch.float32, device=S.device)
+    o = torch.empty(
+        (kn.shape[0],) + S.shape[:1] + S.shape[2:], dtype=torch.float32, device=S.device
+    )
     for n in range(kn.shape[0]):
         S = gdn_step(S, kn[n], v[n], gamma[n], beta[n])
         o[n] = fl32(torch.einsum("hkv,hk->hv", S.double(), qn[n].double()))
     return o, S
 
 
-def prefill_reference(base: dict, draft: dict, state: dict, prompt_ids, capture: dict | None = None) -> dict:
+def prefill_reference(
+    base: dict, draft: dict, state: dict, prompt_ids, capture: dict | None = None
+) -> dict:
     """The prefill of ``prompt_ids`` (``P`` tokens) on the round's buffers, in
     place: the base layers over the prompt as one causal chain at positions
     ``0 .. P-1`` from zero GDN states and conv windows, then the draft's ring.
@@ -1113,10 +1117,16 @@ def prefill_reference(base: dict, draft: dict, state: dict, prompt_ids, capture:
         g, s = gx[layer], gw[layer]
         if kind[layer] == 1:
             a = slot[layer]
-            qg = w4a4(y, base["q_W"][a], base["q_SW"][a], g[0], s[0]).view(P, -1, 2 * HEAD_DIM)
+            qg = w4a4(y, base["q_W"][a], base["q_SW"][a], g[0], s[0]).view(
+                P, -1, 2 * HEAD_DIM
+            )
             q, gate = qg[..., :HEAD_DIM], qg[..., HEAD_DIM:]
-            k = w4a4(y, base["k_W"][a], base["k_SW"][a], g[1], s[1]).view(P, KV_HEADS, HEAD_DIM)
-            v = w4a4(y, base["v_W"][a], base["v_SW"][a], g[2], s[2]).view(P, KV_HEADS, HEAD_DIM)
+            k = w4a4(y, base["k_W"][a], base["k_SW"][a], g[1], s[1]).view(
+                P, KV_HEADS, HEAD_DIM
+            )
+            v = w4a4(y, base["v_W"][a], base["v_SW"][a], g[2], s[2]).view(
+                P, KV_HEADS, HEAD_DIM
+            )
             q = apply_rope(rms_u(q, base["q_norm"][a]), tab)
             k = apply_rope(rms_u(k, base["k_norm"][a]), tab)
             kv[a, 0, :, :P] = k.transpose(0, 1)
@@ -1148,7 +1158,9 @@ def prefill_reference(base: dict, draft: dict, state: dict, prompt_ids, capture:
             o, S = gdn_scan(state["gdn_state"][gs].float(), kn.repeat_interleave(rep, 1),
                             qn.repeat_interleave(rep, 1), vh.float(), gamma, beta)  # fmt: skip
             state["gdn_state"][gs] = S
-            mx = fl16(rms_p(fl16(o), base["gdn_norm"][gs]).float() * silu(z)).reshape(P, -1)
+            mx = fl16(rms_p(fl16(o), base["gdn_norm"][gs]).float() * silu(z)).reshape(
+                P, -1
+            )
             del qkv, z, av, bv, src, win, c, u, kn, qn, o, S
         if capture is not None and layer in capture:
             capture[layer] = mx.clone()
@@ -1165,7 +1177,9 @@ def prefill_reference(base: dict, draft: dict, state: dict, prompt_ids, capture:
             if masks[layer] >> t & 1:
                 taps[:, t * HIDDEN : (t + 1) * HIDDEN] = x
     hn = rms_u(x[-1:], base["final_norm"])
-    logits = w4a4(hn, base["lm_W"], base["lm_SW"], gx[LB][0], gw[LB][0], out=torch.float32)[0]
+    logits = w4a4(
+        hn, base["lm_W"], base["lm_SW"], gx[LB][0], gw[LB][0], out=torch.float32
+    )[0]
     ids = torch.arange(logits.shape[-1], device=dev)
     anchor = int(torch.where(logits == logits.max(), ids, logits.shape[-1]).min())
     top2 = torch.topk(logits, 2).values
@@ -1176,16 +1190,22 @@ def prefill_reference(base: dict, draft: dict, state: dict, prompt_ids, capture:
     A0 = min(P, AMAX)
     lo = max(0, P - A0 - WINDOW)
     slots = torch.arange(lo, P - A0, device=dev) % WINDOW
-    if P - A0 > lo:
+    if lo < P - A0:
         dgx, dgw = draft["layer_gx"].tolist(), draft["layer_gw"].tolist()
         n = P - A0 - lo
-        delta = rms_p(taps[lo : P - A0].float() @ draft["fc_W"].float().T, draft["hidden_norm"])
+        delta = rms_p(
+            taps[lo : P - A0].float() @ draft["fc_W"].float().T, draft["hidden_norm"]
+        )
         dtab = draft["rope_draft"][lo : P - A0][:, None, :]
         for layer in range(draft["k_W"].shape[0]):
             g, s = dgx[layer], dgw[layer]
-            kd = w4a4(delta, draft["k_W"][layer], draft["k_SW"][layer], g[2], s[2]).view(n, 8, 128)
+            kd = w4a4(
+                delta, draft["k_W"][layer], draft["k_SW"][layer], g[2], s[2]
+            ).view(n, 8, 128)
             kd = apply_rope(rms_p(kd, draft["k_norm"][layer]), dtab)
-            vd = w4a4(delta, draft["v_W"][layer], draft["v_SW"][layer], g[3], s[3]).view(n, 8, 128)
+            vd = w4a4(
+                delta, draft["v_W"][layer], draft["v_SW"][layer], g[3], s[3]
+            ).view(n, 8, 128)
             state["draft_kv"][layer, 0][:, slots] = kd.transpose(0, 1)
             state["draft_kv"][layer, 1][:, slots] = vd.transpose(0, 1)
     state["tap_hidden"][:A0] = taps[P - A0 : P]
@@ -1208,7 +1228,9 @@ def reference_round(draft: dict, base: dict, codebooks: dict, state: dict, *, n_
     t = tree_build(d["support_ids"], d["unary_values"], d["z16"], int(state["anchor_token"][0]), bl,
                    codebooks["pred_codebook"], codebooks["succ_codebook"], n_tree, 4)  # fmt: skip
     vc = t.valid_count
-    tree = dict(node_token=t.node_token, node_parent=t.node_parent, verify_pos=t.verify_pos)
+    tree = dict(
+        node_token=t.node_token, node_parent=t.node_parent, verify_pos=t.verify_pos
+    )
     v = verify_reference(base, state, tree, vc)
     dev = state["kv_cache"].device
     f16 = dict(dtype=torch.float16, device=dev)
@@ -1235,11 +1257,23 @@ def reference_round(draft: dict, base: dict, codebooks: dict, state: dict, *, n_
     c = tree_accept(t.node_token, t.node_parent, argmax, vc, tap_tree, kv_tree, stash, conv_x,
                     state["kv_cache"], state["gdn_state"], state["conv_state"], state["tap_hidden"], bl)  # fmt: skip
     A = int(c["accepted_count"][0])
-    for k in ("kv_cache", "gdn_state", "conv_state", "tap_hidden", "base_len", "accepted_count", "anchor_token"):
+    for k in (
+        "kv_cache",
+        "gdn_state",
+        "conv_state",
+        "tap_hidden",
+        "base_len",
+        "accepted_count",
+        "anchor_token",
+    ):
         state[k].copy_(c[k])
     state["draft_kv"].copy_(d["draft_kv"])
     idx = c["accept_idx"][:A].long()
-    return dict(tokens=c["out_tokens"][:A].tolist(), margin=v["margin"][idx].tolist(), valid_count=vc)
+    return dict(
+        tokens=c["out_tokens"][:A].tolist(),
+        margin=v["margin"][idx].tolist(),
+        valid_count=vc,
+    )
 
 
 def unpack_stash(cells: torch.Tensor) -> dict:

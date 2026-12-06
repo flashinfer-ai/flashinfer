@@ -105,7 +105,7 @@ def test_programs_follow_the_round():
 @pytest.mark.parametrize("target", TARGETS)
 def test_program_table_matches_the_sources(monkeypatch, target):
     _pin(monkeypatch, target)
-    for name, program in zip(EXPECTED_TARGETS, _prefill_programs()):
+    for name, program in zip(EXPECTED_TARGETS, _prefill_programs(), strict=True):
         if target not in program.targets:
             continue
         assert isinstance(program, CakeProgram)
@@ -137,10 +137,23 @@ class _Entry:
 def test_the_host_binds_one_program_per_role(monkeypatch, target):
     monkeypatch.setattr(pf, "_entry", lambda program, t: _Entry(program, t))
     roles = pf._programs(target)
-    common = {"rms", "rms_embed", "rms_y16", "conv", "qk_rope", "attn_gate", "znorm", "ring", "quant", "rms_p"}
+    common = {
+        "rms",
+        "rms_embed",
+        "rms_y16",
+        "conv",
+        "qk_rope",
+        "attn_gate",
+        "znorm",
+        "ring",
+        "quant",
+        "rms_p",
+    }
     assert common | {"gdn_ab", "lm", "fc", "e2"} <= set(roles)
     if target == "sm_110a":
-        assert {r for r in roles if r.startswith("linear_")} == {f"linear_{n}" for n in pf._LINEAR_SM110.values()}
+        assert {r for r in roles if r.startswith("linear_")} == {
+            f"linear_{n}" for n in pf._LINEAR_SM110.values()
+        }
         assert not any(r.startswith("e0_") for r in roles)
     else:
         assert {r for r in roles if r.startswith("e0_")} == {f"e0_{g}" for g in pf._E0}
@@ -161,7 +174,10 @@ def test_workspace_spec():
     spec = pf.prefill_workspace_spec(4096)
     assert spec["x"] == ((4096, host.HIDDEN), torch.float16)
     assert spec["xh"] == ((4096, host.INTERMEDIATE // 2), torch.uint8)
-    assert spec["taps"] == ((host.WINDOW + host.MAX_ACCEPT, host.TAP_DIM), torch.float16)
+    assert spec["taps"] == (
+        (host.WINDOW + host.MAX_ACCEPT, host.TAP_DIM),
+        torch.float16,
+    )
     assert spec["fc"] == ((host.WINDOW, host.HIDDEN), torch.float32)
     assert spec["gdn_slots"] == ((host.GDN_SLOTS,), torch.int32)
     assert spec["attention_float"][0] == (pf.ATTENTION_WORKSPACE,)
@@ -191,6 +207,8 @@ def test_aot_specs_include_the_prefill(monkeypatch):
     for target in TARGETS:
         _pin(monkeypatch, target)
         names = [spec.name for spec in programs.aot_specs(target)]
-        prefill = [p.module_name(target) for p in _prefill_programs() if target in p.targets]
+        prefill = [
+            p.module_name(target) for p in _prefill_programs() if target in p.targets
+        ]
         assert prefill and set(prefill) <= set(names)
         assert names[-len(prefill) :] == prefill
