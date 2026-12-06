@@ -1,6 +1,12 @@
 import pytest
 
+from b12x.moe._shared.kernels.w4a16.host import (
+    packed_e4m3_fc1_n_tail,
+    w4a16_fc1_scratch_cols,
+)
 from b12x.moe._shared.kernels.w4a16.kernel import (
+    _DEFAULT_MAX_SHARED_MEM,
+    _K32_TILE_CONFIGS,
     _TC_DECODE_MAX_M,
     _TC_DECODE_PACK_COLLIDING_PAIRS,
     _TC_DECODE_PACK_SM_COVERAGE_CAP,
@@ -10,6 +16,7 @@ from b12x.moe._shared.kernels.w4a16.kernel import (
     _SMALL_BATCH_TILE_CONFIGS,
     _candidate_tile_fits,
     _determine_blocks_per_sm,
+    _select_tile_config,
     _w4a16_num_regs,
     _w4a16_pipeline_stages,
     _w4a16_tc_decode_preferred,
@@ -54,6 +61,131 @@ def test_wave_balanced_fc2_tile_is_rejected_for_fc1() -> None:
 def test_other_sub64_k_tiles_remain_unsupported() -> None:
     assert not _fits(tile_k=32, tile_n=256, cta_threads=128)
     assert not _fits(tile_k=16, tile_n=512, cta_threads=128)
+
+
+def _packed_e4m3_fits(
+    *,
+    problem_n: int,
+    problem_k: int,
+    tile_k: int,
+    tile_n: int,
+    cta_threads: int,
+    allow_logical_tail: bool = False,
+) -> bool:
+    return _candidate_tile_fits(
+        problem_n=problem_n,
+        problem_k=problem_k,
+        cta_m_blocks=1,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        cta_threads=cta_threads,
+        max_shared_mem=1 << 30,
+        scale_format="e4m3_k16",
+        weight_layout="packed",
+        weight_bits=4,
+        allow_logical_tail=allow_logical_tail,
+    )
+
+
+def test_k32_tiles_serve_only_packed_e4m3_k_that_is_32_mod_64() -> None:
+    for tile_k, tile_n, cta_threads in _K32_TILE_CONFIGS:
+        for problem_k, expected in (
+            (160, True),
+            (224, True),
+            (192, False),
+            (256, False),
+        ):
+            assert (
+                _packed_e4m3_fits(
+                    problem_n=2560,
+                    problem_k=problem_k,
+                    tile_k=tile_k,
+                    tile_n=tile_n,
+                    cta_threads=cta_threads,
+                )
+                is expected
+            )
+    # Native E8M0 shapes keep their logical K tail instead.
+    assert not _candidate_tile_fits(
+        problem_n=4096,
+        problem_k=160,
+        cta_m_blocks=1,
+        tile_n=256,
+        tile_k=32,
+        cta_threads=128,
+        max_shared_mem=1 << 30,
+        scale_format="e8m0_k32",
+        weight_layout="modelopt",
+        weight_bits=4,
+        allow_logical_tail=True,
+    )
+
+
+def test_packed_e4m3_n_tail_covers_at_most_128_alignment() -> None:
+    # Gated FC1 of intermediate 160: N = 320, K = hidden.
+    fc1 = dict(problem_n=320, problem_k=2560)
+    assert not _packed_e4m3_fits(**fc1, tile_k=64, tile_n=128, cta_threads=128)
+    assert _packed_e4m3_fits(
+        **fc1, tile_k=64, tile_n=128, cta_threads=128, allow_logical_tail=True
+    )
+    assert _packed_e4m3_fits(
+        **fc1, tile_k=128, tile_n=128, cta_threads=256, allow_logical_tail=True
+    )
+    # 2 x 256 = 512 columns would exceed round_up(320, 128) = 384.
+    assert not _packed_e4m3_fits(
+        **fc1, tile_k=64, tile_n=256, cta_threads=256, allow_logical_tail=True
+    )
+    # Packed E4M3 still has no K tail.
+    assert not _packed_e4m3_fits(
+        problem_n=2560,
+        problem_k=160,
+        tile_k=64,
+        tile_n=128,
+        cta_threads=128,
+        allow_logical_tail=True,
+    )
+
+
+def test_intermediate_160_selects_wide_fc1_and_k32_fc2() -> None:
+    # 512 experts, top-10, hidden 2560, a 2048-token prefill chunk.
+    fc1_tile_k, fc1_tile_n, fc1_threads, _ = _select_tile_config(
+        problem_m=2048,
+        problem_n=320,
+        problem_k=2560,
+        top_k=10,
+        moe_block_size=64,
+        sms=170,
+        max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+        allow_logical_tail=True,
+    )
+    fc2_tile_k, fc2_tile_n, fc2_threads, _ = _select_tile_config(
+        problem_m=20480,
+        problem_n=2560,
+        problem_k=160,
+        top_k=1,
+        moe_block_size=64,
+        sms=170,
+        max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+        required_cta_threads=fc1_threads,
+    )
+    assert fc1_tile_n >= 128
+    assert fc2_tile_k == 32
+
+
+def test_packed_e4m3_fc1_n_tail_is_for_gated_fc1_only() -> None:
+    packed = dict(weight_layout="packed", scale_format="e4m3_k16")
+    assert packed_e4m3_fc1_n_tail(320, is_gated=True, **packed)
+    # Non-gated FC1 with I = 64 mod 128 already ran untailed tiles.
+    assert not packed_e4m3_fc1_n_tail(192, is_gated=False, **packed)
+    assert not packed_e4m3_fc1_n_tail(384, is_gated=True, **packed)
+    assert not packed_e4m3_fc1_n_tail(
+        320, is_gated=True, weight_layout="modelopt", scale_format="e8m0_k32"
+    )
+    # The split-K scratch covers whole N tiles of up to round_up(N, 128).
+    assert w4a16_fc1_scratch_cols(320, is_gated=True, **packed) == 384
+    assert w4a16_fc1_scratch_cols(448, is_gated=True, **packed) == 512
+    assert w4a16_fc1_scratch_cols(192, is_gated=False, **packed) == 192
+    assert w4a16_fc1_scratch_cols(384, is_gated=True, **packed) == 384
 
 
 def test_block_48_route_tile_has_a_resource_model() -> None:

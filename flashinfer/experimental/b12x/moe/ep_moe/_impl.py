@@ -29,6 +29,7 @@ from b12x._lib.scratch import (
 from b12x._lib.utils import get_num_sm
 from b12x.moe._shared.execution import MoEWeightPreparationPlan
 from b12x.moe._shared.kernels.activations import (
+    is_gated_moe_activation,
     moe_activation_w1_rows,
 )
 from b12x.moe._shared.kernels.w4a16.host import (
@@ -36,6 +37,7 @@ from b12x.moe._shared.kernels.w4a16.host import (
     packed_gemm_scratch_elements,
     route_block_sizes_for_capacity,
     route_pack_token_capacity,
+    w4a16_fc1_scratch_cols,
 )
 
 # NOTE(one-time port): upstream, ep_moe and tp_moe were siblings in
@@ -382,6 +384,14 @@ def _materialize_layout(
         caps.weight_plan.activation,
         intermediate_size,
     )
+    # Split-K slots span whole FC1 N tiles, which the packed E4M3 N tail
+    # rounds up to 128 columns.
+    fc1_scratch_cols = w4a16_fc1_scratch_cols(
+        fc1_cols,
+        weight_layout=str(caps.weight_plan.w4a16_weight_layout or ""),
+        scale_format=str(caps.weight_plan.w4a16_scale_format or ""),
+        is_gated=is_gated_moe_activation(caps.weight_plan.activation),
+    )
     sms = max(int(get_num_sm(caps.device)), 1)
     route_slots = 1
     route_blocks = 1
@@ -404,7 +414,7 @@ def _materialize_layout(
         fc1_tmp = max(
             fc1_tmp,
             packed_gemm_scratch_elements(
-                size_n=fc1_cols,
+                size_n=fc1_scratch_cols,
                 route_slots=slots,
                 moe_block_size=int(block_size),
                 sms=sms,
