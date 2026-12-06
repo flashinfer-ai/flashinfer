@@ -2887,12 +2887,12 @@ PREFILL_LINEAR_DOWN_SM110 = cake_program.CakeProgram(
 )
 
 PREFILL_E2_SM110 = cake_program.CakeProgram(
-    name="cake_ddtree_round_a8403f27c8b266c4547c",
+    name="cake_ddtree_round_2efd6690e851a1639ede",
     operator_dir="cake_ddtree_round",
-    kernel="kernel_cake_ddtree_round_a8403f27c8b266c4547c",
+    kernel="kernel_cake_ddtree_round_2efd6690e851a1639ede",
     sources=(
-        "cake_ddtree_round_a8403f27c8b266c4547c_kernel.cu",
-        "cake_ddtree_round_a8403f27c8b266c4547c_binding.cu",
+        "cake_ddtree_round_2efd6690e851a1639ede_kernel.cu",
+        "cake_ddtree_round_2efd6690e851a1639ede_binding.cu",
     ),
     targets=("sm_110a",),
     compile_options=(("sm_110a", ()),),

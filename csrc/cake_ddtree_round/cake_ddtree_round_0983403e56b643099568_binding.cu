@@ -23,7 +23,7 @@
 
 #include <cstdint>
 
-extern "C" __global__ void kernel_cake_ddtree_round_0983403e56b643099568(const __grid_constant__ CUtensorMap W, uint8_t* __restrict__ SW, const __grid_constant__ CUtensorMap X, uint8_t* __restrict__ SX, __half* __restrict__ y, float* __restrict__ g_x, float* __restrict__ g_w, int M);
+extern "C" __global__ void kernel_cake_ddtree_round_0983403e56b643099568(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap SW, const __grid_constant__ CUtensorMap X, const __grid_constant__ CUtensorMap SX, __half* __restrict__ y, float* __restrict__ g_x, float* __restrict__ g_w, int M);
 
 namespace cake_binding_kernel_cake_ddtree_round_0983403e56b643099568 {
 
@@ -108,6 +108,40 @@ CUtensorMap EncodeTma_W(const TensorView& t) {
   return map;
 }
 
+CUtensorMap EncodeTma_SW(const TensorView& t) {
+  TVM_FFI_CHECK(t.ndim() >= 2, ValueError)
+      << KERNEL_NAME << ": descriptor 'SW' takes a source of at least 2 dims, got " << t.ndim();
+  CheckUnitInnerStride(t, "SW");
+  int64_t d1 = t.size(-1);
+  int64_t outer1 = NumelAbove(t, 1);
+  check_dense_leading_dims(t, 1, "SW");
+  int64_t s2 = t.stride(-2) * 1;
+  TVM_FFI_CHECK((d1 == 320LL), ValueError)
+      << KERNEL_NAME << ": descriptor 'SW' requires (d1 == 320)";
+  cuuint64_t global_dim[2] = {Extent(d1, "SW"), Extent(outer1, "SW")};
+  cuuint64_t global_strides[1] = {Stride(s2, "SW")};
+  cuuint32_t box_dim[2] = {64u, 128u};
+  cuuint32_t elem_strides[2] = {1u, 1u};
+  const bool allow_oob_box[2] = {false, false};
+  for (int axis = 0; axis < 2; ++axis) {
+    TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
+        << KERNEL_NAME << ": descriptor 'SW' axis " << axis << " (0 is the innermost) has a TMA box of "
+        << box_dim[axis] << " elements but the source extent along it is " << global_dim[axis]
+        << ". A box may not exceed its extent unless the axis is listed in the descriptor's allow_oob_box (CK.describe_tma(..., allow_oob_box=(axis,))). List it when the box is a tile that may run past the end of the axis, a tail tile: a load fills the part past the extent with zeros (its bytes still count toward the barrier's transaction) and a store or reduce skips it, so that is safe when the kernel ignores or masks those rows and columns. If the box was meant to fit, box_dim or the extent is wrong: check box_dim, global_dim and the tensor's shape";
+  }
+  TVM_FFI_CHECK(global_strides[0] % 16 == 0, ValueError)
+      << KERNEL_NAME << ": the strides of descriptor 'SW' must be multiples of 16 bytes";
+  void* address = DataPtr(t);
+  TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(address) % 16 == 0, ValueError)
+      << KERNEL_NAME << ": the address of descriptor 'SW' must be 16-byte aligned";
+  CUtensorMap map{};
+  CheckCu(cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, address, global_dim, global_strides,
+                                 box_dim, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                                 CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),
+          "cuTensorMapEncodeTiled of SW");
+  return map;
+}
+
 CUtensorMap EncodeTma_X(const TensorView& t) {
   TVM_FFI_CHECK(t.ndim() >= 2, ValueError)
       << KERNEL_NAME << ": descriptor 'X' takes a source of at least 2 dims, got " << t.ndim();
@@ -142,6 +176,40 @@ CUtensorMap EncodeTma_X(const TensorView& t) {
   return map;
 }
 
+CUtensorMap EncodeTma_SX(const TensorView& t) {
+  TVM_FFI_CHECK(t.ndim() >= 2, ValueError)
+      << KERNEL_NAME << ": descriptor 'SX' takes a source of at least 2 dims, got " << t.ndim();
+  CheckUnitInnerStride(t, "SX");
+  int64_t d1 = t.size(-1);
+  int64_t outer1 = NumelAbove(t, 1);
+  check_dense_leading_dims(t, 1, "SX");
+  int64_t s2 = t.stride(-2) * 1;
+  TVM_FFI_CHECK((d1 == 320LL), ValueError)
+      << KERNEL_NAME << ": descriptor 'SX' requires (d1 == 320)";
+  cuuint64_t global_dim[2] = {Extent(d1, "SX"), Extent(outer1, "SX")};
+  cuuint64_t global_strides[1] = {Stride(s2, "SX")};
+  cuuint32_t box_dim[2] = {64u, 128u};
+  cuuint32_t elem_strides[2] = {1u, 1u};
+  const bool allow_oob_box[2] = {false, true};
+  for (int axis = 0; axis < 2; ++axis) {
+    TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
+        << KERNEL_NAME << ": descriptor 'SX' axis " << axis << " (0 is the innermost) has a TMA box of "
+        << box_dim[axis] << " elements but the source extent along it is " << global_dim[axis]
+        << ". A box may not exceed its extent unless the axis is listed in the descriptor's allow_oob_box (CK.describe_tma(..., allow_oob_box=(axis,))). List it when the box is a tile that may run past the end of the axis, a tail tile: a load fills the part past the extent with zeros (its bytes still count toward the barrier's transaction) and a store or reduce skips it, so that is safe when the kernel ignores or masks those rows and columns. If the box was meant to fit, box_dim or the extent is wrong: check box_dim, global_dim and the tensor's shape";
+  }
+  TVM_FFI_CHECK(global_strides[0] % 16 == 0, ValueError)
+      << KERNEL_NAME << ": the strides of descriptor 'SX' must be multiples of 16 bytes";
+  void* address = DataPtr(t);
+  TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(address) % 16 == 0, ValueError)
+      << KERNEL_NAME << ": the address of descriptor 'SX' must be 16-byte aligned";
+  CUtensorMap map{};
+  CheckCu(cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, address, global_dim, global_strides,
+                                 box_dim, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                                 CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),
+          "cuTensorMapEncodeTiled of SX");
+  return map;
+}
+
 void Run(TensorView a_W, TensorView a_SW, TensorView a_X, TensorView a_SX, TensorView a_y, TensorView a_g_x, TensorView a_g_w, int64_t a_M, int64_t grid_x, int64_t grid_y, int64_t grid_z) {
   DLDevice dev = a_W.device();
   tvm::ffi::CUDADeviceGuard device_guard(dev.device_id);
@@ -162,10 +230,8 @@ void Run(TensorView a_W, TensorView a_SW, TensorView a_X, TensorView a_SX, Tenso
   TVM_FFI_CHECK(a_M >= -2147483648LL && a_M <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'M' = " << a_M
       << " is outside the i32 range [-2147483648, 2147483647]";
-  check_contiguous(a_SW, "SW");
   check_same_device(a_SW, a_W, "SW", "W");
   check_same_device(a_X, a_W, "X", "W");
-  check_contiguous(a_SX, "SX");
   check_same_device(a_SX, a_W, "SX", "W");
   check_contiguous(a_y, "y");
   check_same_device(a_y, a_W, "y", "W");
@@ -194,9 +260,9 @@ void Run(TensorView a_W, TensorView a_SW, TensorView a_X, TensorView a_SX, Tenso
     }
   }
   CUtensorMap v_W = EncodeTma_W(a_W);
-  void* v_SW = DataPtr(a_SW);
+  CUtensorMap v_SW = EncodeTma_SW(a_SW);
   CUtensorMap v_X = EncodeTma_X(a_X);
-  void* v_SX = DataPtr(a_SX);
+  CUtensorMap v_SX = EncodeTma_SX(a_SX);
   void* v_y = DataPtr(a_y);
   void* v_g_x = DataPtr(a_g_x);
   void* v_g_w = DataPtr(a_g_w);

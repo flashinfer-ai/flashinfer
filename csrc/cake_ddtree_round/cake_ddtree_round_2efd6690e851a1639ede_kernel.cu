@@ -72,6 +72,23 @@ __device__ __forceinline__ void mbarrier_init(int mbar_addr, int count) {
 
 
 
+// CTA-local pipelines have short, resident producer/consumer edges.  Omitting
+// suspendTimeHint keeps a miss on the lightweight TRYWAIT retry path; the
+// explicit loop still makes this helper blocking until acquire succeeds.
+__device__ __forceinline__ void mbarrier_wait(int mbar_addr, int phase) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "LAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64"
+        " P1, [%0], %1;\n\t"
+        "@P1 bra.uni DONE;\n\t"
+        "bra.uni LAB_WAIT;\n\t"
+        "DONE:\n\t"
+        "}\n"
+        :: "r"(mbar_addr), "r"(phase) : "memory");
+}
+
 __device__ __forceinline__ void mbarrier_wait_cluster_hint(
         int mbar_addr, int phase, uint32_t suspend_time_hint) {
     asm volatile(
@@ -126,6 +143,18 @@ __device__ __forceinline__ void elect_commit_cg2_multicast(int mbar_addr, uint16
 }
 
 
+__device__ __forceinline__ void mbarrier_arrive(int mbar_addr) {
+    asm volatile(
+        "mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
+        :: "r"(mbar_addr) : "memory");
+}
+
+
+__device__ __forceinline__ void mbarrier_arrive_expect_tx(int mbar_addr, uint32_t bytes) {
+    asm volatile(
+        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
+        :: "r"(mbar_addr), "r"(bytes) : "memory");
+}
 
 
 
@@ -162,6 +191,18 @@ __device__ __forceinline__ void tcgen05_cp_32x128b_warpx4_cta2_leader(
 
 
 
+__device__ __forceinline__ void tma_2d_gmem2smem(
+    int dst, const void *tmap_ptr, int x, int y, int mbar_addr) {
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global"
+        ".mbarrier::complete_tx::bytes"
+        " [%0], [%1, {%2, %3}], [%4];"
+        :: "r"(dst), "l"(tmap_ptr), "r"(x), "r"(y),
+           "r"(mbar_addr) : "memory");
+}
+
+
+
 
 __device__ __forceinline__ void tcgen05_commit_cg2_multicast_leader(
     int mbar_addr, uint16_t cta_mask, uint32_t leader) {
@@ -184,7 +225,7 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(256, LAUNCH_MIN_BLOCKS) __cluster_dims__(2,1,1) void
-kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMap X, uint8_t* __restrict__ SX, const __grid_constant__ CUtensorMap W_gate, uint8_t* __restrict__ SW_gate, const __grid_constant__ CUtensorMap W_up, uint8_t* __restrict__ SW_up, unsigned int* __restrict__ packed, uint8_t* __restrict__ sf, float* __restrict__ layer_gx, float* __restrict__ layer_gw, int M, int slot, int layer)
+kernel_cake_ddtree_round_2efd6690e851a1639ede(const __grid_constant__ CUtensorMap X, const __grid_constant__ CUtensorMap SX, const __grid_constant__ CUtensorMap W_gate, const __grid_constant__ CUtensorMap SW_gate, const __grid_constant__ CUtensorMap W_up, const __grid_constant__ CUtensorMap SW_up, unsigned int* __restrict__ packed, uint8_t* __restrict__ sf, float* __restrict__ layer_gx, float* __restrict__ layer_gw, int M, int slot, int layer)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -199,6 +240,10 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
     #define empty_addr (mbar_base + 40)
     #define acc_full_addr (mbar_base + 80)
     #define acc_empty_addr (mbar_base + 88)
+    #define sx_raw_full_addr (mbar_base + 96)
+    #define sx_raw_empty_addr (mbar_base + 104)
+    #define sw_raw_full_addr (mbar_base + 112)
+    #define sw_raw_empty_addr (mbar_base + 120)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -210,7 +255,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
     asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
 
     // Prologue
-    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 96);
+    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 128);
     uint8_t* X_stage = reinterpret_cast<uint8_t*>(smem_raw + 1024);
     const int X_addr = smem + 1024;
     uint8_t* W_stage = reinterpret_cast<uint8_t*>(smem_raw + 82944);
@@ -224,7 +269,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
     uint8_t* _rsw = reinterpret_cast<uint8_t*>(smem_raw + 203776);
     const int RSW_addr = smem + 203776;
 
-    // Mbarrier init (12 barriers at smem_raw[0..96))
+    // Mbarrier init (16 barriers at smem_raw[0..128))
 
     if (warp == 0) {
         uint32_t leader = elect_sync();
@@ -247,6 +292,15 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
             mbarrier_init(smem + 80, 1);
             // acc_empty: 1 barriers, init_count=8
             mbarrier_init(smem + 88, 8);
+            // --- pipeline 'raw_pipe' ---
+            // sx_raw_full: 1 barriers, init_count=1
+            mbarrier_init(smem + 96, 1);
+            // sx_raw_empty: 1 barriers, init_count=1
+            mbarrier_init(smem + 104, 1);
+            // sw_raw_full: 1 barriers, init_count=1
+            mbarrier_init(smem + 112, 1);
+            // sw_raw_empty: 1 barriers, init_count=2
+            mbarrier_init(smem + 120, 2);
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
     }
@@ -321,7 +375,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
         { // mma_main
             unsigned int mma_stage = 0;
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-            int _tmem_alloc_hold = smem + 96;
+            int _tmem_alloc_hold = smem + 128;
             asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
             asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
             unsigned int _phase_acc_empty = 1;
@@ -405,374 +459,106 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             unsigned int sx_stage = 0;
             alignas(8) unsigned int sx_regs[64];
-            if (first < tiles) {
-                int group_1 = first / 1088;
-                int group_m_tiles_1 = ((8) < (m_tiles - group_1 * 8) ? (8) : (m_tiles - group_1 * 8));
-                int f_tile_1 = (first - group_1 * 1088) / group_m_tiles_1;
-                int q = lane % 4;
-                int r_0 = lane / 4;
-                unsigned int dst_0 = RSX_addr + (unsigned int)(r_0 * 64 + (q ^ r_0 >> 1 & 3) * 16);
-                int _min_0 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_0) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_0) : (M - 1));
-                int row_0 = ((1) ? _min_0 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_0);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_0), "l"(SX + (row_0 * 320 + q * 16)));
-                int r_1 = 8 + lane / 4;
-                unsigned int dst_1 = RSX_addr + (unsigned int)(r_1 * 64 + (q ^ r_1 >> 1 & 3) * 16);
-                int _min_1 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_1) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_1) : (M - 1));
-                int row_1 = ((1) ? _min_1 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_1);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_1), "l"(SX + (row_1 * 320 + q * 16)));
-                int r_2 = 16 + lane / 4;
-                unsigned int dst_2 = RSX_addr + (unsigned int)(r_2 * 64 + (q ^ r_2 >> 1 & 3) * 16);
-                int _min_2 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_2) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_2) : (M - 1));
-                int row_2 = ((1) ? _min_2 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_2);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_2), "l"(SX + (row_2 * 320 + q * 16)));
-                int r_3 = 24 + lane / 4;
-                unsigned int dst_3 = RSX_addr + (unsigned int)(r_3 * 64 + (q ^ r_3 >> 1 & 3) * 16);
-                int _min_3 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_3) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_3) : (M - 1));
-                int row_3 = ((1) ? _min_3 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_3);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_3), "l"(SX + (row_3 * 320 + q * 16)));
-                int r_4 = 32 + lane / 4;
-                unsigned int dst_4 = RSX_addr + (unsigned int)(r_4 * 64 + (q ^ r_4 >> 1 & 3) * 16);
-                int _min_4 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_4) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_4) : (M - 1));
-                int row_4 = ((1) ? _min_4 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_4);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_4), "l"(SX + (row_4 * 320 + q * 16)));
-                int r_5 = 40 + lane / 4;
-                unsigned int dst_5 = RSX_addr + (unsigned int)(r_5 * 64 + (q ^ r_5 >> 1 & 3) * 16);
-                int _min_5 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_5) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_5) : (M - 1));
-                int row_5 = ((1) ? _min_5 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_5);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_5), "l"(SX + (row_5 * 320 + q * 16)));
-                int r_6 = 48 + lane / 4;
-                unsigned int dst_6 = RSX_addr + (unsigned int)(r_6 * 64 + (q ^ r_6 >> 1 & 3) * 16);
-                int _min_6 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_6) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_6) : (M - 1));
-                int row_6 = ((1) ? _min_6 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_6);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_6), "l"(SX + (row_6 * 320 + q * 16)));
-                int r_7 = 56 + lane / 4;
-                unsigned int dst_7 = RSX_addr + (unsigned int)(r_7 * 64 + (q ^ r_7 >> 1 & 3) * 16);
-                int _min_7 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_7) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_7) : (M - 1));
-                int row_7 = ((1) ? _min_7 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_7);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_7), "l"(SX + (row_7 * 320 + q * 16)));
-                int r_8 = 64 + lane / 4;
-                unsigned int dst_8 = RSX_addr + (unsigned int)(r_8 * 64 + (q ^ r_8 >> 1 & 3) * 16);
-                int _min_8 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_8) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_8) : (M - 1));
-                int row_8 = ((1) ? _min_8 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_8);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_8), "l"(SX + (row_8 * 320 + q * 16)));
-                int r_9 = 72 + lane / 4;
-                unsigned int dst_9 = RSX_addr + (unsigned int)(r_9 * 64 + (q ^ r_9 >> 1 & 3) * 16);
-                int _min_9 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_9) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_9) : (M - 1));
-                int row_9 = ((1) ? _min_9 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_9);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_9), "l"(SX + (row_9 * 320 + q * 16)));
-                int r_10 = 80 + lane / 4;
-                unsigned int dst_10 = RSX_addr + (unsigned int)(r_10 * 64 + (q ^ r_10 >> 1 & 3) * 16);
-                int _min_10 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_10) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_10) : (M - 1));
-                int row_10 = ((1) ? _min_10 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_10);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_10), "l"(SX + (row_10 * 320 + q * 16)));
-                int r_11 = 88 + lane / 4;
-                unsigned int dst_11 = RSX_addr + (unsigned int)(r_11 * 64 + (q ^ r_11 >> 1 & 3) * 16);
-                int _min_11 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_11) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_11) : (M - 1));
-                int row_11 = ((1) ? _min_11 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_11);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_11), "l"(SX + (row_11 * 320 + q * 16)));
-                int r_12 = 96 + lane / 4;
-                unsigned int dst_12 = RSX_addr + (unsigned int)(r_12 * 64 + (q ^ r_12 >> 1 & 3) * 16);
-                int _min_12 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_12) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_12) : (M - 1));
-                int row_12 = ((1) ? _min_12 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_12);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_12), "l"(SX + (row_12 * 320 + q * 16)));
-                int r_13 = 104 + lane / 4;
-                unsigned int dst_13 = RSX_addr + (unsigned int)(r_13 * 64 + (q ^ r_13 >> 1 & 3) * 16);
-                int _min_13 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_13) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_13) : (M - 1));
-                int row_13 = ((1) ? _min_13 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_13);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_13), "l"(SX + (row_13 * 320 + q * 16)));
-                int r_14 = 112 + lane / 4;
-                unsigned int dst_14 = RSX_addr + (unsigned int)(r_14 * 64 + (q ^ r_14 >> 1 & 3) * 16);
-                int _min_14 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_14) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_14) : (M - 1));
-                int row_14 = ((1) ? _min_14 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_14);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_14), "l"(SX + (row_14 * 320 + q * 16)));
-                int r_15 = 120 + lane / 4;
-                unsigned int dst_15 = RSX_addr + (unsigned int)(r_15 * 64 + (q ^ r_15 >> 1 & 3) * 16);
-                int _min_15 = (((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_15) < (M - 1) ? ((first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_15) : (M - 1));
-                int row_15 = ((1) ? _min_15 : (first - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128 + r_15);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_15), "l"(SX + (row_15 * 320 + q * 16)));
-                asm volatile("cp.async.commit_group;");
+            int _min_0 = ((first) < (tiles - 1) ? (first) : (tiles - 1));
+            int group_1 = _min_0 / 1088;
+            int group_m_tiles_1 = ((8) < (m_tiles - group_1 * 8) ? (8) : (m_tiles - group_1 * 8));
+            int _min_1 = ((first) < (tiles - 1) ? (first) : (tiles - 1));
+            int f_tile_1 = (_min_1 - group_1 * 1088) / group_m_tiles_1;
+            unsigned int _phase_sx_raw_empty = 1;
+            mbarrier_wait(sx_raw_empty_addr, _phase_sx_raw_empty);
+            if (elect_sync()) {
+                mbarrier_arrive_expect_tx(sx_raw_full_addr, 8192);
+                int _min_2 = ((first) < (tiles - 1) ? (first) : (tiles - 1));
+                tma_2d_gmem2smem(RSX_addr, (&SX), 0, (_min_2 - group_1 * 1088 - f_tile_1 * group_m_tiles_1 + group_1 * 8) * 256 + v * 128, sx_raw_full_addr);
             }
+            _phase_sx_raw_empty ^= 1;
+            unsigned int _phase_sx_raw_full = 0;
             unsigned int _phase_empty_1 = 1;
             #pragma unroll 1
             for (int tile_2 = first; tile_2 < tiles; tile_2 += step) {
-                int group_2 = tile_2 / 1088;
-                int group_m_tiles_2 = ((8) < (m_tiles - group_2 * 8) ? (8) : (m_tiles - group_2 * 8));
-                int f_tile_2 = (tile_2 - group_2 * 1088) / group_m_tiles_2;
+                int group_0 = tile_2 / 1088;
+                int group_m_tiles_0 = ((8) < (m_tiles - group_0 * 8) ? (8) : (m_tiles - group_0 * 8));
+                int f_tile_0 = (tile_2 - group_0 * 1088) / group_m_tiles_0;
                 #pragma unroll 1
                 for (int kt0 = 0; kt0 < 20; kt0 += 4) {
-                    asm volatile("cp.async.wait_group 0;");
-                    __syncwarp();
-                    int r_16 = lane;
+                    int nm = tile_2 - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8;
+                    int nf = f_tile_0;
+                    int nk = kt0 + 4;
+                    if (nk >= 20) {
+                        if (tile_2 + step < tiles) {
+                            int group_1_1 = (tile_2 + step) / 1088;
+                            int group_m_tiles_1_1 = ((8) < (m_tiles - group_1_1 * 8) ? (8) : (m_tiles - group_1_1 * 8));
+                            int f_tile_1_1 = (tile_2 + step - group_1_1 * 1088) / group_m_tiles_1_1;
+                            nm = tile_2 + step - group_1_1 * 1088 - f_tile_1_1 * group_m_tiles_1_1 + group_1_1 * 8;
+                            nf = f_tile_1_1;
+                            nk = 0;
+                        }
+                    }
+                    mbarrier_wait(sx_raw_full_addr, _phase_sx_raw_full);
+                    int r_0 = lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[0])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(0) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_16 * 64 + (r_16 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_0 * 64 + (r_0 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[4])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(4) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_16 * 64 + (r_16 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_0 * 64 + (r_0 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[8])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(8) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(8) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(8) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_16 * 64 + (r_16 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_0 * 64 + (r_0 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[12])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(12) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(12) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(12) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_16 * 64 + (r_16 >> 1 & 3 ^ 3) * 16)));
-                    int r_17 = 32 + lane;
+                        : "r"(RSX_addr + (unsigned int)(r_0 * 64 + (r_0 >> 1 & 3 ^ 3) * 16)));
+                    int r_1 = 32 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[16])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(16) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(16) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(16) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_17 * 64 + (r_17 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_1 * 64 + (r_1 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[20])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(20) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(20) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(20) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_17 * 64 + (r_17 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_1 * 64 + (r_1 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[24])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(24) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(24) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(24) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_17 * 64 + (r_17 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_1 * 64 + (r_1 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[28])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(28) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(28) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(28) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_17 * 64 + (r_17 >> 1 & 3 ^ 3) * 16)));
-                    int r_18 = 64 + lane;
+                        : "r"(RSX_addr + (unsigned int)(r_1 * 64 + (r_1 >> 1 & 3 ^ 3) * 16)));
+                    int r_2 = 64 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[32])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(32) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(32) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(32) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_18 * 64 + (r_18 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_2 * 64 + (r_2 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[36])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(36) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(36) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(36) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_18 * 64 + (r_18 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_2 * 64 + (r_2 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[40])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(40) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(40) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(40) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_18 * 64 + (r_18 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_2 * 64 + (r_2 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[44])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(44) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(44) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(44) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_18 * 64 + (r_18 >> 1 & 3 ^ 3) * 16)));
-                    int r_19 = 96 + lane;
+                        : "r"(RSX_addr + (unsigned int)(r_2 * 64 + (r_2 >> 1 & 3 ^ 3) * 16)));
+                    int r_3 = 96 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[48])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(48) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(48) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(48) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_19 * 64 + (r_19 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_3 * 64 + (r_3 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[52])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(52) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(52) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(52) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_19 * 64 + (r_19 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_3 * 64 + (r_3 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[56])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(56) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(56) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(56) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_19 * 64 + (r_19 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_3 * 64 + (r_3 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[60])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(60) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(60) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sx_regs[(60) + 3]))
-                        : "r"(RSX_addr + (unsigned int)(r_19 * 64 + (r_19 >> 1 & 3 ^ 3) * 16)));
+                        : "r"(RSX_addr + (unsigned int)(r_3 * 64 + (r_3 >> 1 & 3 ^ 3) * 16)));
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
-                    if (kt0 + 4 < 20) {
-                        int q_1 = lane % 4;
-                        int r_20 = lane / 4;
-                        unsigned int dst_16 = RSX_addr + (unsigned int)(r_20 * 64 + (q_1 ^ r_20 >> 1 & 3) * 16);
-                        int _min_16 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_20) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_20) : (M - 1));
-                        int row_16 = ((1) ? _min_16 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_20);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_16), "l"(SX + (row_16 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_21 = 8 + lane / 4;
-                        unsigned int dst_17 = RSX_addr + (unsigned int)(r_21 * 64 + (q_1 ^ r_21 >> 1 & 3) * 16);
-                        int _min_17 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_21) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_21) : (M - 1));
-                        int row_17 = ((1) ? _min_17 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_21);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_17), "l"(SX + (row_17 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_22 = 16 + lane / 4;
-                        unsigned int dst_18 = RSX_addr + (unsigned int)(r_22 * 64 + (q_1 ^ r_22 >> 1 & 3) * 16);
-                        int _min_18 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_22) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_22) : (M - 1));
-                        int row_18 = ((1) ? _min_18 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_22);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_18), "l"(SX + (row_18 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_23 = 24 + lane / 4;
-                        unsigned int dst_19 = RSX_addr + (unsigned int)(r_23 * 64 + (q_1 ^ r_23 >> 1 & 3) * 16);
-                        int _min_19 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_23) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_23) : (M - 1));
-                        int row_19 = ((1) ? _min_19 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_23);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_19), "l"(SX + (row_19 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_24 = 32 + lane / 4;
-                        unsigned int dst_20 = RSX_addr + (unsigned int)(r_24 * 64 + (q_1 ^ r_24 >> 1 & 3) * 16);
-                        int _min_20 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_24) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_24) : (M - 1));
-                        int row_20 = ((1) ? _min_20 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_24);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_20), "l"(SX + (row_20 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_25 = 40 + lane / 4;
-                        unsigned int dst_21 = RSX_addr + (unsigned int)(r_25 * 64 + (q_1 ^ r_25 >> 1 & 3) * 16);
-                        int _min_21 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_25) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_25) : (M - 1));
-                        int row_21 = ((1) ? _min_21 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_25);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_21), "l"(SX + (row_21 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_26 = 48 + lane / 4;
-                        unsigned int dst_22 = RSX_addr + (unsigned int)(r_26 * 64 + (q_1 ^ r_26 >> 1 & 3) * 16);
-                        int _min_22 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_26) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_26) : (M - 1));
-                        int row_22 = ((1) ? _min_22 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_26);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_22), "l"(SX + (row_22 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_27 = 56 + lane / 4;
-                        unsigned int dst_23 = RSX_addr + (unsigned int)(r_27 * 64 + (q_1 ^ r_27 >> 1 & 3) * 16);
-                        int _min_23 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_27) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_27) : (M - 1));
-                        int row_23 = ((1) ? _min_23 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_27);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_23), "l"(SX + (row_23 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_28 = 64 + lane / 4;
-                        unsigned int dst_24 = RSX_addr + (unsigned int)(r_28 * 64 + (q_1 ^ r_28 >> 1 & 3) * 16);
-                        int _min_24 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_28) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_28) : (M - 1));
-                        int row_24 = ((1) ? _min_24 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_28);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_24), "l"(SX + (row_24 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_29 = 72 + lane / 4;
-                        unsigned int dst_25 = RSX_addr + (unsigned int)(r_29 * 64 + (q_1 ^ r_29 >> 1 & 3) * 16);
-                        int _min_25 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_29) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_29) : (M - 1));
-                        int row_25 = ((1) ? _min_25 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_29);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_25), "l"(SX + (row_25 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_30 = 80 + lane / 4;
-                        unsigned int dst_26 = RSX_addr + (unsigned int)(r_30 * 64 + (q_1 ^ r_30 >> 1 & 3) * 16);
-                        int _min_26 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_30) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_30) : (M - 1));
-                        int row_26 = ((1) ? _min_26 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_30);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_26), "l"(SX + (row_26 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_31 = 88 + lane / 4;
-                        unsigned int dst_27 = RSX_addr + (unsigned int)(r_31 * 64 + (q_1 ^ r_31 >> 1 & 3) * 16);
-                        int _min_27 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_31) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_31) : (M - 1));
-                        int row_27 = ((1) ? _min_27 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_31);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_27), "l"(SX + (row_27 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_32 = 96 + lane / 4;
-                        unsigned int dst_28 = RSX_addr + (unsigned int)(r_32 * 64 + (q_1 ^ r_32 >> 1 & 3) * 16);
-                        int _min_28 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_32) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_32) : (M - 1));
-                        int row_28 = ((1) ? _min_28 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_32);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_28), "l"(SX + (row_28 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_33 = 104 + lane / 4;
-                        unsigned int dst_29 = RSX_addr + (unsigned int)(r_33 * 64 + (q_1 ^ r_33 >> 1 & 3) * 16);
-                        int _min_29 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_33) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_33) : (M - 1));
-                        int row_29 = ((1) ? _min_29 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_33);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_29), "l"(SX + (row_29 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_34 = 112 + lane / 4;
-                        unsigned int dst_30 = RSX_addr + (unsigned int)(r_34 * 64 + (q_1 ^ r_34 >> 1 & 3) * 16);
-                        int _min_30 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_34) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_34) : (M - 1));
-                        int row_30 = ((1) ? _min_30 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_34);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_30), "l"(SX + (row_30 * 320 + (kt0 + 4 + q_1) * 16)));
-                        int r_35 = 120 + lane / 4;
-                        unsigned int dst_31 = RSX_addr + (unsigned int)(r_35 * 64 + (q_1 ^ r_35 >> 1 & 3) * 16);
-                        int _min_31 = (((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_35) < (M - 1) ? ((tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_35) : (M - 1));
-                        int row_31 = ((1) ? _min_31 : (tile_2 - group_2 * 1088 - f_tile_2 * group_m_tiles_2 + group_2 * 8) * 256 + v * 128 + r_35);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_31), "l"(SX + (row_31 * 320 + (kt0 + 4 + q_1) * 16)));
-                        asm volatile("cp.async.commit_group;");
-                    } else if (tile_2 + step < tiles) {
-                        int group_0 = (tile_2 + step) / 1088;
-                        int group_m_tiles_0 = ((8) < (m_tiles - group_0 * 8) ? (8) : (m_tiles - group_0 * 8));
-                        int f_tile_0 = (tile_2 + step - group_0 * 1088) / group_m_tiles_0;
-                        int q_2 = lane % 4;
-                        int r_36 = lane / 4;
-                        unsigned int dst_32 = RSX_addr + (unsigned int)(r_36 * 64 + (q_2 ^ r_36 >> 1 & 3) * 16);
-                        int _min_32 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_36) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_36) : (M - 1));
-                        int row_32 = ((1) ? _min_32 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_36);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_32), "l"(SX + (row_32 * 320 + q_2 * 16)));
-                        int r_37 = 8 + lane / 4;
-                        unsigned int dst_33 = RSX_addr + (unsigned int)(r_37 * 64 + (q_2 ^ r_37 >> 1 & 3) * 16);
-                        int _min_33 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_37) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_37) : (M - 1));
-                        int row_33 = ((1) ? _min_33 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_37);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_33), "l"(SX + (row_33 * 320 + q_2 * 16)));
-                        int r_38 = 16 + lane / 4;
-                        unsigned int dst_34 = RSX_addr + (unsigned int)(r_38 * 64 + (q_2 ^ r_38 >> 1 & 3) * 16);
-                        int _min_34 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_38) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_38) : (M - 1));
-                        int row_34 = ((1) ? _min_34 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_38);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_34), "l"(SX + (row_34 * 320 + q_2 * 16)));
-                        int r_39 = 24 + lane / 4;
-                        unsigned int dst_35 = RSX_addr + (unsigned int)(r_39 * 64 + (q_2 ^ r_39 >> 1 & 3) * 16);
-                        int _min_35 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_39) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_39) : (M - 1));
-                        int row_35 = ((1) ? _min_35 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_39);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_35), "l"(SX + (row_35 * 320 + q_2 * 16)));
-                        int r_40 = 32 + lane / 4;
-                        unsigned int dst_36 = RSX_addr + (unsigned int)(r_40 * 64 + (q_2 ^ r_40 >> 1 & 3) * 16);
-                        int _min_36 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_40) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_40) : (M - 1));
-                        int row_36 = ((1) ? _min_36 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_40);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_36), "l"(SX + (row_36 * 320 + q_2 * 16)));
-                        int r_41 = 40 + lane / 4;
-                        unsigned int dst_37 = RSX_addr + (unsigned int)(r_41 * 64 + (q_2 ^ r_41 >> 1 & 3) * 16);
-                        int _min_37 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_41) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_41) : (M - 1));
-                        int row_37 = ((1) ? _min_37 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_41);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_37), "l"(SX + (row_37 * 320 + q_2 * 16)));
-                        int r_42 = 48 + lane / 4;
-                        unsigned int dst_38 = RSX_addr + (unsigned int)(r_42 * 64 + (q_2 ^ r_42 >> 1 & 3) * 16);
-                        int _min_38 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_42) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_42) : (M - 1));
-                        int row_38 = ((1) ? _min_38 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_42);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_38), "l"(SX + (row_38 * 320 + q_2 * 16)));
-                        int r_43 = 56 + lane / 4;
-                        unsigned int dst_39 = RSX_addr + (unsigned int)(r_43 * 64 + (q_2 ^ r_43 >> 1 & 3) * 16);
-                        int _min_39 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_43) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_43) : (M - 1));
-                        int row_39 = ((1) ? _min_39 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_43);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_39), "l"(SX + (row_39 * 320 + q_2 * 16)));
-                        int r_44 = 64 + lane / 4;
-                        unsigned int dst_40 = RSX_addr + (unsigned int)(r_44 * 64 + (q_2 ^ r_44 >> 1 & 3) * 16);
-                        int _min_40 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_44) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_44) : (M - 1));
-                        int row_40 = ((1) ? _min_40 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_44);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_40), "l"(SX + (row_40 * 320 + q_2 * 16)));
-                        int r_45 = 72 + lane / 4;
-                        unsigned int dst_41 = RSX_addr + (unsigned int)(r_45 * 64 + (q_2 ^ r_45 >> 1 & 3) * 16);
-                        int _min_41 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_45) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_45) : (M - 1));
-                        int row_41 = ((1) ? _min_41 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_45);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_41), "l"(SX + (row_41 * 320 + q_2 * 16)));
-                        int r_46 = 80 + lane / 4;
-                        unsigned int dst_42 = RSX_addr + (unsigned int)(r_46 * 64 + (q_2 ^ r_46 >> 1 & 3) * 16);
-                        int _min_42 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_46) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_46) : (M - 1));
-                        int row_42 = ((1) ? _min_42 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_46);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_42), "l"(SX + (row_42 * 320 + q_2 * 16)));
-                        int r_47 = 88 + lane / 4;
-                        unsigned int dst_43 = RSX_addr + (unsigned int)(r_47 * 64 + (q_2 ^ r_47 >> 1 & 3) * 16);
-                        int _min_43 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_47) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_47) : (M - 1));
-                        int row_43 = ((1) ? _min_43 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_47);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_43), "l"(SX + (row_43 * 320 + q_2 * 16)));
-                        int r_48 = 96 + lane / 4;
-                        unsigned int dst_44 = RSX_addr + (unsigned int)(r_48 * 64 + (q_2 ^ r_48 >> 1 & 3) * 16);
-                        int _min_44 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_48) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_48) : (M - 1));
-                        int row_44 = ((1) ? _min_44 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_48);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_44), "l"(SX + (row_44 * 320 + q_2 * 16)));
-                        int r_49 = 104 + lane / 4;
-                        unsigned int dst_45 = RSX_addr + (unsigned int)(r_49 * 64 + (q_2 ^ r_49 >> 1 & 3) * 16);
-                        int _min_45 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_49) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_49) : (M - 1));
-                        int row_45 = ((1) ? _min_45 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_49);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_45), "l"(SX + (row_45 * 320 + q_2 * 16)));
-                        int r_50 = 112 + lane / 4;
-                        unsigned int dst_46 = RSX_addr + (unsigned int)(r_50 * 64 + (q_2 ^ r_50 >> 1 & 3) * 16);
-                        int _min_46 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_50) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_50) : (M - 1));
-                        int row_46 = ((1) ? _min_46 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_50);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_46), "l"(SX + (row_46 * 320 + q_2 * 16)));
-                        int r_51 = 120 + lane / 4;
-                        unsigned int dst_47 = RSX_addr + (unsigned int)(r_51 * 64 + (q_2 ^ r_51 >> 1 & 3) * 16);
-                        int _min_47 = (((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_51) < (M - 1) ? ((tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_51) : (M - 1));
-                        int row_47 = ((1) ? _min_47 : (tile_2 + step - group_0 * 1088 - f_tile_0 * group_m_tiles_0 + group_0 * 8) * 256 + v * 128 + r_51);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_47), "l"(SX + (row_47 * 320 + q_2 * 16)));
-                        asm volatile("cp.async.commit_group;");
+                    if (elect_sync()) {
+                        mbarrier_arrive(sx_raw_empty_addr);
                     }
+                    _phase_sx_raw_full ^= 1;
+                    mbarrier_wait(sx_raw_empty_addr, _phase_sx_raw_empty);
+                    if (elect_sync()) {
+                        mbarrier_arrive_expect_tx(sx_raw_full_addr, 8192);
+                        tma_2d_gmem2smem(RSX_addr, (&SX), nk * 16, nm * 256 + v * 128, sx_raw_full_addr);
+                    }
+                    _phase_sx_raw_empty ^= 1;
                     mbarrier_wait_cluster_hint(empty_addr + (sx_stage) * 8, _phase_empty_1, 10000000);
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(SX_addr + sx_stage * 2048 + (unsigned int)(lane * 16)), "r"(sx_regs[0]), "r"(sx_regs[16]), "r"(sx_regs[32]), "r"(sx_regs[48]) : "memory");
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(SX_addr + sx_stage * 2048 + (unsigned int)(512 + lane * 16)), "r"(sx_regs[1]), "r"(sx_regs[17]), "r"(sx_regs[33]), "r"(sx_regs[49]) : "memory");
@@ -851,7 +637,8 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     if (sx_stage == 5) { sx_stage = 0; _phase_empty_1 ^= 1; }
                 }
             }
-            asm volatile("cp.async.wait_group 0;");
+            mbarrier_wait(sx_raw_full_addr, _phase_sx_raw_full);
+            _phase_sx_raw_full ^= 1;
         }
     }
     // ---- Role: sw_warp ----
@@ -860,618 +647,190 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             unsigned int sw_stage = 0;
             alignas(8) unsigned int sw_regs[128];
-            if (first < tiles) {
-                int group_3 = first / 1088;
-                int group_m_tiles_3 = ((8) < (m_tiles - group_3 * 8) ? (8) : (m_tiles - group_3 * 8));
-                int f_tile_3 = (first - group_3 * 1088) / group_m_tiles_3;
-                int q_3 = lane % 4;
-                int r_52 = lane / 4;
-                unsigned int dst_48 = RSW_addr + (unsigned int)(r_52 * 64 + (q_3 ^ r_52 >> 1 & 3) * 16);
-                int _min_0_1 = ((slot * 17408 + f_tile_3 * 128 + r_52) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_52) : (0));
-                int row_48 = ((0) ? _min_0_1 : slot * 17408 + f_tile_3 * 128 + r_52);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_48), "l"(SW_gate + (row_48 * 320 + q_3 * 16)));
-                int r_53 = 8 + lane / 4;
-                unsigned int dst_49 = RSW_addr + (unsigned int)(r_53 * 64 + (q_3 ^ r_53 >> 1 & 3) * 16);
-                int _min_1_1 = ((slot * 17408 + f_tile_3 * 128 + r_53) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_53) : (0));
-                int row_49 = ((0) ? _min_1_1 : slot * 17408 + f_tile_3 * 128 + r_53);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_49), "l"(SW_gate + (row_49 * 320 + q_3 * 16)));
-                int r_54 = 16 + lane / 4;
-                unsigned int dst_50 = RSW_addr + (unsigned int)(r_54 * 64 + (q_3 ^ r_54 >> 1 & 3) * 16);
-                int _min_2_1 = ((slot * 17408 + f_tile_3 * 128 + r_54) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_54) : (0));
-                int row_50 = ((0) ? _min_2_1 : slot * 17408 + f_tile_3 * 128 + r_54);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_50), "l"(SW_gate + (row_50 * 320 + q_3 * 16)));
-                int r_55 = 24 + lane / 4;
-                unsigned int dst_51 = RSW_addr + (unsigned int)(r_55 * 64 + (q_3 ^ r_55 >> 1 & 3) * 16);
-                int _min_3_1 = ((slot * 17408 + f_tile_3 * 128 + r_55) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_55) : (0));
-                int row_51 = ((0) ? _min_3_1 : slot * 17408 + f_tile_3 * 128 + r_55);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_51), "l"(SW_gate + (row_51 * 320 + q_3 * 16)));
-                int r_56 = 32 + lane / 4;
-                unsigned int dst_52 = RSW_addr + (unsigned int)(r_56 * 64 + (q_3 ^ r_56 >> 1 & 3) * 16);
-                int _min_4_1 = ((slot * 17408 + f_tile_3 * 128 + r_56) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_56) : (0));
-                int row_52 = ((0) ? _min_4_1 : slot * 17408 + f_tile_3 * 128 + r_56);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_52), "l"(SW_gate + (row_52 * 320 + q_3 * 16)));
-                int r_57 = 40 + lane / 4;
-                unsigned int dst_53 = RSW_addr + (unsigned int)(r_57 * 64 + (q_3 ^ r_57 >> 1 & 3) * 16);
-                int _min_5_1 = ((slot * 17408 + f_tile_3 * 128 + r_57) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_57) : (0));
-                int row_53 = ((0) ? _min_5_1 : slot * 17408 + f_tile_3 * 128 + r_57);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_53), "l"(SW_gate + (row_53 * 320 + q_3 * 16)));
-                int r_58 = 48 + lane / 4;
-                unsigned int dst_54 = RSW_addr + (unsigned int)(r_58 * 64 + (q_3 ^ r_58 >> 1 & 3) * 16);
-                int _min_6_1 = ((slot * 17408 + f_tile_3 * 128 + r_58) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_58) : (0));
-                int row_54 = ((0) ? _min_6_1 : slot * 17408 + f_tile_3 * 128 + r_58);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_54), "l"(SW_gate + (row_54 * 320 + q_3 * 16)));
-                int r_59 = 56 + lane / 4;
-                unsigned int dst_55 = RSW_addr + (unsigned int)(r_59 * 64 + (q_3 ^ r_59 >> 1 & 3) * 16);
-                int _min_7_1 = ((slot * 17408 + f_tile_3 * 128 + r_59) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_59) : (0));
-                int row_55 = ((0) ? _min_7_1 : slot * 17408 + f_tile_3 * 128 + r_59);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_55), "l"(SW_gate + (row_55 * 320 + q_3 * 16)));
-                int r_60 = 64 + lane / 4;
-                unsigned int dst_56 = RSW_addr + (unsigned int)(r_60 * 64 + (q_3 ^ r_60 >> 1 & 3) * 16);
-                int _min_8_1 = ((slot * 17408 + f_tile_3 * 128 + r_60) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_60) : (0));
-                int row_56 = ((0) ? _min_8_1 : slot * 17408 + f_tile_3 * 128 + r_60);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_56), "l"(SW_gate + (row_56 * 320 + q_3 * 16)));
-                int r_61 = 72 + lane / 4;
-                unsigned int dst_57 = RSW_addr + (unsigned int)(r_61 * 64 + (q_3 ^ r_61 >> 1 & 3) * 16);
-                int _min_9_1 = ((slot * 17408 + f_tile_3 * 128 + r_61) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_61) : (0));
-                int row_57 = ((0) ? _min_9_1 : slot * 17408 + f_tile_3 * 128 + r_61);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_57), "l"(SW_gate + (row_57 * 320 + q_3 * 16)));
-                int r_62 = 80 + lane / 4;
-                unsigned int dst_58 = RSW_addr + (unsigned int)(r_62 * 64 + (q_3 ^ r_62 >> 1 & 3) * 16);
-                int _min_10_1 = ((slot * 17408 + f_tile_3 * 128 + r_62) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_62) : (0));
-                int row_58 = ((0) ? _min_10_1 : slot * 17408 + f_tile_3 * 128 + r_62);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_58), "l"(SW_gate + (row_58 * 320 + q_3 * 16)));
-                int r_63 = 88 + lane / 4;
-                unsigned int dst_59 = RSW_addr + (unsigned int)(r_63 * 64 + (q_3 ^ r_63 >> 1 & 3) * 16);
-                int _min_11_1 = ((slot * 17408 + f_tile_3 * 128 + r_63) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_63) : (0));
-                int row_59 = ((0) ? _min_11_1 : slot * 17408 + f_tile_3 * 128 + r_63);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_59), "l"(SW_gate + (row_59 * 320 + q_3 * 16)));
-                int r_64 = 96 + lane / 4;
-                unsigned int dst_60 = RSW_addr + (unsigned int)(r_64 * 64 + (q_3 ^ r_64 >> 1 & 3) * 16);
-                int _min_12_1 = ((slot * 17408 + f_tile_3 * 128 + r_64) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_64) : (0));
-                int row_60 = ((0) ? _min_12_1 : slot * 17408 + f_tile_3 * 128 + r_64);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_60), "l"(SW_gate + (row_60 * 320 + q_3 * 16)));
-                int r_65 = 104 + lane / 4;
-                unsigned int dst_61 = RSW_addr + (unsigned int)(r_65 * 64 + (q_3 ^ r_65 >> 1 & 3) * 16);
-                int _min_13_1 = ((slot * 17408 + f_tile_3 * 128 + r_65) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_65) : (0));
-                int row_61 = ((0) ? _min_13_1 : slot * 17408 + f_tile_3 * 128 + r_65);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_61), "l"(SW_gate + (row_61 * 320 + q_3 * 16)));
-                int r_66 = 112 + lane / 4;
-                unsigned int dst_62 = RSW_addr + (unsigned int)(r_66 * 64 + (q_3 ^ r_66 >> 1 & 3) * 16);
-                int _min_14_1 = ((slot * 17408 + f_tile_3 * 128 + r_66) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_66) : (0));
-                int row_62 = ((0) ? _min_14_1 : slot * 17408 + f_tile_3 * 128 + r_66);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_62), "l"(SW_gate + (row_62 * 320 + q_3 * 16)));
-                int r_67 = 120 + lane / 4;
-                unsigned int dst_63 = RSW_addr + (unsigned int)(r_67 * 64 + (q_3 ^ r_67 >> 1 & 3) * 16);
-                int _min_15_1 = ((slot * 17408 + f_tile_3 * 128 + r_67) < (0) ? (slot * 17408 + f_tile_3 * 128 + r_67) : (0));
-                int row_63 = ((0) ? _min_15_1 : slot * 17408 + f_tile_3 * 128 + r_67);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_63), "l"(SW_gate + (row_63 * 320 + q_3 * 16)));
-                int r_68 = 128 + lane / 4;
-                unsigned int dst_64 = RSW_addr + (unsigned int)(r_68 * 64 + (q_3 ^ r_68 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_64), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_68 - 128) * 320 + q_3 * 16)));
-                int r_69 = 136 + lane / 4;
-                unsigned int dst_65 = RSW_addr + (unsigned int)(r_69 * 64 + (q_3 ^ r_69 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_65), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_69 - 128) * 320 + q_3 * 16)));
-                int r_70 = 144 + lane / 4;
-                unsigned int dst_66 = RSW_addr + (unsigned int)(r_70 * 64 + (q_3 ^ r_70 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_66), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_70 - 128) * 320 + q_3 * 16)));
-                int r_71 = 152 + lane / 4;
-                unsigned int dst_67 = RSW_addr + (unsigned int)(r_71 * 64 + (q_3 ^ r_71 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_67), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_71 - 128) * 320 + q_3 * 16)));
-                int r_72 = 160 + lane / 4;
-                unsigned int dst_68 = RSW_addr + (unsigned int)(r_72 * 64 + (q_3 ^ r_72 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_68), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_72 - 128) * 320 + q_3 * 16)));
-                int r_73 = 168 + lane / 4;
-                unsigned int dst_69 = RSW_addr + (unsigned int)(r_73 * 64 + (q_3 ^ r_73 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_69), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_73 - 128) * 320 + q_3 * 16)));
-                int r_74 = 176 + lane / 4;
-                unsigned int dst_70 = RSW_addr + (unsigned int)(r_74 * 64 + (q_3 ^ r_74 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_70), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_74 - 128) * 320 + q_3 * 16)));
-                int r_75 = 184 + lane / 4;
-                unsigned int dst_71 = RSW_addr + (unsigned int)(r_75 * 64 + (q_3 ^ r_75 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_71), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_75 - 128) * 320 + q_3 * 16)));
-                int r_76 = 192 + lane / 4;
-                unsigned int dst_72 = RSW_addr + (unsigned int)(r_76 * 64 + (q_3 ^ r_76 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_72), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_76 - 128) * 320 + q_3 * 16)));
-                int r_77 = 200 + lane / 4;
-                unsigned int dst_73 = RSW_addr + (unsigned int)(r_77 * 64 + (q_3 ^ r_77 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_73), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_77 - 128) * 320 + q_3 * 16)));
-                int r_78 = 208 + lane / 4;
-                unsigned int dst_74 = RSW_addr + (unsigned int)(r_78 * 64 + (q_3 ^ r_78 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_74), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_78 - 128) * 320 + q_3 * 16)));
-                int r_79 = 216 + lane / 4;
-                unsigned int dst_75 = RSW_addr + (unsigned int)(r_79 * 64 + (q_3 ^ r_79 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_75), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_79 - 128) * 320 + q_3 * 16)));
-                int r_80 = 224 + lane / 4;
-                unsigned int dst_76 = RSW_addr + (unsigned int)(r_80 * 64 + (q_3 ^ r_80 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_76), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_80 - 128) * 320 + q_3 * 16)));
-                int r_81 = 232 + lane / 4;
-                unsigned int dst_77 = RSW_addr + (unsigned int)(r_81 * 64 + (q_3 ^ r_81 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_77), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_81 - 128) * 320 + q_3 * 16)));
-                int r_82 = 240 + lane / 4;
-                unsigned int dst_78 = RSW_addr + (unsigned int)(r_82 * 64 + (q_3 ^ r_82 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_78), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_82 - 128) * 320 + q_3 * 16)));
-                int r_83 = 248 + lane / 4;
-                unsigned int dst_79 = RSW_addr + (unsigned int)(r_83 * 64 + (q_3 ^ r_83 >> 1 & 3) * 16);
-                asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(dst_79), "l"(SW_up + ((slot * 17408 + f_tile_3 * 128 + r_83 - 128) * 320 + q_3 * 16)));
-                asm volatile("cp.async.commit_group;");
+            unsigned int sw_box = RSW_addr + (unsigned int)(v * 8192);
+            int _min_0_1 = ((first) < (tiles - 1) ? (first) : (tiles - 1));
+            int group_2 = _min_0_1 / 1088;
+            int group_m_tiles_2 = ((8) < (m_tiles - group_2 * 8) ? (8) : (m_tiles - group_2 * 8));
+            int _min_1_1 = ((first) < (tiles - 1) ? (first) : (tiles - 1));
+            int f_tile_2 = (_min_1_1 - group_2 * 1088) / group_m_tiles_2;
+            unsigned int _phase_sw_raw_empty = 1;
+            mbarrier_wait_cluster_hint(sw_raw_empty_addr, _phase_sw_raw_empty, 10000000);
+            if (elect_sync()) {
+                mbarrier_arrive_expect_tx(sw_raw_full_addr, 16384);
+                if (v == 0) {
+                    asm volatile(
+                        "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster"
+                        " [%0], [%1, {%2, %3, %4}], [%5], %6;"
+                        :: "r"(sw_box), "l"((&SW_gate)), "r"(0), "r"(f_tile_2 * 128), "r"(slot),
+                           "r"(sw_raw_full_addr), "h"((uint16_t)(3)) : "memory");
+                } else {
+                    asm volatile(
+                        "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster"
+                        " [%0], [%1, {%2, %3, %4}], [%5], %6;"
+                        :: "r"(sw_box), "l"((&SW_up)), "r"(0), "r"(f_tile_2 * 128), "r"(slot),
+                           "r"(sw_raw_full_addr), "h"((uint16_t)(3)) : "memory");
+                }
             }
+            _phase_sw_raw_empty ^= 1;
+            unsigned int _phase_sw_raw_full = 0;
             unsigned int _phase_empty_2 = 1;
             #pragma unroll 1
             for (int tile_3 = first; tile_3 < tiles; tile_3 += step) {
-                int group_4 = tile_3 / 1088;
-                int group_m_tiles_4 = ((8) < (m_tiles - group_4 * 8) ? (8) : (m_tiles - group_4 * 8));
-                int f_tile_4 = (tile_3 - group_4 * 1088) / group_m_tiles_4;
+                int group_2_1 = tile_3 / 1088;
+                int group_m_tiles_2_1 = ((8) < (m_tiles - group_2_1 * 8) ? (8) : (m_tiles - group_2_1 * 8));
+                int f_tile_2_1 = (tile_3 - group_2_1 * 1088) / group_m_tiles_2_1;
                 #pragma unroll 1
                 for (int kt0_1 = 0; kt0_1 < 20; kt0_1 += 4) {
-                    asm volatile("cp.async.wait_group 0;");
-                    __syncwarp();
-                    int r_84 = lane;
+                    int nm_1 = tile_3 - group_2_1 * 1088 - f_tile_2_1 * group_m_tiles_2_1 + group_2_1 * 8;
+                    int nf_1 = f_tile_2_1;
+                    int nk_1 = kt0_1 + 4;
+                    if (nk_1 >= 20) {
+                        if (tile_3 + step < tiles) {
+                            int group_3 = (tile_3 + step) / 1088;
+                            int group_m_tiles_3 = ((8) < (m_tiles - group_3 * 8) ? (8) : (m_tiles - group_3 * 8));
+                            int f_tile_3 = (tile_3 + step - group_3 * 1088) / group_m_tiles_3;
+                            nm_1 = tile_3 + step - group_3 * 1088 - f_tile_3 * group_m_tiles_3 + group_3 * 8;
+                            nf_1 = f_tile_3;
+                            nk_1 = 0;
+                        }
+                    }
+                    mbarrier_wait(sw_raw_full_addr, _phase_sw_raw_full);
+                    int r_4 = lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[0])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(0) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_84 * 64 + (r_84 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_4 * 64 + (r_4 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[4])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(4) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_84 * 64 + (r_84 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_4 * 64 + (r_4 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[8])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(8) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(8) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(8) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_84 * 64 + (r_84 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_4 * 64 + (r_4 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[12])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(12) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(12) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(12) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_84 * 64 + (r_84 >> 1 & 3 ^ 3) * 16)));
-                    int r_85 = 32 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_4 * 64 + (r_4 >> 1 & 3 ^ 3) * 16)));
+                    int r_5 = 32 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[16])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(16) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(16) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(16) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_85 * 64 + (r_85 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_5 * 64 + (r_5 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[20])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(20) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(20) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(20) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_85 * 64 + (r_85 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_5 * 64 + (r_5 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[24])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(24) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(24) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(24) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_85 * 64 + (r_85 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_5 * 64 + (r_5 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[28])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(28) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(28) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(28) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_85 * 64 + (r_85 >> 1 & 3 ^ 3) * 16)));
-                    int r_86 = 64 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_5 * 64 + (r_5 >> 1 & 3 ^ 3) * 16)));
+                    int r_6 = 64 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[32])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(32) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(32) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(32) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_86 * 64 + (r_86 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_6 * 64 + (r_6 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[36])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(36) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(36) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(36) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_86 * 64 + (r_86 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_6 * 64 + (r_6 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[40])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(40) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(40) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(40) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_86 * 64 + (r_86 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_6 * 64 + (r_6 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[44])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(44) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(44) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(44) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_86 * 64 + (r_86 >> 1 & 3 ^ 3) * 16)));
-                    int r_87 = 96 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_6 * 64 + (r_6 >> 1 & 3 ^ 3) * 16)));
+                    int r_7 = 96 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[48])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(48) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(48) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(48) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_87 * 64 + (r_87 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_7 * 64 + (r_7 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[52])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(52) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(52) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(52) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_87 * 64 + (r_87 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_7 * 64 + (r_7 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[56])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(56) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(56) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(56) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_87 * 64 + (r_87 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_7 * 64 + (r_7 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[60])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(60) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(60) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(60) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_87 * 64 + (r_87 >> 1 & 3 ^ 3) * 16)));
-                    int r_88 = 128 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_7 * 64 + (r_7 >> 1 & 3 ^ 3) * 16)));
+                    int r_8 = 128 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[64])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(64) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(64) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(64) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_88 * 64 + (r_88 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_8 * 64 + (r_8 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[68])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(68) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(68) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(68) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_88 * 64 + (r_88 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_8 * 64 + (r_8 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[72])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(72) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(72) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(72) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_88 * 64 + (r_88 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_8 * 64 + (r_8 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[76])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(76) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(76) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(76) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_88 * 64 + (r_88 >> 1 & 3 ^ 3) * 16)));
-                    int r_89 = 160 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_8 * 64 + (r_8 >> 1 & 3 ^ 3) * 16)));
+                    int r_9 = 160 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[80])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(80) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(80) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(80) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_89 * 64 + (r_89 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_9 * 64 + (r_9 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[84])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(84) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(84) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(84) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_89 * 64 + (r_89 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_9 * 64 + (r_9 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[88])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(88) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(88) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(88) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_89 * 64 + (r_89 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_9 * 64 + (r_9 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[92])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(92) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(92) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(92) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_89 * 64 + (r_89 >> 1 & 3 ^ 3) * 16)));
-                    int r_90 = 192 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_9 * 64 + (r_9 >> 1 & 3 ^ 3) * 16)));
+                    int r_10 = 192 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[96])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(96) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(96) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(96) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_90 * 64 + (r_90 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_10 * 64 + (r_10 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[100])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(100) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(100) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(100) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_90 * 64 + (r_90 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_10 * 64 + (r_10 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[104])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(104) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(104) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(104) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_90 * 64 + (r_90 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_10 * 64 + (r_10 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[108])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(108) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(108) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(108) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_90 * 64 + (r_90 >> 1 & 3 ^ 3) * 16)));
-                    int r_91 = 224 + lane;
+                        : "r"(RSW_addr + (unsigned int)(r_10 * 64 + (r_10 >> 1 & 3 ^ 3) * 16)));
+                    int r_11 = 224 + lane;
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[112])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(112) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(112) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(112) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_91 * 64 + (r_91 >> 1 & 3 ^ 0) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_11 * 64 + (r_11 >> 1 & 3 ^ 0) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[116])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(116) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(116) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(116) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_91 * 64 + (r_91 >> 1 & 3 ^ 1) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_11 * 64 + (r_11 >> 1 & 3 ^ 1) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[120])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(120) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(120) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(120) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_91 * 64 + (r_91 >> 1 & 3 ^ 2) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_11 * 64 + (r_11 >> 1 & 3 ^ 2) * 16)));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[124])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(124) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(124) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&sw_regs[(124) + 3]))
-                        : "r"(RSW_addr + (unsigned int)(r_91 * 64 + (r_91 >> 1 & 3 ^ 3) * 16)));
+                        : "r"(RSW_addr + (unsigned int)(r_11 * 64 + (r_11 >> 1 & 3 ^ 3) * 16)));
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
-                    if (kt0_1 + 4 < 20) {
-                        int q_4 = lane % 4;
-                        int r_92 = lane / 4;
-                        unsigned int dst_80 = RSW_addr + (unsigned int)(r_92 * 64 + (q_4 ^ r_92 >> 1 & 3) * 16);
-                        int _min_16_1 = ((slot * 17408 + f_tile_4 * 128 + r_92) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_92) : (0));
-                        int row_64 = ((0) ? _min_16_1 : slot * 17408 + f_tile_4 * 128 + r_92);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_80), "l"(SW_gate + (row_64 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_93 = 8 + lane / 4;
-                        unsigned int dst_81 = RSW_addr + (unsigned int)(r_93 * 64 + (q_4 ^ r_93 >> 1 & 3) * 16);
-                        int _min_17_1 = ((slot * 17408 + f_tile_4 * 128 + r_93) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_93) : (0));
-                        int row_65 = ((0) ? _min_17_1 : slot * 17408 + f_tile_4 * 128 + r_93);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_81), "l"(SW_gate + (row_65 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_94 = 16 + lane / 4;
-                        unsigned int dst_82 = RSW_addr + (unsigned int)(r_94 * 64 + (q_4 ^ r_94 >> 1 & 3) * 16);
-                        int _min_18_1 = ((slot * 17408 + f_tile_4 * 128 + r_94) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_94) : (0));
-                        int row_66 = ((0) ? _min_18_1 : slot * 17408 + f_tile_4 * 128 + r_94);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_82), "l"(SW_gate + (row_66 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_95 = 24 + lane / 4;
-                        unsigned int dst_83 = RSW_addr + (unsigned int)(r_95 * 64 + (q_4 ^ r_95 >> 1 & 3) * 16);
-                        int _min_19_1 = ((slot * 17408 + f_tile_4 * 128 + r_95) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_95) : (0));
-                        int row_67 = ((0) ? _min_19_1 : slot * 17408 + f_tile_4 * 128 + r_95);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_83), "l"(SW_gate + (row_67 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_96 = 32 + lane / 4;
-                        unsigned int dst_84 = RSW_addr + (unsigned int)(r_96 * 64 + (q_4 ^ r_96 >> 1 & 3) * 16);
-                        int _min_20_1 = ((slot * 17408 + f_tile_4 * 128 + r_96) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_96) : (0));
-                        int row_68 = ((0) ? _min_20_1 : slot * 17408 + f_tile_4 * 128 + r_96);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_84), "l"(SW_gate + (row_68 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_97 = 40 + lane / 4;
-                        unsigned int dst_85 = RSW_addr + (unsigned int)(r_97 * 64 + (q_4 ^ r_97 >> 1 & 3) * 16);
-                        int _min_21_1 = ((slot * 17408 + f_tile_4 * 128 + r_97) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_97) : (0));
-                        int row_69 = ((0) ? _min_21_1 : slot * 17408 + f_tile_4 * 128 + r_97);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_85), "l"(SW_gate + (row_69 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_98 = 48 + lane / 4;
-                        unsigned int dst_86 = RSW_addr + (unsigned int)(r_98 * 64 + (q_4 ^ r_98 >> 1 & 3) * 16);
-                        int _min_22_1 = ((slot * 17408 + f_tile_4 * 128 + r_98) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_98) : (0));
-                        int row_70 = ((0) ? _min_22_1 : slot * 17408 + f_tile_4 * 128 + r_98);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_86), "l"(SW_gate + (row_70 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_99 = 56 + lane / 4;
-                        unsigned int dst_87 = RSW_addr + (unsigned int)(r_99 * 64 + (q_4 ^ r_99 >> 1 & 3) * 16);
-                        int _min_23_1 = ((slot * 17408 + f_tile_4 * 128 + r_99) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_99) : (0));
-                        int row_71 = ((0) ? _min_23_1 : slot * 17408 + f_tile_4 * 128 + r_99);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_87), "l"(SW_gate + (row_71 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_100 = 64 + lane / 4;
-                        unsigned int dst_88 = RSW_addr + (unsigned int)(r_100 * 64 + (q_4 ^ r_100 >> 1 & 3) * 16);
-                        int _min_24_1 = ((slot * 17408 + f_tile_4 * 128 + r_100) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_100) : (0));
-                        int row_72 = ((0) ? _min_24_1 : slot * 17408 + f_tile_4 * 128 + r_100);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_88), "l"(SW_gate + (row_72 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_101 = 72 + lane / 4;
-                        unsigned int dst_89 = RSW_addr + (unsigned int)(r_101 * 64 + (q_4 ^ r_101 >> 1 & 3) * 16);
-                        int _min_25_1 = ((slot * 17408 + f_tile_4 * 128 + r_101) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_101) : (0));
-                        int row_73 = ((0) ? _min_25_1 : slot * 17408 + f_tile_4 * 128 + r_101);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_89), "l"(SW_gate + (row_73 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_102 = 80 + lane / 4;
-                        unsigned int dst_90 = RSW_addr + (unsigned int)(r_102 * 64 + (q_4 ^ r_102 >> 1 & 3) * 16);
-                        int _min_26_1 = ((slot * 17408 + f_tile_4 * 128 + r_102) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_102) : (0));
-                        int row_74 = ((0) ? _min_26_1 : slot * 17408 + f_tile_4 * 128 + r_102);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_90), "l"(SW_gate + (row_74 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_103 = 88 + lane / 4;
-                        unsigned int dst_91 = RSW_addr + (unsigned int)(r_103 * 64 + (q_4 ^ r_103 >> 1 & 3) * 16);
-                        int _min_27_1 = ((slot * 17408 + f_tile_4 * 128 + r_103) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_103) : (0));
-                        int row_75 = ((0) ? _min_27_1 : slot * 17408 + f_tile_4 * 128 + r_103);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_91), "l"(SW_gate + (row_75 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_104 = 96 + lane / 4;
-                        unsigned int dst_92 = RSW_addr + (unsigned int)(r_104 * 64 + (q_4 ^ r_104 >> 1 & 3) * 16);
-                        int _min_28_1 = ((slot * 17408 + f_tile_4 * 128 + r_104) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_104) : (0));
-                        int row_76 = ((0) ? _min_28_1 : slot * 17408 + f_tile_4 * 128 + r_104);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_92), "l"(SW_gate + (row_76 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_105 = 104 + lane / 4;
-                        unsigned int dst_93 = RSW_addr + (unsigned int)(r_105 * 64 + (q_4 ^ r_105 >> 1 & 3) * 16);
-                        int _min_29_1 = ((slot * 17408 + f_tile_4 * 128 + r_105) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_105) : (0));
-                        int row_77 = ((0) ? _min_29_1 : slot * 17408 + f_tile_4 * 128 + r_105);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_93), "l"(SW_gate + (row_77 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_106 = 112 + lane / 4;
-                        unsigned int dst_94 = RSW_addr + (unsigned int)(r_106 * 64 + (q_4 ^ r_106 >> 1 & 3) * 16);
-                        int _min_30_1 = ((slot * 17408 + f_tile_4 * 128 + r_106) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_106) : (0));
-                        int row_78 = ((0) ? _min_30_1 : slot * 17408 + f_tile_4 * 128 + r_106);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_94), "l"(SW_gate + (row_78 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_107 = 120 + lane / 4;
-                        unsigned int dst_95 = RSW_addr + (unsigned int)(r_107 * 64 + (q_4 ^ r_107 >> 1 & 3) * 16);
-                        int _min_31_1 = ((slot * 17408 + f_tile_4 * 128 + r_107) < (0) ? (slot * 17408 + f_tile_4 * 128 + r_107) : (0));
-                        int row_79 = ((0) ? _min_31_1 : slot * 17408 + f_tile_4 * 128 + r_107);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_95), "l"(SW_gate + (row_79 * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_108 = 128 + lane / 4;
-                        unsigned int dst_96 = RSW_addr + (unsigned int)(r_108 * 64 + (q_4 ^ r_108 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_96), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_108 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_109 = 136 + lane / 4;
-                        unsigned int dst_97 = RSW_addr + (unsigned int)(r_109 * 64 + (q_4 ^ r_109 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_97), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_109 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_110 = 144 + lane / 4;
-                        unsigned int dst_98 = RSW_addr + (unsigned int)(r_110 * 64 + (q_4 ^ r_110 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_98), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_110 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_111 = 152 + lane / 4;
-                        unsigned int dst_99 = RSW_addr + (unsigned int)(r_111 * 64 + (q_4 ^ r_111 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_99), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_111 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_112 = 160 + lane / 4;
-                        unsigned int dst_100 = RSW_addr + (unsigned int)(r_112 * 64 + (q_4 ^ r_112 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_100), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_112 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_113 = 168 + lane / 4;
-                        unsigned int dst_101 = RSW_addr + (unsigned int)(r_113 * 64 + (q_4 ^ r_113 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_101), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_113 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_114 = 176 + lane / 4;
-                        unsigned int dst_102 = RSW_addr + (unsigned int)(r_114 * 64 + (q_4 ^ r_114 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_102), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_114 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_115 = 184 + lane / 4;
-                        unsigned int dst_103 = RSW_addr + (unsigned int)(r_115 * 64 + (q_4 ^ r_115 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_103), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_115 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_116 = 192 + lane / 4;
-                        unsigned int dst_104 = RSW_addr + (unsigned int)(r_116 * 64 + (q_4 ^ r_116 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_104), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_116 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_117 = 200 + lane / 4;
-                        unsigned int dst_105 = RSW_addr + (unsigned int)(r_117 * 64 + (q_4 ^ r_117 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_105), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_117 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_118 = 208 + lane / 4;
-                        unsigned int dst_106 = RSW_addr + (unsigned int)(r_118 * 64 + (q_4 ^ r_118 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_106), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_118 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_119 = 216 + lane / 4;
-                        unsigned int dst_107 = RSW_addr + (unsigned int)(r_119 * 64 + (q_4 ^ r_119 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_107), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_119 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_120 = 224 + lane / 4;
-                        unsigned int dst_108 = RSW_addr + (unsigned int)(r_120 * 64 + (q_4 ^ r_120 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_108), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_120 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_121 = 232 + lane / 4;
-                        unsigned int dst_109 = RSW_addr + (unsigned int)(r_121 * 64 + (q_4 ^ r_121 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_109), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_121 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_122 = 240 + lane / 4;
-                        unsigned int dst_110 = RSW_addr + (unsigned int)(r_122 * 64 + (q_4 ^ r_122 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_110), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_122 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        int r_123 = 248 + lane / 4;
-                        unsigned int dst_111 = RSW_addr + (unsigned int)(r_123 * 64 + (q_4 ^ r_123 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_111), "l"(SW_up + ((slot * 17408 + f_tile_4 * 128 + r_123 - 128) * 320 + (kt0_1 + 4 + q_4) * 16)));
-                        asm volatile("cp.async.commit_group;");
-                    } else if (tile_3 + step < tiles) {
-                        int group_1_1 = (tile_3 + step) / 1088;
-                        int group_m_tiles_1_1 = ((8) < (m_tiles - group_1_1 * 8) ? (8) : (m_tiles - group_1_1 * 8));
-                        int f_tile_1_1 = (tile_3 + step - group_1_1 * 1088) / group_m_tiles_1_1;
-                        int q_5 = lane % 4;
-                        int r_124 = lane / 4;
-                        unsigned int dst_112 = RSW_addr + (unsigned int)(r_124 * 64 + (q_5 ^ r_124 >> 1 & 3) * 16);
-                        int _min_32_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_124) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_124) : (0));
-                        int row_80 = ((0) ? _min_32_1 : slot * 17408 + f_tile_1_1 * 128 + r_124);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_112), "l"(SW_gate + (row_80 * 320 + q_5 * 16)));
-                        int r_125 = 8 + lane / 4;
-                        unsigned int dst_113 = RSW_addr + (unsigned int)(r_125 * 64 + (q_5 ^ r_125 >> 1 & 3) * 16);
-                        int _min_33_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_125) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_125) : (0));
-                        int row_81 = ((0) ? _min_33_1 : slot * 17408 + f_tile_1_1 * 128 + r_125);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_113), "l"(SW_gate + (row_81 * 320 + q_5 * 16)));
-                        int r_126 = 16 + lane / 4;
-                        unsigned int dst_114 = RSW_addr + (unsigned int)(r_126 * 64 + (q_5 ^ r_126 >> 1 & 3) * 16);
-                        int _min_34_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_126) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_126) : (0));
-                        int row_82 = ((0) ? _min_34_1 : slot * 17408 + f_tile_1_1 * 128 + r_126);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_114), "l"(SW_gate + (row_82 * 320 + q_5 * 16)));
-                        int r_127 = 24 + lane / 4;
-                        unsigned int dst_115 = RSW_addr + (unsigned int)(r_127 * 64 + (q_5 ^ r_127 >> 1 & 3) * 16);
-                        int _min_35_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_127) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_127) : (0));
-                        int row_83 = ((0) ? _min_35_1 : slot * 17408 + f_tile_1_1 * 128 + r_127);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_115), "l"(SW_gate + (row_83 * 320 + q_5 * 16)));
-                        int r_128 = 32 + lane / 4;
-                        unsigned int dst_116 = RSW_addr + (unsigned int)(r_128 * 64 + (q_5 ^ r_128 >> 1 & 3) * 16);
-                        int _min_36_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_128) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_128) : (0));
-                        int row_84 = ((0) ? _min_36_1 : slot * 17408 + f_tile_1_1 * 128 + r_128);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_116), "l"(SW_gate + (row_84 * 320 + q_5 * 16)));
-                        int r_129 = 40 + lane / 4;
-                        unsigned int dst_117 = RSW_addr + (unsigned int)(r_129 * 64 + (q_5 ^ r_129 >> 1 & 3) * 16);
-                        int _min_37_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_129) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_129) : (0));
-                        int row_85 = ((0) ? _min_37_1 : slot * 17408 + f_tile_1_1 * 128 + r_129);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_117), "l"(SW_gate + (row_85 * 320 + q_5 * 16)));
-                        int r_130 = 48 + lane / 4;
-                        unsigned int dst_118 = RSW_addr + (unsigned int)(r_130 * 64 + (q_5 ^ r_130 >> 1 & 3) * 16);
-                        int _min_38_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_130) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_130) : (0));
-                        int row_86 = ((0) ? _min_38_1 : slot * 17408 + f_tile_1_1 * 128 + r_130);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_118), "l"(SW_gate + (row_86 * 320 + q_5 * 16)));
-                        int r_131 = 56 + lane / 4;
-                        unsigned int dst_119 = RSW_addr + (unsigned int)(r_131 * 64 + (q_5 ^ r_131 >> 1 & 3) * 16);
-                        int _min_39_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_131) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_131) : (0));
-                        int row_87 = ((0) ? _min_39_1 : slot * 17408 + f_tile_1_1 * 128 + r_131);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_119), "l"(SW_gate + (row_87 * 320 + q_5 * 16)));
-                        int r_132 = 64 + lane / 4;
-                        unsigned int dst_120 = RSW_addr + (unsigned int)(r_132 * 64 + (q_5 ^ r_132 >> 1 & 3) * 16);
-                        int _min_40_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_132) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_132) : (0));
-                        int row_88 = ((0) ? _min_40_1 : slot * 17408 + f_tile_1_1 * 128 + r_132);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_120), "l"(SW_gate + (row_88 * 320 + q_5 * 16)));
-                        int r_133 = 72 + lane / 4;
-                        unsigned int dst_121 = RSW_addr + (unsigned int)(r_133 * 64 + (q_5 ^ r_133 >> 1 & 3) * 16);
-                        int _min_41_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_133) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_133) : (0));
-                        int row_89 = ((0) ? _min_41_1 : slot * 17408 + f_tile_1_1 * 128 + r_133);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_121), "l"(SW_gate + (row_89 * 320 + q_5 * 16)));
-                        int r_134 = 80 + lane / 4;
-                        unsigned int dst_122 = RSW_addr + (unsigned int)(r_134 * 64 + (q_5 ^ r_134 >> 1 & 3) * 16);
-                        int _min_42_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_134) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_134) : (0));
-                        int row_90 = ((0) ? _min_42_1 : slot * 17408 + f_tile_1_1 * 128 + r_134);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_122), "l"(SW_gate + (row_90 * 320 + q_5 * 16)));
-                        int r_135 = 88 + lane / 4;
-                        unsigned int dst_123 = RSW_addr + (unsigned int)(r_135 * 64 + (q_5 ^ r_135 >> 1 & 3) * 16);
-                        int _min_43_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_135) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_135) : (0));
-                        int row_91 = ((0) ? _min_43_1 : slot * 17408 + f_tile_1_1 * 128 + r_135);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_123), "l"(SW_gate + (row_91 * 320 + q_5 * 16)));
-                        int r_136 = 96 + lane / 4;
-                        unsigned int dst_124 = RSW_addr + (unsigned int)(r_136 * 64 + (q_5 ^ r_136 >> 1 & 3) * 16);
-                        int _min_44_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_136) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_136) : (0));
-                        int row_92 = ((0) ? _min_44_1 : slot * 17408 + f_tile_1_1 * 128 + r_136);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_124), "l"(SW_gate + (row_92 * 320 + q_5 * 16)));
-                        int r_137 = 104 + lane / 4;
-                        unsigned int dst_125 = RSW_addr + (unsigned int)(r_137 * 64 + (q_5 ^ r_137 >> 1 & 3) * 16);
-                        int _min_45_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_137) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_137) : (0));
-                        int row_93 = ((0) ? _min_45_1 : slot * 17408 + f_tile_1_1 * 128 + r_137);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_125), "l"(SW_gate + (row_93 * 320 + q_5 * 16)));
-                        int r_138 = 112 + lane / 4;
-                        unsigned int dst_126 = RSW_addr + (unsigned int)(r_138 * 64 + (q_5 ^ r_138 >> 1 & 3) * 16);
-                        int _min_46_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_138) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_138) : (0));
-                        int row_94 = ((0) ? _min_46_1 : slot * 17408 + f_tile_1_1 * 128 + r_138);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_126), "l"(SW_gate + (row_94 * 320 + q_5 * 16)));
-                        int r_139 = 120 + lane / 4;
-                        unsigned int dst_127 = RSW_addr + (unsigned int)(r_139 * 64 + (q_5 ^ r_139 >> 1 & 3) * 16);
-                        int _min_47_1 = ((slot * 17408 + f_tile_1_1 * 128 + r_139) < (0) ? (slot * 17408 + f_tile_1_1 * 128 + r_139) : (0));
-                        int row_95 = ((0) ? _min_47_1 : slot * 17408 + f_tile_1_1 * 128 + r_139);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_127), "l"(SW_gate + (row_95 * 320 + q_5 * 16)));
-                        int r_140 = 128 + lane / 4;
-                        unsigned int dst_128 = RSW_addr + (unsigned int)(r_140 * 64 + (q_5 ^ r_140 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_128), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_140 - 128) * 320 + q_5 * 16)));
-                        int r_141 = 136 + lane / 4;
-                        unsigned int dst_129 = RSW_addr + (unsigned int)(r_141 * 64 + (q_5 ^ r_141 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_129), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_141 - 128) * 320 + q_5 * 16)));
-                        int r_142 = 144 + lane / 4;
-                        unsigned int dst_130 = RSW_addr + (unsigned int)(r_142 * 64 + (q_5 ^ r_142 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_130), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_142 - 128) * 320 + q_5 * 16)));
-                        int r_143 = 152 + lane / 4;
-                        unsigned int dst_131 = RSW_addr + (unsigned int)(r_143 * 64 + (q_5 ^ r_143 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_131), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_143 - 128) * 320 + q_5 * 16)));
-                        int r_144 = 160 + lane / 4;
-                        unsigned int dst_132 = RSW_addr + (unsigned int)(r_144 * 64 + (q_5 ^ r_144 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_132), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_144 - 128) * 320 + q_5 * 16)));
-                        int r_145 = 168 + lane / 4;
-                        unsigned int dst_133 = RSW_addr + (unsigned int)(r_145 * 64 + (q_5 ^ r_145 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_133), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_145 - 128) * 320 + q_5 * 16)));
-                        int r_146 = 176 + lane / 4;
-                        unsigned int dst_134 = RSW_addr + (unsigned int)(r_146 * 64 + (q_5 ^ r_146 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_134), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_146 - 128) * 320 + q_5 * 16)));
-                        int r_147 = 184 + lane / 4;
-                        unsigned int dst_135 = RSW_addr + (unsigned int)(r_147 * 64 + (q_5 ^ r_147 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_135), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_147 - 128) * 320 + q_5 * 16)));
-                        int r_148 = 192 + lane / 4;
-                        unsigned int dst_136 = RSW_addr + (unsigned int)(r_148 * 64 + (q_5 ^ r_148 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_136), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_148 - 128) * 320 + q_5 * 16)));
-                        int r_149 = 200 + lane / 4;
-                        unsigned int dst_137 = RSW_addr + (unsigned int)(r_149 * 64 + (q_5 ^ r_149 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_137), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_149 - 128) * 320 + q_5 * 16)));
-                        int r_150 = 208 + lane / 4;
-                        unsigned int dst_138 = RSW_addr + (unsigned int)(r_150 * 64 + (q_5 ^ r_150 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_138), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_150 - 128) * 320 + q_5 * 16)));
-                        int r_151 = 216 + lane / 4;
-                        unsigned int dst_139 = RSW_addr + (unsigned int)(r_151 * 64 + (q_5 ^ r_151 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_139), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_151 - 128) * 320 + q_5 * 16)));
-                        int r_152 = 224 + lane / 4;
-                        unsigned int dst_140 = RSW_addr + (unsigned int)(r_152 * 64 + (q_5 ^ r_152 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_140), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_152 - 128) * 320 + q_5 * 16)));
-                        int r_153 = 232 + lane / 4;
-                        unsigned int dst_141 = RSW_addr + (unsigned int)(r_153 * 64 + (q_5 ^ r_153 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_141), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_153 - 128) * 320 + q_5 * 16)));
-                        int r_154 = 240 + lane / 4;
-                        unsigned int dst_142 = RSW_addr + (unsigned int)(r_154 * 64 + (q_5 ^ r_154 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_142), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_154 - 128) * 320 + q_5 * 16)));
-                        int r_155 = 248 + lane / 4;
-                        unsigned int dst_143 = RSW_addr + (unsigned int)(r_155 * 64 + (q_5 ^ r_155 >> 1 & 3) * 16);
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(dst_143), "l"(SW_up + ((slot * 17408 + f_tile_1_1 * 128 + r_155 - 128) * 320 + q_5 * 16)));
-                        asm volatile("cp.async.commit_group;");
+                    if (elect_sync()) {
+                        mbarrier_arrive(sw_raw_empty_addr);
+                        asm volatile("fence.release.sync_restrict::shared::cta.cluster;" ::: "memory");
+                        asm volatile(
+                            "{\n\t"
+                            ".reg .b32 remAddr32;\n\t"
+                            "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
+                            "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
+                            "}"
+                            :: "r"(sw_raw_empty_addr), "r"(1 - v) : "memory");
                     }
+                    _phase_sw_raw_full ^= 1;
+                    mbarrier_wait_cluster_hint(sw_raw_empty_addr, _phase_sw_raw_empty, 10000000);
+                    if (elect_sync()) {
+                        mbarrier_arrive_expect_tx(sw_raw_full_addr, 16384);
+                        if (v == 0) {
+                            asm volatile(
+                                "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster"
+                                " [%0], [%1, {%2, %3, %4}], [%5], %6;"
+                                :: "r"(sw_box), "l"((&SW_gate)), "r"(nk_1 * 16), "r"(nf_1 * 128), "r"(slot),
+                                   "r"(sw_raw_full_addr), "h"((uint16_t)(3)) : "memory");
+                        } else {
+                            asm volatile(
+                                "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster"
+                                " [%0], [%1, {%2, %3, %4}], [%5], %6;"
+                                :: "r"(sw_box), "l"((&SW_up)), "r"(nk_1 * 16), "r"(nf_1 * 128), "r"(slot),
+                                   "r"(sw_raw_full_addr), "h"((uint16_t)(3)) : "memory");
+                        }
+                    }
+                    _phase_sw_raw_empty ^= 1;
                     mbarrier_wait_cluster_hint(empty_addr + (sw_stage) * 8, _phase_empty_2, 10000000);
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(SW_addr + sw_stage * 4096 + (unsigned int)(lane * 16)), "r"(sw_regs[0]), "r"(sw_regs[16]), "r"(sw_regs[32]), "r"(sw_regs[48]) : "memory");
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(SW_addr + sw_stage * 4096 + (unsigned int)(512 + lane * 16)), "r"(sw_regs[64]), "r"(sw_regs[80]), "r"(sw_regs[96]), "r"(sw_regs[112]) : "memory");
@@ -1566,7 +925,8 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     if (sw_stage == 5) { sw_stage = 0; _phase_empty_2 ^= 1; }
                 }
             }
-            asm volatile("cp.async.wait_group 0;");
+            mbarrier_wait(sw_raw_full_addr, _phase_sw_raw_full);
+            _phase_sw_raw_full ^= 1;
         }
     }
     // ---- Role: epilogue ----
@@ -1574,6 +934,8 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
         { // epilogue_main
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             const int epi_warp = warp - 4;
+            const int quarter = epi_warp % 4;
+            const int c0 = epi_warp / 4 * 4;
             float g_scale = layer_gx[layer * 8 + 4] * layer_gw[layer * 8 + 4];
             float u_scale = layer_gx[layer * 8 + 5] * layer_gw[layer * 8 + 5];
             float q_g = layer_gx[layer * 8 + 6];
@@ -1590,19 +952,19 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
             unsigned int _phase_acc_full = 0;
             #pragma unroll 1
             for (int tile_4 = first; tile_4 < tiles; tile_4 += step) {
-                int group_5 = tile_4 / 1088;
-                int group_m_tiles_5 = ((8) < (m_tiles - group_5 * 8) ? (8) : (m_tiles - group_5 * 8));
-                int f_tile_5 = (tile_4 - group_5 * 1088) / group_m_tiles_5;
-                int m_tile_1 = tile_4 - group_5 * 1088 - f_tile_5 * group_m_tiles_5 + group_5 * 8;
-                int row = m_tile_1 * 256 + v * 128 + epi_warp * 32 + lane;
-                int lane_addr = taddr + (unsigned int)(epi_warp * 32 << 16);
+                int group_4 = tile_4 / 1088;
+                int group_m_tiles_4 = ((8) < (m_tiles - group_4 * 8) ? (8) : (m_tiles - group_4 * 8));
+                int f_tile_4 = (tile_4 - group_4 * 1088) / group_m_tiles_4;
+                int m_tile_1 = tile_4 - group_4 * 1088 - f_tile_4 * group_m_tiles_4 + group_4 * 8;
+                int row = m_tile_1 * 256 + v * 128 + quarter * 32 + lane;
+                int lane_addr = taddr + (unsigned int)(quarter * 32 << 16);
                 mbarrier_wait_cluster_hint(acc_full_addr, _phase_acc_full, 10000000);
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 asm volatile(
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr));
+                    : "r"(lane_addr + c0 * 32));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_0;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_0) : "f"(accum[1] * g_scale), "f"(accum[0] * g_scale));
@@ -1656,7 +1018,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 128));
+                    : "r"(lane_addr + (128 + c0 * 32)));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_16;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_16) : "f"(accum[1] * u_scale), "f"(accum[0] * u_scale));
@@ -1710,7 +1072,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 32));
+                    : "r"(lane_addr + (c0 + 1) * 32));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_32;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_32) : "f"(accum[1] * g_scale), "f"(accum[0] * g_scale));
@@ -1764,7 +1126,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 160));
+                    : "r"(lane_addr + (128 + (c0 + 1) * 32)));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_48;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_48) : "f"(accum[1] * u_scale), "f"(accum[0] * u_scale));
@@ -1818,7 +1180,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 64));
+                    : "r"(lane_addr + (c0 + 2) * 32));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_64;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_64) : "f"(accum[1] * g_scale), "f"(accum[0] * g_scale));
@@ -1872,7 +1234,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 192));
+                    : "r"(lane_addr + (128 + (c0 + 2) * 32)));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_80;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_80) : "f"(accum[1] * u_scale), "f"(accum[0] * u_scale));
@@ -1926,7 +1288,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 96));
+                    : "r"(lane_addr + (c0 + 3) * 32));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 uint32_t _cvt_rn_f16x2_f32_96;
                 asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_96) : "f"(accum[1] * g_scale), "f"(accum[0] * g_scale));
@@ -1980,7 +1342,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                     : "=f"(accum[0]), "=f"(accum[1]), "=f"(accum[2]), "=f"(accum[3]), "=f"(accum[4]), "=f"(accum[5]), "=f"(accum[6]), "=f"(accum[7]), "=f"(accum[8]), "=f"(accum[9]), "=f"(accum[10]), "=f"(accum[11]), "=f"(accum[12]), "=f"(accum[13]), "=f"(accum[14]), "=f"(accum[15]), "=f"(accum[16]), "=f"(accum[17]), "=f"(accum[18]), "=f"(accum[19]), "=f"(accum[20]), "=f"(accum[21]), "=f"(accum[22]), "=f"(accum[23]), "=f"(accum[24]), "=f"(accum[25]), "=f"(accum[26]), "=f"(accum[27]), "=f"(accum[28]), "=f"(accum[29]), "=f"(accum[30]), "=f"(accum[31])
-                    : "r"(lane_addr + 224));
+                    : "r"(lane_addr + (128 + (c0 + 3) * 32)));
                 asm volatile("tcgen05.wait::ld.sync.aligned;");
                 asm volatile("tcgen05.fence::before_thread_sync;");
                 __syncwarp();
@@ -2337,7 +1699,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[0] = block_codes[0];
                 codes[1] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8)) + (0)) = (unsigned char)(q_sf_byte_0);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + c0 * 2)) + (0)) = (unsigned char)(q_sf_byte_0);
                 }
                 bw[0] = gw[8];
                 bw[1] = gw[9];
@@ -2633,9 +1995,9 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[2] = block_codes[0];
                 codes[3] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 1)) + (0)) = (unsigned char)(q_sf_byte_1);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + c0 * 2 + 1)) + (0)) = (unsigned char)(q_sf_byte_1);
                 }
-                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_5 * 16)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
+                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_4 * 16 + c0 * 4)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
                 bw[0] = gw[16];
                 bw[1] = gw[17];
                 bw[2] = gw[18];
@@ -2930,7 +2292,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[0] = block_codes[0];
                 codes[1] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 2)) + (0)) = (unsigned char)(q_sf_byte_2);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + (c0 + 1) * 2)) + (0)) = (unsigned char)(q_sf_byte_2);
                 }
                 bw[0] = gw[24];
                 bw[1] = gw[25];
@@ -3226,9 +2588,9 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[2] = block_codes[0];
                 codes[3] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 2 + 1)) + (0)) = (unsigned char)(q_sf_byte_3);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + (c0 + 1) * 2 + 1)) + (0)) = (unsigned char)(q_sf_byte_3);
                 }
-                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_5 * 16 + 4)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
+                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_4 * 16 + (c0 + 1) * 4)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
                 bw[0] = gw[32];
                 bw[1] = gw[33];
                 bw[2] = gw[34];
@@ -3523,7 +2885,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[0] = block_codes[0];
                 codes[1] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 4)) + (0)) = (unsigned char)(q_sf_byte_4);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + (c0 + 2) * 2)) + (0)) = (unsigned char)(q_sf_byte_4);
                 }
                 bw[0] = gw[40];
                 bw[1] = gw[41];
@@ -3819,9 +3181,9 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[2] = block_codes[0];
                 codes[3] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 4 + 1)) + (0)) = (unsigned char)(q_sf_byte_5);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + (c0 + 2) * 2 + 1)) + (0)) = (unsigned char)(q_sf_byte_5);
                 }
-                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_5 * 16 + 8)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
+                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_4 * 16 + (c0 + 2) * 4)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
                 bw[0] = gw[48];
                 bw[1] = gw[49];
                 bw[2] = gw[50];
@@ -4116,7 +3478,7 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[0] = block_codes[0];
                 codes[1] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 6)) + (0)) = (unsigned char)(q_sf_byte_6);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + (c0 + 3) * 2)) + (0)) = (unsigned char)(q_sf_byte_6);
                 }
                 bw[0] = gw[56];
                 bw[1] = gw[57];
@@ -4412,9 +3774,9 @@ kernel_cake_ddtree_round_a8403f27c8b266c4547c(const __grid_constant__ CUtensorMa
                 codes[2] = block_codes[0];
                 codes[3] = block_codes[1];
                 if (row < M) {
-                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_5 * 8 + 6 + 1)) + (0)) = (unsigned char)(q_sf_byte_7);
+                    *(reinterpret_cast<unsigned char*>(sf + (row * 1088 + f_tile_4 * 8 + (c0 + 3) * 2 + 1)) + (0)) = (unsigned char)(q_sf_byte_7);
                 }
-                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_5 * 16 + 12)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
+                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.b32 [%0], {%1, %2, %3, %4}; }" :: "l"(packed + (row * 2176 + f_tile_4 * 16 + (c0 + 3) * 4)), "r"(codes[(0) + 0]), "r"(codes[(0) + 1]), "r"(codes[(0) + 2]), "r"(codes[(0) + 3]), "r"((unsigned int)(row < M)) : "memory");
             }
         }
     }
