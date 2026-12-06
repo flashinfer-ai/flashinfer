@@ -217,6 +217,7 @@ class GatedDeltaNetChunkedKernel:
         use_output_state_indices: bool = False,
         use_checkpoint_state_indices: bool = False,
         use_prefix_lens: bool = False,
+        zero_empty_final_state: bool = False,
     ):
         if state_stride_divisibility < 1 or (
             state_stride_divisibility & (state_stride_divisibility - 1)
@@ -258,6 +259,10 @@ class GatedDeltaNetChunkedKernel:
         self.slot_mode = (
             use_output_state_indices or use_checkpoint_state_indices or use_prefix_lens
         )
+        # Without an initial state, an empty sequence writes the zero state as
+        # its final state only when this is set; otherwise its row keeps the
+        # caller's contents. With an initial state it always writes that state.
+        self.zero_empty_final_state = zero_empty_final_state
 
         # ------------------------------------------------------------------
         # Warp assignments  (12 warps total)
@@ -1506,11 +1511,13 @@ class GatedDeltaNetChunkedKernel:
                         kv_acc_handle.release()
                 elif cutlass.const_expr(
                     self.store_final_state
-                    and self.use_initial_state
+                    and (self.use_initial_state or self.zero_empty_final_state)
                     and not self.use_output_state_indices
                 ):
-                    # With output_state_indices an empty sequence writes
-                    # nothing: row output_state_indices[b] keeps its contents.
+                    # An empty sequence's final state is its initial state, or
+                    # the zero state. With output_state_indices an empty
+                    # sequence writes nothing: row output_state_indices[b]
+                    # keeps its contents.
                     self._store_empty_final_state(
                         tidx,
                         mS_init,
@@ -4303,11 +4310,12 @@ class GatedDeltaNetChunkedKernel:
         head_idx,
         batch_idx,
     ):
-        """Copy initial state to final state for a sequence containing no tokens.
+        """Store the final state of a sequence containing no tokens.
 
-        Slot mode (never with ``output_state_indices``, whose empty sequences
-        write nothing) copies row ``state_indices[b]`` to the same row and
-        skips a negative row.
+        That state is the initial state, or the zero state without one. Slot
+        mode (never with ``output_state_indices``, whose empty sequences write
+        nothing) writes row ``state_indices[b]`` from the same row and skips a
+        negative row.
         """
         num_threads_cg1 = self.threads_per_warp * len(self.compute_group_1_warp_ids)
         cg1_tidx = tidx % num_threads_cg1
@@ -4323,18 +4331,28 @@ class GatedDeltaNetChunkedKernel:
                 ):
                     key_idx = linear_idx // self.mma_tiler_kv[0]
                     value_idx = linear_idx - key_idx * self.mma_tiler_kv[0]
-                    mS_out[value_idx, key_idx, head_idx, state_row] = mS_init[
-                        value_idx, key_idx, head_idx, state_row
-                    ]
+                    if cutlass.const_expr(self.use_initial_state):
+                        mS_out[value_idx, key_idx, head_idx, state_row] = mS_init[
+                            value_idx, key_idx, head_idx, state_row
+                        ]
+                    else:
+                        mS_out[value_idx, key_idx, head_idx, state_row] = (
+                            mS_out.element_type(0.0)
+                        )
         else:
             for linear_idx in cutlass.range(
                 cg1_tidx, state_elements, num_threads_cg1, unroll=1
             ):
                 key_idx = linear_idx // self.mma_tiler_kv[0]
                 value_idx = linear_idx - key_idx * self.mma_tiler_kv[0]
-                mS_out[value_idx, key_idx, head_idx, state_row] = mS_init[
-                    value_idx, key_idx, head_idx, state_row
-                ]
+                if cutlass.const_expr(self.use_initial_state):
+                    mS_out[value_idx, key_idx, head_idx, state_row] = mS_init[
+                        value_idx, key_idx, head_idx, state_row
+                    ]
+                else:
+                    mS_out[value_idx, key_idx, head_idx, state_row] = (
+                        mS_out.element_type(0.0)
+                    )
 
     @cute.jit
     def _store_final_state(

@@ -2913,7 +2913,10 @@ def chunk_gated_delta_rule(
             f"Blackwell GDN prefill requires head_size=128, got {head_size}"
         )
 
-        # Allocate output_state only when needed
+        # Allocate output_state only when needed. The kernel writes the zero
+        # state for an empty sequence of a buffer allocated here, where nothing
+        # else would define that row; a caller's buffer keeps its contents.
+        zero_empty_final_state = False
         if not output_final_state:
             output_state = None
         elif output_state is None:
@@ -2922,6 +2925,7 @@ def chunk_gated_delta_rule(
                 dtype=torch.float32,
                 device=device,
             )
+            zero_empty_final_state = True
 
         _g = (
             g
@@ -2953,6 +2957,7 @@ def chunk_gated_delta_rule(
             cu_checkpoints=checkpoint_cu_starts,
             output_checkpoints=state_checkpoints,
             state_indices=state_indices,
+            zero_empty_final_state=zero_empty_final_state,
             **slot_kwargs,
         )
     elif _arch_major == 8:

@@ -464,6 +464,7 @@ def test_mtp_name_varies_with_every_argument(param, alternate):
         ("num_sm", 132),
         ("target_key", (0, "sm90a")),
         ("kernel_variant", "sm107"),
+        ("zero_empty_final_state", True),
     ],
 )
 def test_prefill_name_varies_with_every_argument(param, alternate):
