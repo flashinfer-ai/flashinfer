@@ -4627,7 +4627,9 @@ void CutlassMoeFCRunner<
   int start_expert = num_experts_per_node * parallelism_config.ep_rank;
   int end_expert = start_expert + num_experts_per_node;
 
-  bool const needs_num_valid = parallelism_config.ep_size > 1;
+  // Rows past the last expert offset hold no token of this rank: with EP they belong to other
+  // ranks, with a device token count they lie beyond it.
+  bool const needs_num_valid = parallelism_config.ep_size > 1 || num_active_tokens_ptr != nullptr;
   int64_t const* num_valid_tokens_ptr =
       needs_num_valid ? expert_first_token_offset_ + num_experts_per_node : nullptr;
 
