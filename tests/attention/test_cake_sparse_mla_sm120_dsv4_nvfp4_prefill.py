@@ -1055,3 +1055,32 @@ def test_cake_wrapper_run_crossover(num_tokens: int) -> None:
         assert "mid_out" not in runner.__dict__.get("_cake_arenas", {})
     assert runner.run(q, cache, indices, output2, sm_scale) is None
     assert 64 in cake_sparse_mla_sm120_dsv4_nvfp4_supported_heads()
+
+
+def test_sm120_swapab_mma_probe_reports_unavailable_scale_layout(monkeypatch) -> None:
+    """Requires CUTLASS CuTe DSL, but no GPU hardware.
+
+    An unavailable layout module and a missing scale-layout export must both
+    identify the low-level prerequisite needed by the SM120 MMA path.
+    """
+    import importlib
+    import sys
+
+    pytest.importorskip("cutlass.cute")
+    blockscaled_layout = pytest.importorskip("cutlass.utils.blockscaled_layout")
+    sm120_mma = importlib.import_module(
+        "flashinfer.moe_ep.kernels.flashinfer.sm120_swapab."
+        "moe_sm120_mxfp8_swapab.sm120_mma"
+    )
+    expected = ("cutlass.utils.blockscaled_layout.sm120_make_smem_layout_sfa",)
+
+    with monkeypatch.context() as patch:
+        patch.delattr(
+            blockscaled_layout, "sm120_make_smem_layout_sfa", raising=False
+        )
+        assert sm120_mma.missing_sm120_dsl_symbols() == expected
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "cutlass.utils.blockscaled_layout", None)
+        assert sm120_mma.missing_sm120_dsl_symbols() == expected
+
