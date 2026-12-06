@@ -10,10 +10,12 @@ import torch
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x._lib.utils import convert_sf_from_mma_layout
 from b12x._lib.intrinsics import (
+    as_grouped_scale_view_mx,
     fp4_quantize_values_torch,
     quantize_grouped_nvfp4_torch,
     swizzle_block_scale,
 )
+from b12x.gemm._tuning import DenseGemmConfig
 from b12x.testing.reference.gemm import nvfp4_gemm_reference
 from b12x.gemm import blockscaled
 from b12x.preparation import DeviceIdentity
@@ -464,6 +466,65 @@ def test_mm_serialized_mxfp4_matches_independent_dequantized_reference() -> None
             torch.testing.assert_close(graph_output, expected, rtol=0, atol=0)
         finally:
             graph.reset()
+
+
+def test_mm_native_mxfp4_explicit_bk256_matches_independent_reference() -> None:
+    require_b12x()
+    torch.manual_seed(20260825)
+    m, n, k = 64, 2560, 4096
+    lhs_source = torch.randn((m, k), device="cuda") * 0.3
+    rhs_source = torch.randn((n, k), device="cuda") * 0.3
+    lhs_values, lhs_scale_rows = _quantize_mxfp4_rows(lhs_source)
+    rhs_values, rhs_scale_rows = _quantize_mxfp4_rows(rhs_source)
+
+    def native(packed, scale_rows):
+        scale_storage = swizzle_block_scale(scale_rows).unsqueeze(0).contiguous()
+        scales = as_grouped_scale_view_mx(scale_storage, packed.shape[0], k)
+        assert scales.shape == (32, 4, (packed.shape[0] + 127) // 128, 4, k // 128, 1)
+        assert scales.stride(3) == 1
+        row, col = packed.shape[0] - 1, scale_rows.shape[1] - 1
+        native_byte = scales[
+            row % 32, (row % 128) // 32, row // 128, row % 4, col // 4, 0
+        ]
+        assert native_byte.view(torch.uint8).item() == scale_rows[row, col].item()
+        return packed.unsqueeze(-1).contiguous(), scales
+
+    lhs = native(lhs_values, lhs_scale_rows)
+    rhs = native(rhs_values, rhs_scale_rows)
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with prepared(
+            lhs,
+            rhs,
+            override=DenseGemmConfig(
+                backend="cutedsl",
+                tile_m=64,
+                tile_n=64,
+                tile_k=256,
+                load_path="tma",
+                swap_ab=False,
+                split_k_slices=None,
+                large_m_unroll=None,
+                target_occupancy=None,
+            ),
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e8m0fnu",
+            c_dtype="bfloat16",
+            sf_vec_size=32,
+        ) as plan:
+            assert plan.prepared.state.core.lowering.tile_k == 256
+            actual = blockscaled.mm(lhs, rhs, plan=plan)
+
+        expected = (
+            _dequantize_mxfp4_rows(lhs_values, lhs_scale_rows)
+            @ _dequantize_mxfp4_rows(rhs_values, rhs_scale_rows).T
+        ).to(torch.bfloat16)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual[:, :, 0], expected, rtol=0, atol=0)
 
 
 def test_mm_serialized_nvfp4_and_block_fp8_match_native_views() -> None:
