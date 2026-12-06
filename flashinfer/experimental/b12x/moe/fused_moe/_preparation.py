@@ -804,6 +804,7 @@ def _program_carriers(
                     plan.n,
                     plan.num_topk,
                     device=plan.device,
+                    swiglu_limit=plan.swiglu_limit,
                 )
             )
         else:

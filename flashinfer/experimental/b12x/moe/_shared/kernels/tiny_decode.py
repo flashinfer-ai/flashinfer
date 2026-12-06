@@ -46,6 +46,7 @@ from b12x._lib.intrinsics import (
     scatter_add_bf16x2,
     warp_reduce,
 )
+from b12x.moe._shared.kernels.activations import normalize_swiglu_limit_for_activation
 
 _BLOCK_THREADS = 256
 _FC1_KT_PER_TASK = 4
@@ -61,14 +62,18 @@ class MoETinyDecodeKernelBackend:
         activation: str = "silu",
         w13_layout: str = "w31",
         compile_time_phase: int = 1,
+        swiglu_limit: float | None = None,
     ):
         if activation != "silu":
             raise ValueError(f"tiny_decode supports silu only, got {activation!r}")
         if int(compile_time_phase) not in (1, 2):
             raise ValueError(f"unsupported tiny_decode phase {compile_time_phase!r}")
+        swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
         self.compile_time_phase = int(compile_time_phase)
         self.activation = activation
         self.w13_layout = w13_layout
+        self.has_swiglu_limit = swiglu_limit is not None
+        self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
         self._cfg_key = None
         self._c = None
         self.grid_x = 0
@@ -144,9 +149,40 @@ class MoETinyDecodeKernelBackend:
             self.activation,
             self.w13_layout,
             self.compile_time_phase,
+            self.has_swiglu_limit,
+            self.swiglu_limit,
             self._cfg_key,
             self.grid_x,
         )
+
+    @cute.jit
+    def _swiglu(self, gate: Float32, up: Float32, rw: Float32) -> Float32:
+        """Router-weighted SiLU(gate) * up with optional SwiGLU clamp."""
+        if cutlass.const_expr(self.has_swiglu_limit):
+            limit = Float32(self.swiglu_limit)
+            neg_limit = Float32(-self.swiglu_limit)
+            if gate > limit:
+                gate = limit
+            if up > limit:
+                up = limit
+            if up < neg_limit:
+                up = neg_limit
+        sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-gate, fastmath=False))
+        return sig * gate * up * rw
+
+    @cute.jit
+    def _load_swiglu_pair(
+        self,
+        inter: cute.Tensor,
+        g_idx: Int32,
+        n: Int32,
+        rw: Float32,
+    ):
+        g0 = Float32(inter[g_idx])
+        g1 = Float32(inter[g_idx + Int32(1)])
+        u0 = Float32(inter[g_idx + n])
+        u1 = Float32(inter[g_idx + n + Int32(1)])
+        return self._swiglu(g0, u0, rw), self._swiglu(g1, u1, rw)
 
     @cute.jit
     def _row_block_dot(
@@ -371,20 +407,12 @@ class MoETinyDecodeKernelBackend:
                             a0 = Float32(0.0)
                             a1 = Float32(0.0)
                             if Int32(k32) < kt_valid_g32:
-                                g0 = Float32(inter[ich + Int32(2 * jp)])
-                                g1 = Float32(inter[ich + Int32(2 * jp + 1)])
-                                u0 = Float32(inter[ich + Int32(c["n"]) + Int32(2 * jp)])
-                                u1 = Float32(
-                                    inter[ich + Int32(c["n"]) + Int32(2 * jp + 1)]
+                                a0, a1 = self._load_swiglu_pair(
+                                    inter,
+                                    ich + Int32(2 * jp),
+                                    Int32(c["n"]),
+                                    rw,
                                 )
-                                s0 = Float32(1.0) / (
-                                    Float32(1.0) + cute.math.exp(-g0, fastmath=False)
-                                )
-                                s1 = Float32(1.0) / (
-                                    Float32(1.0) + cute.math.exp(-g1, fastmath=False)
-                                )
-                                a0 = s0 * g0 * u0 * rw
-                                a1 = s1 * g1 * u1 * rw
                             quads.append(pack_f32x2_to_f16x2(a0, a1))
                         xs.append((quads[0], quads[1], quads[2], quads[3]))
                 else:
@@ -394,18 +422,12 @@ class MoETinyDecodeKernelBackend:
                         )
                         quads = []
                         for jp in cutlass.range_constexpr(4):
-                            g0 = Float32(inter[ich + Int32(2 * jp)])
-                            g1 = Float32(inter[ich + Int32(2 * jp + 1)])
-                            u0 = Float32(inter[ich + Int32(c["n"]) + Int32(2 * jp)])
-                            u1 = Float32(inter[ich + Int32(c["n"]) + Int32(2 * jp + 1)])
-                            s0 = Float32(1.0) / (
-                                Float32(1.0) + cute.math.exp(-g0, fastmath=False)
+                            a0, a1 = self._load_swiglu_pair(
+                                inter,
+                                ich + Int32(2 * jp),
+                                Int32(c["n"]),
+                                rw,
                             )
-                            s1 = Float32(1.0) / (
-                                Float32(1.0) + cute.math.exp(-g1, fastmath=False)
-                            )
-                            a0 = s0 * g0 * u0 * rw
-                            a1 = s1 * g1 * u1 * rw
                             quads.append(pack_f32x2_to_f16x2(a0, a1))
                         xs.append((quads[0], quads[1], quads[2], quads[3]))
                 d0, d1, d2, d3 = self._row_block_dot(
@@ -548,20 +570,34 @@ class MoETinyDecodeKernelBackend:
 class MoETinyDecodeKernelBackendPhase1(MoETinyDecodeKernelBackend):
     """Phase-1 compile identity for exact launch/resource attribution."""
 
-    def __init__(self, *, activation: str = "silu", w13_layout: str = "w31"):
+    def __init__(
+        self,
+        *,
+        activation: str = "silu",
+        w13_layout: str = "w31",
+        swiglu_limit: float | None = None,
+    ):
         super().__init__(
             activation=activation,
             w13_layout=w13_layout,
             compile_time_phase=1,
+            swiglu_limit=swiglu_limit,
         )
 
 
 class MoETinyDecodeKernelBackendPhase2(MoETinyDecodeKernelBackend):
     """Phase-2 compile identity for exact launch/resource attribution."""
 
-    def __init__(self, *, activation: str = "silu", w13_layout: str = "w31"):
+    def __init__(
+        self,
+        *,
+        activation: str = "silu",
+        w13_layout: str = "w31",
+        swiglu_limit: float | None = None,
+    ):
         super().__init__(
             activation=activation,
             w13_layout=w13_layout,
             compile_time_phase=2,
+            swiglu_limit=swiglu_limit,
         )
