@@ -17,6 +17,7 @@ import statistics
 import pytest
 import torch
 
+from flashinfer.tllm_utils import delay_kernel
 from flashinfer.utils import get_globaltimer_kernel
 
 # GEMM shapes (m, k, n) borrowed from the TRT-LLM reference test.
@@ -25,6 +26,11 @@ _SHAPES = [(256, 4096, 11008), (512, 8192, 8192)]
 # granularity and cudaEvent overhead so the comparison is meaningful.
 _REPEAT = 10
 _TRIALS = 6
+# Stream delay ahead of each timed bracket, in microseconds. The autotuner
+# enqueues the same delay kernel ahead of its timing marks to keep host launch
+# time out of the measurement. It must outlast the launch calls of one bracket:
+# two stamps, two events and the work between them.
+_STREAM_DELAY_US = 5000
 
 # Tolerance, matching the TRT-LLM reference: pass if the two means agree to
 # within an absolute floor, OR a relative fraction, OR a statistical band.
@@ -118,9 +124,19 @@ def test_global_timer_vs_cuda_event(use_cuda_graph, shape):
 
         The stamps sit outside the events, so the %globaltimer interval
         strictly contains the cudaEvent interval and %globaltimer reads larger
-        by the bracket cost (two stamp launches, order 10us). Passing a no-op
-        measures that cost on its own.
+        by the bracket cost (the gap between stamp and event at each end).
+        Passing a no-op measures that cost on its own.
+
+        The delay kernel holds the stream until the stamps, the events and the
+        work are all enqueued, as the autotuner does ahead of its own marks.
+        On an idle stream each mark runs when its launch call arrives, so host
+        launch time lands inside the bracket, and unevenly: the end marks of a
+        graph replay are enqueued while the replay still runs and wait for no
+        launch call, the end marks of the no-op do. The no-op would then
+        overstate the bracket cost of the replay, by tens of microseconds on
+        some platforms.
         """
+        delay_kernel(_STREAM_DELAY_US)
         kernel(start_ts)
         start_evt.record()
         timed()
