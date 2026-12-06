@@ -113,12 +113,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
     #
     # Six leaves the weights nine stages, two more than the shared plan's seven
     # and one short of what the 128 tile gets. The trade runs the other way too:
-    # five would give the weights ten, four eleven, three thirteen. Six is where
-    # profiling put it -- the token operand is read out of L2, so a handful of
-    # stages covers its latency, but not as few as the L2 latency alone suggests.
+    # five would give the weights ten, four eleven, three thirteen.
+    # The token operand is read from L2.
     asymmetric_token_stages: ClassVar[int] = 6
-    # The token tile this specialization applies to. At 128 the shared plan
-    # already reaches 93% of DRAM peak and is left alone.
+    # Token tile width that uses separate token and weight stage counts.
     asymmetric_token_tile: ClassVar[int] = 256
 
     @classmethod
@@ -237,8 +235,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
 
         self._configure_shared_kind()
 
-        # Only the 256-wide token tile is specialized: at 128 the shared plan
-        # already reaches 93% of DRAM peak, so it stays byte-for-byte as it was.
+        # Other token tile widths use the shared stage plan.
         self.uses_asymmetric_ab_stages = self.cta_tile_n == self.asymmetric_token_tile
         # Decode MMA reads only a 16-row-aligned valid token window. Keep the
         # allocated layout, but omit padding-row B transfers in the qualified
@@ -308,6 +305,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             )
         self.gather_b_runs_per_unit = self.gather_b_rows_per_cta // run_span_rows
         self.gather_b_rows_per_unit = self.gather_b_runs_per_unit * self.gather_index_load_rows
+        # Strides of the padding row ids, so every (CTA, warp, row) gets its own: 32 per warp and tile M per CTA.
+        self.gather_padding_warp_stride = max(32, self.gather_b_rows_per_unit)
+        self.gather_padding_cta_stride = max(
+            self.mma_tiler_mnk[0], self.num_gather_b_warps * self.gather_padding_warp_stride
+        )
 
         # The gather writes four consecutive box images of a (1, mma_tile_k) box
         # under a 128-byte swizzle. That matches the planned B stage only when one
@@ -1665,7 +1667,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         *,
         fc1_tma_b_atom: cute.CopyAtom,
         gather_index: cute.Tensor,
-        gather_source_rows: int,
         ab_pipeline: pipeline.PipelineAsync,
         ab_pipeline_state: pipeline.PipelineState,
         sched_consumer: SchedulerConsumer,
@@ -1701,6 +1702,15 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                 self.cluster_shape_mn, None, self.cta_coord_in_cluster, None, self.use_2cta_instrs, "b"
             )
         issuing_unit = self.main_vmnk_coord[1] * Int32(self.num_gather_b_warps) + gather_warp_idx
+        # Base of this warp's padding row ids: 1 + cta_id * tile_M + warp_id * 32, negated per row.
+        linear_cta_idx = cute.arch.block_idx_in_cluster() + cute.arch.block_idx()[2] * Int32(
+            self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
+        )
+        padding_id_base = (
+            Int32(1)
+            + linear_cta_idx * Int32(self.gather_padding_cta_stride)
+            + gather_warp_idx * Int32(self.gather_padding_warp_stride)
+        )
 
         routed_inputs_ready = Int32(0)
         work_tile = sched_consumer.consume_work()
@@ -1738,13 +1748,14 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         mark_alignment(index_runs[(None, run_index)], index_load_bytes),
                         row_id_runs[(None, local_run)],
                     )
-                    # Rows past the tile's tokens hold stale ids: point each at a distinct in-bounds row.
+                    # Rows past the tile's tokens hold stale ids: give each a distinct out-of-bounds id.
+                    # Equal ids, valid or not, make the padding gathers contend on one address.
                     run_row = run_index * Int32(self.gather_index_load_rows)
                     for row_in_run in cutlass.range_constexpr(self.gather_index_load_rows):
                         if run_row + Int32(row_in_run) >= cta_valid_rows:
-                            row_ids[local_run * self.gather_index_load_rows + row_in_run] = (
-                                tile_pool_base + cta_row_base + run_row + Int32(row_in_run)
-                            ) % Int32(gather_source_rows)
+                            row_ids[local_run * self.gather_index_load_rows + row_in_run] = Int32(0) - (
+                                padding_id_base + Int32(local_run * self.gather_index_load_rows + row_in_run)
+                            )
 
                 for k_tile_idx in cutlass.range(self.fc1_k_tile_count, unroll=1):
                     # TMA-B has already acquired this stage and contributed its
