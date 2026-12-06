@@ -1646,11 +1646,11 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     for (int o = 16; o; o >>= 1)
       tiles_max = max(tiles_max, __shfl_xor_sync(0xffffffffu, tiles_max, o));
     if (lane == 0) {  // lag: one wave of CTAs (their static first items are FC1) + an expert's own
-                      // later tiles; beyond 16 ranks one wave only so the final FC2 burst leaves
-                      // over the NIC earlier
+                      // later tiles (FC2 waits for every FC1 item of its expert, so keeping
+                      // tiles_max avoids starving FC1 behind FC2 on hot experts)
       m.tiles_prefix[0] = 0;
       const int nblk1 = 2 * I / kRowsPerItem;
-      m.lag = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1 + (W > 16 ? 0 : tiles_max));
+      m.lag = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1 + tiles_max);
       s_ntiles = tiles_sum;
     }
   }
