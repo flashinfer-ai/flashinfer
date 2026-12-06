@@ -1,5 +1,10 @@
+import importlib
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from tests.attention.test_helpers.sink_attention_reference import sink_attention_unified
 from tests.infra.test_helpers.parametrize import (
     parametrize_product,
@@ -1240,28 +1245,54 @@ def test_xqa_batch_decode_nvfp4_kv(
     reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
 )
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
-@pytest.mark.parametrize("spec_dec_mask_mode", ["causal", "full"])
+@pytest.mark.parametrize("page_size", [16, 64])
+@pytest.mark.parametrize(
+    "spec_dec_mask_mode,window_left",
+    [
+        ("causal", -1),
+        ("full", -1),
+        ("tree", -1),
+        ("causal", 1),
+        ("full", 1),
+        ("causal", 31),
+        ("full", 31),
+        ("causal", 127),
+        ("full", 127),
+    ],
+)
 @pytest.mark.parametrize(
     "num_kv_heads,head_grp_size",
     [
-        # q_len * head_grp_size <= 32: falls back to the generic kernel on SM90 fp8
+        # q_len * head_grp_size <= 32: SWAP_AB, including padded query columns.
         (2, 4),
-        # q_len * head_grp_size > 32: stays on the SM90 fp8 kernel (mha_sm90.cu)
+        (2, 6),
+        # q_len * head_grp_size > 32: non-SWAP_AB.
         (2, 16),
     ],
 )
+@pytest.mark.parametrize("use_sinks", [False, True])
 def test_xqa_batch_decode_mask_mode_deterministic(
-    kv_dtype, spec_dec_mask_mode, num_kv_heads, head_grp_size
+    kv_dtype,
+    page_size,
+    spec_dec_mask_mode,
+    window_left,
+    num_kv_heads,
+    head_grp_size,
+    use_sinks,
+    monkeypatch,
 ):
     """Zero Q and K make the softmax uniform, so each output row is exactly
-    the mean of V over the row's visible positions. Draft V values are
-    distinct powers of two, so any deviation from the requested draft mask
-    shifts the output far beyond fp8 noise."""
-    torch.manual_seed(0)
-    batch_size, q_len, page_size = 2, 4, 16
+    the mean of V over the row's visible positions. One-hot V vectors make
+    each position distinguishable without fp8 quantization error. A sink
+    logit adds exp(sink[h]) to head h's denominator; distinct per-head values
+    catch a sink read from the wrong head."""
+    q_len = 4
     head_dim = 128
     num_qo_heads = num_kv_heads * head_grp_size
-    prefix_lens = [21, 3]
+    # Cross both mask-word and KV-tile boundaries, including a sequence ending
+    # exactly at 64. Narrow windows put some rows' begins beyond a whole tile.
+    prefix_lens = [0, 3, 21, 30, 31, 32, 33, 60, 61, 62, 63, 64, 65]
+    batch_size = len(prefix_lens)
     seq_lens = torch.tensor([p + q_len for p in prefix_lens], dtype=torch.int32)
 
     pages_per_seq = (int(seq_lens.max()) + page_size - 1) // page_size
@@ -1276,10 +1307,15 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         dtype=torch.bfloat16,
         device=GPU_DEVICE,
     )
+    # Give padding positions distinct values too, so an omitted sequence-end
+    # mask cannot accidentally pass by reading zero V values.
+    values = torch.eye(head_dim, dtype=torch.bfloat16, device=GPU_DEVICE)
     for i in range(batch_size):
-        for t in range(int(seq_lens[i])):
-            val = 1.0 if t < prefix_lens[i] else 2.0 ** (t - prefix_lens[i] + 1)
-            kv_cache[i * pages_per_seq + t // page_size, 1, t % page_size] = val
+        kv_cache[i * pages_per_seq : (i + 1) * pages_per_seq, 1] = (
+            values[: pages_per_seq * page_size]
+            .reshape(pages_per_seq, page_size, 1, head_dim)
+            .expand(-1, -1, num_kv_heads, -1)
+        )
     if kv_dtype == "fp8":
         kv_cache = kv_cache.to(torch.float8_e4m3fn)  # all values exact in e4m3
     page_table = (
@@ -1297,7 +1333,42 @@ def test_xqa_batch_decode_mask_mode_deterministic(
     )
     out, o_scale = create_output(q, "bf16")
     workspace_buffer, _ = create_workspace_buffers(GPU_DEVICE)
-    mask = generate_spec_dec_mask(batch_size, q_len, GPU_DEVICE, spec_dec_mask_mode)
+    sinks = (
+        torch.linspace(-1.0, 2.0, num_qo_heads, dtype=torch.float32, device=GPU_DEVICE)
+        if use_sinks
+        else None
+    )
+    if spec_dec_mask_mode == "tree":
+        # 0 -> {1, 2}, 2 -> 3: row 2 must not see its sibling 1.
+        mask = (
+            torch.tensor([0b0001, 0b0011, 0b0101, 0b1101], dtype=torch.uint32)
+            .view(torch.uint16)
+            .reshape(1, q_len, 2)
+            .repeat(batch_size, 1, 1)
+            .to(GPU_DEVICE)
+        )
+    else:
+        mask = generate_spec_dec_mask(batch_size, q_len, GPU_DEVICE, spec_dec_mask_mode)
+
+    check_hopper = (
+        kv_dtype == "fp8" and get_compute_capability(torch.device(GPU_DEVICE))[0] == 9
+    )
+    dispatches = []
+    if check_hopper:
+        xqa_api = importlib.import_module("flashinfer.xqa")
+        get_module = xqa_api.get_xqa_module
+
+        def checked_get_module(*args, **kwargs):
+            module = get_module(*args, **kwargs)
+
+            def checked_xqa(run_sm90_fp8_mha, *args, **kwargs):
+                assert run_sm90_fp8_mha, "Mask regression must exercise Hopper fp8 MHA"
+                dispatches.append(run_sm90_fp8_mha)
+                return module.xqa(run_sm90_fp8_mha, *args, **kwargs)
+
+            return SimpleNamespace(xqa=checked_xqa)
+
+        monkeypatch.setattr(xqa_api, "get_xqa_module", checked_get_module)
 
     output = flashinfer.decode.xqa_batch_decode_with_kv_cache(
         q,
@@ -1308,26 +1379,165 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         int(seq_lens.max()),
         float(1.0 / (head_dim**0.5)),  # bmm1_scale
         1.0,  # bmm2_scale
-        -1,  # window_left
+        window_left,
         out=out,
         kv_layout="NHD",
         q_len_per_req=q_len,
         o_scale=o_scale,
         mask=mask,
+        sinks=sinks,
     )
 
-    expected = torch.empty(batch_size, q_len, device=GPU_DEVICE)
+    if check_hopper:
+        assert dispatches == [True]
+
+    sink_weights = (
+        sinks.exp()
+        if use_sinks
+        else torch.zeros(num_qo_heads, dtype=torch.float32, device=GPU_DEVICE)
+    )
+    expected = torch.zeros(batch_size, q_len, num_qo_heads, head_dim, device=GPU_DEVICE)
     for i in range(batch_size):
         for r in range(q_len):
-            n_vis_draft = r + 1 if spec_dec_mask_mode == "causal" else q_len
-            v_sum = prefix_lens[i] + sum(2.0 ** (j + 1) for j in range(n_vis_draft))
-            expected[i, r] = v_sum / (prefix_lens[i] + n_vis_draft)
+            if spec_dec_mask_mode == "causal":
+                draft_positions = range(r + 1)
+            elif spec_dec_mask_mode == "full":
+                draft_positions = range(q_len)
+            else:
+                draft_positions = [[0], [0, 1], [0, 2], [0, 2, 3]][r]
+            visible = list(range(prefix_lens[i])) + [
+                prefix_lens[i] + j for j in draft_positions
+            ]
+            if window_left >= 0:
+                visible = [t for t in visible if t >= prefix_lens[i] + r - window_left]
+            expected[i, r][:, visible] = (1.0 / (len(visible) + sink_weights))[:, None]
     torch.testing.assert_close(
         output.reshape(batch_size, q_len, num_qo_heads, head_dim).float(),
-        expected[:, :, None, None].expand(-1, -1, num_qo_heads, head_dim),
-        rtol=2e-2,
-        atol=5e-2,
+        expected,
+        rtol=1e-2,
+        atol=1e-5,
     )
+
+
+def test_pdl_device_scales_fall_back_for_ordinary_decode(monkeypatch):
+    """PDL cannot read producer-owned device scales before the kernel acquire."""
+    xqa_api = importlib.import_module("flashinfer.xqa")
+
+    for q_seq_len, device_scales, expected in (
+        (1, False, True),
+        (1, True, False),
+        (3, False, True),
+        (3, True, False),
+    ):
+        with FakeTensorMode():
+            q = torch.empty((1, 4, 128), device="cuda", dtype=torch.bfloat16)
+            k_cache = torch.empty(
+                (1, 16, 2, 128), device="cuda", dtype=torch.float8_e4m3fn
+            )
+            v_cache = torch.empty_like(k_cache)
+            output = torch.empty_like(q)
+            page_table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+            seq_lens = torch.ones((1,), device="cuda", dtype=torch.int32)
+            workspace = torch.empty((1,), device="cuda", dtype=torch.uint8)
+            mask = (
+                torch.ones((1, q_seq_len, 2), device="cuda", dtype=torch.uint16)
+                if q_seq_len > 1
+                else None
+            )
+            scale = (
+                torch.ones((), device="cuda", dtype=torch.float32)
+                if device_scales
+                else 1.0
+            )
+            native = Mock()
+            monkeypatch.setattr(
+                xqa_api, "get_compute_capability", lambda device: (9, 0)
+            )
+            monkeypatch.setattr(xqa_api, "get_xqa_module", lambda *args: native)
+            xqa_api.xqa(
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_table=page_table,
+                seq_lens=seq_lens,
+                output=output,
+                workspace_buffer=workspace,
+                semaphores=workspace,
+                num_kv_heads=2,
+                page_size=16,
+                sm_count=78,
+                q_scale=scale,
+                kv_scale=scale,
+                enable_pdl=True,
+                q_seq_len=q_seq_len,
+                mask=mask,
+            )
+            assert native.xqa.call_args.args[0] is expected
+
+
+def test_sm90_spec_dec_dispatch(monkeypatch):
+    """SM90 fp8 spec-dec: sinks and sliding windows run on the Hopper kernel;
+    with head_dim 64 it is chosen only for windows <= 1024 (generic is faster
+    otherwise). Ordinary decode keeps the Hopper kernel."""
+    xqa_api = importlib.import_module("flashinfer.xqa")
+    monkeypatch.setattr(xqa_api, "get_compute_capability", lambda device: (9, 0))
+
+    for q_seq_len, head_dim, sliding_win_size, use_sinks, expected in (
+        (3, 128, 0, True, True),
+        (3, 128, 4096, True, True),
+        (3, 64, 128, True, True),
+        (3, 64, 1024, False, True),
+        (3, 64, 1025, False, False),
+        (3, 64, 0, True, False),
+        (3, 64, 0, False, False),
+        (1, 64, 0, True, True),
+    ):
+        with FakeTensorMode():
+            q = torch.empty((1, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+            k_cache = torch.empty(
+                (1, 16, 2, head_dim), device="cuda", dtype=torch.float8_e4m3fn
+            )
+            v_cache = torch.empty_like(k_cache)
+            output = torch.empty_like(q)
+            page_table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+            seq_lens = torch.ones((1,), device="cuda", dtype=torch.int32)
+            workspace = torch.empty((1,), device="cuda", dtype=torch.uint8)
+            mask = (
+                torch.ones((1, q_seq_len, 2), device="cuda", dtype=torch.uint16)
+                if q_seq_len > 1
+                else None
+            )
+            sinks = (
+                torch.zeros((4,), device="cuda", dtype=torch.float32)
+                if use_sinks
+                else None
+            )
+            native = Mock()
+            monkeypatch.setattr(xqa_api, "get_xqa_module", lambda *args: native)
+            xqa_api.xqa(
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_table=page_table,
+                seq_lens=seq_lens,
+                output=output,
+                workspace_buffer=workspace,
+                semaphores=workspace,
+                num_kv_heads=2,
+                page_size=16,
+                sinks=sinks,
+                sliding_win_size=sliding_win_size,
+                sm_count=78,
+                enable_pdl=False,
+                q_seq_len=q_seq_len,
+                mask=mask,
+            )
+            assert native.xqa.call_args.args[0] is expected, (
+                q_seq_len,
+                head_dim,
+                sliding_win_size,
+                use_sinks,
+            )
 
 
 if __name__ == "__main__":
