@@ -643,6 +643,7 @@ class GenphaseTokenComm(KernelComponent):
     # Pull dispatch with walking CTAs only: per local expert, where its routes sit
     # in the received lists (``_publish_route_table``).
     route_table_region: ClassVar[str] = "genphase.token_comm.route_table"
+    idle_chunk_table_dev_region: ClassVar[str] = "genphase.token_comm.idle_chunk_table_dev"
     # Pull dispatch with ``fc1_token_pool`` only: each route's data row at its
     # data row of the pool, or with ``fc1_token_pool_capacity`` at its route's
     # row in processing order (see "Pull dispatch"), FC1's token operand.
@@ -871,6 +872,8 @@ class GenphaseTokenComm(KernelComponent):
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_capacity": OptionalRequirement(int),
             "fc1_token_pool_fallback": OptionalRequirement(str),
+            "idle_warp_pull": OptionalRequirement(bool),
+            "idle_pull_lead_tiles": OptionalRequirement(int),
             "stamps": OptionalRequirement(bool),
             "shared_expert_rows": OptionalRequirement(tuple),
         }
@@ -990,6 +993,10 @@ class GenphaseTokenComm(KernelComponent):
         # landing slot, so FC1 loads its token tiles with tiled TMA loads instead
         # of gathering them by index; the landing slots then go unused.
         self.fc1_token_pool = bool(impl_desc.get("fc1_token_pool", False))
+        self.idle_warp_pull = bool(impl_desc.get("idle_warp_pull", False))
+        self.idle_pull_body_rows = 4
+        self.idle_pull_lead_rows = 2
+        self.idle_pull_lead_tiles = int(impl_desc.get("idle_pull_lead_tiles", 3))
         # The Sentinel dispatch keeps one exchange CTA per peer; see "Expert-id
         # lists" for the pull dispatch, whose default may grow once the SMEM plan
         # can be priced (``_fit_exchange_ctas``).
@@ -1144,7 +1151,7 @@ class GenphaseTokenComm(KernelComponent):
             raise ValueError(
                 "fc1_token_pool needs the pull dispatch with walking CTAs (no pull_warps) and no pull_walk_dedup."
             )
-        if self.dispatch_protocol == "pull" and not self.pull_walks:
+        if self.dispatch_protocol == "pull" and (not self.pull_walks or self.idle_warp_pull):
             if self.pusher_cta_count < 0:
                 raise ValueError(
                     f"pusher_cta_count must be nonnegative, got {self.pusher_cta_count}."
@@ -1979,6 +1986,15 @@ class GenphaseTokenComm(KernelComponent):
                 byte_alignment=128,
                 reset="tail_reset",
             )
+        if self.pull_walks and self.idle_warp_pull:
+            workspace.register(
+                self.idle_chunk_table_dev_region,
+                cutlass.Int32,
+                (6, self.local_expert_bucket_count + 1),
+                buffer_space="local",
+                stride=(self.local_expert_bucket_count + 1, 1),
+                byte_alignment=128,
+            )
         if self.pull_walks:
             workspace.register(
                 self.route_table_region,
@@ -2776,16 +2792,44 @@ class GenphaseTokenComm(KernelComponent):
                 exit()
 
         if cutlass.const_expr(self.pull_walks):
-            self._run_pull(
-                device_workspace,
-                smem_base,
-                linear_cta_idx,
-                thread_idx,
-                activation,
-                activation_sf,
-                staging_peer_rank_ptr_mapper,
-                local_rank,
-            )
+            if cutlass.const_expr(self.idle_warp_pull):
+                do_helper_pull = cutlass.Boolean(False)
+                if cutlass.const_expr(self.fc1_token_pool_capacity > 0):
+                    if linear_cta_idx != Int32(self.helper_cta_index):
+                        if thread_idx == Int32(0):
+                            spin_wait(
+                                device_workspace.ptr(self.metadata_ready_region),
+                                lambda value: value == Int32(self.metadata_ready_target),
+                                scope="gpu",
+                            )
+                        cute.arch.sync_threads()
+                    chunk_dev = device_workspace.tensor(
+                        self.idle_chunk_table_dev_region
+                    )
+                    route_total = chunk_dev[Int32(5), self.local_expert_bucket_count]
+                    do_helper_pull = route_total > Int32(self.fc1_token_pool_capacity)
+                if do_helper_pull:
+                    self._run_pull(
+                        device_workspace,
+                        smem_base,
+                        linear_cta_idx,
+                        thread_idx,
+                        activation,
+                        activation_sf,
+                        staging_peer_rank_ptr_mapper,
+                        local_rank,
+                    )
+            else:
+                self._run_pull(
+                    device_workspace,
+                    smem_base,
+                    linear_cta_idx,
+                    thread_idx,
+                    activation,
+                    activation_sf,
+                    staging_peer_rank_ptr_mapper,
+                    local_rank,
+                )
         elif cutlass.const_expr(self.dispatch_protocol == "sentinel"):
             self._run_refine(device_workspace, smem_base, linear_cta_idx, thread_idx)
         if cutlass.const_expr(self.dispatch_protocol == "pull"):
@@ -4354,6 +4398,11 @@ class GenphaseTokenComm(KernelComponent):
                 device_workspace, smem_base, local_rank, thread_idx, lane_idx, warp_idx
             )
             cute.arch.sync_threads()
+            if cutlass.const_expr(self.idle_warp_pull):
+                self._publish_idle_pull_chunk_table(
+                    device_workspace, smem_base, local_rank, thread_idx
+                )
+                cute.arch.sync_threads()
             if thread_idx == Int32(0):
                 red_async_add_release_gpu_s32(
                     device_workspace.ptr(self.metadata_ready_region), Int32(1)
@@ -7220,6 +7269,522 @@ class GenphaseTokenComm(KernelComponent):
             if owning_lane >= Int32(0):
                 resolved = Int32(bucket_round * 32) + owning_lane
         return resolved
+
+    @cute.jit
+    def _publish_idle_pull_chunk_table(
+        self,
+        device_workspace: DeviceWorkspace,
+        smem_base: cute.Pointer,
+        local_rank: Int32,
+        thread_idx: Int32,
+    ) -> None:
+        """Build per-tile lead-chunk claim table for idle-warp pull into idle_chunk_table_dev_region."""
+        expert_table = self._stage_refine_expert_table(
+            device_workspace, smem_base, thread_idx
+        )
+        chunk_dev = device_workspace.tensor(self.idle_chunk_table_dev_region)
+        expert_order = device_workspace.tensor(self.expert_order_region)
+        buckets = self.local_expert_bucket_count
+        tile_n = Int32(self.token_tile_n)
+        lead_rows = Int32(self.idle_pull_lead_rows)
+        body_rows = Int32(self.idle_pull_body_rows)
+        lead_tile_limit = Int32(self.idle_pull_lead_tiles)
+        if thread_idx < Int32(32):
+            lane_idx = thread_idx
+            carried_chunks = Int32(0)
+            carried_tiles = Int32(0)
+            carried_routes = Int32(0)
+            for position_round in cutlass.range_constexpr(ceil_div(buckets, 32)):
+                position = Int32(position_round * 32) + lane_idx
+                expert = Int32(0)
+                token_count = Int32(0)
+                tile_rows = tile_n
+                tiles = Int32(0)
+                if position < Int32(buckets):
+                    expert = expert_order[position]
+                    token_count = expert_table[
+                        self.refine_table_expert_num_tokens, expert
+                    ]
+                    if cutlass.const_expr(self.token_tile_strided):
+                        tile_rows = balanced_tile_rows(token_count, self.token_tile_n)
+                    tiles = (token_count + tile_n - Int32(1)) // tile_n
+                route_end = carried_routes + _warp_inclusive_sum(token_count, lane_idx)
+                carried_routes = Int32(cute.arch.shuffle_sync(route_end, Int32(31)))
+                tile_end = carried_tiles + _warp_inclusive_sum(tiles, lane_idx)
+                tile_base = tile_end - tiles
+                carried_tiles = Int32(cute.arch.shuffle_sync(tile_end, Int32(31)))
+
+                e_lead = Int32(0)
+                chunks = Int32(0)
+                if (position < Int32(buckets)) & (token_count > Int32(0)):
+                    e_lead = cutlass.max(
+                        Int32(0), cutlass.min(tiles, lead_tile_limit - tile_base)
+                    )
+                    full_tiles = tiles - Int32(1)
+                    last_tile_rows = token_count - full_tiles * tile_rows
+                    cpl = (tile_rows + lead_rows - Int32(1)) // lead_rows
+                    cpb = (tile_rows + body_rows - Int32(1)) // body_rows
+                    if e_lead == tiles:
+                        chunks = (
+                            full_tiles * cpl
+                            + (last_tile_rows + lead_rows - Int32(1)) // lead_rows
+                        )
+                    else:
+                        chunks = (
+                            e_lead * cpl
+                            + (full_tiles - e_lead) * cpb
+                            + (last_tile_rows + body_rows - Int32(1)) // body_rows
+                        )
+                chunk_end = carried_chunks + _warp_inclusive_sum(chunks, lane_idx)
+                carried_chunks = Int32(cute.arch.shuffle_sync(chunk_end, Int32(31)))
+                if position < Int32(buckets):
+                    chunk_dev[Int32(0), expert] = chunk_end - chunks
+                    chunk_dev[Int32(1), expert] = chunks
+                    chunk_dev[Int32(2), expert] = tile_rows
+                    chunk_dev[Int32(3), expert] = tile_base
+                    chunk_dev[Int32(4), expert] = e_lead
+                    chunk_dev[Int32(5), expert] = route_end - token_count
+            if lane_idx == Int32(0):
+                chunk_dev[Int32(0), Int32(buckets)] = carried_chunks
+                chunk_dev[Int32(1), Int32(buckets)] = local_rank
+                chunk_dev[Int32(5), Int32(buckets)] = carried_routes
+
+    @cute.jit
+    def idle_warp_wait_and_check_overflow(
+        self,
+        device_workspace: DeviceWorkspace,
+        lane: Int32,
+    ) -> cutlass.Boolean:
+        """Acquire all sources' staging releases, wait for metadata_ready, and report pool overflow."""
+        for source_round in cutlass.range_constexpr(ceil_div(self.world_size, 32)):
+            source_rank = Int32(source_round * 32) + lane
+            if source_rank < Int32(self.world_size):
+                self._acquire_source_ready(device_workspace, source_rank)
+        if lane == Int32(0):
+            spin_wait(
+                device_workspace.ptr(self.metadata_ready_region),
+                lambda value: value == Int32(self.metadata_ready_target),
+                scope="gpu",
+            )
+        cute.arch.sync_warp()
+        overflow = cutlass.Boolean(False)
+        if cutlass.const_expr(self.fc1_token_pool_capacity > 0):
+            chunk_dev = device_workspace.tensor(self.idle_chunk_table_dev_region)
+            route_total = chunk_dev[Int32(5), self.local_expert_bucket_count]
+            overflow = route_total > Int32(self.fc1_token_pool_capacity)
+        return overflow
+
+    @cute.jit
+    def _open_idle_chunk(
+        self,
+        device_workspace: DeviceWorkspace,
+        chunk_dev: cute.Tensor,
+        cbase_reg: cute.Tensor,
+        ccnt_reg: cute.Tensor,
+        expert_num_tokens: cute.Tensor,
+        expert_token_base: cute.Tensor,
+        expert_sf_base: cute.Tensor,
+        route_table: cute.Tensor,
+        cached_expert: Int32,
+        cached_ranks: cute.Tensor,
+        cached_words: cute.Tensor,
+        local_rank: Int32,
+        chunk: Int32,
+        lane: Int32,
+    ):
+        """Resolve chunk -> (expert, rows, sf_row, store_row_base, ready_slot, lane_landing, cached_expert)."""
+        bucket_rounds = ceil_div(self.local_expert_bucket_count, 32)
+        expert = Int32(0)
+        for br in cutlass.range_constexpr(bucket_rounds):
+            owns = (cbase_reg[br] <= chunk) & (chunk < cbase_reg[br] + ccnt_reg[br])
+            owning_lane = _first_matching_lane(owns)
+            if owning_lane >= Int32(0):
+                expert = Int32(br * 32) + owning_lane
+
+        tile_rows = chunk_dev[Int32(2), expert]
+        chunk_in_expert = chunk - chunk_dev[Int32(0), expert]
+        e_lead = chunk_dev[Int32(4), expert]
+        lead_rows = Int32(self.idle_pull_lead_rows)
+        body_rows = Int32(self.idle_pull_body_rows)
+        cpl = (tile_rows + lead_rows - Int32(1)) // lead_rows
+        lead_chunks = e_lead * cpl
+        tile = Int32(0)
+        first_in_tile = Int32(0)
+        claim_rows = body_rows
+        if chunk_in_expert < lead_chunks:
+            tile = chunk_in_expert // cpl
+            first_in_tile = (chunk_in_expert - tile * cpl) * lead_rows
+            claim_rows = lead_rows
+        else:
+            cpb = (tile_rows + body_rows - Int32(1)) // body_rows
+            rem = chunk_in_expert - lead_chunks
+            tile = e_lead + rem // cpb
+            first_in_tile = (rem - (tile - e_lead) * cpb) * body_rows
+            claim_rows = body_rows
+
+        tile_routes = cutlass.min(
+            expert_num_tokens[expert] - tile * tile_rows, tile_rows
+        )
+        rows = cutlass.min(tile_routes - first_in_tile, claim_rows)
+        ready_slot = expert
+        if cutlass.const_expr(self.pull_tile_ready):
+            ready_slot = chunk_dev[Int32(3), expert] + tile
+        pool_row = tile * Int32(self.token_slot_rows) + first_in_tile
+        index_row = expert_token_base[expert] + pool_row
+        sf_row = expert_sf_base[expert] + pool_row
+        store_row_base = index_row
+        if cutlass.const_expr(self.fc1_token_pool_capacity > 0):
+            store_row_base = (
+                chunk_dev[Int32(5), expert] + tile * tile_rows + first_in_tile
+            )
+
+        rounds = self.route_table_columns // 32
+        if expert != cached_expert:
+            for segment_round in cutlass.range_constexpr(rounds):
+                segment = Int32(segment_round * 32) + lane
+                entry = route_table[expert, segment]
+                cached_ranks[segment_round] = cutlass.select_(
+                    segment < Int32(self.route_table_segments),
+                    Int32(entry & Int64(0xFFFFFFFF)),
+                    Int32(0x7FFFFFFF),
+                )
+                cached_words[segment_round] = Int32(entry >> Int64(32))
+            cached_expert = expert
+
+        first_rank = tile * tile_rows + first_in_tile
+        route_rank = first_rank + lane
+        last_rank = first_rank + rows - Int32(1)
+        first_segment = Int32(-1)
+        last_segment = Int32(-1)
+        for segment_round in cutlass.range_constexpr(rounds):
+            first_segment = first_segment + Int32(
+                cute.arch.popc(
+                    cute.arch.vote_ballot_sync(cached_ranks[segment_round] <= first_rank)
+                )
+            )
+            last_segment = last_segment + Int32(
+                cute.arch.popc(
+                    cute.arch.vote_ballot_sync(cached_ranks[segment_round] <= last_rank)
+                )
+            )
+        lane_segment = Int32(0)
+        lane_word = Int32(0)
+        for segment in cutlass.range(first_segment, last_segment + Int32(1), unroll=1):
+            held_rank = cached_ranks[0]
+            held_word = cached_words[0]
+            for segment_round in cutlass.range_constexpr(1, rounds):
+                in_round = segment // Int32(32) == Int32(segment_round)
+                held_rank = cutlass.select_(
+                    in_round, cached_ranks[segment_round], held_rank
+                )
+                held_word = cutlass.select_(
+                    in_round, cached_words[segment_round], held_word
+                )
+            owner = segment & Int32(31)
+            segment_rank = Int32(cute.arch.shuffle_sync(held_rank, owner))
+            segment_word = Int32(cute.arch.shuffle_sync(held_word, owner))
+            if segment_rank <= route_rank:
+                lane_segment = segment
+                lane_word = segment_word + route_rank - segment_rank
+
+        sentinel = Uint32(sentinel_ptx.WORD_SENTINEL)
+        landing = Int32(0)
+        if lane < rows:
+            index_word = device_workspace.ptr(
+                self.topk_index_inbox_region
+            ).toint() + Int64(lane_word) * Int64(4)
+            route = sentinel_ptx.ld_volatile_u32(index_word)
+            score_word = Int64(0)
+            score = Uint32(0)
+            if cutlass.const_expr(self.apply_topk_at_fc1):
+                score_word = device_workspace.ptr(
+                    self.topk_score_inbox_region
+                ).toint() + Int64(lane_word) * Int64(4)
+                score = sentinel_ptx.ld_volatile_u32(score_word)
+            while route == sentinel:
+                sentinel_ptx.nanosleep(Int32(32))
+                route = sentinel_ptx.ld_volatile_u32(index_word)
+            source_rank, _ = self._walk_source(local_rank, lane_segment)
+            source_token = Int32(route) // Int32(self.topk)
+            landing = source_rank * Int32(self.max_tokens_per_rank) + source_token
+            out_row = index_row + lane
+            stg_b64(
+                device_workspace.tensor(self.token_src_metadata_region).iterator.toint()
+                + Int64(out_row) * Int64(8),
+                TokenSrcMetadata(
+                    src_rank=source_rank,
+                    src_token=source_token,
+                    src_topk=Int32(route) - source_token * Int32(self.topk),
+                ).pack(),
+            )
+            stg_b32(index_word, Int32(-1))
+            if cutlass.const_expr(self.apply_topk_at_fc1):
+                while score == sentinel:
+                    sentinel_ptx.nanosleep(Int32(32))
+                    score = sentinel_ptx.ld_volatile_u32(score_word)
+                stg_b32(
+                    self.fc1_topk_scores_tensor(device_workspace).iterator.toint()
+                    + Int64(out_row) * Int64(4),
+                    Int32(score),
+                )
+                stg_b32(score_word, Int32(-1))
+        return expert, rows, sf_row, store_row_base, ready_slot, landing, cached_expert
+
+    @cute.jit
+    def _store_idle_row(
+        self,
+        store_base: Int64,
+        canonical_base: Int64,
+        store_row: Int32,
+        canonical_row: Int32,
+        lane: Int32,
+        buf: cute.Tensor,
+        sf_buf: cute.Tensor,
+    ) -> None:
+        """Store one pulled row's canonical SF words + 256-bit v8 L1-bypass data into fc1_token_pool."""
+        data_row_bytes = (
+            self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
+        )
+        atoms = self.refine_total_atoms
+        word_rounds = ceil_div(atoms, 32)
+        v8_iters = data_row_bytes // (32 * 32)
+        has_tail_v4 = (data_row_bytes % (32 * 32)) != 0
+
+        block_row = canonical_row % Int32(self.sf_padding_block)
+        atom_word = (
+            (canonical_row // Int32(self.sf_padding_block)) * Int32(atoms * 128)
+            + (block_row % Int32(32)) * Int32(4)
+            + block_row // Int32(32)
+        )
+        for wr in cutlass.range_constexpr(word_rounds):
+            w_idx = Int32(wr * 32) + lane
+            if w_idx < Int32(atoms):
+                sentinel_ptx.st_global_u32(
+                    canonical_base + Int64(atom_word + w_idx * Int32(128)) * Int64(4),
+                    sf_buf[wr],
+                )
+        dst = store_base + Int64(store_row) * Int64(data_row_bytes)
+        for vi in cutlass.range_constexpr(v8_iters):
+            off = Int64(vi * 1024) + Int64(lane) * Int64(32)
+            sentinel_ptx.st_global_v8_words(
+                dst + off,
+                buf[vi * 8],
+                buf[vi * 8 + 1],
+                buf[vi * 8 + 2],
+                buf[vi * 8 + 3],
+                buf[vi * 8 + 4],
+                buf[vi * 8 + 5],
+                buf[vi * 8 + 6],
+                buf[vi * 8 + 7],
+            )
+        if cutlass.const_expr(has_tail_v4):
+            off_t = Int64(v8_iters * 1024) + Int64(lane) * Int64(16)
+            sentinel_ptx.st_global_v4_words(
+                dst + off_t,
+                buf[v8_iters * 8],
+                buf[v8_iters * 8 + 1],
+                buf[v8_iters * 8 + 2],
+                buf[v8_iters * 8 + 3],
+            )
+
+    @cute.jit
+    def run_idle_warp_pull_v8(
+        self,
+        device_workspace: DeviceWorkspace,
+        lane: Int32,
+        activation: cute.Tensor,
+        activation_sf: cute.Tensor,
+        staging_peer_rank_ptr_mapper: SymmetricBufferDevice,
+    ) -> None:
+        """Zero-spill 1-row/RTT pull executed by the idle Gather-B warpgroup into fc1_token_pool."""
+        tokens = Int32(self.max_tokens_per_rank)
+        data_row_bytes = (
+            self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
+        )
+        sf_row_bytes = (
+            self.plain_activation_sf_row_elements
+            * int(self.activation_sf_dtype.width)
+            // 8
+        )
+        atoms = self.refine_total_atoms
+        word_rounds = ceil_div(atoms, 32)
+        v8_iters = data_row_bytes // (32 * 32)
+        has_tail_v4 = (data_row_bytes % (32 * 32)) != 0
+        row_regs = v8_iters * 8 + (4 if has_tail_v4 else 0)
+
+        chunk_dev = device_workspace.tensor(self.idle_chunk_table_dev_region)
+        chunk_total = chunk_dev[Int32(0), self.local_expert_bucket_count]
+        local_rank = chunk_dev[Int32(1), self.local_expert_bucket_count]
+
+        bucket_rounds = ceil_div(self.local_expert_bucket_count, 32)
+        cbase_reg = cute.make_rmem_tensor((bucket_rounds,), cutlass.Int32)
+        ccnt_reg = cute.make_rmem_tensor((bucket_rounds,), cutlass.Int32)
+        for br in cutlass.range_constexpr(bucket_rounds):
+            b = Int32(br * 32) + lane
+            if b < Int32(self.local_expert_bucket_count):
+                cbase_reg[br] = chunk_dev[Int32(0), b]
+                ccnt_reg[br] = chunk_dev[Int32(1), b]
+            else:
+                cbase_reg[br] = Int32(0)
+                ccnt_reg[br] = Int32(0)
+
+        expert_num_tokens = device_workspace.tensor(self.expert_num_tokens_region)
+        expert_token_base = device_workspace.tensor(self.expert_token_base_region)
+        expert_sf_base = device_workspace.tensor(self.expert_sf_base_region)
+        route_table = device_workspace.tensor(self.route_table_region)
+        work_counter = device_workspace.ptr(self.refine_work_counter_region)
+        store_base = device_workspace.ptr(self.fc1_token_pool_region).toint()
+        data_base = activation.iterator.toint()
+        sf_base = activation_sf.iterator.toint()
+        canonical_base = self.canonical_activation_sf_tensor(
+            device_workspace
+        ).iterator.toint()
+        ready_counts = device_workspace.ptr(self.fc1_sf_ready_region)
+        if cutlass.const_expr(self.pull_tile_ready):
+            ready_counts = device_workspace.ptr(self.fc1_tile_ready_region)
+
+        rt_rounds = self.route_table_columns // 32
+        cached_expert = Int32(-1)
+        cached_ranks = cute.make_rmem_tensor((rt_rounds,), cutlass.Int32)
+        cached_words = cute.make_rmem_tensor((rt_rounds,), cutlass.Int32)
+        for sr in cutlass.range_constexpr(rt_rounds):
+            cached_ranks[sr] = Int32(0x7FFFFFFF)
+            cached_words[sr] = Int32(0)
+
+        buf0 = cute.make_rmem_tensor((row_regs,), Uint32)
+        sf0 = cute.make_rmem_tensor((word_rounds,), Uint32)
+
+        claimed = Int32(0)
+        if lane == Int32(0):
+            claimed = Int32(
+                cute.arch.atomic_add(work_counter, Int32(1), sem="relaxed", scope="gpu")
+            )
+        chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
+        expert = Int32(0)
+        rows = Int32(0)
+        sf_row = Int32(0)
+        store_row_base = Int32(0)
+        ready_slot = Int32(0)
+        lane_landing = Int32(0)
+        if chunk < chunk_total:
+            (
+                expert,
+                rows,
+                sf_row,
+                store_row_base,
+                ready_slot,
+                lane_landing,
+                cached_expert,
+            ) = self._open_idle_chunk(
+                device_workspace,
+                chunk_dev,
+                cbase_reg,
+                ccnt_reg,
+                expert_num_tokens,
+                expert_token_base,
+                expert_sf_base,
+                route_table,
+                cached_expert,
+                cached_ranks,
+                cached_words,
+                local_rank,
+                chunk,
+                lane,
+            )
+
+        while chunk < chunk_total:
+            next_chunk = chunk_total
+            next_expert = expert
+            next_rows = rows
+            next_sf_row = sf_row
+            next_store_row_base = store_row_base
+            next_ready_slot = ready_slot
+            next_landing = lane_landing
+
+            for r0 in cutlass.range(rows, unroll=1):
+                l0 = Int32(cute.arch.shuffle_sync(lane_landing, r0))
+                sr = l0 // tokens
+                tok = l0 - sr * tokens
+                sf_src = staging_peer_rank_ptr_mapper.map(
+                    sf_base + Int64(tok) * Int64(sf_row_bytes), sr
+                )
+                for wr in cutlass.range_constexpr(word_rounds):
+                    w_idx = Int32(wr * 32) + lane
+                    if w_idx < Int32(atoms):
+                        sf0[wr] = sentinel_ptx.ld_global_u32_no_allocate(
+                            sf_src + Int64(w_idx) * Int64(4)
+                        )
+                data_src = staging_peer_rank_ptr_mapper.map(
+                    data_base + Int64(tok) * Int64(data_row_bytes), sr
+                )
+                for vi in cutlass.range_constexpr(v8_iters):
+                    off = Int64(vi * 1024) + Int64(lane) * Int64(32)
+                    ld8 = sentinel_ptx.ld_global_v8_no_allocate(data_src + off)
+                    for w in cutlass.range_constexpr(8):
+                        buf0[vi * 8 + w] = ld8[w]
+                if cutlass.const_expr(has_tail_v4):
+                    off_t = Int64(v8_iters * 1024) + Int64(lane) * Int64(16)
+                    ld4 = sentinel_ptx.ld_global_v4_no_allocate(data_src + off_t)
+                    for w in cutlass.range_constexpr(4):
+                        buf0[v8_iters * 8 + w] = ld4[w]
+
+                # Overlap next chunk's claim + route resolution behind final row's load RTT.
+                if r0 == rows - Int32(1):
+                    if lane == Int32(0):
+                        claimed = Int32(
+                            cute.arch.atomic_add(
+                                work_counter, Int32(1), sem="relaxed", scope="gpu"
+                            )
+                        )
+                    next_chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
+                    if next_chunk < chunk_total:
+                        (
+                            next_expert,
+                            next_rows,
+                            next_sf_row,
+                            next_store_row_base,
+                            next_ready_slot,
+                            next_landing,
+                            cached_expert,
+                        ) = self._open_idle_chunk(
+                            device_workspace,
+                            chunk_dev,
+                            cbase_reg,
+                            ccnt_reg,
+                            expert_num_tokens,
+                            expert_token_base,
+                            expert_sf_base,
+                            route_table,
+                            cached_expert,
+                            cached_ranks,
+                            cached_words,
+                            local_rank,
+                            next_chunk,
+                            lane,
+                        )
+
+                self._store_idle_row(
+                    store_base,
+                    canonical_base,
+                    store_row_base + r0,
+                    sf_row + r0,
+                    lane,
+                    buf0,
+                    sf0,
+                )
+
+            sentinel_ptx.fence_proxy_async_global()
+            cute.arch.sync_warp()
+            if lane == Int32(0):
+                red_async_add_release_gpu_s32(ready_counts + ready_slot, rows)
+
+            chunk = next_chunk
+            expert = next_expert
+            rows = next_rows
+            sf_row = next_sf_row
+            store_row_base = next_store_row_base
+            ready_slot = next_ready_slot
+            lane_landing = next_landing
 
     @cute.jit
     def _issue_row_fetch(
