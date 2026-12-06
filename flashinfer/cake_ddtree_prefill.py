@@ -315,6 +315,8 @@ class DDTreePrefill:
             self.attn = BatchPrefillWithPagedKVCacheWrapper(workspace["attention_float"], kv_layout="HND",
                                                             backend="fa2")  # fmt: skip
         self.timer: Callable = _NoTimer()
+        # recorded after the last plan's host-to-device copy (_plan_attention)
+        self._planned: Optional[torch.cuda.Event] = None
 
     # ---- launches ----------------------------------------------------------
     def _gx1(self, layer: int, e: int, draft: bool = False):
@@ -467,6 +469,11 @@ class DDTreePrefill:
 
     def _plan_attention(self, P0: int, T: int) -> None:
         ws, cpu = self.ws, dict(dtype=_I32, device="cpu")
+        if self._planned is not None:
+            # A plan writes the wrapper's pinned host buffer and copies it to the
+            # device on the stream; the host runs a chunk ahead of the GPU, so the
+            # previous plan's copy must have run before this plan rewrites the buffer.
+            self._planned.synchronize()
         if self.attention_backend == "cudnn_ragged":
             ws["seq_lens"][0:1].fill_(P0 + T)
             ws["seq_lens"][1:2].fill_(T)
@@ -481,6 +488,8 @@ class DDTreePrefill:
                            torch.tensor([P0 + T], **cpu), num_qo_heads=HEADS, num_kv_heads=KV_HEADS,
                            head_dim_qk=HEAD_DIM, page_size=self.capacity, causal=True, pos_encoding_mode="NONE",
                            sm_scale=HEAD_DIM**-0.5, q_data_type=_F16, kv_data_type=_F16)  # fmt: skip
+        self._planned = torch.cuda.Event()
+        self._planned.record()
 
     def _chunk(self, ids, P0: int, T: int, P: int, tap_lo: int):
         b, ws, tm = self.base, self.ws, self.timer
