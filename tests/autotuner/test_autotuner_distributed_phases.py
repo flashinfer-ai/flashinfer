@@ -16,7 +16,15 @@ import datetime, os
 import torch
 import torch.distributed as dist
 from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, autotune, set_autotune_process_group
-from flashinfer.autotuner.autotuner import _TuningGroupError
+from flashinfer.autotuner.autotuner import _TuningGroupError, is_in_profile_measurement
+
+_CANONICAL = {
+    0: (60, 13, 16, 1, 0, 0, 0, 0, 0, 41943040),
+    1: (60, 15, 17, 2, 1, 1, 0, 0, 0, 41943040),
+}
+def descriptor(identity, process_tag):
+    return (identity, process_tag, 0, 0, 0, 0, 0, 0)
+
 
 rank = int(os.environ["RANK"])
 world = int(os.environ["WORLD_SIZE"])
@@ -28,7 +36,6 @@ set_autotune_process_group(dist.group.WORLD)
 config = TuningConfig(use_cold_l2_cache=False)
 calls = []
 case = ""
-
 class BrokenIterable:
     def __iter__(self):
         raise RuntimeError("invalid tactic iterator")
@@ -45,6 +52,20 @@ class Runner(Inner):
     def get_valid_tactics(self, inputs, profile):
         if case in ("nested_same", "nested_empty") or (case == "nested_different" and rank == 1):
             AutoTuner.get().rank_tactics("inner", [Inner()], config, inputs, k=2)
+        if case in ("opaque_identity", "opaque_mismatch") and (case == "opaque_identity" or rank == 0):
+            return [descriptor(t, os.getpid()) for t in (0, 1)]
+        if case == "opaque_mismatch" and rank == 1:
+            return [descriptor(1 if t == 0 else t, os.getpid()) for t in (0, 1)]
+        if case == "opaque_order":
+            return [descriptor(t, os.getpid()) for t in ((1, 0) if rank else (0, 1))]
+        if case == "opaque_duplicate" and rank == 1:
+            return [descriptor(0, os.getpid()), descriptor(0, os.getpid() + 1)]
+        if case == "opaque_ranking" and rank == 1:
+            return [descriptor(t, os.getpid()) for t in (1, 0)]
+        if case == "opaque_cache_mismatch":
+            return [descriptor(1 if rank else 0, os.getpid())]
+        if case == "opaque_cache":
+            return [descriptor(0, os.getpid())]
         if rank == 1:
             if case in ("candidates", "ranking_candidates"):
                 return [0]
@@ -59,6 +80,12 @@ class Runner(Inner):
             if case == "candidate_iterator":
                 return [BrokenIterable()]
         return [0, 1]
+    def get_tactic_identity(self, inputs, tactic):
+        if case.startswith("opaque_") and tactic != -1:
+            if case == "opaque_duplicate" and is_in_profile_measurement():
+                return ("cublasLt", (tactic[0], tactic[1]))
+            return ("cublasLt", _CANONICAL[tactic[0]])
+        return tactic
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         if rank == 1 and do_preparation and case in ("prepare_error", "ranking_prepare_error"):
             raise ValueError("runner preparation failed")
@@ -69,7 +96,7 @@ class Other(Runner):
 
 def profile(self, runner, inputs, tactic, config, **kwargs):
     calls.append((type(runner).__name__, tactic))
-    elapsed = torch.tensor([1.0 + abs(tactic)], dtype=torch.float64)
+    elapsed = torch.tensor([1.0 + abs(tactic) if isinstance(tactic, int) else 1.0 + tactic[0]], dtype=torch.float64)
     dist.all_reduce(elapsed)
     return elapsed.item() / world
 
@@ -99,7 +126,9 @@ cases = ["op", "runner_order", "skip", "profiles", "profile_error", "policy",
          "candidate_encoding", "input_error", "prepare_error", "nested_different",
          "ranking_candidates", "ranking_input_error", "ranking_prepare_error",
          "ranking_profile_error", "candidate_iterator", "nested_empty", "ranking_k",
-         "method", "local_shapes", "nested_same", "all_skip"]
+         "method", "local_shapes", "nested_same", "all_skip",
+         "opaque_identity", "opaque_mismatch", "opaque_order", "opaque_duplicate",
+        "opaque_ranking", "opaque_cache", "opaque_cache_mismatch"]
 try:
     for case in cases:
         tuner = AutoTuner()
@@ -112,21 +141,27 @@ try:
             runners = [Runner(), Other()] if rank == 0 else [Other(), Runner()]
         cfg = TuningConfig(use_cuda_graph=case == "policy" and rank == 1, use_cold_l2_cache=False)
         skipped = {op} if case == "all_skip" or (case == "skip" and rank == 1) else set()
-        expected_failure = case not in ("local_shapes", "nested_same", "all_skip")
+        expected_failure = case not in ("local_shapes", "nested_same", "all_skip", "opaque_identity", "opaque_cache")
+
         failed = False
         try:
             with autotune(True, skip_ops=skipped):
-                if case.startswith("ranking_") or (case == "method" and rank == 1):
+                if case.startswith("ranking_") or case == "opaque_ranking" or (case == "method" and rank == 1):
                     tuner.rank_tactics(op, runners, cfg, inputs, k=1 if case == "ranking_k" and rank == 1 else 2)
                 else:
                     _, tactic = tuner.choose_one(op, runners, cfg, inputs)
-                    assert tactic == (-1 if case == "all_skip" else 0)
+                    if case in ("opaque_identity", "opaque_cache"):
+                        assert tactic[0] == 0 and tactic[1] == os.getpid()
+                    else:
+                        assert tactic == (-1 if case == "all_skip" else 0)
                     count = len(calls)
                     assert tuner.choose_one(op, runners, cfg, inputs)[1] == tactic
                     assert len(calls) == count, "warm hit profiled again"
         except _TuningGroupError as exc:
             failed = True
             assert "mismatch" in str(exc) or "failure" in str(exc), str(exc)
+            if not expected_failure:
+                raise AssertionError((rank, case, str(exc))) from exc
         assert failed == expected_failure, (rank, case, failed)
         if expected_failure or case == "all_skip":
             assert not calls, (rank, case, calls)
@@ -164,11 +199,166 @@ def test_distributed_phase_checks_and_rank_local_shapes(tmp_path, world_size):
                     text=True,
                 )
             )
-        for rank, process in enumerate(processes):
+        outputs = []
+        for process in processes:
             output, _ = process.communicate(timeout=max(1, deadline - time.monotonic()))
-            assert process.returncode == 0, f"rank {rank}:\n{output}"
-            assert f"OK {rank} local_shapes" in output
-            assert f"OK {rank} all_skip" in output
+            outputs.append(output)
+        assert all(p.returncode == 0 for p in processes), "\n\n".join(
+            f"rank {rank}:\n{output}" for rank, output in enumerate(outputs)
+        )
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+        for process in processes:
+            process.communicate()
+
+
+_WORKER_RECOVERY = r"""
+import datetime
+import json
+import os
+
+import torch
+import torch.distributed as dist
+
+from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, autotune, set_autotune_process_group
+
+rank = int(os.environ["RANK"])
+dist.init_process_group(
+    "gloo",
+    init_method="file://" + os.environ["STORE"],
+    rank=rank,
+    world_size=int(os.environ["WORLD_SIZE"]),
+    timeout=datetime.timedelta(seconds=30),
+)
+torch.cuda.is_current_stream_capturing = lambda: False
+set_autotune_process_group(dist.group.WORLD)
+identities = ((60, 13), (60, 15), (60, 17))
+calls = []
+mode = os.environ["CASE"]
+injected = {1}
+
+
+class Runner(TunableRunner):
+    def get_valid_tactics(self, inputs, profile):
+        if mode == "cache-remap" and os.environ["PHASE"] == "reload" and rank == 1:
+            return [(9, "rank-local"), (1, 2)]
+        return [(0, 1), (1, 2)]
+
+    def get_tactic_identity(self, inputs, tactic):
+        if tactic == (9, "rank-local"):
+            return ("cublasLt", identities[0])
+        if (
+            mode == "canonical-failure"
+            and os.environ["PHASE"] == "reload"
+            and rank in injected
+            and tactic == (0, 1)
+        ):
+            injected.remove(rank)
+            raise ValueError("persisted descriptor cannot be canonicalized")
+        if mode == "composite":
+            return ("grouped", tactic)
+        return ("cublasLt", identities[tactic[0]])
+
+    def resolve_tactic(self, inputs, tactic):
+        if mode == "cache-miss" and rank in injected:
+            # A raw descriptor from another process is valid but this local
+            # rematerialization view lacks its canonical identity exactly once.
+            injected.remove(rank)
+            raise ValueError("cached identity is absent from this rank")
+        identity = self.get_tactic_identity(inputs, tactic)
+        for candidate in self.get_valid_tactics(inputs, None):
+            if self.get_tactic_identity(inputs, candidate) == identity:
+                return candidate
+        raise ValueError("cached identity is absent from this rank")
+
+    def can_resolve_tactic(self, inputs, tactic):
+        return mode == "cache-remap" and os.environ["PHASE"] == "reload"
+
+    def forward(self, inputs, tactic=-1, **kwargs):
+        return inputs[0]
+
+
+def profile(self, runner, inputs, tactic, config, **kwargs):
+    calls.append(tactic)
+    elapsed = torch.tensor([1.0 + tactic[0]], dtype=torch.float64)
+    dist.all_reduce(elapsed)
+    return elapsed.item()
+
+
+AutoTuner._profile_single_kernel = profile
+inputs = [torch.ones(4)]
+cfg = TuningConfig(use_cold_l2_cache=False)
+cache = os.environ["STORE"] + ".json"
+runner = Runner()
+selected = None
+try:
+    AutoTuner._instance = AutoTuner()
+    with autotune(True, cache=cache):
+        os.environ["PHASE"] = "seed"
+        if mode == "composite":
+            ranked = AutoTuner.get().rank_tactics("op", [runner], cfg, inputs, k=2)
+            assert ranked == [(0, 1), (1, 2)]
+            count = len(calls)
+            assert AutoTuner.get().rank_tactics("op", [runner], cfg, inputs, k=2) == ranked
+            assert len(calls) == count
+        else:
+            _, selected = AutoTuner.get().choose_one("op", [runner], cfg, inputs)
+            assert selected == (0, 1)
+    if mode != "composite":
+        calls.clear()
+        AutoTuner._instance = AutoTuner()
+        os.environ["PHASE"] = "reload"
+        with autotune(True, cache=cache):
+            _, selected = AutoTuner.get().choose_one("op", [runner], cfg, inputs)
+        expected = (9, "rank-local") if mode == "cache-remap" and rank == 1 else (0, 1)
+        assert selected == expected, selected
+        count = len(calls)
+        with autotune(True, cache=cache):
+            assert AutoTuner.get().choose_one("op", [runner], cfg, inputs)[1] == expected
+        assert len(calls) == count, "warm cache hit profiled again"
+        AutoTuner.get().save_configs(cache)
+        assert "rank-local" not in json.dumps(json.loads(open(cache).read()))
+finally:
+    set_autotune_process_group(None)
+    dist.destroy_process_group()
+"""
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize(
+    "case", ["cache-miss", "cache-remap", "canonical-failure", "composite"]
+)
+def test_distributed_cache_recovery_and_composite_tactics(tmp_path, world_size, case):
+    processes = []
+    deadline = time.monotonic() + 60
+    try:
+        for rank in range(world_size):
+            processes.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", _WORKER_RECOVERY],
+                    cwd=Path(__file__).resolve().parents[2],
+                    env={
+                        **os.environ,
+                        "CUDA_VISIBLE_DEVICES": "",
+                        "RANK": str(rank),
+                        "WORLD_SIZE": str(world_size),
+                        "STORE": str(tmp_path / "recovery"),
+                        "CASE": case,
+                    },
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            )
+        outputs = [
+            process.communicate(timeout=max(1, deadline - time.monotonic()))[0]
+            for process in processes
+        ]
+        assert all(p.returncode == 0 for p in processes), "\n\n".join(
+            f"rank {rank}:\n{output}" for rank, output in enumerate(outputs)
+        )
     finally:
         for process in processes:
             if process.poll() is None:

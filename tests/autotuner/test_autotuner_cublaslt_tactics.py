@@ -11,6 +11,7 @@ The serialization tests run on CPU; the rest need a GPU.
 """
 
 import json
+import os
 import warnings
 from collections import Counter
 
@@ -403,6 +404,44 @@ def _runner_and_inputs(backend, m):
     return problem, runner, inputs
 
 
+def test_fp8_algorithm_identity_buffer_is_validated():
+    _skip_unless_backend("cublas")
+    _, _, inputs = _runner_and_inputs("cublas", 16)
+    a, b, scale_a, scale_b, out, workspace = inputs
+    module = get_gemm_module()
+    descriptors = torch.empty(100 * 64, dtype=torch.uint8)
+    identities_with_guard = torch.full((1001,), 0x1234, dtype=torch.int64)
+
+    with pytest.raises(RuntimeError, match="identity_buffer must hold"):
+        module.bmm_fp8_get_algos(
+            a,
+            b,
+            out,
+            scale_a,
+            scale_b,
+            workspace,
+            descriptors,
+            identities_with_guard[:-2],
+            16,
+            None,
+        )
+    assert identities_with_guard[-2:].tolist() == [0x1234, 0x1234]
+
+    with pytest.raises(RuntimeError):
+        module.bmm_fp8_get_algos(
+            a,
+            b,
+            out,
+            scale_a,
+            scale_b,
+            workspace,
+            descriptors.to(torch.int8),
+            torch.empty(1000, dtype=torch.int64),
+            16,
+            None,
+        )
+
+
 @pytest.mark.parametrize("backend", ["cublas", "cublaslt"])
 def test_invalid_descriptor_runs_heuristic_default(
     backend, descriptor_runs, monkeypatch
@@ -490,3 +529,46 @@ def test_tuned_descriptor_persists(backend, tmp_path, tuner, descriptor_runs):
         problem()
     problem.check()
     assert descriptor_runs == [(1, winner)]
+
+
+def test_fp8_same_identity_different_descriptor_bytes(tuner):
+    _skip_unless_backend("cublas")
+    problem, runner, inputs = _runner_and_inputs("cublas", 16)
+    tactics, identities = runner._get_algos_and_identities(inputs)
+    assert len(identities) == len(set(identities.values()))
+    for tactic, identity in identities.items():
+        opaque = (*tactic[:4], tactic[4] ^ (os.getpid() & 0xFFFF), *tactic[5:])
+        if opaque != tactic and opaque not in identities:
+            assert runner.get_tactic_identity(inputs, opaque) == ("cublasLt", identity)
+
+
+def test_fp8_tuned_descriptor_changed_input_graph(tuner, monkeypatch):
+    _skip_unless_backend("cublas")
+    problem, runner, inputs = _runner_and_inputs("cublas", 16)
+    tactic = runner._get_algos(inputs)[0]
+    used = []
+    original = gemm_base._check_cublaslt_descriptor_ran
+
+    def record(used_descriptor, selected):
+        used.append(used_descriptor)
+        original(used_descriptor, selected)
+
+    monkeypatch.setattr(gemm_base, "_check_cublaslt_descriptor_ran", record)
+    runner.forward(inputs, tactic=tactic)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.forward(inputs, tactic=tactic)
+    for seed in (1, 2):
+        changed = _Problem("cublas", 16, seed=seed)
+        problem.a.copy_(changed.a)
+        problem.b.copy_(changed.b)
+        problem.reference = changed.reference
+        problem.out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        problem.check()
+    assert used == [
+        1,
+        1,
+    ]  # Warmup and capture; graph replay does not call the host hook.

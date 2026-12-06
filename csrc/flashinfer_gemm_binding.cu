@@ -21,7 +21,11 @@ void bmm_fp8(TensorView A, TensorView B, TensorView D, TensorView A_scale, Tenso
 
 int64_t bmm_fp8_get_algos(TensorView A, TensorView B, TensorView D, TensorView A_scale,
                           TensorView B_scale, TensorView workspace_buffer, TensorView algo_buffer,
-                          int64_t algo_m, ffi::Optional<TensorView> bias);
+                          TensorView identity_buffer, int64_t algo_m,
+                          ffi::Optional<TensorView> bias);
+
+int64_t bmm_fp8_get_algo_identity(TensorView algo_buffer, TensorView identity_buffer,
+                                  int64_t workspace_size_in_bytes);
 
 int64_t bmm_fp8_run_with_descriptor(TensorView A, TensorView B, TensorView D, TensorView A_scale,
                                     TensorView B_scale, TensorView workspace_buffer,
@@ -35,4 +39,5 @@ void CutlassSegmentGEMM(TensorView workspace_buffer, TensorView all_problems, Te
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(cutlass_segment_gemm, CutlassSegmentGEMM);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8, bmm_fp8);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8_get_algos, bmm_fp8_get_algos);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8_get_algo_identity, bmm_fp8_get_algo_identity);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8_run_with_descriptor, bmm_fp8_run_with_descriptor);
