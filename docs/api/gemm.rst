@@ -30,6 +30,7 @@ FP4 GEMM
 .. autosummary::
     :toctree: ../generated
 
+    mm_fp4_gelu_quantize
     mm_fp4
 
 SVDQuant NVFP4 GEMM (SM100)

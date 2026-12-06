@@ -546,6 +546,86 @@ mm_fp4_trace = TraceTemplate(
 )
 
 
+def _mm_fp4_gelu_quantize_init(
+    *,
+    M: int,
+    N: int = 4352,
+    K_packed: int = 576,
+    M_padded: int = 0,  # derived
+    device: str = "cuda",
+    seed: int = 0,
+):
+    del M_padded
+    gen = torch.Generator(device=device).manual_seed(seed)
+    k_blocks = K_packed // 8
+    return {
+        "a": torch.randint(
+            256, (M, K_packed), dtype=torch.uint8, device=device, generator=gen
+        ),
+        "b": torch.randint(
+            256, (N, K_packed), dtype=torch.uint8, device=device, generator=gen
+        ).T,
+        "a_descale": torch.full(
+            ((M + 127) // 128 * 128, k_blocks), 0x38, dtype=torch.uint8, device=device
+        ),
+        "b_descale": torch.full(
+            ((N + 127) // 128 * 128, k_blocks), 0x38, dtype=torch.uint8, device=device
+        ).T,
+        "alpha": torch.full((1,), 0.001, dtype=torch.float32, device=device),
+        "bias": torch.randn(N, dtype=torch.bfloat16, device=device, generator=gen),
+        "output_global_scale": torch.full(
+            (1,), 256.0, dtype=torch.float32, device=device
+        ),
+    }
+
+
+cast(Any, _mm_fp4_gelu_quantize_init)._trace_init_const_axes = ("N", "K_packed")
+
+
+mm_fp4_gelu_quantize_trace = TraceTemplate(
+    op_type="gemm_fp4",
+    name_prefix="mm_fp4_gelu_quantize",
+    description="Dense NVFP4 GEMM with bias and tanh-GELU, emitting NVFP4 on SM12x.",
+    axes={
+        "M": Var(),
+        "N": Const(),
+        "K_packed": Const(abbrev="kp"),
+        "N_packed": Const(abbrev="", extract=lambda kw: int(kw["b"].shape[1]) // 2),
+        "M_padded": Var(),
+        "N_padded": Const(abbrev=""),
+        "K_blocks": Const(abbrev=""),
+        "N_blocks": Const(abbrev="", extract=lambda kw: int(kw["b"].shape[1]) // 16),
+        "one": Const(abbrev="", value=1),
+    },
+    inputs={
+        "a": Tensor(["M", "K_packed"], description="Row-major packed E2M1."),
+        "b": Tensor(["K_packed", "N"], description="Column-major packed E2M1."),
+        "a_descale": Tensor(
+            ["M_padded", "K_blocks"], description="128x4 swizzled E4M3."
+        ),
+        "b_descale": Tensor(
+            ["K_blocks", "N_padded"], description="Transposed 128x4 swizzled E4M3."
+        ),
+        "alpha": Tensor(["one"], dtype="float32"),
+        "bias": Tensor(["N"], dtype="bfloat16"),
+        "output_global_scale": Tensor(["one"], dtype="float32"),
+    },
+    outputs={
+        "quantized": Tensor(["M", "N_packed"], dtype="uint8"),
+        "scales": Tensor(
+            ["M_padded", "N_blocks"], dtype="uint8", description="128x4 swizzled E4M3."
+        ),
+    },
+    constraints=[
+        "M_padded == ((M + 127) // 128) * 128",
+        "N_padded == ((N + 127) // 128) * 128",
+        "K_blocks == K_packed // 8",
+    ],
+    tags=["status:verified", "quantization:nvfp4", "fused"],
+    init=_mm_fp4_gelu_quantize_init,
+)
+
+
 # ── BF16 x FP4 GEMM (mm_bf16_fp4, weight-only) ──────────────────────────────
 #
 # ``mm_bf16_fp4`` consumes *prepared* weights whose layout is

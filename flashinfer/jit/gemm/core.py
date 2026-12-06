@@ -256,6 +256,17 @@ def gen_gemm_sm103_module_cutlass_fp4() -> JitSpec:
     )
 
 
+def gen_fp4_gemm_gelu_quantize_sm120_module() -> JitSpec:
+    return gen_jit_spec(
+        "fp4_gemm_gelu_quantize_sm120",
+        [jit_env.FLASHINFER_CSRC_DIR / "fp4_gemm_gelu_quantize_sm120.cu"],
+        extra_cuda_cflags=current_compilation_context.get_nvcc_flags_list(
+            supported_major_versions=[12]
+        )
+        + ["-DENABLE_BF16", "-DENABLE_FP4"],
+    )
+
+
 def gen_gemm_sm120_module_cutlass_fp4() -> JitSpec:
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / "gen_gemm_sm120_cutlass_fp4"
     os.makedirs(gen_directory, exist_ok=True)
