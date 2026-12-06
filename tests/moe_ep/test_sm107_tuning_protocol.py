@@ -16,11 +16,56 @@ from flashinfer.moe_ep.core.tuning import KNOB_CACHE_VERSION
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
     autotune as native,
     block_scaled,
+    correctness,
     knob_cache,
     tuning_protocol,
 )
 from tests.moe_ep.test_sm107_block_scaled_config import _BACKENDS
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_state import AutoTuningState
+
+
+def test_reference_rows_under_bfloat16_default(monkeypatch):
+    rows = 1536
+    linspace = torch.linspace
+
+    def cpu_linspace(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return linspace(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "linspace", cpu_linspace)
+    monkeypatch.setattr(
+        correctness,
+        "compute_megamoe_reference_sm107_block_scaled",
+        lambda x, *args, **kwargs: x.float(),
+    )
+    config = block_scaled.Sm107BlockScaledMoeConfig(
+        num_total_experts=4,
+        max_tokens_per_rank=rows,
+        num_topk=2,
+        hidden=128,
+        intermediate=64,
+        rank=0,
+        world_size=1,
+    )
+    workspace = SimpleNamespace(
+        config=config,
+        x=torch.ones((rows, 128), dtype=torch.uint8),
+        x_sf=torch.ones((rows, 4), dtype=torch.uint8),
+        topk_idx=torch.zeros((rows, 2), dtype=torch.int32),
+        topk_weights=torch.ones((rows, 2), dtype=torch.float32),
+    )
+    weights = (torch.empty((1, 1, 1)), torch.empty((1, 1, 1)))
+    reference = linspace(0, rows - 1, 64, dtype=torch.float32).long()
+    original = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        indices, expected = correctness.sampled_reference(
+            workspace, weights, weights, rows
+        )
+    finally:
+        torch.set_default_dtype(original)
+    torch.testing.assert_close(indices, reference)
+    torch.testing.assert_close(expected, workspace.x[reference].bfloat16())
 
 
 def _stage_for_auto(workspace, num_tokens=4):
