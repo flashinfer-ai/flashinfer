@@ -35,22 +35,32 @@ struct Params {
   float sm_scale;
 };
 
+enum class ScaleMode { Ue8m0G32, Pow2Fp32G128 };
+
 struct PagedParams : Params {
   bf16* bf16_output;
   size_t lse_stride;
   float lse_scale;
   size_t page_stride, extra_page_stride;
+  size_t page_gap = 0;
+  size_t indices_stride = 0, extra_indices_stride = 0;
   int page_size, extra_page_size;
   flashinfer::uint_fastdiv page_div, extra_page_div;
 };
 
 // Footer pages store all payload rows followed by all 16-byte scale rows.
-// Inline rows keep their original flat addressing specialization.
-template <bool Inline, bool Scale>
+// Inline rows keep their original flat addressing specialization, with an
+// optional page-gap adjustment for non-contiguous paged inline caches (V32).
+template <bool Inline, bool Scale, bool AllowPageGap = false>
 __device__ __forceinline__ const uint8_t* cache_row(const PagedParams& p, bool extra, int id) {
   const uint8_t* cache = extra ? p.extra_kv : p.kv;
   if constexpr (Inline) {
-    return cache + size_t(max(id, 0)) * (extra ? p.extra_stride : p.kv_stride) + (Scale ? 512 : 0);
+    uint32_t idx = uint32_t(max(id, 0));
+    size_t offset = size_t(idx) * (extra ? p.extra_stride : p.kv_stride);
+    if constexpr (AllowPageGap) {
+      if (!extra && p.page_gap != 0) offset += size_t(idx / p.page_div) * p.page_gap;
+    }
+    return cache + offset + (Scale ? 512 : 0);
   } else {
     uint32_t page, row;
     (extra ? p.extra_page_div : p.page_div).divmod(uint32_t(max(id, 0)), page, row);

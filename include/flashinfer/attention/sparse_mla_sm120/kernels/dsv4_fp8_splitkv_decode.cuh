@@ -5,29 +5,49 @@
 #include <cute/atom/copy_traits_sm75.hpp>
 #include <cute/atom/mma_traits_sm120.hpp>
 #include <cutlass/pipeline/sm90_pipeline.hpp>
+#include <flashinfer/attention/sparse_mla_sm120/arch/mma_sm120.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/common/zero_row.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/common.cuh>
+#include <flashinfer/attention/sparse_mla_sm120/model/scale_convert.cuh>
 namespace flashinfer::sparse_mla_sm120::dsv4_fp8_splitkv_decode {
 using namespace cute_prefill;
 struct Params : PagedParams {
   bf16* partial;
   float* partial_lse;
   int splits, partial_heads, partial_stride, chunks_per_block;
-  size_t indices_stride, extra_indices_stride;
 };
 using GatherPipeline = cutlass::PipelineTransactionAsync<2>;
 template <int HeadGroups>
 inline constexpr int Candidates = HeadGroups == 2 ? 64 : 32;
-template <int HeadGroups>
+template <int HeadGroups, bool HasRope = false>
 struct alignas(128) Shared {
   static constexpr int Tile = Candidates<HeadGroups>;
+  static constexpr int KvRowBytes = HasRope ? 656 : 528;
+  static constexpr int QRows = HasRope ? 8 : 16;
   GatherPipeline::SharedStorage pipeline;
-  alignas(128) uint8_t kv[2][Tile * 528];
-  alignas(128) E4 q[HeadGroups][16 * 512];
-  uint8_t qs[HeadGroups][16 * 16];
+  alignas(128) uint8_t kv[2][Tile * KvRowBytes];
+  alignas(128) E4 q[HeadGroups][QRows * 512];
+  uint8_t qs[HeadGroups][QRows * 16];
   float scores[HeadGroups][8 * Tile];
   int ids[2][Tile];
 };
+
+template <int HeadGroups>
+struct alignas(128) Shared<HeadGroups, true> {
+  static constexpr int Tile = Candidates<HeadGroups>;
+  static constexpr int KvRowBytes = 656;
+  static constexpr int QRows = 8;
+  GatherPipeline::SharedStorage pipeline;
+  alignas(128) uint8_t kv[2][Tile * KvRowBytes];
+  alignas(128) E4 q[HeadGroups][QRows * 512];
+  alignas(128) bf16 q_rope[HeadGroups][8 * 64];
+  uint8_t qs[HeadGroups][QRows * 16];
+  float scores[HeadGroups][8 * Tile];
+  int ids[2][Tile];
+};
+static_assert(sizeof(Shared<2, false>) == 89216);
+static_assert(sizeof(Shared<2, true>) <= 100352);
+static_assert(sizeof(Shared<1, true>) <= 50176);
 template <bool Mega, int FixedSplits = 0>
 __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, int d, int lane) {
   const int splits = FixedSplits ? FixedSplits : p.splits;
@@ -42,15 +62,17 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
   // merge.
   float sink = p.sink ? p.sink[h] * LOG2E : -INFINITY;
   float split_lse = lane < splits ? __ldcg(stats + lane) : -INFINITY;
-  float peak = fmaxf(sink, split_lse);
-  // Caller-managed schedules can contain more splits than a warp.
-  for (int z = lane + 32; z < splits; z += 32) peak = fmaxf(peak, __ldcg(stats + z));
+  float split_lse2 = (lane + 32) < splits ? __ldcg(stats + lane + 32) : -INFINITY;
+  float peak = fmaxf(sink, fmaxf(split_lse, split_lse2));
+  // Caller-managed schedules can contain more than 64 splits.
+  for (int z = lane + 64; z < splits; z += 32) peak = fmaxf(peak, __ldcg(stats + z));
 #pragma unroll
   for (int delta = 16; delta > 0; delta /= 2)
     peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, delta));
   float weight = isfinite(split_lse) ? exp2f(split_lse - peak) : 0.f;
-  float total = weight;
-  for (int z = lane + 32; z < splits; z += 32) {
+  float weight2 = isfinite(split_lse2) ? exp2f(split_lse2 - peak) : 0.f;
+  float total = weight + weight2;
+  for (int z = lane + 64; z < splits; z += 32) {
     float lse = __ldcg(stats + z);
     total += isfinite(lse) ? exp2f(lse - peak) : 0.f;
   }
@@ -58,13 +80,14 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
   for (int delta = 16; delta > 0; delta /= 2) total += __shfl_xor_sync(0xffffffff, total, delta);
   if (isfinite(sink)) total += exp2f(sink - peak);
   float acc[8] = {};
+  const bf16* partial_base =
+      p.partial + (size_t(token) * p.partial_heads + h) * p.partial_stride * 512 + d;
   if constexpr (FixedSplits == 8) {
     // Issue all split loads before consuming them to expose memory parallelism.
     uint4 loaded[8];
 #pragma unroll
     for (int z = 0; z < splits; ++z)
-      loaded[z] = __ldcg(reinterpret_cast<const uint4*>(
-          p.partial + ((size_t(token) * p.partial_heads + h) * p.partial_stride + z) * 512 + d));
+      loaded[z] = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
 #pragma unroll
     for (int z = 0; z < splits; ++z) {
       float w = __shfl_sync(0xffffffff, weight, z);
@@ -73,17 +96,29 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
       for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
     }
   } else {
+    auto get_weight = [&](int z) -> float {
+      if (z < 32) return __shfl_sync(0xffffffff, weight, z);
+      if (z < 64) return __shfl_sync(0xffffffff, weight2, z - 32);
+      float lse = __ldcg(stats + z);
+      return isfinite(lse) ? exp2f(lse - peak) : 0.f;
+    };
+    int z = 0;
+    for (; z + 4 <= splits; z += 4) {
+      uint4 loaded[4];
 #pragma unroll
-    for (int z = 0; z < splits; ++z) {
-      float w;
-      if (splits <= 32) {
-        w = __shfl_sync(0xffffffff, weight, z);
-      } else {
-        float lse = __ldcg(stats + z);
-        w = isfinite(lse) ? exp2f(lse - peak) : 0.f;
+      for (int k = 0; k < 4; ++k)
+        loaded[k] = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z + k) * 512));
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float w = get_weight(z + k);
+        auto* v = reinterpret_cast<const bf16*>(&loaded[k]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
       }
-      uint4 bits = __ldcg(reinterpret_cast<const uint4*>(
-          p.partial + ((size_t(token) * p.partial_heads + h) * p.partial_stride + z) * 512 + d));
+    }
+    for (; z < splits; ++z) {
+      float w = get_weight(z);
+      uint4 bits = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
       auto* v = reinterpret_cast<const bf16*>(&bits);
 #pragma unroll
       for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
@@ -130,28 +165,44 @@ __global__ void merge(Params p) {
 // The caller-managed adapter preserves its original scratch strides and KV
 // chunk boundaries through partial_heads/partial_stride/chunks_per_block.
 template <int HeadGroups, bool Mega = true, int FixedSplits = 0, bool Inline = true,
-          bool PartialOnly = false>
+          bool PartialOnly = false, bool HasRope = false, ScaleMode Mode = ScaleMode::Ue8m0G32>
 __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p) {
   constexpr int WarpsPerGroup = 4;
   static_assert(HeadGroups >= 1 && HeadGroups <= 2);
   static_assert(FixedSplits == 0 || FixedSplits == 8);
   constexpr int Tile = Candidates<HeadGroups>;
+  constexpr int KvRowBytes = Shared<HeadGroups, HasRope>::KvRowBytes;
+  constexpr int QDim = HasRope ? 576 : 512;
+  static_assert(KvRowBytes <= SPARSE_MLA_ZERO_ROW_BYTES);
   const int splits = FixedSplits ? FixedSplits : p.splits;
   extern __shared__ __align__(128) unsigned char raw[];
-  auto& sm = *reinterpret_cast<Shared<HeadGroups>*>(raw);
+  auto& sm = *reinterpret_cast<Shared<HeadGroups, HasRope>*>(raw);
   int lane = threadIdx.x % 32, physical_warp = int(threadIdx.x) / 32 - 1;
   int warp = physical_warp < 0 ? -1 : physical_warp / WarpsPerGroup;
   int worker = physical_warp < 0 ? 0 : physical_warp % WarpsPerGroup;
   int token = blockIdx.x, h0 = blockIdx.y * (HeadGroups * 8) + warp * 8;
   int own_head = lane / 4;
   using Pipeline = GatherPipeline;
-  using KVLayout = Layout<Shape<Int<Tile>, _512>, Stride<Int<528>, _1>>;
-  using VTLayout = Layout<Shape<_512, Int<Tile>>, Stride<_1, Int<528>>>;
-  auto scale_factor = [&](int slot, int group, int n) {
-    return sm.kv[slot][n * 528 + 512 + group];
+  using KVLayout = Layout<Shape<Int<Tile>, _512>, Stride<Int<KvRowBytes>, _1>>;
+  using VTLayout = Layout<Shape<_512, Int<Tile>>, Stride<_1, Int<KvRowBytes>>>;
+  auto scale_factor_ue8 = [&](int slot, int group, int n) -> uint8_t {
+    if constexpr (Mode == ScaleMode::Pow2Fp32G128) {
+      float sf =
+          *reinterpret_cast<const float*>(sm.kv[slot] + n * KvRowBytes + 512 + (group / 4) * 4);
+      return fp32_exponent_byte(sf);
+    } else {
+      return sm.kv[slot][n * KvRowBytes + 512 + group];
+    }
+  };
+  auto scale_factor_fp32 = [&](int slot, int group, int n) -> float {
+    if constexpr (Mode == ScaleMode::Pow2Fp32G128) {
+      return *reinterpret_cast<const float*>(sm.kv[slot] + n * KvRowBytes + 512 + (group / 4) * 4);
+    } else {
+      return ue8(sm.kv[slot][n * KvRowBytes + 512 + group]);
+    }
   };
   typename Pipeline::Params pp;
-  pp.transaction_bytes = Tile * 528;
+  pp.transaction_bytes = Tile * KvRowBytes;
   pp.producer_arv_count = 32;
   pp.consumer_arv_count = HeadGroups * WarpsPerGroup * 32;
   pp.dst_blockid = cute::block_rank_in_cluster();
@@ -191,13 +242,13 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
         int id = sm.ids[slot][n];
         auto* barrier = pipeline.producer_get_barrier(write_state);
         const uint8_t* data =
-            id >= 0 ? cache_row<Inline, false>(p, extra, id) : sparse_mla_zero_row;
+            id >= 0 ? cache_row<Inline, false, HasRope>(p, extra, id) : sparse_mla_zero_row;
         if constexpr (Inline) {
-          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 528);
+          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * KvRowBytes, KvRowBytes);
         } else {
           const uint8_t* sf = id >= 0 ? cache_row<Inline, true>(p, extra, id) : sparse_mla_zero_row;
-          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 512);
-          SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 528 + 512, 16);
+          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * KvRowBytes, 512);
+          SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * KvRowBytes + 512, 16);
         }
       }
       pipeline.producer_commit(write_state);
@@ -217,9 +268,18 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
   using ScaledOp = SM120::BLOCKSCALED::SM120_16x8x32_TN_VS<E4, E4, float, float_ue8m0_t, 32>;
   MMA_Atom<ScaledOp> scaled_mma;
   auto thr_mma = mma.get_slice(lane);
-  auto sQ =
-      make_tensor(make_smem_ptr(sm.q[warp]),
-                  composition(Swizzle<3, 4, 5>{}, Layout<Shape<_16, _512>, Stride<_512, _1>>{}));
+  auto sQ = [&]() {
+    if constexpr (HasRope) {
+      return make_tensor(
+          make_smem_ptr(sm.q[warp]),
+          composition(Swizzle<3, 4, 5>{},
+                      Layout<Shape<Shape<_8, _2>, _512>, Stride<Stride<_512, _0>, _1>>{}));
+    } else {
+      return make_tensor(
+          make_smem_ptr(sm.q[warp]),
+          composition(Swizzle<3, 4, 5>{}, Layout<Shape<_16, _512>, Stride<_512, _1>>{}));
+    }
+  }();
   auto cP = make_identity_tensor(Shape<_8, Int<Tile>>{});  // (head, candidate)
   auto tPcP = thr_mma.partition_B(cP);
   auto cO = make_identity_tensor(Shape<Int<512 / WarpsPerGroup>, _8>{});  // (feature, head)
@@ -236,7 +296,7 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
       const int d0 = group * 32 + (lane % 4) * 8;
       const auto qbits = h0 + own_head < p.heads
                              ? *reinterpret_cast<const uint4*>(
-                                   p.q + (size_t(token) * p.heads + h0 + own_head) * 512 + d0)
+                                   p.q + (size_t(token) * p.heads + h0 + own_head) * QDim + d0)
                              : uint4{};
       auto qvals = make_tensor(make_rmem_ptr(reinterpret_cast<const bf16*>(&qbits)), Layout<_8>{});
 #pragma unroll
@@ -259,9 +319,20 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
       *reinterpret_cast<uint2*>(&sQ(own_head, group * 32 + (lane % 4) * 8)) = packed;
     }
 
-    for (int vec = lane; vec < 8 * 32; vec += 32)
-      *reinterpret_cast<uint4*>(&sQ(8 + vec / 32, (vec % 32) * 16)) = uint4{};
-    if (lane < 8) *reinterpret_cast<uint4*>(sm.qs[warp] + (8 + lane) * 16) = uint4{};
+    if constexpr (HasRope) {
+      for (int vec = lane; vec < 8 * 8; vec += 32) {
+        int h = vec / 8, d = (vec % 8) * 8;
+        uint4 rbits = (h0 + h < p.heads)
+                          ? *reinterpret_cast<const uint4*>(
+                                p.q + (size_t(token) * p.heads + h0 + h) * QDim + 512 + d)
+                          : uint4{};
+        *reinterpret_cast<uint4*>(sm.q_rope[warp] + h * 64 + d) = rbits;
+      }
+    } else {
+      for (int vec = lane; vec < 8 * 32; vec += 32)
+        *reinterpret_cast<uint4*>(&sQ(8 + vec / 32, (vec % 32) * 16)) = uint4{};
+      if (lane < 8) *reinterpret_cast<uint4*>(sm.qs[warp] + (8 + lane) * 16) = uint4{};
+    }
 
     __syncwarp();
   }
@@ -295,13 +366,37 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
       copy(ck, tk.partition_S(sK), rkcv);
       auto sfA = make_tensor<uint8_t>(Layout<_32, _0>{});
       auto sfB = make_tensor<uint8_t>(Layout<_32, _0>{});
-      sfA(0) = sm.qs[warp][(lane / 4 + (lane % 2) * 8) * 16 + group];
+      sfA(0) = sm.qs[warp][(lane / 4 + (HasRope ? 0 : (lane % 2) * 8)) * 16 + group];
 #pragma unroll
       for (int n = 0; n < Tile / 32; ++n) {
-        sfB(0) = scale_factor(slot, group, worker * (Tile / 4) + n * 8 + lane / 4);
+        sfB(0) = scale_factor_ue8(slot, group, worker * (Tile / 4) + n * 8 + lane / 4);
         auto score = rScore(_, 0, n);
         scaled_mma.call(score, make_zip_tensor(rQ(_, 0, 0), sfA), make_zip_tensor(rK(_, n, 0), sfB),
                         score);
+      }
+    }
+    if constexpr (HasRope) {
+      const int gid = lane >> 2;
+      const int tid = lane & 3;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const bf16* qr = sm.q_rope[warp] + gid * 64 + ks * 16;
+        uint32_t a0 = *reinterpret_cast<const uint32_t*>(qr + tid * 2);
+        uint32_t a2 = *reinterpret_cast<const uint32_t*>(qr + 8 + tid * 2);
+#pragma unroll
+        for (int n = 0; n < Tile / 32; ++n) {
+          int cand = worker * (Tile / 4) + n * 8 + gid;
+          const bf16* kr =
+              reinterpret_cast<const bf16*>(sm.kv[slot] + cand * KvRowBytes + 528) + ks * 16;
+          uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr + tid * 2);
+          uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr + 8 + tid * 2);
+          MmaBf16Result r = mma_bf16_m16n8k16(a0, a0, a2, a2, b0, b1, rScore(0, 0, n),
+                                              rScore(1, 0, n), rScore(2, 0, n), rScore(3, 0, n));
+          rScore(0, 0, n) = r.d0;
+          rScore(1, 0, n) = r.d1;
+          rScore(2, 0, n) = r.d2;
+          rScore(3, 0, n) = r.d3;
+        }
       }
     }
 #pragma unroll
@@ -343,25 +438,52 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
         for (int v = 0; v < 4; ++v) rO(v, m, 0) *= v % 2 ? a1 : a0;
     }
     // Phase 5: PV. Fold per-candidate V scales into P before FP8 MMA.
+    // For 128-wide V scales (Pow2Fp32G128), all 4 local_groups owned by this
+    // worker share one V scale, so P is scaled and quantized once per worker.
     auto sVT = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.kv[slot])), VTLayout{});
-#pragma unroll
-    for (int local_group = 0; local_group < 16 / WarpsPerGroup; ++local_group) {
-      int group = worker * (16 / WarpsPerGroup) + local_group;
+    auto rP8_shared = make_tensor<E4>(shape(rP));
+    float s0_shared = 0.f, s1_shared = 0.f;
+    if constexpr (Mode == ScaleMode::Pow2Fp32G128) {
+      int group0 = worker * (16 / WarpsPerGroup);
       auto rScaled = make_tensor_like(rP);
       float amax = 1.e-10f;
 #pragma unroll
       for (int i = 0; i < size(rP); ++i) {
         int n = get<1>(tPcP(i));
-        rScaled(i) = rP(i) * ue8(scale_factor(slot, group, n));
+        rScaled(i) = rP(i) * scale_factor_fp32(slot, group0, n);
         amax = fmaxf(amax, fabsf(rScaled(i)));
       }
       float ps = row_max4(amax) / 448.f;
-      auto rP8 = make_tensor<E4>(shape(rP));
-      auto packed = recast<uint32_t>(rP8);
+      auto packed = recast<uint32_t>(rP8_shared);
 #pragma unroll
       for (int i = 0; i < size(packed); ++i)
         packed(i) = cvt_e4m3x4(rScaled(i * 4) / ps, rScaled(i * 4 + 1) / ps,
                                rScaled(i * 4 + 2) / ps, rScaled(i * 4 + 3) / ps);
+      s0_shared = __shfl_sync(0xffffffff, ps, (lane % 4) * 8);
+      s1_shared = __shfl_sync(0xffffffff, ps, (lane % 4) * 8 + 4);
+    }
+#pragma unroll
+    for (int local_group = 0; local_group < 16 / WarpsPerGroup; ++local_group) {
+      int group = worker * (16 / WarpsPerGroup) + local_group;
+      float s0 = s0_shared, s1 = s1_shared;
+      if constexpr (Mode != ScaleMode::Pow2Fp32G128) {
+        auto rScaled = make_tensor_like(rP);
+        float amax = 1.e-10f;
+#pragma unroll
+        for (int i = 0; i < size(rP); ++i) {
+          int n = get<1>(tPcP(i));
+          rScaled(i) = rP(i) * scale_factor_fp32(slot, group, n);
+          amax = fmaxf(amax, fabsf(rScaled(i)));
+        }
+        float ps = row_max4(amax) / 448.f;
+        auto packed = recast<uint32_t>(rP8_shared);
+#pragma unroll
+        for (int i = 0; i < size(packed); ++i)
+          packed(i) = cvt_e4m3x4(rScaled(i * 4) / ps, rScaled(i * 4 + 1) / ps,
+                                 rScaled(i * 4 + 2) / ps, rScaled(i * 4 + 3) / ps);
+        s0 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8);
+        s1 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8 + 4);
+      }
       auto sV = local_tile(sVT, Shape<_32, Int<Tile>>{}, make_coord(group, _0{}));
       auto rV = thr_mma.partition_fragment_A(sV);
       auto tc = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
@@ -370,9 +492,7 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
       copy(tc, copy_thread.partition_S(sV), rVcv);
       auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
       clear(rPV);
-      gemm(mma, rV, rP8, rPV);
-      float s0 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8),
-            s1 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8 + 4);
+      gemm(mma, rV, rP8_shared, rPV);
 #pragma unroll
       for (int m = 0; m < 2; ++m)
         for (int v = 0; v < 4; ++v)
@@ -451,20 +571,21 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
   // and zero output. Normalize at the BF16 context rounding boundary.
   float denominator = row_l;
   float out_factor = 1.f;
-  float sink = p.sink ? p.sink[h0 + own_head] * LOG2E : -INFINITY;
+  const bool valid_own = h0 + own_head < p.heads;
+  float sink = (p.sink && valid_own) ? p.sink[h0 + own_head] * LOG2E : -INFINITY;
   if (sink == INFINITY) {
     out_factor = 0.f;
     denominator = 1.f;
-    if (worker == 0 && (lane % 4) == 0)
+    if (worker == 0 && (lane % 4) == 0 && valid_own)
       p.lse[size_t(token) * p.lse_stride + h0 + own_head] = INFINITY;
   } else if (sink != -INFINITY) {
     float shift = fmaxf(row_m, sink);
     out_factor = isfinite(row_m) ? exp2f(row_m - shift) : 0.f;
     denominator = row_l * out_factor + exp2f(sink - shift);
-    if (worker == 0 && (lane % 4) == 0)
+    if (worker == 0 && (lane % 4) == 0 && valid_own)
       p.lse[size_t(token) * p.lse_stride + h0 + own_head] =
           (shift + log2f(denominator)) * p.lse_scale;
-  } else if (worker == 0 && (lane % 4) == 0) {
+  } else if (worker == 0 && (lane % 4) == 0 && valid_own) {
     p.lse[size_t(token) * p.lse_stride + h0 + own_head] =
         row_l > 0.f ? (row_m + log2f(row_l)) * p.lse_scale : -INFINITY;
   }
@@ -490,7 +611,7 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
           vals[m * 4 + v] = mega_rotate<false>(x, y, d, cs, true);
         } else {
           int h = h0 + get<1>(coord);
-          p.bf16_output[(size_t(token) * p.heads + h) * 512 + d] = to_bf16(x);
+          if (h < p.heads) p.bf16_output[(size_t(token) * p.heads + h) * 512 + d] = to_bf16(x);
         }
       }
     }

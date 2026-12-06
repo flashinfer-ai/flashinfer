@@ -364,7 +364,8 @@ void SparseMlaSm120DecodeDsv3_2(TensorView q, TensorView kv_cache, TensorView in
   params.page_stride_bytes = kv_layout.stride_kv_block;
   params.indices_stride_elems = stride_indices_token;
   params.out_lse_stride_elems = stride_out_lse;
-  const auto status = dispatch_dsv32(params, resolved, stream);
+  const auto status = mt == ModelType::DSV3_2 ? dispatch_decode(params, resolved, stream)
+                                              : dispatch_dsv32(params, resolved, stream);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess) << "decode-dsv3_2: " << cudaGetErrorString(status);
 }
 
@@ -471,7 +472,7 @@ void ExecuteAttentionPlanImpl(ffi::Module descriptor, TensorView q, TensorView c
         << "execute_attention " << result.operation << ": " << cudaGetErrorString(result.error);
     return;
   }
-  if (inline_scale && !is_dsv41(mt)) {
+  if (inline_scale && !is_dsv41(mt) && mt != ModelType::DSV3_2) {
     TVM_FFI_ICHECK_EQ(layout.stride_kv_row, m.row_stride_bytes)
         << "execution plan row stride mismatch";
     const auto status = dispatch_dsv32(p, plan, get_stream(q.device()));
