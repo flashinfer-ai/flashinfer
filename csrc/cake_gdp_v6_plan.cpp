@@ -45,6 +45,7 @@
 #include <numeric>
 #include <queue>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1275,6 +1276,7 @@ struct Choice {
   i64 cost;
   const SplitCand* cand = nullptr;  // the split candidate of ``plan`` (in its ``Cands``), if any
   bool record_cuts = false;         // the launch's cut rules (``RecordCuts``)
+  bool seq_slots = false;  // ``plan`` is the SEQUENCE SLOTS plan of the pick (``SeqSlots``)
   // the slow-gate pass (``E2FromPlan``): 1 its pick ``e2pick``, 0 none, -1 not decided here
   int e2 = -1;
   E2Pick e2pick;
@@ -1431,13 +1433,86 @@ Choice ChooseIn(Chooser& ch, Cands& cs, PickPrep* keep = nullptr) {
 int E2FromPlan(Chooser& ch, const SplitCand& cand, const Plan& plan, bool record, const Vec<i64>& E,
                bool force, bool few, E2Pick& pick);
 
+// ``_v6_seq_slots`` (SEQUENCE SLOTS): the plan of a pick that cuts every sequence of a batch of at
+// least two (V8-BAL slots or spans): one slot size for all sequences, CTA b one full slot of one
+// sequence (its cut-0 pieces first), the last CTA the slots' remainders.  False (``plan``
+// untouched) when the rule does not apply (a sequence the pick does not cut: one piece per head).
+bool SeqSlots(const Params& P, const Batch& bt, const SplitCand& cand, Plan& plan) {
+  const i64 H = bt.H, n = bt.n, sm = bt.sm, N = static_cast<i64>(bt.lens.size());
+  if (N < 2 || bt.empty) return false;
+  for (i64 c : bt.chunks) {
+    auto it = cand.dec.find(c);
+    if (it == cand.dec.end() || it->second.p == 1) return false;
+  }
+  const i64 align = SplitAlign(n);
+  Vec<i64> padded, tops;
+  i64 sum = 0, most = 0;
+  for (i64 c : bt.chunks) {
+    padded.push_back(align * CeilDiv(c, align));
+    tops.push_back(H * padded.back());
+    sum += tops.back();
+    most = std::max(most, padded.back());
+  }
+  i64 slot = align * CeilDiv(CeilDiv(sum, sm), align);
+  for (;; slot += align) {
+    i64 full = 0, rem = 0;
+    for (i64 t : tops) full += t / slot, rem += t % slot;
+    if (full + (rem ? 1 : 0) <= sm && rem <= slot) break;
+  }
+  if (slot < P[kBalMinSlot] || most > (P[kSplitMax] - 1) * slot) return false;
+  Vec<Row> rows, rest, pieces;
+  Vec<i64> offsets{0};
+  auto cut0_first = [](const Row& a, const Row& b) {
+    return std::make_tuple(a[2] != 0, a[0], a[1]) < std::make_tuple(b[2] != 0, b[0], b[1]);
+  };
+  for (i64 q = 0; q < N; ++q) {
+    const i64 top = tops[q], pq = padded[q], chunks = bt.chunks[q];
+    for (i64 k = 0; k * slot < top; ++k) {
+      i64 lo = k * slot, hi = std::min((k + 1) * slot, top);
+      const bool full = hi - k * slot == slot;
+      pieces.clear();
+      while (lo < hi) {
+        i64 head = lo / pq, cut = lo % pq, end = std::min(hi, (head + 1) * pq);
+        if (cut < chunks) pieces.push_back(Row{q, head, cut, -slot});
+        lo = end;
+      }
+      if (!full) {
+        rest.insert(rest.end(), pieces.begin(), pieces.end());
+        continue;
+      }
+      std::stable_sort(pieces.begin(), pieces.end(), cut0_first);
+      rows.insert(rows.end(), pieces.begin(), pieces.end());
+      offsets.push_back(static_cast<i64>(rows.size()));
+    }
+  }
+  if (!rest.empty()) {
+    std::stable_sort(rest.begin(), rest.end(), cut0_first);
+    rows.insert(rows.end(), rest.begin(), rest.end());
+    offsets.push_back(static_cast<i64>(rows.size()));
+  }
+  plan.rows = std::move(rows);
+  plan.split = true;
+  plan.grid = static_cast<i64>(offsets.size()) - 1;
+  plan.offsets = std::move(offsets);
+  plan.fixed.clear();
+  return true;
+}
+
 // The pick of a batch; with ``e2`` (the E2Param words, on the slow-gate search and few-long routes)
 // the slow-gate pass of a split pick too (``force``: E2_MODE "force"; ``few``: the few-long route).
 Choice Choose(const Params& P, const Batch& bt, bool judge, const Vec<i64>* e2 = nullptr,
-              bool force = false, bool few = false) {
+              bool force = false, bool few = false, bool seq_slots = false) {
   Chooser ch(P, bt, judge);
   Cands cs = MakeCands(P, bt, ch);
   Choice choice = ChooseIn(ch, cs);
+  // SEQUENCE SLOTS: the near-start rule and no slow-gate pass
+  if (seq_slots && choice.cand != nullptr && choice.plan.split &&
+      SeqSlots(P, bt, *choice.cand, choice.plan)) {
+    choice.seq_slots = true;
+    choice.e2 = 0;
+    choice.cand = nullptr;
+    return choice;
+  }
   choice.record_cuts = RecordCuts(ch, choice.cand, choice.plan);
   // ``e2`` on the search and few-long routes only (``RouteE2``)
   if (e2 != nullptr && choice.cand != nullptr && choice.plan.split)
@@ -1539,7 +1614,7 @@ void AppendItems(const Choice& choice, const Vec<i64>& cu, i64 sm_count, int64_t
     for (i64 c : cu) *d++ = static_cast<int32_t>(c);
   }
   words[0] = static_cast<int32_t>(choice.name);
-  words[1] = (plan.split ? 1 : 0) | (choice.record_cuts ? 2 : 0);
+  words[1] = (plan.split ? 1 : 0) | (choice.record_cuts ? 2 : 0) | (choice.seq_slots ? 8 : 0);
   words[2] = static_cast<int32_t>(plan.grid);
   words[3] = static_cast<int32_t>(plan.rows.size());
   words[4] = static_cast<int32_t>(words.size() - head);
@@ -1558,6 +1633,9 @@ tvm::ffi::Bytes Words(const Vec<int32_t>& words) {
 // launch, its E2Param words after the parameter words; bit 6: E2_MODE "force".  The result's split
 // word bit 2: the launch is the slow-gate one (the ``alt`` program's item table).
 constexpr int64_t kE2 = 32, kE2Force = 64;
+// ``V6Launch`` / ``V6HybridLaunch`` flags bit 7: the SEQUENCE SLOTS rule (``SeqSlots``); the
+// result's split word bit 3: the launch runs its plan
+constexpr int64_t kSeqSlots = 128;
 
 // ``_e2_alt_time`` of the layout ``L`` placed on ``ctas`` at the need W, ``load0`` the CTAs' load
 // of the rows of the other sequences
@@ -2555,7 +2633,7 @@ tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_hea
   Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total_tokens);
   const E2Route route = RouteE2(P, E, bt, flags);
   Choice choice = Choose(P, bt, !(flags & kPlanOnly), route.searched() ? &E : nullptr,
-                         (flags & kE2Force) != 0, route.kind == kE2Few);
+                         (flags & kE2Force) != 0, route.kind == kE2Few, (flags & kSeqSlots) != 0);
   Vec<int32_t> words(5);
   if (EmitsFromPlan(choice, flags))
     return E2EmitPlan(E, bt, choice, cu, sm_count, flags, words, 5, (flags & kE2Force) != 0);
@@ -2668,7 +2746,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
     // no one-token sequence, or too few one-token row-heads for a search: the whole batch's pick,
     // as ``V6Launch`` makes it
     Choice choice = Choose(P, bt, true, route.searched() ? &E : nullptr, (flags & kE2Force) != 0,
-                           route.kind == kE2Few);
+                           route.kind == kE2Few, (flags & kSeqSlots) != 0);
     if (EmitsFromPlan(choice, flags))
       return E2EmitPlan(E, bt, choice, cu, sm_count, flags, words, 6, (flags & kE2Force) != 0);
     AppendItems(choice, cu, sm_count, flags, words);

@@ -24430,7 +24430,80 @@ def prefill_v6_record_cuts(
     batch = _v6_batch(
         cu_seqlens, num_heads, num_householder, sm_count, arch, total_tokens
     )
-    return _v6_record_cuts(_v6_reference(*batch)[1], _V6Batch(*batch))
+    _name, plan, sq = _v6_reference_sq(*batch)
+    return not sq and _v6_record_cuts(plan, _V6Batch(*batch))
+
+
+# ---- SEQUENCE SLOTS (sm_100a / sm_103a split launches of several cut sequences) ----
+# The V8-BAL rows of a sequence cut its head-major chunk space into SPLIT_BAL_SLOTS slots, and the plan deals slot k of
+# every such sequence to CTA k: in a batch of several of them a CTA runs the same head range of each, so it holds one
+# cut piece per sequence.  Each cut piece warms up its gates' need (about 168 chunks for gates of
+# ``exp(-softplus(x / 2 - 6))``), so one head whose gates decay slowly makes its CTA run that many warm-ups and sets the
+# call's time: a call with one such head runs as long as a call where every head is (measured 1.20x the fast-gate time
+# at H 80 over 36864 + 28672 tokens on SM103a, for half of the heads or a single one), while the gates of most heads
+# decay fast (the span cuts of fewer heads deal pieces of both sequences to a CTA the same way).  When the pick cuts
+# every sequence of a batch of two or more (V8-BAL slots or spans), the launch takes the sequence slots instead: one slot size for all sequences (the least multiple of the alignment whose full slots, plus one CTA for
+# the slots' remainders, fit the SM count), CTA b runs one full slot of one sequence (its cut-0 pieces first), the
+# sequences in order, and the last CTA the remainders of every sequence.  A CTA then holds at most one cut piece (the
+# remainders' CTA one per sequence, over less than a slot), so a slow head costs its CTA one warm-up (H 80: 1.10x the
+# fast-gate time for any mix of slow heads, 9 % below the plan's), and the fast-gate time is the plan's or less
+# (measured at H 10 / 20 / 40 / 80 over the same tokens on SM100a and SM103a: every gate at most 0.5 % slower, most
+# 2-30 % faster, the slow-gate layout's dual table of H 10 / 20 included, which it replaces).  The launch takes the
+# near-start rule (no cuts of record; CUT RULES OF A LAUNCH) and no slow-gate pass.  A pure function of the plan's
+# batch (no gate read); SEQ_SLOTS_MODE "off" keeps the pick's plan.
+SEQ_SLOTS_MODE = "auto"
+
+
+def _v6_seq_slots(bt, cand) -> V6Plan | None:
+    """The SEQUENCE SLOTS plan of the pick ``cand`` of the batch ``bt``, or None when the rule does not apply."""
+    if SEQ_SLOTS_MODE != "auto" or not isinstance(cand, _V6Split):
+        return None
+    H, n, sm = bt.H, bt.n, bt.sm
+    N = len(bt.lens)
+    if N < 2 or bt.empty:
+        return None
+    if any(cand.dec[c][0] == 1 for c in bt.chunks):  # a sequence the pick does not cut
+        return None
+    align = split_align(n)
+    padded = [align * (-(-c // align)) for c in bt.chunks]
+    tops = [H * p for p in padded]
+    slot = align * (-(-(-(-sum(tops) // sm)) // align))  # noqa: B002
+    while True:
+        full = sum(t // slot for t in tops)
+        rem = sum(t % slot for t in tops)
+        if full + (1 if rem else 0) <= sm and rem <= slot:
+            break
+        slot += align
+    if slot < SPLIT_BAL_MIN_SLOT or max(padded) > (SPLIT_MAX - 1) * slot:
+        return None
+    lists, rest = [], []
+    for q, chunks in enumerate(bt.chunks):
+        top, pq = tops[q], padded[q]
+        for k in range(-(-top // slot)):
+            lo, hi = k * slot, min((k + 1) * slot, top)
+            pieces = []
+            while lo < hi:
+                head, cut = divmod(lo, pq)
+                end = min(hi, (head + 1) * pq)
+                if cut < chunks:
+                    pieces.append((q, head, cut, -slot))
+                lo = end
+            if hi - k * slot == slot:
+                lists.append(sorted(pieces, key=lambda r: (r[2] != 0, r[1])))
+            else:
+                rest.extend(pieces)
+    if rest:
+        lists.append(sorted(rest, key=lambda r: (r[2] != 0, r[0], r[1])))
+    offsets = (0, *itertools.accumulate(map(len, lists)))
+    return V6Plan(
+        rows=tuple(itertools.chain.from_iterable(lists)),
+        split=True,
+        grid=len(lists),
+        offsets=offsets,
+    )
+
+
+# ---- END SEQUENCE SLOTS ----
 
 
 def _v6_check_grid(grid: int, sm_count: int) -> None:
@@ -24442,11 +24515,18 @@ def _v6_check_grid(grid: int, sm_count: int) -> None:
 
 
 def _v6_reference(cu, H, n, sm_count, arch, total):
-    """The PLAN CHOOSER's pick and its plan, in Python."""
-    cand = _v6_choose(_V6Batch(cu, H, n, sm_count, arch, total))
-    plan = cand.plan()
+    """The PLAN CHOOSER's pick and its plan (its SEQUENCE SLOTS plan when the rule applies), in Python."""
+    return _v6_reference_sq(cu, H, n, sm_count, arch, total)[:2]
+
+
+def _v6_reference_sq(cu, H, n, sm_count, arch, total):
+    """``(name, plan, sequence slots taken)`` of ``_v6_reference``."""
+    bt = _V6Batch(cu, H, n, sm_count, arch, total)
+    cand = _v6_choose(bt)
+    sq = _v6_seq_slots(bt, cand)
+    plan = cand.plan() if sq is None else sq
     _v6_check_grid(plan.grid, sm_count)
-    return cand.name, plan
+    return cand.name, plan, sq is not None
 
 
 def prefill_v6_plan_reference(
@@ -24530,7 +24610,7 @@ def prefill_v6_plan(
             sm,
             total,
             _v6_native_params(arch, H),
-            1 | V6_NATIVE_PLAN_ONLY,
+            1 | V6_NATIVE_PLAN_ONLY | _v6_seq_flag(),
         )
         _cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
         words = array.array("i", out[4 * V6_NATIVE_HEAD :])
@@ -24819,9 +24899,10 @@ def _v6_hybrid_reference(cu, H, n, sm_count, arch, total):
         _v6_check_grid(plan.grid, sm_count)
         rows = tuple((keep[seq], head, cut, span) for seq, head, cut, span in plan.rows)
         return f"{V6_HYBRID}/{alone.name}", plan._replace(rows=rows), ones
-    plan = whole.plan()
+    sq = _v6_seq_slots(bt, whole)
+    plan = whole.plan() if sq is None else sq
     _v6_check_grid(plan.grid, sm_count)
-    return whole.name, plan, ()
+    return whole.name + ("" if sq is None else "/sq"), plan, ()
 
 
 def prefill_v6_hybrid_reference(
@@ -24860,6 +24941,17 @@ V6_NATIVE_SOURCE = "cake_gdp_v6_plan.cpp"
 # The split word's bit 1 is V6_FLAG_RECORD_CUTS; the ``flags`` argument's bit 4 (V6_NATIVE_PLAN_ONLY) asks for the plan
 # alone, without the launch's cut rules (``prefill_v6_plan``).
 V6_NATIVE_PLAN_ONLY = 16
+# the ``flags`` argument's bit 7: the SEQUENCE SLOTS rule (SEQ_SLOTS_MODE "auto"); the result's split word bit 3: the
+# launch runs the sequence slots plan
+V6_NATIVE_SEQ_SLOTS = 128
+V6_NATIVE_SEQ_SLOTS_TAKEN = 8
+
+
+def _v6_seq_flag() -> int:
+    """The native ``flags`` bit of SEQ_SLOTS_MODE (read per call, like E2_MODE)."""
+    return V6_NATIVE_SEQ_SLOTS if SEQ_SLOTS_MODE == "auto" else 0
+
+
 V6_NATIVE_HEAD = (
     5  # header words of the native result: candidate, split, grid, rows, item words
 )
@@ -25610,7 +25702,7 @@ def prefill_v6_launch(
                 sm,
                 total,
                 params,
-                flags | e2,
+                flags | e2 | _v6_seq_flag(),
                 _v6_hybrid_params(arch),
             )
             cand, split, grid, count, nwords, ones = (
@@ -25622,8 +25714,10 @@ def prefill_v6_launch(
             name, split, grid, count, nwords, ones, words = _v6_hybrid_words(
                 data, width, flags, H, n, sm, arch, total
             )
-        # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH)
-        split, kflags, taken = _V6_SPLIT_WORD[split]
+        # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH); bit 3: the
+        # whole batch's launch runs the SEQUENCE SLOTS plan
+        sq = bool(split & V6_NATIVE_SEQ_SLOTS_TAKEN)
+        split, kflags, taken = _V6_SPLIT_WORD[split & 7]
         if ones:
             launch = _v6_hybrid_launch(
                 arch,
@@ -25644,22 +25738,28 @@ def prefill_v6_launch(
             return launch
         candidate = name
     elif native is not None:
-        out = native.v6_launch(data, width, H, n, sm, total, params, flags | e2)
+        out = native.v6_launch(
+            data, width, H, n, sm, total, params, flags | e2 | _v6_seq_flag()
+        )
         cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
         candidate, words = V6_PLAN_CANDIDATES[cand], out[4 * V6_NATIVE_HEAD :]
-        split, kflags, taken = _V6_SPLIT_WORD[split]
+        sq = bool(split & V6_NATIVE_SEQ_SLOTS_TAKEN)
+        split, kflags, taken = _V6_SPLIT_WORD[split & 7]
     else:
         cu = array.array("q" if width == 8 else "i", data).tolist()
-        candidate, plan = _v6_reference(tuple(cu), H, n, sm, arch, total)
+        candidate, plan, sq = _v6_reference_sq(tuple(cu), H, n, sm, arch, total)
         split, grid, count = plan.split, plan.grid, len(plan.rows)
         words = array.array("i", _v6_words(flags, plan, cu)).tobytes()
         kflags = (
             V6_FLAG_RECORD_CUTS
-            if _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
+            if not sq
+            and _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
             else 0
         )
         taken = False
-    if native is None and split and e2:
+    if sq:
+        candidate += "/sq"
+    if native is None and split and e2 and not sq:
         cu = array.array("q" if width == 8 else "i", data).tolist()
         slow = _e2_apply(tuple(cu), H, n, sm, arch, total, grid, count, words, kflags)
         if slow is not None:
@@ -25726,11 +25826,19 @@ def _v6_hybrid_words(data, width, flags, H, n, sm, arch, total):
     words = array.array("i", (*items, *picked, *(cu[s] for s in picked))).tobytes()
     if plan is None:
         return None, False, 0, 0, 0, len(picked), words
-    name = candidate.partition("/")[2] if picked else candidate
+    # a whole-batch launch of SEQUENCE SLOTS ("<pick>/sq"): the near-start rule, split word bit 3
+    sq = not picked and candidate.endswith("/sq")
+    name = candidate.partition("/")[2] if picked else candidate.removesuffix("/sq")
     # the plan's rows name the call's sequences: its cut rules over the whole batch are those over the other
     # sequences (the one-token rows have no cut)
-    record = _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
-    split = int(plan.split) | (2 if record else 0)
+    record = not sq and _v6_record_cuts(
+        plan, _V6Batch(tuple(cu), H, n, sm, arch, total)
+    )
+    split = (
+        int(plan.split)
+        | (2 if record else 0)
+        | (V6_NATIVE_SEQ_SLOTS_TAKEN if sq else 0)
+    )
     return name, split, plan.grid, len(plan.rows), len(items), len(picked), words
 
 
