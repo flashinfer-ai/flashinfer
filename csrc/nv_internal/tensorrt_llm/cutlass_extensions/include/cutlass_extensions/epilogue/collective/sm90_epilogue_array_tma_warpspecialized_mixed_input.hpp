@@ -48,10 +48,13 @@
 #include "cutlass/epilogue/fusion/sm90_callbacks_tma_warpspecialized.hpp"
 #include "cutlass/epilogue/thread/scale_type.h"
 #include "cutlass/trace.h"
+#include "flashinfer/trtllm/common/config.h"
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-namespace tensorrt_llm::cutlass_extensions::epilogue::collective {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace cutlass_extensions::epilogue::collective {
 
 using namespace cute;
 using cutlass::Array;
@@ -1324,6 +1327,8 @@ struct MixedInputSm90TmaEpilogueBuilder {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-}  // namespace tensorrt_llm::cutlass_extensions::epilogue::collective
+}  // namespace cutlass_extensions::epilogue::collective
+
+TRTLLM_NAMESPACE_END
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
