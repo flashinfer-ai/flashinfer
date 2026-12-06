@@ -319,7 +319,9 @@ class DDTreePrefill:
         self._planned: Optional[torch.cuda.Event] = None
 
     # ---- launches ----------------------------------------------------------
-    def _gx1(self, layer: int, e: int, draft: bool = False):
+    def _gx1(
+        self, layer: int, e: int, draft: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         gx, gw = (self.dgx, self.dgw) if draft else (self.gx, self.gw)
         return gx[layer, e : e + 1], gw[layer, e : e + 1]
 
@@ -762,7 +764,7 @@ def prepare_prefill(
     gw = base["layer_gw"].tolist()
     dgx = draft["layer_gx"].tolist()
     L = len(kind)
-    bad = [(l, e) for l in range(L) for e in ((1, 2) if kind[l] == 1 else (1,)) + (5,)
+    bad: list[tuple[int | str, int]] = [(l, e) for l in range(L) for e in ((1, 2) if kind[l] == 1 else (1,)) + (5,)
            if gx[l][e] != gx[l][0 if e < 4 else 4]]  # fmt: skip
     bad += [("draft", l) for l in range(len(dgx) - 1) if dgx[l][3] != dgx[l][2]]
     if bad:
