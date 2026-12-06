@@ -17,6 +17,8 @@ import dataclasses
 import pytest
 
 from flashinfer.moe_ep import (
+    BootstrapConfig,
+    FleetParams,
     Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
@@ -65,6 +67,50 @@ _BACKENDS = (
 
 def _config(config_cls, **overrides):
     return config_cls(intermediate_size=1024, top_k=4, **overrides)
+
+
+@pytest.mark.parametrize(("capacity", "tile_n"), [(128, 128), (2048, 256)])
+def test_mixed_inference_defaults_use_capacity_schedule(monkeypatch, capacity, tile_n):
+    backend = create_mega_kernel(_config(Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig))
+    backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=4))
+
+    def cache_lookup(*args, **kwargs):
+        pytest.fail("knobs=None must not look up cached knobs")
+
+    monkeypatch.setattr(backend, "_workspace_knobs", cache_lookup)
+    config = backend._resolved_config(FleetParams(16, capacity, 1024))
+    assert config.mma_tiler_mnk == (256, tile_n, 128)
+    assert config.cluster_shape_mn == (4, 1)
+    assert config.fallback_cluster_shape_mn is None
+    assert config.schedule_policy == ("phase_interleave", None)
+    assert config.work_id_mode == "atomic_counter"
+    assert config.fc2_use_bulk
+    assert config.fc2_tma_stages == 2
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"schedule_policy": ("grouped", None)},
+        {"fc2_use_bulk": False},
+        {"knobs": {"epi_flag_batches": (2, 4)}},
+        {"combine_dtype": "nvfp4"},
+        {"batch_invariant": True},
+    ],
+)
+def test_mixed_inference_preserves_manual_defaults(overrides):
+    backend = create_mega_kernel(
+        _config(Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, **overrides)
+    )
+    backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=4))
+    config = backend._resolved_config(FleetParams(16, 128, 1024))
+    assert config.cluster_shape_mn == (2, 1)
+    assert config.schedule_policy == ("grouped", None)
+    assert config.work_id_mode == "grid_stride"
+    assert not config.fc2_use_bulk
+    assert config.epi_flag_batches == overrides.get("knobs", {}).get(
+        "epi_flag_batches", (4, 2)
+    )
 
 
 class TestSm107BlockScaledConfig:
