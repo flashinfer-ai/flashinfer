@@ -80,7 +80,10 @@ def test_rejected_query_mask_preserves_accepted_plan(
             **extra,
         )
 
-    valid_q = 1 if backend == "auto" else 128
+    # Keep the independent Q length below the physical capacity but large enough
+    # for Blackwell auto to admit the initial cuDNN plan.
+    masked_q = 64
+    valid_q = masked_q if backend == "auto" else 128
     plan(torch.tensor([valid_q], dtype=torch.int32))
     assert w._backend == ("cudnn" if backend == "auto" else "fa2")
     for _ in range(3):
@@ -93,7 +96,9 @@ def test_rejected_query_mask_preserves_accepted_plan(
             out, lse = w.run(q, kv, return_lse=True, lse_base="ln")
         graph.replay()
         torch.cuda.synchronize()
-    expected_first = 2.0 if valid_q == 1 else 128 / 8065
+    # Row zero averages the visible KV prefix. Of the last 128 values (all 128),
+    # the bottom-right causal mask excludes the final valid_q - 1.
+    expected_first = 128 * (128 - valid_q + 1) / (kvlen.item() - valid_q + 1)
     torch.testing.assert_close(
         out[0], torch.full_like(out[0], expected_first), rtol=0, atol=0
     )
@@ -104,7 +109,7 @@ def test_rejected_query_mask_preserves_accepted_plan(
         for key, value in state.items()
         if torch.is_tensor(value) and key != "_float_workspace_buffer"
     }
-    lengths = torch.tensor([1], dtype=torch.int32, device=metadata_device)
+    lengths = torch.tensor([masked_q], dtype=torch.int32, device=metadata_device)
     torch.cuda.synchronize()
     prior_debug = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
