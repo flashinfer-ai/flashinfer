@@ -32,9 +32,22 @@ def validate_forward_inputs(t, fleet_params, *, top_k: int, quantize_input: bool
             )
     if t.hidden_states.ndim != 2 or t.topk_ids.ndim != 2 or t.topk_weights.ndim != 2:
         raise MoEEpConfigError("hidden_states and routing tensors must be 2D")
+    prestaged_rows = getattr(t, "_prestaged_rows", None)
+    if (
+        getattr(t, "_prestaged_workspace", None) is not None
+        and prestaged_rows is not None
+    ):
+        if t.topk_ids.shape != (prestaged_rows, top_k):
+            raise MoEEpConfigError(
+                f"prestaged topk_ids must have shape ({prestaged_rows}, {top_k}), "
+                f"got {tuple(t.topk_ids.shape)}"
+            )
+        topk_ids_for_check = t.topk_ids[: t.num_tokens]
+    else:
+        topk_ids_for_check = t.topk_ids
     validate_mega_forward_inputs(
         t.hidden_states,
-        t.topk_ids,
+        topk_ids_for_check,
         t.topk_weights,
         fleet_params,
         top_k=top_k,

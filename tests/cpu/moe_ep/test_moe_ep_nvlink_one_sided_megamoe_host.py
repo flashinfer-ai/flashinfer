@@ -103,6 +103,7 @@ def test_registration_and_exports():
     assert isinstance(backend, Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend)
     assert backend.kernel_name() == NAME
     assert backend.supports_output_view
+    assert backend.supports_staging_buffers
     assert (
         preprocess_sm103_mxfp4_nvlink_one_sided_mega_weights is preprocess_mega_weights
     )
@@ -860,3 +861,137 @@ def test_token_tile_choice_rule():
     # N240's slots hold two N128 tiles' scale factors as well.
     assert chosen_token_tile_n([120] * 32, 240, 128) == 128
     assert chosen_token_tile_n([200] * 32, 240, 128) == 240
+
+
+def test_staging_buffers_host_contract(monkeypatch):
+    """staging_buffers() binds views to the workspace and lets forward skip re-staging."""
+    import torch
+
+    from flashinfer.moe_ep import MegaConfig, MoEEpMegaLayer, MoEEpTensors
+    from flashinfer.moe_ep.backends.mega.kernel.sm103.mxfp8_mxfp4_bf16_nvlink_one_sided import (
+        backend as nvlos_backend,
+    )
+
+    capacity, hidden, top_k = 64, 512, TOPK
+    sf_cols = hidden // 32
+
+    class _FakeWorkspace:
+        def __init__(self):
+            self._destroyed = False
+            self.compiled = True
+            self.config = SimpleNamespace(
+                max_tokens_per_rank=capacity, hidden=hidden, shared_expert=None
+            )
+            self.x = torch.zeros(capacity, hidden, dtype=torch.float8_e4m3fn)
+            self.x_sf = torch.zeros(capacity, sf_cols, dtype=torch.float8_e8m0fnu)
+            self.topk_idx = torch.full((capacity, top_k), -1, dtype=torch.int32)
+            self.topk_weights = torch.zeros(capacity, top_k, dtype=torch.float32)
+            self.output_activation = torch.zeros(capacity, hidden, dtype=torch.bfloat16)
+            self._selected_rows = capacity
+            self.selected_bounds: list[int | None] = []
+            self.noted_tokens: list[int] = []
+
+        def select_tactic(self, max_num_tokens):
+            self.selected_bounds.append(max_num_tokens)
+            rows = capacity if max_num_tokens is None else max(16, max_num_tokens)
+            self._selected_rows = rows
+            return SimpleNamespace(padded_tokens_per_rank=rows)
+
+        @property
+        def selected_rows(self) -> int:
+            return self._selected_rows
+
+        def note_staged_tokens(self, num_tokens: int) -> None:
+            self.noted_tokens.append(num_tokens)
+
+        def staged_tokens(self) -> int:
+            return self.noted_tokens[-1]
+
+    fake_ws = _FakeWorkspace()
+    other_ws = _FakeWorkspace()
+    backend = _kernel(world=8)
+    assert backend.supports_staging_buffers
+
+    stage_calls: list[MoEEpTensors] = []
+    monkeypatch.setattr(
+        nvlos_backend,
+        "stage_inputs",
+        lambda t, ws, *, quantize_input: stage_calls.append(t),
+    )
+
+    # Returning staging buffers selects the tactic and slices topk_ids to selected_rows.
+    t = backend.staging_buffers(fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32)
+    assert t.hidden_states.shape == (10, hidden)
+    assert t.scales.shape == (10, sf_cols)
+    assert t.topk_ids.shape == (32, top_k)
+    assert t.topk_weights.shape == (10, top_k)
+    assert t.hidden_states.data_ptr() == fake_ws.x.data_ptr()
+    assert t.scales.data_ptr() == fake_ws.x_sf.data_ptr()
+    assert t.topk_ids.data_ptr() == fake_ws.topk_idx.data_ptr()
+    assert t.topk_weights.data_ptr() == fake_ws.topk_weights.data_ptr()
+    assert t.runtime_max_tokens_per_rank == 32
+    assert t._prestaged_workspace is fake_ws
+    assert t._prestaged_rows == 32
+
+    # Passing the returned bundle back to stage_inputs skips the staging kernel.
+    backend.stage_inputs(t, fake_ws, quantize_input=False)
+    assert stage_calls == []
+    assert fake_ws.noted_tokens == [10]
+
+    # An ordinary MoEEpTensors pointing at the exact same workspace memory still
+    # runs staging (receipt-based, not pointer-based).
+    plain = MoEEpTensors(
+        hidden_states=fake_ws.x[:10],
+        scales=fake_ws.x_sf[:10],
+        topk_ids=fake_ws.topk_idx[:10],
+        topk_weights=fake_ws.topk_weights[:10],
+        runtime_max_tokens_per_rank=32,
+    )
+    backend.stage_inputs(plain, fake_ws, quantize_input=False)
+    assert len(stage_calls) == 1
+
+    # Reassigning a field or binding to another workspace is rejected.
+    with pytest.raises(MoEEpConfigError, match="different workspace"):
+        backend.stage_inputs(t, other_ws, quantize_input=False)
+
+    mutated = backend.staging_buffers(
+        fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32
+    )
+    mutated.hidden_states = torch.zeros_like(mutated.hidden_states)
+    with pytest.raises(MoEEpConfigError, match="no longer matches"):
+        backend.stage_inputs(mutated, fake_ws, quantize_input=False)
+
+    mismatched_tactic = backend.staging_buffers(
+        fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32
+    )
+    mismatched_tactic.runtime_max_tokens_per_rank = 64
+    with pytest.raises(MoEEpConfigError, match="sized for 32 tactic rows"):
+        backend.stage_inputs(mismatched_tactic, fake_ws, quantize_input=False)
+
+    # Shared-expert layers reject staging_buffers().
+    shared_backend = _kernel(world=8, **SHARED)
+    with pytest.raises(MoEEpConfigError, match="shared_expert"):
+        shared_backend.staging_buffers(fake_ws, num_tokens=10)
+
+    # MoEEpMegaLayer forwards staging_buffers() and skips quantize_input=True BF16
+    # rejection when a prestaged bundle is passed on a quantize_input=True layer.
+    layer = object.__new__(MoEEpMegaLayer)
+    layer._destroyed = False
+    layer._bootstrap_validated = True
+    layer._fleet_params = _fleet(capacity, hidden=hidden)
+    layer._mega_config = MegaConfig(
+        megakernel=_config(gate_up_clamp=CLAMP), quantize_input=True
+    )
+    layer._kernel = backend
+    layer._workspace = fake_ws
+    layer._default_workspace_handle = None
+    layer._workspaces = {}
+    layer._forward_signatures = {}
+    assert layer.supports_staging_buffers
+    t_layer = layer.staging_buffers(10, runtime_max_tokens_per_rank=32)
+    assert t_layer._prestaged_workspace is fake_ws
+    assert layer._resolve_quantize_input(t_layer) is False
+    with pytest.raises(MoEEpConfigError, match="num_tokens must be an int"):
+        layer.staging_buffers(capacity + 1)
+    with pytest.raises(MoEEpConfigError, match="runtime_max_tokens_per_rank"):
+        layer.staging_buffers(10, runtime_max_tokens_per_rank=8)

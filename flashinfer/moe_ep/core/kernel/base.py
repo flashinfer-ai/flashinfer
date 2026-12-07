@@ -137,6 +137,7 @@ class MegaKernelBackend(ABC):
     # this capability during backend registration.  Keep the default false so
     # existing backends retain the materializing output path.
     supports_output_view: bool = False
+    supports_staging_buffers: bool = False
     supports_unfinalized_output: bool = False
     supports_live_token_tuning: bool = False
     supports_auto_workspaces: bool = False
@@ -469,6 +470,23 @@ class MegaKernelBackend(ABC):
         quantize_input: bool,
     ) -> None:
         """Copy or quantize activations into workspace buffers."""
+
+    def staging_buffers(
+        self,
+        workspace: Any,
+        num_tokens: int,
+        runtime_max_tokens_per_rank: int | None = None,
+    ) -> "MoEEpTensors":
+        """Return writable workspace staging views packaged as ``MoEEpTensors``.
+
+        Backends that support upstream fused staging (skipping their own
+        staging launch when the returned bundle is passed back to ``forward``
+        or ``stage_inputs``) set ``supports_staging_buffers = True`` and
+        override this method.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not expose workspace staging buffers"
+        )
 
     def workspace_output(self, workspace: Any) -> "torch.Tensor":
         """Return the stable output tensor owned by ``workspace``.

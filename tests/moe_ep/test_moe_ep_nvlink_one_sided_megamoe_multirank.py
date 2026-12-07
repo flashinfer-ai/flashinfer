@@ -2705,6 +2705,100 @@ def test_pull_walk_matches_main_pull_warps_bitwise():
 
 
 @pytest.mark.gpu_2
+def test_staging_buffers_skip_staging_bitwise():
+    """Caller-populated staging_buffers() skips the staging kernel and matches forward() bit for bit."""
+    import torch
+    import torch.distributed as dist
+
+    from flashinfer.moe_ep.backends.mega.kernel.sm103.mxfp8_mxfp4_bf16_nvlink_one_sided import (
+        backend as nvlos_backend,
+    )
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=2027 * rank + 3)
+    layers = []
+    try:
+        layer = _layer(
+            TACTIC_CAPACITY,
+            _prequantized_pack(weights),
+            rank=rank,
+            world=world,
+            quantize_input=True,
+        )
+        layers.append(layer)
+        layer.warmup()
+        assert layer.supports_staging_buffers
+
+        orig_stage = nvlos_backend.stage_inputs
+        for step, runtime_max in enumerate((TACTIC_SENTINEL, TACTIC_FENCE)):
+            num_tokens = _uneven_count(runtime_max, step, rank, world)
+            batch = _make_batch(num_tokens, seed=9100 + step * 31 + rank)
+
+            # Reference via normal BF16 forward (runs staging_kernel).
+            t_ref = _tensors(batch, quantize_input=True)
+            t_ref.runtime_max_tokens_per_rank = runtime_max
+            expected = layer.forward(t_ref).clone()
+
+            # Prestaged via staging_buffers(): write sanitized MXFP8 + routing
+            # directly into workspace views and assert stage_inputs is skipped.
+            t_pre = layer.staging_buffers(
+                num_tokens, runtime_max_tokens_per_rank=runtime_max
+            )
+            sf_cols = batch.x_sf_codes.shape[1]
+            x_u8 = batch.x_fp8.view(torch.uint8).clone()
+            x_u8.masked_fill_(x_u8 == 0xFF, 0x7F)
+            sf_u8 = batch.x_sf_codes.view(torch.uint8).clone()
+            sf_u8.masked_fill_(sf_u8 == 0xFF, 0xFE)
+            t_pre.hidden_states.view(torch.uint8).copy_(x_u8)
+            t_pre.scales[:, :sf_cols].view(torch.uint8).copy_(sf_u8)
+            if t_pre.scales.shape[1] > sf_cols:
+                t_pre.scales[:, sf_cols:].view(torch.uint8).zero_()
+            t_pre.topk_ids[:num_tokens].copy_(batch.topk_ids.to(torch.int32))
+            t_pre.topk_ids[num_tokens:].fill_(-1)
+            t_pre.topk_weights.copy_(batch.topk_weights)
+
+            stage_called = []
+
+            def _forbid_stage(t, ws, *, quantize_input):
+                stage_called.append(True)
+                orig_stage(t, ws, quantize_input=quantize_input)
+
+            nvlos_backend.stage_inputs = _forbid_stage
+            try:
+                actual = layer.forward(t_pre, return_workspace_view=True)[
+                    :num_tokens
+                ].clone()
+            finally:
+                nvlos_backend.stage_inputs = orig_stage
+
+            _assert_all_ranks(
+                not stage_called,
+                group,
+                f"staging kernel unexpectedly ran on prestaged step {step}",
+            )
+            _assert_all_ranks(
+                _bitwise(actual, expected),
+                group,
+                f"prestaged output differs from normal forward at runtime_max={runtime_max}",
+            )
+
+            # Follow immediately with a normal BF16 forward on the same workspace
+            # to verify prestaged calls do not poison steady-state staging.
+            after = layer.forward(t_ref).clone()
+            _assert_all_ranks(
+                _bitwise(after, expected),
+                group,
+                f"post-prestaged BF16 forward differs at runtime_max={runtime_max}",
+            )
+    finally:
+        torch.cuda.synchronize()
+        for layer in reversed(layers):
+            layer.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
 @pytest.mark.parametrize("first", ["sentinel", "fence"])
 def test_runtime_tactic_switching(request, first):
     """One workspace switches protocols call by call, eagerly and in CUDA graph replays.

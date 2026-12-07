@@ -106,6 +106,7 @@ def _distributed() -> bool:
 @register_mega_kernel(KERNEL_NAME)
 class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     supports_output_view = True
+    supports_staging_buffers = True
     # The device capabilities this backend admits, as its errors name them.
     supported_capabilities: tuple[tuple[int, int], ...] = _SUPPORTED_CAPABILITIES
     supported_devices = "sm_100 or sm_103 (Blackwell)"
@@ -374,6 +375,82 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             )
         workspace.compile_tokens_per_rank = compile_tokens_per_rank
 
+    def staging_buffers(
+        self,
+        workspace: Any,
+        num_tokens: int,
+        runtime_max_tokens_per_rank: int | None = None,
+    ) -> "MoEEpTensors":
+        """Return writable views of ``workspace``'s staging planes for zero-copy caller staging.
+
+        Selects the tactic for ``runtime_max_tokens_per_rank`` (``None`` uses the
+        workspace capacity) so ``topk_ids`` spans the exact row count the tactic
+        reads (``selected_rows``); rows ``[num_tokens, selected_rows)`` must hold
+        ``-1`` expert IDs, and ``hidden_states`` / ``scales`` must contain no
+        ``0xFF`` bytes under the Sentinel dispatch (E4M3 ``0xFF -> 0x7F``,
+        UE8M0 ``0xFF -> 0xFE``). Passing the returned bundle back to
+        ``MoEEpMegaLayer.forward`` skips the backend's staging kernel.
+        """
+        from ......tensors import MoEEpTensors
+
+        if workspace._destroyed:
+            raise MoEEpConfigError(f"{self.kernel_name()} workspace has been destroyed")
+        if self._kernel_config.shared_expert is not None:
+            raise MoEEpConfigError(
+                f"{self.kernel_name()} staging_buffers() is not supported with "
+                "shared_expert='fp8_in_kernel'"
+            )
+        tactic = workspace.select_tactic(runtime_max_tokens_per_rank)
+        rows = tactic.padded_tokens_per_rank
+        t = MoEEpTensors(
+            hidden_states=workspace.x[:num_tokens],
+            scales=workspace.x_sf[:num_tokens],
+            topk_ids=workspace.topk_idx[:rows],
+            topk_weights=workspace.topk_weights[:num_tokens],
+            runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+        )
+        t._prestaged_workspace = workspace
+        t._prestaged_rows = rows
+        return t
+
+    def _validate_prestaged_inputs(self, t: "MoEEpTensors", workspace: Any) -> None:
+        if t._prestaged_workspace is not workspace:
+            raise MoEEpConfigError(
+                "prestaged MoEEpTensors belong to a different workspace"
+            )
+        if self._kernel_config.shared_expert is not None:
+            raise MoEEpConfigError(
+                f"{self.kernel_name()} prestaged inputs are not supported with "
+                "shared_expert='fp8_in_kernel'"
+            )
+        num_tokens = t.num_tokens
+        expected_rows = workspace.selected_rows
+        if t._prestaged_rows != expected_rows:
+            raise MoEEpConfigError(
+                f"prestaged MoEEpTensors were sized for {t._prestaged_rows} tactic "
+                f"rows, but this call selected {expected_rows} rows"
+            )
+        expected_views = (
+            ("hidden_states", t.hidden_states, workspace.x[:num_tokens]),
+            ("scales", t.scales, workspace.x_sf[:num_tokens]),
+            ("topk_ids", t.topk_ids, workspace.topk_idx[:expected_rows]),
+            ("topk_weights", t.topk_weights, workspace.topk_weights[:num_tokens]),
+        )
+        for name, actual, expected in expected_views:
+            if (
+                actual is None
+                or actual.data_ptr() != expected.data_ptr()
+                or actual.shape != expected.shape
+                or actual.stride() != expected.stride()
+                or actual.dtype != expected.dtype
+                or actual.device != expected.device
+            ):
+                raise MoEEpConfigError(
+                    f"prestaged MoEEpTensors.{name} no longer matches the workspace "
+                    "staging buffer; write into the views returned by "
+                    "staging_buffers() in place instead of reassigning fields"
+                )
+
     def stage_inputs(
         self,
         t: "MoEEpTensors",
@@ -386,7 +463,9 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         The count is ``compile_tokens_per_rank`` where the layer set one, else
         ``t.runtime_max_tokens_per_rank``; ``None`` runs the workspace
         capacity's tactic. It must be the same on every EP rank, at least this
-        rank's token count and at most the capacity.
+        rank's token count and at most the capacity. When ``t`` was obtained from
+        ``staging_buffers()`` for ``workspace``, skips the staging launch after
+        verifying the buffer views remain intact.
         """
         bound = getattr(workspace, "compile_tokens_per_rank", None)
         if bound is None:
@@ -400,6 +479,10 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                 f"{workspace.config.max_tokens_per_rank}"
             )
         workspace.select_tactic(bound)
+        if getattr(t, "_prestaged_workspace", None) is not None:
+            self._validate_prestaged_inputs(t, workspace)
+            workspace.note_staged_tokens(t.num_tokens)
+            return
         stage_inputs(t, workspace, quantize_input=quantize_input)
 
     def workspace_output(self, workspace: Any) -> torch.Tensor:
