@@ -859,9 +859,30 @@ _PER_TOKEN_LATENCY_MAX_M = 256
 _PER_TOKEN_WIDE_MAX_M = 1024
 _PER_TOKEN_SUBWARP_WIDE_MIN_M = 4096
 _PER_TOKEN_THROUGHPUT_BLOCKS = 5
-# 4over6 with >= 4 register-resident blocks/thread needs ~75-80 registers;
-# capping occupancy at 768 threads/SM avoids 64-reg spills on Blackwell.
+# 4over6 with >= 3 register-resident blocks/thread needs ~75-80 registers;
+# capping occupancy at 768 threads/SM avoids 64-reg spills on Blackwell (except
+# partial multi-warp rows with <= 4 blocks/thread, where 1024 threads/SM wins).
 _PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM = 768
+
+
+def _per_token_target_threads_per_sm(
+    num_sf_blocks_per_row: int,
+    threads_per_row: int,
+    nvfp4_4over6_config: NVFP44Over6Config | None,
+) -> int:
+    """Select the SM thread budget (64 vs 80 regs/thread) for per-token quantization."""
+    blocks_per_thread = (num_sf_blocks_per_row + threads_per_row - 1) // threads_per_row
+    if (
+        nvfp4_4over6_config is not None
+        and 3 <= blocks_per_thread <= _PER_TOKEN_MAX_REG_BLOCKS
+        and not (
+            threads_per_row > WARP_SIZE
+            and blocks_per_thread <= 4
+            and num_sf_blocks_per_row % threads_per_row != 0
+        )
+    ):
+        return _PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM
+    return _MAX_THREADS_PER_BLOCK
 
 
 def _per_token_cta_config(k: int, m: int) -> Tuple[int, int]:
@@ -956,6 +977,7 @@ class NVFP4QuantizePerTokenKernel:
         rows_per_group: int = 0,
         sf_rows_per_group: int = 0,
         sf_zero_alignment: int = 0,
+        use_f32x2: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -964,6 +986,7 @@ class NVFP4QuantizePerTokenKernel:
         self.fold_out_scale = fold_out_scale
         self.disable_fp4_quant_fast_math = disable_fp4_quant_fast_math
         self.nvfp4_4over6_config = nvfp4_4over6_config
+        self.use_f32x2 = use_f32x2 and nvfp4_4over6_config is not None
         self.sf_layout = sf_layout
         self.rows_per_group = rows_per_group
         self.sf_rows_per_group = sf_rows_per_group
@@ -1006,15 +1029,8 @@ class NVFP4QuantizePerTokenKernel:
             self.num_sf_blocks_per_row + threads_per_row - 1
         ) // threads_per_row
         self.register_resident = self.blocks_per_thread <= _PER_TOKEN_MAX_REG_BLOCKS
-        # Launch-bounds hint: 1024 threads/SM (64 regs/thread) normally, or
-        # 768 threads/SM (80 regs/thread) for 4over6 with >= 4 blocks/thread
-        # so register-resident 4over6 compiles with zero local spills.
-        target_threads_per_sm = (
-            _PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM
-            if nvfp4_4over6_config is not None
-            and self.register_resident
-            and self.blocks_per_thread >= 4
-            else _MAX_THREADS_PER_BLOCK
+        target_threads_per_sm = _per_token_target_threads_per_sm(
+            self.num_sf_blocks_per_row, threads_per_row, nvfp4_4over6_config
         )
         self.min_blocks_per_mp = max(1, target_threads_per_sm // threads)
 
@@ -1389,7 +1405,12 @@ class NVFP4QuantizePerTokenKernel:
         local_amax = Float32(0.0)
         for j in cutlass.range_constexpr(self.blocks_per_thread):
             sf_col_idx = tidx + Int32(j * self.threads_per_row)
-            sf_col_ld = cutlass.min(sf_col_idx, num_sf_blocks_per_row - Int32(1))
+            if cutlass.const_expr(
+                (j + 1) * self.threads_per_row <= self.num_sf_blocks_per_row
+            ):
+                sf_col_ld = sf_col_idx
+            else:
+                sf_col_ld = cutlass.min(sf_col_idx, num_sf_blocks_per_row - Int32(1))
             elem_base = sf_col_ld * NVFP4_SF_VEC_SIZE
             ptr0 = get_ptr_as_int64(row_input, elem_base)
             ptr1 = get_ptr_as_int64(row_input, elem_base + Int32(8))
@@ -1434,7 +1455,12 @@ class NVFP4QuantizePerTokenKernel:
         # Pass 2: quantise the register copy.
         for j in cutlass.range_constexpr(self.blocks_per_thread):
             sf_col_idx = tidx + Int32(j * self.threads_per_row)
-            if sf_col_idx < num_sf_blocks_per_row:
+            if (
+                cutlass.const_expr(
+                    (j + 1) * self.threads_per_row <= self.num_sf_blocks_per_row
+                )
+                or sf_col_idx < num_sf_blocks_per_row
+            ):
                 h0, h1, h2, h3, h4, h5, h6, h7 = words[j]
                 if cutlass.const_expr(self.is_bfloat16):
                     scale_fp8, packed64 = _quantize_nvfp4_from_h2x8_bfloat(
@@ -1452,6 +1478,7 @@ class NVFP4QuantizePerTokenKernel:
                         row_amax,
                         global_decode_scale=global_decode_scale,
                         block_max_in=block_maxes[j],
+                        use_f32x2=self.use_f32x2,
                     )
                 else:
                     scale_fp8, packed64 = _quantize_nvfp4_from_h2x8_half(
@@ -1469,6 +1496,7 @@ class NVFP4QuantizePerTokenKernel:
                         row_amax,
                         global_decode_scale=global_decode_scale,
                         block_max_in=block_maxes[j],
+                        use_f32x2=self.use_f32x2,
                     )
                 sf_offset = self._compute_sf_offset(row_idx, sf_col_idx, padded_sf_cols)
                 mScales[sf_offset] = scale_fp8
@@ -2049,6 +2077,7 @@ def _nvfp4_kernel_name(
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
     sf_zero_alignment: int = 0,
+    use_f32x2: bool = False,
 ) -> str:
     """Specialization name within the nvfp4_quantize module, encoding every
     parameter that affects codegen.
@@ -2081,6 +2110,8 @@ def _nvfp4_kernel_name(
         name += f"_t{threads}"
     if threads_per_row is not None and threads_per_row != threads:
         name += f"_tpr{threads_per_row}"
+    if use_f32x2:
+        name += "_f32x2"
     return name
 
 
@@ -2520,12 +2551,14 @@ def _get_compiled_kernel_nvfp4_per_token(
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
     sf_zero_alignment: int = 0,
+    use_f32x2: bool = False,
 ) -> Callable:
     _dtype_map = {
         "float16": cutlass.Float16,
         "bfloat16": cutlass.BFloat16,
     }
     cutlass_dtype = _dtype_map[dtype_key]
+    use_f32x2 = use_f32x2 and nvfp4_4over6_config is not None
 
     sym_m = cute.sym_int()
     sym_scale_size = cute.sym_int()
@@ -2574,6 +2607,7 @@ def _get_compiled_kernel_nvfp4_per_token(
         rows_per_group=rows_per_group,
         sf_rows_per_group=sf_rows_per_group,
         sf_zero_alignment=sf_zero_alignment,
+        use_f32x2=use_f32x2,
     )
 
     return build_and_load_cute_dsl_kernel(
@@ -2594,6 +2628,7 @@ def _get_compiled_kernel_nvfp4_per_token(
             rows_per_group=rows_per_group,
             sf_rows_per_group=sf_rows_per_group,
             sf_zero_alignment=sf_zero_alignment,
+            use_f32x2=use_f32x2,
         ),
         lambda: cute.compile(
             kernel_obj,
@@ -3458,7 +3493,7 @@ def nvfp4_quantize_per_token_cute_dsl(
           ``[M]`` with dtype ``float32``, multiplied by ``out_scale`` when one
           is given.
     """
-    from ...utils import device_support_pdl
+    from ...utils import device_support_pdl, get_compute_capability
 
     _valid_sf_layouts = (SF_LAYOUT_128x4, SF_LAYOUT_8x4, SF_LAYOUT_LINEAR)
     assert sf_layout in _valid_sf_layouts, (
@@ -3593,13 +3628,12 @@ def nvfp4_quantize_per_token_cute_dsl(
     rows_for_cta = m if expected_rows is None else max(1, min(m, int(expected_rows)))
     threads, threads_per_row = _per_token_cta_config(k, rows_for_cta)
     rows_per_cta = threads // threads_per_row
-    blocks_per_thread = (num_sf_blocks_per_row + threads_per_row - 1) // threads_per_row
-    target_threads_per_sm = (
-        _PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM
-        if nvfp4_4over6_config is not None
-        and blocks_per_thread <= _PER_TOKEN_MAX_REG_BLOCKS
-        and blocks_per_thread >= 4
-        else _MAX_THREADS_PER_BLOCK
+    target_threads_per_sm = _per_token_target_threads_per_sm(
+        num_sf_blocks_per_row, threads_per_row, nvfp4_4over6_config
+    )
+    use_f32x2 = (
+        nvfp4_4over6_config is not None
+        and get_compute_capability(input.device)[0] == 10
     )
     # Match the compiled minimum-occupancy budget instead of launching a CTA
     # for every row in the worst-case allocation.
@@ -3621,6 +3655,7 @@ def nvfp4_quantize_per_token_cute_dsl(
         group_rows,
         scale_group_rows,
         zero_alignment,
+        use_f32x2,
     )
 
     fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)

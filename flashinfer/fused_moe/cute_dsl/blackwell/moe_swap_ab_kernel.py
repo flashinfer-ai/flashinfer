@@ -1199,11 +1199,13 @@ class Sm100BlockScaledMoeEpilogue:
         channel_stride: cutlass.Constexpr,
         channel_tiles: cutlass.Constexpr,
         bulk_stage,
+        tma_pending,
     ):
         """Unified Ld16x256b + stmatrix.trans bulk epilogue for FC2 and BF16 FC1.
 
         Handles full slabs via 2D TMA stores on a persistent cross-tile stage
-        ring and partial tail slabs via coalesced bank-conflict-free LDS.128 ->
+        ring (draining only when the ring is full and once at epilogue exit)
+        and partial tail slabs via coalesced bank-conflict-free LDS.128 ->
         STG.128 directly from the transposed SW128 SMEM buffer. Releases
         acc_pipeline as soon as the final protected TMEM read completes.
         """
@@ -1213,6 +1215,8 @@ class Sm100BlockScaledMoeEpilogue:
         stages = self.bulk_stages
         if cutlass.const_expr(tokens not in (16, 32, 64)):
             raise ValueError("Unsupported bulk epilogue token slab")
+        if cutlass.const_expr(stages not in (1, 2)):
+            raise ValueError("Unsupported bulk epilogue stage count")
         bulk_channels = 64 if self.gated else 128
         tma_warps = 1 if self.gated else 2
         uniform_scale = alpha
@@ -1241,10 +1245,6 @@ class Sm100BlockScaledMoeEpilogue:
         groups = self.tile_n // tokens
         slabs = channel_tiles * groups
         release_step = self.overlap_bulk_steps - 1 if self.overlap_acc else slabs - 1
-        all_slabs_full = (valid_tokens >= self.tile_n) & (
-            (channel_start + (channel_tiles - 1) * channel_stride)
-            < output_tensor.shape[1] * (2 if self.gated else 1)
-        )
         ld_atom = cute.make_copy_atom(
             tcgen05.Ld16x256bOp(tcgen05.Repetition(tokens // 8)),
             cutlass.Float32,
@@ -1365,29 +1365,12 @@ class Sm100BlockScaledMoeEpilogue:
                         )
                         converted.store(values.load().to(self.output_dtype))
                 words = cute.recast_tensor(packed, cutlass.Uint32)
-                if cutlass.const_expr(slabs >= stages):
-                    # Compile-time stage indexing keeps SMEM bases constant and
-                    # avoids per-slab barrier overhead when a tile fills the ring.
-                    # If any slab in this tile is partial or channel-OOB, drain
-                    # all in-flight TMA reads before reusing a stage.
-                    if cutlass.const_expr(step >= stages):
-                        if warp < tma_warps and lane == 0:
-                            if all_slabs_full:
-                                cute.arch.cp_async_bulk_wait_group(
-                                    stages - 1, read=True
-                                )
-                            else:
-                                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        self.transpose_barrier.arrive_and_wait()
-                    shared = shared_all[None, step % stages]
-                else:
-                    # Single-slab low-latency tiles with double-buffered SMEM
-                    # overlap TMA S2G stores across consecutive tiles.
-                    if bulk_stage >= stages:
-                        if warp < tma_warps and lane == 0:
-                            cute.arch.cp_async_bulk_wait_group(stages - 1, read=True)
-                        self.transpose_barrier.arrive_and_wait()
-                    shared = shared_all[None, bulk_stage % stages]
+                if tma_pending >= stages:
+                    if warp < tma_warps and lane == 0:
+                        cute.arch.cp_async_bulk_wait_group(stages - 1, read=True)
+                    self.transpose_barrier.arrive_and_wait()
+                    tma_pending = cutlass.Int32(stages - 1)
+                shared = shared_all[None, bulk_stage & (stages - 1)]
                 if cutlass.const_expr(self.gated):
                     for pair in cutlass.range_constexpr(tokens // 16):
                         address = (
@@ -1430,8 +1413,8 @@ class Sm100BlockScaledMoeEpilogue:
                             route_start + group * tokens,
                         )
                         cute.arch.cp_async_bulk_commit_group()
-                    if cutlass.const_expr(slabs < stages):
-                        bulk_stage = bulk_stage + 1
+                    bulk_stage = bulk_stage + 1
+                    tma_pending = tma_pending + 1
                 else:
                     # Partial tail slab: store exact live rows from SW128 SMEM
                     # with coalesced 128-bit vector stores (zero padding writes).
@@ -1484,12 +1467,7 @@ class Sm100BlockScaledMoeEpilogue:
             elif cutlass.const_expr(do_release):
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_state)
-        if cutlass.const_expr(slabs >= stages):
-            if valid_tokens >= tokens:
-                if warp < tma_warps and lane == 0:
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
-                self.transpose_barrier.arrive_and_wait()
-        return bulk_stage
+        return bulk_stage, tma_pending
 
     @cute.jit
     def run(
@@ -2729,6 +2707,40 @@ class Sm100BlockScaledGroupedGemmKernel:
         cute.copy(copy, source, target)
 
     @cute.jit
+    def _commit_tile_info(
+        self,
+        info_pipe,
+        info_producer,
+        sInfo,
+        tile,
+        total_m_tiles,
+        expert_idx,
+        mn_limit,
+        total_tiles,
+    ):
+        """Publish one scheduled tile (or the -1 exit sentinel) into sInfo."""
+        if tile < total_tiles:
+            route = tile // total_m_tiles
+            next_expert = expert_idx[route]
+            next_valid = cutlass.min(
+                self.route_tile,
+                mn_limit[route] - route * self.route_tile,
+            )
+            with cute.arch.elect_one():
+                sInfo[0, info_producer.index] = tile
+                sInfo[1, info_producer.index] = next_expert
+                sInfo[2, info_producer.index] = next_valid
+                info_pipe.producer_commit(info_producer)
+        else:
+            with cute.arch.elect_one():
+                sInfo[0, info_producer.index] = cutlass.Int32(-1)
+                sInfo[1, info_producer.index] = cutlass.Int32(0)
+                sInfo[2, info_producer.index] = cutlass.Int32(0)
+                info_pipe.producer_commit(info_producer)
+        info_producer.advance()
+        return info_producer
+
+    @cute.jit
     def next_work(self, info_pipe, state, info, static_tile, total_tiles):
         tile = cutlass.Int32(static_tile)
         expert = cutlass.Int32(0)
@@ -3051,19 +3063,17 @@ class Sm100BlockScaledGroupedGemmKernel:
                     if cur_tile < total_tiles:
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
-                        route = cur_tile // total_m_tiles
-                        next_expert = expert_idx[route]
-                        next_valid = cutlass.min(
-                            self.route_tile,
-                            mn_limit[route] - route * self.route_tile,
-                        )
                         info_pipe.producer_acquire(info_producer)
-                        with cute.arch.elect_one():
-                            sInfo[0, info_producer.index] = cur_tile
-                            sInfo[1, info_producer.index] = next_expert
-                            sInfo[2, info_producer.index] = next_valid
-                            info_pipe.producer_commit(info_producer)
-                        info_producer.advance()
+                        info_producer = self._commit_tile_info(
+                            info_pipe,
+                            info_producer,
+                            sInfo,
+                            cur_tile,
+                            total_m_tiles,
+                            expert_idx,
+                            mn_limit,
+                            total_tiles,
+                        )
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
                     if is_multi_wave:
@@ -3094,25 +3104,16 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 is_first_cta,
                                 lane_idx,
                             )
-                            if cur_tile < total_tiles:
-                                route = cur_tile // total_m_tiles
-                                next_expert = expert_idx[route]
-                                next_valid = cutlass.min(
-                                    self.route_tile,
-                                    mn_limit[route] - route * self.route_tile,
-                                )
-                                with cute.arch.elect_one():
-                                    sInfo[0, info_producer.index] = cur_tile
-                                    sInfo[1, info_producer.index] = next_expert
-                                    sInfo[2, info_producer.index] = next_valid
-                                    info_pipe.producer_commit(info_producer)
-                            else:
-                                with cute.arch.elect_one():
-                                    sInfo[0, info_producer.index] = cutlass.Int32(-1)
-                                    sInfo[1, info_producer.index] = cutlass.Int32(0)
-                                    sInfo[2, info_producer.index] = cutlass.Int32(0)
-                                    info_pipe.producer_commit(info_producer)
-                            info_producer.advance()
+                            info_producer = self._commit_tile_info(
+                                info_pipe,
+                                info_producer,
+                                sInfo,
+                                cur_tile,
+                                total_m_tiles,
+                                expert_idx,
+                                mn_limit,
+                                total_tiles,
+                            )
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_pop()
                         finish_dynamic_scheduler(
@@ -3130,30 +3131,32 @@ class Sm100BlockScaledGroupedGemmKernel:
                             if wave1_tile < total_tiles:
                                 if cutlass.const_expr(self.enable_iket):
                                     _iket.range_push("scheduler_item")
-                                route = wave1_tile // total_m_tiles
-                                next_expert = expert_idx[route]
-                                next_valid = cutlass.min(
-                                    self.route_tile,
-                                    mn_limit[route] - route * self.route_tile,
-                                )
                                 info_pipe.producer_acquire(info_producer)
-                                with cute.arch.elect_one():
-                                    sInfo[0, info_producer.index] = wave1_tile
-                                    sInfo[1, info_producer.index] = next_expert
-                                    sInfo[2, info_producer.index] = next_valid
-                                    info_pipe.producer_commit(info_producer)
-                                info_producer.advance()
+                                info_producer = self._commit_tile_info(
+                                    info_pipe,
+                                    info_producer,
+                                    sInfo,
+                                    wave1_tile,
+                                    total_m_tiles,
+                                    expert_idx,
+                                    mn_limit,
+                                    total_tiles,
+                                )
                                 if cutlass.const_expr(self.enable_iket):
                                     _iket.range_pop()
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
                         info_pipe.producer_acquire(info_producer)
-                        with cute.arch.elect_one():
-                            sInfo[0, info_producer.index] = cutlass.Int32(-1)
-                            sInfo[1, info_producer.index] = cutlass.Int32(0)
-                            sInfo[2, info_producer.index] = cutlass.Int32(0)
-                            info_pipe.producer_commit(info_producer)
-                        info_producer.advance()
+                        info_producer = self._commit_tile_info(
+                            info_pipe,
+                            info_producer,
+                            sInfo,
+                            total_tiles,
+                            total_m_tiles,
+                            expert_idx,
+                            mn_limit,
+                            total_tiles,
+                        )
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
                     info_pipe.producer_tail(info_producer)
@@ -3645,6 +3648,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
             )
             bulk_stage = cutlass.Int32(0)
+            tma_pending = cutlass.Int32(0)
             tile, scheduled_expert, scheduled_valid, info_state = self.next_work(
                 info_pipe, info_state, sInfo, block, total_tiles
             )
@@ -3681,7 +3685,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         ),
                         acc_layout,
                     )
-                    bulk_stage = Sm100BlockScaledMoeEpilogue.run_bulk_tile(
+                    bulk_stage, tma_pending = Sm100BlockScaledMoeEpilogue.run_bulk_tile(
                         epilogue,
                         epi_accumulator,
                         output,
@@ -3699,6 +3703,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         self.mma_m,
                         self.channel_tiles,
                         bulk_stage,
+                        tma_pending,
                     )
                 elif cutlass.const_expr(self.overlap_activation_accumulators):
                     epi_accumulator = cute.make_tensor(
@@ -3775,7 +3780,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             if cutlass.const_expr(self.epilogue.bulk_tokens > 0):
                 epi_warp = warp - 4
                 epi_lane = tidx & 31
-                if bulk_stage > 0:
+                if tma_pending > 0:
                     if epi_warp < (1 if epilogue.gated else 2) and epi_lane == 0:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
         else:

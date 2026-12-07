@@ -75,14 +75,13 @@ def _uses_dynamic_scheduler(
     """Select exact-bound dynamic counter scheduling for multi-wave GEMMs.
 
     GEMM1 always enables dynamic scheduling once work spans multiple waves.
-    GEMM2 enables it on prefill tiles (route_tile >= 64) with long reduction
-    (k_tiles > 4, where m_tiles_per_unit == 1 so each claim carries enough
-    MMA work to amortize atomic scheduling).
+    GEMM2 enables it on prefill tiles (route_tile >= 64) with enough K-loop
+    work (k_tiles >= 3) to amortize atomic work claiming.
     """
     (mma_tiler_m, route_tile, mma_tiler_k), cluster_shape_mn, _ = tactic
     if activation_type is None:
         k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k if k > 0 else 0
-        if route_tile < 64 or k_tiles <= 4:
+        if route_tile < 64 or k_tiles < 3:
             return False
     cta_group_size = 2 if mma_tiler_m == 256 else 1
     cta_tile_m = mma_tiler_m // cta_group_size
