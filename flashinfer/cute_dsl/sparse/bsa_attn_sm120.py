@@ -472,11 +472,13 @@ def bsa_attn_sm120_blk64_sage_fwd(
 
     Returns
     -------
-    torch.Tensor
-        The output tensor after attention output is written. For
-        ``backend="cake"`` this is always the caller-owned ``out``. For
-        ``backend="cute_dsl"``, ``out`` is returned directly when provided;
-        otherwise a newly allocated tensor is returned.
+    torch.Tensor or tuple[torch.Tensor, torch.Tensor]
+        Returns the attention output ``out`` by default. If ``return_lse=True``,
+        returns ``(out, lse)``. Supplying ``lse`` with ``return_lse=False``
+        fills that buffer and returns ``out``.
+
+        The output is the caller-owned ``out`` when provided. The CuTe DSL
+        backend allocates it otherwise. The CAKE backend requires ``out``.
 
     Notes
     -----
