@@ -179,10 +179,29 @@ def test_combined_build_registers_both_variants(monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("sm_capabilities", "expected_use_sm_100f"),
+    ("sm_capabilities", "expected_tgv_modules"),
     [
-        ({"sm100": True, "sm100a_exact": True, "sm100f": True}, False),
-        ({"sm103": True, "sm103a_exact": True}, True),
+        (
+            {"sm100": True, "sm100a_exact": True},
+            {"tgv_gemm_bf16_sm100a", "tgv_gemm_fp16_sm100a"},
+        ),
+        (
+            {"sm100": True, "sm100a_exact": True, "sm100f": True},
+            {
+                "tgv_gemm_bf16_sm100a",
+                "tgv_gemm_fp16_sm100a",
+                "tgv_gemm_bf16_sm100f",
+                "tgv_gemm_fp16_sm100f",
+            },
+        ),
+        (
+            {"sm103": True, "sm103a_exact": True},
+            {"tgv_gemm_bf16_sm100f", "tgv_gemm_fp16_sm100f"},
+        ),
+        (
+            {"sm107": True, "sm107a_exact": True},
+            {"tgv_gemm_bf16_sm100f", "tgv_gemm_fp16_sm100f"},
+        ),
         (
             {
                 "sm100": True,
@@ -191,27 +210,40 @@ def test_combined_build_registers_both_variants(monkeypatch):
                 "sm103": True,
                 "sm103a_exact": True,
             },
-            True,
+            {
+                "tgv_gemm_bf16_sm100a",
+                "tgv_gemm_fp16_sm100a",
+                "tgv_gemm_bf16_sm100f",
+                "tgv_gemm_fp16_sm100f",
+            },
         ),
     ],
-    ids=["sm100a", "sm103a", "sm100a+sm103a"],
+    ids=["sm100a", "sm100a+sm100f", "sm103a", "sm107a", "sm100a+sm103a"],
 )
 def test_registered_tgv_gemm_runs_on_every_targeted_arch(
-    monkeypatch, sm_capabilities, expected_use_sm_100f
+    monkeypatch, tmp_path, sm_capabilities, expected_tgv_modules
 ):
-    # Both TGV variants share a module name and the first one registered wins,
-    # so it must be the SM100f build whenever SM103 is targeted.
-    calls = []
+    """Verify AOT registers target-specific TGV modules for every targeted SM10x arch."""
+    from flashinfer.jit import core as jit_core
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.gemm.core import gen_tgv_gemm_sm10x_module
 
-    def gen_tgv(dtype, use_sm_100f=False):
-        calls.append(use_sm_100f)
-        return SimpleNamespace(name=f"tgv_gemm_{dtype}")
+    monkeypatch.setattr(
+        jit_core.current_compilation_context,
+        "TARGET_CUDA_ARCHS",
+        {(10, "0a"), (10, "3a")},
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_GEN_SRC_DIR", tmp_path / "generated")
 
-    _registered_generators(
-        monkeypatch, sm_capabilities, {"gen_tgv_gemm_sm10x_module": gen_tgv}
+    registered = _registered_generators(
+        monkeypatch,
+        sm_capabilities,
+        {"gen_tgv_gemm_sm10x_module": gen_tgv_gemm_sm10x_module},
     )
 
-    assert calls[0] is expected_use_sm_100f
+    assert {name for name in registered if name.startswith("tgv_gemm_")} == (
+        expected_tgv_modules
+    )
 
 
 BF16_GEMM_MODULES = {
