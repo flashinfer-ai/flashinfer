@@ -356,7 +356,9 @@ def _cached_group_indices(key: tuple):
     reuses an eager entry of its own key and keeps it for good (the graph reads
     it at every replay); with none, the capture builds its own, which the graph
     then rebuilds at every replay."""
-    if torch.cuda.is_current_stream_capturing():
+    with torch.cuda.device(key[0]):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
         indices = _CAPTURED_INDICES.get(key)
         if indices is None:
             indices = _RECENT_INDICES.get(key)

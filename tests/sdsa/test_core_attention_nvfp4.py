@@ -533,6 +533,7 @@ def test_cuda_graph(heads, warm_on_capture_stream):
         )
 
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream if warm_on_capture_stream else None):
         call()
     torch.cuda.synchronize()
