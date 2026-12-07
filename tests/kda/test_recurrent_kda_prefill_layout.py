@@ -18,6 +18,7 @@ import importlib
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from flashinfer.kda_prefill import RecurrentKDAPrefillWorkspace
 from flashinfer.utils import get_compute_capability
@@ -29,6 +30,25 @@ from tests.kda.test_helpers.kda_prefill import (
 )
 
 kda = importlib.import_module("flashinfer.kda")
+
+
+class _RejectBetaCopies(TorchDispatchMode):
+    def __init__(self, beta):
+        super().__init__()
+        self.storage = beta.untyped_storage().data_ptr()
+
+    def __torch_dispatch__(self, func, types, args, kwargs):
+        if func in (
+            torch.ops.aten.clone.default,
+            torch.ops.aten._to_copy.default,
+            torch.ops.aten.copy_.default,
+        ):
+            assert all(
+                not isinstance(arg, torch.Tensor)
+                or arg.untyped_storage().data_ptr() != self.storage
+                for arg in args
+            ), f"beta was materialized by {func}"
+        return func(*args, **(kwargs or {}))
 
 
 def _inputs(device="cpu", *, strided=True):
@@ -161,6 +181,8 @@ def test_prefill_fallback_preserves_decode_qk_layout(monkeypatch):
     [
         ("auto", 4, torch.bfloat16, "token-strided"),
         ("cute-dsl", 12, torch.bfloat16, "token-strided"),
+        ("cute-dsl", 12, torch.bfloat16, "many-sequences"),
+        ("cute-dsl", 1, torch.bfloat16, "singleton-head"),
         ("cute-dsl", 96, torch.float32, "token-strided"),
         ("cute-dsl-persistent", 96, torch.float32, "token-strided"),
         ("cute-dsl", 12, torch.bfloat16, "transposed"),
@@ -175,9 +197,12 @@ def test_prefill_strided_qkv_capture_reads_changed_inputs(
     capability = get_compute_capability(device)
     if capability not in ((10, 0), (10, 3)):
         pytest.skip("requires SM100/SM103 KDA prefill")
+    seq_lens = (33, 65) if packed else (33, 33)
+    if layout == "many-sequences":
+        seq_lens *= 8
     values = _strict_prefill_kwargs(
         _make_inputs(
-            seq_lens=(33, 65) if packed else (33, 33),
+            seq_lens=seq_lens,
             num_heads=heads,
             packed=packed,
             initial_state=True,
@@ -185,9 +210,18 @@ def test_prefill_strided_qkv_capture_reads_changed_inputs(
             seed=31,
         )
     )
-    if layout == "token-strided":
+    if layout == "singleton-head":
+        beta = values["beta"]
+        values["beta"] = torch.empty_strided(
+            beta.shape,
+            (beta.shape[1], 1, beta.shape[1]),
+            dtype=beta.dtype,
+            device=device,
+        ).copy_(beta)
+        assert values["beta"].is_contiguous()
+    elif layout in ("token-strided", "many-sequences"):
         values.update(_strided_qkv(values, independent=not packed))
-    else:
+    elif layout in ("transposed", "misaligned"):
         for name in ("q", "k"):
             tensor = values[name]
             if layout == "transposed":
@@ -199,6 +233,22 @@ def test_prefill_strided_qkv_capture_reads_changed_inputs(
                     (batch, tokens, width + 8), dtype=tensor.dtype, device=device
                 )
                 values[name] = carrier[..., 1 : width + 1].view_as(tensor).copy_(tensor)
+    if backend in ("cute-dsl", "cute-dsl-persistent") and layout in (
+        "token-strided",
+        "many-sequences",
+    ):
+        beta = values["beta"]
+        # The fused projection's beta segment has a nonzero column offset.
+        # Ordinary CuTe must also handle a non-16B-aligned base and unaligned pitch.
+        offset = 8 if backend == "cute-dsl-persistent" else 1
+        padding = 16 if backend == "cute-dsl-persistent" else 13
+        projection = torch.empty(
+            (*beta.shape[:-1], heads + padding), dtype=beta.dtype, device=device
+        )
+        values["beta"] = projection[..., offset : offset + heads].copy_(beta)
+        assert not values["beta"].is_contiguous()
+        if backend == "cute-dsl":
+            assert values["beta"].data_ptr() % 16 != 0
     values["output"] = torch.empty(
         values["q"].shape, dtype=values["q"].dtype, device=device
     )
@@ -213,9 +263,37 @@ def test_prefill_strided_qkv_capture_reads_changed_inputs(
     with torch.cuda.stream(stream):
         kda.recurrent_kda(**values, prefill_workspace=workspace, backend=backend)
         stream.synchronize()
+        if backend in ("cute-dsl", "cute-dsl-persistent") and layout in (
+            "token-strided",
+            "many-sequences",
+        ):
+            from flashinfer.kda_kernels import kda_chunked_bt16
+            from flashinfer.kda_kernels.persistent.forward import _COMPILED
+
+            original_beta = values["beta"]
+            compiled_before = kda_chunked_bt16.compile.cache_info().misses
+            persistent_before = len(_COMPILED)
+            extras = (32, 48) if backend == "cute-dsl-persistent" else (13, 29)
+            for extra in extras:
+                carrier = torch.empty(
+                    (*original_beta.shape[:-1], heads + extra),
+                    dtype=original_beta.dtype,
+                    device=device,
+                )
+                pitched_beta = carrier[..., :heads].copy_(original_beta)
+                with _RejectBetaCopies(pitched_beta):
+                    kda.recurrent_kda(
+                        **dict(values, beta=pitched_beta),
+                        prefill_workspace=workspace,
+                        backend=backend,
+                    )
+                assert kda_chunked_bt16.compile.cache_info().misses == compiled_before
+                assert len(_COMPILED) == persistent_before
+            # Persistent capture pins the exact warmed tensors.
+            kda.recurrent_kda(**values, prefill_workspace=workspace, backend=backend)
         values["initial_state"].copy_(state_seed)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with _RejectBetaCopies(values["beta"]), torch.cuda.graph(graph, stream=stream):
             result = kda.recurrent_kda(
                 **values, prefill_workspace=workspace, backend=backend
             )
@@ -224,12 +302,14 @@ def test_prefill_strided_qkv_capture_reads_changed_inputs(
             values["q"].add_(delta)
             values["k"].sub_(delta)
             values["v"].add_(delta)
+            values["beta"].sub_(delta)
             reference_state.copy_(state_seed)
             reference = dict(
                 values,
                 q=values["q"].contiguous(),
                 k=values["k"].contiguous(),
                 v=values["v"].contiguous(),
+                beta=values["beta"].contiguous(),
                 initial_state=reference_state,
                 output=reference_output,
             )
@@ -278,6 +358,12 @@ def test_cute_prefill_qkv_token_pitch_above_int32_bytes(backend):
         ).copy_(inputs[name])
         for name in ("q", "k", "v")
     }
+    qkv["beta"] = torch.empty_strided(
+        inputs["beta"].shape,
+        (1, pitch, 1),
+        dtype=inputs["beta"].dtype,
+        device=device,
+    ).copy_(inputs["beta"])
     expected = kda.recurrent_kda(
         **_strict_prefill_kwargs(
             dict(inputs, initial_state=inputs["initial_state"].clone())
@@ -293,3 +379,21 @@ def test_cute_prefill_qkv_token_pitch_above_int32_bytes(backend):
     torch.cuda.synchronize()
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+def test_cute_beta_layout_helper_rejects_invalid_views():
+    from flashinfer.kda_prefill import _supports_cute_beta_layout
+
+    # Non-unit head stride
+    non_unit_head = torch.empty((1, 16, 8)).transpose(1, 2)
+    assert not _supports_cute_beta_layout(non_unit_head)
+    # Overlapping token rows (stride(1) < heads)
+    overlapping = torch.empty(64).as_strided((1, 8, 8), (64, 4, 1))
+    assert not _supports_cute_beta_layout(overlapping)
+    # Non-flattenable batch (stride(0) != T * stride(1))
+    gap_batch = torch.empty((2, 16, 8))[:, :8, :]
+    assert not _supports_cute_beta_layout(gap_batch)
+    # Valid contiguous singleton-head view with non-standard inner stride
+    singleton = torch.empty_strided((1, 16, 1), (16, 1, 16))
+    assert singleton.is_contiguous()
+    assert _supports_cute_beta_layout(singleton)
