@@ -817,6 +817,10 @@ class GenphaseTokenComm(KernelComponent):
     pull_lane_end_claim: ClassVar[int] = 2
     pull_lane_size: ClassVar[int] = 3
     pull_lane_fields: ClassVar[int] = 4
+    # Minimum per-rank routed-activation pull volume (bytes), together with a
+    # 1.25x nominal route-load imbalance, to activate all 4 WG2 warps per CTA
+    # for idle-warpgroup pull instead of 2 warps/CTA.
+    idle_pull_skew_min_bytes: ClassVar[int] = 100 * 1024 * 1024
 
     # Rows of `refine_route_table`, one column per local expert bucket. Per
     # position of the processing order: the routes of the positions up to and
@@ -7377,6 +7381,20 @@ class GenphaseTokenComm(KernelComponent):
             route_total = chunk_dev[Int32(5), self.local_expert_bucket_count]
             overflow = route_total > Int32(self.fc1_token_pool_capacity)
         return overflow
+
+    @cute.jit
+    def idle_warp_is_skewed(self, device_workspace: DeviceWorkspace) -> cutlass.Boolean:
+        """True when this rank's pull load exceeds 1.25x nominal and ``idle_pull_skew_min_bytes``."""
+        chunk_dev = device_workspace.tensor(self.idle_chunk_table_dev_region)
+        route_total = chunk_dev[Int32(5), self.local_expert_bucket_count]
+        row_bytes = (
+            self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
+        )
+        min_skew_routes = max(
+            self.max_tokens_per_rank * self.topk * 5 // 4,
+            self.idle_pull_skew_min_bytes // max(1, row_bytes),
+        )
+        return route_total > Int32(min_skew_routes)
 
     @cute.jit
     def _open_idle_chunk(

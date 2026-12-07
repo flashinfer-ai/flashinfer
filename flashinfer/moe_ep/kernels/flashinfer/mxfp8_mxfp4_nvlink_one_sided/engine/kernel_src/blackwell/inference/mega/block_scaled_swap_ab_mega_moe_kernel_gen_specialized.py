@@ -325,6 +325,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
     # they measure 0.5 to 7 us slower than the walking CTAs at EP8.
     main_pull_warp_count: ClassVar[int] = 0
     refine_participant_groups: ClassVar[int] = 2
+    # Minimum per-rank combine buffer footprint (bytes) at which FC2 warp-wide
+    # combine pushes tag stores with L2 evict-first (``st.global.L1::no_allocate.
+    # L2::cache_hint``): once the combine slots exceed L2 capacity (e.g., 126.5 MiB
+    # on B300), keeping combine writes in L2 evicts FC1/FC2 weights and tokens.
+    combine_push_evict_first_min_bytes: ClassVar[int] = 160 * 1024 * 1024
 
     cluster_shape_mn: ClassVar[Tuple[int, int]] = (4, 1)
     mma_k_mode: ClassVar[str] = "1x"
@@ -848,6 +853,14 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 # take the local route and the FC2 store is always the peer-facing
                 # bulk reduce-add.
                 "token_back_push_data": False,
+                "combine_push_evict_first": (
+                    self.discard_combine_slots
+                    and self.max_tokens_per_rank
+                    * self.combine_slots_per_token
+                    * self.hidden_size
+                    * 2
+                    >= self.combine_push_evict_first_min_bytes
+                ),
                 "fc1_epi_flag_batch": self.epi_flag_batches[0],
                 "fc2_epi_flag_batch": self.epi_flag_batches[1],
             }
@@ -3845,7 +3858,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 )
                 if not overflow:
                     pull_warp_local = warp_idx - Int32(self.gather_b_warp_ids[0])
-                    if pull_warp_local < Int32(self.idle_pull_warps_per_cta):
+                    active_pull_warps = Int32(self.idle_pull_warps_per_cta)
+                    if self.token_comm.idle_warp_is_skewed(self._device_workspace):
+                        active_pull_warps = Int32(4)
+                    if pull_warp_local < active_pull_warps:
                         self.token_comm.run_idle_warp_pull_v8(
                             self._device_workspace,
                             lane,
