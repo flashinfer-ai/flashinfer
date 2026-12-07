@@ -67,22 +67,11 @@ _kernel_cache: Dict[Tuple, object] = {}
 def _uses_dynamic_scheduler(
     m: int,
     n: int,
-    activation_type: Optional[ActivationType],
     tactic: W4A16GemmTactic,
     max_active_clusters: int,
-    k: int = 0,
 ) -> bool:
-    """Select exact-bound dynamic counter scheduling for multi-wave GEMMs.
-
-    GEMM1 always enables dynamic scheduling once work spans multiple waves.
-    GEMM2 enables it on prefill tiles (route_tile >= 64) with enough K-loop
-    work (k_tiles >= 3) to amortize atomic work claiming.
-    """
-    (mma_tiler_m, route_tile, mma_tiler_k), cluster_shape_mn, _ = tactic
-    if activation_type is None:
-        k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k if k > 0 else 0
-        if route_tile < 64 or k_tiles < 3:
-            return False
+    """Select exact-bound dynamic counter scheduling for multi-wave GEMMs."""
+    (mma_tiler_m, route_tile, _), cluster_shape_mn, _ = tactic
     cta_group_size = 2 if mma_tiler_m == 256 else 1
     cta_tile_m = mma_tiler_m // cta_group_size
     num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
@@ -162,6 +151,7 @@ def _get_compiled_kernel(
     raster_along_m: bool,
     gated_weight_group_size: int,
     gather_input: bool,
+    pdl_wait_sched_counter: bool = True,
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
@@ -195,6 +185,7 @@ def _get_compiled_kernel(
         permuted_idx_to_expanded_idx_ptr is not None,
         token_final_scales_ptr is not None,
         sched_counter_ptr is not None,
+        pdl_wait_sched_counter,
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
@@ -221,6 +212,7 @@ def _get_compiled_kernel(
             gated_weight_group_size=gated_weight_group_size,
             gather_input=gather_input,
             gather_top_k=top_k if gather_input else 1,
+            pdl_wait_sched_counter=pdl_wait_sched_counter,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -278,6 +270,7 @@ def _run_grouped_gemm(
     gather_top_k: int = 1,
     sched_counter: Optional[torch.Tensor] = None,
     sched_counter_event: Optional[torch.cuda.Event] = None,
+    pdl_wait_sched_counter: bool = True,
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
@@ -293,10 +286,8 @@ def _run_grouped_gemm(
     use_dynamic_scheduler = _uses_dynamic_scheduler(
         m=m,
         n=n,
-        activation_type=activation_type,
         tactic=tactic,
         max_active_clusters=max_active_clusters,
-        k=k,
     )
     if use_dynamic_scheduler and sched_counter is None:
         sched_counter, sched_counter_event = _acquire_sched_counter(
@@ -428,6 +419,7 @@ def _run_grouped_gemm(
         raster_along_m,
         gated_weight_group_size,
         gather_input,
+        pdl_wait_sched_counter,
     )
     compiled(
         weight_ptr,
@@ -509,12 +501,10 @@ def launch_w4a16_moe(
         if _uses_dynamic_scheduler(
             m=int(w1_weight.size(1)),
             n=int(workspace.intermediate.size(0)),
-            activation_type=activation_type,
             tactic=gemm1_tactic,
             max_active_clusters=get_max_active_clusters(
                 gemm1_cluster_shape[0] * gemm1_cluster_shape[1]
             ),
-            k=int(w1_weight.size(2)) * 2,
         )
         else (None, None)
     )
@@ -524,12 +514,10 @@ def launch_w4a16_moe(
         if _uses_dynamic_scheduler(
             m=int(w2_weight.size(1)),
             n=int(workspace.intermediate.size(0)),
-            activation_type=None,
             tactic=gemm2_tactic,
             max_active_clusters=get_max_active_clusters(
                 gemm2_cluster_shape[0] * gemm2_cluster_shape[1]
             ),
-            k=intermediate_size,
         )
         else (None, None)
     )
@@ -612,6 +600,10 @@ def launch_w4a16_moe(
         gather_top_k=1,
         sched_counter=gemm2_sched_counter,
         sched_counter_event=gemm2_sched_event,
+        # FC1 calls griddepcontrol_wait() before signaling FC2, so any prior
+        # FC2 invocation has already completed and reset slot 1 before this
+        # grid launches. Low-latency FC2 can safely prefetch past Wave 0.
+        pdl_wait_sched_counter=False,
     )
     if not use_fused_finalize:
         moe_unpermute(

@@ -2390,7 +2390,12 @@ class TestCuteDslMoeW4A16:
         assert _uses_dynamic_scheduler(
             m=intermediate_size,
             n=route_slots,
-            activation_type=ActivationType.Relu2,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+        )
+        assert _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
         )
