@@ -1205,8 +1205,8 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
 
         @classmethod
         @functools.lru_cache(maxsize=None)
-        def refine_tuning_config(cls, tune_max_num_tokens: int):
-            cls.tuning_config = TuningConfig(
+        def refine_tuning_config(cls, tune_max_num_tokens: int) -> TuningConfig:
+            return TuningConfig(
                 dynamic_tensor_specs=(
                     DynamicTensorSpec(
                         (0,),
@@ -1291,14 +1291,15 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
 
         if profile_ids is None:
             tuner = AutoTuner.get()
-            MoERunner.refine_tuning_config(tune_max_num_tokens)
+            tuning_config = MoERunner.refine_tuning_config(tune_max_num_tokens)
+            MoERunner.tuning_config = tuning_config
 
             # Limit tactics to GEMM1 during tuning
             moe_runner.gemm_idx_for_tuning = 1
             _, gemm_tactic_1 = tuner.choose_one(
                 "trtllm::fused_moe::gemm1",
                 [moe_runner],
-                MoERunner.tuning_config,
+                tuning_config,
                 [
                     input,
                     fc1_expert_weights,
@@ -1314,7 +1315,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             _, gemm_tactic_2 = tuner.choose_one(
                 "trtllm::fused_moe::gemm2",
                 [moe_runner],
-                MoERunner.tuning_config,
+                tuning_config,
                 [
                     input,
                     fc1_expert_weights,
