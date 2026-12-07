@@ -2738,9 +2738,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             tile = info[0, state.index]
             expert = info[1, state.index]
             valid = info[2, state.index]
-            cute.arch.sync_warp()
-            with cute.arch.elect_one():
-                info_pipe.consumer_release(state)
+            info_pipe.consumer_release(state)
             state.advance()
         else:
             if tile >= total_tiles:
@@ -2921,10 +2919,15 @@ class Sm100BlockScaledGroupedGemmKernel:
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                 consumer_group=pipeline.CooperativeGroup(
                     pipeline.Agent.Thread,
-                    # One elected lane per consumer warp releases tile metadata.
-                    6
-                    + self.active_gather_warps * self.gather_input
-                    + cutlass.Int32(cta_rank == 0),
+                    # Every thread in each consumer warp reads sInfo and
+                    # arrives on the empty barrier so PTX MCM orders all
+                    # shared-memory reads before schedule_warp rewrites sInfo.
+                    32
+                    * (
+                        6
+                        + self.active_gather_warps * self.gather_input
+                        + cutlass.Int32(cta_rank == 0)
+                    ),
                 ),
                 defer_sync=True,
             )
