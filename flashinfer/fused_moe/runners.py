@@ -12166,12 +12166,11 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
 
     def _plan_list_key(self) -> tuple:
         # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES decides which plans the tactic indices
-        # of the block-scale graphs cover. It goes in as "0", "1" or None: any other
-        # value acts as unset.
-        from ..grouped_mm.cudnn.core import _CUDNN_BAD_ENGINES_ENV
+        # of the block-scale graphs cover; the key takes the setting the graph
+        # builder applies.
+        from ..grouped_mm.cudnn.core import _bad_engines_override
 
-        override = os.environ.get(_CUDNN_BAD_ENGINES_ENV, "").strip()
-        return (override if override in ("0", "1") else None,)
+        return (_bad_engines_override(),)
 
     @property
     def _hidden_states_scale_input(self) -> int:

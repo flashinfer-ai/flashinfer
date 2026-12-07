@@ -127,3 +127,35 @@ class TestExecutablePlanIndices:
 
     def test_all_excluded(self):
         assert core._executable_plan_indices(["eng0", "eng0_k24=0"], ("eng0",)) == ()
+
+
+class TestOverrideSetting:
+    @pytest.mark.parametrize(
+        "env, want",
+        [
+            (None, None),
+            ("", None),
+            ("0", "0"),
+            (" 1 ", "1"),
+            ("yes", None),
+            ("2", None),
+        ],
+    )
+    def test_effective_setting(self, monkeypatch, env, want):
+        if env is None:
+            monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
+        else:
+            monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, env)
+        assert core._bad_engines_override() == want
+
+    def test_runner_cache_key_follows_the_setting(self, monkeypatch):
+        """The block-scale runners' tactic cache key holds the setting core applies,
+        so it cannot drift from how the graph builder reads the variable."""
+        from flashinfer.fused_moe.runners import (
+            _CudnnGroupedGemmBlockScaleRunnerBase as Runner,
+        )
+
+        monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
+        for setting in ("0", "1", None):
+            monkeypatch.setattr(core, "_bad_engines_override", lambda s=setting: s)
+            assert Runner._plan_list_key(None) == (setting,)

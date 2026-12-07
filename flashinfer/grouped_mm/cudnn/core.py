@@ -615,6 +615,18 @@ def _bad_engines_for(
     return tuple(engines)
 
 
+def _bad_engines_override() -> Optional[str]:
+    """The effective value of ``FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES``.
+
+    ``"0"`` or ``"1"``; ``None`` when it is unset or has any other value, which
+    applies the table (see :func:`_bad_engines_for`). The tactic cache keys of the
+    block-scale runners take it from here, so they change exactly when the set of
+    plans the tactic indices cover can change.
+    """
+    value = os.environ.get(_CUDNN_BAD_ENGINES_ENV, "").strip()
+    return value if value in ("0", "1") else None
+
+
 def _block_scale_excluded_engines(
     device: torch.device, token_is_fp4: bool
 ) -> Tuple[str, ...]:
@@ -626,7 +638,7 @@ def _block_scale_excluded_engines(
         "moe_block_scale_fp4" if token_is_fp4 else "moe_block_scale_mxfp8",
         get_compute_capability(device),
         cudnn.backend_version(),
-        os.environ.get(_CUDNN_BAD_ENGINES_ENV, "").strip() or None,
+        _bad_engines_override(),
     )
 
 

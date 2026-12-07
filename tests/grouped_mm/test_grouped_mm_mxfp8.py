@@ -424,7 +424,8 @@ class TestGroupedMmMxfp8:
         entry and keep the entry. It also fails when an unlisted plan misreads,
         which means a new bad engine needs an entry. The table may list nothing
         for this setup, or cuDNN may not offer the listed engines. Then it checks
-        only that every plan reads its own rows.
+        only that every plan reads its own rows, and reports the test as skipped
+        so that the table entries count as not checked here.
         """
         from flashinfer.grouped_mm.cudnn import core
         from flashinfer.utils import get_compute_capability
@@ -479,7 +480,12 @@ class TestGroupedMmMxfp8:
         )
         offered = [e for e in listed if any(e in nm for nm in names)]
         if not offered:
-            return  # nothing listed or offered here; every plan read its own rows
+            # every plan read its own rows; no listed engine could be checked here
+            pytest.skip(
+                f"no engine listed for compute capability "
+                f"{get_compute_capability(torch.device('cuda'))} and cuDNN "
+                f"{core.cudnn.backend_version()} is offered (listed: {listed or 'none'})"
+            )
         fixed = [e for e in offered if not any(e in nm for nm in misread)]
         assert not fixed, (
             f"{fixed} read every row correctly on cuDNN "
