@@ -66,8 +66,8 @@ rewrites cached entries must respect that:
   before profiling; a successful retune overwrites it through publish.
   `ManagedAutotuneCache.discard(keep=...)` decides on the record on disk, not
   on the lookup memos, since another process may have published after this
-  one remembered a miss or a winner, and it moves a record aside and checks
-  it again before removing it. Its docstring lists the races that remain.
+  one remembered a miss or a winner. The check and the removal hold the
+  entry's writer lock, which publish also takes.
   See `TestBlocklistAllSources` in
   `tests/autotuner/test_tactics_blocklist.py` and
   `tests/cpu/autotuner/test_managed_store_multiwriter.py`.

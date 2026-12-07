@@ -2,15 +2,18 @@
 
 Processes share the managed v2 store, and each keeps its own lookup memos.
 A process that retires an entry must decide on the file on disk, because
-another process may have published after this one last looked. These tests
-model that other process with a second ``ManagedAutotuneCache`` on the same
-root. The ``blocklisted_record_*`` cases in ``test_autotuner_distributed.py``
-cover the same rule in a gloo tuning group.
+another process may have published after this one last looked, and writers
+of one entry must take turns. These tests model the other processes with
+more ``ManagedAutotuneCache`` instances on the same root. The
+``blocklisted_record_*`` cases in ``test_autotuner_distributed.py`` cover
+the same rule in a gloo tuning group.
 """
 
-import contextlib
+import errno
+import importlib.util
 import json
-import os
+import threading
+import time
 
 import pytest
 import torch
@@ -28,14 +31,20 @@ def _keep_tactic_1(record):
     return record.tactic == 1
 
 
+def _protect_1_and_3(record):
+    return record.tactic in (1, 3)
+
+
 @pytest.fixture
 def stores(tmp_path):
-    """This process's store and another process's store on the same root."""
-    manifest = {"gpu": "test"}
-    return (
-        ManagedAutotuneCache(manifest, tmp_path),
-        ManagedAutotuneCache(manifest, tmp_path),
-    )
+    """Three processes' stores on one root."""
+    return tuple(ManagedAutotuneCache({"gpu": "test"}, tmp_path) for _ in range(3))
+
+
+def _on_disk(store):
+    entry = store._entry_path(KEY)
+    assert [p.name for p in store.entries_dir.iterdir()] == [entry.name]
+    return store._read_record(entry, KEY).tactic
 
 
 @pytest.mark.parametrize(
@@ -44,7 +53,7 @@ def stores(tmp_path):
 )
 def test_discard_keep_decides_on_the_record_on_disk(stores, remembered, on_disk, kept):
     """*keep* sees the persisted record, not what this store remembered."""
-    cache, other = stores
+    cache, other, _ = stores
     if remembered is not None:
         cache.publish(KEY, "Runner", remembered)
     cache.lookup(KEY)
@@ -53,66 +62,122 @@ def test_discard_keep_decides_on_the_record_on_disk(stores, remembered, on_disk,
     assert cache._entry_path(KEY).exists() == kept
 
 
-@pytest.mark.parametrize(
-    "before, after, hard_links, final",
-    [
-        (1, None, True, 1),  # the record moved aside is kept: it goes back
-        (1, None, False, 1),  # the same without hard links
-        (None, 1, True, 1),  # a record published after the move stays
-        (1, 2, True, 2),  # a restore never replaces a newer record
-    ],
-)
-def test_discard_keep_with_a_publish_around_the_move(
-    stores, monkeypatch, before, after, hard_links, final
-):
-    """Records published right before or after the move are never lost."""
-    cache, other = stores
-    other.publish(KEY, "Runner", 2)  # not kept: the discard moves it aside
-    rename = os.rename
-    renames = []
-
-    def racing_rename(src, dst):
-        renames.append(dst)
-        if len(renames) == 1 and before is not None:
-            other.publish(KEY, "Runner", before)
-        rename(src, dst)
-        if len(renames) == 1 and after is not None:
-            other.publish(KEY, "Runner", after)
-
-    def no_link(src, dst):
-        raise PermissionError("hard links are not supported")
-
-    with monkeypatch.context() as m:
-        m.setattr(autotune_cache_module.os, "rename", racing_rename)
-        if not hard_links:
-            m.setattr(autotune_cache_module.os, "link", no_link)
-        cache.discard(KEY, keep=_keep_tactic_1)
-    entry = cache._entry_path(KEY)
-    assert cache._read_record(entry, KEY).tactic == final
-    assert [p.name for p in cache.entries_dir.iterdir()] == [entry.name]
+def _start(target, *args):
+    thread = threading.Thread(target=target, args=args, daemon=True)
+    thread.start()
+    return thread
 
 
-@pytest.mark.parametrize("failing_check", [1, 2])
+def _finish(*threads):
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive(), "a writer is stuck"
+
+
+class _PausingRetirement:
+    """discard(keep=...) that pauses at every check until told to go on."""
+
+    def __init__(self, store):
+        self.arrived = [threading.Event() for _ in range(2)]
+        self.go = [threading.Event() for _ in range(2)]
+        self.checks = 0
+        self.thread = _start(store.discard, KEY, self._keep)
+
+    def _keep(self, record):
+        i = self.checks
+        self.checks += 1
+        self.arrived[i].set()
+        self.go[i].wait(10)
+        return _protect_1_and_3(record)
+
+    def release(self, i):
+        self.go[i].set()
+
+    def paused_at(self, i, timeout=10):
+        """Wait until check *i* starts or the retirement finishes."""
+        end = time.monotonic() + timeout
+        while self.thread.is_alive() and not self.arrived[i].is_set():
+            assert time.monotonic() < end, "the retirement is stuck"
+            time.sleep(0.01)
+        return self.arrived[i].is_set()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("fcntl") is None, reason="needs fcntl")
+def test_two_retirements_keep_the_last_published_winner(stores):
+    """The order from review on #10016. Retirements A and B protect tactics 1
+    and 3, and writer W publishes 1, 2 and 3 in between. Before writers took
+    turns, A put 1 back over the newer 3 and B then dropped 3."""
+    a, b, w = stores
+    w.publish(KEY, "Runner", 2)
+    ra = _PausingRetirement(a)
+    assert ra.paused_at(0)  # A checks the allowed tactic 2
+    w1 = _start(w.publish, KEY, "Runner", 1)
+    w1.join(0.2)
+    ra.release(0)  # A removes 2, or moves 1 aside
+    a_moved = ra.paused_at(1)
+    _finish(w1)
+    w.publish(KEY, "Runner", 2)
+    rb = _PausingRetirement(b)
+    assert rb.paused_at(0)  # B checks 2
+    w3 = _start(w.publish, KEY, "Runner", 3)
+    w3.join(0.2)
+    rb.release(0)  # B removes 2, or moves 3 aside
+    b_moved = rb.paused_at(1)
+    if a_moved:
+        ra.release(1)  # A puts 1 back
+    _finish(ra.thread)
+    if b_moved:
+        rb.release(1)  # B tries to put 3 back
+    _finish(rb.thread, w3)
+    assert _on_disk(w) == 3, "the last published winner was lost"
+
+
 @pytest.mark.parametrize("error", [RecursionError, KeyboardInterrupt])
-def test_discard_keeps_a_record_it_cannot_check(stores, failing_check, error):
-    """A check that raises keeps the record, also once it was moved aside."""
-    cache, other = stores
+def test_discard_keeps_a_record_it_cannot_check(stores, error):
+    """A check that raises keeps the record and releases the entry."""
+    cache, other, _ = stores
     other.publish(KEY, "Runner", 2)
-    checks = []
 
     def keep(record):
-        checks.append(record.tactic)
-        if len(checks) == failing_check:
-            raise error("cannot check this record")
-        return False
+        raise error("cannot check this record")
 
-    with (
-        pytest.raises(error) if error is KeyboardInterrupt else contextlib.nullcontext()
-    ):
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            cache.discard(KEY, keep=keep)
+    else:
         cache.discard(KEY, keep=keep)
-    entry = cache._entry_path(KEY)
-    assert cache._read_record(entry, KEY).tactic == 2
-    assert [p.name for p in cache.entries_dir.iterdir()] == [entry.name]
+    assert _on_disk(cache) == 2
+    _finish(_start(other.publish, KEY, "Runner", 1))  # the lock was released
+    assert _on_disk(cache) == 1
+
+
+def test_writers_proceed_without_flock(stores, monkeypatch):
+    """A filesystem without flock leaves writers unlocked but working."""
+    cache, other, _ = stores
+    if getattr(autotune_cache_module, "fcntl", None) is not None:
+
+        def no_flock(fd, operation):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(autotune_cache_module.fcntl, "flock", no_flock)
+    other.publish(KEY, "Runner", 1)
+    cache.discard(KEY, keep=_keep_tactic_1)
+    assert _on_disk(cache) == 1
+    cache.discard(KEY)
+    assert not cache._entry_path(KEY).exists()
+
+
+def test_discard_without_keep_takes_no_lock(stores):
+    """Unconditional retirement is one unlink and creates no lock file."""
+    cache, other, _ = stores
+    other.publish(KEY, "Runner", 2)
+    locks = cache.env_dir / "locks"
+    before = sorted(locks.iterdir()) if locks.is_dir() else []
+    cache.discard(KEY)
+    assert not cache._entry_path(KEY).exists()
+    assert (sorted(locks.iterdir()) if locks.is_dir() else []) == before
+    cache.discard("('absent', 'Runner', ((1,),), ())", keep=_keep_tactic_1)
+    assert (sorted(locks.iterdir()) if locks.is_dir() else []) == before
 
 
 class Runner(TunableRunner):

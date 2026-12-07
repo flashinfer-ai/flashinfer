@@ -15,6 +15,7 @@ environment-hashed directory:
     <root>/v2/<environment_hash>/
         manifest.json               # canonical environment, human-readable
         entries/<operation_hash>.json
+        locks/<operation_hash>.lock   # writers of that entry take turns
 
 Design rules (kept deliberately minimal for the first version):
 
@@ -23,7 +24,9 @@ Design rules (kept deliberately minimal for the first version):
   simply produces a new directory; old directories are left untouched.
 * One entry file per tuned operation, published with a same-directory
   temporary file + atomic ``os.replace``. Concurrent writers may do
-  redundant work; the last valid atomic write wins. No locks.
+  redundant work; the last valid atomic write wins. Writers of one entry
+  (publish and discard) hold its ``flock`` lock only around the file
+  operation, never while tuning; readers never lock.
 * A missing, malformed, or key-mismatched entry is a cache miss, never an
   error. Cache failures must not affect correctness.
 * This module does not interpret tactics. Callers pass JSON-safe tactic
@@ -44,10 +47,50 @@ import json
 import os
 import pathlib
 import tempfile
-import uuid
+import time
 from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
 
 from .jit.core import logger
+
+try:
+    import fcntl
+except ImportError:  # Windows: writers proceed unlocked
+    fcntl = None  # type: ignore[assignment]
+
+# A writer waits this long for an entry's lock, then proceeds unlocked.
+_LOCK_TIMEOUT_S = 10.0
+_held_lock_fds: Set[int] = set()
+_unlocked_env_dirs: Set[str] = set()
+
+
+def _close_inherited_locks() -> None:
+    # A forked child must not keep holding its parent's entry locks.
+    for fd in list(_held_lock_fds):
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _held_lock_fds.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_inherited_locks)
+
+
+def _lock_exclusive(fd: int) -> None:
+    """flock *fd*, waiting at most ``_LOCK_TIMEOUT_S``."""
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    delay = 0.001
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"lock held for over {_LOCK_TIMEOUT_S:g} s"
+                ) from None
+            time.sleep(delay)
+            delay = min(delay * 2, 0.05)
+
 
 # Bump the schema directory (v2 -> v3) on any incompatible change to the
 # directory layout or entry format; do not add per-entry format versions.
@@ -398,6 +441,41 @@ class ManagedAutotuneCache:
         op_hash = hashlib.sha256(file_key.encode()).hexdigest()[:24]
         return self.entries_dir / f"{op_hash}.json"
 
+    def _lock_path(self, file_key: str) -> pathlib.Path:
+        return self.env_dir / "locks" / f"{self._entry_path(file_key).stem}.lock"
+
+    @contextlib.contextmanager
+    def _writer_lock(self, file_key: str):
+        """Hold *file_key*'s writer lock for one file operation.
+
+        Publish and a conditional discard of one entry take turns, so the
+        discard's check and removal see the same record. Without ``fcntl``,
+        on a filesystem without ``flock``, or after waiting
+        ``_LOCK_TIMEOUT_S`` for a stuck holder, the writer proceeds unlocked.
+        """
+        fd = None
+        try:
+            if fcntl is not None:
+                try:
+                    path = self._lock_path(file_key)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+                    _held_lock_fds.add(fd)
+                    _lock_exclusive(fd)
+                except OSError as e:
+                    if str(self.env_dir) not in _unlocked_env_dirs:
+                        _unlocked_env_dirs.add(str(self.env_dir))
+                        logger.warning(
+                            f"[Autotuner]: Managed cache writers under "
+                            f"{self.env_dir} proceed without a lock: {e}"
+                        )
+            yield
+        finally:
+            if fd is not None:
+                _held_lock_fds.discard(fd)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     def _ensure_dirs(self) -> None:
         self.entries_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = self.env_dir / "manifest.json"
@@ -478,16 +556,11 @@ class ManagedAutotuneCache:
     ) -> None:
         """Forget an entry before collective re-profiling (best-effort).
 
-        With *keep*, the decision reads the record on disk, not the lookup
-        memos, and a record that *keep* accepts, or that cannot be read or
-        checked, stays. A record to remove is first moved aside and checked
-        again, so a record published after the first check is not removed
-        unchecked. A kept record goes back through a hard link, which never
-        replaces a newer entry; without hard links, the fallback rename can.
-        Concurrent discards of one key can still put an older record back
-        after another discard moved a newer one aside, and a crash between
-        the move and the restore leaves the record in a
-        ``.autotune_discard_*.tmp`` file.
+        With *keep*, the record on disk decides, not the lookup memos: a
+        record that *keep* accepts, or that cannot be read or checked, stays.
+        The check and the removal run under the entry's writer lock, which
+        publish also takes, so no publish lands between them. Without *keep*
+        the removal is a single unlink and takes no lock.
         """
         self._hits.pop(file_key, None)
         self._missing.add(file_key)
@@ -496,37 +569,15 @@ class ManagedAutotuneCache:
             if keep is None:
                 path.unlink(missing_ok=True)
                 return
-            if self._keeps(path, file_key, keep):
+            if not os.path.exists(path):
                 return
-            moved = path.with_name(f".autotune_discard_{uuid.uuid4().hex}.tmp")
-            try:
-                os.rename(path, moved)
-            except FileNotFoundError:
-                return
-            kept = True  # put the record back if the check below fails
-            try:
-                kept = self._keeps(moved, file_key, keep)
-            finally:
-                if kept:
-                    self._restore(moved, path)
-                moved.unlink(missing_ok=True)
+            with self._writer_lock(file_key):
+                if not self._keeps(path, file_key, keep):
+                    path.unlink(missing_ok=True)
         except OSError as e:
             logger.warning(
                 f"[Autotuner]: Failed to remove managed cache entry {file_key}: {e}"
             )
-
-    @staticmethod
-    def _restore(moved: pathlib.Path, path: pathlib.Path) -> None:
-        """Put *moved* back at *path* unless a newer publish took its place."""
-        try:
-            os.link(moved, path)
-        except FileExistsError:
-            pass
-        except OSError:
-            # Without hard links, a publish that lands between this check
-            # and the rename is overwritten by the older record.
-            if not path.exists():
-                os.rename(moved, path)
 
     def publish(
         self,
@@ -565,7 +616,8 @@ class ManagedAutotuneCache:
                 encoded = _encode_key_fields(key_fields)
                 if encoded is not None:
                     entry["key_fields"] = encoded
-            _atomic_write_json(self._entry_path(file_key), entry)
+            with self._writer_lock(file_key):
+                _atomic_write_json(self._entry_path(file_key), entry)
             self._hits[file_key] = _ManagedCacheRecord(
                 runner_name, json_tactic, profiling_policy, candidate_keys
             )
