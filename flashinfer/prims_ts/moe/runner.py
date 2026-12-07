@@ -50,7 +50,13 @@ from flashinfer.tllm_enums import (
 from flashinfer.utils import get_compute_capability, round_up
 
 from .compile_cache import get_compiled_gemm, stable_config_hash
+from .epilogue_policy import (
+    fused_finalize_config as _fused_finalize_config,
+    fused_finalize_requested,
+    supports_fused_finalize,
+)
 from .config_mapper import (
+    apply_fused_finalize,
     apply_weight_l2_policy,
     map_trtllm_bf16_moe_tactic,
     map_trtllm_deepseek_fp8_moe_tactic,
@@ -80,6 +86,7 @@ from .tensor_adapter import (
     _block_scaled_sf_required_span,
     _fc1_out_hidden,
     _is_gated_activation,
+    _validate_finalize_output,
     _validate_swap_ab_cluster_span,
     build_bf16_launch_io,
     build_fp8_block_scale_launch_io,
@@ -297,6 +304,16 @@ def _select_expert_weights(
     if routed_expert_weights is None:
         raise RuntimeError("routing did not return expert weights")
     return routed_expert_weights
+
+
+def _gemm_config_hash(io: dict) -> str:
+    """Compile-cache key of a GEMM launch: its config and, for an FC2 with a
+    fused finalize, the element type of the expert weights, which the config
+    leaves to the call and the compiled GEMM is specialized on."""
+    expert_weights = io.get("expert_weights_dp")
+    if expert_weights is None:
+        return stable_config_hash(io["cfg"])
+    return stable_config_hash(io["cfg"], expert_weights_dtype=expert_weights.dtype)
 
 
 def _torch_views_of_ffi_tensors(tensors: Any) -> list[Any]:
@@ -568,8 +585,24 @@ class _PrimsTsMoERunnerMixin:
             routing_logits=None,
         )
         enable_pdl = bool(kwargs.get("enable_pdl", False))
+        do_finalize = bool(kwargs.get("do_finalize", True))
         self._cache_key_static_extras = (
             ("enable_pdl", enable_pdl),
+            ("do_finalize", do_finalize),
+            (
+                "zero_rows_without_local_expert",
+                bool(kwargs.get("zero_rows_without_local_expert", True)),
+            ),
+            (
+                # Key the effective flag: without do_finalize nothing is fused.
+                "use_fused_finalize",
+                do_finalize
+                and bool(
+                    kwargs.get(
+                        "use_fused_finalize", getattr(self, "use_fused_finalize", False)
+                    )
+                ),
+            ),
             ("gemm1_bias", kwargs.get("gemm1_bias") is not None),
             ("gemm2_bias", kwargs.get("gemm2_bias") is not None),
             ("gemm1_alpha", kwargs.get("gemm1_alpha") is not None),
@@ -591,8 +624,26 @@ class _PrimsTsMoERunnerMixin:
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
         moe_inputs = MoeRunnerInputs.from_list(inputs)
+        is_rubin = _sm_arch_for_tensor(moe_inputs.hidden_states) == 107
+        mode_extras = ()
+        static_extras = self._cache_key_static_extras
+        # Preserve persisted Blackwell tactics. Only the Rubin catalog uses
+        # deterministic execution and finalize options to select its epilogue.
+        if is_rubin:
+            mode_extras = (
+                ("deterministic", torch.are_deterministic_algorithms_enabled()),
+            )
+        else:
+            finalize_keys = {
+                "do_finalize",
+                "zero_rows_without_local_expert",
+                "use_fused_finalize",
+            }
+            static_extras = tuple(
+                item for item in static_extras if item[0] not in finalize_keys
+            )
         return (
-            ("prims_ts_moe_config_version", 8),
+            ("prims_ts_moe_config_version", 14 if is_rubin else 11),
             ("top_k", int(self.top_k)),
             ("num_local_experts", int(self.num_local_experts)),
             ("num_experts", int(self.num_experts)),
@@ -604,6 +655,7 @@ class _PrimsTsMoERunnerMixin:
             ("activation_type", int(self.activation_type)),
             ("weight_layout", int(self.weight_layout)),
             ("use_per_token_scaling", bool(self.use_per_token_scaling)),
+            *mode_extras,
             ("partition_strategy", self._partition_strategy or ""),
             ("partition_topology", self._partition_topology),
             ("partition_fc1_layout", self._partition_fc1_layout),
@@ -618,7 +670,7 @@ class _PrimsTsMoERunnerMixin:
                 "expert_weights",
                 moe_inputs.expert_weights is not None,
             ),
-            *getattr(self, "_cache_key_static_extras", ()),
+            *static_extras,
         )
 
     @property
@@ -1146,6 +1198,9 @@ class _PrimsTsMoERunnerMixin:
                 do_finalize=kwargs["do_finalize"],
                 enable_pdl=kwargs["enable_pdl"],
                 use_routing_scales_on_input=use_routing_scales_on_input,
+                zero_rows_without_local_expert=kwargs.get(
+                    "zero_rows_without_local_expert", True
+                ),
             )
 
     @staticmethod
@@ -1166,6 +1221,7 @@ class _PrimsTsMoERunnerMixin:
         do_finalize: bool,
         enable_pdl: bool,
         use_routing_scales_on_input: bool = False,
+        zero_rows_without_local_expert: bool = True,
     ):
         if do_finalize:
             # The join above fully orders both partition outputs eagerly.
@@ -1185,6 +1241,7 @@ class _PrimsTsMoERunnerMixin:
                 enable_pdl,
                 use_routing_scales_on_input,
                 second_gemm2_output,
+                zero_rows_without_local_expert,
             )
             return []
         if second_gemm2_output is not None:
@@ -1218,6 +1275,8 @@ class _PrimsTsMoERunnerMixin:
         return local_fc1_width
 
     def _check_cga_tactic(self, fc1_cfg, fc2_cfg) -> None:
+        from ..batched_gemm.batched_gemm_run import _runtime_config
+
         local_intermediate = (
             self.intermediate_size // 2
             if self._is_partitioned
@@ -1229,8 +1288,21 @@ class _PrimsTsMoERunnerMixin:
             if self._partition_strategy == "tp_n_tp_n"
             else self.hidden_size
         )
-        _validate_swap_ab_cluster_span(fc1_cfg, fc1_width)
-        _validate_swap_ab_cluster_span(fc2_cfg, fc2_width)
+        for cfg, in_hidden, out_hidden in (
+            (fc1_cfg, self.hidden_size, fc1_width),
+            (fc2_cfg, local_intermediate, fc2_width),
+        ):
+            if cfg.is_swap_ab:
+                _validate_swap_ab_cluster_span(cfg, out_hidden)
+            elif cfg.is_rubin_nvfp4_batch_m:
+                _runtime_config(cfg, in_hidden, out_hidden=out_hidden)
+
+    def _check_tactic_geometry(self, tactic, moe_inputs, kwargs=None):
+        pair = self._map_tactic(tactic, moe_inputs, kwargs)
+        fc1_cfg, fc2_cfg = pair.fc1.cfg.build(), pair.fc2.cfg.build()
+        self._check_cga_tactic(fc1_cfg, fc2_cfg)
+        if self._is_partitioned:
+            self._check_partition_tactic(fc1_cfg, fc2_cfg)
 
     def _filter_partition_geometry_tactics(
         self, tactics: List[Any], inputs: List[torch.Tensor], cache_key: tuple
@@ -1251,12 +1323,7 @@ class _PrimsTsMoERunnerMixin:
         dropped = 0
         for tactic in tactics:
             try:
-                pair = self._map_tactic(tactic, moe_inputs)
-                fc1_cfg = pair.fc1.cfg.build()
-                fc2_cfg = pair.fc2.cfg.build()
-                self._check_cga_tactic(fc1_cfg, fc2_cfg)
-                if self._is_partitioned:
-                    self._check_partition_tactic(fc1_cfg, fc2_cfg)
+                self._check_tactic_geometry(tactic, moe_inputs)
             except ValueError as exc:
                 dropped += 1
                 logger.debug(
@@ -1307,7 +1374,9 @@ class _PrimsTsMoERunnerMixin:
                     f"{self.__class__.__name__} tactic {tactic}: {exc}"
                 )
 
-        # Compilation is mostly host-side; fan out tactics when there are several.
+        tactics = _node_rank_rotated(tactics)
+        # Threads can overlap tactic preparation and cache loads. CuTe compiler
+        # entry is serialized within a process; different ranks compile independently.
         max_workers = min(4, max(1, len(tactics)))
         if max_workers == 1 or len(tactics) <= 1:
             for tactic in tactics:
@@ -1318,6 +1387,22 @@ class _PrimsTsMoERunnerMixin:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 list(pool.map(_precompile_one, tactics))
         return True
+
+
+def _node_rank_rotated(items: List[Any]) -> List[Any]:
+    """``items`` rotated by this process's share of the node's local ranks.
+
+    Compiled GEMMs persist on disk and every process loads what another one
+    has already compiled. Ranks that tune the same tactics then start their
+    precompile at different places and compile disjoint GEMMs side by side
+    instead of the same ones in step.
+    """
+    rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    if world <= 1 or not 0 <= rank < world:
+        return list(items)
+    start = len(items) * rank // world
+    return list(items[start:]) + list(items[:start])
 
 
 class PrimsTsBf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
@@ -1582,6 +1667,7 @@ class PrimsTsBf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 kwargs["enable_pdl"],
                 False,
                 None,
+                kwargs.get("zero_rows_without_local_expert", True),
             )
             return []
         return [gemm2_output, expert_weights, expanded_idx_to_permuted_idx]
@@ -1611,7 +1697,9 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         weight_layout: int = WeightLayout.MajorK,
         use_per_token_scaling: bool = False,
         num_experts: Optional[int] = None,
+        use_fused_finalize: bool = True,
     ):
+        self.use_fused_finalize = use_fused_finalize
         self.moe_op = moe_op
         self.top_k = top_k
         self.num_local_experts = num_local_experts
@@ -1640,6 +1728,8 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                     if uses_per_token_scaling
                     else int(extras.get("per_token_sf_dtype", 1))
                 ),
+                use_fused_finalize=common["sm_arch"] == 107
+                and fused_finalize_requested(self, kwargs),
             )
         )
 
@@ -1678,6 +1768,7 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             else 1
         )
         gemm_config_flags = _gemm_config_flags_from_static_extras(self)
+        use_fused_finalize = sm_arch == 107 and fused_finalize_requested(self)
         instance_key = (
             self.dtype_act,
             self.dtype_weights,
@@ -1697,6 +1788,7 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             uses_per_token_scaling,
             per_token_sf_dtype,
             _gemm_config_flags_cache_key(gemm_config_flags),
+            use_fused_finalize,
         )
         if instance_key not in PrimsTsNvfp4MoERunner.valid_tactics_dict:
             try:
@@ -1710,6 +1802,7 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                     weight_layout=int(self.weight_layout),
                     use_per_token_sf_b=uses_per_token_scaling,
                     per_token_sf_dtype=per_token_sf_dtype,
+                    use_fused_finalize=use_fused_finalize,
                     **gemm_config_flags,
                 )
             except Exception as exc:
@@ -1753,10 +1846,58 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 f"Config not supported by Prims-TS NVFP4 kernel ({reason})"
             )
 
+        routing_metadata = kwargs.get("routing_metadata")
+        if routing_metadata is not None and routing_metadata.tile_n != pair.tile_n:
+            raise ValueError(
+                f"routing_metadata tile_n={routing_metadata.tile_n} does not match "
+                f"the tactic's tile_n={pair.tile_n}"
+            )
+        fc1_cfg = pair.fc1.cfg.build()
+        fc2_cfg = pair.fc2.cfg.build()
+        # Routing and finalization use the PDL mode resolved for both GEMMs.
+        kwargs["enable_pdl"] = bool(fc1_cfg.use_pdl)
+        fuse_finalize = False
+        if fused_finalize_requested(self, kwargs) and supports_fused_finalize(fc2_cfg):
+            fc2_cfg = _fused_finalize_config(fc2_cfg)
+            fuse_finalize = bool(fc2_cfg.fuse_moe_finalize)
+        if fuse_finalize and routing_metadata is not None:
+            raise ValueError(
+                "routing_metadata requires use_fused_finalize=False: fused finalize "
+                "reads a route map only the routing kernel writes"
+            )
+
+        # Reject unsupported views before routing or zeroing can modify output.
+        if fuse_finalize:
+            from .finalize import _overlapping_bytes
+
+            _validate_finalize_output(
+                output,
+                num_tokens=num_tokens,
+                hidden_size=self.hidden_size,
+                device=hidden_states.device,
+                output2_scale_scalar=kwargs.get("output2_scale_scalar"),
+            )
+            # FC2 needs aligned coefficients that survive output zeroing.
+            # Disjoint aligned caller buffers retain the zero-copy path.
+            if (
+                moe_inputs.expert_weights is not None
+                and moe_inputs.expert_weights.dtype == torch.bfloat16
+                and (
+                    moe_inputs.expert_weights.data_ptr() % 16
+                    or _overlapping_bytes(output, moe_inputs.expert_weights)
+                )
+            ):
+                moe_inputs.expert_weights = moe_inputs.expert_weights.clone()
+
         torch_stream = torch.cuda.current_stream(device=hidden_states.device)
         stream = cuda_drv.CUstream(torch_stream.cuda_stream)
         topk_ids, expert_weights_in = _staged_routing_io(moe_inputs, kwargs)
-        routing_out = self.moe_op.trtllm_moe_run_routing_fp4_nvfp4(
+        run_routing = (
+            self.moe_op.trtllm_moe_run_routing_fp4_nvfp4_fused_finalize
+            if fuse_finalize
+            else self.moe_op.trtllm_moe_run_routing_fp4_nvfp4
+        )
+        routing_out = run_routing(
             moe_inputs.routing_logits,
             kwargs["routing_bias"],
             topk_ids,
@@ -1784,8 +1925,12 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             int(kwargs.get("weight_layout", self.weight_layout)),
             int(self.activation_type),
             kwargs.get("norm_topk_prob", True),
+            # Prebuilt metadata for the tactic's tile replaces the routing kernel.
+            [] if routing_metadata is None else list(routing_metadata.tensors()),
             kwargs.get("routing_replay_out"),
         )
+        routing_tensors = _torch_views_of_ffi_tensors(routing_out)
+        permuted_idx_to_expanded_idx = routing_tensors.pop() if fuse_finalize else None
 
         (
             expert_weights,
@@ -1798,7 +1943,7 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             gemm1_output,
             gemm1_output_scale,
             gemm2_output,
-        ) = _torch_views_of_ffi_tensors(routing_out)
+        ) = routing_tensors
         expert_weights = _select_expert_weights(moe_inputs, expert_weights, kwargs)
         if (
             moe_inputs.routing_logits is not None
@@ -1819,8 +1964,6 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             total_num_padded_tokens,
             kwargs,
         )
-        fc1_cfg = pair.fc1.cfg.build()
-        fc2_cfg = pair.fc2.cfg.build()
         if uses_per_token_scaling and not fc1_cfg.has_output_block_scaling:
             gemm1_output = torch.empty(
                 (int(gemm1_output.shape[0]), self.intermediate_size),
@@ -1883,7 +2026,17 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         )
         fc1_hash = stable_config_hash(fc1_io["cfg"])
         fc1_fn = get_compiled_gemm(fc1_hash, "nvfp4_fc1", fc1_io, stream)
-        fc1_fn(*self._launch_args(fc1_io, stream))
+        if fuse_finalize:
+            from .finalize import zero_output_during_fc1
+
+            with zero_output_during_fc1(
+                output,
+                read_input=hidden_states,
+                read_input_scale=moe_inputs.hidden_states_scale,
+            ):
+                fc1_fn(*self._launch_args(fc1_io, stream))
+        else:
+            fc1_fn(*self._launch_args(fc1_io, stream))
 
         fc2_io_kwargs = common_io_kwargs
         if uses_per_token_scaling and fc2_cfg.has_per_token_sf_b:
@@ -1907,11 +2060,20 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 "per_token_sf_b": per_token_scale_fc2,
             }
 
-        fc2_io = build_nvfp4_launch_io(fc="fc2", cfg=fc2_cfg, **fc2_io_kwargs)
+        fc2_io = build_nvfp4_launch_io(
+            fc="fc2",
+            cfg=fc2_cfg,
+            finalize_output=output if fuse_finalize else None,
+            finalize_scales=expert_weights if fuse_finalize else None,
+            finalize_route_map=permuted_idx_to_expanded_idx,
+            **fc2_io_kwargs,
+        )
         fc2_hash = stable_config_hash(fc2_io["cfg"])
         fc2_fn = get_compiled_gemm(fc2_hash, "nvfp4_fc2", fc2_io, stream)
         fc2_fn(*self._launch_args(fc2_io, stream))
 
+        if fuse_finalize:
+            return []
         if kwargs["do_finalize"]:
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
@@ -1926,6 +2088,7 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 kwargs["enable_pdl"],
                 False,
                 None,
+                kwargs.get("zero_rows_without_local_expert", True),
             )
             return []
         return [gemm2_output, expert_weights, expanded_idx_to_permuted_idx]
@@ -1975,8 +2138,33 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
 
     def _map_tactic(self, tactic, moe_inputs, kwargs=None):
         common, bias_and_oa, _ = self._tactic_common(moe_inputs, kwargs)
-        return apply_weight_l2_policy(
+        pair = apply_weight_l2_policy(
             map_trtllm_mxfp4_mxfp8_moe_tactic(tactic, **common, **bias_and_oa)
+        )
+        return self._maybe_fuse_finalize(
+            pair, moe_inputs.hidden_states.shape[0], kwargs or {}
+        )
+
+    def _maybe_fuse_finalize(self, pair, num_tokens: int, kwargs: dict):
+        """Move the finalize of single-expert tokens into the FC2 epilogue.
+
+        Only when tokens average at most one local expert
+        (``top_k * num_local_experts <= num_experts``, as under expert
+        parallelism): with more, most tokens still need the finalize's
+        reduction, and storing every row from the epilogue only adds work.
+        Partitioned launches keep their own finalize.
+        """
+        if (
+            self._is_partitioned
+            or not kwargs.get("do_finalize", True)
+            or self.top_k * self.num_local_experts > self.num_experts
+        ):
+            return pair
+        return apply_fused_finalize(
+            pair,
+            num_tokens=num_tokens,
+            top_k=self.top_k,
+            num_local_experts=self.num_local_experts,
         )
 
     def _make_tuning_config(
@@ -2100,10 +2288,32 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         torch_stream = torch.cuda.current_stream(device=hidden_states.device)
         stream = cuda_drv.CUstream(torch_stream.cuda_stream)
 
+        def map_tactic(tactic):
+            requested_tactic = [-1, -1] if tactic == -1 else tactic
+            return self._map_tactic(requested_tactic, moe_inputs, kwargs)
+
+        # The tactics are FC1 x FC2 config pairs: compile each distinct GEMM
+        # once, through the first tactic that uses it.
+        jobs = []
+        seen = set()
         for tactic in tactics:
             try:
-                requested_tactic = [-1, -1] if tactic == -1 else tactic
-                pair = self._map_tactic(requested_tactic, moe_inputs, kwargs)
+                pair = map_tactic(tactic)
+            except Exception as exc:
+                logger.debug(
+                    "[Prims-TS MoE] Skipping MXFP4xMXFP8 precompile for tactic "
+                    f"{tactic}: {exc}"
+                )
+                continue
+            for fc, gemm in (("fc1", pair.fc1), ("fc2", pair.fc2)):
+                key = (fc, tuple(sorted(gemm.cfg.kwargs.items())))
+                if key not in seen:
+                    seen.add(key)
+                    jobs.append((tactic, fc))
+
+        for tactic, fc in _node_rank_rotated(jobs):
+            try:
+                pair = map_tactic(tactic)
                 resolved_tactic = _concrete_tactic(pair)
                 ok, reason = is_prims_ts_mxfp4_mxfp8_supported(
                     self,
@@ -2198,25 +2408,22 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                     hidden_size=self.hidden_size,
                 )
 
-                fc1_io = build_mxfp4_mxfp8_launch_io(
-                    fc="fc1", cfg=fc1_cfg, **common_io_kwargs
+                gemm_cfg = fc1_cfg if fc == "fc1" else fc2_cfg
+                if fc == "fc2" and fc2_cfg.fused_finalize_top_k:
+                    common_io_kwargs.update(
+                        finalize_output=moe_inputs.output,
+                        expanded_idx_to_permuted_idx=_expanded_idx_to_permuted_idx,
+                        expert_weights=_select_expert_weights(
+                            moe_inputs, _expert_weights, kwargs
+                        ),
+                    )
+                gemm_io = build_mxfp4_mxfp8_launch_io(
+                    fc=fc, cfg=gemm_cfg, **common_io_kwargs
                 )
-                fc1_hash = stable_config_hash(fc1_io["cfg"])
                 get_compiled_gemm(
-                    fc1_hash,
-                    "mxfp4_mxfp8_fc1",
-                    fc1_io,
-                    stream,
-                )
-
-                fc2_io = build_mxfp4_mxfp8_launch_io(
-                    fc="fc2", cfg=fc2_cfg, **common_io_kwargs
-                )
-                fc2_hash = stable_config_hash(fc2_io["cfg"])
-                get_compiled_gemm(
-                    fc2_hash,
-                    "mxfp4_mxfp8_fc2",
-                    fc2_io,
+                    _gemm_config_hash(gemm_io),
+                    f"mxfp4_mxfp8_{fc}",
+                    gemm_io,
                     stream,
                 )
                 torch_stream.synchronize()
@@ -2371,11 +2578,33 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc1_fn = get_compiled_gemm(fc1_hash, "mxfp4_mxfp8_fc1", fc1_io, stream)
         fc1_fn(*self._launch_args(fc1_io, stream))
 
+        fused_finalize = bool(fc2_cfg.fused_finalize_top_k)
+        if fused_finalize:
+            common_io_kwargs.update(
+                finalize_output=output,
+                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+                expert_weights=expert_weights,
+            )
         fc2_io = build_mxfp4_mxfp8_launch_io(fc="fc2", cfg=fc2_cfg, **common_io_kwargs)
-        fc2_hash = stable_config_hash(fc2_io["cfg"])
+        fc2_hash = _gemm_config_hash(fc2_io)
         fc2_fn = get_compiled_gemm(fc2_hash, "mxfp4_mxfp8_fc2", fc2_io, stream)
         fc2_fn(*self._launch_args(fc2_io, stream))
 
+        if fused_finalize:
+            self.moe_op.trtllm_moe_run_finalize_multi_expert_tokens(
+                gemm2_output,
+                output,
+                expert_weights,
+                expanded_idx_to_permuted_idx,
+                total_num_padded_tokens,
+                num_tokens,
+                kwargs["num_experts"],
+                self.top_k,
+                self.hidden_size,
+                kwargs["enable_pdl"],
+                kwargs.get("zero_rows_without_local_expert", True),
+            )
+            return []
         if kwargs["do_finalize"]:
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
@@ -2390,6 +2619,7 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 kwargs["enable_pdl"],
                 False,
                 None,
+                kwargs.get("zero_rows_without_local_expert", True),
             )
             return []
         return [gemm2_output, expert_weights, expanded_idx_to_permuted_idx]
@@ -2664,6 +2894,7 @@ class PrimsTsMxfp4Bf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 kwargs["enable_pdl"],
                 False,
                 None,
+                kwargs.get("zero_rows_without_local_expert", True),
             )
             return []
         return [gemm2_output, expert_weights, expanded_idx_to_permuted_idx]
@@ -3032,6 +3263,7 @@ class PrimsTsFp8PerTensorMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 kwargs["enable_pdl"],
                 kwargs.get("use_routing_scales_on_input", False),
                 None,
+                kwargs.get("zero_rows_without_local_expert", True),
             )
             return []
         return [gemm2_output, expert_weights, expanded_idx_to_permuted_idx]
@@ -3378,6 +3610,7 @@ class PrimsTsFp8BlockScaleMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 kwargs["enable_pdl"],
                 False,
                 None,
+                kwargs.get("zero_rows_without_local_expert", True),
             )
             return []
         return [gemm2_output, expert_weights, expanded_idx_to_permuted_idx]

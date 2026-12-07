@@ -660,8 +660,8 @@ def test_tp_n_tp_k_without_finalize_reduces_partials():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("enable_pdl", (False, True))
-def test_partitioned_finalize_forwards_enable_pdl(enable_pdl):
+@pytest.mark.parametrize(("enable_pdl", "zero_rows"), ((False, True), (True, False)))
+def test_partitioned_finalize_forwards_enable_pdl_and_zero_rows(enable_pdl, zero_rows):
     class Module:
         def trtllm_moe_run_finalize(self, *args):
             self.args = args
@@ -689,10 +689,12 @@ def test_partitioned_finalize_forwards_enable_pdl(enable_pdl):
             num_experts=8,
             do_finalize=True,
             enable_pdl=enable_pdl,
+            zero_rows_without_local_expert=zero_rows,
         )
         == []
     )
     assert module.args[9] is enable_pdl
+    assert module.args[12] is zero_rows
 
 
 def _materialize_bf16_partition_execution(strategy: str):
@@ -1625,7 +1627,7 @@ def test_gemm_launches_use_local_expert_count():
         "build_fp8_block_scale_launch_io": 2,
         "build_fp8_per_tensor_launch_io": 2,
         "build_mxfp4_bf16_launch_io": 2,
-        "build_mxfp4_mxfp8_launch_io": 4,
+        "build_mxfp4_mxfp8_launch_io": 3,
         "build_nvfp4_launch_io": 2,
     }
     direct_values = [
@@ -1685,7 +1687,7 @@ def test_prims_ts_ops_forward_routing_mode_to_tuning():
             and node.func.attr == "_make_tuning_config"
         )
 
-    assert len(calls) == 5
+    assert len(calls) == 4  # bf16 1, fp4 1 (_fp4_moe_setup), fp8 2
     assert all(
         any(keyword.arg == "routing_input_mode" for keyword in call.keywords)
         for call in calls
@@ -1777,3 +1779,42 @@ def test_select_expert_weights_ignores_1d_autotune_placeholder():
         {"routing_input_mode": RoutingInputMode.PackedPrecomputed},
     )
     assert picked is routed
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("sm_arch", [100, 103, 107])
+def test_nvfp4_finalize_modes_only_affect_rubin_tuning_keys(monkeypatch, sm_arch):
+    monkeypatch.setattr(runner_module, "_sm_arch_for_tensor", lambda _: sm_arch)
+    runner = runner_module.PrimsTsNvfp4MoERunner(
+        None, top_k=2, num_local_experts=8, hidden_size=1024, intermediate_size=512
+    )
+    inputs = MoeRunnerInputs(
+        output=torch.empty(32, 1024, dtype=torch.bfloat16),
+        routing_logits=torch.empty(32, 8),
+        topk_ids=torch.empty(0, dtype=torch.int32),
+        expert_weights=torch.empty(0, dtype=torch.bfloat16),
+        hidden_states=torch.empty(32, 512, dtype=torch.uint8),
+        hidden_states_scale=torch.empty(0),
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    ).to_list()
+    keys = []
+    for do_finalize, use_fused_finalize, deterministic in (
+        (True, True, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
+    ):
+        monkeypatch.setattr(
+            torch,
+            "are_deterministic_algorithms_enabled",
+            lambda value=deterministic: value,
+        )
+        runner.set_cache_key_static_extras(
+            do_finalize=do_finalize, use_fused_finalize=use_fused_finalize
+        )
+        keys.append(runner.get_cache_key_extras(inputs))
+    assert len(set(keys)) == (len(keys) if sm_arch == 107 else 1)
+    assert dict(keys[0])["prims_ts_moe_config_version"] == (
+        14 if sm_arch == 107 else 11
+    )

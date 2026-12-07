@@ -38,6 +38,8 @@ def _legacy_knobs(config):
 class BlackwellEpTuningMixin:
     """Freeze a prepared plan while leaving arithmetic in its original backend."""
 
+    _default_knobs_from_cache = False
+
     def ep_weight_pack(self, weights):
         # The outer selector accepts [up, gate]; Mega kernels accept [gate, up].
         import torch
@@ -113,7 +115,9 @@ class BlackwellEpTuningMixin:
         if hasattr(workspace, "_frontend"):
             knobs = _legacy_knobs(workspace._frontend.config)
         else:
-            from .....kernel_src.sm100.next_cutedsl_megamoe.shim.tuning import knob_keys
+            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
+                knob_keys,
+            )
 
             knobs = {
                 name: getattr(workspace.config, name)
@@ -130,7 +134,9 @@ class BlackwellEpTuningMixin:
         name = type(frontend.config).__name__
         if name == "MegaMoEBf16Nvfp4Config":
             import torch
-            from .....cute_dsl.megamoe.bf16_nvfp4.frontend import MegaMoEBf16Nvfp4Inputs
+            from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4.frontend import (
+                MegaMoEBf16Nvfp4Inputs,
+            )
 
             staging = workspace._staging_inputs
             n = workspace.num_max_tokens if staging is None else staging[0].shape[0]
@@ -155,41 +161,43 @@ class BlackwellEpTuningMixin:
                 )
             )
             return
-        from .....kernel_src.sm100 import cutedsl_megamoe as api
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification as api
 
         launchers = {
             "MegaMoEBf16Config": api.bf16_mega_launch_thunk,
             "MegaMoENvfp4Config": api.nvfp4_mega_launch_thunk,
-            "MegaMoEMxfp8Config": api.mxfp8_mega_launch_thunk,
             "MegaMoEBf16Mxfp8Config": api.bf16_mxfp8_mega_launch_thunk,
         }
         launchers[name](*weights, workspace)
 
     def ep_force_tune(self, workspace, tensors, weights, output):
-        if hasattr(workspace, "_frontend"):
-            # Legacy's native tuner already uses staged, collective preparation.
-            self._autotune_pending = True
-            self.stage_inputs(tensors, workspace, quantize_input=True)
-            self.compute(workspace, weights, output=output)
-            return
         from flashinfer.autotuner import AutoTuner
         from .forward_tuning import ForwardExecution
-        from .....kernel_src.sm100.next_cutedsl_megamoe.shim.tuning_protocol import (
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
+            _prepare_collectively,
+        )
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning_protocol import (
             NAMESPACE,
             BlackwellTuningProtocol,
         )
 
-        self.stage_inputs(tensors, workspace, quantize_input=True)
         execution = ForwardExecution(self, tensors, quantize_input=True, output=output)
+        group = self.ep_comm_group if self.ep_world_size > 1 else None
+
+        def prepare_inputs():
+            execution.prepare_trial_output()
+            self.stage_inputs(tensors, workspace, quantize_input=True)
+
+        _prepare_collectively(prepare_inputs, self.ep_world_size, group)
         AutoTuner.get().choose_with_protocol(
             NAMESPACE,
             BlackwellTuningProtocol(
-                output,
+                execution.output,
                 *weights,
                 workspace,
                 num_tokens=tensors.num_tokens,
                 install_winner=True,
-                process_group=self.ep_comm_group if self.ep_world_size > 1 else None,
+                process_group=group,
                 allow_nondeterministic=getattr(
                     self._config, "enable_in_kernel_fc2_reduce", False
                 ),

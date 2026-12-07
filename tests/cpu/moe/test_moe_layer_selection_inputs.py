@@ -532,3 +532,55 @@ def test_warmup_selects_ahead_and_replaces_the_cached_winner(monkeypatch):
         layer.warmup(_degenerate(6), WEIGHTS, expert_load=load, use_pack_values=True)
     with pytest.raises(ValueError, match="shape"):
         layer.warmup(_degenerate(6), WEIGHTS, expert_load=load[:-1])
+
+
+def test_layer_device_capture_defers_representative_selection(monkeypatch):
+    from flashinfer.testing import utils as testing_utils
+
+    layer = _layer(monkeypatch)
+    capturing = [True]
+    synthesized, tuned, looked_up = [], [], []
+    make_pack = layer_module.representative_pack
+    choose_one = layer.tuner.choose_one
+
+    def representative(*args, **kwargs):
+        assert not capturing[0], "representative inputs generated during capture"
+        synthesized.append(args[0])
+        return make_pack(*args, **kwargs)
+
+    def choose(**kwargs):
+        assert not capturing[0], "tactics tuned during capture"
+        tuned.append(kwargs["runners"][0].backend_key)
+        return choose_one(**kwargs)
+
+    def bench(fn, **kwargs):
+        assert not capturing[0], "candidates timed during capture"
+        return _fake_bench(fn, **kwargs)
+
+    monkeypatch.setattr(
+        layer_module, "_stream_capturing", lambda device=None: capturing[0]
+    )
+    # A different current device does not report the layer device's capture.
+    monkeypatch.setattr(layer_module, "is_capturing", lambda act: False)
+    monkeypatch.setattr(layer_module, "representative_pack", representative)
+    monkeypatch.setattr(layer.tuner, "choose_one", choose)
+    monkeypatch.setattr(testing_utils, "bench_gpu_time", bench)
+    monkeypatch.setattr(
+        layer,
+        "_capture_tactic",
+        lambda runner, inputs: looked_up.append(runner.backend_key) or -1,
+    )
+
+    caller = _degenerate(6)
+    layer(caller, WEIGHTS)
+    assert layer.winner_backend == "shared_experts"
+    assert looked_up == ["shared_experts"] and synthesized == tuned == []
+    with pytest.raises(RuntimeError, match="capture"):
+        layer.warmup(caller, WEIGHTS)
+
+    capturing[0] = False
+    layer(caller, WEIGHTS)
+    assert layer.winner_backend == "spread"
+    assert synthesized == [caller] and tuned == ["shared_experts", "spread"]
+    layer(caller, WEIGHTS)
+    assert synthesized == [caller] and len(tuned) == 2

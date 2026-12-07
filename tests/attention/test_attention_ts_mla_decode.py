@@ -48,31 +48,33 @@ from flashinfer.attention.prims_ts import (
     MLAAttentionTuning,
     batch_mla_decode_with_paged_kv_cache,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.config import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
     make_mla_decode_config,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.kernel import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
     build_mla_decode_task_manager,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.resources import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.work_queue import (
     MlaWorkQueue,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.kernel_policy import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.selection import (
     select_mla_ts_kernel,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.helpers.query import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.device.query import (
     FlatQueryTileLayout,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.config import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.config import (
     make_throughput_latency_mla_config,
 )
-from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.parallel_reduction import (
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.parallel_reduction import (
     GMEM_REDUCTION_RUNTIME_SPLIT_WINDOWS,
 )
 from flashinfer.mla import (
     get_prims_ts_batch_mla_decode_workspace_size,
 )
-import flashinfer.attention.prims_ts.mla_decode as mla_decode_module
+import flashinfer.attention.prims_ts.variants.mla_decode as mla_decode_module
+import flashinfer.attention.prims_ts.variants.mla_decode.launch as mla_launch
+import flashinfer.attention.prims_ts.variants.mla_decode.sparse_plan as mla_sparse
 
 
 _REQUIRES_PRIMTS_GPU = pytest.mark.skipif(
@@ -137,6 +139,19 @@ _INTERNAL_TUNING_TOKEN_SEQUENCES = (
     ("single", "kv"),
     ("tensor", "cores"),
 )
+
+
+_MLA_MODULES = (mla_decode_module, mla_launch, mla_sparse)
+
+
+def _patch_mla(monkeypatch, name, value):
+    """Patch a helper in every split module that looks it up."""
+    patched = False
+    for module in _MLA_MODULES:
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
+            patched = True
+    assert patched, name
 
 
 @pytest.mark.parametrize(
@@ -896,8 +911,8 @@ def _run_standalone(
 
 
 def _policy_dict(wrapper) -> dict[str, object]:
-    assert wrapper._plan_state is not None
-    policy = dict(wrapper._plan_state.policy)
+    assert wrapper.plan_state is not None
+    policy = dict(wrapper.plan_state.policy)
     assert policy["source"] == "auto"
     return policy
 
@@ -1205,8 +1220,47 @@ def _schedule_slot(entry):
     return id(resource), schedule_stage, call_id
 
 
-def _empty_mla_runtime() -> mla_decode_module._MLARuntime:
-    return mla_decode_module._MLARuntime(
+def _work_tile_head_tail(task):
+    """Return ``(skip_if, [(resource, stage, is_skippable), ...])`` for a task.
+
+    The entries are the persistent work tile's HEAD/TAIL steps, i.e. those
+    outside the K ``DomainLoop``. DSL < 4.9 tasks keep them in
+    ``head/tail_schedule_list``; tree-walking tasks keep a schedule tree where
+    ``skippable()`` regions are ``SKIPPABLE`` conditional blocks.
+    """
+    if hasattr(task, "head_schedule_list"):
+        return task.skip_if, [
+            (entry[0], entry[1], _schedule_slot(entry) in skippable_slots)
+            for entries, skippable_slots in (
+                (task.head_schedule_list, task.skippable_head_slots),
+                (task.tail_schedule_list, task.skippable_tail_slots),
+            )
+            for entry in entries
+        ]
+    from cutlass.experimental.task_scheduling.enums import SKIPPABLE
+    from cutlass.experimental.task_scheduling.schedule_builder import (
+        ConditionalBlock,
+        DomainLoop,
+        Step,
+    )
+
+    def walk(nodes, skippable):
+        for node in nodes:
+            if isinstance(node, Step):
+                yield (node.memory_resource, node.schedule_stage, skippable)
+            elif isinstance(node, ConditionalBlock):
+                yield from walk(node.body, skippable or node.condition is SKIPPABLE)
+            elif not isinstance(node, DomainLoop) and hasattr(node, "body"):
+                yield from walk(node.body, skippable)
+
+    work_tile_loop = task._find_work_tile_loop()
+    if work_tile_loop is None:
+        return None, []
+    return work_tile_loop.skip_if, list(walk(work_tile_loop.body, False))
+
+
+def _empty_mla_runtime() -> mla_launch.MLARuntime:
+    return mla_launch.MLARuntime(
         query=torch.empty(8),
         normalized_cache=torch.empty(8),
         out=torch.empty(8),
@@ -1219,15 +1273,13 @@ def _empty_mla_runtime() -> mla_decode_module._MLARuntime:
 def test_attention_ts_mla_trusted_workspace_size(monkeypatch):
     """Trusted sizing reuses the same policy without repeated host checks."""
     from contextlib import nullcontext
-    from flashinfer.attention.prims_ts import _hardware
+    from flashinfer.attention.prims_ts.common import hardware as _hardware
 
     monkeypatch.setattr(torch.cuda, "device", lambda *_: nullcontext())
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
-    monkeypatch.setattr(
-        mla_decode_module, "get_max_active_clusters", lambda size: 148 // size
-    )
+    _patch_mla(monkeypatch, "get_max_active_clusters", lambda size: 148 // size)
     monkeypatch.setattr(_hardware, "get_max_active_clusters", lambda size: 148 // size)
-    monkeypatch.setattr(mla_decode_module, "get_device_sm_count", lambda *_: 148)
+    _patch_mla(monkeypatch, "get_device_sm_count", lambda *_: 148)
     args = dict(
         batch_size=2,
         num_qo_heads=96,
@@ -1237,10 +1289,11 @@ def test_attention_ts_mla_trusted_workspace_size(monkeypatch):
         max_q_len=8,
         max_kv_len=8192,
         q_dtype=_FP8,
-        use_kv_bounds=True,
+        cp_world=8,
+        cp_interleave_size=128,
         device="cuda:0",
     )
-    cache = mla_decode_module._resolve_mla_decode_launch_spec
+    cache = mla_launch.resolve_mla_decode_launch_spec
     cache.cache_clear()
     try:
         # A cold trusted call must still populate the ordinary policy cache.
@@ -1252,17 +1305,17 @@ def test_attention_ts_mla_trusted_workspace_size(monkeypatch):
             pytest.fail("trusted workspace sizing must not repeat validation")
 
         for name in (
-            "_validate_positive_int",
-            "_validate_mla_dims",
-            "_validate_page_size",
-            "_validate_mla_max_kv_len",
-            "_validate_mla_query_head_extent",
-            "_validate_mask",
-            "_validate_mla_dtype_pair",
-            "_validate_runtime_device",
-            "_make_mla_workspace_layout",
+            "validate_positive_int",
+            "validate_mla_dims",
+            "validate_page_size",
+            "validate_mla_max_kv_len",
+            "validate_mla_query_head_extent",
+            "validate_mask",
+            "validate_mla_dtype_pair",
+            "validate_runtime_device",
+            "make_mla_workspace_layout",
         ):
-            monkeypatch.setattr(mla_decode_module, name, unexpected_check)
+            _patch_mla(monkeypatch, name, unexpected_check)
         monkeypatch.setattr(torch.cuda, "get_device_capability", unexpected_check)
         assert (
             get_prims_ts_batch_mla_decode_workspace_size(**args, validate=False)
@@ -1272,6 +1325,14 @@ def test_attention_ts_mla_trusted_workspace_size(monkeypatch):
         assert after.misses == before.misses == 1
         assert after.currsize == before.currsize == 1
         assert after.hits == before.hits + 2
+        with pytest.raises(TypeError, match="cp_world"):
+            get_prims_ts_batch_mla_decode_workspace_size(
+                **(args | {"cp_world": True}), validate=False
+            )
+        with pytest.raises(ValueError, match="cp_world.*cp_interleave_size"):
+            get_prims_ts_batch_mla_decode_workspace_size(
+                **(args | {"cp_interleave_size": 2**30}), validate=False
+            )
     finally:
         cache.cache_clear()
 
@@ -1343,7 +1404,8 @@ def test_attention_ts_mla_wrapper_uses_compile_oriented_contract():
         "softmax_scale",
         "output_scale",
         "lse_mode",
-        "use_kv_bounds",
+        "cp_world",
+        "cp_interleave_size",
         "zero_empty_rows",
         "workspace_buffer",
         "validate",
@@ -1364,7 +1426,7 @@ def test_attention_ts_mla_wrapper_uses_compile_oriented_contract():
         "block_tables",
         "seq_lens_kv",
         "qo_indptr",
-        "kv_bounds",
+        "cp_rank",
     ):
         assert request_metadata not in plan_parameters
 
@@ -1377,7 +1439,7 @@ def test_attention_ts_mla_wrapper_uses_compile_oriented_contract():
         "seq_lens_kv",
         "qo_indptr",
         "max_q_len",
-        "kv_bounds",
+        "cp_rank",
         "softmax_scale",
         "output_scale",
         "out",
@@ -1390,10 +1452,21 @@ def test_attention_ts_mla_wrapper_uses_compile_oriented_contract():
     assert run_parameters["qo_indptr"].kind is inspect.Parameter.KEYWORD_ONLY
     assert run_parameters["validate"].kind is inspect.Parameter.KEYWORD_ONLY
     assert run_parameters["validate"].default is True
-    assert plan_parameters["use_kv_bounds"].default is False
+    assert plan_parameters["cp_world"].default == 1
+    assert plan_parameters["cp_interleave_size"].default == 1
     assert plan_parameters["zero_empty_rows"].default is True
-    assert run_parameters["kv_bounds"].default is None
-    assert run_parameters["kv_bounds"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert run_parameters["cp_rank"].default == 0
+    assert run_parameters["cp_rank"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert "cp_rank" not in mla_launch.MLADecodeCompileSpec.__dataclass_fields__
+    for surface in (
+        BatchMLADecodePagedTSWrapper.plan,
+        BatchMLADecodePagedTSWrapper.run,
+        batch_mla_decode_with_paged_kv_cache,
+        get_prims_ts_batch_mla_decode_workspace_size,
+    ):
+        assert {"kv_bounds", "use_kv_bounds", "seq_lens_kv_global"}.isdisjoint(
+            inspect.signature(surface).parameters
+        )
 
 
 def test_attention_ts_mla_decode_wrapper_trace_names_softmax_rescale_threshold_log2():
@@ -1415,16 +1488,14 @@ def test_attention_ts_mla_decode_wrapper_trace_names_softmax_rescale_threshold_l
         kv_lora_rank=_LATENT_DIM,
         qk_rope_head_dim=_ROPE_DIM,
     )
-    wrapper._plan_state = SimpleNamespace(**state, softmax_rescale_threshold_log2=0.0)
+    wrapper.plan_state = SimpleNamespace(**state, softmax_rescale_threshold_log2=0.0)
     exact = fi_trace(wrapper.run, **kwargs)
-    wrapper._plan_state = SimpleNamespace(**state, softmax_rescale_threshold_log2=2.5)
+    wrapper.plan_state = SimpleNamespace(**state, softmax_rescale_threshold_log2=2.5)
     skipped = fi_trace(wrapper.run, **kwargs)
     assert "_rescale_thr" not in exact["name"]
     assert "_rescale_thr2p5" in skipped["name"]
     assert "softmax_rescale_threshold_log2:2.5" in skipped["tags"]
-    wrapper._plan_state = SimpleNamespace(
-        **state, softmax_rescale_threshold_log2=2.5001
-    )
+    wrapper.plan_state = SimpleNamespace(**state, softmax_rescale_threshold_log2=2.5001)
     nearby = fi_trace(wrapper.run, **kwargs)
     assert nearby["name"] != skipped["name"]
     assert not any(
@@ -1458,14 +1529,15 @@ def test_attention_ts_mla_decode_bound_wrapper_trace_uses_plan_state():
     with pytest.raises(RuntimeError, match=r"plan\(\) must be called before run\(\)"):
         fi_trace(wrapper.run, **kwargs)
 
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         packed_query=True,
         mask_type="causal",
         max_q_len=3,
         max_kv_len=64,
         kv_lora_rank=_LATENT_DIM,
         qk_rope_head_dim=_ROPE_DIM,
-        use_kv_bounds=False,
+        cp_world=1,
+        cp_interleave_size=1,
     )
     for required_name in ("block_tables", "seq_lens_kv", "qo_indptr"):
         incomplete_kwargs = dict(kwargs)
@@ -1538,25 +1610,20 @@ def test_attention_ts_mla_bf16_clc_skipped_tiles_preserve_progress():
     queue_entries = 0
     throttle_stages = set()
     for task in task_manager.tasks:
-        assert task.skip_if is not None
-        for entries, skippable_slots in (
-            (task.head_schedule_list, task.skippable_head_slots),
-            (task.tail_schedule_list, task.skippable_tail_slots),
-        ):
-            for entry in entries:
-                resource, stage, _, _ = entry
-                is_skippable = _schedule_slot(entry) in skippable_slots
-                if resource is work_queue:
-                    # A zero-K tile still has to fetch and retire its CLC work.
-                    assert not is_skippable
-                    queue_entries += 1
-                elif resource.name == "work_throttle":
-                    # Both sides of the cross-CTA throttle disappear together.
-                    assert is_skippable
-                    throttle_stages.add(stage.name)
-                elif not is_skippable:
-                    # Register initializers must dominate the loop and tail.
-                    assert stage.name in {"ProducerAuxWork", "ConsumerAuxWork"}
+        skip_if, entries = _work_tile_head_tail(task)
+        assert skip_if is not None
+        for resource, stage, is_skippable in entries:
+            if resource is work_queue:
+                # A zero-K tile still has to fetch and retire its CLC work.
+                assert not is_skippable
+                queue_entries += 1
+            elif resource.name == "work_throttle":
+                # Both sides of the cross-CTA throttle disappear together.
+                assert is_skippable
+                throttle_stages.add(stage.name)
+            elif not is_skippable:
+                # Register initializers must dominate the loop and tail.
+                assert stage.name in {"ProducerAuxWork", "ConsumerAuxWork"}
 
     assert queue_entries
     assert {
@@ -1574,15 +1641,15 @@ def test_attention_ts_mla_run_requires_plan():
         wrapper.run(None, None, None, None)
 
 
-@pytest.mark.parametrize("use_kv_bounds", (False, True))
+@pytest.mark.parametrize("cp_world", (1, 8))
 def test_attention_ts_mla_run_validate_false_bypasses_explicit_validators(
     monkeypatch,
-    use_kv_bounds,
+    cp_world,
 ):
     """Leave validation outside compiled and captured MLA run regions."""
 
     wrapper = BatchMLADecodePagedTSWrapper()
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         device=torch.device("cpu"),
         batch_size=1,
         num_qo_heads=8,
@@ -1600,11 +1667,12 @@ def test_attention_ts_mla_run_validate_false_bypasses_explicit_validators(
         lse_mode="none",
         softmax_scale=1.0,
         output_scale=1.0,
-        use_kv_bounds=use_kv_bounds,
+        cp_world=cp_world,
+        cp_interleave_size=128,
     )
     runtime = _empty_mla_runtime()
     sentinel = torch.empty(1)
-    bounds = torch.ones(1, dtype=torch.int32) if use_kv_bounds else None
+    cp_rank = cp_world - 1
 
     def fail_validation(*args, **kwargs):
         pytest.fail("validate=False must bypass explicit runtime validators")
@@ -1614,15 +1682,14 @@ def test_attention_ts_mla_run_validate_false_bypasses_explicit_validators(
         return runtime
 
     def launch(*args, **kwargs):
-        assert kwargs["kv_bounds"] is bounds
+        assert kwargs["cp_rank"] == cp_rank
         return sentinel
 
-    monkeypatch.setattr(mla_decode_module, "_prepare_mla_runtime", prepare_runtime)
-    monkeypatch.setattr(
-        mla_decode_module, "_validate_mla_run_metadata", fail_validation
-    )
-    monkeypatch.setattr(mla_decode_module, "_launch_mla_decode", launch)
+    _patch_mla(monkeypatch, "prepare_mla_runtime", prepare_runtime)
+    _patch_mla(monkeypatch, "validate_mla_run_metadata", fail_validation)
+    _patch_mla(monkeypatch, "launch_mla_decode", launch)
     monkeypatch.setattr(torch.Tensor, "tolist", fail_validation)
+    monkeypatch.setattr(torch.Tensor, "item", fail_validation)
 
     tensor = torch.empty((1, 1, 8, _LATENT_DIM + _ROPE_DIM))
     assert (
@@ -1632,12 +1699,64 @@ def test_attention_ts_mla_run_validate_false_bypasses_explicit_validators(
             tensor,
             tensor,
             validate=False,
-            kv_bounds=bounds,
+            cp_rank=cp_rank,
         )
         is sentinel
     )
     with pytest.raises(TypeError, match="validate must be a bool"):
         wrapper.run(tensor, tensor, tensor, tensor, validate=0)
+    for bad_rank in (-1, cp_world):
+        with pytest.raises(ValueError, match="cp_rank"):
+            wrapper.run(
+                tensor, tensor, tensor, tensor, cp_rank=bad_rank, validate=False
+            )
+    with pytest.raises(TypeError, match="cp_rank"):
+        wrapper.run(tensor, tensor, tensor, tensor, cp_rank=True, validate=False)
+
+
+def test_attention_ts_mla_cp_metadata_validates_actual_rank_capacity(monkeypatch):
+    """Global lengths may exceed local capacity; active pages depend on rank."""
+    _patch_mla(
+        monkeypatch, "validate_mla_metadata", lambda *_: (torch.device("cpu"), 2, 1)
+    )
+    _patch_mla(monkeypatch, "validate_mla_qo_indptr", lambda *_, **__: None)
+    runtime = replace(
+        _empty_mla_runtime(), query=torch.empty((11, 96, 576)), num_physical_pages=2
+    )
+    kwargs = dict(
+        device=torch.device("cpu"),
+        batch_size=2,
+        required_page_columns=1,
+        packed_query=True,
+        max_q_len=8,
+        max_kv_len=128,
+        page_size=128,
+        mask_type="causal",
+        cp_world=8,
+        cp_interleave_size=128,
+    )
+    tables = torch.tensor([[-1], [1]], dtype=torch.int32)
+    lengths = torch.tensor([131, 1031], dtype=torch.int32)
+    offsets = torch.tensor([0, 3, 11], dtype=torch.int32)
+    assert (
+        mla_decode_module.validate_mla_run_metadata(
+            runtime, tables, lengths, offsets, cp_rank=7, **kwargs
+        )
+        == 8
+    )
+    with pytest.raises(ValueError, match="local request longer than max_kv_len"):
+        mla_decode_module.validate_mla_run_metadata(
+            runtime, tables, lengths, offsets, cp_rank=0, **kwargs
+        )
+    # A padded all-empty request may retain Q rows and invalid unused page IDs.
+    lengths.zero_()
+    tables.fill_(-1)
+    assert (
+        mla_decode_module.validate_mla_run_metadata(
+            runtime, tables, lengths, offsets, cp_rank=7, **kwargs
+        )
+        == 8
+    )
 
 
 def test_attention_ts_mla_explicit_split_preserves_explicit_profile():
@@ -1678,13 +1797,15 @@ def test_attention_ts_mla_build_advisories_are_opt_in(monkeypatch, capsys):
     """Quiet default builds retain errors and expose advisories in debug mode."""
     import warnings
 
-    from flashinfer.attention.prims_ts.kernels.mla_decode.helpers.diagnostics import (
+    from cutlass.experimental.task_scheduling.task_manager import TaskManager
+
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.device.diagnostics import (
         mla_build_diagnostics,
     )
-    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.config import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
         make_mla_decode_config,
     )
-    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.kernel import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
         build_mla_decode_task_manager,
     )
 
@@ -1710,7 +1831,10 @@ def test_attention_ts_mla_build_advisories_are_opt_in(monkeypatch, capsys):
                 domain=2,
                 exhaustive_deadlock_race_check=False,
             )
-    assert "[head-loop-overlap]" in capsys.readouterr().out
+    debug_output = capsys.readouterr().out
+    # Tree-walking TaskManagers (DSL 4.9+) have no HEAD/LOOP overlap check.
+    if hasattr(TaskManager, "_verify_head_loop_producer_overlap"):
+        assert "[head-loop-overlap]" in debug_output
     assert any("never routed" in str(item.message) for item in emitted)
 
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
@@ -1750,34 +1874,32 @@ def test_attention_ts_mla_int32_kv_coordinate_bound():
     """The public K/V bound reserves the largest padded split-KV span."""
 
     safe_max = 2**31 - 32768
-    assert safe_max == mla_decode_module._MLA_MAX_KV_LEN
-    assert (
-        mla_decode_module._validate_mla_max_kv_len(safe_max, "max_kv_len") == safe_max
-    )
-    assert safe_max + mla_decode_module._MLA_LEGACY_KV_COORDINATE_RESERVE == 2**31
+    assert safe_max == mla_launch.MLA_MAX_KV_LEN
+    assert mla_launch.validate_mla_max_kv_len(safe_max, "max_kv_len") == safe_max
+    assert safe_max + mla_launch.MLA_LEGACY_KV_COORDINATE_RESERVE == 2**31
 
     with pytest.raises(
         NotImplementedError,
         match=rf"max_kv_len must be <= {safe_max}.*signed int32",
     ):
-        mla_decode_module._validate_mla_max_kv_len(safe_max + 1, "max_kv_len")
+        mla_launch.validate_mla_max_kv_len(safe_max + 1, "max_kv_len")
 
     assert (
-        mla_decode_module._validate_mla_int32_extent(2**31 - 1, "block_tables elements")
+        mla_launch.validate_mla_int32_extent(2**31 - 1, "block_tables elements")
         == 2**31 - 1
     )
     with pytest.raises(
         NotImplementedError,
         match=r"kv_cache physical pages must fit in a signed int32",
     ):
-        mla_decode_module._validate_mla_int32_extent(2**31, "kv_cache physical pages")
+        mla_launch.validate_mla_int32_extent(2**31, "kv_cache physical pages")
 
-    mla_decode_module._validate_mla_query_head_extent(
+    mla_launch.validate_mla_query_head_extent(
         batch_size=1,
         num_qo_heads=1,
         max_q_len=2**31 - 1,
     )
-    mla_decode_module._validate_mla_query_head_extent(
+    mla_launch.validate_mla_query_head_extent(
         batch_size=1,
         num_qo_heads=1,
         max_q_len=1,
@@ -1787,7 +1909,7 @@ def test_attention_ts_mla_int32_kv_coordinate_bound():
         NotImplementedError,
         match=r"batch_size \* max_q_len \* num_qo_heads must fit",
     ):
-        mla_decode_module._validate_mla_query_head_extent(
+        mla_launch.validate_mla_query_head_extent(
             batch_size=1,
             num_qo_heads=2,
             max_q_len=2**30,
@@ -1796,7 +1918,7 @@ def test_attention_ts_mla_int32_kv_coordinate_bound():
         NotImplementedError,
         match=r"total_q \* num_qo_heads must fit",
     ):
-        mla_decode_module._validate_mla_query_head_extent(
+        mla_launch.validate_mla_query_head_extent(
             batch_size=1,
             num_qo_heads=2,
             max_q_len=1,
@@ -1808,12 +1930,12 @@ def test_attention_ts_mla_int32_kv_coordinate_bound():
         ("num_insts_kv", 2),
         ("split_kv", 128),
     )
-    mla_decode_module._validate_mla_policy_coordinate_span(maximal_policy)
-    mla_decode_module._validate_mla_policy_coordinate_span(
+    mla_launch.validate_mla_policy_coordinate_span(maximal_policy)
+    mla_launch.validate_mla_policy_coordinate_span(
         (*maximal_policy[:-1], ("split_kv", 152)), max_kv_len=32768
     )
     with pytest.raises(NotImplementedError, match="padded K/V extent"):
-        mla_decode_module._validate_mla_policy_coordinate_span(
+        mla_launch.validate_mla_policy_coordinate_span(
             (*maximal_policy[:-1], ("split_kv", 152)), max_kv_len=2**31 - 32768
         )
 
@@ -1828,7 +1950,7 @@ def test_attention_ts_mla_int32_kv_coordinate_bound():
 def test_attention_ts_mla_packed_q_offsets_allow_zero_lengths(offsets, expected):
     qo_indptr = torch.tensor(offsets, dtype=torch.int32)
     assert (
-        mla_decode_module._derive_max_seq_len_q(qo_indptr, batch_size=len(offsets) - 1)
+        mla_launch.derive_max_seq_len_q(qo_indptr, batch_size=len(offsets) - 1)
         == expected
     )
 
@@ -1836,7 +1958,7 @@ def test_attention_ts_mla_packed_q_offsets_allow_zero_lengths(offsets, expected)
 def test_attention_ts_mla_packed_q_offsets_reject_decrease():
     qo_indptr = torch.tensor((0, 2, 1), dtype=torch.int32)
     with pytest.raises(ValueError, match="qo_indptr must be nondecreasing"):
-        mla_decode_module._derive_max_seq_len_q(qo_indptr, batch_size=2)
+        mla_launch.derive_max_seq_len_q(qo_indptr, batch_size=2)
 
 
 @_REQUIRES_PRIMTS_GPU
@@ -1852,11 +1974,11 @@ def test_attention_ts_mla_block_table_stride_contract():
     )
     padded = padded_storage[1:].view(batch_size, 2, columns)[:, 0]
 
-    assert mla_decode_module._validate_mla_metadata(compact, seq_lens_kv)[1:] == (
+    assert mla_launch.validate_mla_metadata(compact, seq_lens_kv)[1:] == (
         batch_size,
         columns,
     )
-    assert mla_decode_module._validate_mla_metadata(padded, seq_lens_kv)[1:] == (
+    assert mla_launch.validate_mla_metadata(padded, seq_lens_kv)[1:] == (
         batch_size,
         columns,
     )
@@ -1865,13 +1987,13 @@ def test_attention_ts_mla_block_table_stride_contract():
         (columns, batch_size), dtype=torch.int32, device=device
     ).transpose(0, 1)
     with pytest.raises(ValueError, match="contiguous within each row"):
-        mla_decode_module._validate_mla_metadata(non_unit_inner, seq_lens_kv)
+        mla_launch.validate_mla_metadata(non_unit_inner, seq_lens_kv)
 
     overlapping = torch.zeros(
         columns + batch_size, dtype=torch.int32, device=device
     ).as_strided((batch_size, columns), (columns - 1, 1))
     with pytest.raises(ValueError, match="rows must not overlap"):
-        mla_decode_module._validate_mla_metadata(overlapping, seq_lens_kv)
+        mla_launch.validate_mla_metadata(overlapping, seq_lens_kv)
 
 
 @pytest.mark.parametrize(
@@ -2091,9 +2213,9 @@ def test_attention_ts_mla_fp8_fully_masked_split_partials(
     wrapper = _plan_case(case)
     policy = _policy_dict(wrapper)
     _assert_auto_policy(policy, expected_policy, device=case.query.device)
-    assert wrapper._plan_state is not None
+    assert wrapper.plan_state is not None
     assert (
-        wrapper._plan_state.workspace_layout.kernel_workspace.byte_size
+        wrapper.plan_state.workspace_layout.kernel_workspace.byte_size
         == expected_kernel_workspace_bytes
     )
     _exercise_public_paths(wrapper, case, policy, exercise_all_paths=False)
@@ -2180,9 +2302,9 @@ def test_attention_ts_mla_decode_packed_q_public_parity():
         qo_indptr=qo_indptr,
         max_q_len=max_q_len,
     )
-    assert wrapper._plan_state is not None
-    assert wrapper._plan_state.packed_query is True
-    assert wrapper._plan_state.max_q_len == max_q_len
+    assert wrapper.plan_state is not None
+    assert wrapper.plan_state.packed_query is True
+    assert wrapper.plan_state.max_q_len == max_q_len
     policy = _policy_dict(wrapper)
     _assert_auto_policy(
         policy,
@@ -2721,8 +2843,8 @@ def test_attention_ts_mla_decode_reuses_compiled_topology_across_batch_sizes(
         wrappers.append(wrapper)
         policies.append(policy)
 
-    first_state = wrappers[0]._plan_state
-    second_state = wrappers[1]._plan_state
+    first_state = wrappers[0].plan_state
+    second_state = wrappers[1].plan_state
     assert first_state is not None
     assert second_state is not None
     # Split-KV, tile and CTA choices depend on the GPU's SM count, so a device
@@ -3218,9 +3340,9 @@ def test_attention_ts_mla_decode_softmax_rescale_threshold(
         # The unsplit case is what makes the freeze check mandatory on 1CTA.
         expected_policy["split_kv"] = 1
     _assert_auto_policy(policy, expected_policy, device=case.query.device)
-    assert wrapper._plan_state is not None
+    assert wrapper.plan_state is not None
     assert (
-        wrapper._plan_state.softmax_rescale_threshold_log2
+        wrapper.plan_state.softmax_rescale_threshold_log2
         == softmax_rescale_threshold_log2
     )
 
@@ -3557,9 +3679,9 @@ def test_attention_ts_mla_replanned_sizes(heads, dtype, packed_query):
 
         output = run()
         _assert_case_correct(
-            output, case, dict(wrapper._plan_state.policy), qo_indptr=qo_indptr
+            output, case, dict(wrapper.plan_state.policy), qo_indptr=qo_indptr
         )
-        assert wrapper._plan_state.workspace_buffer.data_ptr() == workspace.data_ptr()
+        assert wrapper.plan_state.workspace_buffer.data_ptr() == workspace.data_ptr()
     out = torch.empty_like(output)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -3567,7 +3689,7 @@ def test_attention_ts_mla_replanned_sizes(heads, dtype, packed_query):
     graph.replay()
     torch.cuda.synchronize()
     _assert_case_correct(
-        out, case, dict(wrapper._plan_state.policy), qo_indptr=qo_indptr
+        out, case, dict(wrapper.plan_state.policy), qo_indptr=qo_indptr
     )
 
 
@@ -3594,7 +3716,7 @@ def test_attention_ts_mla_packed_query_allocation_boundary(batch, sq, kv):
         wrapper = _plan_case(case, qo_indptr=offsets, max_q_len=sq)
         output = _run_case(wrapper, case, qo_indptr=offsets)
         _assert_case_correct(
-            output, case, dict(wrapper._plan_state.policy), qo_indptr=offsets
+            output, case, dict(wrapper.plan_state.policy), qo_indptr=offsets
         )
 
 
@@ -3683,7 +3805,7 @@ def test_attention_ts_mla_runtime_sm_split_ceiling(dtype):
             max_kv_len=sk,
             workspace_buffer=workspace,
         )
-        wrapper._plan_state.workspace_buffer.view(torch.uint8).fill_(255)
+        wrapper.plan_state.workspace_buffer.view(torch.uint8).fill_(255)
         output = wrapper.run(
             case.query,
             case.kv_cache,
@@ -3692,11 +3814,11 @@ def test_attention_ts_mla_runtime_sm_split_ceiling(dtype):
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
         )
-        policy = dict(wrapper._plan_state.policy)
+        policy = dict(wrapper.plan_state.policy)
         assert 128 < policy["split_kv"] <= sms
         _assert_case_correct(output, case, policy)
-        assert wrapper._plan_state.workspace_views.lse is None
-        compiled.append(wrapper._plan_state.compiled)
+        assert wrapper.plan_state.workspace_views.lse is None
+        compiled.append(wrapper.plan_state.compiled)
     assert compiled[0] is compiled[1]
 
 
@@ -3744,7 +3866,7 @@ def test_mla_final_lse(dtype, heads, nq, nk, packed, mode):
     lse = guard[1:-1].view(expected.shape)
     run = functools.partial(_run_case, wrapper, case, qo_indptr=offsets, lse=lse)
     out, stats = run(return_lse=True)
-    _assert_case_correct(out, case, dict(wrapper._plan_state.policy), qo_indptr=offsets)
+    _assert_case_correct(out, case, dict(wrapper.plan_state.policy), qo_indptr=offsets)
     assert stats is lse
     torch.testing.assert_close(lse, expected, atol=0.02, rtol=0.002)
     assert torch.isnan(guard[0]) and torch.isnan(guard[-1])
@@ -3754,7 +3876,7 @@ def test_mla_final_lse(dtype, heads, nq, nk, packed, mode):
     out.fill_(torch.nan)
     lse.fill_(float("nan"))
     graph.replay()
-    _assert_case_correct(out, case, dict(wrapper._plan_state.policy), qo_indptr=offsets)
+    _assert_case_correct(out, case, dict(wrapper.plan_state.policy), qo_indptr=offsets)
     torch.testing.assert_close(lse, expected, atol=0.02, rtol=0.002)
 
 
@@ -3776,12 +3898,12 @@ def test_mla_runtime_count_changes(dtype, heads, batch, kv):
         batch_size=batch, num_qo_heads=heads, max_kv_len=kv, qkv_dtype=dtype
     )
     wrapper = _plan_case(case, lse_mode="base2")
-    state = wrapper._plan_state
+    state = wrapper.plan_state
     policy = dict(state.policy)
     capacity = policy["split_capacity"]
     assert capacity <= torch.cuda.get_device_properties(0).multi_processor_count
     compiled = state.compiled
-    misses = mla_decode_module._get_compiled_mla_decode.cache_info().misses
+    misses = mla_launch.get_compiled_mla_decode.cache_info().misses
     out = torch.empty(
         (*case.query.shape[:-1], 512), device="cuda", dtype=torch.bfloat16
     )
@@ -3799,7 +3921,7 @@ def test_mla_runtime_count_changes(dtype, heads, batch, kv):
         capacity,
         2,
     ):
-        wrapper._plan_state = replace(state, split_kv=count)
+        wrapper.plan_state = replace(state, split_kv=count)
         scratch = state.workspace_views.kernel_workspace
         if scratch is not None:
             scratch.fill_(-1)
@@ -3820,8 +3942,8 @@ def test_mla_runtime_count_changes(dtype, heads, batch, kv):
         rtol, atol = _mla_tolerances(dtype)
         torch.testing.assert_close(result.float(), expected, rtol=rtol, atol=atol)
         assert torch.isfinite(stats).all()
-        assert wrapper._plan_state.compiled is compiled
-    assert mla_decode_module._get_compiled_mla_decode.cache_info().misses == misses
+        assert wrapper.plan_state.compiled is compiled
+    assert mla_launch.get_compiled_mla_decode.cache_info().misses == misses
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         wrapper.run(
@@ -3847,7 +3969,7 @@ def test_mla_runtime_count_changes(dtype, heads, batch, kv):
         case, num_insts_kv=policy["num_insts_kv"], tile_size_kv=128, splits_kv=2
     )
     torch.testing.assert_close(out.float(), shortened, rtol=rtol, atol=atol)
-    assert mla_decode_module._get_compiled_mla_decode.cache_info().misses == misses
+    assert mla_launch.get_compiled_mla_decode.cache_info().misses == misses
 
     live_lengths = case.seq_lens_kv.clone()
     live_pages = case.block_tables.clone()

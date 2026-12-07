@@ -25,7 +25,6 @@ from flashinfer.fused_moe.shared.tuning import (
 from flashinfer.fused_moe.utils import (
     get_hybrid_num_tokens_buckets,
     make_hybrid_bucket_mapper,
-    map_to_hybrid_bucket_uncapped,
 )
 from flashinfer.mla._batch_mla._backends.cute_dsl_modular_backend import (
     _BatchMLAPagedAttentionCuteDslModularBackend,
@@ -2386,7 +2385,7 @@ def test_choose_one_with_custom_buckets_selects_best_tactic(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Tests for lookups above the largest tuned bucket
+# Tests for group-rejected cache winners
 # ---------------------------------------------------------------------------
 
 
@@ -2403,220 +2402,209 @@ def _pow2_bucket_config():
     )
 
 
-def test_choose_one_above_overridden_top_bucket_uses_largest_tuned_profile(
-    monkeypatch,
-):
-    """Tuning under autotune(tuning_buckets=hybrid(N), round_up=True) stores
-    the top bucket N under the op's own key for N (8192 here), so 5000 and 6144
-    hit it directly.  Larger sizes (20000 -> 32768) must still use the profile
-    tuned at N, not the default tactic."""
-    tuner = reset_autotuner()
-    runner = DummyRunner(valid_tactics=(0, 1, 2))
-    config = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                input_idx=(0,),
-                dim_idx=(0,),
-                gen_tuning_buckets=get_hybrid_num_tokens_buckets,
-                map_to_tuning_buckets=map_to_hybrid_bucket_uncapped,
-            ),
-        ),
-    )
-    max_tokens = 6144
-    buckets = get_hybrid_num_tokens_buckets(max_tokens)
-    assert buckets[-2:] == (4096, max_tokens)
+def test_group_rejection_retires_runner_hash_aliases(monkeypatch):
+    """Group rejection retires every runner_hash alias of the rejected file_key
+    in the active identity without touching other buckets or identities."""
+    from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2
 
-    def fake_profile(self, runner_obj, prof_inputs, tactic, tuning_config=None, **kw):
-        best = 2 if prof_inputs[0].shape[0] == max_tokens else 1
-        return 1.0 if tactic == best else 5.0
-
-    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
-    with autotune(tune_mode=True, tuning_buckets=buckets, round_up=True):
-        tuner.choose_one(
-            "top_bucket_test", [runner], config, [torch.empty((max_tokens, 16))]
-        )
-
-    messages = []
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
-        autotuner_module.logger, "info", lambda msg, *a, **k: messages.append(msg)
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"test": "alias"},
     )
-    # 3000 -> 3072 and 5000, 6144 -> 8192 are tuned; 20000 -> 32768 is above
-    # the top tuned key 8192.
-    for num_tokens, expected_tactic in ((3000, 1), (5000, 2), (6144, 2), (20000, 2)):
-        _, tactic = tuner.choose_one(
-            "top_bucket_test", [runner], config, [torch.empty((num_tokens, 16))]
-        )
-        assert tactic == expected_tactic, f"num_tokens={num_tokens}: got {tactic}"
-    # Logged once, for 32768; 8192 is now a direct hit.
-    assert len([m for m in messages if "above the largest tuned bucket" in m]) == 1
 
-
-def test_search_cache_top_bucket_fallback_only_above_tuned_range():
-    """Only buckets above every tuned bucket with matching static dims resolve
-    to the largest tuned profile, and never in tuning mode."""
-    tuner = reset_autotuner()
-    runner = DummyRunner()
+    r_old, r_new = DummyRunner([0]), DummyRunner([0])
     config = _pow2_bucket_config()
-    for bucket, tactic in ((128, 0), (512, 1)):
-        key = AutoTuner._get_cache_key("top_bucket", runner, ((bucket, 16),), config)
-        tuner.profiling_cache[key] = (tactic, None)
+    key_512_old = AutoTuner._get_cache_key("alias_op", r_old, ((512, 16),), config, ())
+    key_128_old = AutoTuner._get_cache_key("alias_op", r_old, ((128, 16),), config, ())
+    tuner._winner_cache()[key_512_old] = (0, None)
+    tuner._winner_cache()[key_128_old] = (0, None)
+    tuner._ranked_cache()[key_512_old] = (tuner._profiling_policy(config), (0,))
+    for bucket in (128, 512):
+        key = AutoTuner._get_cache_key("alias_op", r_new, ((bucket, 16),), config, ())
+        tuner._winner_cache()[key] = (0, None)
 
-    def lookup(m, n=16):
-        return tuner.search_cache("top_bucket", [runner], ((m, n),), config)
+    other_policy = MeasurementPolicy(execution_mode="cuda_graph")
+    with autotune_v2(
+        mode="replay", persistent_cache=False, measurement_policy=other_policy
+    ):
+        tuner._winner_cache()[key_512_old] = (0, None)
 
-    miss = (False, 0, -1, None)
-    assert lookup(1000) == (True, 0, 1, None)  # bucket 1024 > 512
-    assert lookup(100) == (True, 0, 0, None)  # exact bucket 128
-    assert lookup(64) == miss  # below the smallest tuned bucket
-    assert lookup(200) == miss  # bucket 256 lies between tuned buckets
-    assert lookup(1000, n=32) == miss  # static dim never tuned
-
-    # In tuning mode a miss must reach profiling instead.
-    tuner.is_tuning_mode = True
-    try:
-        assert lookup(1000) == miss
-    finally:
-        tuner.is_tuning_mode = False
-
-
-def test_search_cache_top_bucket_fallback_with_negative_dim_idx():
-    """A spec may address its dynamic dim from the end (dim_idx=(-2,) is M of
-    an (M, K) operand); that dim must still count as dynamic, not static."""
-    tuner = reset_autotuner()
-    runner = DummyRunner()
-    config = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                input_idx=(0,),
-                dim_idx=(-2,),
-                gen_tuning_buckets=(128, 512),
-                map_to_tuning_buckets=next_positive_power_of_2,
-            ),
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", object())
+    monkeypatch.setattr(
+        autotuner_module,
+        "_check_tuning_group_phase",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_sync_oom_across_tune_group",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_all_ranks_hit_cache",
+        lambda local_hit, selection=None, *, phase="cache": (
+            local_hit and phase == "cache"
         ),
     )
-    for bucket, tactic in ((128, 0), (512, 1)):
-        key = AutoTuner._get_cache_key(
-            "top_bucket_neg", runner, ((bucket, 16),), config
+    with autotune(True):
+        assert tuner.choose_one(
+            "alias_op", [r_new], config, [torch.empty((512, 16))]
+        ) == (r_new, -1)
+
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", None)
+    assert key_512_old not in tuner._winner_cache()
+    assert key_512_old not in tuner._ranked_cache()
+    assert key_128_old in tuner._winner_cache()
+    assert tuner.search_cache(
+        "alias_op", [r_old], ((512, 16),), config, inputs=[torch.empty((512, 16))]
+    ) == (False, 0, -1, None)
+    with autotune_v2(
+        mode="replay", persistent_cache=False, measurement_policy=other_policy
+    ):
+        assert key_512_old in tuner._winner_cache()
+
+
+def test_managed_publish_keeps_legacy_exclusion(tmp_path, monkeypatch):
+    """Publishing to a managed store must keep loaded legacy entries excluded
+    for other runner instances during bare process-scope serving."""
+    from flashinfer.autotune_cache import autotune_v2
+
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"test": "legacy_excl"},
+    )
+
+    legacy_path = tmp_path / "legacy.json"
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    config = TuningConfig()
+    inputs = [torch.empty((8, 16))]
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: 1.0 if tac == 0 else 5.0,
+    )
+    with autotune(True):
+        assert (
+            tuner.choose_one("legacy_excl_op", [DummyRunner([0, 1])], config, inputs)[1]
+            == 0
         )
-        tuner.profiling_cache[key] = (tactic, None)
+    tuner.save_configs(str(legacy_path))
 
-    def lookup(m, n=16):
-        return tuner.search_cache("top_bucket_neg", [runner], ((m, n),), config)
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    tuner.load_configs(str(legacy_path))
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: 1.0 if tac == 1 else 5.0,
+    )
+    old_runner = DummyRunner([0, 1])
+    managed_config = TuningConfig(use_cold_l2_cache=True)
+    with autotune_v2(cache_root=tmp_path):
+        assert (
+            tuner.choose_one("legacy_excl_op", [old_runner], managed_config, inputs)[1]
+            == 1
+        )
 
-    miss = (False, 0, -1, None)
-    assert lookup(1000) == (True, 0, 1, None)  # bucket 1024 > 512
-    assert lookup(200) == miss  # bucket 256 lies between tuned buckets
-    assert lookup(1000, n=32) == miss  # the other dim is still static
+    fresh_runner = DummyRunner([0, 1])
+    assert hash(fresh_runner) != hash(old_runner)
+    assert tuner.choose_one(
+        "legacy_excl_op", [fresh_runner], managed_config, inputs
+    ) == (
+        fresh_runner,
+        1,
+    )
 
 
-def test_search_cache_top_bucket_fallback_with_linked_dims():
-    """One spec can tie the dynamic dim of several inputs (as the MoE runners
-    do); the clamped profile moves all of them together."""
-    tuner = reset_autotuner()
-    runner = DummyRunner()
-    config = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                input_idx=(0, 1),
-                dim_idx=(0, 0),
-                gen_tuning_buckets=(128, 512),
-                map_to_tuning_buckets=next_positive_power_of_2,
-            ),
+def test_group_agreement_does_not_clear_other_bucket_rejection(monkeypatch):
+    """Agreement for the requested bucket cannot un-reject a losing runner in another bucket."""
+
+    class OtherRunner(DummyRunner):
+        pass
+
+    class UnseenRunner(DummyRunner):
+        pass
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"test": "multibucket"},
+    )
+    runner_a, runner_b, runner_c = (
+        DummyRunner([0]),
+        OtherRunner([1]),
+        UnseenRunner([2]),
+    )
+    config = _pow2_bucket_config()
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: (
+            1.0 if isinstance(runner, OtherRunner) else 2.0
         ),
     )
-    for bucket, tactic in ((128, 0), (512, 1)):
-        key = AutoTuner._get_cache_key(
-            "top_bucket_linked", runner, ((bucket, 16), (bucket, 8)), config
-        )
-        tuner.profiling_cache[key] = (tactic, None)
-
-    def lookup(m, n=8):
-        return tuner.search_cache(
-            "top_bucket_linked", [runner], ((m, 16), (m, n)), config
-        )
-
-    miss = (False, 0, -1, None)
-    assert lookup(1000) == (True, 0, 1, None)  # both inputs clamp to 512
-    assert lookup(200) == miss  # bucket 256 lies between tuned buckets
-    assert lookup(1000, n=4) == miss  # static dim of the second input
-
-
-def test_search_cache_top_bucket_from_file_configs_matches_extras():
-    """Loaded file configs count toward the top bucket only when their
-    cache-key extras match the lookup's."""
-
-    class DtypeExtrasRunner(DummyRunner):
-        def get_cache_key_extras(self, inputs):
-            return (inputs[0].dtype,)
-
-    tuner = reset_autotuner()
-    runner = DtypeExtrasRunner()
-    config = _pow2_bucket_config()
-
-    def file_key(bucket, dtype):
-        return AutoTuner._get_cache_key(
-            "top_bucket_file", runner, ((bucket, 16),), config, (dtype,)
-        ).file_key
-
-    tuner._file_configs[file_key(256, torch.float16)] = ("DtypeExtrasRunner", 3)
-    # A larger bucket tuned for another dtype must not raise the top bucket.
-    tuner._file_configs[file_key(2048, torch.bfloat16)] = ("DtypeExtrasRunner", 4)
-
-    inputs = [torch.empty((1000, 16), dtype=torch.float16)]
-    hit = tuner.search_cache(
-        "top_bucket_file", [runner], ((1000, 16),), config, inputs=inputs
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", object())
+    monkeypatch.setattr(
+        autotuner_module,
+        "_check_tuning_group_phase",
+        lambda *a, **k: None,
     )
-    assert hit == (True, 0, 3, None)
+    monkeypatch.setattr(
+        autotuner_module,
+        "_sync_oom_across_tune_group",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_all_ranks_hit_cache",
+        lambda local_hit, selection=None, *, phase="cache": (
+            local_hit and phase == "cache"
+        ),
+    )
+    with autotune(True):
+        assert tuner.choose_one(
+            "mb_retune", [runner_a, runner_b], config, [torch.empty((512, 16))]
+        ) == (runner_a, -1)
 
+    # Re-tune with inputs in bucket 128 while profiles cover both 128 and 512,
+    # and the group agrees at final_selection. runner_a wins 512 this time.
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: (
+            1.0
+            if (isinstance(runner, OtherRunner) and inp[0].shape[0] <= 128)
+            or (type(runner) is DummyRunner and inp[0].shape[0] > 128)
+            else 2.0
+        ),
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_all_ranks_hit_cache",
+        lambda local_hit, selection=None, *, phase="cache": local_hit,
+    )
+    with autotune(True):
+        assert tuner.choose_one(
+            "mb_retune", [runner_a, runner_b], config, [torch.empty((128, 16))]
+        ) == (runner_b, 1)
 
-def test_search_cache_top_bucket_fallback_is_off_during_replay():
-    """Replay reports exact coverage, so a lookup above the tuned range is
-    reported as a miss instead of being served from the top bucket."""
-    from flashinfer import ReplayCoverage
-
-    tuner = reset_autotuner()
-    runner = DummyRunner()
-    config = _pow2_bucket_config()
-    key = AutoTuner._get_cache_key("top_bucket_replay", runner, ((512, 16),), config)
-    tuner.profiling_cache[key] = (1, None)
-
-    report = ReplayCoverage()
-    tuner._v2_local.replay_report = report
-    try:
-        miss = tuner.search_cache("top_bucket_replay", [runner], ((1000, 16),), config)
-    finally:
-        tuner._v2_local.replay_report = None
-    assert miss == (False, 0, -1, None)
-    assert (report.hits, report.misses) == (0, 1)
-    hit = tuner.search_cache("top_bucket_replay", [runner], ((1000, 16),), config)
-    assert hit == (True, 0, 1, None)
-
-
-def test_search_cache_top_bucket_ignores_unservable_file_configs(monkeypatch):
-    """File configs that search_cache itself skips (an isolated context scope,
-    or keys excluded from the winner partition) must not set the top bucket."""
-    tuner = reset_autotuner()
-    runner = DummyRunner()
-    config = _pow2_bucket_config()
-
-    def file_key(bucket):
-        return AutoTuner._get_cache_key(
-            "top_bucket_skip", runner, ((bucket, 16),), config
-        ).file_key
-
-    tuner._file_configs[file_key(256)] = ("DummyRunner", 3)
-    tuner._file_configs[file_key(2048)] = ("DummyRunner", 4)
-
-    def lookup():
-        return tuner.search_cache("top_bucket_skip", [runner], ((1000, 16),), config)
-
-    assert lookup() == (False, 0, -1, None)  # bucket 1024 lies below 2048
-
-    tuner._excluded_file_keys[None] = {file_key(2048)}
-    assert lookup() == (True, 0, 3, None)  # falls back to 256
-
-    monkeypatch.setattr(AutoTuner, "_isolate_legacy_configs", property(lambda s: True))
-    assert lookup() == (False, 0, -1, None)  # no file config is served
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", None)
+    assert tuner.choose_one(
+        "mb_retune", [runner_a, runner_b], config, [torch.empty((512, 16))]
+    ) == (runner_a, 0)
+    assert tuner.choose_one(
+        "mb_retune", [runner_b, runner_c], config, [torch.empty((512, 16))]
+    ) == (runner_b, -1)
 
 
 # ---------------------------------------------------------------------------

@@ -235,6 +235,41 @@ Sliding-window MLA (SM90)
 .. autofunction:: batch_decode_with_kv_cache_mla_swa
 .. autofunction:: get_mla_swa_workspace_size_bytes
 
+Sparse MLA decode with top-k indices (SM90)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Attends only the tokens named by a per-query top-k index list over an
+``fp8_ds_mla`` paged KV cache, through the ``"specialized"`` backend
+(``backend="auto"`` routes to it on its dispatch allowlist and to the
+composable ``"reference"`` torch path everywhere else, including under
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``; explicit
+``backend="specialized"`` that cannot serve a call raises — an explicitly
+selected backend never falls back).
+
+.. autofunction:: sparse_mla_decode_sm90
+.. autofunction:: get_sparse_mla_sm90_workspace_size_bytes
+.. autofunction:: is_sparse_mla_sm90_supported
+
+Sparse MLA decode (generalized front)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+One routing surface over the same-op (selection-only) per-arch sparse-MLA
+decode entries: ``backend="specialized"`` (:func:`sparse_mla_decode_sm90`,
+SM90), ``backend="cuda"`` / ``backend="cake"`` (:class:`SparseMLASm120Wrapper`
+as a single call, SM120/SM121, pinned to its hand-written CUDA kernels or
+its Cake kernels respectively — backend names reflect the implementation's
+nature, never the architecture), and ``backend="auto"`` routing by compute
+capability.
+The backends keep their own tensor formats and contracts; backend-specific
+arguments pass through ``backend_args`` under the underlying entry's own
+names. :func:`trtllm_batch_decode_sparse_mla_dsv4` is intentionally not a
+backend: the DeepSeek-V4 contract derives a sliding-window validity mask
+from ``seq_lens`` over a partitioned dual-pool index table — a different
+op, reachable under its own entry.
+
+.. autofunction:: sparse_mla_decode
+.. autofunction:: is_sparse_mla_decode_supported
+
 PageAttention for MLA
 ---------------------
 
@@ -266,9 +301,36 @@ PageAttention for MLA
     cake_dsv4_nvfp4_rope_quantize_insert
     cake_dsv4_nvfp4_kv_rope_quantize_insert
 
+Batch-invariant mode: ``trtllm_batch_decode_with_kv_cache_mla(..., sparse_mla_top_k=K,
+backend="auto", batch_invariant=True)`` and ``trtllm_prefill_with_kv_cache_mla`` with
+the same flag run the batch-invariant classes ``mla.sparse.<dtype>.d<576|512>`` of
+:mod:`flashinfer.batch_invariant` on SM100 / SM103 / SM107: every query token is one
+row of one fixed schedule, so a token's output is bit for bit the same from a
+prefill-sized call, a chunk, a decode step or a multi-token row, whatever the batch.
+Inputs outside the classes raise ``BatchInvariantUnsupportedError``; nothing falls
+back. ``flashinfer.batch_invariant.mla.plan(device, num_qo_heads, q_dtype=...,
+qk_rope_head_dim=..., softmax_scale=...)`` returns the same class as a
+``SparseMLAPlan`` for callers that plan once: ``plan.run(query, kv_cache, indices,
+lengths)`` checks its arguments, ``plan.launch(...)`` does not, and
+``flashinfer.batch_invariant.mla.clear_plans()`` forgets the cached plans (captured
+graphs keep replaying). ``out`` and ``lse`` must not share memory with an input. The
+contract (list layout, live counts, scales, CUDA graphs, refused arguments, and what a
+row computes when an unvalidated list breaks it) is in
+``flashinfer/batch_invariant/README.md``.
+
+.. currentmodule:: flashinfer.batch_invariant.mla
+
+.. autosummary::
+    :toctree: ../generated
+
+    plan
+    SparseMLAPlan
+
+.. currentmodule:: flashinfer.mla
+
 .. note::
 
-    Experimental ``SparseMLASm120Wrapper.run_mega`` for FP8 caches with ``backend="sparse"``
+    Experimental ``SparseMLASm120Wrapper.run_mega`` with ``backend="sparse"``
     fuses query RoPE, sparse attention, inverse output RoPE, and per-32-value
     FP8 E4M3 output quantization. Inputs are BF16 ``q[T,H,512]``, int32
     ``positions[T]``, and FP32 ``cos_sin[num_positions,64]``. Output buffers
@@ -305,6 +367,55 @@ PageAttention for MLA
     ``compress_ratio`` 1 or 2, speculative context with ratio 1); both produce
     the bytes of ``nvfp4_quantize_append_sparse_mla_cache`` applied to the
     BF16-rounded roped rows.
+
+cuDNN Token-Sparse MLA
+----------------------
+
+:func:`trtllm_prefill_with_kv_cache_mla` and
+:func:`trtllm_batch_decode_with_kv_cache_mla` accept ``backend="cudnn"`` for
+cuDNN Frontend's ``DSA.SparseAttentionForward``. Install
+``nvidia-cudnn-frontend[cutedsl]>=1.32.0``. This backend supports SM100/SM103,
+BF16 queries and KV, 64 local query heads, latent rank 512, and absorbed QK
+dimension 576 (RoPE) or 512 (NoPE). Tensor-parallel shapes with fewer local
+heads and FP8 calls retain the existing backend under ``backend="auto"``.
+
+``backend="auto"`` prefers cuDNN when an eligible sparse call has at least
+128 total query rows. Fixed queries count ``batch_size * q_len_per_request``;
+compact queries count ``total_q``. This includes both large decode batches and
+prefill chunks. Explicit ``backend="cudnn"`` also allows smaller calls.
+Missing cuDNN support or incompatible features retain the existing auto path.
+The 128-row policy is based on SM100 measurements; SM103 is supported by the
+upstream kernel but has not been performance-qualified for this policy.
+
+``block_tables`` contains physical token indices into the flattened packed KV
+pool, with one selected list per query row. Invalid indices are masked. Duplicate
+indices count as separate softmax slots. For QK576, when
+``sparse_mla_top_k_lens`` is omitted and ``seq_lens`` is supplied, cuDNN uses
+at most the first ``max(seq_lens[b] - q_len + t + 1, 0)`` slots of the list
+for query position ``t`` (zero-based) in request ``b``. The request's query
+length ``q_len`` is ``q_len_per_request`` for fixed queries and comes from
+``cum_seq_lens_q`` for compact queries. This bound applies to slot positions
+in the list. The caller must encode request boundaries and causality in the
+listed physical token IDs.
+
+An explicit ``sparse_mla_top_k_lens`` tensor supplies the active prefix
+length for each query row and overrides the QK576 bound from ``seq_lens``.
+QK512 uses all valid slots when explicit lengths are omitted. The backend
+views contiguous Q/KV without gathering the cache and handles selected
+widths not divisible by 64. Empty selections return zero output and
+positive-infinity LSE.
+
+Pass the model's attention scale as ``bmm1_scale`` (for example, ``1/16`` for
+GLM-5.3). ``bmm2_scale`` must be 1. Sinks, DCP, explicit PDL, skip-softmax,
+and TRTLLM counter buffers are unsupported. LSE defaults to base 2, matching
+TRTLLM-GEN. Under ``auto``, compact queries preserve the previous natural-log
+LSE default. Set ``return_lse_base="basee"`` or ``"base2"`` for explicit units.
+
+Warm each shape configuration eagerly before CUDA Graph capture. The caller's
+workspace supplies statistics scratch: ``total_q * 64 * 8`` bytes, or half
+that when LSE storage is supplied/requested. Use independent workspaces for
+overlapping executions. Benchmark this path with
+``python benchmarks/bench_cudnn_sparse_mla.py``.
 
 .. note::
 
