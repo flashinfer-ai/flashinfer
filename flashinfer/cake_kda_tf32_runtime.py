@@ -7,6 +7,7 @@ https://www.apache.org/licenses/LICENSE-2.0
 from __future__ import annotations
 
 from functools import partial
+from typing import cast
 
 from flashinfer.jit import cake_kda_tf32 as _kda_registry
 from flashinfer.jit.cake_kda_tf32 import _RENDERED_ROUTES, _factory
@@ -653,7 +654,7 @@ def _affine_scan_body(
     bodies: dict[int | None, int] = {None: 32}
     for by_heads in _kda_registry._RENDERED_HEAD_ROUTES.get(gpu_arch, {}).values():
         for heads, (_, ctas) in by_heads.items():
-            bodies.setdefault(heads, int(ctas))
+            bodies.setdefault(heads, cast(int, ctas))
     best: tuple[int | None, float] | None = None
     for route_heads, ctas in bodies.items():
         if ctas not in windows:
