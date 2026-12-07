@@ -2826,7 +2826,7 @@ void run(Data const& data, void* stream) {
        dispatchedMaxExperts >= CoopBlockKernelMaxNumExperts &&
        data.mDtypeInput == tg::Dtype::Bfloat16 && data.mTopK <= 24);
   bool const useSplitStaticBoundary =
-      coopMode != CoopBlockMode::kOn && smMajor >= 9 &&
+      !(coopMode == CoopBlockMode::kOn && coopEligible) && smMajor >= 9 &&
       data.mNumTokens == BlockKernelMaxNumTokens &&
       data.mNumExperts > DynBlockKernelMaxNumExperts &&
       topk::isInHighExpertLaneOwnedTopKRange(data.mNumExperts, data.mTopK) &&
