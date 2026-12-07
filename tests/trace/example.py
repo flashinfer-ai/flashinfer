@@ -32,6 +32,7 @@ Results:
 qsa_forward_h12_kv1_d256.json
 qsa_indexed_forward_h12_kv1_d256.json
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json
+deco_attention_h16_d128.json
 alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
@@ -216,6 +217,7 @@ trtllm_batch_decode_block_sparse_h16_kv2_d128_ps16.json requires SM100/SM103 GPU
 trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM103 GPUs.
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
+deco_attention_h16_d128.json requires SM100/SM103/SM107/SM120 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
 softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
@@ -626,6 +628,26 @@ def example_qsa_sparse_paged_attention():
 
 
 example_qsa_sparse_paged_attention()
+
+
+def example_deco_attention():
+    if torch.cuda.get_device_capability(device) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        print("Skipping DeCo attention example: requires SM100/SM103/SM107/SM120")
+        return
+    q, k, v = (
+        torch.randn(2, 1024, 16, 128, dtype=torch.bfloat16, device=device)
+        for _ in range(3)
+    )
+    valid_seq_lens = torch.tensor([1024, 777], dtype=torch.int32, device=device)
+    flashinfer.deco_attention(q, k, v, valid_seq_lens=valid_seq_lens)
+
+
+example_deco_attention()
 
 
 def example_dsv41_fp4_cache():

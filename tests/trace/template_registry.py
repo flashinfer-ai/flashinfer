@@ -58,6 +58,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.cute_dsl.attention.wrappers.batch_mla",
     "flashinfer.cute_dsl.attention.wrappers.batch_prefill",
     "flashinfer.cute_dsl.rmsnorm_fp4quant",
+    "flashinfer.deco",
     "flashinfer.decode",
     "flashinfer.diffusion_ops.minimax_h3",
     "flashinfer.fused_moe.alphamoe_sm100",

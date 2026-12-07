@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import torch
 
 from .api_logging import flashinfer_api
+from .trace.templates.deco import deco_attention_trace
 
 # Lowest nvidia-cutlass-dsl the vendored kernels import with; they are validated on 4.8.0 and 4.8.1.
 _DECO_MIN_DSL = "4.8.0"
@@ -115,7 +116,24 @@ def _cute_dsl_workspace_size(batch, seq_len, heads, device, pv_format, options) 
     return mod.workspace_size(batch, seq_len, heads, device, pv_format, **kw)
 
 
+def _token_pitch_strides(x):
+    """Give a contiguous ``[B, S, H, D]`` tensor its canonical strides (the same addresses, no copy).
+
+    ``is_contiguous()`` ignores the strides of size-1 dimensions, but the kernels take the token pitch from
+    ``stride(1)`` and step batch elements by ``S`` pitches: with ``S == 1`` a contiguous tensor can carry any
+    ``stride(1)``. Views of a fused projection are not contiguous and keep their pitch.
+    """
+    if not torch.is_tensor(x) or x.dim() != 4 or not x.is_contiguous():
+        return x
+    _, S, H, D = x.shape
+    canonical = (S * H * D, H * D, D, 1)
+    if x.stride() == canonical:
+        return x
+    return x.as_strided(x.shape, canonical, x.storage_offset())
+
+
 def _cute_dsl_prepare(q, k, v, workspace, pv_format, valid_seq_lens, options):
+    q, k, v = (_token_pitch_strides(x) for x in (q, k, v))
     return _cute_dsl_module()[0].prepare(
         q, k, v, workspace, pv_format, valid_seq_lens=valid_seq_lens, **options
     )
@@ -180,6 +198,10 @@ def deco_attention_workspace_size(
     """Return the bytes of ``uint8`` workspace one call of shape ``[batch, seq_len, heads, 128]`` needs on ``device``.
 
     Args:
+        batch: batch size ``B``.
+        seq_len: tokens per batch element ``S``; with ``valid_seq_lens`` the padded length.
+        heads: heads ``H``.
+        device: the CUDA device of the call; ``"cuda"`` is the current device.
         pv_format: ``"fp8"`` or ``"nvfp4"`` where the GPU offers it; ``None`` is the GPU's default.
         backend: ``"auto"``.
         backend_options: implementation options; the current implementation takes ``rank`` (compensation rank,
@@ -205,15 +227,22 @@ def deco_attention_prepare(
     backend_options: Optional[Dict[str, Any]] = None,
 ) -> DecoAttentionOperands:
     """Quantize and compensate ``q``, ``k``, ``v`` into ``workspace``; return the operands of
-    :func:`deco_attention_run`. Enqueued on the current stream; capturable in a CUDA graph after one eager call of the
-    shape (which compiles the kernels).
+    :func:`deco_attention_run`. Enqueued on the current stream.
+
+    CUDA graphs: a call is capturable once the same variant (device, shape, ``pv_format``, ``backend_options`` and
+    whether ``valid_seq_lens`` is given) has run eagerly; that first call compiles the kernels and builds per-device
+    constants, which a capture refuses.
+
+    A workspace holds one call at a time: do not prepare into it, or run its operands, while a run that uses it may
+    still execute (on another stream, for example); give concurrent calls their own workspaces.
 
     Args:
         q, k, v: BF16 ``[B, S, H, 128]`` on one device at 256-byte aligned addresses: contiguous, or slices of a fused
             ``[B, S, Hq + 2 Hkv, 128]`` projection.
         workspace: contiguous 1-D ``uint8`` of at least :func:`deco_attention_workspace_size` bytes on that device.
         valid_seq_lens: optional int32 ``[B]``: batch element ``b`` attends its first ``valid_seq_lens[b]`` tokens and
-            its output rows past them are zero. Read in place on the device until the run finishes.
+            its output rows past them are zero. Read in place on the device by both the preparation and the run: keep
+            the values unchanged until the run finishes.
         pv_format, backend, backend_options: as in :func:`deco_attention_workspace_size`.
     """
     name, impl, options = _select(backend, q.device, pv_format, backend_options)
@@ -227,15 +256,21 @@ def deco_attention_prepare(
 def deco_attention_run(
     operands: DecoAttentionOperands, out: torch.Tensor
 ) -> torch.Tensor:
-    """Run the attention on the result of :func:`deco_attention_prepare`; fill and return ``out``, contiguous BF16
-    ``[B, S, H, 128]``."""
+    """Run the attention on the result of :func:`deco_attention_prepare`; fill and return ``out``. Enqueued on the
+    current stream.
+
+    Args:
+        operands: the result of :func:`deco_attention_prepare`; its workspace must not be prepared into again before
+            this run finishes.
+        out: contiguous BF16 ``[B, S, H, 128]`` of the prepared shape, on the prepared device.
+    """
     if not isinstance(operands, DecoAttentionOperands):
         raise ValueError("operands is not a result of deco_attention_prepare")
     with torch.cuda.device(out.device):
         return _IMPLS[operands.impl].run(operands.operands, out)
 
 
-@flashinfer_api
+@flashinfer_api(trace=deco_attention_trace)
 def deco_attention(
     q: torch.Tensor,
     k: torch.Tensor,
