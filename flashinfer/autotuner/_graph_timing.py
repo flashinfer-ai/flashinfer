@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Individual-invocation GPU timing for latency-oriented graph workloads."""
 
+import gc
 from contextlib import contextmanager
 from statistics import median
 from typing import Callable, Iterator, Optional
@@ -13,6 +14,8 @@ from ._resources import get_tuning_resource
 _PROFILE_GRAPH_POOLS: dict[
     int, tuple[Optional["torch.cuda.MemPool"], tuple[int, int]]
 ] = {}
+# Pools still used by a live graph at context exit; never destroyed (see below).
+_RETAINED_PROFILE_POOLS: list["torch.cuda.MemPool"] = []
 
 
 def _new_profile_pool() -> tuple[Optional["torch.cuda.MemPool"], tuple[int, int]]:
@@ -27,8 +30,17 @@ def _new_profile_pool() -> tuple[Optional["torch.cuda.MemPool"], tuple[int, int]
 def _scoped_profile_pool() -> Iterator[tuple[int, int]]:
     # Held until the outermost autotune() exits; dropping the MemPool then
     # returns the pool's cached memory.
-    pool, pool_id = _new_profile_pool()  # noqa: F841 (held, not read)
-    yield pool_id
+    pool, pool_id = _new_profile_pool()
+    try:
+        yield pool_id
+    finally:
+        if pool is not None and pool.use_count() > 1:
+            # A failed tactic's traceback can keep its graph alive until GC.
+            gc.collect()
+        if pool is not None and pool.use_count() > 1:
+            # A graph still uses the pool. PyTorch <= 2.9 asserts when a
+            # MemPool is destroyed while shared, so keep it instead.
+            _RETAINED_PROFILE_POOLS.append(pool)
 
 
 def profile_graph_pool() -> tuple[int, int]:

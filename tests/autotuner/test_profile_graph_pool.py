@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from flashinfer.autotuner import TuningConfig, autotune
+from flashinfer.autotuner import _graph_timing
 from flashinfer.autotuner._graph_timing import profile_graph_pool
 
 from .utils import DummyRunner, reset_autotuner
@@ -127,3 +128,21 @@ def test_profile_pool_memory_is_returned_when_autotune_exits():
     assert not _pool_segments(pool)
     with autotune(tune_mode=True):
         assert profile_graph_pool() != pool
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_profile_pool_outlives_a_graph_alive_at_autotune_exit():
+    if torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync":
+        pytest.skip("cudaMallocAsync has no private pools")
+    reset_autotuner()
+    x = torch.zeros(16, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with autotune(tune_mode=True):
+        pool = profile_graph_pool()
+        with torch.cuda.graph(graph, pool=pool):
+            y = x + 1
+    # The graph still uses the pool, so exiting must not destroy it.
+    assert any(p.id == pool for p in _graph_timing._RETAINED_PROFILE_POOLS)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(y, x + 1)
