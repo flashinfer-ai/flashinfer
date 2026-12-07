@@ -61,10 +61,16 @@ rewrites cached entries must respect that:
 - The tactics blocklist (`FLASHINFER_TACTICS_BLOCKLIST`, loaded once in
   `AutoTuner.__init__`) belongs to one process. It applies at every
   cached-winner source (memory, config file, managed cache, bundled config),
-  where a listed entry is a miss. The managed store is shared, so a listed
-  record is never deleted, not even when distributed tuning retires its key
-  before profiling; a successful retune overwrites it through publish. See
-  `TestBlocklistAllSources` in `tests/autotuner/test_tactics_blocklist.py`.
+  where a listed entry is a miss. The managed store is shared, so retiring a
+  key keeps a listed record, also when distributed tuning retires the key
+  before profiling; a successful retune overwrites it through publish.
+  `ManagedAutotuneCache.discard(keep=...)` decides on the record on disk, not
+  on the lookup memos, since another process may have published after this
+  one remembered a miss or a winner, and it moves a record aside and checks
+  it again before removing it. Its docstring lists the races that remain.
+  See `TestBlocklistAllSources` in
+  `tests/autotuner/test_tactics_blocklist.py` and
+  `tests/cpu/autotuner/test_managed_store_multiwriter.py`.
 - Add a two-writer regression in `tests/autotuner/` using two independent
   `AutoTuner` instances (reset `AutoTuner._instance` between them): writer A
   drops or invalidates a key, writer B re-tunes it to a permitted tactic and

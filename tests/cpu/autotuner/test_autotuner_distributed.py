@@ -914,13 +914,15 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, set_autotune_process_group
-from flashinfer.autotune_cache import autotune_v2
+from flashinfer.autotune_cache import ManagedAutotuneCache, autotune_v2
 
 rank = int(os.environ["RANK"])
 world = int(os.environ["WORLD_SIZE"])
 case = os.environ["CACHE_CASE"]
 root = Path(os.environ["CASE_ROOT"])
 op = "test::blocklisted_record"
+oom = case.startswith("blocklisted_record_oom")
+prewarmed = case.endswith("_prewarmed_miss")
 
 class Runner(TunableRunner):
     def get_valid_tactics(self, inputs, profile):
@@ -928,7 +930,13 @@ class Runner(TunableRunner):
     def forward(self, inputs, tactic=-1):
         return inputs[0]
 
+entry = None
+on_disk_while_profiling = []
+
 def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+    # The group retired the key before profiling; the record must still be there.
+    on_disk_while_profiling.append(
+        json.loads(entry.read_text())["tactic"] if entry.exists() else None)
     # Tactic 1 would win; the blocklist removes it, so tactic 2 does.
     elapsed = torch.tensor([{0: 5.0, 1: 1.0, 2: 3.0}.get(tactic, 10.0)])
     dist.all_reduce(elapsed)
@@ -937,7 +945,7 @@ def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
 prepare_inputs = AutoTuner._prepare_input_tensors
 
 def prepare(self, *args, **kwargs):
-    if case == "blocklisted_record_oom" and rank == 0:
+    if oom and rank == 0:
         raise MemoryError("simulated input allocation failure")
     return prepare_inputs(self, *args, **kwargs)
 
@@ -964,21 +972,31 @@ try:
         key = tuner._get_cache_key(op, runner, (inputs[0].shape,), config,
                                    runner.get_cache_key_extras(inputs))
         entry = store._entry_path(key.file_key)
+        if prewarmed:
+            # Every rank remembers a miss before the record appears.
+            assert store.lookup(key.file_key) is None
+            dist.barrier()
         if rank == 0:
             # A complete record from a deployment without the blocklist (one
-            # runner, so no candidate coverage is recorded).
-            store.publish(key.file_key, "Runner", 1, key_fields=key.key_fields,
-                          profiling_policy=tuner._profiling_policy(config))
+            # runner, so no candidate coverage is recorded). After a
+            # remembered miss it comes from another store instance, as from
+            # another process.
+            writer = (ManagedAutotuneCache(store.manifest, root / "cache")
+                      if prewarmed else store)
+            writer.publish(key.file_key, "Runner", 1, key_fields=key.key_fields,
+                           profiling_policy=tuner._profiling_policy(config))
         dist.barrier()
         set_autotune_process_group(dist.group.WORLD)
         _, tactic = tuner.choose_one(op, [runner], config, inputs)
         set_autotune_process_group(None)
         dist.barrier()
-    # Every rank rejects the listed record, so the group retires the key
-    # before profiling. The record must survive that retirement: only a
-    # successful retune replaces it.
-    expected = -1 if case == "blocklisted_record_oom" else 2
+    # Every rank rejects the listed record or remembers a miss, so the group
+    # retires the key before profiling. The record must survive that
+    # retirement: only a successful retune replaces it.
+    expected = -1 if oom else 2
     assert tactic == expected, (rank, case, tactic)
+    if not oom:
+        assert set(on_disk_while_profiling) == {1}, (rank, case, on_disk_while_profiling)
     assert json.loads(entry.read_text())["tactic"] == (1 if expected == -1 else 2)
     print("cache agreement OK", rank, case, flush=True)
 finally:
@@ -1019,6 +1037,8 @@ finally:
         "rejected_shortlist_managed",
         "blocklisted_record_oom",
         "blocklisted_record_retune",
+        "blocklisted_record_oom_prewarmed_miss",
+        "blocklisted_record_retune_prewarmed_miss",
     ],
 )
 @pytest.mark.parametrize("world_size", [2, 4])

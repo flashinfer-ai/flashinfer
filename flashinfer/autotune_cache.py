@@ -44,7 +44,8 @@ import json
 import os
 import pathlib
 import tempfile
-from typing import Any, Dict, NamedTuple, Optional, Set, Tuple, Union
+import uuid
+from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
 
 from .jit.core import logger
 
@@ -421,13 +422,7 @@ class ManagedAutotuneCache:
             return None
         path = self._entry_path(file_key)
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                entry = json.load(f)
-            # Guard against hash collisions and foreign/corrupt files: the
-            # entry must embed the exact canonical key it was stored under.
-            if entry["key"] != file_key:
-                raise ValueError(f"embedded key mismatch (found {entry['key']!r})")
-            hit = _ManagedCacheRecord.from_json(entry)
+            hit = self._read_record(path, file_key)
             self._hits[file_key] = hit
             return hit
         except FileNotFoundError:
@@ -441,16 +436,97 @@ class ManagedAutotuneCache:
             self._missing.add(file_key)
             return None
 
-    def discard(self, file_key: str) -> None:
-        """Forget an entry before collective re-profiling (best-effort)."""
+    @staticmethod
+    def _read_record(path: pathlib.Path, file_key: str) -> _ManagedCacheRecord:
+        with open(path, "r", encoding="utf-8") as f:
+            entry = json.load(f)
+        # Guard against hash collisions and foreign/corrupt files: the
+        # entry must embed the exact canonical key it was stored under.
+        if entry["key"] != file_key:
+            raise ValueError(f"embedded key mismatch (found {entry['key']!r})")
+        return _ManagedCacheRecord.from_json(entry)
+
+    def _keeps(
+        self,
+        path: pathlib.Path,
+        file_key: str,
+        keep: Callable[[_ManagedCacheRecord], bool],
+    ) -> bool:
+        """Whether the record at *path* stays: *keep* accepts it, or it
+        exists but cannot be read or checked."""
+        try:
+            record = self._read_record(path, file_key)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        except Exception:
+            return False  # malformed, like a lookup miss
+        try:
+            return bool(keep(record))
+        except Exception as e:
+            logger.warning(
+                f"[Autotuner]: Keeping managed cache entry {file_key}: "
+                f"its retirement check failed: {e}"
+            )
+            return True
+
+    def discard(
+        self,
+        file_key: str,
+        keep: Optional[Callable[[_ManagedCacheRecord], bool]] = None,
+    ) -> None:
+        """Forget an entry before collective re-profiling (best-effort).
+
+        With *keep*, the decision reads the record on disk, not the lookup
+        memos, and a record that *keep* accepts, or that cannot be read or
+        checked, stays. A record to remove is first moved aside and checked
+        again, so a record published after the first check is not removed
+        unchecked. A kept record goes back through a hard link, which never
+        replaces a newer entry; without hard links, the fallback rename can.
+        Concurrent discards of one key can still put an older record back
+        after another discard moved a newer one aside, and a crash between
+        the move and the restore leaves the record in a
+        ``.autotune_discard_*.tmp`` file.
+        """
         self._hits.pop(file_key, None)
         self._missing.add(file_key)
+        path = self._entry_path(file_key)
         try:
-            self._entry_path(file_key).unlink(missing_ok=True)
+            if keep is None:
+                path.unlink(missing_ok=True)
+                return
+            if self._keeps(path, file_key, keep):
+                return
+            moved = path.with_name(f".autotune_discard_{uuid.uuid4().hex}.tmp")
+            try:
+                os.rename(path, moved)
+            except FileNotFoundError:
+                return
+            kept = True  # put the record back if the check below fails
+            try:
+                kept = self._keeps(moved, file_key, keep)
+            finally:
+                if kept:
+                    self._restore(moved, path)
+                moved.unlink(missing_ok=True)
         except OSError as e:
             logger.warning(
                 f"[Autotuner]: Failed to remove managed cache entry {file_key}: {e}"
             )
+
+    @staticmethod
+    def _restore(moved: pathlib.Path, path: pathlib.Path) -> None:
+        """Put *moved* back at *path* unless a newer publish took its place."""
+        try:
+            os.link(moved, path)
+        except FileExistsError:
+            pass
+        except OSError:
+            # Without hard links, a publish that lands between this check
+            # and the rename is overwritten by the older record.
+            if not path.exists():
+                os.rename(moved, path)
 
     def publish(
         self,

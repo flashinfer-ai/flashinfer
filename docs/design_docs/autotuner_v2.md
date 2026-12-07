@@ -406,8 +406,12 @@ Persistence and orchestration stay separate responsibilities.
 - **Cache agreement**: each profile reduces its hit flag and a digest of the
   cached runner/tactic. Only an all-hit group with matching selections skips
   profiling; any miss or disagreement makes all ranks discard that profile's
-  winner/shortlist and re-profile. Malformed persisted selections remain cache
-  misses. Warm tuning still performs startup gates; serving with tuning disabled
+  winner/shortlist and re-profile. A persisted winner whose tactic the rank's
+  tactics blocklist lists stays on disk for processes without that
+  blocklist. The store decides on the file, not on its lookup memos, and
+  checks a record again after moving it aside, so a record published
+  meanwhile is not removed unchecked. Malformed persisted selections remain
+  cache misses. Warm tuning still performs startup gates; serving with tuning disabled
   adds no collective. Distributed tuning must run outside CUDA Graph capture.
 - **Timer fallback**: CUPTI availability and initialization are checked across the tuning
   group before candidate warmup or graph capture. If tracing fails on any rank, all ranks
