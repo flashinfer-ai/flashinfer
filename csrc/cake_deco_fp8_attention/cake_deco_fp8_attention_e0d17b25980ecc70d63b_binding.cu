@@ -306,12 +306,11 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
       << KERNEL_NAME << ": the grid (" << grid_x << ", " << grid_y << ", " << grid_z << ") exceeds CUDA's limits";
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(dev.device_type, dev.device_id));
   {
-    // Once per thread per device: the kernel's function attributes hold per device; the tensor-map encoders need this thread's context of the device bound.
+    // Once per thread per device: the tensor-map encoders need this thread's context of the device bound.
     static thread_local uint64_t prepared_devices = 0;
     const uint64_t device_bit = dev.device_id < 64 ? uint64_t{1} << dev.device_id : uint64_t{0};
     if (device_bit == 0 || (prepared_devices & device_bit) == 0) {
       CheckCuda(cudaSetDevice(dev.device_id), "cudaSetDevice");
-      CheckCuda(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel_cake_deco_fp8_attention_e0d17b25980ecc70d63b), cudaFuncAttributeMaxDynamicSharedMemorySize, 58368), "cudaFuncSetAttribute");
       prepared_devices |= device_bit;
     }
   }
@@ -343,7 +342,7 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y), static_cast<unsigned>(grid_z));
   config.blockDim = dim3(128, 1, 1);
-  config.dynamicSmemBytes = 58368;
+  config.dynamicSmemBytes = 41984;
   config.stream = stream;
   cudaLaunchAttribute attrs[1] = {};
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;

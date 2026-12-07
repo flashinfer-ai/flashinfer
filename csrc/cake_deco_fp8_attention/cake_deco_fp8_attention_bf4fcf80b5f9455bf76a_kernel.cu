@@ -188,8 +188,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
     // === Task calls (declaration order) ===
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     int nq_max = ((seqlen_q > 0) ? (seqlen_q + 63) / 64 : 1);
-    int qi = bid % nq_max;
-    int bh_q = bid / nq_max;
+    int bh_total = gridDim.x / nq_max;
+    int qi = ((is_causal != 0) ? nq_max - 1 - bid / bh_total : bid % nq_max);
+    int bh_q = ((is_causal != 0) ? bid % bh_total : bid / nq_max);
     int batch = bh_q / num_q_heads;
     int h_q = bh_q % num_q_heads;
     int group = num_q_heads / num_kv_heads;
@@ -220,9 +221,7 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         int row1 = row0 + 8;
         alignas(8) float d_o[64];
         alignas(8) float d_qk[64];
-        alignas(8) float d_pv[64];
         alignas(8) unsigned int p8[16];
-        alignas(8) float o_tmp[4];
         d_o[0] = 0.0f;
         d_o[1] = 0.0f;
         d_o[2] = 0.0f;
@@ -314,12 +313,11 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
                         :: "r"(kv_smem_addr + 16384), "l"((&VT8)), "r"(0), "r"(0), "r"(bh_kv),
                            "r"(kv_full_addr + 8), "l"(0x14F0000000000000ULL) : "memory");
                     if (active_blocks > 1) {
-                        int k1_tma_row = 128;
                         mbarrier_arrive_expect_tx(kv_full_addr + 16, 16384);
                         asm volatile(
                             "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                             " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                            :: "r"(kv_smem_addr + 32768), "l"((&K8)), "r"(0), "r"(k1_tma_row), "r"(bh_kv),
+                            :: "r"(kv_smem_addr + 32768), "l"((&K8)), "r"(0), "r"(128), "r"(bh_kv),
                                "r"(kv_full_addr + 16), "l"(0x14F0000000000000ULL) : "memory");
                     }
                     mbarrier_arrive_expect_tx(kc_full_addr, 16384);
@@ -1186,16 +1184,81 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                 row_sum0 = __fmaf_rn(row_sum0, alpha0, sum0);
                 row_sum1 = __fmaf_rn(row_sum1, alpha1, sum1);
+                if (any_rescale != 0) {
+                    d_o[0] = d_o[0] * alpha0;
+                    d_o[1] = d_o[1] * alpha0;
+                    d_o[2] = d_o[2] * alpha1;
+                    d_o[3] = d_o[3] * alpha1;
+                    d_o[4] = d_o[4] * alpha0;
+                    d_o[5] = d_o[5] * alpha0;
+                    d_o[6] = d_o[6] * alpha1;
+                    d_o[7] = d_o[7] * alpha1;
+                    d_o[8] = d_o[8] * alpha0;
+                    d_o[9] = d_o[9] * alpha0;
+                    d_o[10] = d_o[10] * alpha1;
+                    d_o[11] = d_o[11] * alpha1;
+                    d_o[12] = d_o[12] * alpha0;
+                    d_o[13] = d_o[13] * alpha0;
+                    d_o[14] = d_o[14] * alpha1;
+                    d_o[15] = d_o[15] * alpha1;
+                    d_o[16] = d_o[16] * alpha0;
+                    d_o[17] = d_o[17] * alpha0;
+                    d_o[18] = d_o[18] * alpha1;
+                    d_o[19] = d_o[19] * alpha1;
+                    d_o[20] = d_o[20] * alpha0;
+                    d_o[21] = d_o[21] * alpha0;
+                    d_o[22] = d_o[22] * alpha1;
+                    d_o[23] = d_o[23] * alpha1;
+                    d_o[24] = d_o[24] * alpha0;
+                    d_o[25] = d_o[25] * alpha0;
+                    d_o[26] = d_o[26] * alpha1;
+                    d_o[27] = d_o[27] * alpha1;
+                    d_o[28] = d_o[28] * alpha0;
+                    d_o[29] = d_o[29] * alpha0;
+                    d_o[30] = d_o[30] * alpha1;
+                    d_o[31] = d_o[31] * alpha1;
+                    d_o[32] = d_o[32] * alpha0;
+                    d_o[33] = d_o[33] * alpha0;
+                    d_o[34] = d_o[34] * alpha1;
+                    d_o[35] = d_o[35] * alpha1;
+                    d_o[36] = d_o[36] * alpha0;
+                    d_o[37] = d_o[37] * alpha0;
+                    d_o[38] = d_o[38] * alpha1;
+                    d_o[39] = d_o[39] * alpha1;
+                    d_o[40] = d_o[40] * alpha0;
+                    d_o[41] = d_o[41] * alpha0;
+                    d_o[42] = d_o[42] * alpha1;
+                    d_o[43] = d_o[43] * alpha1;
+                    d_o[44] = d_o[44] * alpha0;
+                    d_o[45] = d_o[45] * alpha0;
+                    d_o[46] = d_o[46] * alpha1;
+                    d_o[47] = d_o[47] * alpha1;
+                    d_o[48] = d_o[48] * alpha0;
+                    d_o[49] = d_o[49] * alpha0;
+                    d_o[50] = d_o[50] * alpha1;
+                    d_o[51] = d_o[51] * alpha1;
+                    d_o[52] = d_o[52] * alpha0;
+                    d_o[53] = d_o[53] * alpha0;
+                    d_o[54] = d_o[54] * alpha1;
+                    d_o[55] = d_o[55] * alpha1;
+                    d_o[56] = d_o[56] * alpha0;
+                    d_o[57] = d_o[57] * alpha0;
+                    d_o[58] = d_o[58] * alpha1;
+                    d_o[59] = d_o[59] * alpha1;
+                    d_o[60] = d_o[60] * alpha0;
+                    d_o[61] = d_o[61] * alpha0;
+                    d_o[62] = d_o[62] * alpha1;
+                    d_o[63] = d_o[63] * alpha1;
+                }
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 if (active_blocks > kt + 2) {
                     if (warp == 0) {
                         if (elect_sync()) {
-                            int kn_tma_row = ((0) ? (kt + 2) / 2 * 128 : (kt + 2) * 128);
                             mbarrier_arrive_expect_tx(kv_full_addr + (kv_cur) * 8, 16384);
                             asm volatile(
                                 "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                                 " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                                :: "r"(kv_smem_addr + (unsigned int)(kv_cur * 16384)), "l"((&K8)), "r"(0), "r"(kn_tma_row), "r"(bh_kv),
+                                :: "r"(kv_smem_addr + (unsigned int)(kv_cur * 16384)), "l"((&K8)), "r"(0), "r"((kt + 2) * 128), "r"(bh_kv),
                                    "r"(kv_full_addr + (kv_cur) * 8), "l"(0x14F0000000000000ULL) : "memory");
                         }
                     }
@@ -1203,346 +1266,184 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
                 kv_cur += 1;
                 if (kv_cur == 3) { kv_cur = 0; _phase_kv_full ^= 1; }
                 int vm_base = (kbase + kt) * 128 + 2 * lane_q;
-                if (any_rescale != 0) {
-                    alignas(8) float vm_0[2];
-                    {
-                        float2 _v2_131 = *reinterpret_cast<const float2*>(v_mean_aux + vm_base + 0);
-                        vm_0[0] = _v2_131.x;
-                        vm_0[0 + 1] = _v2_131.y;
-                    }
-                    d_o[0] = __fmaf_rn(d_o[0], alpha0, __fmaf_rn(sum0, vm_0[0], d_qk[0]));
-                    d_o[1] = __fmaf_rn(d_o[1], alpha0, __fmaf_rn(sum0, vm_0[1], d_qk[1]));
-                    d_o[2] = __fmaf_rn(d_o[2], alpha1, __fmaf_rn(sum1, vm_0[0], d_qk[2]));
-                    d_o[3] = __fmaf_rn(d_o[3], alpha1, __fmaf_rn(sum1, vm_0[1], d_qk[3]));
-                    alignas(8) float vm_1[2];
-                    {
-                        float2 _v2_132 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 8) + 0);
-                        vm_1[0] = _v2_132.x;
-                        vm_1[0 + 1] = _v2_132.y;
-                    }
-                    d_o[4] = __fmaf_rn(d_o[4], alpha0, __fmaf_rn(sum0, vm_1[0], d_qk[4]));
-                    d_o[5] = __fmaf_rn(d_o[5], alpha0, __fmaf_rn(sum0, vm_1[1], d_qk[5]));
-                    d_o[6] = __fmaf_rn(d_o[6], alpha1, __fmaf_rn(sum1, vm_1[0], d_qk[6]));
-                    d_o[7] = __fmaf_rn(d_o[7], alpha1, __fmaf_rn(sum1, vm_1[1], d_qk[7]));
-                    alignas(8) float vm_2[2];
-                    {
-                        float2 _v2_133 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 16) + 0);
-                        vm_2[0] = _v2_133.x;
-                        vm_2[0 + 1] = _v2_133.y;
-                    }
-                    d_o[8] = __fmaf_rn(d_o[8], alpha0, __fmaf_rn(sum0, vm_2[0], d_qk[8]));
-                    d_o[9] = __fmaf_rn(d_o[9], alpha0, __fmaf_rn(sum0, vm_2[1], d_qk[9]));
-                    d_o[10] = __fmaf_rn(d_o[10], alpha1, __fmaf_rn(sum1, vm_2[0], d_qk[10]));
-                    d_o[11] = __fmaf_rn(d_o[11], alpha1, __fmaf_rn(sum1, vm_2[1], d_qk[11]));
-                    alignas(8) float vm_3[2];
-                    {
-                        float2 _v2_134 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 24) + 0);
-                        vm_3[0] = _v2_134.x;
-                        vm_3[0 + 1] = _v2_134.y;
-                    }
-                    d_o[12] = __fmaf_rn(d_o[12], alpha0, __fmaf_rn(sum0, vm_3[0], d_qk[12]));
-                    d_o[13] = __fmaf_rn(d_o[13], alpha0, __fmaf_rn(sum0, vm_3[1], d_qk[13]));
-                    d_o[14] = __fmaf_rn(d_o[14], alpha1, __fmaf_rn(sum1, vm_3[0], d_qk[14]));
-                    d_o[15] = __fmaf_rn(d_o[15], alpha1, __fmaf_rn(sum1, vm_3[1], d_qk[15]));
-                    alignas(8) float vm_4[2];
-                    {
-                        float2 _v2_135 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 32) + 0);
-                        vm_4[0] = _v2_135.x;
-                        vm_4[0 + 1] = _v2_135.y;
-                    }
-                    d_o[16] = __fmaf_rn(d_o[16], alpha0, __fmaf_rn(sum0, vm_4[0], d_qk[16]));
-                    d_o[17] = __fmaf_rn(d_o[17], alpha0, __fmaf_rn(sum0, vm_4[1], d_qk[17]));
-                    d_o[18] = __fmaf_rn(d_o[18], alpha1, __fmaf_rn(sum1, vm_4[0], d_qk[18]));
-                    d_o[19] = __fmaf_rn(d_o[19], alpha1, __fmaf_rn(sum1, vm_4[1], d_qk[19]));
-                    alignas(8) float vm_5[2];
-                    {
-                        float2 _v2_136 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 40) + 0);
-                        vm_5[0] = _v2_136.x;
-                        vm_5[0 + 1] = _v2_136.y;
-                    }
-                    d_o[20] = __fmaf_rn(d_o[20], alpha0, __fmaf_rn(sum0, vm_5[0], d_qk[20]));
-                    d_o[21] = __fmaf_rn(d_o[21], alpha0, __fmaf_rn(sum0, vm_5[1], d_qk[21]));
-                    d_o[22] = __fmaf_rn(d_o[22], alpha1, __fmaf_rn(sum1, vm_5[0], d_qk[22]));
-                    d_o[23] = __fmaf_rn(d_o[23], alpha1, __fmaf_rn(sum1, vm_5[1], d_qk[23]));
-                    alignas(8) float vm_6[2];
-                    {
-                        float2 _v2_137 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 48) + 0);
-                        vm_6[0] = _v2_137.x;
-                        vm_6[0 + 1] = _v2_137.y;
-                    }
-                    d_o[24] = __fmaf_rn(d_o[24], alpha0, __fmaf_rn(sum0, vm_6[0], d_qk[24]));
-                    d_o[25] = __fmaf_rn(d_o[25], alpha0, __fmaf_rn(sum0, vm_6[1], d_qk[25]));
-                    d_o[26] = __fmaf_rn(d_o[26], alpha1, __fmaf_rn(sum1, vm_6[0], d_qk[26]));
-                    d_o[27] = __fmaf_rn(d_o[27], alpha1, __fmaf_rn(sum1, vm_6[1], d_qk[27]));
-                    alignas(8) float vm_7[2];
-                    {
-                        float2 _v2_138 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 56) + 0);
-                        vm_7[0] = _v2_138.x;
-                        vm_7[0 + 1] = _v2_138.y;
-                    }
-                    d_o[28] = __fmaf_rn(d_o[28], alpha0, __fmaf_rn(sum0, vm_7[0], d_qk[28]));
-                    d_o[29] = __fmaf_rn(d_o[29], alpha0, __fmaf_rn(sum0, vm_7[1], d_qk[29]));
-                    d_o[30] = __fmaf_rn(d_o[30], alpha1, __fmaf_rn(sum1, vm_7[0], d_qk[30]));
-                    d_o[31] = __fmaf_rn(d_o[31], alpha1, __fmaf_rn(sum1, vm_7[1], d_qk[31]));
-                    alignas(8) float vm_8[2];
-                    {
-                        float2 _v2_139 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 64) + 0);
-                        vm_8[0] = _v2_139.x;
-                        vm_8[0 + 1] = _v2_139.y;
-                    }
-                    d_o[32] = __fmaf_rn(d_o[32], alpha0, __fmaf_rn(sum0, vm_8[0], d_qk[32]));
-                    d_o[33] = __fmaf_rn(d_o[33], alpha0, __fmaf_rn(sum0, vm_8[1], d_qk[33]));
-                    d_o[34] = __fmaf_rn(d_o[34], alpha1, __fmaf_rn(sum1, vm_8[0], d_qk[34]));
-                    d_o[35] = __fmaf_rn(d_o[35], alpha1, __fmaf_rn(sum1, vm_8[1], d_qk[35]));
-                    alignas(8) float vm_9[2];
-                    {
-                        float2 _v2_140 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 72) + 0);
-                        vm_9[0] = _v2_140.x;
-                        vm_9[0 + 1] = _v2_140.y;
-                    }
-                    d_o[36] = __fmaf_rn(d_o[36], alpha0, __fmaf_rn(sum0, vm_9[0], d_qk[36]));
-                    d_o[37] = __fmaf_rn(d_o[37], alpha0, __fmaf_rn(sum0, vm_9[1], d_qk[37]));
-                    d_o[38] = __fmaf_rn(d_o[38], alpha1, __fmaf_rn(sum1, vm_9[0], d_qk[38]));
-                    d_o[39] = __fmaf_rn(d_o[39], alpha1, __fmaf_rn(sum1, vm_9[1], d_qk[39]));
-                    alignas(8) float vm_10[2];
-                    {
-                        float2 _v2_141 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 80) + 0);
-                        vm_10[0] = _v2_141.x;
-                        vm_10[0 + 1] = _v2_141.y;
-                    }
-                    d_o[40] = __fmaf_rn(d_o[40], alpha0, __fmaf_rn(sum0, vm_10[0], d_qk[40]));
-                    d_o[41] = __fmaf_rn(d_o[41], alpha0, __fmaf_rn(sum0, vm_10[1], d_qk[41]));
-                    d_o[42] = __fmaf_rn(d_o[42], alpha1, __fmaf_rn(sum1, vm_10[0], d_qk[42]));
-                    d_o[43] = __fmaf_rn(d_o[43], alpha1, __fmaf_rn(sum1, vm_10[1], d_qk[43]));
-                    alignas(8) float vm_11[2];
-                    {
-                        float2 _v2_142 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 88) + 0);
-                        vm_11[0] = _v2_142.x;
-                        vm_11[0 + 1] = _v2_142.y;
-                    }
-                    d_o[44] = __fmaf_rn(d_o[44], alpha0, __fmaf_rn(sum0, vm_11[0], d_qk[44]));
-                    d_o[45] = __fmaf_rn(d_o[45], alpha0, __fmaf_rn(sum0, vm_11[1], d_qk[45]));
-                    d_o[46] = __fmaf_rn(d_o[46], alpha1, __fmaf_rn(sum1, vm_11[0], d_qk[46]));
-                    d_o[47] = __fmaf_rn(d_o[47], alpha1, __fmaf_rn(sum1, vm_11[1], d_qk[47]));
-                    alignas(8) float vm_12[2];
-                    {
-                        float2 _v2_143 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 96) + 0);
-                        vm_12[0] = _v2_143.x;
-                        vm_12[0 + 1] = _v2_143.y;
-                    }
-                    d_o[48] = __fmaf_rn(d_o[48], alpha0, __fmaf_rn(sum0, vm_12[0], d_qk[48]));
-                    d_o[49] = __fmaf_rn(d_o[49], alpha0, __fmaf_rn(sum0, vm_12[1], d_qk[49]));
-                    d_o[50] = __fmaf_rn(d_o[50], alpha1, __fmaf_rn(sum1, vm_12[0], d_qk[50]));
-                    d_o[51] = __fmaf_rn(d_o[51], alpha1, __fmaf_rn(sum1, vm_12[1], d_qk[51]));
-                    alignas(8) float vm_13[2];
-                    {
-                        float2 _v2_144 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 104) + 0);
-                        vm_13[0] = _v2_144.x;
-                        vm_13[0 + 1] = _v2_144.y;
-                    }
-                    d_o[52] = __fmaf_rn(d_o[52], alpha0, __fmaf_rn(sum0, vm_13[0], d_qk[52]));
-                    d_o[53] = __fmaf_rn(d_o[53], alpha0, __fmaf_rn(sum0, vm_13[1], d_qk[53]));
-                    d_o[54] = __fmaf_rn(d_o[54], alpha1, __fmaf_rn(sum1, vm_13[0], d_qk[54]));
-                    d_o[55] = __fmaf_rn(d_o[55], alpha1, __fmaf_rn(sum1, vm_13[1], d_qk[55]));
-                    alignas(8) float vm_14[2];
-                    {
-                        float2 _v2_145 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 112) + 0);
-                        vm_14[0] = _v2_145.x;
-                        vm_14[0 + 1] = _v2_145.y;
-                    }
-                    d_o[56] = __fmaf_rn(d_o[56], alpha0, __fmaf_rn(sum0, vm_14[0], d_qk[56]));
-                    d_o[57] = __fmaf_rn(d_o[57], alpha0, __fmaf_rn(sum0, vm_14[1], d_qk[57]));
-                    d_o[58] = __fmaf_rn(d_o[58], alpha1, __fmaf_rn(sum1, vm_14[0], d_qk[58]));
-                    d_o[59] = __fmaf_rn(d_o[59], alpha1, __fmaf_rn(sum1, vm_14[1], d_qk[59]));
-                    alignas(8) float vm_15[2];
-                    {
-                        float2 _v2_146 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 120) + 0);
-                        vm_15[0] = _v2_146.x;
-                        vm_15[0 + 1] = _v2_146.y;
-                    }
-                    d_o[60] = __fmaf_rn(d_o[60], alpha0, __fmaf_rn(sum0, vm_15[0], d_qk[60]));
-                    d_o[61] = __fmaf_rn(d_o[61], alpha0, __fmaf_rn(sum0, vm_15[1], d_qk[61]));
-                    d_o[62] = __fmaf_rn(d_o[62], alpha1, __fmaf_rn(sum1, vm_15[0], d_qk[62]));
-                    d_o[63] = __fmaf_rn(d_o[63], alpha1, __fmaf_rn(sum1, vm_15[1], d_qk[63]));
-                } else {
-                    alignas(8) float vm_16[2];
-                    {
-                        float2 _v2_147 = *reinterpret_cast<const float2*>(v_mean_aux + vm_base + 0);
-                        vm_16[0] = _v2_147.x;
-                        vm_16[0 + 1] = _v2_147.y;
-                    }
-                    d_o[0] = d_o[0] + __fmaf_rn(sum0, vm_16[0], d_qk[0]);
-                    d_o[1] = d_o[1] + __fmaf_rn(sum0, vm_16[1], d_qk[1]);
-                    d_o[2] = d_o[2] + __fmaf_rn(sum1, vm_16[0], d_qk[2]);
-                    d_o[3] = d_o[3] + __fmaf_rn(sum1, vm_16[1], d_qk[3]);
-                    alignas(8) float vm_17[2];
-                    {
-                        float2 _v2_148 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 8) + 0);
-                        vm_17[0] = _v2_148.x;
-                        vm_17[0 + 1] = _v2_148.y;
-                    }
-                    d_o[4] = d_o[4] + __fmaf_rn(sum0, vm_17[0], d_qk[4]);
-                    d_o[5] = d_o[5] + __fmaf_rn(sum0, vm_17[1], d_qk[5]);
-                    d_o[6] = d_o[6] + __fmaf_rn(sum1, vm_17[0], d_qk[6]);
-                    d_o[7] = d_o[7] + __fmaf_rn(sum1, vm_17[1], d_qk[7]);
-                    alignas(8) float vm_18[2];
-                    {
-                        float2 _v2_149 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 16) + 0);
-                        vm_18[0] = _v2_149.x;
-                        vm_18[0 + 1] = _v2_149.y;
-                    }
-                    d_o[8] = d_o[8] + __fmaf_rn(sum0, vm_18[0], d_qk[8]);
-                    d_o[9] = d_o[9] + __fmaf_rn(sum0, vm_18[1], d_qk[9]);
-                    d_o[10] = d_o[10] + __fmaf_rn(sum1, vm_18[0], d_qk[10]);
-                    d_o[11] = d_o[11] + __fmaf_rn(sum1, vm_18[1], d_qk[11]);
-                    alignas(8) float vm_19[2];
-                    {
-                        float2 _v2_150 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 24) + 0);
-                        vm_19[0] = _v2_150.x;
-                        vm_19[0 + 1] = _v2_150.y;
-                    }
-                    d_o[12] = d_o[12] + __fmaf_rn(sum0, vm_19[0], d_qk[12]);
-                    d_o[13] = d_o[13] + __fmaf_rn(sum0, vm_19[1], d_qk[13]);
-                    d_o[14] = d_o[14] + __fmaf_rn(sum1, vm_19[0], d_qk[14]);
-                    d_o[15] = d_o[15] + __fmaf_rn(sum1, vm_19[1], d_qk[15]);
-                    alignas(8) float vm_20[2];
-                    {
-                        float2 _v2_151 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 32) + 0);
-                        vm_20[0] = _v2_151.x;
-                        vm_20[0 + 1] = _v2_151.y;
-                    }
-                    d_o[16] = d_o[16] + __fmaf_rn(sum0, vm_20[0], d_qk[16]);
-                    d_o[17] = d_o[17] + __fmaf_rn(sum0, vm_20[1], d_qk[17]);
-                    d_o[18] = d_o[18] + __fmaf_rn(sum1, vm_20[0], d_qk[18]);
-                    d_o[19] = d_o[19] + __fmaf_rn(sum1, vm_20[1], d_qk[19]);
-                    alignas(8) float vm_21[2];
-                    {
-                        float2 _v2_152 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 40) + 0);
-                        vm_21[0] = _v2_152.x;
-                        vm_21[0 + 1] = _v2_152.y;
-                    }
-                    d_o[20] = d_o[20] + __fmaf_rn(sum0, vm_21[0], d_qk[20]);
-                    d_o[21] = d_o[21] + __fmaf_rn(sum0, vm_21[1], d_qk[21]);
-                    d_o[22] = d_o[22] + __fmaf_rn(sum1, vm_21[0], d_qk[22]);
-                    d_o[23] = d_o[23] + __fmaf_rn(sum1, vm_21[1], d_qk[23]);
-                    alignas(8) float vm_22[2];
-                    {
-                        float2 _v2_153 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 48) + 0);
-                        vm_22[0] = _v2_153.x;
-                        vm_22[0 + 1] = _v2_153.y;
-                    }
-                    d_o[24] = d_o[24] + __fmaf_rn(sum0, vm_22[0], d_qk[24]);
-                    d_o[25] = d_o[25] + __fmaf_rn(sum0, vm_22[1], d_qk[25]);
-                    d_o[26] = d_o[26] + __fmaf_rn(sum1, vm_22[0], d_qk[26]);
-                    d_o[27] = d_o[27] + __fmaf_rn(sum1, vm_22[1], d_qk[27]);
-                    alignas(8) float vm_23[2];
-                    {
-                        float2 _v2_154 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 56) + 0);
-                        vm_23[0] = _v2_154.x;
-                        vm_23[0 + 1] = _v2_154.y;
-                    }
-                    d_o[28] = d_o[28] + __fmaf_rn(sum0, vm_23[0], d_qk[28]);
-                    d_o[29] = d_o[29] + __fmaf_rn(sum0, vm_23[1], d_qk[29]);
-                    d_o[30] = d_o[30] + __fmaf_rn(sum1, vm_23[0], d_qk[30]);
-                    d_o[31] = d_o[31] + __fmaf_rn(sum1, vm_23[1], d_qk[31]);
-                    alignas(8) float vm_24[2];
-                    {
-                        float2 _v2_155 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 64) + 0);
-                        vm_24[0] = _v2_155.x;
-                        vm_24[0 + 1] = _v2_155.y;
-                    }
-                    d_o[32] = d_o[32] + __fmaf_rn(sum0, vm_24[0], d_qk[32]);
-                    d_o[33] = d_o[33] + __fmaf_rn(sum0, vm_24[1], d_qk[33]);
-                    d_o[34] = d_o[34] + __fmaf_rn(sum1, vm_24[0], d_qk[34]);
-                    d_o[35] = d_o[35] + __fmaf_rn(sum1, vm_24[1], d_qk[35]);
-                    alignas(8) float vm_25[2];
-                    {
-                        float2 _v2_156 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 72) + 0);
-                        vm_25[0] = _v2_156.x;
-                        vm_25[0 + 1] = _v2_156.y;
-                    }
-                    d_o[36] = d_o[36] + __fmaf_rn(sum0, vm_25[0], d_qk[36]);
-                    d_o[37] = d_o[37] + __fmaf_rn(sum0, vm_25[1], d_qk[37]);
-                    d_o[38] = d_o[38] + __fmaf_rn(sum1, vm_25[0], d_qk[38]);
-                    d_o[39] = d_o[39] + __fmaf_rn(sum1, vm_25[1], d_qk[39]);
-                    alignas(8) float vm_26[2];
-                    {
-                        float2 _v2_157 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 80) + 0);
-                        vm_26[0] = _v2_157.x;
-                        vm_26[0 + 1] = _v2_157.y;
-                    }
-                    d_o[40] = d_o[40] + __fmaf_rn(sum0, vm_26[0], d_qk[40]);
-                    d_o[41] = d_o[41] + __fmaf_rn(sum0, vm_26[1], d_qk[41]);
-                    d_o[42] = d_o[42] + __fmaf_rn(sum1, vm_26[0], d_qk[42]);
-                    d_o[43] = d_o[43] + __fmaf_rn(sum1, vm_26[1], d_qk[43]);
-                    alignas(8) float vm_27[2];
-                    {
-                        float2 _v2_158 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 88) + 0);
-                        vm_27[0] = _v2_158.x;
-                        vm_27[0 + 1] = _v2_158.y;
-                    }
-                    d_o[44] = d_o[44] + __fmaf_rn(sum0, vm_27[0], d_qk[44]);
-                    d_o[45] = d_o[45] + __fmaf_rn(sum0, vm_27[1], d_qk[45]);
-                    d_o[46] = d_o[46] + __fmaf_rn(sum1, vm_27[0], d_qk[46]);
-                    d_o[47] = d_o[47] + __fmaf_rn(sum1, vm_27[1], d_qk[47]);
-                    alignas(8) float vm_28[2];
-                    {
-                        float2 _v2_159 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 96) + 0);
-                        vm_28[0] = _v2_159.x;
-                        vm_28[0 + 1] = _v2_159.y;
-                    }
-                    d_o[48] = d_o[48] + __fmaf_rn(sum0, vm_28[0], d_qk[48]);
-                    d_o[49] = d_o[49] + __fmaf_rn(sum0, vm_28[1], d_qk[49]);
-                    d_o[50] = d_o[50] + __fmaf_rn(sum1, vm_28[0], d_qk[50]);
-                    d_o[51] = d_o[51] + __fmaf_rn(sum1, vm_28[1], d_qk[51]);
-                    alignas(8) float vm_29[2];
-                    {
-                        float2 _v2_160 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 104) + 0);
-                        vm_29[0] = _v2_160.x;
-                        vm_29[0 + 1] = _v2_160.y;
-                    }
-                    d_o[52] = d_o[52] + __fmaf_rn(sum0, vm_29[0], d_qk[52]);
-                    d_o[53] = d_o[53] + __fmaf_rn(sum0, vm_29[1], d_qk[53]);
-                    d_o[54] = d_o[54] + __fmaf_rn(sum1, vm_29[0], d_qk[54]);
-                    d_o[55] = d_o[55] + __fmaf_rn(sum1, vm_29[1], d_qk[55]);
-                    alignas(8) float vm_30[2];
-                    {
-                        float2 _v2_161 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 112) + 0);
-                        vm_30[0] = _v2_161.x;
-                        vm_30[0 + 1] = _v2_161.y;
-                    }
-                    d_o[56] = d_o[56] + __fmaf_rn(sum0, vm_30[0], d_qk[56]);
-                    d_o[57] = d_o[57] + __fmaf_rn(sum0, vm_30[1], d_qk[57]);
-                    d_o[58] = d_o[58] + __fmaf_rn(sum1, vm_30[0], d_qk[58]);
-                    d_o[59] = d_o[59] + __fmaf_rn(sum1, vm_30[1], d_qk[59]);
-                    alignas(8) float vm_31[2];
-                    {
-                        float2 _v2_162 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 120) + 0);
-                        vm_31[0] = _v2_162.x;
-                        vm_31[0 + 1] = _v2_162.y;
-                    }
-                    d_o[60] = d_o[60] + __fmaf_rn(sum0, vm_31[0], d_qk[60]);
-                    d_o[61] = d_o[61] + __fmaf_rn(sum0, vm_31[1], d_qk[61]);
-                    d_o[62] = d_o[62] + __fmaf_rn(sum1, vm_31[0], d_qk[62]);
-                    d_o[63] = d_o[63] + __fmaf_rn(sum1, vm_31[1], d_qk[63]);
+                alignas(8) float vm_0[2];
+                {
+                    float2 _v2_131 = *reinterpret_cast<const float2*>(v_mean_aux + vm_base + 0);
+                    vm_0[0] = _v2_131.x;
+                    vm_0[0 + 1] = _v2_131.y;
                 }
+                d_o[0] = d_o[0] + __fmaf_rn(sum0, vm_0[0], d_qk[0]);
+                d_o[1] = d_o[1] + __fmaf_rn(sum0, vm_0[1], d_qk[1]);
+                d_o[2] = d_o[2] + __fmaf_rn(sum1, vm_0[0], d_qk[2]);
+                d_o[3] = d_o[3] + __fmaf_rn(sum1, vm_0[1], d_qk[3]);
+                alignas(8) float vm_1[2];
+                {
+                    float2 _v2_132 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 8) + 0);
+                    vm_1[0] = _v2_132.x;
+                    vm_1[0 + 1] = _v2_132.y;
+                }
+                d_o[4] = d_o[4] + __fmaf_rn(sum0, vm_1[0], d_qk[4]);
+                d_o[5] = d_o[5] + __fmaf_rn(sum0, vm_1[1], d_qk[5]);
+                d_o[6] = d_o[6] + __fmaf_rn(sum1, vm_1[0], d_qk[6]);
+                d_o[7] = d_o[7] + __fmaf_rn(sum1, vm_1[1], d_qk[7]);
+                alignas(8) float vm_2[2];
+                {
+                    float2 _v2_133 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 16) + 0);
+                    vm_2[0] = _v2_133.x;
+                    vm_2[0 + 1] = _v2_133.y;
+                }
+                d_o[8] = d_o[8] + __fmaf_rn(sum0, vm_2[0], d_qk[8]);
+                d_o[9] = d_o[9] + __fmaf_rn(sum0, vm_2[1], d_qk[9]);
+                d_o[10] = d_o[10] + __fmaf_rn(sum1, vm_2[0], d_qk[10]);
+                d_o[11] = d_o[11] + __fmaf_rn(sum1, vm_2[1], d_qk[11]);
+                alignas(8) float vm_3[2];
+                {
+                    float2 _v2_134 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 24) + 0);
+                    vm_3[0] = _v2_134.x;
+                    vm_3[0 + 1] = _v2_134.y;
+                }
+                d_o[12] = d_o[12] + __fmaf_rn(sum0, vm_3[0], d_qk[12]);
+                d_o[13] = d_o[13] + __fmaf_rn(sum0, vm_3[1], d_qk[13]);
+                d_o[14] = d_o[14] + __fmaf_rn(sum1, vm_3[0], d_qk[14]);
+                d_o[15] = d_o[15] + __fmaf_rn(sum1, vm_3[1], d_qk[15]);
+                alignas(8) float vm_4[2];
+                {
+                    float2 _v2_135 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 32) + 0);
+                    vm_4[0] = _v2_135.x;
+                    vm_4[0 + 1] = _v2_135.y;
+                }
+                d_o[16] = d_o[16] + __fmaf_rn(sum0, vm_4[0], d_qk[16]);
+                d_o[17] = d_o[17] + __fmaf_rn(sum0, vm_4[1], d_qk[17]);
+                d_o[18] = d_o[18] + __fmaf_rn(sum1, vm_4[0], d_qk[18]);
+                d_o[19] = d_o[19] + __fmaf_rn(sum1, vm_4[1], d_qk[19]);
+                alignas(8) float vm_5[2];
+                {
+                    float2 _v2_136 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 40) + 0);
+                    vm_5[0] = _v2_136.x;
+                    vm_5[0 + 1] = _v2_136.y;
+                }
+                d_o[20] = d_o[20] + __fmaf_rn(sum0, vm_5[0], d_qk[20]);
+                d_o[21] = d_o[21] + __fmaf_rn(sum0, vm_5[1], d_qk[21]);
+                d_o[22] = d_o[22] + __fmaf_rn(sum1, vm_5[0], d_qk[22]);
+                d_o[23] = d_o[23] + __fmaf_rn(sum1, vm_5[1], d_qk[23]);
+                alignas(8) float vm_6[2];
+                {
+                    float2 _v2_137 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 48) + 0);
+                    vm_6[0] = _v2_137.x;
+                    vm_6[0 + 1] = _v2_137.y;
+                }
+                d_o[24] = d_o[24] + __fmaf_rn(sum0, vm_6[0], d_qk[24]);
+                d_o[25] = d_o[25] + __fmaf_rn(sum0, vm_6[1], d_qk[25]);
+                d_o[26] = d_o[26] + __fmaf_rn(sum1, vm_6[0], d_qk[26]);
+                d_o[27] = d_o[27] + __fmaf_rn(sum1, vm_6[1], d_qk[27]);
+                alignas(8) float vm_7[2];
+                {
+                    float2 _v2_138 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 56) + 0);
+                    vm_7[0] = _v2_138.x;
+                    vm_7[0 + 1] = _v2_138.y;
+                }
+                d_o[28] = d_o[28] + __fmaf_rn(sum0, vm_7[0], d_qk[28]);
+                d_o[29] = d_o[29] + __fmaf_rn(sum0, vm_7[1], d_qk[29]);
+                d_o[30] = d_o[30] + __fmaf_rn(sum1, vm_7[0], d_qk[30]);
+                d_o[31] = d_o[31] + __fmaf_rn(sum1, vm_7[1], d_qk[31]);
+                alignas(8) float vm_8[2];
+                {
+                    float2 _v2_139 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 64) + 0);
+                    vm_8[0] = _v2_139.x;
+                    vm_8[0 + 1] = _v2_139.y;
+                }
+                d_o[32] = d_o[32] + __fmaf_rn(sum0, vm_8[0], d_qk[32]);
+                d_o[33] = d_o[33] + __fmaf_rn(sum0, vm_8[1], d_qk[33]);
+                d_o[34] = d_o[34] + __fmaf_rn(sum1, vm_8[0], d_qk[34]);
+                d_o[35] = d_o[35] + __fmaf_rn(sum1, vm_8[1], d_qk[35]);
+                alignas(8) float vm_9[2];
+                {
+                    float2 _v2_140 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 72) + 0);
+                    vm_9[0] = _v2_140.x;
+                    vm_9[0 + 1] = _v2_140.y;
+                }
+                d_o[36] = d_o[36] + __fmaf_rn(sum0, vm_9[0], d_qk[36]);
+                d_o[37] = d_o[37] + __fmaf_rn(sum0, vm_9[1], d_qk[37]);
+                d_o[38] = d_o[38] + __fmaf_rn(sum1, vm_9[0], d_qk[38]);
+                d_o[39] = d_o[39] + __fmaf_rn(sum1, vm_9[1], d_qk[39]);
+                alignas(8) float vm_10[2];
+                {
+                    float2 _v2_141 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 80) + 0);
+                    vm_10[0] = _v2_141.x;
+                    vm_10[0 + 1] = _v2_141.y;
+                }
+                d_o[40] = d_o[40] + __fmaf_rn(sum0, vm_10[0], d_qk[40]);
+                d_o[41] = d_o[41] + __fmaf_rn(sum0, vm_10[1], d_qk[41]);
+                d_o[42] = d_o[42] + __fmaf_rn(sum1, vm_10[0], d_qk[42]);
+                d_o[43] = d_o[43] + __fmaf_rn(sum1, vm_10[1], d_qk[43]);
+                alignas(8) float vm_11[2];
+                {
+                    float2 _v2_142 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 88) + 0);
+                    vm_11[0] = _v2_142.x;
+                    vm_11[0 + 1] = _v2_142.y;
+                }
+                d_o[44] = d_o[44] + __fmaf_rn(sum0, vm_11[0], d_qk[44]);
+                d_o[45] = d_o[45] + __fmaf_rn(sum0, vm_11[1], d_qk[45]);
+                d_o[46] = d_o[46] + __fmaf_rn(sum1, vm_11[0], d_qk[46]);
+                d_o[47] = d_o[47] + __fmaf_rn(sum1, vm_11[1], d_qk[47]);
+                alignas(8) float vm_12[2];
+                {
+                    float2 _v2_143 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 96) + 0);
+                    vm_12[0] = _v2_143.x;
+                    vm_12[0 + 1] = _v2_143.y;
+                }
+                d_o[48] = d_o[48] + __fmaf_rn(sum0, vm_12[0], d_qk[48]);
+                d_o[49] = d_o[49] + __fmaf_rn(sum0, vm_12[1], d_qk[49]);
+                d_o[50] = d_o[50] + __fmaf_rn(sum1, vm_12[0], d_qk[50]);
+                d_o[51] = d_o[51] + __fmaf_rn(sum1, vm_12[1], d_qk[51]);
+                alignas(8) float vm_13[2];
+                {
+                    float2 _v2_144 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 104) + 0);
+                    vm_13[0] = _v2_144.x;
+                    vm_13[0 + 1] = _v2_144.y;
+                }
+                d_o[52] = d_o[52] + __fmaf_rn(sum0, vm_13[0], d_qk[52]);
+                d_o[53] = d_o[53] + __fmaf_rn(sum0, vm_13[1], d_qk[53]);
+                d_o[54] = d_o[54] + __fmaf_rn(sum1, vm_13[0], d_qk[54]);
+                d_o[55] = d_o[55] + __fmaf_rn(sum1, vm_13[1], d_qk[55]);
+                alignas(8) float vm_14[2];
+                {
+                    float2 _v2_145 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 112) + 0);
+                    vm_14[0] = _v2_145.x;
+                    vm_14[0 + 1] = _v2_145.y;
+                }
+                d_o[56] = d_o[56] + __fmaf_rn(sum0, vm_14[0], d_qk[56]);
+                d_o[57] = d_o[57] + __fmaf_rn(sum0, vm_14[1], d_qk[57]);
+                d_o[58] = d_o[58] + __fmaf_rn(sum1, vm_14[0], d_qk[58]);
+                d_o[59] = d_o[59] + __fmaf_rn(sum1, vm_14[1], d_qk[59]);
+                alignas(8) float vm_15[2];
+                {
+                    float2 _v2_146 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 120) + 0);
+                    vm_15[0] = _v2_146.x;
+                    vm_15[0 + 1] = _v2_146.y;
+                }
+                d_o[60] = d_o[60] + __fmaf_rn(sum0, vm_15[0], d_qk[60]);
+                d_o[61] = d_o[61] + __fmaf_rn(sum0, vm_15[1], d_qk[61]);
+                d_o[62] = d_o[62] + __fmaf_rn(sum1, vm_15[0], d_qk[62]);
+                d_o[63] = d_o[63] + __fmaf_rn(sum1, vm_15[1], d_qk[63]);
             }
         }
         int has_m0 = ((row_sum0 > 0.0f) ? 1 : 0);
         int has_m1 = ((row_sum1 > 0.0f) ? 1 : 0);
-        float _rcp_163 = approx_rcp(row_sum0);
-        float inv0 = ((has_m0 == 1) ? _rcp_163 : 0.0f);
-        float _rcp_164 = approx_rcp(row_sum1);
-        float inv1 = ((has_m1 == 1) ? _rcp_164 : 0.0f);
+        float _rcp_147 = approx_rcp(row_sum0);
+        float inv0 = ((has_m0 == 1) ? _rcp_147 : 0.0f);
+        float _rcp_148 = approx_rcp(row_sum1);
+        float inv1 = ((has_m1 == 1) ? _rcp_148 : 0.0f);
         int o_base = ((is_varlen != 0) ? q_start * o_stride_s : batch * o_stride_b) + h_q * o_stride_h;
         int o_row0 = o_base + row0 * o_stride_s + 2 * lane_q;
         int o_row1 = o_row0 + 8 * o_stride_s;
         int vs_base = bh_kv * 128 + 2 * lane_q;
+        alignas(8) float o_tmp[4];
         alignas(8) float vs_0[2];
         {
-            float2 _v2_165 = *reinterpret_cast<const float2*>(v_scale + vs_base + 0);
-            vs_0[0] = _v2_165.x;
-            vs_0[0 + 1] = _v2_165.y;
+            float2 _v2_149 = *reinterpret_cast<const float2*>(v_scale + vs_base + 0);
+            vs_0[0] = _v2_149.x;
+            vs_0[0 + 1] = _v2_149.y;
         }
         o_tmp[0] = d_o[0] * inv0 * vs_0[0];
         o_tmp[1] = d_o[1] * inv0 * vs_0[1];
@@ -1568,9 +1469,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_1[2];
         {
-            float2 _v2_166 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 8) + 0);
-            vs_1[0] = _v2_166.x;
-            vs_1[0 + 1] = _v2_166.y;
+            float2 _v2_150 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 8) + 0);
+            vs_1[0] = _v2_150.x;
+            vs_1[0 + 1] = _v2_150.y;
         }
         o_tmp[0] = d_o[4] * inv0 * vs_1[0];
         o_tmp[1] = d_o[5] * inv0 * vs_1[1];
@@ -1596,9 +1497,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_2[2];
         {
-            float2 _v2_167 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 16) + 0);
-            vs_2[0] = _v2_167.x;
-            vs_2[0 + 1] = _v2_167.y;
+            float2 _v2_151 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 16) + 0);
+            vs_2[0] = _v2_151.x;
+            vs_2[0 + 1] = _v2_151.y;
         }
         o_tmp[0] = d_o[8] * inv0 * vs_2[0];
         o_tmp[1] = d_o[9] * inv0 * vs_2[1];
@@ -1624,9 +1525,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_3[2];
         {
-            float2 _v2_168 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 24) + 0);
-            vs_3[0] = _v2_168.x;
-            vs_3[0 + 1] = _v2_168.y;
+            float2 _v2_152 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 24) + 0);
+            vs_3[0] = _v2_152.x;
+            vs_3[0 + 1] = _v2_152.y;
         }
         o_tmp[0] = d_o[12] * inv0 * vs_3[0];
         o_tmp[1] = d_o[13] * inv0 * vs_3[1];
@@ -1652,9 +1553,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_4[2];
         {
-            float2 _v2_169 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 32) + 0);
-            vs_4[0] = _v2_169.x;
-            vs_4[0 + 1] = _v2_169.y;
+            float2 _v2_153 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 32) + 0);
+            vs_4[0] = _v2_153.x;
+            vs_4[0 + 1] = _v2_153.y;
         }
         o_tmp[0] = d_o[16] * inv0 * vs_4[0];
         o_tmp[1] = d_o[17] * inv0 * vs_4[1];
@@ -1680,9 +1581,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_5[2];
         {
-            float2 _v2_170 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 40) + 0);
-            vs_5[0] = _v2_170.x;
-            vs_5[0 + 1] = _v2_170.y;
+            float2 _v2_154 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 40) + 0);
+            vs_5[0] = _v2_154.x;
+            vs_5[0 + 1] = _v2_154.y;
         }
         o_tmp[0] = d_o[20] * inv0 * vs_5[0];
         o_tmp[1] = d_o[21] * inv0 * vs_5[1];
@@ -1708,9 +1609,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_6[2];
         {
-            float2 _v2_171 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 48) + 0);
-            vs_6[0] = _v2_171.x;
-            vs_6[0 + 1] = _v2_171.y;
+            float2 _v2_155 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 48) + 0);
+            vs_6[0] = _v2_155.x;
+            vs_6[0 + 1] = _v2_155.y;
         }
         o_tmp[0] = d_o[24] * inv0 * vs_6[0];
         o_tmp[1] = d_o[25] * inv0 * vs_6[1];
@@ -1736,9 +1637,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_7[2];
         {
-            float2 _v2_172 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 56) + 0);
-            vs_7[0] = _v2_172.x;
-            vs_7[0 + 1] = _v2_172.y;
+            float2 _v2_156 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 56) + 0);
+            vs_7[0] = _v2_156.x;
+            vs_7[0 + 1] = _v2_156.y;
         }
         o_tmp[0] = d_o[28] * inv0 * vs_7[0];
         o_tmp[1] = d_o[29] * inv0 * vs_7[1];
@@ -1764,9 +1665,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_8[2];
         {
-            float2 _v2_173 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 64) + 0);
-            vs_8[0] = _v2_173.x;
-            vs_8[0 + 1] = _v2_173.y;
+            float2 _v2_157 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 64) + 0);
+            vs_8[0] = _v2_157.x;
+            vs_8[0 + 1] = _v2_157.y;
         }
         o_tmp[0] = d_o[32] * inv0 * vs_8[0];
         o_tmp[1] = d_o[33] * inv0 * vs_8[1];
@@ -1792,9 +1693,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_9[2];
         {
-            float2 _v2_174 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 72) + 0);
-            vs_9[0] = _v2_174.x;
-            vs_9[0 + 1] = _v2_174.y;
+            float2 _v2_158 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 72) + 0);
+            vs_9[0] = _v2_158.x;
+            vs_9[0 + 1] = _v2_158.y;
         }
         o_tmp[0] = d_o[36] * inv0 * vs_9[0];
         o_tmp[1] = d_o[37] * inv0 * vs_9[1];
@@ -1820,9 +1721,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_10[2];
         {
-            float2 _v2_175 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 80) + 0);
-            vs_10[0] = _v2_175.x;
-            vs_10[0 + 1] = _v2_175.y;
+            float2 _v2_159 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 80) + 0);
+            vs_10[0] = _v2_159.x;
+            vs_10[0 + 1] = _v2_159.y;
         }
         o_tmp[0] = d_o[40] * inv0 * vs_10[0];
         o_tmp[1] = d_o[41] * inv0 * vs_10[1];
@@ -1848,9 +1749,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_11[2];
         {
-            float2 _v2_176 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 88) + 0);
-            vs_11[0] = _v2_176.x;
-            vs_11[0 + 1] = _v2_176.y;
+            float2 _v2_160 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 88) + 0);
+            vs_11[0] = _v2_160.x;
+            vs_11[0 + 1] = _v2_160.y;
         }
         o_tmp[0] = d_o[44] * inv0 * vs_11[0];
         o_tmp[1] = d_o[45] * inv0 * vs_11[1];
@@ -1876,9 +1777,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_12[2];
         {
-            float2 _v2_177 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 96) + 0);
-            vs_12[0] = _v2_177.x;
-            vs_12[0 + 1] = _v2_177.y;
+            float2 _v2_161 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 96) + 0);
+            vs_12[0] = _v2_161.x;
+            vs_12[0 + 1] = _v2_161.y;
         }
         o_tmp[0] = d_o[48] * inv0 * vs_12[0];
         o_tmp[1] = d_o[49] * inv0 * vs_12[1];
@@ -1904,9 +1805,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_13[2];
         {
-            float2 _v2_178 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 104) + 0);
-            vs_13[0] = _v2_178.x;
-            vs_13[0 + 1] = _v2_178.y;
+            float2 _v2_162 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 104) + 0);
+            vs_13[0] = _v2_162.x;
+            vs_13[0 + 1] = _v2_162.y;
         }
         o_tmp[0] = d_o[52] * inv0 * vs_13[0];
         o_tmp[1] = d_o[53] * inv0 * vs_13[1];
@@ -1932,9 +1833,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_14[2];
         {
-            float2 _v2_179 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 112) + 0);
-            vs_14[0] = _v2_179.x;
-            vs_14[0 + 1] = _v2_179.y;
+            float2 _v2_163 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 112) + 0);
+            vs_14[0] = _v2_163.x;
+            vs_14[0 + 1] = _v2_163.y;
         }
         o_tmp[0] = d_o[56] * inv0 * vs_14[0];
         o_tmp[1] = d_o[57] * inv0 * vs_14[1];
@@ -1960,9 +1861,9 @@ kernel_cake_deco_fp8_attention_bf4fcf80b5f9455bf76a(const __grid_constant__ CUte
         }
         alignas(8) float vs_15[2];
         {
-            float2 _v2_180 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 120) + 0);
-            vs_15[0] = _v2_180.x;
-            vs_15[0 + 1] = _v2_180.y;
+            float2 _v2_164 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 120) + 0);
+            vs_15[0] = _v2_164.x;
+            vs_15[0 + 1] = _v2_164.y;
         }
         o_tmp[0] = d_o[60] * inv0 * vs_15[0];
         o_tmp[1] = d_o[61] * inv0 * vs_15[1];

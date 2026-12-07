@@ -96,7 +96,7 @@ CUtensorMap EncodeTma_Q8(const TensorView& t) {
   cuuint64_t global_strides[2] = {Stride(d1, "Q8"), Stride(CheckedMul(d2, d1), "Q8")};
   cuuint32_t box_dim[3] = {64u, 128u, 1u};
   cuuint32_t elem_strides[3] = {1u, 1u, 1u};
-  const bool allow_oob_box[3] = {false, false, false};
+  const bool allow_oob_box[3] = {false, true, false};
   for (int axis = 0; axis < 3; ++axis) {
     TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
         << KERNEL_NAME << ": descriptor 'Q8' axis " << axis << " (0 is the innermost) has a TMA box of "
@@ -127,7 +127,7 @@ CUtensorMap EncodeTma_QC8(const TensorView& t) {
   cuuint64_t global_strides[2] = {Stride(d1, "QC8"), Stride(CheckedMul(d2, d1), "QC8")};
   cuuint32_t box_dim[3] = {64u, 128u, 1u};
   cuuint32_t elem_strides[3] = {1u, 1u, 1u};
-  const bool allow_oob_box[3] = {false, false, false};
+  const bool allow_oob_box[3] = {false, true, false};
   for (int axis = 0; axis < 3; ++axis) {
     TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
         << KERNEL_NAME << ": descriptor 'QC8' axis " << axis << " (0 is the innermost) has a TMA box of "
@@ -156,9 +156,9 @@ CUtensorMap EncodeTma_K8(const TensorView& t) {
   int64_t outer2 = NumelAbove(t, 2);
   cuuint64_t global_dim[3] = {Extent(64LL, "K8"), Extent(d2, "K8"), Extent(outer2, "K8")};
   cuuint64_t global_strides[2] = {Stride(d1, "K8"), Stride(CheckedMul(d2, d1), "K8")};
-  cuuint32_t box_dim[3] = {64u, 128u, 1u};
+  cuuint32_t box_dim[3] = {64u, 64u, 1u};
   cuuint32_t elem_strides[3] = {1u, 1u, 1u};
-  const bool allow_oob_box[3] = {false, false, false};
+  const bool allow_oob_box[3] = {false, true, false};
   for (int axis = 0; axis < 3; ++axis) {
     TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
         << KERNEL_NAME << ": descriptor 'K8' axis " << axis << " (0 is the innermost) has a TMA box of "
@@ -187,9 +187,9 @@ CUtensorMap EncodeTma_KC8(const TensorView& t) {
   int64_t outer2 = NumelAbove(t, 2);
   cuuint64_t global_dim[3] = {Extent(64LL, "KC8"), Extent(d2, "KC8"), Extent(outer2, "KC8")};
   cuuint64_t global_strides[2] = {Stride(d1, "KC8"), Stride(CheckedMul(d2, d1), "KC8")};
-  cuuint32_t box_dim[3] = {64u, 128u, 1u};
+  cuuint32_t box_dim[3] = {64u, 64u, 1u};
   cuuint32_t elem_strides[3] = {1u, 1u, 1u};
-  const bool allow_oob_box[3] = {false, false, false};
+  const bool allow_oob_box[3] = {false, true, false};
   for (int axis = 0; axis < 3; ++axis) {
     TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
         << KERNEL_NAME << ": descriptor 'KC8' axis " << axis << " (0 is the innermost) has a TMA box of "
@@ -218,9 +218,9 @@ CUtensorMap EncodeTma_V8(const TensorView& t) {
   int64_t outer2 = NumelAbove(t, 2);
   cuuint64_t global_dim[3] = {Extent(64LL, "V8"), Extent(d2, "V8"), Extent(outer2, "V8")};
   cuuint64_t global_strides[2] = {Stride(d1, "V8"), Stride(CheckedMul(d2, d1), "V8")};
-  cuuint32_t box_dim[3] = {64u, 128u, 1u};
+  cuuint32_t box_dim[3] = {32u, 128u, 1u};
   cuuint32_t elem_strides[3] = {1u, 1u, 1u};
-  const bool allow_oob_box[3] = {false, false, false};
+  const bool allow_oob_box[3] = {false, true, false};
   for (int axis = 0; axis < 3; ++axis) {
     TVM_FFI_CHECK(allow_oob_box[axis] || box_dim[axis] <= global_dim[axis], ValueError)
         << KERNEL_NAME << ": descriptor 'V8' axis " << axis << " (0 is the innermost) has a TMA box of "
@@ -234,7 +234,7 @@ CUtensorMap EncodeTma_V8(const TensorView& t) {
       << KERNEL_NAME << ": the address of descriptor 'V8' must be 16-byte aligned";
   CUtensorMap map{};
   CheckCu(cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, address, global_dim, global_strides,
-                                 box_dim, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                                 box_dim, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_32B,
                                  CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),
           "cuTensorMapEncodeTiled of V8");
   return map;
@@ -372,10 +372,15 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
       << KERNEL_NAME << ": requires (num_q_blocks >= 1)";
   TVM_FFI_CHECK((a_num_kv_blocks >= 1LL), ValueError)
       << KERNEL_NAME << ": requires (num_kv_blocks >= 1)";
+  TVM_FFI_CHECK((a_num_work >= 1LL), ValueError)
+      << KERNEL_NAME << ": requires (num_work >= 1)";
   TVM_FFI_CHECK(grid_x > 0 && grid_y > 0 && grid_z > 0, ValueError)
       << KERNEL_NAME << ": the grid (" << grid_x << ", " << grid_y << ", " << grid_z << ") must be positive";
   TVM_FFI_CHECK(grid_x <= 2147483647 && grid_y <= 65535 && grid_z <= 65535, ValueError)
       << KERNEL_NAME << ": the grid (" << grid_x << ", " << grid_y << ", " << grid_z << ") exceeds CUDA's limits";
+  TVM_FFI_CHECK(grid_x % 2 == 0 && grid_y % 1 == 0 && grid_z % 1 == 0, ValueError)
+      << KERNEL_NAME << ": the grid (" << grid_x << ", " << grid_y << ", " << grid_z
+      << ") is not a multiple of the cluster shape (2, 1, 1)";
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(dev.device_type, dev.device_id));
   {
     // Once per thread per device: the kernel's function attributes hold per device; the tensor-map encoders need this thread's context of the device bound.
@@ -383,7 +388,7 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
     const uint64_t device_bit = dev.device_id < 64 ? uint64_t{1} << dev.device_id : uint64_t{0};
     if (device_bit == 0 || (prepared_devices & device_bit) == 0) {
       CheckCuda(cudaSetDevice(dev.device_id), "cudaSetDevice");
-      CheckCuda(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel_cake_deco_fp8_attention_30632a6024f4e69b8a4c), cudaFuncAttributeMaxDynamicSharedMemorySize, 115840), "cudaFuncSetAttribute");
+      CheckCuda(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel_cake_deco_fp8_attention_30632a6024f4e69b8a4c), cudaFuncAttributeMaxDynamicSharedMemorySize, 176128), "cudaFuncSetAttribute");
       prepared_devices |= device_bit;
     }
   }
@@ -417,13 +422,19 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y), static_cast<unsigned>(grid_z));
   config.blockDim = dim3(512, 1, 1);
-  config.dynamicSmemBytes = 115840;
+  config.dynamicSmemBytes = 176128;
   config.stream = stream;
-  cudaLaunchAttribute attrs[1] = {};
-  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchAttribute attrs[3] = {};
+  attrs[0].id = cudaLaunchAttributeClusterDimension;
+  attrs[0].val.clusterDim.x = 2;
+  attrs[0].val.clusterDim.y = 1;
+  attrs[0].val.clusterDim.z = 1;
+  attrs[1].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+  attrs[1].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
+  attrs[2].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[2].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attrs;
-  config.numAttrs = 1;
+  config.numAttrs = 3;
   CheckCuda(cudaLaunchKernelExC(&config, reinterpret_cast<const void*>(kernel_cake_deco_fp8_attention_30632a6024f4e69b8a4c), kernel_args),
             "cudaLaunchKernelExC");
 }

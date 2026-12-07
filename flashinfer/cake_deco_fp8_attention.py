@@ -55,7 +55,7 @@ def _program_tables() -> tuple[
     dict[tuple[int, int], cake_program.CakeProgram],
     dict[tuple[int, int], dict[str, cake_program.CakeProgram]],
     dict[int, dict[str, cake_program.CakeProgram]],
-    dict[int, cake_program.CakeProgram],
+    dict[int, dict[str, cake_program.CakeProgram]],
     dict[tuple[int, int], dict[str, cake_program.CakeProgram]],
 ]:
     from .jit import cake_deco_fp8_attention as _jit
@@ -104,7 +104,7 @@ def _program_tables() -> tuple[
         128: _jit.STATS_PARTIALS_D128,
         64: _jit.STATS_PARTIALS_D64,
     }
-    stats_finalize: dict[int, cake_program.CakeProgram] = {
+    stats_finalize: dict[int, dict[str, cake_program.CakeProgram]] = {
         128: _jit.STATS_FINALIZE_D128,
         64: _jit.STATS_FINALIZE_D64,
     }
@@ -404,7 +404,7 @@ def _select_programs(
         basis,
     ) = _program_tables()
     p_part = stats_partials[head_dim][target]
-    p_fin = stats_finalize[head_dim]
+    p_fin = stats_finalize[head_dim][target]
     p_basis = None if rank == 0 else basis[(rank, head_dim)][target]
     if target == "sm_90a":
         p_quant = sm90_quant[(rank, v_smooth, head_dim)]
@@ -926,7 +926,7 @@ class DecoFP8AttentionRunner:
                     o_st[1],
                     o_st[2],
                     scale_log2,
-                    g.num_work,
+                    2 * g.num_work,
                     1,
                     1,
                 )

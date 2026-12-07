@@ -311,7 +311,7 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
     const uint64_t device_bit = dev.device_id < 64 ? uint64_t{1} << dev.device_id : uint64_t{0};
     if (device_bit == 0 || (prepared_devices & device_bit) == 0) {
       CheckCuda(cudaSetDevice(dev.device_id), "cudaSetDevice");
-      CheckCuda(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df), cudaFuncAttributeMaxDynamicSharedMemorySize, 74752), "cudaFuncSetAttribute");
+      CheckCuda(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df), cudaFuncAttributeMaxDynamicSharedMemorySize, 58368), "cudaFuncSetAttribute");
       prepared_devices |= device_bit;
     }
   }
@@ -343,7 +343,7 @@ void Run(TensorView a_Q8, TensorView a_QC8, TensorView a_K8, TensorView a_KC8, T
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y), static_cast<unsigned>(grid_z));
   config.blockDim = dim3(128, 1, 1);
-  config.dynamicSmemBytes = 74752;
+  config.dynamicSmemBytes = 58368;
   config.stream = stream;
   cudaLaunchAttribute attrs[1] = {};
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;

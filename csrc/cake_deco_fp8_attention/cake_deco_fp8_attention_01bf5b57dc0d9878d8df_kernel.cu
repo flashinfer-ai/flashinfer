@@ -40,7 +40,7 @@ static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 byte
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
-#define LAUNCH_MIN_BLOCKS 3
+#define LAUNCH_MIN_BLOCKS 4
 
 #include <math_constants.h>
 
@@ -147,7 +147,8 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
 
     const int mbar_base = smem;
     #define q_ready_addr (mbar_base + 0)
-    #define kv_full_addr (mbar_base + 8)
+    #define k_full_addr (mbar_base + 8)
+    #define vt_full_addr (mbar_base + 16)
     #define kc_full_addr (mbar_base + 32)
 
     const int bid = blockIdx.x;
@@ -159,9 +160,11 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
     uint8_t* q_smem = reinterpret_cast<uint8_t*>(smem_raw + 1024);
     const int q_smem_addr = smem + 1024;
     uint8_t* k_smem = reinterpret_cast<uint8_t*>(smem_raw + 9216);
-    const int kv_smem_addr = smem + 9216;
-    uint8_t* kc_smem = reinterpret_cast<uint8_t*>(smem_raw + 58368);
-    const int kc_smem_addr = smem + 58368;
+    const int k_smem_addr = smem + 9216;
+    uint8_t* vt_smem = reinterpret_cast<uint8_t*>(smem_raw + 25600);
+    const int vt_smem_addr = smem + 25600;
+    uint8_t* kc_smem = reinterpret_cast<uint8_t*>(smem_raw + 41984);
+    const int kc_smem_addr = smem + 41984;
 
     // Mbarrier init (5 barriers at smem_raw[0..40))
 
@@ -170,8 +173,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         if (leader) {
             // q_ready: 1 barriers, init_count=1
             mbarrier_init(smem + 0, 1);
-            // kv_full: 3 barriers, init_count=1
+            // k_full: 1 barriers, init_count=1
             mbarrier_init(smem + 8, 1);
+            // vt_full: 2 barriers, init_count=1
             mbarrier_init(smem + 16, 1);
             mbarrier_init(smem + 24, 1);
             // kc_full: 1 barriers, init_count=1
@@ -188,8 +192,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
     // === Task calls (declaration order) ===
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     int nq_max = ((seqlen_q > 0) ? (seqlen_q + 63) / 64 : 1);
-    int qi = bid % nq_max;
-    int bh_q = bid / nq_max;
+    int bh_total = gridDim.x / nq_max;
+    int qi = ((is_causal != 0) ? nq_max - 1 - bid / bh_total : bid % nq_max);
+    int bh_q = ((is_causal != 0) ? bid % bh_total : bid / nq_max);
     int batch = bh_q / num_q_heads;
     int h_q = bh_q % num_q_heads;
     int group = num_q_heads / num_kv_heads;
@@ -199,8 +204,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
     int s_q = ((is_varlen != 0) ? cu_seqlens_q[batch + 1] - q_start : seqlen_q);
     int s_kv = ((is_varlen != 0) ? cu_seqlens_kv[batch + 1] - cu_seqlens_kv[batch] : seqlen_kv);
     int q_row_start = qi * 64;
-    unsigned int _phase_kv_full = 0;
+    unsigned int _phase_k_full_0 = 0;
     unsigned int _phase_kc_full_0 = 0;
+    unsigned int _phase_vt_full = 0;
     if (q_row_start < s_q) {
         int s_q_pad = num_q_blocks * 128;
         int qbase = bh_q * num_q_blocks;
@@ -222,7 +228,6 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         alignas(8) float d_qk[64];
         alignas(8) float d_pv[32];
         alignas(8) unsigned int p8[16];
-        alignas(8) float o_tmp[4];
         d_o[0] = 0.0f;
         d_o[1] = 0.0f;
         d_o[2] = 0.0f;
@@ -269,26 +274,25 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
                         " [%0], [%1, {%2, %3, %4}], [%5], %6;"
                         :: "r"(q_smem_addr), "l"((&Q8)), "r"(0), "r"(q_tma_row), "r"(bh_q),
                            "r"(q_ready_addr), "l"(0x12F0000000000000ULL) : "memory");
-                    mbarrier_arrive_expect_tx(kv_full_addr, 16384);
+                    mbarrier_arrive_expect_tx(k_full_addr, 16384);
                     asm volatile(
                         "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                         " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                        :: "r"(kv_smem_addr), "l"((&K8)), "r"(0), "r"(0), "r"(bh_kv),
-                           "r"(kv_full_addr), "l"(0x14F0000000000000ULL) : "memory");
-                    mbarrier_arrive_expect_tx(kv_full_addr + 8, 8192);
+                        :: "r"(k_smem_addr), "l"((&K8)), "r"(0), "r"(0), "r"(bh_kv),
+                           "r"(k_full_addr), "l"(0x14F0000000000000ULL) : "memory");
+                    mbarrier_arrive_expect_tx(vt_full_addr, 8192);
                     asm volatile(
                         "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                         " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                        :: "r"(kv_smem_addr + 16384), "l"((&VT8)), "r"(0), "r"(0), "r"(bh_kv),
-                           "r"(kv_full_addr + 8), "l"(0x14F0000000000000ULL) : "memory");
+                        :: "r"(vt_smem_addr), "l"((&VT8)), "r"(0), "r"(0), "r"(bh_kv),
+                           "r"(vt_full_addr), "l"(0x14F0000000000000ULL) : "memory");
                     if (active_blocks > 1) {
-                        int k1_tma_row = 0;
-                        mbarrier_arrive_expect_tx(kv_full_addr + 16, 16384);
+                        mbarrier_arrive_expect_tx(vt_full_addr + 8, 8192);
                         asm volatile(
                             "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                             " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                            :: "r"(kv_smem_addr + 32768), "l"((&K8)), "r"(0), "r"(k1_tma_row), "r"(bh_kv),
-                               "r"(kv_full_addr + 16), "l"(0x14F0000000000000ULL) : "memory");
+                            :: "r"(vt_smem_addr + 8192), "l"((&VT8)), "r"(128), "r"(0), "r"(bh_kv),
+                               "r"(vt_full_addr + 8), "l"(0x14F0000000000000ULL) : "memory");
                     }
                     mbarrier_arrive_expect_tx(kc_full_addr, 16384);
                     asm volatile(
@@ -310,16 +314,18 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
             mbarrier_wait(q_ready_addr, 0);
             uint64_t _wgmma_desc_0 = (((uint64_t)(((q_smem_addr)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
             uint64_t wgmma_aq = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_0 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_0);
-            int kv_cur = 0;
+            int vt_cur = 0;
             #pragma unroll 1
             for (int kt = 0; kt < active_blocks; kt++) {
                 float c_tile = cq * k_scale[kbase + kt];
-                mbarrier_wait(kv_full_addr + (kv_cur) * 8, _phase_kv_full);
+                if ((kt & 1) == 0) {
+                    mbarrier_wait(k_full_addr, _phase_k_full_0);
+                }
                 if ((kt & 3) == 0) {
                     mbarrier_wait(kc_full_addr, _phase_kc_full_0);
                 }
                 asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
-                uint64_t _wgmma_desc_1 = (((uint64_t)(((kv_smem_addr + (unsigned int)(kv_cur * 16384))) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
+                uint64_t _wgmma_desc_1 = (((uint64_t)(((k_smem_addr)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
                 uint64_t wgmma_bk = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_1 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_1);
                 int q_sub = qi & 1;
                 int k_sub = kt & 1;
@@ -399,12 +405,14 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
                 if (active_blocks > kt + 1) {
                     if (warp == 0) {
                         if (elect_sync()) {
-                            mbarrier_arrive_expect_tx(kv_full_addr + (kv_cur) * 8, 8192);
-                            asm volatile(
-                                "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                                " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                                :: "r"(kv_smem_addr + (unsigned int)(kv_cur * 16384)), "l"((&VT8)), "r"((kt + 1) * 128), "r"(0), "r"(bh_kv),
-                                   "r"(kv_full_addr + (kv_cur) * 8), "l"(0x14F0000000000000ULL) : "memory");
+                            if ((kt & 1) == 1) {
+                                mbarrier_arrive_expect_tx(k_full_addr, 16384);
+                                asm volatile(
+                                    "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
+                                    " [%0], [%1, {%2, %3, %4}], [%5], %6;"
+                                    :: "r"(k_smem_addr), "l"((&K8)), "r"(0), "r"((kt + 1) / 2 * 128), "r"(bh_kv),
+                                       "r"(k_full_addr), "l"(0x14F0000000000000ULL) : "memory");
+                            }
                             if ((kt & 3) == 3) {
                                 mbarrier_arrive_expect_tx(kc_full_addr, 16384);
                                 asm volatile(
@@ -419,8 +427,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
                 if ((kt & 3) == 3) {
                     _phase_kc_full_0 ^= 1;
                 }
-                kv_cur += 1;
-                if (kv_cur == 3) { kv_cur = 0; _phase_kv_full ^= 1; }
+                if ((kt & 1) == 1) {
+                    _phase_k_full_0 ^= 1;
+                }
                 int need_mask = ((kt * 128 + 128 > s_kv) ? 1 : 0);
                 if (is_causal != 0) {
                     if (kt * 128 + 128 > q_row_start + causal_off + 1) {
@@ -1161,9 +1170,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
                 sum1 = sum1 + _shfl_xor_sync_128;
                 float _shfl_xor_sync_129 = __shfl_xor_sync(0xFFFFFFFF, sum1, 2);
                 sum1 = sum1 + _shfl_xor_sync_129;
-                mbarrier_wait(kv_full_addr + (kv_cur) * 8, _phase_kv_full);
+                mbarrier_wait(vt_full_addr + (vt_cur) * 8, _phase_vt_full);
                 asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
-                uint64_t _wgmma_desc_130 = (((uint64_t)(((kv_smem_addr + (unsigned int)(kv_cur * 16384))) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
+                uint64_t _wgmma_desc_130 = (((uint64_t)(((vt_smem_addr + (unsigned int)(vt_cur * 8192))) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
                 uint64_t wgmma_bv = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_130 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_130);
                 asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 0, 1, 1;\n}\n"
                     : "+f"(d_pv[0]), "+f"(d_pv[1]), "+f"(d_pv[2]), "+f"(d_pv[3]), "+f"(d_pv[4]), "+f"(d_pv[5]), "+f"(d_pv[6]), "+f"(d_pv[7]), "+f"(d_pv[8]), "+f"(d_pv[9]), "+f"(d_pv[10]), "+f"(d_pv[11]), "+f"(d_pv[12]), "+f"(d_pv[13]), "+f"(d_pv[14]), "+f"(d_pv[15]), "+f"(d_pv[16]), "+f"(d_pv[17]), "+f"(d_pv[18]), "+f"(d_pv[19]), "+f"(d_pv[20]), "+f"(d_pv[21]), "+f"(d_pv[22]), "+f"(d_pv[23]), "+f"(d_pv[24]), "+f"(d_pv[25]), "+f"(d_pv[26]), "+f"(d_pv[27]), "+f"(d_pv[28]), "+f"(d_pv[29]), "+f"(d_pv[30]), "+f"(d_pv[31])
@@ -1184,203 +1193,154 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                 row_sum0 = __fmaf_rn(row_sum0, alpha0, sum0);
                 row_sum1 = __fmaf_rn(row_sum1, alpha1, sum1);
+                if (any_rescale != 0) {
+                    d_o[0] = d_o[0] * alpha0;
+                    d_o[1] = d_o[1] * alpha0;
+                    d_o[2] = d_o[2] * alpha1;
+                    d_o[3] = d_o[3] * alpha1;
+                    d_o[4] = d_o[4] * alpha0;
+                    d_o[5] = d_o[5] * alpha0;
+                    d_o[6] = d_o[6] * alpha1;
+                    d_o[7] = d_o[7] * alpha1;
+                    d_o[8] = d_o[8] * alpha0;
+                    d_o[9] = d_o[9] * alpha0;
+                    d_o[10] = d_o[10] * alpha1;
+                    d_o[11] = d_o[11] * alpha1;
+                    d_o[12] = d_o[12] * alpha0;
+                    d_o[13] = d_o[13] * alpha0;
+                    d_o[14] = d_o[14] * alpha1;
+                    d_o[15] = d_o[15] * alpha1;
+                    d_o[16] = d_o[16] * alpha0;
+                    d_o[17] = d_o[17] * alpha0;
+                    d_o[18] = d_o[18] * alpha1;
+                    d_o[19] = d_o[19] * alpha1;
+                    d_o[20] = d_o[20] * alpha0;
+                    d_o[21] = d_o[21] * alpha0;
+                    d_o[22] = d_o[22] * alpha1;
+                    d_o[23] = d_o[23] * alpha1;
+                    d_o[24] = d_o[24] * alpha0;
+                    d_o[25] = d_o[25] * alpha0;
+                    d_o[26] = d_o[26] * alpha1;
+                    d_o[27] = d_o[27] * alpha1;
+                    d_o[28] = d_o[28] * alpha0;
+                    d_o[29] = d_o[29] * alpha0;
+                    d_o[30] = d_o[30] * alpha1;
+                    d_o[31] = d_o[31] * alpha1;
+                }
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 if (active_blocks > kt + 2) {
                     if (warp == 0) {
                         if (elect_sync()) {
-                            int kn_tma_row = ((1) ? (kt + 2) / 2 * 128 : (kt + 2) * 128);
-                            mbarrier_arrive_expect_tx(kv_full_addr + (kv_cur) * 8, 16384);
+                            mbarrier_arrive_expect_tx(vt_full_addr + (vt_cur) * 8, 8192);
                             asm volatile(
                                 "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                                 " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                                :: "r"(kv_smem_addr + (unsigned int)(kv_cur * 16384)), "l"((&K8)), "r"(0), "r"(kn_tma_row), "r"(bh_kv),
-                                   "r"(kv_full_addr + (kv_cur) * 8), "l"(0x14F0000000000000ULL) : "memory");
+                                :: "r"(vt_smem_addr + (unsigned int)(vt_cur * 8192)), "l"((&VT8)), "r"((kt + 2) * 128), "r"(0), "r"(bh_kv),
+                                   "r"(vt_full_addr + (vt_cur) * 8), "l"(0x14F0000000000000ULL) : "memory");
                         }
                     }
                 }
-                kv_cur += 1;
-                if (kv_cur == 3) { kv_cur = 0; _phase_kv_full ^= 1; }
+                vt_cur += 1;
+                if (vt_cur == 2) { vt_cur = 0; _phase_vt_full ^= 1; }
                 int vm_base = (kbase + kt) * 64 + 2 * lane_q;
-                if (any_rescale != 0) {
-                    alignas(8) float vm_0[2];
-                    {
-                        float2 _v2_131 = *reinterpret_cast<const float2*>(v_mean_aux + vm_base + 0);
-                        vm_0[0] = _v2_131.x;
-                        vm_0[0 + 1] = _v2_131.y;
-                    }
-                    d_o[0] = __fmaf_rn(d_o[0], alpha0, __fmaf_rn(sum0, vm_0[0], d_pv[0]));
-                    d_o[1] = __fmaf_rn(d_o[1], alpha0, __fmaf_rn(sum0, vm_0[1], d_pv[1]));
-                    d_o[2] = __fmaf_rn(d_o[2], alpha1, __fmaf_rn(sum1, vm_0[0], d_pv[2]));
-                    d_o[3] = __fmaf_rn(d_o[3], alpha1, __fmaf_rn(sum1, vm_0[1], d_pv[3]));
-                    alignas(8) float vm_1[2];
-                    {
-                        float2 _v2_132 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 8) + 0);
-                        vm_1[0] = _v2_132.x;
-                        vm_1[0 + 1] = _v2_132.y;
-                    }
-                    d_o[4] = __fmaf_rn(d_o[4], alpha0, __fmaf_rn(sum0, vm_1[0], d_pv[4]));
-                    d_o[5] = __fmaf_rn(d_o[5], alpha0, __fmaf_rn(sum0, vm_1[1], d_pv[5]));
-                    d_o[6] = __fmaf_rn(d_o[6], alpha1, __fmaf_rn(sum1, vm_1[0], d_pv[6]));
-                    d_o[7] = __fmaf_rn(d_o[7], alpha1, __fmaf_rn(sum1, vm_1[1], d_pv[7]));
-                    alignas(8) float vm_2[2];
-                    {
-                        float2 _v2_133 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 16) + 0);
-                        vm_2[0] = _v2_133.x;
-                        vm_2[0 + 1] = _v2_133.y;
-                    }
-                    d_o[8] = __fmaf_rn(d_o[8], alpha0, __fmaf_rn(sum0, vm_2[0], d_pv[8]));
-                    d_o[9] = __fmaf_rn(d_o[9], alpha0, __fmaf_rn(sum0, vm_2[1], d_pv[9]));
-                    d_o[10] = __fmaf_rn(d_o[10], alpha1, __fmaf_rn(sum1, vm_2[0], d_pv[10]));
-                    d_o[11] = __fmaf_rn(d_o[11], alpha1, __fmaf_rn(sum1, vm_2[1], d_pv[11]));
-                    alignas(8) float vm_3[2];
-                    {
-                        float2 _v2_134 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 24) + 0);
-                        vm_3[0] = _v2_134.x;
-                        vm_3[0 + 1] = _v2_134.y;
-                    }
-                    d_o[12] = __fmaf_rn(d_o[12], alpha0, __fmaf_rn(sum0, vm_3[0], d_pv[12]));
-                    d_o[13] = __fmaf_rn(d_o[13], alpha0, __fmaf_rn(sum0, vm_3[1], d_pv[13]));
-                    d_o[14] = __fmaf_rn(d_o[14], alpha1, __fmaf_rn(sum1, vm_3[0], d_pv[14]));
-                    d_o[15] = __fmaf_rn(d_o[15], alpha1, __fmaf_rn(sum1, vm_3[1], d_pv[15]));
-                    alignas(8) float vm_4[2];
-                    {
-                        float2 _v2_135 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 32) + 0);
-                        vm_4[0] = _v2_135.x;
-                        vm_4[0 + 1] = _v2_135.y;
-                    }
-                    d_o[16] = __fmaf_rn(d_o[16], alpha0, __fmaf_rn(sum0, vm_4[0], d_pv[16]));
-                    d_o[17] = __fmaf_rn(d_o[17], alpha0, __fmaf_rn(sum0, vm_4[1], d_pv[17]));
-                    d_o[18] = __fmaf_rn(d_o[18], alpha1, __fmaf_rn(sum1, vm_4[0], d_pv[18]));
-                    d_o[19] = __fmaf_rn(d_o[19], alpha1, __fmaf_rn(sum1, vm_4[1], d_pv[19]));
-                    alignas(8) float vm_5[2];
-                    {
-                        float2 _v2_136 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 40) + 0);
-                        vm_5[0] = _v2_136.x;
-                        vm_5[0 + 1] = _v2_136.y;
-                    }
-                    d_o[20] = __fmaf_rn(d_o[20], alpha0, __fmaf_rn(sum0, vm_5[0], d_pv[20]));
-                    d_o[21] = __fmaf_rn(d_o[21], alpha0, __fmaf_rn(sum0, vm_5[1], d_pv[21]));
-                    d_o[22] = __fmaf_rn(d_o[22], alpha1, __fmaf_rn(sum1, vm_5[0], d_pv[22]));
-                    d_o[23] = __fmaf_rn(d_o[23], alpha1, __fmaf_rn(sum1, vm_5[1], d_pv[23]));
-                    alignas(8) float vm_6[2];
-                    {
-                        float2 _v2_137 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 48) + 0);
-                        vm_6[0] = _v2_137.x;
-                        vm_6[0 + 1] = _v2_137.y;
-                    }
-                    d_o[24] = __fmaf_rn(d_o[24], alpha0, __fmaf_rn(sum0, vm_6[0], d_pv[24]));
-                    d_o[25] = __fmaf_rn(d_o[25], alpha0, __fmaf_rn(sum0, vm_6[1], d_pv[25]));
-                    d_o[26] = __fmaf_rn(d_o[26], alpha1, __fmaf_rn(sum1, vm_6[0], d_pv[26]));
-                    d_o[27] = __fmaf_rn(d_o[27], alpha1, __fmaf_rn(sum1, vm_6[1], d_pv[27]));
-                    alignas(8) float vm_7[2];
-                    {
-                        float2 _v2_138 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 56) + 0);
-                        vm_7[0] = _v2_138.x;
-                        vm_7[0 + 1] = _v2_138.y;
-                    }
-                    d_o[28] = __fmaf_rn(d_o[28], alpha0, __fmaf_rn(sum0, vm_7[0], d_pv[28]));
-                    d_o[29] = __fmaf_rn(d_o[29], alpha0, __fmaf_rn(sum0, vm_7[1], d_pv[29]));
-                    d_o[30] = __fmaf_rn(d_o[30], alpha1, __fmaf_rn(sum1, vm_7[0], d_pv[30]));
-                    d_o[31] = __fmaf_rn(d_o[31], alpha1, __fmaf_rn(sum1, vm_7[1], d_pv[31]));
-                } else {
-                    alignas(8) float vm_8[2];
-                    {
-                        float2 _v2_139 = *reinterpret_cast<const float2*>(v_mean_aux + vm_base + 0);
-                        vm_8[0] = _v2_139.x;
-                        vm_8[0 + 1] = _v2_139.y;
-                    }
-                    d_o[0] = d_o[0] + __fmaf_rn(sum0, vm_8[0], d_pv[0]);
-                    d_o[1] = d_o[1] + __fmaf_rn(sum0, vm_8[1], d_pv[1]);
-                    d_o[2] = d_o[2] + __fmaf_rn(sum1, vm_8[0], d_pv[2]);
-                    d_o[3] = d_o[3] + __fmaf_rn(sum1, vm_8[1], d_pv[3]);
-                    alignas(8) float vm_9[2];
-                    {
-                        float2 _v2_140 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 8) + 0);
-                        vm_9[0] = _v2_140.x;
-                        vm_9[0 + 1] = _v2_140.y;
-                    }
-                    d_o[4] = d_o[4] + __fmaf_rn(sum0, vm_9[0], d_pv[4]);
-                    d_o[5] = d_o[5] + __fmaf_rn(sum0, vm_9[1], d_pv[5]);
-                    d_o[6] = d_o[6] + __fmaf_rn(sum1, vm_9[0], d_pv[6]);
-                    d_o[7] = d_o[7] + __fmaf_rn(sum1, vm_9[1], d_pv[7]);
-                    alignas(8) float vm_10[2];
-                    {
-                        float2 _v2_141 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 16) + 0);
-                        vm_10[0] = _v2_141.x;
-                        vm_10[0 + 1] = _v2_141.y;
-                    }
-                    d_o[8] = d_o[8] + __fmaf_rn(sum0, vm_10[0], d_pv[8]);
-                    d_o[9] = d_o[9] + __fmaf_rn(sum0, vm_10[1], d_pv[9]);
-                    d_o[10] = d_o[10] + __fmaf_rn(sum1, vm_10[0], d_pv[10]);
-                    d_o[11] = d_o[11] + __fmaf_rn(sum1, vm_10[1], d_pv[11]);
-                    alignas(8) float vm_11[2];
-                    {
-                        float2 _v2_142 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 24) + 0);
-                        vm_11[0] = _v2_142.x;
-                        vm_11[0 + 1] = _v2_142.y;
-                    }
-                    d_o[12] = d_o[12] + __fmaf_rn(sum0, vm_11[0], d_pv[12]);
-                    d_o[13] = d_o[13] + __fmaf_rn(sum0, vm_11[1], d_pv[13]);
-                    d_o[14] = d_o[14] + __fmaf_rn(sum1, vm_11[0], d_pv[14]);
-                    d_o[15] = d_o[15] + __fmaf_rn(sum1, vm_11[1], d_pv[15]);
-                    alignas(8) float vm_12[2];
-                    {
-                        float2 _v2_143 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 32) + 0);
-                        vm_12[0] = _v2_143.x;
-                        vm_12[0 + 1] = _v2_143.y;
-                    }
-                    d_o[16] = d_o[16] + __fmaf_rn(sum0, vm_12[0], d_pv[16]);
-                    d_o[17] = d_o[17] + __fmaf_rn(sum0, vm_12[1], d_pv[17]);
-                    d_o[18] = d_o[18] + __fmaf_rn(sum1, vm_12[0], d_pv[18]);
-                    d_o[19] = d_o[19] + __fmaf_rn(sum1, vm_12[1], d_pv[19]);
-                    alignas(8) float vm_13[2];
-                    {
-                        float2 _v2_144 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 40) + 0);
-                        vm_13[0] = _v2_144.x;
-                        vm_13[0 + 1] = _v2_144.y;
-                    }
-                    d_o[20] = d_o[20] + __fmaf_rn(sum0, vm_13[0], d_pv[20]);
-                    d_o[21] = d_o[21] + __fmaf_rn(sum0, vm_13[1], d_pv[21]);
-                    d_o[22] = d_o[22] + __fmaf_rn(sum1, vm_13[0], d_pv[22]);
-                    d_o[23] = d_o[23] + __fmaf_rn(sum1, vm_13[1], d_pv[23]);
-                    alignas(8) float vm_14[2];
-                    {
-                        float2 _v2_145 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 48) + 0);
-                        vm_14[0] = _v2_145.x;
-                        vm_14[0 + 1] = _v2_145.y;
-                    }
-                    d_o[24] = d_o[24] + __fmaf_rn(sum0, vm_14[0], d_pv[24]);
-                    d_o[25] = d_o[25] + __fmaf_rn(sum0, vm_14[1], d_pv[25]);
-                    d_o[26] = d_o[26] + __fmaf_rn(sum1, vm_14[0], d_pv[26]);
-                    d_o[27] = d_o[27] + __fmaf_rn(sum1, vm_14[1], d_pv[27]);
-                    alignas(8) float vm_15[2];
-                    {
-                        float2 _v2_146 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 56) + 0);
-                        vm_15[0] = _v2_146.x;
-                        vm_15[0 + 1] = _v2_146.y;
-                    }
-                    d_o[28] = d_o[28] + __fmaf_rn(sum0, vm_15[0], d_pv[28]);
-                    d_o[29] = d_o[29] + __fmaf_rn(sum0, vm_15[1], d_pv[29]);
-                    d_o[30] = d_o[30] + __fmaf_rn(sum1, vm_15[0], d_pv[30]);
-                    d_o[31] = d_o[31] + __fmaf_rn(sum1, vm_15[1], d_pv[31]);
+                alignas(8) float vm_0[2];
+                {
+                    float2 _v2_131 = *reinterpret_cast<const float2*>(v_mean_aux + vm_base + 0);
+                    vm_0[0] = _v2_131.x;
+                    vm_0[0 + 1] = _v2_131.y;
                 }
+                d_o[0] = d_o[0] + __fmaf_rn(sum0, vm_0[0], d_pv[0]);
+                d_o[1] = d_o[1] + __fmaf_rn(sum0, vm_0[1], d_pv[1]);
+                d_o[2] = d_o[2] + __fmaf_rn(sum1, vm_0[0], d_pv[2]);
+                d_o[3] = d_o[3] + __fmaf_rn(sum1, vm_0[1], d_pv[3]);
+                alignas(8) float vm_1[2];
+                {
+                    float2 _v2_132 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 8) + 0);
+                    vm_1[0] = _v2_132.x;
+                    vm_1[0 + 1] = _v2_132.y;
+                }
+                d_o[4] = d_o[4] + __fmaf_rn(sum0, vm_1[0], d_pv[4]);
+                d_o[5] = d_o[5] + __fmaf_rn(sum0, vm_1[1], d_pv[5]);
+                d_o[6] = d_o[6] + __fmaf_rn(sum1, vm_1[0], d_pv[6]);
+                d_o[7] = d_o[7] + __fmaf_rn(sum1, vm_1[1], d_pv[7]);
+                alignas(8) float vm_2[2];
+                {
+                    float2 _v2_133 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 16) + 0);
+                    vm_2[0] = _v2_133.x;
+                    vm_2[0 + 1] = _v2_133.y;
+                }
+                d_o[8] = d_o[8] + __fmaf_rn(sum0, vm_2[0], d_pv[8]);
+                d_o[9] = d_o[9] + __fmaf_rn(sum0, vm_2[1], d_pv[9]);
+                d_o[10] = d_o[10] + __fmaf_rn(sum1, vm_2[0], d_pv[10]);
+                d_o[11] = d_o[11] + __fmaf_rn(sum1, vm_2[1], d_pv[11]);
+                alignas(8) float vm_3[2];
+                {
+                    float2 _v2_134 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 24) + 0);
+                    vm_3[0] = _v2_134.x;
+                    vm_3[0 + 1] = _v2_134.y;
+                }
+                d_o[12] = d_o[12] + __fmaf_rn(sum0, vm_3[0], d_pv[12]);
+                d_o[13] = d_o[13] + __fmaf_rn(sum0, vm_3[1], d_pv[13]);
+                d_o[14] = d_o[14] + __fmaf_rn(sum1, vm_3[0], d_pv[14]);
+                d_o[15] = d_o[15] + __fmaf_rn(sum1, vm_3[1], d_pv[15]);
+                alignas(8) float vm_4[2];
+                {
+                    float2 _v2_135 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 32) + 0);
+                    vm_4[0] = _v2_135.x;
+                    vm_4[0 + 1] = _v2_135.y;
+                }
+                d_o[16] = d_o[16] + __fmaf_rn(sum0, vm_4[0], d_pv[16]);
+                d_o[17] = d_o[17] + __fmaf_rn(sum0, vm_4[1], d_pv[17]);
+                d_o[18] = d_o[18] + __fmaf_rn(sum1, vm_4[0], d_pv[18]);
+                d_o[19] = d_o[19] + __fmaf_rn(sum1, vm_4[1], d_pv[19]);
+                alignas(8) float vm_5[2];
+                {
+                    float2 _v2_136 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 40) + 0);
+                    vm_5[0] = _v2_136.x;
+                    vm_5[0 + 1] = _v2_136.y;
+                }
+                d_o[20] = d_o[20] + __fmaf_rn(sum0, vm_5[0], d_pv[20]);
+                d_o[21] = d_o[21] + __fmaf_rn(sum0, vm_5[1], d_pv[21]);
+                d_o[22] = d_o[22] + __fmaf_rn(sum1, vm_5[0], d_pv[22]);
+                d_o[23] = d_o[23] + __fmaf_rn(sum1, vm_5[1], d_pv[23]);
+                alignas(8) float vm_6[2];
+                {
+                    float2 _v2_137 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 48) + 0);
+                    vm_6[0] = _v2_137.x;
+                    vm_6[0 + 1] = _v2_137.y;
+                }
+                d_o[24] = d_o[24] + __fmaf_rn(sum0, vm_6[0], d_pv[24]);
+                d_o[25] = d_o[25] + __fmaf_rn(sum0, vm_6[1], d_pv[25]);
+                d_o[26] = d_o[26] + __fmaf_rn(sum1, vm_6[0], d_pv[26]);
+                d_o[27] = d_o[27] + __fmaf_rn(sum1, vm_6[1], d_pv[27]);
+                alignas(8) float vm_7[2];
+                {
+                    float2 _v2_138 = *reinterpret_cast<const float2*>(v_mean_aux + (vm_base + 56) + 0);
+                    vm_7[0] = _v2_138.x;
+                    vm_7[0 + 1] = _v2_138.y;
+                }
+                d_o[28] = d_o[28] + __fmaf_rn(sum0, vm_7[0], d_pv[28]);
+                d_o[29] = d_o[29] + __fmaf_rn(sum0, vm_7[1], d_pv[29]);
+                d_o[30] = d_o[30] + __fmaf_rn(sum1, vm_7[0], d_pv[30]);
+                d_o[31] = d_o[31] + __fmaf_rn(sum1, vm_7[1], d_pv[31]);
             }
         }
         int has_m0 = ((row_sum0 > 0.0f) ? 1 : 0);
         int has_m1 = ((row_sum1 > 0.0f) ? 1 : 0);
-        float _rcp_147 = approx_rcp(row_sum0);
-        float inv0 = ((has_m0 == 1) ? _rcp_147 : 0.0f);
-        float _rcp_148 = approx_rcp(row_sum1);
-        float inv1 = ((has_m1 == 1) ? _rcp_148 : 0.0f);
+        float _rcp_139 = approx_rcp(row_sum0);
+        float inv0 = ((has_m0 == 1) ? _rcp_139 : 0.0f);
+        float _rcp_140 = approx_rcp(row_sum1);
+        float inv1 = ((has_m1 == 1) ? _rcp_140 : 0.0f);
         int o_base = ((is_varlen != 0) ? q_start * o_stride_s : batch * o_stride_b) + h_q * o_stride_h;
         int o_row0 = o_base + row0 * o_stride_s + 2 * lane_q;
         int o_row1 = o_row0 + 8 * o_stride_s;
         int vs_base = bh_kv * 64 + 2 * lane_q;
+        alignas(8) float o_tmp[4];
         alignas(8) float vs_0[2];
         {
-            float2 _v2_149 = *reinterpret_cast<const float2*>(v_scale + vs_base + 0);
-            vs_0[0] = _v2_149.x;
-            vs_0[0 + 1] = _v2_149.y;
+            float2 _v2_141 = *reinterpret_cast<const float2*>(v_scale + vs_base + 0);
+            vs_0[0] = _v2_141.x;
+            vs_0[0 + 1] = _v2_141.y;
         }
         o_tmp[0] = d_o[0] * inv0 * vs_0[0];
         o_tmp[1] = d_o[1] * inv0 * vs_0[1];
@@ -1406,9 +1366,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_1[2];
         {
-            float2 _v2_150 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 8) + 0);
-            vs_1[0] = _v2_150.x;
-            vs_1[0 + 1] = _v2_150.y;
+            float2 _v2_142 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 8) + 0);
+            vs_1[0] = _v2_142.x;
+            vs_1[0 + 1] = _v2_142.y;
         }
         o_tmp[0] = d_o[4] * inv0 * vs_1[0];
         o_tmp[1] = d_o[5] * inv0 * vs_1[1];
@@ -1434,9 +1394,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_2[2];
         {
-            float2 _v2_151 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 16) + 0);
-            vs_2[0] = _v2_151.x;
-            vs_2[0 + 1] = _v2_151.y;
+            float2 _v2_143 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 16) + 0);
+            vs_2[0] = _v2_143.x;
+            vs_2[0 + 1] = _v2_143.y;
         }
         o_tmp[0] = d_o[8] * inv0 * vs_2[0];
         o_tmp[1] = d_o[9] * inv0 * vs_2[1];
@@ -1462,9 +1422,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_3[2];
         {
-            float2 _v2_152 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 24) + 0);
-            vs_3[0] = _v2_152.x;
-            vs_3[0 + 1] = _v2_152.y;
+            float2 _v2_144 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 24) + 0);
+            vs_3[0] = _v2_144.x;
+            vs_3[0 + 1] = _v2_144.y;
         }
         o_tmp[0] = d_o[12] * inv0 * vs_3[0];
         o_tmp[1] = d_o[13] * inv0 * vs_3[1];
@@ -1490,9 +1450,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_4[2];
         {
-            float2 _v2_153 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 32) + 0);
-            vs_4[0] = _v2_153.x;
-            vs_4[0 + 1] = _v2_153.y;
+            float2 _v2_145 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 32) + 0);
+            vs_4[0] = _v2_145.x;
+            vs_4[0 + 1] = _v2_145.y;
         }
         o_tmp[0] = d_o[16] * inv0 * vs_4[0];
         o_tmp[1] = d_o[17] * inv0 * vs_4[1];
@@ -1518,9 +1478,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_5[2];
         {
-            float2 _v2_154 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 40) + 0);
-            vs_5[0] = _v2_154.x;
-            vs_5[0 + 1] = _v2_154.y;
+            float2 _v2_146 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 40) + 0);
+            vs_5[0] = _v2_146.x;
+            vs_5[0 + 1] = _v2_146.y;
         }
         o_tmp[0] = d_o[20] * inv0 * vs_5[0];
         o_tmp[1] = d_o[21] * inv0 * vs_5[1];
@@ -1546,9 +1506,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_6[2];
         {
-            float2 _v2_155 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 48) + 0);
-            vs_6[0] = _v2_155.x;
-            vs_6[0 + 1] = _v2_155.y;
+            float2 _v2_147 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 48) + 0);
+            vs_6[0] = _v2_147.x;
+            vs_6[0 + 1] = _v2_147.y;
         }
         o_tmp[0] = d_o[24] * inv0 * vs_6[0];
         o_tmp[1] = d_o[25] * inv0 * vs_6[1];
@@ -1574,9 +1534,9 @@ kernel_cake_deco_fp8_attention_01bf5b57dc0d9878d8df(const __grid_constant__ CUte
         }
         alignas(8) float vs_7[2];
         {
-            float2 _v2_156 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 56) + 0);
-            vs_7[0] = _v2_156.x;
-            vs_7[0 + 1] = _v2_156.y;
+            float2 _v2_148 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 56) + 0);
+            vs_7[0] = _v2_148.x;
+            vs_7[0 + 1] = _v2_148.y;
         }
         o_tmp[0] = d_o[28] * inv0 * vs_7[0];
         o_tmp[1] = d_o[29] * inv0 * vs_7[1];

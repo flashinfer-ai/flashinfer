@@ -183,8 +183,9 @@ kernel_cake_deco_fp8_attention_09d780e3d69933bee8d1(const __grid_constant__ CUte
     // === Task calls (declaration order) ===
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     int nq_max = ((seqlen_q > 0) ? (seqlen_q + 63) / 64 : 1);
-    int qi = bid % nq_max;
-    int bh_q = bid / nq_max;
+    int bh_total = gridDim.x / nq_max;
+    int qi = ((is_causal != 0) ? nq_max - 1 - bid / bh_total : bid % nq_max);
+    int bh_q = ((is_causal != 0) ? bid % bh_total : bid / nq_max);
     int batch = bh_q / num_q_heads;
     int h_q = bh_q % num_q_heads;
     int group = num_q_heads / num_kv_heads;
@@ -214,9 +215,7 @@ kernel_cake_deco_fp8_attention_09d780e3d69933bee8d1(const __grid_constant__ CUte
         int row1 = row0 + 8;
         alignas(8) float d_o[64];
         alignas(8) float d_qk[64];
-        alignas(8) float d_pv[64];
         alignas(8) unsigned int p8[16];
-        alignas(8) float o_tmp[4];
         d_o[0] = 0.0f;
         d_o[1] = 0.0f;
         d_o[2] = 0.0f;
@@ -308,12 +307,11 @@ kernel_cake_deco_fp8_attention_09d780e3d69933bee8d1(const __grid_constant__ CUte
                         :: "r"(kv_smem_addr + 16384), "l"((&VT8)), "r"(0), "r"(0), "r"(bh_kv),
                            "r"(kv_full_addr + 8), "l"(0x14F0000000000000ULL) : "memory");
                     if (active_blocks > 1) {
-                        int k1_tma_row = 128;
                         mbarrier_arrive_expect_tx(kv_full_addr + 16, 16384);
                         asm volatile(
                             "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                             " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                            :: "r"(kv_smem_addr + 32768), "l"((&K8)), "r"(0), "r"(k1_tma_row), "r"(bh_kv),
+                            :: "r"(kv_smem_addr + 32768), "l"((&K8)), "r"(0), "r"(128), "r"(bh_kv),
                                "r"(kv_full_addr + 16), "l"(0x14F0000000000000ULL) : "memory");
                     }
                 }
@@ -1118,153 +1116,151 @@ kernel_cake_deco_fp8_attention_09d780e3d69933bee8d1(const __grid_constant__ CUte
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                 row_sum0 = __fmaf_rn(row_sum0, alpha0, sum0);
                 row_sum1 = __fmaf_rn(row_sum1, alpha1, sum1);
+                if (any_rescale != 0) {
+                    d_o[0] = d_o[0] * alpha0;
+                    d_o[1] = d_o[1] * alpha0;
+                    d_o[2] = d_o[2] * alpha1;
+                    d_o[3] = d_o[3] * alpha1;
+                    d_o[4] = d_o[4] * alpha0;
+                    d_o[5] = d_o[5] * alpha0;
+                    d_o[6] = d_o[6] * alpha1;
+                    d_o[7] = d_o[7] * alpha1;
+                    d_o[8] = d_o[8] * alpha0;
+                    d_o[9] = d_o[9] * alpha0;
+                    d_o[10] = d_o[10] * alpha1;
+                    d_o[11] = d_o[11] * alpha1;
+                    d_o[12] = d_o[12] * alpha0;
+                    d_o[13] = d_o[13] * alpha0;
+                    d_o[14] = d_o[14] * alpha1;
+                    d_o[15] = d_o[15] * alpha1;
+                    d_o[16] = d_o[16] * alpha0;
+                    d_o[17] = d_o[17] * alpha0;
+                    d_o[18] = d_o[18] * alpha1;
+                    d_o[19] = d_o[19] * alpha1;
+                    d_o[20] = d_o[20] * alpha0;
+                    d_o[21] = d_o[21] * alpha0;
+                    d_o[22] = d_o[22] * alpha1;
+                    d_o[23] = d_o[23] * alpha1;
+                    d_o[24] = d_o[24] * alpha0;
+                    d_o[25] = d_o[25] * alpha0;
+                    d_o[26] = d_o[26] * alpha1;
+                    d_o[27] = d_o[27] * alpha1;
+                    d_o[28] = d_o[28] * alpha0;
+                    d_o[29] = d_o[29] * alpha0;
+                    d_o[30] = d_o[30] * alpha1;
+                    d_o[31] = d_o[31] * alpha1;
+                    d_o[32] = d_o[32] * alpha0;
+                    d_o[33] = d_o[33] * alpha0;
+                    d_o[34] = d_o[34] * alpha1;
+                    d_o[35] = d_o[35] * alpha1;
+                    d_o[36] = d_o[36] * alpha0;
+                    d_o[37] = d_o[37] * alpha0;
+                    d_o[38] = d_o[38] * alpha1;
+                    d_o[39] = d_o[39] * alpha1;
+                    d_o[40] = d_o[40] * alpha0;
+                    d_o[41] = d_o[41] * alpha0;
+                    d_o[42] = d_o[42] * alpha1;
+                    d_o[43] = d_o[43] * alpha1;
+                    d_o[44] = d_o[44] * alpha0;
+                    d_o[45] = d_o[45] * alpha0;
+                    d_o[46] = d_o[46] * alpha1;
+                    d_o[47] = d_o[47] * alpha1;
+                    d_o[48] = d_o[48] * alpha0;
+                    d_o[49] = d_o[49] * alpha0;
+                    d_o[50] = d_o[50] * alpha1;
+                    d_o[51] = d_o[51] * alpha1;
+                    d_o[52] = d_o[52] * alpha0;
+                    d_o[53] = d_o[53] * alpha0;
+                    d_o[54] = d_o[54] * alpha1;
+                    d_o[55] = d_o[55] * alpha1;
+                    d_o[56] = d_o[56] * alpha0;
+                    d_o[57] = d_o[57] * alpha0;
+                    d_o[58] = d_o[58] * alpha1;
+                    d_o[59] = d_o[59] * alpha1;
+                    d_o[60] = d_o[60] * alpha0;
+                    d_o[61] = d_o[61] * alpha0;
+                    d_o[62] = d_o[62] * alpha1;
+                    d_o[63] = d_o[63] * alpha1;
+                }
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 if (active_blocks > kt + 2) {
                     if (warp == 0) {
                         if (elect_sync()) {
-                            int kn_tma_row = ((0) ? (kt + 2) / 2 * 128 : (kt + 2) * 128);
                             mbarrier_arrive_expect_tx(kv_full_addr + (kv_cur) * 8, 16384);
                             asm volatile(
                                 "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                                 " [%0], [%1, {%2, %3, %4}], [%5], %6;"
-                                :: "r"(kv_smem_addr + (unsigned int)(kv_cur * 16384)), "l"((&K8)), "r"(0), "r"(kn_tma_row), "r"(bh_kv),
+                                :: "r"(kv_smem_addr + (unsigned int)(kv_cur * 16384)), "l"((&K8)), "r"(0), "r"((kt + 2) * 128), "r"(bh_kv),
                                    "r"(kv_full_addr + (kv_cur) * 8), "l"(0x14F0000000000000ULL) : "memory");
                         }
                     }
                 }
                 kv_cur += 1;
                 if (kv_cur == 3) { kv_cur = 0; _phase_kv_full ^= 1; }
-                if (any_rescale != 0) {
-                    d_o[0] = __fmaf_rn(d_o[0], alpha0, d_qk[0]);
-                    d_o[1] = __fmaf_rn(d_o[1], alpha0, d_qk[1]);
-                    d_o[2] = __fmaf_rn(d_o[2], alpha1, d_qk[2]);
-                    d_o[3] = __fmaf_rn(d_o[3], alpha1, d_qk[3]);
-                    d_o[4] = __fmaf_rn(d_o[4], alpha0, d_qk[4]);
-                    d_o[5] = __fmaf_rn(d_o[5], alpha0, d_qk[5]);
-                    d_o[6] = __fmaf_rn(d_o[6], alpha1, d_qk[6]);
-                    d_o[7] = __fmaf_rn(d_o[7], alpha1, d_qk[7]);
-                    d_o[8] = __fmaf_rn(d_o[8], alpha0, d_qk[8]);
-                    d_o[9] = __fmaf_rn(d_o[9], alpha0, d_qk[9]);
-                    d_o[10] = __fmaf_rn(d_o[10], alpha1, d_qk[10]);
-                    d_o[11] = __fmaf_rn(d_o[11], alpha1, d_qk[11]);
-                    d_o[12] = __fmaf_rn(d_o[12], alpha0, d_qk[12]);
-                    d_o[13] = __fmaf_rn(d_o[13], alpha0, d_qk[13]);
-                    d_o[14] = __fmaf_rn(d_o[14], alpha1, d_qk[14]);
-                    d_o[15] = __fmaf_rn(d_o[15], alpha1, d_qk[15]);
-                    d_o[16] = __fmaf_rn(d_o[16], alpha0, d_qk[16]);
-                    d_o[17] = __fmaf_rn(d_o[17], alpha0, d_qk[17]);
-                    d_o[18] = __fmaf_rn(d_o[18], alpha1, d_qk[18]);
-                    d_o[19] = __fmaf_rn(d_o[19], alpha1, d_qk[19]);
-                    d_o[20] = __fmaf_rn(d_o[20], alpha0, d_qk[20]);
-                    d_o[21] = __fmaf_rn(d_o[21], alpha0, d_qk[21]);
-                    d_o[22] = __fmaf_rn(d_o[22], alpha1, d_qk[22]);
-                    d_o[23] = __fmaf_rn(d_o[23], alpha1, d_qk[23]);
-                    d_o[24] = __fmaf_rn(d_o[24], alpha0, d_qk[24]);
-                    d_o[25] = __fmaf_rn(d_o[25], alpha0, d_qk[25]);
-                    d_o[26] = __fmaf_rn(d_o[26], alpha1, d_qk[26]);
-                    d_o[27] = __fmaf_rn(d_o[27], alpha1, d_qk[27]);
-                    d_o[28] = __fmaf_rn(d_o[28], alpha0, d_qk[28]);
-                    d_o[29] = __fmaf_rn(d_o[29], alpha0, d_qk[29]);
-                    d_o[30] = __fmaf_rn(d_o[30], alpha1, d_qk[30]);
-                    d_o[31] = __fmaf_rn(d_o[31], alpha1, d_qk[31]);
-                    d_o[32] = __fmaf_rn(d_o[32], alpha0, d_qk[32]);
-                    d_o[33] = __fmaf_rn(d_o[33], alpha0, d_qk[33]);
-                    d_o[34] = __fmaf_rn(d_o[34], alpha1, d_qk[34]);
-                    d_o[35] = __fmaf_rn(d_o[35], alpha1, d_qk[35]);
-                    d_o[36] = __fmaf_rn(d_o[36], alpha0, d_qk[36]);
-                    d_o[37] = __fmaf_rn(d_o[37], alpha0, d_qk[37]);
-                    d_o[38] = __fmaf_rn(d_o[38], alpha1, d_qk[38]);
-                    d_o[39] = __fmaf_rn(d_o[39], alpha1, d_qk[39]);
-                    d_o[40] = __fmaf_rn(d_o[40], alpha0, d_qk[40]);
-                    d_o[41] = __fmaf_rn(d_o[41], alpha0, d_qk[41]);
-                    d_o[42] = __fmaf_rn(d_o[42], alpha1, d_qk[42]);
-                    d_o[43] = __fmaf_rn(d_o[43], alpha1, d_qk[43]);
-                    d_o[44] = __fmaf_rn(d_o[44], alpha0, d_qk[44]);
-                    d_o[45] = __fmaf_rn(d_o[45], alpha0, d_qk[45]);
-                    d_o[46] = __fmaf_rn(d_o[46], alpha1, d_qk[46]);
-                    d_o[47] = __fmaf_rn(d_o[47], alpha1, d_qk[47]);
-                    d_o[48] = __fmaf_rn(d_o[48], alpha0, d_qk[48]);
-                    d_o[49] = __fmaf_rn(d_o[49], alpha0, d_qk[49]);
-                    d_o[50] = __fmaf_rn(d_o[50], alpha1, d_qk[50]);
-                    d_o[51] = __fmaf_rn(d_o[51], alpha1, d_qk[51]);
-                    d_o[52] = __fmaf_rn(d_o[52], alpha0, d_qk[52]);
-                    d_o[53] = __fmaf_rn(d_o[53], alpha0, d_qk[53]);
-                    d_o[54] = __fmaf_rn(d_o[54], alpha1, d_qk[54]);
-                    d_o[55] = __fmaf_rn(d_o[55], alpha1, d_qk[55]);
-                    d_o[56] = __fmaf_rn(d_o[56], alpha0, d_qk[56]);
-                    d_o[57] = __fmaf_rn(d_o[57], alpha0, d_qk[57]);
-                    d_o[58] = __fmaf_rn(d_o[58], alpha1, d_qk[58]);
-                    d_o[59] = __fmaf_rn(d_o[59], alpha1, d_qk[59]);
-                    d_o[60] = __fmaf_rn(d_o[60], alpha0, d_qk[60]);
-                    d_o[61] = __fmaf_rn(d_o[61], alpha0, d_qk[61]);
-                    d_o[62] = __fmaf_rn(d_o[62], alpha1, d_qk[62]);
-                    d_o[63] = __fmaf_rn(d_o[63], alpha1, d_qk[63]);
-                } else {
-                    d_o[0] = d_o[0] + d_qk[0];
-                    d_o[1] = d_o[1] + d_qk[1];
-                    d_o[2] = d_o[2] + d_qk[2];
-                    d_o[3] = d_o[3] + d_qk[3];
-                    d_o[4] = d_o[4] + d_qk[4];
-                    d_o[5] = d_o[5] + d_qk[5];
-                    d_o[6] = d_o[6] + d_qk[6];
-                    d_o[7] = d_o[7] + d_qk[7];
-                    d_o[8] = d_o[8] + d_qk[8];
-                    d_o[9] = d_o[9] + d_qk[9];
-                    d_o[10] = d_o[10] + d_qk[10];
-                    d_o[11] = d_o[11] + d_qk[11];
-                    d_o[12] = d_o[12] + d_qk[12];
-                    d_o[13] = d_o[13] + d_qk[13];
-                    d_o[14] = d_o[14] + d_qk[14];
-                    d_o[15] = d_o[15] + d_qk[15];
-                    d_o[16] = d_o[16] + d_qk[16];
-                    d_o[17] = d_o[17] + d_qk[17];
-                    d_o[18] = d_o[18] + d_qk[18];
-                    d_o[19] = d_o[19] + d_qk[19];
-                    d_o[20] = d_o[20] + d_qk[20];
-                    d_o[21] = d_o[21] + d_qk[21];
-                    d_o[22] = d_o[22] + d_qk[22];
-                    d_o[23] = d_o[23] + d_qk[23];
-                    d_o[24] = d_o[24] + d_qk[24];
-                    d_o[25] = d_o[25] + d_qk[25];
-                    d_o[26] = d_o[26] + d_qk[26];
-                    d_o[27] = d_o[27] + d_qk[27];
-                    d_o[28] = d_o[28] + d_qk[28];
-                    d_o[29] = d_o[29] + d_qk[29];
-                    d_o[30] = d_o[30] + d_qk[30];
-                    d_o[31] = d_o[31] + d_qk[31];
-                    d_o[32] = d_o[32] + d_qk[32];
-                    d_o[33] = d_o[33] + d_qk[33];
-                    d_o[34] = d_o[34] + d_qk[34];
-                    d_o[35] = d_o[35] + d_qk[35];
-                    d_o[36] = d_o[36] + d_qk[36];
-                    d_o[37] = d_o[37] + d_qk[37];
-                    d_o[38] = d_o[38] + d_qk[38];
-                    d_o[39] = d_o[39] + d_qk[39];
-                    d_o[40] = d_o[40] + d_qk[40];
-                    d_o[41] = d_o[41] + d_qk[41];
-                    d_o[42] = d_o[42] + d_qk[42];
-                    d_o[43] = d_o[43] + d_qk[43];
-                    d_o[44] = d_o[44] + d_qk[44];
-                    d_o[45] = d_o[45] + d_qk[45];
-                    d_o[46] = d_o[46] + d_qk[46];
-                    d_o[47] = d_o[47] + d_qk[47];
-                    d_o[48] = d_o[48] + d_qk[48];
-                    d_o[49] = d_o[49] + d_qk[49];
-                    d_o[50] = d_o[50] + d_qk[50];
-                    d_o[51] = d_o[51] + d_qk[51];
-                    d_o[52] = d_o[52] + d_qk[52];
-                    d_o[53] = d_o[53] + d_qk[53];
-                    d_o[54] = d_o[54] + d_qk[54];
-                    d_o[55] = d_o[55] + d_qk[55];
-                    d_o[56] = d_o[56] + d_qk[56];
-                    d_o[57] = d_o[57] + d_qk[57];
-                    d_o[58] = d_o[58] + d_qk[58];
-                    d_o[59] = d_o[59] + d_qk[59];
-                    d_o[60] = d_o[60] + d_qk[60];
-                    d_o[61] = d_o[61] + d_qk[61];
-                    d_o[62] = d_o[62] + d_qk[62];
-                    d_o[63] = d_o[63] + d_qk[63];
-                }
+                d_o[0] = d_o[0] + d_qk[0];
+                d_o[1] = d_o[1] + d_qk[1];
+                d_o[2] = d_o[2] + d_qk[2];
+                d_o[3] = d_o[3] + d_qk[3];
+                d_o[4] = d_o[4] + d_qk[4];
+                d_o[5] = d_o[5] + d_qk[5];
+                d_o[6] = d_o[6] + d_qk[6];
+                d_o[7] = d_o[7] + d_qk[7];
+                d_o[8] = d_o[8] + d_qk[8];
+                d_o[9] = d_o[9] + d_qk[9];
+                d_o[10] = d_o[10] + d_qk[10];
+                d_o[11] = d_o[11] + d_qk[11];
+                d_o[12] = d_o[12] + d_qk[12];
+                d_o[13] = d_o[13] + d_qk[13];
+                d_o[14] = d_o[14] + d_qk[14];
+                d_o[15] = d_o[15] + d_qk[15];
+                d_o[16] = d_o[16] + d_qk[16];
+                d_o[17] = d_o[17] + d_qk[17];
+                d_o[18] = d_o[18] + d_qk[18];
+                d_o[19] = d_o[19] + d_qk[19];
+                d_o[20] = d_o[20] + d_qk[20];
+                d_o[21] = d_o[21] + d_qk[21];
+                d_o[22] = d_o[22] + d_qk[22];
+                d_o[23] = d_o[23] + d_qk[23];
+                d_o[24] = d_o[24] + d_qk[24];
+                d_o[25] = d_o[25] + d_qk[25];
+                d_o[26] = d_o[26] + d_qk[26];
+                d_o[27] = d_o[27] + d_qk[27];
+                d_o[28] = d_o[28] + d_qk[28];
+                d_o[29] = d_o[29] + d_qk[29];
+                d_o[30] = d_o[30] + d_qk[30];
+                d_o[31] = d_o[31] + d_qk[31];
+                d_o[32] = d_o[32] + d_qk[32];
+                d_o[33] = d_o[33] + d_qk[33];
+                d_o[34] = d_o[34] + d_qk[34];
+                d_o[35] = d_o[35] + d_qk[35];
+                d_o[36] = d_o[36] + d_qk[36];
+                d_o[37] = d_o[37] + d_qk[37];
+                d_o[38] = d_o[38] + d_qk[38];
+                d_o[39] = d_o[39] + d_qk[39];
+                d_o[40] = d_o[40] + d_qk[40];
+                d_o[41] = d_o[41] + d_qk[41];
+                d_o[42] = d_o[42] + d_qk[42];
+                d_o[43] = d_o[43] + d_qk[43];
+                d_o[44] = d_o[44] + d_qk[44];
+                d_o[45] = d_o[45] + d_qk[45];
+                d_o[46] = d_o[46] + d_qk[46];
+                d_o[47] = d_o[47] + d_qk[47];
+                d_o[48] = d_o[48] + d_qk[48];
+                d_o[49] = d_o[49] + d_qk[49];
+                d_o[50] = d_o[50] + d_qk[50];
+                d_o[51] = d_o[51] + d_qk[51];
+                d_o[52] = d_o[52] + d_qk[52];
+                d_o[53] = d_o[53] + d_qk[53];
+                d_o[54] = d_o[54] + d_qk[54];
+                d_o[55] = d_o[55] + d_qk[55];
+                d_o[56] = d_o[56] + d_qk[56];
+                d_o[57] = d_o[57] + d_qk[57];
+                d_o[58] = d_o[58] + d_qk[58];
+                d_o[59] = d_o[59] + d_qk[59];
+                d_o[60] = d_o[60] + d_qk[60];
+                d_o[61] = d_o[61] + d_qk[61];
+                d_o[62] = d_o[62] + d_qk[62];
+                d_o[63] = d_o[63] + d_qk[63];
             }
             float _shfl_xor_sync_126 = __shfl_xor_sync(0xFFFFFFFF, row_sum0, 1);
             row_sum0 = row_sum0 + _shfl_xor_sync_126;
@@ -1285,6 +1281,7 @@ kernel_cake_deco_fp8_attention_09d780e3d69933bee8d1(const __grid_constant__ CUte
         int o_row0 = o_base + row0 * o_stride_s + 2 * lane_q;
         int o_row1 = o_row0 + 8 * o_stride_s;
         int vs_base = bh_kv * 128 + 2 * lane_q;
+        alignas(8) float o_tmp[4];
         alignas(8) float vs_0[2];
         {
             float2 _v2_132 = *reinterpret_cast<const float2*>(v_scale + vs_base + 0);
