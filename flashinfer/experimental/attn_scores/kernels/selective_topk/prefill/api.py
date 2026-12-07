@@ -116,6 +116,7 @@ class ThrowawayTopK:
         acc_dtype=torch.float32,
         out=None,
         _score_ends=None,
+        _token_score_buffers=None,
         _validate_numerics=True,
         compression_ratio=1,
         candidate_k_block_ids=None,
@@ -128,6 +129,8 @@ class ThrowawayTopK:
         sort=False,
     ):
         self.deterministic = deterministic
+        self.emits_scores = False
+        self.scores_complete = False
         self.sort = sort
         self.pdl = bool(pdl)
         if phase != "prefill":
@@ -313,6 +316,11 @@ class ThrowawayTopK:
                     q_scale=q_scale.view(torch.int32).reshape(m, heads),
                     k_scale=k_scale,
                     candidate_blocks=candidate_k_block_ids,
+                    token_scores=(
+                        _token_score_buffers[0]
+                        if _token_score_buffers is not None and not deterministic
+                        else None
+                    ),
                     packed_kv_addresses=_kv_base_pointers,
                     request_kv=_request_kv,
                     candidate_valid_lens=candidate_valid_lens,
@@ -324,7 +332,7 @@ class ThrowawayTopK:
                 logits_dtype,
             )
             if sort and not deterministic:
-                self._append_output_sort(n)
+                self._append_output_sort(n, _token_score_buffers)
             return
         if candidate_valid_lens is not None:
             raise ValueError("candidate_valid_lens requires candidate_k_block_ids")
@@ -1223,6 +1231,7 @@ class ThrowawayTopK:
         )
         if glm_mid_window and n <= 1 << 20:
             from .crossing_glmflash_mid import compile_selector as compile_selection
+        self.candidate_banks = 4 if compile_selection is compile_precounted_selector else 8
         # Fix the selector geometry from allocated capacity, never live candidate counts.
         publisher_narrow = bool(
             policy.get("ds41")
@@ -1282,18 +1291,23 @@ class ThrowawayTopK:
             and compile_selection
             in (compile_precounted_selector, compile_mxfp4_selector)
         )
+        self.emits_scores = (
+            _token_score_buffers is not None and not deterministic
+            and compile_selection in (compile_precounted_selector, compile_mxfp4_selector)
+        )
+        if self.emits_scores:
+            capacity_policy["score_dtype"] = _token_score_buffers[0].dtype
         if deterministic and not det_cross:
             from .deterministic import CandidateSelector
             from .sparse.compile import compile_call
 
-            banks = 4 if compile_selection is compile_precounted_selector else 8
             selector = compile_call(
                 CandidateSelector,
                 select_args,
                 top_k,
                 ((window_rows + 8191) // 8192) * 8192,
                 qtile,
-                banks,
+                self.candidate_banks,
                 dtype,
                 short_publisher,
                 self.pdl,
@@ -1417,6 +1431,20 @@ class ThrowawayTopK:
             deterministic=deterministic,
             sort=sort,
         )
+        if self.emits_scores:
+            select = selector
+
+            # Keep indices as a stage argument so a shorter plan can rebind the output view.
+            def selector(candidates, counts, starts, ends, indices, *rest):
+                select(
+                    candidates,
+                    counts,
+                    starts,
+                    ends,
+                    (indices, *_token_score_buffers),
+                    *rest,
+                )
+
         self.stages = [
             (name, KernelLaunch(fn, testing.JitArguments(*args), out))
             for name, fn, args, out in (
@@ -1455,15 +1483,22 @@ class ThrowawayTopK:
         self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
 
         if sort and not deterministic:
-            self._append_output_sort(n)
+            self._append_output_sort(n, _token_score_buffers)
 
-    def _append_output_sort(self, capacity):
+    def _append_output_sort(self, capacity, score_buffers):
         from .deterministic import compile_output_sort
 
         words = (capacity + 8191) // 8192 if capacity <= 65536 else 0
-        fn = compile_output_sort(self.output.shape[1], words)
+        args = (
+            (self.output,) if score_buffers is None else (self.output, score_buffers[0])
+        )
+        fn = compile_output_sort(
+            self.output.shape[1],
+            words,
+            DTYPES[args[1].dtype] if score_buffers is not None else None,
+        )
         self.stages.append(
-            ("sort", KernelLaunch(fn, testing.JitArguments(self.output), self.output))
+            ("sort", KernelLaunch(fn, testing.JitArguments(*args), self.output))
         )
 
     def prepare_live_bounds(self, *args):

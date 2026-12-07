@@ -93,6 +93,9 @@ class FP8MQATopKWrapper:
         Prefer smaller indices at the cutoff when scores tie.
     sort : bool
         Return the selected indices in ascending order.
+    return_topk_scores : bool
+        Return a pair of indices and corresponding logits in ``logits_dtype``.
+        The score buffer is reused on each run. Padding and NaNs have score negative infinity.
 
     Notes
     -----
@@ -169,6 +172,7 @@ class FP8MQATopKWrapper:
         candidate_capacity: int = 0,
         deterministic: bool = False,
         sort: bool = False,
+        return_topk_scores: bool = False,
         declare_specialized_contract: bool = False,
     ) -> None:
         if strategy != "selective":
@@ -203,6 +207,7 @@ class FP8MQATopKWrapper:
             candidate_capacity=candidate_capacity,
             deterministic=deterministic,
             sort=sort,
+            return_topk_scores=return_topk_scores,
         )
         self._capacity_plan: Any
         if backend == "specialized":
@@ -234,6 +239,7 @@ class FP8MQATopKWrapper:
         self._qkv_dtype = qkv_dtype
         self._deterministic = deterministic
         self._sort = sort
+        self._return_topk_scores = return_topk_scores
         self._backend = backend
         self._strategy = strategy
 
@@ -358,7 +364,7 @@ class FP8MQATopKWrapper:
         out: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Select token TopK from continuous K storage.
 
         Positional order is ``(q, weights, k)``. For ``(q, kv, weights)``,
@@ -405,9 +411,13 @@ class FP8MQATopKWrapper:
 
         Returns
         -------
-        torch.Tensor
+        torch.Tensor or tuple of torch.Tensor
             CUDA int32 ``[Q, top_k]`` request-local indices, padded with -1.
-            Storage is shared across calls unless ``out`` is supplied.
+            Index storage is shared across calls unless ``out`` is supplied.
+            With ``return_topk_scores=True``, returns ``(indices, scores)`` in
+            matching order. Scores have shape ``[Q, top_k]`` and dtype
+            ``logits_dtype``. Padding and NaNs have score negative infinity.
+            Clone the scores to retain them across calls.
         """
         k, k_scale = self._unpack_kv(k, k_scale)
         return self._capacity_plan.run(
@@ -451,7 +461,7 @@ class FP8MQATopKWrapper:
         *,
         out: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run in DeepGEMM order ``(q, kv, weights)`` after planning the step.
 
         Parameters
@@ -470,9 +480,8 @@ class FP8MQATopKWrapper:
 
         Returns
         -------
-        torch.Tensor
-            Request-local int32 token indices with -1 padding. Supply ``out``
-            to retain the result across layer calls.
+        torch.Tensor or tuple of torch.Tensor
+            As in ``run``, returns indices or the pair ``(indices, scores)``.
         """
         k, k_scale = self._unpack_kv(kv)
         q_scale = None
@@ -555,6 +564,11 @@ class FP8MQATopKWrapper:
     @property
     def sort(self) -> bool:
         return self._sort
+
+    @property
+    def return_topk_scores(self) -> bool:
+        """Whether run returns a score for each selected index."""
+        return self._return_topk_scores
 
     @property
     def strategy(self) -> str:

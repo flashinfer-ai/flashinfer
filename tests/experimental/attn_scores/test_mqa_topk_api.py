@@ -503,6 +503,7 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         ("deterministic", False),
         ("sort", False),
         ("acc_dtype", torch.float32),
+        ("return_topk_scores", False),
     ):
         parameter = inspect.signature(public).parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -535,9 +536,10 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
     assert seen["candidate_capacity"] == 0
     assert seen["deterministic"] is op.deterministic is False
     assert seen["sort"] is op.sort is False
+    assert seen["return_topk_scores"] is op.return_topk_scores is False
     assert op.top_k == seen["top_k"]
     assert seen["acc_dtype"] == torch.float32
-    public(
+    scored = public(
         max_context_length=131072,
         max_chunk_size=64,
         max_batch_size=1,
@@ -548,7 +550,9 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         logits_dtype=torch.float16,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
+        return_topk_scores=True,
     )
+    assert seen["return_topk_scores"] is scored.return_topk_scores is True
     assert seen["acc_dtype"] == torch.float16
     assert op.plan(1, 2) == (
         (1, 2),
@@ -884,3 +888,18 @@ def test_benchmark_cli_fp16_accumulation(tmp_path):
     assert data["rows"][0]["q_full_range"] is True
     recall = data["rows"][0]["correctness"]["topk_recall"]
     assert recall["full_gvr2"] >= 0.999 and 0.99 <= recall["selective"] <= 1.0
+
+
+@pytest.mark.parametrize("flag", [1, "true"])
+def test_return_topk_scores_requires_bool(flag):
+    from flashinfer.attn_scores import FP8MQATopKWrapper
+
+    with pytest.raises(TypeError, match="return_topk_scores"):
+        FP8MQATopKWrapper(
+            max_context_length=8192,
+            num_heads=32,
+            max_chunk_size=64,
+            max_batch_size=1,
+            device="cuda",
+            return_topk_scores=flag,
+        )

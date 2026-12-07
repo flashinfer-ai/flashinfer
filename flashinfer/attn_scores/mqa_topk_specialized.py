@@ -167,6 +167,7 @@ class SpecializedTopKPlan:
         candidate_capacity=0,
         deterministic=False,
         sort=False,
+        return_topk_scores=False,
     ):
         # Environment gates mirror the functional entry's dispatch guards,
         # applied at construction so an unservable environment fails here --
@@ -219,6 +220,10 @@ class SpecializedTopKPlan:
         _require(
             not deterministic and not sort,
             "backend='specialized' supports deterministic=False and sort=False",
+        )
+        _require(
+            not return_topk_scores,
+            "backend='specialized' supports return_topk_scores=False",
         )
         self.top_k = _TOPK
         self._device = (

@@ -23,6 +23,15 @@ the -1 padding. It sorts indices, not scores. Both flags are fixed at
 construction and default to False. Without `deterministic`, `sort` adds a
 final sort launch; with it, selection writes sorted rows directly.
 
+Set `return_topk_scores=True` on the wrapper to get `indices, scores` from
+`run` or `run_scaled`. Both tensors have shape `[Q, top_k]`. Each score is
+the logit for the token at the same position, in the configured `logits_dtype`.
+Padding and NaNs return negative infinity. The wrapper reuses its score
+buffer on the next call. Use `scores.clone()` to keep a layer's result.
+Rows resolved from candidates reuse their stored ranking scores. Some short
+or recovered rows recompute only the selected logits with warp MMA. FP32
+rounding can differ slightly between the two accumulation paths.
+
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
 same scale granularity. For block-scaled input, pass Q scales as uint8[R,H,4]

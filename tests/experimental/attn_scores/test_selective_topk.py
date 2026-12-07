@@ -9,6 +9,8 @@ import importlib.util
 import math
 import subprocess
 import sys
+from itertools import product
+
 import pytest
 import torch
 
@@ -2016,7 +2018,7 @@ def _typed_model_scores(q, k, weights, mode, dtype, fp8, key_scale=None):
     else:
         dots, weights = dots.double(), weights.double()
     chains = [torch.zeros_like(dots[:, 0]) for _ in range(4)]
-    for h in range(32):
+    for h in range(q.shape[1]):
         chains[h % 4] = (
             (dots[:, h] * weights[:, h, None] + chains[h % 4])
             .to(native or torch.float32)
@@ -4083,7 +4085,13 @@ def _supplied_rows_cases(full):
 
 def pytest_generate_tests(metafunc):
     full = bool(metafunc.config.getoption("--full", default=False))
-    if metafunc.function.__name__ == "test_selective_production_supplied_rows":
+    if metafunc.function.__name__ == "test_return_topk_scores":
+        metafunc.parametrize(
+            "model,encoding,mode,dtype,role,weight,batch,long_context",
+            _score_graph_cases(full),
+            ids=_score_graph_param_id,
+        )
+    elif metafunc.function.__name__ == "test_selective_production_supplied_rows":
         metafunc.parametrize("model,n,precision,live_q", _supplied_rows_cases(full))
     elif metafunc.function.__name__ == "test_selective_production_geometry":
         metafunc.parametrize("model,n,precision", _cases(full))
@@ -4095,13 +4103,14 @@ def pytest_generate_tests(metafunc):
         metafunc.parametrize(
             "model,n,precision,live_q,live_kv", _live_extent_cases(full)
         )
-    elif metafunc.function.__name__ == "test_selective_production_fp16_acc_extreme_inputs":
+    elif (
+        metafunc.function.__name__
+        == "test_selective_production_fp16_acc_extreme_inputs"
+    ):
         # Qwen3.8-Flash-Next uses unit-scale FP8 inputs (no 2**-9 Q rescale), so +-448 extreme inputs apply to the
         # 448 / amax presets only (generic H4 +-448 is covered by test_selective_production_fp16_acc_generic_h4).
         models = [m for m in sorted(FP16_ACC_KEYS) if m != "Qwen3.8-Flash-Next"]
-        metafunc.parametrize(
-            "model", models if full else ["DS-V3.2", "GLM-5.3-Flash"]
-        )
+        metafunc.parametrize("model", models if full else ["DS-V3.2", "GLM-5.3-Flash"])
     elif metafunc.function.__name__ == "test_selective_production_fp16_acc_recall":
         metafunc.parametrize(
             "model",
@@ -6689,9 +6698,7 @@ def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
     if top_k == 512 and n == 16384:
 
         def _sign(*shape):
-            return (
-                torch.randint(0, 2, shape, device=dev, generator=g).float() * 2 - 1
-            )
+            return torch.randint(0, 2, shape, device=dev, generator=g).float() * 2 - 1
 
         qx = (
             (448.0 * _sign(q_rows, 4, 1))
@@ -6699,15 +6706,10 @@ def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
             .to(torch.float8_e4m3fn)
             .contiguous()
         )
-        kx = (
-            (448.0 * _sign(n, 1))
-            .expand(n, 128)
-            .to(torch.float8_e4m3fn)
-            .contiguous()
+        kx = (448.0 * _sign(n, 1)).expand(n, 128).to(torch.float8_e4m3fn).contiguous()
+        wx = ((torch.rand((q_rows, 4), device=dev, generator=g) + 1.0) * 1e-5).to(
+            wdtype
         )
-        wx = (
-            (torch.rand((q_rows, 4), device=dev, generator=g) + 1.0) * 1e-5
-        ).to(wdtype)
         ksx = torch.linspace(0.5, 1.0, n, device=dev)[
             torch.randperm(n, device=dev, generator=g)
         ].contiguous()
@@ -6728,3 +6730,405 @@ def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
             # Exact-score tie-aware recall: scores reaching at least the k-th exact score.
             xrecall.append((exact[s] >= kth - 1e-3 * kth.abs()).float().mean().item())
         assert sum(xrecall) / len(xrecall) >= 0.995, xrecall
+
+
+def _score_graph_param_id(value):
+    if isinstance(value, torch.dtype):
+        return str(value).removeprefix("torch.")
+    if isinstance(value, bool):
+        return "long-context" if value else "small"
+    return None
+
+
+def _score_graph_cases(full):
+    if full:
+        from flashinfer.experimental.attn_scores.indexer_config import MODEL_CONFIGS
+
+        for model in MODEL_CONFIGS:
+            roles = ("ordinary",)
+            if model == "DS-V4.1-Flash":
+                roles += ("publisher", "consumer")
+            for role in roles:
+                encodings = (
+                    ("fp8", "mxfp8", "mxfp4") if role == "ordinary" else ("mxfp4",)
+                )
+                for encoding in encodings:
+                    modes = ["relu_strict", "native_bf16", "native_fp16"]
+                    if role == "ordinary" and encoding != "mxfp8":
+                        modes.append("relu_fast")
+                    for mode, dtype, weight, batch in product(
+                        modes,
+                        (torch.float16, torch.bfloat16, torch.float32),
+                        (torch.float32, torch.bfloat16),
+                        (1, 2),
+                    ):
+                        yield model, encoding, mode, dtype, role, weight, batch, False
+                yield (
+                    model,
+                    "mxfp4",
+                    "native_bf16",
+                    torch.float32,
+                    role,
+                    torch.bfloat16,
+                    2,
+                    True,
+                )
+    for model, encoding, mode, dtype, role in (
+        ("DS-V3.2", "fp8", "relu_strict", torch.float32, "ordinary"),
+        ("DS-V4-Flash", "mxfp4", "relu_fast", torch.float16, "ordinary"),
+        ("DS-V4-Pro", "mxfp4", "relu_strict", torch.bfloat16, "ordinary"),
+        ("GLM-5.3-Flash", "fp8", "native_bf16", torch.bfloat16, "ordinary"),
+        ("GLM-5.3", "fp8", "native_fp16", torch.float32, "ordinary"),
+        ("Qwen3.8-Flash-Next", "fp8", "relu_strict", torch.float16, "ordinary"),
+        ("Qwen3.8-Flash-Next", "mxfp8", "relu_strict", torch.float32, "ordinary"),
+        ("Qwen3.8-Flash-Next", "mxfp4", "relu_strict", torch.float32, "ordinary"),
+        ("Kimi-K3.1-Pro", "fp8", "relu_strict", torch.float32, "ordinary"),
+        ("DS-V4.1-Flash", "mxfp8", "native_fp16", torch.float32, "ordinary"),
+        ("DS-V4.1-Flash", "mxfp4", "native_bf16", torch.float32, "publisher"),
+        ("DS-V4.1-Flash", "mxfp4", "relu_strict", torch.float16, "consumer"),
+        ("DS-V4.1-Flash", "mxfp4", "native_bf16", torch.bfloat16, "packed_consumer"),
+        ("DS-V4.1-Flash", "mxfp4", "relu_strict", torch.float32, "det_consumer"),
+    ):
+        if full and role != "det_consumer":
+            continue
+        weight = (
+            torch.bfloat16
+            if role == "packed_consumer" or model == "GLM-5.3-Flash"
+            else torch.float32
+        )
+        for batch in (1, 2):
+            yield model, encoding, mode, dtype, role, weight, batch, False
+
+
+def test_return_topk_scores(
+    model, encoding, mode, dtype, role, weight, batch, long_context
+):
+    _check_score_graph(model, encoding, mode, dtype, role, weight, batch, long_context)
+
+
+@pytest.mark.parametrize("model", ["Qwen3.8-Flash-Next", "GLM-5.3-Flash", "DS-V3.2"])
+def test_return_scores_with_fp16_accumulation(model):
+    _check_score_graph(
+        model,
+        "fp8",
+        "native_fp16",
+        torch.float16,
+        "ordinary",
+        torch.float32,
+        batch=2,
+        long_context=True,
+        acc_dtype=torch.float16,
+    )
+
+
+def _check_score_graph(
+    model,
+    encoding,
+    mode,
+    dtype,
+    role,
+    weight,
+    batch,
+    long_context,
+    acc_dtype=torch.float32,
+):
+    _blackwell()
+    from flashinfer.experimental.attn_scores.indexer_config import MODEL_CONFIGS
+
+    torch.manual_seed(51)
+    deterministic = model in ("DS-V3.2", "GLM-5.3") or role == "det_consumer"
+    sort = model in ("DS-V3.2", "Qwen3.8-Flash-Next")
+    if role in ("packed_consumer", "det_consumer"):
+        role = "consumer"
+    heads, _, top_k, ratio = MODEL_CONFIGS[model]
+    sort = sort or (batch == 2 and role == "consumer" and not deterministic)
+    ratio = ratio if role == "ordinary" else 1
+    rows = 256 if long_context else max(16, 256 // heads)
+    keys = batch * 32768 if role == "consumer" else 4096
+    if long_context:
+        keys = batch * 65536
+
+    def integer(shape, lo, hi):
+        return torch.randint(lo, hi, shape, device="cuda")
+
+    def payload(shape):
+        if encoding == "mxfp4":
+            data = integer((*shape, 64), 0, 256).byte()
+            values = _decode_fp4(data)
+        else:
+            data = integer((*shape, 128), -3, 4).to(torch.float8_e4m3fn)
+            values = data.float()
+        if encoding == "fp8":
+            return data, None, values
+        scales = integer((*shape, 4), 124, 128).byte()
+        return data, scales, _block_scale(values, scales)
+
+    q, qs, qr = payload((rows, heads))
+    k, ks, kr = payload((keys,))
+    if ks is None:
+        ks = torch.ones(keys, device="cuda")
+        if model != "Qwen3.8-Flash-Next":
+            ks[::2] = 0.5
+    weights = torch.full((rows, heads), 0.125, device="cuda")
+    if model == "Qwen3.8-Flash-Next":
+        weights.fill_(128**-0.5)
+    elif mode != "relu_fast":
+        weights[:, ::3] = -0.25
+    weights = weights.to(weight)
+
+    def prefix(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    lengths = [keys // batch] * batch
+    if batch == 2 and role == "ordinary":
+        short = rows // batch if long_context else 31
+        lengths = [short, keys - short]
+    q_prefix = [r * (rows // batch) for r in range(batch + 1)]
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=heads,
+        top_k=top_k,
+        compression_ratio=ratio,
+        max_context_length=keys * ratio,
+        max_chunk_size=rows,
+        max_batch_size=batch,
+        num_keys=keys,
+        device="cuda",
+        model_config=model,
+        qkv_dtype=encoding,
+        math_mode=mode,
+        logits_dtype=dtype,
+        acc_dtype=acc_dtype,
+        return_topk_scores=True,
+        deterministic=deterministic,
+        sort=sort,
+        weights_dtype=weights.dtype,
+        publish_candidate_blocks=role == "publisher",
+        candidate_capacity=2048 if role == "consumer" else 0,
+    )
+    qo = prefix(q_prefix)
+    kv = prefix([0] + [sum(lengths[: i + 1]) * ratio for i in range(batch)])
+    blocks = None
+    if role == "consumer":
+        blocks = (
+            torch.arange(2048, device="cuda", dtype=torch.int32)
+            .expand(rows, -1)
+            .contiguous()
+        )
+        blocks[:, -1] = (
+            keys // batch
+            - rows // batch
+            + torch.arange(rows, device="cuda") % (rows // batch)
+        ) // 8
+    op.prepare_pool((k, ks))
+    if acc_dtype == torch.float16:
+        assert op._capacity_plan._engine.fp16_acc
+    dest = torch.empty((rows, top_k), dtype=torch.int32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op.plan(qo, kv, num_query_rows=rows)
+        ids, scores = op.run_scaled(
+            q if qs is None else (q, qs),
+            (k, ks),
+            weights,
+            out=dest,
+            candidate_blocks=blocks,
+        )
+    for replay in range(2):
+        if replay and role != "consumer":
+            lengths[-1] //= 2
+            kv[-1] = sum(lengths) * ratio
+        graph.replay()
+        assert ids is dest and scores.shape == ids.shape and scores.dtype == dtype
+        assert op.error.item() == 0 and op.repair_error.item() == 0
+        for r in (0, rows // 2, rows - 1):
+            request = int(batch == 2 and r >= q_prefix[1])
+            base = sum(lengths[:request])
+            visible = (
+                lengths[request] * ratio - q_prefix[request + 1] + r + 1
+            ) // ratio
+            live = ids[r] >= 0
+            assert torch.isneginf(scores[r, ~live]).all()
+            expected_keys = torch.arange(visible, device="cuda")
+            if blocks is not None:
+                allowed = (
+                    blocks[r, :, None].long() * 8 + torch.arange(8, device="cuda")
+                ).flatten()
+                expected_keys = allowed[allowed < visible]
+            winner = ids[r, live].long()
+            assert len(winner) == min(top_k, len(expected_keys))
+            assert len(winner.unique()) == len(winner)
+            if sort:
+                assert (winner[1:] > winner[:-1]).all()
+            ref = _typed_model_scores(
+                qr[r : r + 1],
+                kr[base : base + visible],
+                weights[r : r + 1],
+                mode,
+                dtype,
+                encoding == "fp8",
+                ks[base : base + visible] if encoding == "fp8" else None,
+            )[0]
+            torch.testing.assert_close(
+                scores[r, live].float(), ref[winner], atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                scores[r, live].float().sort(descending=True).values,
+                ref[expected_keys].topk(len(winner)).values,
+                atol=0,
+                rtol=0,
+            )
+        k.zero_()
+        kr.zero_()
+    if blocks is not None:
+        blocks[1, 0] = blocks[1, 1]
+        graph.replay()
+        assert op.repair_error.item() & 0x20
+        assert (ids[1] == -1).all() and torch.isneginf(scores[1]).all()
+
+
+def test_return_scores_for_short_mxfp4_rows(monkeypatch):
+    _blackwell()
+    rows, heads, keys = 16, 32, 256
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        max_context_length=keys * 2,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        num_heads=heads,
+        device="cuda",
+        top_k=512,
+        compression_ratio=2,
+        qkv_dtype="mxfp4",
+        math_mode="relu_strict",
+        logits_dtype=torch.float32,
+        return_topk_scores=True,
+    )
+
+    def full(shape, value, dtype):
+        return torch.full(shape, value, dtype=dtype, device="cuda")
+
+    q = full((rows, heads, 64), 0x77, torch.uint8)
+    k = full((keys, 64), 0x77, torch.uint8)
+    qs = full((rows, heads, 4), 51, torch.uint8)
+    ks = full((keys, 4), 51, torch.uint8)
+    ks[0].fill_(255)
+    w = full((rows, heads), 1, torch.float32)
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    short_qo = qo // 2
+    op.plan(short_qo, short_qo, num_query_rows=rows // 2)
+    plan = op._capacity_plan
+    assert not plan._score_ready.any()
+    plan._scores.fill_(42)
+    normal = full((keys, 4), 127, torch.uint8)
+    op.prepare_pool((k, ks))
+    assert (plan._scores[rows // 2 :] == 42).all()
+    op.plan(qo, qo)
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
+        selected_scores,
+    )
+
+    def fail_warmup(*args):
+        raise RuntimeError("score warmup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selected_scores, "bind_scores", lambda *args: (fail_warmup, ()))
+        with pytest.raises(RuntimeError, match="score warmup failed"):
+            op.prepare_pool((k, normal))
+    assert len(plan._score_bindings) == len(plan._engines) == 1
+    assert plan._k_scale is ks
+    op.prepare_pool((k, normal))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids, scores = op.run(q, w, k, k_scale=ks, q_scale=qs)
+        first_ids, first_scores = ids.clone(), scores.clone()
+        ids, scores = op.run(q, w, k, k_scale=normal, q_scale=qs)
+    graph.replay()
+    live = first_ids > 0
+    assert live.any()
+    assert (first_scores[live] == math.ldexp(128 * 36 * heads, -152)).all()
+    assert torch.isneginf(first_scores[~live]).all()
+    assert (scores[ids >= 0] == math.ldexp(128 * 36 * heads, -76)).all()
+    assert torch.isneginf(scores[ids < 0]).all()
+
+    ends = torch.arange(1, 9, dtype=torch.int32, device="cuda") // 2
+    starts = torch.zeros_like(ends)
+    op.plan_ranges(starts, ends)
+    ids, scores = op.run(q[:8], w[:8], k, k_scale=normal, q_scale=qs[:8])
+    assert ids.shape == scores.shape == (8, 512)
+    assert op.error.item() == 0
+    assert (scores[ids >= 0] == math.ldexp(128 * 36 * heads, -76)).all()
+    assert torch.isneginf(scores[ids < 0]).all()
+    op.plan(qo, qo - 1)
+    ids, scores = op.run(q, w, k, k_scale=normal, q_scale=qs)
+    assert op.error.item() != 0
+    assert (ids == -1).all() and torch.isneginf(scores).all()
+    empty = torch.zeros_like(qo)
+    op.plan(empty, empty, num_query_rows=0)
+    ids, scores = op.run(q[:0], w[:0], k, k_scale=normal, q_scale=qs[:0])
+    assert ids.shape == scores.shape == (0, 512)
+
+
+def test_return_scores_mixed_recovery():
+    from dataclasses import replace
+
+    _blackwell()
+    rows, keys, heads = 32, 16384, 64
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    q = torch.ones(rows, heads, 128, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.randint(-3, 4, (keys, 128), generator=gen, device="cuda").to(q.dtype)
+    scale = torch.ones(keys, device="cuda")
+    weights = torch.ones(rows, heads, device="cuda")
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        model_config="DS-V4-Flash",
+        max_batch_size=1,
+        max_chunk_size=rows,
+        max_context_length=4 * keys,
+        num_heads=heads,
+        top_k=512,
+        compression_ratio=4,
+        num_keys=keys,
+        return_topk_scores=True,
+    )
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    op.plan(qo, torch.tensor([0, keys * 4], device="cuda", dtype=torch.int32))
+    op.prepare_pool((k, scale))
+    plan = op._capacity_plan
+    engine = plan._engine
+    name, sampling = engine.stages[0]
+
+    def force_miss(*args, **kwargs):
+        sampling.compiled_fn(*args, **kwargs)
+        engine.thresholds[0].fill_(1e20)
+
+    engine.stages[0] = name, replace(sampling, compiled_fn=force_miss)
+    ids, scores = op.run(q, weights, k, k_scale=scale)
+    assert engine.recovery_queue[0].item() > 0
+    assert plan._score_ready[0].item() == 0 and plan._score_ready[1:].any()
+    ref = k.float().sum(-1).relu() * heads
+    assert (ids >= 0).all()
+    torch.testing.assert_close(scores, ref[ids.long()], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("words", [0, 8])
+def test_sorted_score_permutation(words):
+    _blackwell()
+    import cutlass
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
+        compile_output_sort,
+    )
+
+    k = 2048
+    ids = torch.randperm(k, device="cuda", dtype=torch.int32).repeat(3, 1)
+    ids *= 19 if words else 100003
+    ids[1, ::3] = -1
+    ids[2] = -1
+    scores = torch.randn(ids.shape, dtype=torch.bfloat16, device="cuda")
+    order = torch.where(ids < 0, torch.iinfo(ids.dtype).max, ids).argsort(1)
+    expected_ids = ids.gather(1, order)
+    expected_scores = scores.gather(1, order).masked_fill(expected_ids < 0, -torch.inf)
+    compile_output_sort(k, words, cutlass.BFloat16)(ids, scores)
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(scores, expected_scores)

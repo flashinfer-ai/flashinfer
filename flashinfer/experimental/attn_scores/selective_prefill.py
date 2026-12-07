@@ -102,11 +102,14 @@ class _CapacitySelectiveTopKPlan:
         _complete_candidates=False,
         deterministic=False,
         sort=False,
+        return_topk_scores=False,
     ):
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
         if type(deterministic) is not bool:
             raise TypeError("deterministic must be bool")
+        if type(return_topk_scores) is not bool:
+            raise TypeError("return_topk_scores must be bool")
         self._deterministic = deterministic
         self._sort = sort
         if type(publish_candidate_blocks) is not bool:
@@ -274,6 +277,20 @@ class _CapacitySelectiveTopKPlan:
         self._selected = torch.full(
             (max_chunk_size, top_k), -1, device=device, dtype=torch.int32
         )
+        self._scores = (
+            torch.empty_like(self._selected, dtype=logits_dtype)
+            if return_topk_scores
+            else None
+        )
+        if return_topk_scores and sort and not deterministic:
+            # Sorting may permute a recovery row before its final scores are filled.
+            self._scores.fill_(-torch.inf)
+        self._score_ready = (
+            torch.zeros(max_chunk_size, dtype=torch.int32, device=device)
+            if return_topk_scores
+            else None
+        )
+        self._score_bindings = {}
         self._repair_error = self._state.repair_error
         self._starts = torch.zeros(max_chunk_size, device=device, dtype=torch.int32)
         self._ends = torch.zeros_like(self._starts)
@@ -397,6 +414,7 @@ class _CapacitySelectiveTopKPlan:
 
     def _discard_pool_metadata(self, key):
         self._metadata_args.pop(key, None)
+        self._score_bindings.pop(key, None)
 
     def prepare_pool(self, keys, *, k_scale=None, _bindings=()):
         """Warm each K/scale binding; CUDA graphs belong to the caller."""
@@ -406,10 +424,11 @@ class _CapacitySelectiveTopKPlan:
         with torch.cuda.device(self._state.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("prepare_pool must run outside CUDA graph capture")
-            self._k_scale = scale
+            previous_scale = self._k_scale
             # A replay may have published a different step than the last eager plan.
             if not self._state.is_prepared:
                 self._state.refresh()
+            self._k_scale = scale
             if key in self._pool_bindings:
                 self._engine = self._engines[key]
                 return
@@ -455,6 +474,9 @@ class _CapacitySelectiveTopKPlan:
                         acc_dtype=self._acc_dtype,
                         out=self._selected,
                         # Publishers score short rows too, to select candidate blocks.
+                        _token_score_buffers=(self._scores, self._score_ready)
+                        if self._score_ready is not None
+                        else None,
                         _score_ends=(
                             self._ends
                             if self._publish_candidate_blocks
@@ -495,6 +517,18 @@ class _CapacitySelectiveTopKPlan:
                             self._ends,
                             self._score_ends,
                         )
+                    if self._score_ready is not None and not engine.emits_scores:
+                        from .kernels.selective_topk.prefill.selected_scores import (
+                            attach_candidate_scores,
+                        )
+
+                        attach_candidate_scores(
+                            engine,
+                            self._starts,
+                            self._ends,
+                            self._scores,
+                            self._score_ready,
+                        )
                     self._template_engine = engine
                     self._template_keys, self._template_scales = score_keys, score_scale
                 else:
@@ -502,7 +536,28 @@ class _CapacitySelectiveTopKPlan:
                 self._engines[key] = self._engine = engine
                 self._prepare_layer_inputs(keys, warmup=True)
                 self._engine.run()
+                if self._scores is not None and not engine.scores_complete:
+                    from .kernels.selective_topk.prefill.selected_scores import (
+                        bind_scores,
+                    )
+
+                    launch, args = bind_scores(
+                        self._state,
+                        keys,
+                        scale,
+                        self._q_scale,
+                        self._selected,
+                        self._scores,
+                        self._qkv_dtype,
+                        self._math_mode,
+                        self._score_ready,
+                        engine.pdl,
+                    )
+                    rows = self._step_rows
+                    launch(*args, self._selected[:rows], self._scores[:rows])
+                    self._score_bindings[key] = launch, args
             except BaseException:
+                self._k_scale = previous_scale
                 self._engine = previous_engine
                 self._keys, self._scales = previous_keys, previous_scales
                 self._template_engine, self._template_keys, self._template_scales = (
@@ -591,6 +646,7 @@ class _CapacitySelectiveTopKPlan:
             self._scale_owners.clear()
             self._k_scale = None
             self._engines.clear()
+            self._score_bindings.clear()
             self._metadata_args.clear()
             self._engine = None
             self._keys = self._scales = None
@@ -608,7 +664,11 @@ class _CapacitySelectiveTopKPlan:
             self._rows_bindable = not (
                 self._candidate_capacity
                 or getattr(engine, "block_scores", None) is not None
-                or [name for name, _ in engine.stages if name != "sort"]
+                or [
+                    name
+                    for name, _ in engine.stages
+                    if name not in ("sort", "K3.scores")
+                ]
                 != ["K1", "K2", "K3", "K4"]
             )
         if not self._rows_bindable or bound == rows:
@@ -1063,11 +1123,17 @@ class _CapacitySelectiveTopKPlan:
             else:
                 self._engine.run(candidate_blocks)
             self._localize_indices()
+            if self._scores is not None:
+                scores = self._scores[: q.shape[0]]
+                if q.shape[0] and key in self._score_bindings:
+                    launch, args = self._score_bindings[key]
+                    launch(*args, selected, scores)
             self._check_caller_capture(capturing, "layer execution")
             if out is not None and out.data_ptr() != selected.data_ptr():
                 out.copy_(selected)
                 self._check_caller_capture(capturing, "layer output copy")
-        return selected if out is None else out
+        indices = selected if out is None else out
+        return indices if self._scores is None else (indices, scores)
 
     def _check_output(self, q, weights, kv_fused, out):
         from ._topk_runtime import _byte_range, _overlap
