@@ -3695,7 +3695,7 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3."""
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3710,7 +3710,8 @@ def _hopper_paged_auto_cudnn(
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
         and 65 <= max_q <= 16384
-        and max_q <= max_kv <= 32768
+        # Keys beyond 32768 and the H200 were qualified only for causal attention.
+        and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
         and kv_lens is not None
         and kv_lens.device.type == "cpu"
@@ -3739,11 +3740,14 @@ def _hopper_paged_auto_cudnn(
     if paired_work < 1 << 24:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
-    # H100 measurements to H20, PCIe H100, or other Hopper devices.
+    # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
     return (
         get_compute_capability(device) == (9, 0)
         and get_device_sm_count(device) == 132
-        and get_device_name(device) == "NVIDIA H100 80GB HBM3"
+        and (
+            get_device_name(device) == "NVIDIA H100 80GB HBM3"
+            or (causal and get_device_name(device) == "NVIDIA H200")
+        )
         and _cudnn_supports_paged_auto()
     )
 

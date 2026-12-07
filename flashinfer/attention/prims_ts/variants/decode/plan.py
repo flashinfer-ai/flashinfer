@@ -109,6 +109,8 @@ class DecodePlanState:
     lse_mode: str = "none"
     use_attention_sinks: bool = False
     requested_splits: int = 1
+    # Block-scale dtype of a quantized output, or None.
+    out_scale_dtype: Optional[torch.dtype] = None
     planned_seq_lens_kv_host: Optional[tuple[int, ...]] = None
     planned_seq_lens_kv_device: Optional[torch.Tensor] = None
     fixed_q_offsets: Optional[torch.Tensor] = None

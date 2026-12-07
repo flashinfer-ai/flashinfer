@@ -504,12 +504,14 @@ A decode step does not update the state token by token. The pool slot holds the 
 boundary; the class keeps, next to the pool and keyed by the pool's storage, the rows of the open chunk's solve that
 row `p` depends on (the normalized keys, the log2 gates and betas, the M and X rows of the blocked inverse, the VKS
 and NV rows), a bf16 copy of the boundary state and the open-row count. The step kernel
-(`include/flashinfer/gdn/batch_invariant_decode.cuh`, one CTA per (request, v-head), one launch per step) computes row
+(`flashinfer/batch_invariant/gdn/step.py`, a CuTe-DSL kernel, one CTA per (request, v-head), one launch per step) computes row
 `p` of the prefill from them: every tensor-core product of the prefill is a tcgen05 `kind::f16` fold, and the bf16
 `mma.sync.aligned.m16n8k16` fold with the same operands, k-order and starting accumulator gives the same fp32 bits at
 every stage shape, so the step issues them as `mma.sync` from registers and repeats the prefill's scalar epilogues
-operation for operation (the file is built without fast math and with `-fmad=false`; the one fused multiply-add is the
-prefill's own, in the 8 x 8 Gauss-Jordan). The 64th row of a chunk folds the next boundary state and writes it to the
+operation for operation through the explicit `.rn` primitives of `gdn/cute_ext.py` (`CuteF32` plus `sub.rn`, `neg`, the
+approximate `lg2` / `ex2` / `rsqrt` instructions and `cvt.rn.bf16x2.f32`), so no multiply-add is left for the compiler to
+contract; the one fused multiply-add is the prefill's own, in the 8 x 8 Gauss-Jordan. The gate's `exp` is the one library
+routine (libdevice `expf`, the function `torch.exp` applies on the prefill side). The 64th row of a chunk folds the next boundary state and writes it to the
 pool. The step reads its count on the device and nothing on the host.
 
 Calls with several tokens per sequence take placements of the same term, chosen by the call's shape alone
