@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 
 import pytest
+from filelock import FileLock
 
 from flashinfer.jit import core as jit_core
 from flashinfer.jit import cute_dsl_core
@@ -300,6 +301,19 @@ def test_build_log_is_off_by_default(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _FakeSpec(tmp_path).build_and_load()
     assert not list(tmp_path.glob("*.jsonl"))
+
+
+class _LockCheckingSpec(_FakeSpec):
+    def load(self):
+        # Raises filelock.Timeout if build_and_load() still holds the lock.
+        with FileLock(self.lock_path, thread_local=False, timeout=0):
+            return "built"
+
+
+@pytest.mark.cpu_only
+def test_build_and_load_releases_lock_before_load(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    assert _LockCheckingSpec(tmp_path).build_and_load() == "built"
 
 
 @pytest.mark.cpu_only

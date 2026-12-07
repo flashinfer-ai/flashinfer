@@ -312,7 +312,9 @@ class JitSpec(abc.ABC):
       not re-acquire that lock.
     - `load` loads the artifact that `build` produced. It may
       return an object retained in memory by `build` instead of
-      re-reading from disk.
+      re-reading from disk. It runs after the lock is released: loading
+      CUDA code can wait on queued GPU work, which may in turn wait on
+      another process that is blocked on the lock.
     """
 
     name: str
@@ -391,7 +393,7 @@ class JitSpec(abc.ABC):
                 return cached
 
             self._timed_build()
-            return self.load()
+        return self.load()
 
     def _timed_build(self) -> None:
         started = time.perf_counter()
@@ -616,7 +618,7 @@ class JitSpecNvcc(JitSpec):
     def _build_and_load_jit_fallback(self) -> Any:
         with FileLock(self.lock_path, thread_local=False):
             self._timed_build()
-            return self.load()
+        return self.load()
 
     def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
