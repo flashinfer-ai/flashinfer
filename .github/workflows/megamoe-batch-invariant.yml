@@ -28,33 +28,9 @@ permissions:
 
 jobs:
   qualification:
-    runs-on: ${{ fromJSON(inputs.runner_labels) }}
-    timeout-minutes: 360
-    env:
-      QUALIFY_PYTHON: ${{ inputs.python }}
-      BI_ARCH: ${{ inputs.arch }}
-      EP_WORLD_SIZE: ${{ inputs.world_size }}
-    steps:
-      - name: Set the Lean installation directory
-        run: echo "ELAN_HOME=$RUNNER_TEMP/flashinfer-bi-elan" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - name: Install the pinned Lean toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --no-modify-path --default-toolchain "$(cat flashinfer/batch_invariant/lean/lean-toolchain)"
-          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
-      - name: Qualify host proofs, all BI formats and physical EP
-        run: >-
-          "$QUALIFY_PYTHON" tests/moe_ep/qualify_batch_invariant.py
-          --suite all --arch "$BI_ARCH" --world-size "$EP_WORLD_SIZE"
-          --output-dir "$RUNNER_TEMP/megamoe-bi-qualification"
-      - name: Preserve qualification logs and per-rank results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: megamoe-bi-${{ inputs.arch }}-ep${{ inputs.world_size }}
-          path: ${{ runner.temp }}/megamoe-bi-qualification
-          if-no-files-found: error
+    uses: flashinfer-ai/flashinfer/.github/workflows/megamoe-batch-invariant-test.yml@main
+    with:
+      runner_labels: ${{ inputs.runner_labels }}
+      python: ${{ inputs.python }}
+      arch: ${{ inputs.arch }}
+      world_size: ${{ inputs.world_size }}

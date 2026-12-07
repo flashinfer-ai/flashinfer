@@ -12,7 +12,7 @@ from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import bf16_cutedsl_runtime_requirements
 from ......core.validation.common import validate_mega_arch, validate_mega_fleet_params
 from ......weights import MoEWeightPack
-from ..ep_tuning import BlackwellEpTuningMixin
+from ..retained_automatic import RetainedBlackwellTuningMixin
 from ..common.bf16_staging import (
     stage_mega_moe_inputs,
     validate_bf16_forward_inputs,
@@ -45,7 +45,7 @@ def _clamp(config: Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig) -> float | None:
 @register_mega_kernel(
     "sm100_bf16_bf16_bf16_cutedsl", deprecated_aliases=("bf16_cutedsl",)
 )
-class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
+class Bf16CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBackend):
     supports_output_view = True
 
     @classmethod
@@ -60,7 +60,6 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         self._kernel_config = config
         self._arithmetic_arch: str | None = None
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
-        self._autotune_pending = config.knobs == "auto"
 
     def runtime_requirements(self, bootstrap: BootstrapConfig) -> frozenset[str]:
         return bf16_cutedsl_runtime_requirements(bootstrap)
@@ -250,11 +249,6 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         if output is not None:
             num_tokens = output.shape[0]
         else:
-            if self._autotune_pending:
-                raise ValueError(
-                    "compute(output=None) is incompatible with knobs='auto' "
-                    "(the autotune sweep needs a caller output buffer)"
-                )
             staged = staged_tokens(workspace.topk_idx)
             if staged is None:
                 raise ValueError(
@@ -263,21 +257,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
                 )
             num_tokens = staged
 
-        if self._autotune_pending:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-                autotune_bf16_mega_moe,
-            )
-
-            self._autotune_winner = autotune_bf16_mega_moe(
-                output,
-                transformed_weights[0],
-                transformed_weights[1],
-                workspace,
-                num_tokens=num_tokens,
-                gate_up_clamp=_clamp(self._kernel_config),
-                activation_clamp=self._kernel_config.activation_clamp,
-            )
-            self._autotune_pending = False
+        self._select_retained_knobs(workspace, transformed_weights, output, num_tokens)
         view = bf16_mega_moe(
             output,
             transformed_weights[0],
