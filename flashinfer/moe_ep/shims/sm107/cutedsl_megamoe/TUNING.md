@@ -529,6 +529,8 @@ pushers, including 24 for scales. Callers of
 `get_symm_buffer_for_sm107_block_scaled_mega_moe` pass
 `genphase_pusher_ctas=(43, 24)` directly. The default is 27 pushers,
 including 8 for scales. The default search does not vary these counts.
+An override must fit the entire communication grid on the device in one
+resident wave, including one CTA per rank, the helper CTA, and cluster padding.
 
 ## Quantized combine selection
 

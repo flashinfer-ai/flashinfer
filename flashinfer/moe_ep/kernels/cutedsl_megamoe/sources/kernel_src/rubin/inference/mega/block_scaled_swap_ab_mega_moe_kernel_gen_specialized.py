@@ -381,6 +381,20 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             }
         )
         self.token_comm = GenphaseTokenComm(problem_desc, token_comm_impl_desc)
+        if "pusher_cta_count" in impl_desc or "sf_pusher_cta_count" in impl_desc:
+            # Refine CTAs can wait for other pushers to publish their data.
+            # Keep the rounded communication grid within one resident wave.
+            status, device = cuda.cuCtxGetDevice()
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"Cannot query the GenPhase CUDA device: {status}")
+            active_clusters = utils.HardwareInfo(device_id=int(device)).get_max_active_clusters(
+                self.token_comm.launch_cluster_width
+            )
+            if self.token_comm.launch_cluster_count > active_clusters:
+                raise ValueError(
+                    f"GenPhase communication needs {self.token_comm.launch_cluster_count} resident clusters, "
+                    f"but the device supports {active_clusters}. Reduce pusher_cta_count."
+                )
         self.max_routed_rows = self.token_comm.worst_case_data_rows
         self._validate_communication_geometry()
         self.tail = GenphaseTail(world_size=self.world_size)
