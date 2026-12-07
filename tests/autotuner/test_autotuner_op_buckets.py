@@ -128,21 +128,61 @@ def test_round_down(profiled):
     assert _choose(tuner, "bf16_gemm", 5) == 1
 
 
-def test_one_bucket_configuration_per_op(profiled):
-    """Tuning again with the same buckets and rounding is fine; other buckets
-    or another rounding for an op raise instead of being merged."""
+def test_sequential_passes(profiled):
+    """Identical lists and lists within the registered one are accepted and
+    keep it; buckets beyond the tuned range extend it; buckets inside the
+    range or another rounding raise."""
     tuner = reset_autotuner()
     _tune(tuner, ["bf16_gemm"], {"bf16_gemm": BUCKETS})
     _tune(tuner, ["bf16_gemm", "bf16_gemm_pdl"], {"bf16_gemm": BUCKETS})
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (8, 16)}, m=16)
+    _tune(tuner, ["bf16_gemm"], (8, 16, 24))
     assert tuner._op_tuning_buckets == {"bf16_gemm": (BUCKETS, True)}
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (32, 48)}, m=48)  # extends
+    assert tuner._op_tuning_buckets == {"bf16_gemm": ((*BUCKETS, 48), True)}
+    assert _choose(tuner, "bf16_gemm", 20) == 3  # still the winner of 24
     with pytest.raises(ValueError, match="already tuned"):
-        _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (8, 16)})
+        _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (8, 20)})  # 20 inside
+    with pytest.raises(ValueError, match="already tuned"):
+        _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (4, 8)})  # below, rounding up
     with pytest.raises(ValueError, match="already tuned"):
         _tune(tuner, ["bf16_gemm_pdl"], {"bf16_gemm": BUCKETS}, round_up=False)
-    with pytest.raises(ValueError, match="already tuned"):
-        _tune(tuner, ["bf16_gemm"], (8, 16, 24))
-    assert tuner._op_tuning_buckets == {"bf16_gemm": (BUCKETS, True)}
+    assert tuner._op_tuning_buckets == {"bf16_gemm": ((*BUCKETS, 48), True)}
     assert not tuner._get_override_stack()
+
+
+@pytest.mark.parametrize("order", [(8192, 32), (32, 8192)])
+def test_vllm_warmup_passes(profiled, order):
+    """vLLM's warmup: dummy runs of 8192 and 32 tokens under the hybrid
+    buckets of each; the second pass profiles nothing it already has."""
+    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+
+    tuner = reset_autotuner()
+    calls = []
+    for tokens in order:
+        _tune(tuner, ["moe"], get_hybrid_num_tokens_buckets(tokens), m=tokens)
+        calls.append(len(profiled["moe"]))
+    big = tuple(sorted(set(get_hybrid_num_tokens_buckets(8192))))
+    assert tuner._op_tuning_buckets == {"moe": (big, True)}
+    if order[1] == 32:
+        assert calls[1] == calls[0]  # all cached
+    assert _choose(tuner, "moe", 20) == 4  # the winner of 32
+    assert _choose(tuner, "moe", 5000) == 0  # a tuned bucket, not the fallback
+
+
+def test_override_entries_without_op_buckets(profiled):
+    """Entries pushed by code that predates the per-op field (4 items, as the
+    MLA tie-tolerance retry pushes) still work."""
+    tuner = reset_autotuner()
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": BUCKETS})
+    stack = tuner._get_override_stack()
+    stack.append((None, False, None, 0.1))
+    try:
+        assert _choose(tuner, "bf16_gemm", 20) == 3
+        with autotune(False, round_up=True):
+            assert _choose(tuner, "bf16_gemm", 20) == 3
+    finally:
+        stack.pop()
 
 
 def test_nested_contexts(profiled):
