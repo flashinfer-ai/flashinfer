@@ -1136,6 +1136,42 @@ class TestKernelInputValidation:
         with pytest.raises(ValueError, match=match):
             op(**kwargs, a_per_token_scale=per_token_scale)
 
+    @pytest.mark.parametrize(
+        ("stage", "name"),
+        [("gather", "a"), ("gather", "a_scale"), ("finalize", "token_final_scales")],
+    )
+    def test_rejects_strided_inputs(self, stage, name):
+        """Inputs read through a base pointer must be compact, not row windows."""
+        if stage == "gather":
+            from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
+                blockscaled_contiguous_gather_grouped_gemm_act_fusion,
+            )
+
+            op = blockscaled_contiguous_gather_grouped_gemm_act_fusion
+            kwargs = self._gather_kwargs()
+        else:
+            from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_grouped_gemm_finalize_fusion import (
+                blockscaled_contiguous_grouped_gemm_finalize_fusion,
+            )
+
+            op = blockscaled_contiguous_grouped_gemm_finalize_fusion
+            kwargs = self._finalize_kwargs()
+            kwargs.update(a_dtype="float4_e2m1fn", b_dtype="float4_e2m1fn")
+
+        compact = kwargs[name]
+        if compact.ndim == 1:
+            compact = torch.empty(4, dtype=compact.dtype, device=compact.device)
+            window = torch.empty(8, dtype=compact.dtype, device=compact.device)[::2]
+        else:
+            rows, cols = compact.shape
+            window = torch.empty(
+                (rows, cols * 2), dtype=compact.dtype, device=compact.device
+            )[:, :cols]
+        assert window.shape == compact.shape and not window.is_contiguous()
+        kwargs[name] = window
+        with pytest.raises(ValueError, match=f"{name} must be contiguous"):
+            op(**kwargs)
+
     @pytest.mark.parametrize("scale_name", ["out_scale", "global_scale"])
     def test_rejects_output_scales_for_non_fp4_output(self, scale_name):
         from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
@@ -1156,6 +1192,63 @@ class TestKernelInputValidation:
 
 
 @cute_dsl_available
+@cute_dsl_available
+@pytest.mark.parametrize("name", ["x", "x_sf", "token_final_scales"])
+def test_w4a4_default_path_rejects_strided_inputs(name):
+    """With its defaults (fused finalize, no swap_ab), a w4a4 call refuses a
+    row window instead of reading it as a compact matrix, as the other paths
+    already do."""
+    if not is_sm100_family():
+        pytest.skip("Requires the SM100 family")
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = 128, 256, 512, 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+        device="cuda",
+        seed=0,
+        gated=True,
+        use_per_token_activation=False,
+    )
+    compact = tensors[name].reshape(tensors[name].shape[0], -1)
+    wide = torch.zeros(
+        (compact.shape[0], compact.shape[1] + 64),
+        dtype=compact.dtype,
+        device=compact.device,
+    )
+    wide[:, : compact.shape[1]] = compact
+    window = wide[:, : compact.shape[1]].view(tensors[name].shape)
+    inputs = {
+        key: tensors[key]
+        for key in ("x", "x_sf", "token_selected_experts", "token_final_scales")
+    }
+    inputs[name] = window
+    with pytest.raises(ValueError, match="must be contiguous"):
+        cute_dsl_fused_moe(
+            inputs["x"],
+            inputs["x_sf"],
+            inputs["token_selected_experts"],
+            inputs["token_final_scales"],
+            tensors["w1_weight"],
+            tensors["w1_weight_sf"],
+            tensors["w1_alpha"],
+            tensors["fc2_input_scale"],
+            tensors["w2_weight"],
+            tensors["w2_weight_sf"],
+            tensors["w2_alpha"],
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_experts,
+            activation_type=ActivationType.Swiglu,
+            quant_mode="w4a4",
+        )
+
+
 class TestTacticEnumeration:
     """Structural invariants for the tactic-enumeration helpers in
     flashinfer.fused_moe.cute_dsl.tuner.
