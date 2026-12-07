@@ -47,6 +47,18 @@ from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
 
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
+_compute_capability_cache: Dict[int, Tuple[int, int]] = {}
+
+
+def _cached_compute_capability(device: torch.device) -> Tuple[int, int]:
+    idx = device.index
+    if idx is None:
+        idx = torch.cuda.current_device()
+    arch = _compute_capability_cache.get(idx)
+    if arch is None:
+        arch = get_compute_capability(device)
+        _compute_capability_cache[idx] = arch
+    return arch
 
 
 def _blockscaled_ptr(tensor, dtype, alignment=16):
@@ -124,23 +136,11 @@ def _run_blockscaled_gemm(
         weight.shape[0],
     )
     routes = token_mapping.numel()
-    if not Sm100BlockScaledGroupedGemmKernel.can_implement(
-        m=channels,
-        n=routes,
-        k=reduction,
-        output_dtype=output_dtype,
-        activation_dtype=activation_dtype,
-        weight_dtype=weight_dtype,
-        sf_dtype=sf_dtype,
-        sf_vec_size=sf_vec_size,
-        mma_tiler_mn=mma_tiler_mn,
-        cluster_shape_mn=cluster_shape_mn,
-        k_steps=k_steps,
-    ):
+    mma_m, route_tile = mma_tiler_mn
+    if routes <= 0 or routes % route_tile != 0:
         raise ValueError(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
-    mma_m, route_tile = mma_tiler_mn
     cta_group_size = cluster_shape_mn[0]
     stream = current_cuda_stream()
     device_sms = get_num_sm(activation.device)
@@ -221,6 +221,22 @@ def _run_blockscaled_gemm(
     )
     compiled = _blockscaled_kernel_cache.get(key)
     if compiled is None:
+        if not Sm100BlockScaledGroupedGemmKernel.can_implement(
+            m=channels,
+            n=routes,
+            k=reduction,
+            output_dtype=output_dtype,
+            activation_dtype=activation_dtype,
+            weight_dtype=weight_dtype,
+            sf_dtype=sf_dtype,
+            sf_vec_size=sf_vec_size,
+            mma_tiler_mn=mma_tiler_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            k_steps=k_steps,
+        ):
+            raise ValueError(
+                "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
+            )
         tile_k, native_mma_k = (
             (256, 64)
             if activation_dtype is cutlass.Float4E2M1FN
@@ -230,7 +246,7 @@ def _run_blockscaled_gemm(
         if (
             native_mma_k == 64
             and sf_vec_size == 16
-            and get_compute_capability(activation.device) == (10, 3)
+            and _cached_compute_capability(activation.device) == (10, 3)
         ):
             native_mma_k = 96
         # Short-K tiles finish MMA faster than epilogue and need multi-tile
@@ -296,7 +312,7 @@ def _run_blockscaled_gemm(
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
     assert a.device.type == "cuda", "Input tensors must be on CUDA device"
     assert b.device.type == "cuda", "Input tensors must be on CUDA device"
-    arch = get_compute_capability(a.device)
+    arch = _cached_compute_capability(a.device)
     if arch not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
             f"Swap-AB block-scaled MoE requires SM100, SM103 or SM107, got SM{arch[0]}{arch[1]}"

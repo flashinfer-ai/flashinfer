@@ -3022,7 +3022,11 @@ class Sm100BlockScaledGroupedGemmKernel:
                 if cutlass.const_expr(self.use_dynamic_scheduler):
                     lane_idx = tidx & 31
                     is_first_cta = cta_rank == 0
-                    is_multi_wave = total_tiles > grid
+                    is_multi_wave = total_tiles > (
+                        grid * 2
+                        if cutlass.const_expr(self.is_low_latency_tile)
+                        else grid
+                    )
                     info_producer = pipeline.make_pipeline_state(
                         pipeline.PipelineUserType.Producer, self.num_tile_info_stages
                     )
@@ -3118,6 +3122,26 @@ class Sm100BlockScaledGroupedGemmKernel:
                             lane_idx,
                         )
                     else:
+                        if cutlass.const_expr(self.is_low_latency_tile):
+                            wave1_tile = cur_tile + grid
+                            if wave1_tile < total_tiles:
+                                if cutlass.const_expr(self.enable_iket):
+                                    _iket.range_push("scheduler_item")
+                                route = wave1_tile // total_m_tiles
+                                next_expert = expert_idx[route]
+                                next_valid = cutlass.min(
+                                    self.route_tile,
+                                    mn_limit[route] - route * self.route_tile,
+                                )
+                                info_pipe.producer_acquire(info_producer)
+                                with cute.arch.elect_one():
+                                    sInfo[0, info_producer.index] = wave1_tile
+                                    sInfo[1, info_producer.index] = next_expert
+                                    sInfo[2, info_producer.index] = next_valid
+                                    info_pipe.producer_commit(info_producer)
+                                info_producer.advance()
+                                if cutlass.const_expr(self.enable_iket):
+                                    _iket.range_pop()
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
                         info_pipe.producer_acquire(info_producer)

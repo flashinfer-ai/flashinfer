@@ -101,6 +101,7 @@ from .moe_utils import (
     PRE_FC2_CLUSTER_SHAPE,
     validate_cute_dsl_moe_situ_config,
 )
+from .blackwell.moe_finalize import moe_unpermute
 from .blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
     blockscaled_contiguous_gather_grouped_gemm_act_fusion,
 )
@@ -1337,6 +1338,7 @@ def _moe_core_impl(
                 "row_limits": tile_idx_to_mn_limit,
                 "rows_per_group": tile_size,
                 "sf_rows_per_group": (tile_size + 127) // 128 * 128,
+                "sf_zero_alignment": 16,
             }
         intermediate, intermediate_sf, intermediate_per_token_scale = (
             nvfp4_quantize_per_token_cute_dsl(
@@ -1467,8 +1469,6 @@ def _moe_core_impl(
 
     # Step 4: Deterministic routing-weight reduction
     if not use_fused_finalize:
-        from .blackwell.moe_finalize import moe_unpermute
-
         moe_unpermute(
             permuted_input=gemm2_output,
             output=moe_output,

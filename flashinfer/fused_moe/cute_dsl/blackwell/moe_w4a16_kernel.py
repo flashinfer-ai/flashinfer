@@ -2344,6 +2344,7 @@ class Sm100W4A16GroupedGemmKernel:
                 )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
+                num_route_tiles = num_non_exiting_tiles[0]
                 a_load2trans_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.num_load2trans_stage
                 )
@@ -2361,6 +2362,24 @@ class Sm100W4A16GroupedGemmKernel:
                     base_mma_tile_m = (
                         work_tile.cta_coord_m // cute.size(tiled_mma.thr_id.shape)
                     ) * self.m_tiles_per_unit
+                    # Retain weights in L2 when an adjacent routed tile shares
+                    # the same expert; evict single-tile decode weights first.
+                    route_idx = work_tile.coord_n // self.cta_tile_shape_mnk[1]
+                    has_next_same = (route_idx + 1 < num_route_tiles) & (
+                        tile_idx_to_expert_idx[
+                            cutlass.min(route_idx + 1, num_route_tiles - 1)
+                        ]
+                        == work_tile.group_idx
+                    )
+                    has_prev_same = (route_idx > 0) & (
+                        tile_idx_to_expert_idx[cutlass.max(route_idx - 1, 0)]
+                        == work_tile.group_idx
+                    )
+                    weight_cache_policy = (
+                        cutlass.Int64(0)
+                        if has_next_same | has_prev_same
+                        else cutlass.Int64(_TMA_CACHE_HINT_EVICT_FIRST)
+                    )
                     a_load2trans_producer_state.reset_count()
                     for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         for unit_tile in cutlass.range_constexpr(self.m_tiles_per_unit):
@@ -2414,7 +2433,7 @@ class Sm100W4A16GroupedGemmKernel:
                                     a_load2trans_producer_state
                                 ),
                                 mcast_mask=a_full_mcast_mask,
-                                cache_policy=cutlass.Int64(_TMA_CACHE_HINT_EVICT_FIRST),
+                                cache_policy=weight_cache_policy,
                             )
                             cute.copy(
                                 tma_atom_s,
@@ -2424,6 +2443,7 @@ class Sm100W4A16GroupedGemmKernel:
                                     a_load2trans_producer_state
                                 ),
                                 mcast_mask=s_full_mcast_mask,
+                                cache_policy=weight_cache_policy,
                             )
                             a_load2trans_pipeline.producer_commit(
                                 a_load2trans_producer_state
