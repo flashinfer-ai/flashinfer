@@ -51,3 +51,44 @@ def test_profiling_captures_share_one_pool(config):
     assert "profile_graph_pool_test" not in tuner.stats.failed_profiling_count
     # Each capture without a shared pool adds one entry per profiled tactic.
     assert _private_pool_entries() - before <= 1
+
+
+class RetainingRunner(DummyRunner):
+    """Keeps a buffer allocated during its first capture alive past that graph,
+    as an op that lazily creates a persistent workspace does."""
+
+    def __init__(self, valid_tactics):
+        super().__init__(valid_tactics)
+        self.retained = []
+
+    def forward(self, inputs, tactic=-1, **kwargs):
+        if not self.retained and torch.cuda.is_current_stream_capturing():
+            self.retained.append(
+                torch.empty(1 << 20, dtype=torch.uint8, device=inputs[0].device)
+            )
+        return inputs[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "config",
+    [
+        TuningConfig(use_cuda_graph=True),
+        TuningConfig(use_cuda_graph=True, use_cold_l2_cache=True),
+    ],
+    ids=["hot", "cold_l2"],
+)
+def test_shared_pool_outlives_a_retained_capture_allocation(config):
+    tuner = reset_autotuner()
+    inputs = [torch.zeros(16, device="cuda")]
+    runner = RetainingRunner(valid_tactics=tuple(range(4)))
+    with autotune(tune_mode=True):
+        _, tactic = tuner.choose_one(
+            "profile_graph_pool_retained_test", [runner], config, inputs
+        )
+    torch.cuda.synchronize()
+    assert runner.retained
+    # Once the first graph is freed, a capture into an unreferenced pool that
+    # still holds a live block fails, so every later tactic would fail to profile.
+    assert tactic in range(4)
+    assert "profile_graph_pool_retained_test" not in tuner.stats.failed_profiling_count

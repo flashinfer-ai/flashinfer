@@ -7,7 +7,7 @@ from typing import Callable, Optional
 
 import torch
 
-_PROFILE_GRAPH_POOLS: dict[int, tuple[int, int]] = {}
+_PROFILE_GRAPH_POOLS: dict[int, "torch.cuda.MemPool"] = {}
 
 
 def profile_graph_pool() -> tuple[int, int]:
@@ -17,12 +17,17 @@ def profile_graph_pool() -> tuple[int, int]:
     per-pool entry in ``torch.cuda.memory_stats()`` after the pool is released.
     Sharing one pool keeps that map bounded.
     Profiling graphs on a device must not be captured or replayed concurrently.
+
+    The pool is held by a ``MemPool``: a bare ``graph_pool_handle()`` id loses its
+    last reference when its graph is freed, and while a block allocated during that
+    capture is still alive, the next capture into the id fails PyTorch's pool
+    ``use_count`` assert, so every later tactic would fail to profile.
     """
     device = torch.cuda.current_device()
     pool = _PROFILE_GRAPH_POOLS.get(device)
     if pool is None:
-        pool = _PROFILE_GRAPH_POOLS[device] = torch.cuda.graph_pool_handle()
-    return pool
+        pool = _PROFILE_GRAPH_POOLS[device] = torch.cuda.MemPool()
+    return pool.id
 
 
 def profile_individual_graph_calls(
