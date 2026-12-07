@@ -590,7 +590,7 @@ class MoELayer:
                 )
                 or eligible
             )
-            winner_key = self._winner_key(act_pack, weight_pack, pool)
+            winner_key = self._winner_key(act_pack, weight_pack, eligible, pool=pool)
             winner = self._winners.get(winner_key)
             if winner is not None and isinstance(
                 cached_runner := winner[0], PrimsTsRunner
@@ -699,9 +699,20 @@ class MoELayer:
         self._cache_winner(self._winner_key(act_pack, weight_pack, eligible), winner)
         return winner[0].backend_key
 
-    def _winner_key(self, act_pack, weight_pack, eligible: tuple[int, ...]) -> tuple:
-        """Winner-cache key: token bucket, activation width, routing mode, eligible
-        set, and Prims-TS layout, bias and finalization modes."""
+    def _winner_key(
+        self,
+        act_pack,
+        weight_pack,
+        eligible: tuple[int, ...],
+        *,
+        pool: Optional[tuple[int, ...]] = None,
+    ) -> tuple:
+        """Winner-cache key of a call: (token bucket, activation width, routing
+        mode, candidate pool, Prims-TS layout, bias and finalization modes).
+
+        The pool is ``eligible`` unless a selection inside a CUDA-graph capture
+        chose from a reduced ``pool`` (see ``__call__``); the bucket and the
+        Prims-TS modes are always those of the ``eligible`` runners."""
         runners = [self.runners[index] for index in eligible]
         bucket = map_to_hybrid_bucket(
             act_pack.num_tokens, self.config.execution.tune_max_num_tokens
@@ -731,7 +742,7 @@ class MoELayer:
             bucket,
             act_pack.hidden_states_q.shape[1],
             act_pack.routing_input_mode,
-            eligible,
+            eligible if pool is None else pool,
             prims_modes,
         )
 
