@@ -363,21 +363,20 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             int valid2 = ((tok2 < s_kv) ? 1 : 0);
             alignas(8) unsigned int kw[2];
             alignas(8) float khat[8];
-            alignas(8) unsigned int h16[4];
             uint16_t p_lo_0;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_lo_0) : "f"(kvals[ps_1 * 8 + 1] * kinv), "f"(kvals[ps_1 * 8] * kinv));
             uint16_t p_hi_0;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_hi_0) : "f"(kvals[ps_1 * 8 + 3] * kinv), "f"(kvals[ps_1 * 8 + 2] * kinv));
-            uint32_t _mov_b32_pack_u16x2_36;
-            asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_36) : "h"(p_lo_0), "h"(p_hi_0));
-            kw[0] = _mov_b32_pack_u16x2_36;
+            uint32_t word_0;
+            asm("mov.b32 %0, {%1, %2};" : "=r"(word_0) : "h"(p_lo_0), "h"(p_hi_0));
+            kw[0] = word_0;
             uint16_t p_lo_1;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_lo_1) : "f"(kvals[ps_1 * 8 + 4 + 1] * kinv), "f"(kvals[ps_1 * 8 + 4] * kinv));
             uint16_t p_hi_1;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_hi_1) : "f"(kvals[ps_1 * 8 + 4 + 3] * kinv), "f"(kvals[ps_1 * 8 + 4 + 2] * kinv));
-            uint32_t _mov_b32_pack_u16x2_37;
-            asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_37) : "h"(p_lo_1), "h"(p_hi_1));
-            kw[1] = _mov_b32_pack_u16x2_37;
+            uint32_t word_1;
+            asm("mov.b32 %0, {%1, %2};" : "=r"(word_1) : "h"(p_lo_1), "h"(p_hi_1));
+            kw[1] = word_1;
             int k64_slab = blk >> 1;
             int k64_sub = blk & 1;
             int k8_word = (bh_kv * (s_kv_pad >> 1) + k64_slab * 128 + ps_1 * 32 + trow) * 32 + k64_sub * 16 + (col_e >> 2);
@@ -391,53 +390,53 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             alignas(8) float vm_c[16];
             alignas(8) float vs_inv[16];
             vm_c[0] = vm_smem[cg * 16];
-            float _rcp_38 = __frcp_rn(vs_smem[cg * 16]);
-            vs_inv[0] = _rcp_38;
+            float _rcp_36 = __frcp_rn(vs_smem[cg * 16]);
+            vs_inv[0] = _rcp_36;
             vm_c[1] = vm_smem[cg * 16 + 1];
-            float _rcp_39 = __frcp_rn(vs_smem[cg * 16 + 1]);
-            vs_inv[1] = _rcp_39;
+            float _rcp_37 = __frcp_rn(vs_smem[cg * 16 + 1]);
+            vs_inv[1] = _rcp_37;
             vm_c[2] = vm_smem[cg * 16 + 2];
-            float _rcp_40 = __frcp_rn(vs_smem[cg * 16 + 2]);
-            vs_inv[2] = _rcp_40;
+            float _rcp_38 = __frcp_rn(vs_smem[cg * 16 + 2]);
+            vs_inv[2] = _rcp_38;
             vm_c[3] = vm_smem[cg * 16 + 3];
-            float _rcp_41 = __frcp_rn(vs_smem[cg * 16 + 3]);
-            vs_inv[3] = _rcp_41;
+            float _rcp_39 = __frcp_rn(vs_smem[cg * 16 + 3]);
+            vs_inv[3] = _rcp_39;
             vm_c[4] = vm_smem[cg * 16 + 4];
-            float _rcp_42 = __frcp_rn(vs_smem[cg * 16 + 4]);
-            vs_inv[4] = _rcp_42;
+            float _rcp_40 = __frcp_rn(vs_smem[cg * 16 + 4]);
+            vs_inv[4] = _rcp_40;
             vm_c[5] = vm_smem[cg * 16 + 5];
-            float _rcp_43 = __frcp_rn(vs_smem[cg * 16 + 5]);
-            vs_inv[5] = _rcp_43;
+            float _rcp_41 = __frcp_rn(vs_smem[cg * 16 + 5]);
+            vs_inv[5] = _rcp_41;
             vm_c[6] = vm_smem[cg * 16 + 6];
-            float _rcp_44 = __frcp_rn(vs_smem[cg * 16 + 6]);
-            vs_inv[6] = _rcp_44;
+            float _rcp_42 = __frcp_rn(vs_smem[cg * 16 + 6]);
+            vs_inv[6] = _rcp_42;
             vm_c[7] = vm_smem[cg * 16 + 7];
-            float _rcp_45 = __frcp_rn(vs_smem[cg * 16 + 7]);
-            vs_inv[7] = _rcp_45;
+            float _rcp_43 = __frcp_rn(vs_smem[cg * 16 + 7]);
+            vs_inv[7] = _rcp_43;
             vm_c[8] = vm_smem[cg * 16 + 8];
-            float _rcp_46 = __frcp_rn(vs_smem[cg * 16 + 8]);
-            vs_inv[8] = _rcp_46;
+            float _rcp_44 = __frcp_rn(vs_smem[cg * 16 + 8]);
+            vs_inv[8] = _rcp_44;
             vm_c[9] = vm_smem[cg * 16 + 9];
-            float _rcp_47 = __frcp_rn(vs_smem[cg * 16 + 9]);
-            vs_inv[9] = _rcp_47;
+            float _rcp_45 = __frcp_rn(vs_smem[cg * 16 + 9]);
+            vs_inv[9] = _rcp_45;
             vm_c[10] = vm_smem[cg * 16 + 10];
-            float _rcp_48 = __frcp_rn(vs_smem[cg * 16 + 10]);
-            vs_inv[10] = _rcp_48;
+            float _rcp_46 = __frcp_rn(vs_smem[cg * 16 + 10]);
+            vs_inv[10] = _rcp_46;
             vm_c[11] = vm_smem[cg * 16 + 11];
-            float _rcp_49 = __frcp_rn(vs_smem[cg * 16 + 11]);
-            vs_inv[11] = _rcp_49;
+            float _rcp_47 = __frcp_rn(vs_smem[cg * 16 + 11]);
+            vs_inv[11] = _rcp_47;
             vm_c[12] = vm_smem[cg * 16 + 12];
-            float _rcp_50 = __frcp_rn(vs_smem[cg * 16 + 12]);
-            vs_inv[12] = _rcp_50;
+            float _rcp_48 = __frcp_rn(vs_smem[cg * 16 + 12]);
+            vs_inv[12] = _rcp_48;
             vm_c[13] = vm_smem[cg * 16 + 13];
-            float _rcp_51 = __frcp_rn(vs_smem[cg * 16 + 13]);
-            vs_inv[13] = _rcp_51;
+            float _rcp_49 = __frcp_rn(vs_smem[cg * 16 + 13]);
+            vs_inv[13] = _rcp_49;
             vm_c[14] = vm_smem[cg * 16 + 14];
-            float _rcp_52 = __frcp_rn(vs_smem[cg * 16 + 14]);
-            vs_inv[14] = _rcp_52;
+            float _rcp_50 = __frcp_rn(vs_smem[cg * 16 + 14]);
+            vs_inv[14] = _rcp_50;
             vm_c[15] = vm_smem[cg * 16 + 15];
-            float _rcp_53 = __frcp_rn(vs_smem[cg * 16 + 15]);
-            vs_inv[15] = _rcp_53;
+            float _rcp_51 = __frcp_rn(vs_smem[cg * 16 + 15]);
+            vs_inv[15] = _rcp_51;
             int v_base = ((is_varlen != 0) ? kv_start * v_stride_s : batch * v_stride_b) + h_kv * v_stride_h + cg * 16;
             alignas(8) float vq[64];
             for (int i = 0; i < 4; i++) {
@@ -447,16 +446,16 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
                 alignas(8) float vload[16];
                 if (vvalid == 1) {
                     {
-                        const uint4* _vptr_54 = reinterpret_cast<const uint4*>(V + (v_base + vtok * v_stride_s) + 0);
-                        uint4 _vld_54[2];
+                        const uint4* _vptr_52 = reinterpret_cast<const uint4*>(V + (v_base + vtok * v_stride_s) + 0);
+                        uint4 _vld_52[2];
                         #pragma unroll
                         for (int _blk = 0; _blk < 2; _blk++) {
-                            _vld_54[_blk] = _vptr_54[_blk];
-                            uint32_t* _vpairs_54 = reinterpret_cast<uint32_t*>(&_vld_54[_blk]);
+                            _vld_52[_blk] = _vptr_52[_blk];
+                            uint32_t* _vpairs_52 = reinterpret_cast<uint32_t*>(&_vld_52[_blk]);
                             #pragma unroll
                             for (int _pair = 0; _pair < 4; _pair++) {
-                                (&vload[0 + _blk * 8 + _pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(_vpairs_54[_pair]) << 16);
-                                (&vload[0 + _blk * 8 + _pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(_vpairs_54[_pair]) & 0xffff0000u);
+                                (&vload[0 + _blk * 8 + _pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(_vpairs_52[_pair]) << 16);
+                                (&vload[0 + _blk * 8 + _pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(_vpairs_52[_pair]) & 0xffff0000u);
                             }
                         }
                     }
@@ -497,12 +496,12 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             }
             int vt_word = (bh_kv * 64 + cg * 16) * s_kv_pad + tok_base + chunk * 32 + half * 16 + 4 * t4 >> 2;
             for (int e_1 = 0; e_1 < 16; e_1++) {
-                uint16_t _cvt_satfinite_e4m3x2_f32_55;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_55) : "f"(vq[16 + e_1]), "f"(vq[e_1]));
-                uint16_t _cvt_satfinite_e4m3x2_f32_56;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_56) : "f"(vq[48 + e_1]), "f"(vq[32 + e_1]));
+                uint16_t _cvt_satfinite_e4m3x2_f32_53;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_53) : "f"(vq[16 + e_1]), "f"(vq[e_1]));
+                uint16_t _cvt_satfinite_e4m3x2_f32_54;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_54) : "f"(vq[48 + e_1]), "f"(vq[32 + e_1]));
                 uint32_t w_v;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(w_v) : "h"(_cvt_satfinite_e4m3x2_f32_55), "h"(_cvt_satfinite_e4m3x2_f32_56));
+                asm("mov.b32 %0, {%1, %2};" : "=r"(w_v) : "h"(_cvt_satfinite_e4m3x2_f32_53), "h"(_cvt_satfinite_e4m3x2_f32_54));
                 *(reinterpret_cast<unsigned int*>(vt8 + (vt_word + e_1 * (s_kv_pad >> 2))) + (0)) = w_v;
             }
         }
@@ -517,16 +516,16 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             alignas(8) float qload[8];
             if (valid_1 == 1) {
                 {
-                    const uint4* _vptr_57 = reinterpret_cast<const uint4*>(Q + (q_base + tok_1 * q_stride_s) + 0);
-                    uint4 _vld_57[1];
+                    const uint4* _vptr_55 = reinterpret_cast<const uint4*>(Q + (q_base + tok_1 * q_stride_s) + 0);
+                    uint4 _vld_55[1];
                     #pragma unroll
                     for (int _blk = 0; _blk < 1; _blk++) {
-                        _vld_57[_blk] = _vptr_57[_blk];
-                        uint32_t* _vpairs_57 = reinterpret_cast<uint32_t*>(&_vld_57[_blk]);
+                        _vld_55[_blk] = _vptr_55[_blk];
+                        uint32_t* _vpairs_55 = reinterpret_cast<uint32_t*>(&_vld_55[_blk]);
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
-                            (&qload[0 + _blk * 8 + _pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(_vpairs_57[_pair]) << 16);
-                            (&qload[0 + _blk * 8 + _pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(_vpairs_57[_pair]) & 0xffff0000u);
+                            (&qload[0 + _blk * 8 + _pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(_vpairs_55[_pair]) << 16);
+                            (&qload[0 + _blk * 8 + _pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(_vpairs_55[_pair]) & 0xffff0000u);
                         }
                     }
                 }
@@ -604,22 +603,22 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             row_buf[5] = tmp[5];
             row_buf[6] = tmp[6];
             row_buf[7] = tmp[7];
-            float _shfl_xor_sync_58 = __shfl_xor_sync(0xFFFFFFFF, row_buf[0], 1);
-            tmp[0] = _shfl_xor_sync_58;
-            float _shfl_xor_sync_59 = __shfl_xor_sync(0xFFFFFFFF, row_buf[1], 1);
-            tmp[1] = _shfl_xor_sync_59;
-            float _shfl_xor_sync_60 = __shfl_xor_sync(0xFFFFFFFF, row_buf[2], 1);
-            tmp[2] = _shfl_xor_sync_60;
-            float _shfl_xor_sync_61 = __shfl_xor_sync(0xFFFFFFFF, row_buf[3], 1);
-            tmp[3] = _shfl_xor_sync_61;
-            float _shfl_xor_sync_62 = __shfl_xor_sync(0xFFFFFFFF, row_buf[4], 1);
-            tmp[4] = _shfl_xor_sync_62;
-            float _shfl_xor_sync_63 = __shfl_xor_sync(0xFFFFFFFF, row_buf[5], 1);
-            tmp[5] = _shfl_xor_sync_63;
-            float _shfl_xor_sync_64 = __shfl_xor_sync(0xFFFFFFFF, row_buf[6], 1);
-            tmp[6] = _shfl_xor_sync_64;
-            float _shfl_xor_sync_65 = __shfl_xor_sync(0xFFFFFFFF, row_buf[7], 1);
-            tmp[7] = _shfl_xor_sync_65;
+            float _shfl_xor_sync_56 = __shfl_xor_sync(0xFFFFFFFF, row_buf[0], 1);
+            tmp[0] = _shfl_xor_sync_56;
+            float _shfl_xor_sync_57 = __shfl_xor_sync(0xFFFFFFFF, row_buf[1], 1);
+            tmp[1] = _shfl_xor_sync_57;
+            float _shfl_xor_sync_58 = __shfl_xor_sync(0xFFFFFFFF, row_buf[2], 1);
+            tmp[2] = _shfl_xor_sync_58;
+            float _shfl_xor_sync_59 = __shfl_xor_sync(0xFFFFFFFF, row_buf[3], 1);
+            tmp[3] = _shfl_xor_sync_59;
+            float _shfl_xor_sync_60 = __shfl_xor_sync(0xFFFFFFFF, row_buf[4], 1);
+            tmp[4] = _shfl_xor_sync_60;
+            float _shfl_xor_sync_61 = __shfl_xor_sync(0xFFFFFFFF, row_buf[5], 1);
+            tmp[5] = _shfl_xor_sync_61;
+            float _shfl_xor_sync_62 = __shfl_xor_sync(0xFFFFFFFF, row_buf[6], 1);
+            tmp[6] = _shfl_xor_sync_62;
+            float _shfl_xor_sync_63 = __shfl_xor_sync(0xFFFFFFFF, row_buf[7], 1);
+            tmp[7] = _shfl_xor_sync_63;
             row_buf[0] = (((sub & 1) == 1) ? tmp[0] - row_buf[0] : row_buf[0] + tmp[0]);
             row_buf[1] = (((sub & 1) == 1) ? tmp[1] - row_buf[1] : row_buf[1] + tmp[1]);
             row_buf[2] = (((sub & 1) == 1) ? tmp[2] - row_buf[2] : row_buf[2] + tmp[2]);
@@ -628,22 +627,22 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             row_buf[5] = (((sub & 1) == 1) ? tmp[5] - row_buf[5] : row_buf[5] + tmp[5]);
             row_buf[6] = (((sub & 1) == 1) ? tmp[6] - row_buf[6] : row_buf[6] + tmp[6]);
             row_buf[7] = (((sub & 1) == 1) ? tmp[7] - row_buf[7] : row_buf[7] + tmp[7]);
-            float _shfl_xor_sync_66 = __shfl_xor_sync(0xFFFFFFFF, row_buf[0], 2);
-            tmp[0] = _shfl_xor_sync_66;
-            float _shfl_xor_sync_67 = __shfl_xor_sync(0xFFFFFFFF, row_buf[1], 2);
-            tmp[1] = _shfl_xor_sync_67;
-            float _shfl_xor_sync_68 = __shfl_xor_sync(0xFFFFFFFF, row_buf[2], 2);
-            tmp[2] = _shfl_xor_sync_68;
-            float _shfl_xor_sync_69 = __shfl_xor_sync(0xFFFFFFFF, row_buf[3], 2);
-            tmp[3] = _shfl_xor_sync_69;
-            float _shfl_xor_sync_70 = __shfl_xor_sync(0xFFFFFFFF, row_buf[4], 2);
-            tmp[4] = _shfl_xor_sync_70;
-            float _shfl_xor_sync_71 = __shfl_xor_sync(0xFFFFFFFF, row_buf[5], 2);
-            tmp[5] = _shfl_xor_sync_71;
-            float _shfl_xor_sync_72 = __shfl_xor_sync(0xFFFFFFFF, row_buf[6], 2);
-            tmp[6] = _shfl_xor_sync_72;
-            float _shfl_xor_sync_73 = __shfl_xor_sync(0xFFFFFFFF, row_buf[7], 2);
-            tmp[7] = _shfl_xor_sync_73;
+            float _shfl_xor_sync_64 = __shfl_xor_sync(0xFFFFFFFF, row_buf[0], 2);
+            tmp[0] = _shfl_xor_sync_64;
+            float _shfl_xor_sync_65 = __shfl_xor_sync(0xFFFFFFFF, row_buf[1], 2);
+            tmp[1] = _shfl_xor_sync_65;
+            float _shfl_xor_sync_66 = __shfl_xor_sync(0xFFFFFFFF, row_buf[2], 2);
+            tmp[2] = _shfl_xor_sync_66;
+            float _shfl_xor_sync_67 = __shfl_xor_sync(0xFFFFFFFF, row_buf[3], 2);
+            tmp[3] = _shfl_xor_sync_67;
+            float _shfl_xor_sync_68 = __shfl_xor_sync(0xFFFFFFFF, row_buf[4], 2);
+            tmp[4] = _shfl_xor_sync_68;
+            float _shfl_xor_sync_69 = __shfl_xor_sync(0xFFFFFFFF, row_buf[5], 2);
+            tmp[5] = _shfl_xor_sync_69;
+            float _shfl_xor_sync_70 = __shfl_xor_sync(0xFFFFFFFF, row_buf[6], 2);
+            tmp[6] = _shfl_xor_sync_70;
+            float _shfl_xor_sync_71 = __shfl_xor_sync(0xFFFFFFFF, row_buf[7], 2);
+            tmp[7] = _shfl_xor_sync_71;
             row_buf[0] = (((sub >> 1 & 1) == 1) ? tmp[0] - row_buf[0] : row_buf[0] + tmp[0]);
             row_buf[1] = (((sub >> 1 & 1) == 1) ? tmp[1] - row_buf[1] : row_buf[1] + tmp[1]);
             row_buf[2] = (((sub >> 1 & 1) == 1) ? tmp[2] - row_buf[2] : row_buf[2] + tmp[2]);
@@ -652,22 +651,22 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             row_buf[5] = (((sub >> 1 & 1) == 1) ? tmp[5] - row_buf[5] : row_buf[5] + tmp[5]);
             row_buf[6] = (((sub >> 1 & 1) == 1) ? tmp[6] - row_buf[6] : row_buf[6] + tmp[6]);
             row_buf[7] = (((sub >> 1 & 1) == 1) ? tmp[7] - row_buf[7] : row_buf[7] + tmp[7]);
-            float _shfl_xor_sync_74 = __shfl_xor_sync(0xFFFFFFFF, row_buf[0], 4);
-            tmp[0] = _shfl_xor_sync_74;
-            float _shfl_xor_sync_75 = __shfl_xor_sync(0xFFFFFFFF, row_buf[1], 4);
-            tmp[1] = _shfl_xor_sync_75;
-            float _shfl_xor_sync_76 = __shfl_xor_sync(0xFFFFFFFF, row_buf[2], 4);
-            tmp[2] = _shfl_xor_sync_76;
-            float _shfl_xor_sync_77 = __shfl_xor_sync(0xFFFFFFFF, row_buf[3], 4);
-            tmp[3] = _shfl_xor_sync_77;
-            float _shfl_xor_sync_78 = __shfl_xor_sync(0xFFFFFFFF, row_buf[4], 4);
-            tmp[4] = _shfl_xor_sync_78;
-            float _shfl_xor_sync_79 = __shfl_xor_sync(0xFFFFFFFF, row_buf[5], 4);
-            tmp[5] = _shfl_xor_sync_79;
-            float _shfl_xor_sync_80 = __shfl_xor_sync(0xFFFFFFFF, row_buf[6], 4);
-            tmp[6] = _shfl_xor_sync_80;
-            float _shfl_xor_sync_81 = __shfl_xor_sync(0xFFFFFFFF, row_buf[7], 4);
-            tmp[7] = _shfl_xor_sync_81;
+            float _shfl_xor_sync_72 = __shfl_xor_sync(0xFFFFFFFF, row_buf[0], 4);
+            tmp[0] = _shfl_xor_sync_72;
+            float _shfl_xor_sync_73 = __shfl_xor_sync(0xFFFFFFFF, row_buf[1], 4);
+            tmp[1] = _shfl_xor_sync_73;
+            float _shfl_xor_sync_74 = __shfl_xor_sync(0xFFFFFFFF, row_buf[2], 4);
+            tmp[2] = _shfl_xor_sync_74;
+            float _shfl_xor_sync_75 = __shfl_xor_sync(0xFFFFFFFF, row_buf[3], 4);
+            tmp[3] = _shfl_xor_sync_75;
+            float _shfl_xor_sync_76 = __shfl_xor_sync(0xFFFFFFFF, row_buf[4], 4);
+            tmp[4] = _shfl_xor_sync_76;
+            float _shfl_xor_sync_77 = __shfl_xor_sync(0xFFFFFFFF, row_buf[5], 4);
+            tmp[5] = _shfl_xor_sync_77;
+            float _shfl_xor_sync_78 = __shfl_xor_sync(0xFFFFFFFF, row_buf[6], 4);
+            tmp[6] = _shfl_xor_sync_78;
+            float _shfl_xor_sync_79 = __shfl_xor_sync(0xFFFFFFFF, row_buf[7], 4);
+            tmp[7] = _shfl_xor_sync_79;
             row_buf[0] = (((sub >> 2 & 1) == 1) ? tmp[0] - row_buf[0] : row_buf[0] + tmp[0]);
             row_buf[1] = (((sub >> 2 & 1) == 1) ? tmp[1] - row_buf[1] : row_buf[1] + tmp[1]);
             row_buf[2] = (((sub >> 2 & 1) == 1) ? tmp[2] - row_buf[2] : row_buf[2] + tmp[2]);
@@ -702,8 +701,8 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             qmax = fmaxf(qmax, fabsf(qv_7));
         }
         for (int stage_2 = 0; stage_2 < 5; stage_2++) {
-            float _shfl_xor_sync_82 = __shfl_xor_sync(0xFFFFFFFF, qmax, 16 >> stage_2);
-            qmax = fmaxf(qmax, _shfl_xor_sync_82);
+            float _shfl_xor_sync_80 = __shfl_xor_sync(0xFFFFFFFF, qmax, 16 >> stage_2);
+            qmax = fmaxf(qmax, _shfl_xor_sync_80);
         }
         if (lane == 0) {
             amax_part[8 + warp] = qmax;
@@ -711,8 +710,8 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
         __syncthreads();
         qmax = amax_part[8 + (lane & 7)];
         for (int stage_3 = 0; stage_3 < 3; stage_3++) {
-            float _shfl_xor_sync_83 = __shfl_xor_sync(0xFFFFFFFF, qmax, 4 >> stage_3);
-            qmax = fmaxf(qmax, _shfl_xor_sync_83);
+            float _shfl_xor_sync_81 = __shfl_xor_sync(0xFFFFFFFF, qmax, 4 >> stage_3);
+            qmax = fmaxf(qmax, _shfl_xor_sync_81);
         }
         qmax = fmaxf(qmax, 1e-12f);
         float qs = __fdiv_rn(qmax, 448.0f);
@@ -728,21 +727,20 @@ kernel_cake_deco_fp8_attention_80bcfd9e7791335428f7(__nv_bfloat16* __restrict__ 
             int valid2_1 = ((tok2_1 < s_q) ? 1 : 0);
             alignas(8) unsigned int qw[2];
             alignas(8) float qhat[8];
-            alignas(8) unsigned int h16_1[4];
             uint16_t p_lo_2;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_lo_2) : "f"(qvals[ps_3 * 8 + 1] * qinv), "f"(qvals[ps_3 * 8] * qinv));
             uint16_t p_hi_2;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_hi_2) : "f"(qvals[ps_3 * 8 + 3] * qinv), "f"(qvals[ps_3 * 8 + 2] * qinv));
-            uint32_t _mov_b32_pack_u16x2_84;
-            asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_84) : "h"(p_lo_2), "h"(p_hi_2));
-            qw[0] = _mov_b32_pack_u16x2_84;
+            uint32_t word_2;
+            asm("mov.b32 %0, {%1, %2};" : "=r"(word_2) : "h"(p_lo_2), "h"(p_hi_2));
+            qw[0] = word_2;
             uint16_t p_lo_3;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_lo_3) : "f"(qvals[ps_3 * 8 + 4 + 1] * qinv), "f"(qvals[ps_3 * 8 + 4] * qinv));
             uint16_t p_hi_3;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_hi_3) : "f"(qvals[ps_3 * 8 + 4 + 3] * qinv), "f"(qvals[ps_3 * 8 + 4 + 2] * qinv));
-            uint32_t _mov_b32_pack_u16x2_85;
-            asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_85) : "h"(p_lo_3), "h"(p_hi_3));
-            qw[1] = _mov_b32_pack_u16x2_85;
+            uint32_t word_3;
+            asm("mov.b32 %0, {%1, %2};" : "=r"(word_3) : "h"(p_lo_3), "h"(p_hi_3));
+            qw[1] = word_3;
             int q64_half = ps_3 >> 1;
             int q64_row = (ps_3 & 1) * 32 + trow;
             int q8_word = (bh_q * (s_q_pad >> 1) + blk * 64 + q64_row) * 32 + q64_half * 16 + (col_e >> 2);
