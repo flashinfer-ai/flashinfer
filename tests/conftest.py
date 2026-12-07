@@ -256,8 +256,25 @@ def pytest_report_header(config):
     return _GUARDWORD_LINES or None
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Skip moe_ep tests on hosts that lack the requisite env / GPUs / arch."""
+    """Deselect incompatible EP runtimes and skip unavailable GPU configurations."""
+    # Deselect before the sharding plugin exports collected nodes.
+    cuda_version = torch.version.cuda
+    try:
+        cuda_major = int(cuda_version.split(".")[0]) if cuda_version else None
+    except ValueError:
+        cuda_major = None
+    if cuda_major is not None and cuda_major < 13:
+        deselected = [
+            item for item in items if "require_ep_cuda13" in item.fixturenames
+        ]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = [
+                item for item in items if "require_ep_cuda13" not in item.fixturenames
+            ]
+
     nvep_built = False
     try:
         from importlib import import_module

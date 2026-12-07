@@ -29,6 +29,7 @@ import cutlass.utils.hopper_helpers as sm90_utils
 
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.kernel_mxfp4_fp8_glu_fc12_swapab import (
     FC2_ROW_K256_TILE,
+    FC2_ROW_N32_K256_TILE,
     Sm90SwapABSwigluMxfp4Fp8Fc12Kernel,
 )
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.fc1_fc2_fuse_sched import (
@@ -345,15 +346,16 @@ class Sm90SwapABSwigluNvfp4Fp8Fc12Kernel(Sm90SwapABSwigluMxfp4Fp8Fc12Kernel):
     # FC2 row store (the MXFP4 kernel's epilogue and FC1 store stage)
 
     def fc2_row_store_blocker(self):
-        """The MXFP4 allow-list; the K256 tile only with the default FC1
+        """The MXFP4 allow-list; the K256 tiles only with the default FC1
         schedule (no conversion overlap, lockstep scale slots)."""
         why = super().fc2_row_store_blocker()
         if (
             why is None
-            and tuple(int(v) for v in self.mma_tiler_mnk) == FC2_ROW_K256_TILE
+            and tuple(int(v) for v in self.mma_tiler_mnk)
+            in (FC2_ROW_K256_TILE, FC2_ROW_N32_K256_TILE)
             and (self.nvfp4_fc1_k256_overlap or self._weight_sf_decoupled())
         ):
-            return "unsupported NVFP4 FC1 K256 schedule on the K256 tile"
+            return "unsupported NVFP4 FC1 K256 schedule on a K256 tile"
         return why
 
     # ------------------------------------------------------------------

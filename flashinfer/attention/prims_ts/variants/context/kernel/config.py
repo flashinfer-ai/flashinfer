@@ -19,6 +19,7 @@ import cutlass
 import math
 from cutlass import Int32
 from dataclasses import dataclass
+from ....device.quant_output import QuantOutputFormat, quant_output_format
 from .device.sage_scales import (
     SAGE_SCORE_BLOCK_COLS,
     sage_k_tile_bytes,
@@ -80,6 +81,8 @@ class FmhaConfig:
     # K=64 per fp8 PV UMMA instruction through bit 29 of the instruction
     # descriptor, halving the PV issue count.
     umma_fp8_k64: bool = False
+    # The same K=64 form for the dense E4M3 QK UMMA instructions.
+    umma_fp8_k64_qk: bool = False
     # One TMA pipeline has one expected-transaction byte count per stage, so K
     # and V share a ring of kv_stage stages only while their dtype widths
     # match. Mixed widths set split_kv_pipelines and size one ring per side.
@@ -89,6 +92,14 @@ class FmhaConfig:
     mma_softmax_stage: int = 1
     # Stage fp8 P in SMEM so softmax releases the S stage right after loading it.
     p_in_smem: bool = False
+    # Admit the paired 192/128 MLA context to the SMEM P schedule. It keeps
+    # 128-wide K/V and O staging, which fits only the larger SM107 SMEM.
+    d192_p_in_smem: bool = False
+    # Keep LDTM.STAT scores as scalars until their packed FMA instead of
+    # packing each loaded chunk into register pairs at the load.
+    ldtm_stat_scalar_chunks: bool = False
+    # Retire SMEM-P fp8 softmax through the interleaved D256 cadence.
+    p_smem_fp8_cadence: bool = False
     # Use the two-stage loop-carried S/P schedule and an independent P-ready
     # handoff, allowing QK(i+1) and PV(i) to operate on opposite S/P stages.
     has_tmem_p_pipeline: bool = False
@@ -201,6 +212,16 @@ class FmhaConfig:
     # operands. The scale atoms ride the Q and K loads and the MMA warp copies
     # them into tensor memory before each QK step.
     use_mxfp8_qk: bool = False
+    # Quantized (block-scaled) output: the dtype of O's block scales, or None.
+    # With ``o_dtype`` it selects the format (``device/quant_output.py``);
+    # the correction warps then write one scale per ``sf_vec_size`` output
+    # channels next to the staged O tile.
+    out_sf_dtype: type | None = None
+
+    @property
+    def quant_output(self) -> QuantOutputFormat | None:
+        """The quantized output format, or None for a plain output."""
+        return quant_output_format(self.o_dtype, self.out_sf_dtype)
 
     # Variable sequence length mode stores Q/K/V/O as flattened
     # [sum_seqlen, head, dim] tensors and uses cum_seqlen_* for per-batch
@@ -618,6 +639,21 @@ class FmhaConfig:
             and self.q_dtype == cutlass.Float8E4M3FN
             and self.k_dtype == cutlass.Float8E4M3FN
             and self.v_dtype == cutlass.Float8E4M3FN
+        )
+
+    @property
+    def uses_p_smem_fp8_cadence(self) -> bool:
+        """Paired E4M3 with P in SMEM retires softmax through the interleaved D256
+        cadence, which returns the early tile sum."""
+        return (
+            self.p_smem_fp8_cadence
+            and self.p_in_smem
+            and self.enable_early_tile_sum
+            and self.v_dtype == cutlass.Float8E4M3FN
+            and not self.vc_attention
+            and not self.use_sage_attention
+            and self.exp2_fma_pairs == 0
+            and not self.exp2_packed_f16x2
         )
 
     @property

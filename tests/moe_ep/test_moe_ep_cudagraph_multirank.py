@@ -28,6 +28,8 @@ from datetime import timedelta
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
+
 _PG_TIMEOUT = timedelta(minutes=60)
 
 

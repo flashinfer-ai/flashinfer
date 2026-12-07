@@ -62,7 +62,7 @@ graph.replay()
 | Head dim | 64, 128, 192, 256; 512 only for dense paged FP8-E4M3 Q with NVFP4 K/V |
 | Q layout | SQ=1 `[B, Hq, D]`; fixed `[B, SQ, Hq, D]`; packed `[total_q, Hq, D]` with Int32 `qo_indptr[B + 1]` |
 | Heads | MHA/GQA, `Hq % Hkv == 0`, `1 <= Hq/Hkv <= 128` |
-| Q, K/V -> O dtypes | FP16 -> FP16; BF16 -> BF16 with BF16, FP8-E4M3 or NVFP4 (`torch.uint8`) K/V, or BF16 K with FP8 V; FP8-E4M3 with FP8 or NVFP4 K/V -> FP16, BF16 or FP8 |
+| Q, K/V -> O dtypes | FP16 -> FP16; BF16 -> BF16 with BF16, FP8-E4M3 or NVFP4 (`torch.uint8`) K/V, or BF16 K with FP8 V; FP8-E4M3 with FP8 or NVFP4 K/V -> FP16, BF16 or FP8. With `out_scale_dtype`, MXFP8 output (E4M3 O with swizzled UE8M0 scales, see [quantized output](../../docs/runtime_contract.md#quantized-output)) for every combination with a 16-bit output, through the wrapper and one-shot APIs |
 | K/V cache | HND or NHD; combined `[P, 2, Hkv, page, D]` (NHD `[P, 2, page, Hkv, D]`) or separate `(K, V)`; mixed K/V dtypes need separate tensors |
 | Page table | Dense Int32 `block_tables[B, C]`, rows contiguous, padded row stride allowed |
 | Page size | 4, 8, 16, 32, 64, 128 |
@@ -172,6 +172,7 @@ flowchart TD
   TASKS --> DEV["kernel/device/"]
   RES --> DEV
   LAUNCH --> RED["kernel/reduction.py"]
+  LAUNCH --> QPRIMS["../q_token_kv_block_sparse_metadata/prims/"]
   BS["../block_sparse/compile.py"] --> KER
   QT["../q_token_kv_block_sparse_metadata/"] --> PLAN
 ```
@@ -181,7 +182,7 @@ flowchart TD
 | [`__init__.py`](__init__.py) | Public wrapper, one-shot, workspace-size and prepared-plan APIs; QToken group helpers |
 | [`validation.py`](validation.py) | Argument checks: head dims, dtypes, Q modes, bounds |
 | [`plan.py`](plan.py) | `PrimsTSBatchDecodePlan` and wrapper plan state |
-| [`launch.py`](launch.py) | Launch specs, compilation, workspace layout, runtime launch |
+| [`launch.py`](launch.py) | Launch specs, compilation, workspace layout, runtime launch (dispatches eligible QToken BF16-Q NVFP4 routes to [`../q_token_kv_block_sparse_metadata/prims/`](../q_token_kv_block_sparse_metadata/prims/README.md)) |
 | [`kernel/selection.py`](kernel/selection.py) | Automatic tile, split-KV and launch-mode selection |
 | [`kernel/config.py`](kernel/config.py) | `FmhaDecodeConfig` and profile validation |
 | [`kernel/warp_roles.py`](kernel/warp_roles.py) | Warp placement and padding per task |

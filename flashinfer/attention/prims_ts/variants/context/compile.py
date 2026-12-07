@@ -35,6 +35,7 @@ from .geometry import (
     default_kv_ring_stages,
     default_umma_fp8_k64,
     default_uses_ldtm_stat,
+    is_sm107_fp8_mla_context,
     make_context_kernel,
     make_context_value_fake,
     resolve_context_scheduler,
@@ -46,6 +47,7 @@ from .validation import (
     CONTEXT_TILE_SIZE_Q,
     context_dtype_key,
     fixed_kv_rows,
+    kernel_out_scale_dtype,
     validate_query_work_tile_span,
     variable_window_q_tile_size,
 )
@@ -96,6 +98,7 @@ class ContextCompileSpec:
     scale_types: tuple[bool, bool] = (False, False)
     # A Sage plan's prepared scale layout; the kernel reads the scales.
     sage_scale_layout: SageScaleLayout | None = None
+    out_scale_dtype_key: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,7 @@ class PagedContextCompileSpec:
     runtime_lengths: bool = False
     shape_signature: tuple[int, ...] = ()
     scale_types: tuple[bool, bool] = (False, False)
+    out_scale_dtype_key: Optional[str] = None
 
 
 def build_context_sage_state(geometry: ContextPlanGeometry) -> SagePreparedScales:
@@ -169,6 +173,7 @@ def context_compile_spec(
         qk_dtype_key=context_dtype_key(geometry.qk_dtype),
         pv_dtype_key=context_dtype_key(geometry.pv_dtype),
         out_dtype_key=context_dtype_key(geometry.out_dtype),
+        out_scale_dtype_key=context_dtype_key(kernel_out_scale_dtype(geometry)),
         mask_type=geometry.mask_type,
         window_left=geometry.window_left,
         packed_query=geometry.packed_query,
@@ -257,12 +262,15 @@ def get_compiled_context(
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda_drv
 
+    from ...device.quant_output import quant_output_format
+
     dtype_map = {
         "float16": cutlass.Float16,
         "bfloat16": cutlass.BFloat16,
         "float8_e4m3fn": cutlass.Float8E4M3FN,
         "int8": cutlass.Int8,
         "float8_e8m0fnu": cutlass.Float8E8M0FNU,
+        None: None,
     }
     input_qk_dtype = dtype_map[qk_dtype_key]
     # MXFP8 Q/K names the E8M0 scale dtype; the Q and K tensors hold E4M3.
@@ -271,7 +279,18 @@ def get_compiled_context(
     )
     input_pv_dtype = dtype_map[pv_dtype_key]
     out_dtype = dtype_map[out_dtype_key]
+    out_sf_dtype = dtype_map[compile_spec.out_scale_dtype_key]
     has_variable_window = mask_type == "variable_window"
+    fp8_mla = is_sm107_fp8_mla_context(
+        device_index,
+        qk_e4m3=qk_dtype_key == "float8_e4m3fn",
+        v_e4m3=pv_dtype_key == "float8_e4m3fn",
+        out_bits=out_dtype.width,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        mask_type=mask_type,
+        causal_single_kv_tile=causal_single_kv_tile,
+    )
     with torch.cuda.device(device_index):
         max_active_clusters = get_max_active_clusters(1)
     fmha = make_context_kernel(
@@ -293,15 +312,30 @@ def get_compiled_context(
         uses_ldtm_stat=default_uses_ldtm_stat(
             device_index, input_qk_dtype.width, input_pv_dtype.width
         ),
-        fp8_psmem_early_token=default_fp8_psmem_early_token(device_index),
-        kv_ring_stages=default_kv_ring_stages(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+        fp8_psmem_early_token=default_fp8_psmem_early_token(
+            device_index, fp8_mla=fp8_mla
         ),
-        umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
+        kv_ring_stages=default_kv_ring_stages(
+            device_index,
+            input_qk_dtype.width,
+            input_pv_dtype.width,
+            fp8_mla=fp8_mla,
+            causal=mask_type == "causal",
+        ),
+        umma_fp8_k64=default_umma_fp8_k64(
+            device_index, input_qk_dtype.width, fp8_mla=fp8_mla
+        ),
+        # The SM107 E4M3 192/128 route: P in SMEM, K=64 QK UMMA, LDTM.STAT
+        # scores kept scalar and softmax retired through the interleaved cadence.
+        d192_p_in_smem=fp8_mla,
+        umma_fp8_k64_qk=fp8_mla,
+        ldtm_stat_scalar_chunks=fp8_mla,
+        p_smem_fp8_cadence=fp8_mla,
         vc_attention=("means" if compile_spec.vc.demean else "outliers")
         if vc_attention
         else None,
         sage_scale_layout=sage_scale_layout,
+        out_sf_dtype=out_sf_dtype,
         # The QK8 K-scale table is sized from the K/V rows of the fixed plan.
         max_kv_len=fixed_kv_rows(max_seq_len_k, compile_spec.vc) if vc_qk8 else None,
     )
@@ -348,6 +382,7 @@ def get_compiled_context(
         k: cute.Tensor,
         v: cute.Tensor,
         out: cute.Tensor,
+        out_scale: cute.Tensor | None,
         lse: cute.Tensor | None,
         attention_sinks: cute.Tensor | None,
         softmax_scale: cutlass.Float32 | cute.Tensor,
@@ -395,6 +430,7 @@ def get_compiled_context(
                 vc_repair_tiles=static_vc_repair_tiles,
                 lse_output=lse,
                 attention_sinks=attention_sinks,
+                o_sf=out_scale,
             )
         else:
             fmha(
@@ -418,6 +454,7 @@ def get_compiled_context(
                 lse_output=lse,
                 attention_sinks=attention_sinks,
                 sage_scales=sage_scales,
+                o_sf=out_scale,
             )
 
     # Describe row-major symbolic extents; assumed_align is in bytes.
@@ -458,7 +495,15 @@ def get_compiled_context(
     q_fake = fake_compact(qk_data_dtype, q_shape, 16)
     k_fake = fake_compact(qk_data_dtype, kv_shape, 16)
     v_fake = make_context_value_fake(input_pv_dtype, (*kv_shape[:-1], head_dim_vo))
+    # A quantized output adds one flat swizzled scale buffer whose size
+    # follows the token count.
+    quant_output = quant_output_format(out_dtype, out_sf_dtype)
     out_fake = fake_compact(out_dtype, out_shape, 16)
+    out_scale_fake = (
+        None
+        if quant_output is None
+        else fake_compact(cutlass.Uint8, (cute.sym_int(),), 16)
+    )
     lse_fake = (
         fake_compact(cutlass.Float32, out_fake.shape[:-1], 4)
         if compile_spec.lse_mode != "none"
@@ -579,6 +624,7 @@ def get_compiled_context(
                 k_fake,
                 v_fake,
                 out_fake,
+                out_scale_fake,
                 lse_fake,
                 sinks_fake,
                 scale_fake,
@@ -644,14 +690,24 @@ def get_compiled_paged_context(
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda_drv
 
+    from ...device.quant_output import quant_output_format
+
     dtype_map = {
         "float16": cutlass.Float16,
         "bfloat16": cutlass.BFloat16,
         "float8_e4m3fn": cutlass.Float8E4M3FN,
+        # Block-scale dtype of a quantized output (device/quant_output.py).
+        "float8_e8m0fnu": cutlass.Float8E8M0FNU,
     }
     input_qk_dtype = dtype_map[qk_dtype_key]
     input_pv_dtype = dtype_map[pv_dtype_key]
     out_dtype = dtype_map[out_dtype_key]
+    out_sf_dtype = (
+        None
+        if compile_spec.out_scale_dtype_key is None
+        else dtype_map[compile_spec.out_scale_dtype_key]
+    )
+    quant_output = quant_output_format(out_dtype, out_sf_dtype)
     with torch.cuda.device(device_index):
         max_active_clusters = get_max_active_clusters(1)
     fmha = make_context_kernel(
@@ -678,6 +734,7 @@ def get_compiled_paged_context(
         umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
         page_size=page_size,
         max_kv_len=compile_spec.max_kv_len,
+        out_sf_dtype=out_sf_dtype,
     )
     fmha.cfg.lse_mode = compile_spec.lse_mode
     fmha.cfg.use_attention_sinks = compile_spec.use_attention_sinks
@@ -705,6 +762,7 @@ def get_compiled_paged_context(
         k_cache: cute.Tensor,
         v_cache: cute.Tensor,
         out: cute.Tensor,
+        out_scale: cute.Tensor | None,
         lse: cute.Tensor | None,
         attention_sinks: cute.Tensor | None,
         softmax_scale: cutlass.Float32 | cute.Tensor,
@@ -733,6 +791,7 @@ def get_compiled_paged_context(
             seq_lens_kv=seq_lens_kv,
             lse_output=lse,
             attention_sinks=attention_sinks,
+            o_sf=out_scale,
         )
 
     # Describe compact metadata or Q/O storage with byte-aligned pointers.
@@ -768,6 +827,11 @@ def get_compiled_paged_context(
     k_fake = fake_paged_cache(input_qk_dtype)
     v_fake = fake_paged_cache(input_pv_dtype)
     out_fake = fake_compact(out_dtype, (runtime_total_q, num_qo_heads, head_dim), 16)
+    out_scale_fake = (
+        None
+        if quant_output is None
+        else fake_compact(cutlass.Uint8, (cute.sym_int(),), 16)
+    )
     lse_fake = (
         fake_compact(cutlass.Float32, out_fake.shape[:-1], 4)
         if compile_spec.lse_mode != "none"
@@ -804,6 +868,7 @@ def get_compiled_paged_context(
                 k_fake,
                 v_fake,
                 out_fake,
+                out_scale_fake,
                 lse_fake,
                 sinks_fake,
                 scale_fake,
@@ -853,6 +918,7 @@ def paged_context_compile_spec(
         qk_dtype_key=context_dtype_key(geometry.qk_dtype),
         pv_dtype_key=context_dtype_key(geometry.pv_dtype),
         out_dtype_key=context_dtype_key(geometry.out_dtype),
+        out_scale_dtype_key=context_dtype_key(kernel_out_scale_dtype(geometry)),
         mask_type=geometry.mask_type,
         window_left=geometry.window_left,
         head_paired=geometry.head_paired,

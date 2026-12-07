@@ -127,6 +127,9 @@ V6_SPLIT_FLAGS = V6_FLAGS
 # state or ``output_state_indices`` runs them (``tests/gdp/test_cake_gdp_prefill_state_sm90.py``).
 V6_POOL_FLAGS = (True, True, True, False, False)
 V6_POOL_DTYPES = ("f32", "bf16", "f16")
+# ... and the ``long_seq`` twin of every V6 program, in their order after them: a batch with a sequence longer than
+# ``SM90_V6_MAX_SEQ_LEN`` tokens runs them (``tests/gdp/test_cake_gdp_prefill_long.py``).
+V6_PROGRAMS = len(V6_FLAGS) + len(V6_SPLIT_FLAGS) + 2 * len(V6_POOL_DTYPES)
 # The exact programs of the route: every routed program but the split ones.
 ROUTED_FLAGS = V6_FLAGS | UNIT_FLAGS
 # A batch of two 384-chunk sequences at n = 3, merged-class at the head counts the tests pass it (3 and 10; every
@@ -167,10 +170,13 @@ def _arch() -> str:
 
 
 def _prefill_libraries(arch: str) -> set[str]:
+    """The prefill libraries of ``arch`` but the ``long_seq`` twins (``test_cake_gdp_prefill_long.py`` runs them)."""
     return {
         loader.library_name(name, arch)
         for name, record in loader.MODULES.items()
-        if record["role"] == "prefill" and arch in record["arches"]
+        if record["role"] == "prefill"
+        and arch in record["arches"]
+        and not record["select_rule"].get(loader.PREFILL_LONG_FLAG)
     }
 
 
@@ -1348,6 +1354,7 @@ def test_every_prefill_program_is_launched(monkeypatch) -> None:
         if record["role"] == "prefill"
         and arch in record["arches"]
         and not record["select_rule"].get("use_output_state_indices")
+        and not record["select_rule"].get(loader.PREFILL_LONG_FLAG)
     }
     assert set(launched) == prefill, (sorted(set(launched)), sorted(prefill))
     assert len(prefill) == len(V6_FLAGS) + len(UNIT_FLAGS) + len(SPLIT_FLAGS) + len(
@@ -1585,7 +1592,8 @@ def test_route_tables_are_consistent() -> None:
     """The ``prefill`` route of the device: the three V6 records (every one storing a final state, no unit
     program, no segment pass), the two unit records and the three split records of the merged body, the three V6
     split records, then the V6 pool records with the write slot table (an FP32, a BF16 and an FP16 pool) and their
-    three split twins, in that order; ``selected_prefill_module`` resolves every flag set of each body and
+    three split twins, then the ``long_seq`` twins of those twelve V6 records, in that order;
+    ``selected_prefill_module`` resolves every flag set of each body and
     refuses the removed merged exact programs, a V6 unit program, a V6 program without a final state, an unknown
     further flag and both unit flags; the grid rule, the route predicate and the logical names."""
     arch = _arch()
@@ -1604,13 +1612,50 @@ def test_route_tables_are_consistent() -> None:
         + len(SPLIT_FLAGS)
         + len(V6_SPLIT_FLAGS)
         + 2 * pools
+        + V6_PROGRAMS
     )
+    # the long_seq twins: each V6 record's build and select rule with the flag on, in the V6 records' order
+    v6 = [name for name in single if loader.MODULES[name]["body"] == V6]
+    shipped, twins = v6[:V6_PROGRAMS], v6[V6_PROGRAMS:]
+    assert single[-V6_PROGRAMS:] == twins and len(twins) == V6_PROGRAMS
+    long_flag = {loader.PREFILL_LONG_FLAG: True}
+    for name, twin in zip(shipped, twins, strict=True):
+        record, other = loader.MODULES[name], loader.MODULES[twin]
+        assert loader.PREFILL_LONG_FLAG not in record["build"]
+        assert other["build"] == {**record["build"], **long_flag}, twin
+        assert other["select_rule"] == {**record["select_rule"], **long_flag}, twin
+        for key in (
+            "arches",
+            "arg_plan",
+            "body",
+            "grid_rule",
+            "launch",
+            "logical",
+            "role",
+        ):
+            assert other[key] == record[key], (twin, key)
+        further = {
+            flag: value
+            for flag, value in record["select_rule"].items()
+            if flag not in (*loader.PREFILL_FLAGS, "kind")
+        }
+        flags = {flag: record["select_rule"][flag] for flag in loader.PREFILL_FLAGS}
+        del flags["segment_pass"]
+        dtype = record["build"].get("state_dtype", "f32")
+        for wanted, extra in ((name, {}), (twin, long_flag)):
+            assert (
+                loader.selected_prefill_module(
+                    arch, body=V6, state_dtype=dtype, **flags, **further, **extra
+                )
+                == wanted
+            )
+    assert loader.SM90_V6_MAX_SEQ_LEN == 4096 * 64
     v6_flags = set()
     unit_flags = set()
     split_flags = set()
     v6_split_flags = set()
     pool_forms = []
-    for name in single:
+    for name in single[:-V6_PROGRAMS]:
         record = loader.MODULES[name]
         if record["select_rule"].get("use_output_state_indices"):
             # a pool program with the write slot table: the V6 pool-indexed flags, its dtype in its build alone
@@ -1699,7 +1744,7 @@ def test_route_tables_are_consistent() -> None:
             loader.MODULES[name]["body"],
             loader.MODULES[name]["build"].get(loader.PREFILL_SPLIT_FLAG, False),
         )
-        for name in single
+        for name in single[:-V6_PROGRAMS]
     ] == [(V6, False)] * len(V6_FLAGS) + [(P3, False)] * len(UNIT_FLAGS) + [
         (P3, True)
     ] * len(SPLIT_FLAGS) + [(V6, True)] * len(V6_SPLIT_FLAGS) + [
@@ -1989,7 +2034,7 @@ def test_prefill_records_reference_the_build_manifest() -> None:
         seen += 1
         assert record["library"] == record["kernel"] == name
         # two prefill bodies: the merged body and the V6 fork-order body (three flag sets, the pool programs with
-        # the write slot table and their split twins)
+        # the write slot table, the split twins of both and the long_seq twins of all)
         assert record["body"] in (loader.ROUTE_BODY_P3, loader.ROUTE_BODY_V6), (
             name,
             record["body"],
@@ -2007,8 +2052,15 @@ def test_prefill_records_reference_the_build_manifest() -> None:
             assert re.fullmatch(r"[0-9a-f]{64}", entry["closure_sha256"])
             assert "--use_fast_math" in entry["nvcc_flags"], (name, entry["nvcc_flags"])
     pools = 2 * len(V6_POOL_DTYPES)
-    assert seen == len(ROUTED_FLAGS) + len(SPLIT_FLAGS) + len(V6_SPLIT_FLAGS) + pools
-    assert v6_seen == len(V6_FLAGS) + len(V6_SPLIT_FLAGS) + pools, v6_seen
+    assert (
+        seen
+        == len(ROUTED_FLAGS)
+        + len(SPLIT_FLAGS)
+        + len(V6_SPLIT_FLAGS)
+        + pools
+        + V6_PROGRAMS
+    )
+    assert v6_seen == 2 * V6_PROGRAMS, v6_seen
 
 
 def test_is_supported_reports_the_routes() -> None:
