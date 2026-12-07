@@ -185,14 +185,23 @@ def preprocess_mega_weights(
     dequantization of the two GEMMs together with ``input_scale`` / ``inter_scale``, the
     quantization multipliers of the layer's input and of the SwiGLU output."""
     w13, w2, s13, s2 = _checked(weights, hidden_size, intermediate_size, activation)
-    rows = gate_up_interleave_index(intermediate_size).to(w13.device)
-    if fp4 is None:
-        fp4 = (w13[:, rows].contiguous(), w2.contiguous())
     alpha13 = alpha2 = None
     if activation == "nvfp4":
         assert isinstance(weights, Nvfp4MoEWeights)  # _checked
+        for name, scale in (
+            ("w13_global_scale", weights.w13_global_scale),
+            ("w2_global_scale", weights.w2_global_scale),
+        ):
+            if scale.device != w13.device or scale.shape != (w13.shape[0],):
+                raise ValueError(
+                    f"{name} must have shape ({w13.shape[0]},) on {w13.device}, "
+                    f"got {tuple(scale.shape)} on {scale.device}"
+                )
         alpha13 = (weights.w13_global_scale.float() / input_scale).contiguous()
         alpha2 = (weights.w2_global_scale.float() / inter_scale).contiguous()
+    rows = gate_up_interleave_index(intermediate_size).to(w13.device)
+    if fp4 is None:
+        fp4 = (w13[:, rows].contiguous(), w2.contiguous())
     return NosyncMegaWeights(
         w13=fp4[0],
         w2=fp4[1],
@@ -235,11 +244,13 @@ def validate_transformed_mega_weights(
             tuple(tensor.shape) != shape
             or tensor.dtype != dtype
             or not tensor.is_cuda
+            or tensor.device != transformed.w13.device
             or not tensor.is_contiguous()
         ):
             raise ValueError(
-                f"{name} must be a contiguous CUDA {dtype} tensor of shape {shape}, "
-                f"got {tensor.dtype} {tuple(tensor.shape)}"
+                f"{name} must be a contiguous CUDA {dtype} tensor of shape {shape} "
+                f"on {transformed.w13.device}, got {tensor.dtype} {tuple(tensor.shape)} "
+                f"on {tensor.device}"
             )
 
 

@@ -850,6 +850,34 @@ def test_sm120_nosync_epoch_wrap(epoch_start):
     _run(_args(tokens=[1, 20, 128], repeats=3, epoch_start=epoch_start))
 
 
+@pytest.mark.parametrize("field", ["w13_global_scale", "w2_global_scale"])
+def test_nvfp4_scale_must_be_local(field):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from flashinfer.moe_ep import (
+        Nvfp4MoEWeights,
+        preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights,
+    )
+
+    with FakeTensorMode():
+        device = "cuda:0"
+        multipliers = {
+            name: torch.ones(1, device="cpu" if name == field else device)
+            for name in ("w13_global_scale", "w2_global_scale")
+        }
+        weights = Nvfp4MoEWeights(
+            w13=torch.empty((1, 512, 128), dtype=torch.uint8, device=device),
+            w2=torch.empty((1, 256, 128), dtype=torch.uint8, device=device),
+            w13_scale=torch.empty((1, 512, 16), dtype=torch.uint8, device=device),
+            w2_scale=torch.empty((1, 256, 16), dtype=torch.uint8, device=device),
+            **multipliers,
+        )
+        with pytest.raises(ValueError, match=field):
+            preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights(
+                weights, hidden_size=256, intermediate_size=256, activation="nvfp4"
+            )
+
+
 def _nvfp4_weights(e, n, k, generator):
     """Random NVFP4 experts (E2M1 packed low nibble first, UE4M3 per 16, a float32 multiplier per
     expert) and their dense dequantized values."""
