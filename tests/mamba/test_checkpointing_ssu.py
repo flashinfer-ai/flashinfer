@@ -6197,10 +6197,11 @@ _PADDING_HISTORY_CASES = [
 @pytest.mark.parametrize("state_dtype,rounds,algorithm", _PADDING_HISTORY_CASES)
 @pytest.mark.parametrize("enable_pdl", [False, True])
 @pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("histories", [(9, 12), (0, 2)], ids=["flush", "no_flush"])
 def test_checkpointing_ssu_ignores_inactive_ring_rows(
-    state_dtype, rounds, algorithm, enable_pdl, varlen
+    state_dtype, rounds, algorithm, enable_pdl, varlen, histories
 ):
-    """Future append rows must not enter replay as NaN * zero.
+    """Rows past the accepted history must not reach replay or output as NaN * zero.
 
     Compare clean and NaN-poisoned padding with the same kernel, including
     software SR, without a model checkpoint or hardware-only reference.
@@ -6213,8 +6214,7 @@ def test_checkpointing_ssu_ignores_inactive_ring_rows(
         pytest.skip("FP8 state requires SM89+")
     device, dtype = "cuda", torch.bfloat16
     nheads, ngroups, dim, dstate, T, window = 16, 1, 64, 128, 8, 16
-    lengths = [T, 5] if varlen else [T]
-    histories = [9, 12] if varlen else [9]
+    lengths = [T, 5] if varlen else [T, T]
     batch, slots = len(lengths), len(lengths) + 2
     input_batch, input_tokens = (1, sum(lengths)) if varlen else (batch, T)
     cu_seqlens = (
@@ -6266,18 +6266,16 @@ def test_checkpointing_ssu_ignores_inactive_ring_rows(
         readonly.append(seed)
     unchanged = [value.clone() for value in readonly]
 
+    def window_rows(first):
+        # Ring rows of logical window rows [first, window); every slot starts at 23.
+        return (23 + torch.arange(first, window, device=device)) % (window + T)
+
     def run(poison):
         state, xc, Bc, dtc = (value.clone() for value in (state0, x0, B0, dt0))
         scales = scales0.clone() if scales0 is not None else None
         if poison:
-            # Each append overwrites the poisoned future rows, including the short sequence.
-            for slot, (history, length) in enumerate(
-                zip(histories, lengths, strict=True), 1
-            ):
-                assert history + length > window
-                rows = (23 + torch.arange(history, window, device=device)) % (
-                    window + T
-                )
+            for slot, history in enumerate(histories, 1):
+                rows = window_rows(history)
                 xc[slot, :, rows, :] = float("nan")
                 Bc[slot, :, rows, :] = float("nan")
                 dtc[slot, :, rows] = float("nan")
@@ -6321,6 +6319,12 @@ def test_checkpointing_ssu_ignores_inactive_ring_rows(
         return [out, state, xc, Bc, dtc] + ([scales] if quantized else [])
 
     clean, poisoned = run(False), run(True)
+    # Appends overwrite rows [history, history + length).  Without a flush they
+    # stop short of the window, and the poison past them must stay untouched.
+    for slot, (history, length) in enumerate(zip(histories, lengths, strict=True), 1):
+        rows = window_rows(min(history + length, window))
+        for cache in clean[2:5]:  # x, B and dt caches
+            cache[slot, :, rows] = float("nan")
     for expected, actual in zip(clean, poisoned, strict=True):
         assert torch.equal(
             expected.contiguous().view(torch.uint8),
