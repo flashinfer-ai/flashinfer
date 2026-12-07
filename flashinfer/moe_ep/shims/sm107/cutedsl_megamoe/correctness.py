@@ -33,7 +33,9 @@ def sampled_reference(
     """
     cfg = symm_buffer.config
     count = min(sample_size, num_tokens)
-    indices = torch.linspace(0, max(num_tokens - 1, 0), count, device="cuda").long()
+    indices = torch.linspace(
+        0, max(num_tokens - 1, 0), count, device="cuda", dtype=torch.float32
+    ).long()
     local = [
         torch.zeros(
             (sample_size, *t.shape[1:]), dtype=torch.uint8, device=t.device

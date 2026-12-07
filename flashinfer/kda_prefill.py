@@ -96,6 +96,12 @@ _FLASH_KDA_H12_DIRECT_N32_EARLY_STATE_PACK_MAX_SEQUENCE_LENGTH = 128
 _FLASH_KDA_N32_REGISTER_INVERSE_MIN_SEQUENCE_LENGTH = 256
 _FLASH_KDA_N32_PREDICTION_FIRST_MIN_HEADS = 24
 _FLASH_KDA_N32_PREDICTION_FIRST_MIXED_MIN_SEQUENCE_LENGTH = 512
+# The SM103 tensor-core state-decay schedule (the m128_tensor_state_decay
+# variant and the generated tensor_state_decay specialization) returns wrong
+# outputs from the second 32-token chunk on whenever the recurrent state
+# outlives a chunk. It passes only when the gates decay the state to nearly
+# zero within each chunk. Keep it off; the plain N32 schedule runs instead.
+_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED = False
 _FLASH_KDA_INDEPENDENT_DVSPLIT_CTAS = 2
 _FLASH_KDA_INDEPENDENT_DVSPLIT_MIN_SEQUENCE_LENGTH = 512
 _FLASH_KDA_SOURCE_VTILE_PERSISTENT_WORKERS = 128
@@ -792,6 +798,9 @@ def _flash_kda_prefill_is_eligible(
         # Compact FP32 state has no metadata-backed product route, so accepting
         # it here would let dispatch invent an unobserved physical contract.
         if initial_state.dtype == torch.float32 and ssm_state_indices is None:
+            return False
+        # This dispatcher has BF16-state unbounded softplus modules only.
+        if initial_state.dtype == torch.float32 and lower_bound is None:
             return False
         if ssm_state_indices is None and initial_state.shape[0] != num_sequences:
             return False
@@ -1598,10 +1607,14 @@ def _should_use_n32_tensor_state_decay(
     total_tasks: int,
     max_sequence_length: int,
 ) -> bool:
-    """Select the measured full-tile tensor-core state-decay schedule."""
+    """Select the measured full-tile tensor-core state-decay schedule.
+
+    Off unless ``_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED`` is set.
+    """
 
     return (
-        compute_capability == (10, 3)
+        _FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED
+        and compute_capability == (10, 3)
         and route == _FLASH_KDA_ROUTE_DIRECT_M128
         and uniform_sequences
         and num_heads >= 64
@@ -6580,6 +6593,76 @@ def _run_flash_kda_prefill(
             if flash_target is not None
             else False
         )
+        state_dtype_is_fp32 = (
+            initial_state is not None and initial_state.dtype == torch.float32
+        )
+        if (
+            not generated_route_launched
+            and state_dtype_is_fp32
+            and flash_target is not None
+            and route != _FLASH_KDA_ROUTE_DIRECT_M128
+            and variant not in ("m128_n16", "m128_n16_checkpoint", "m128_n16_short")
+            and _direct_m128_route(
+                num_heads=num_heads,
+                max_sequence_length=max_sequence_length,
+            )
+            == _FLASH_KDA_ROUTE_DIRECT_M128
+        ):
+            # The established public kernels below take BF16 state only. As an
+            # M64 miss runs on the generic M128 ABI below, an FP32 miss runs on
+            # the generated direct M128 family.
+            generated_route_launched = _run_generated_single_route(
+                workspace=workspace,
+                target=flash_target,
+                route=_FLASH_KDA_ROUTE_DIRECT_M128,
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                beta_tma=beta_tma,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cu_seqlens=cu_seqlens_i64,
+                seq_order=seq_order_i32,
+                state_indices=(
+                    launch_state_indices
+                    if launch_state_indices is not None
+                    else _dummy_i32(q.device)
+                ),
+                initial_state=initial_state_arg,
+                out=out_buf,
+                final_state=final_state_arg,
+                state_checkpoints=generated_state_checkpoints,
+                checkpoint_cu_starts=generated_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+                sequence_lengths=sequence_lengths,
+                fixed_layout=fixed_layout,
+                uniform_sequences=uniform_sequences,
+                num_heads=num_heads,
+                sm_count=sm_count,
+                use_state_indices=use_state_indices,
+                use_initial_state=use_initial_state,
+                store_final_state=store_final_state,
+                state_slot_stride=state_slot_stride,
+                state_dtype_is_fp32=True,
+                scale=scale_value,
+                lower_bound=float(lower_bound),
+                persistent_task_ids=None,
+                persistent_task_offsets=None,
+                piece_task_token_starts=None,
+                piece_task_token_counts=None,
+                piece_task_state_sources=None,
+                piece_task_state_destinations=None,
+                piece_mid_state=None,
+                piece_mid_state_ready=None,
+                packet_workspace=None,
+                packet_ready=None,
+                packet_consumed=None,
+                helper_done=None,
+                stream_ptr=stream_ptr,
+                capturing=capturing,
+            )
         if generated_route_launched:
             if capturing and explicit_workspace:
                 workspace._captured = True
@@ -6588,11 +6671,20 @@ def _run_flash_kda_prefill(
                 assert state_checkpoints is not None
                 return (*result, state_checkpoints)
             return result
+        if state_dtype_is_fp32:
+            from .jit.flash_kda import _GeneratedFlashKDASelectorNotFoundError
 
-        if variant == "m64" and num_heads != 64:
-            # The legacy M64 ABI is specialized for exactly 64 heads. If an
-            # otherwise valid small-head M64 schedule is outside the sealed
-            # generated selector portfolio, use the established generic ABI.
+            raise _GeneratedFlashKDASelectorNotFoundError(
+                "backend='cake' has no FP32-state prefill kernel for this "
+                f"{route} call with {num_heads} heads; the remaining kernels "
+                "take a BF16 state"
+            )
+
+        if variant == "m64" and (num_heads != 64 or use_state_indices):
+            # The legacy M64 ABI is specialized for exactly 64 heads and a
+            # compact state without a slot map. If an otherwise valid M64
+            # schedule is outside the sealed generated selector portfolio,
+            # use the established generic ABI.
             variant = "m128"
             dummy_i32 = _dummy_i32(q.device)
             dummy_i64 = _dummy_i64(q.device)

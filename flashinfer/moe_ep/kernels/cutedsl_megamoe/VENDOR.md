@@ -93,8 +93,9 @@ the patch adds `sf_pusher_cta_count` to the positive-value checks in
 
 Then apply the FlashInfer EPLB staging patch from the source export records.
 The `pre_unification/comm/inputs_process.py` launcher and its NVFP4 and MXFP8
-kernels forward the replica-table tuple to the FlashInfer EPLB shim's routing
-repacker. The base repacker expects a padding tensor.
+kernels retain the tuple annotations from the export patch. Their base
+repacker expects a padding tensor. The FlashInfer-owned BF16 stager
+consumes the replica tables.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
@@ -149,6 +150,18 @@ The hybrid FP4 FC2 row-store changes in
 `pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8}.py`
 are further in-tree changes made after the export (manifest hashes updated);
 preserve them across future snapshot refreshes.
+
+The hybrid FP4 decode forms, single-barrier tail, split reduce tail and the
+split route scatter of rank dedup (`parallel_route_scatter`) in
+`pre_unification/comm/token_comm.py`,
+`pre_unification/moe_nvfp4_swapab/fc1_fc2_fuse_sched.py` and
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_fp8_glu_fc12_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8,mxfp4_policy,mxfp4_reduce_tail}.py`
+are an in-tree change made after the export (manifest hashes updated, one file
+added); preserve them across future snapshot refreshes. The added file is
+`mxfp4_reduce_tail.py`: only the SM90 MXFP4 adapter imports it and the
+manifest's module selection does not name it, so the export does not produce
+it. On a refresh, copy it into the staged tree with the other in-tree changes
+before verifying against the manifest.
 
 ## FlashInfer selectors
 
