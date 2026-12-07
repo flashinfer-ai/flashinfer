@@ -1015,11 +1015,10 @@ class NVFP4QuantizePerTokenKernel:
             WARP_SIZE <= threads <= _PER_TOKEN_MAX_THREADS and threads % WARP_SIZE == 0
         ), threads
         assert (
-            threads_per_row >= 4
+            4 <= threads_per_row <= WARP_SIZE
             and (threads_per_row & (threads_per_row - 1)) == 0
             and threads % threads_per_row == 0
-            and (threads_per_row <= WARP_SIZE or threads_per_row == threads)
-        ), (threads, threads_per_row)
+        ) or threads_per_row == threads, (threads, threads_per_row)
         self.threads = threads
         self.threads_per_row = threads_per_row
         self.rows_per_cta = threads // threads_per_row
