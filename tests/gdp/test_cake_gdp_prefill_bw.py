@@ -696,7 +696,13 @@ def test_the_tensormap_workspace_is_resident():
     output and state of the same call on a fresh workspace."""
     stream = torch.cuda.current_stream(_device())
     key = (_device().index or 0, stream.cuda_stream)
-    batches = [(10, [8192]), (20, [1] * 15 + [4085]), (40, [8192]), (24, [4096]), (80, [4096])]
+    batches = [
+        (10, [8192]),
+        (20, [1] * 15 + [4085]),
+        (40, [8192]),
+        (24, [4096]),
+        (80, [4096]),
+    ]
     runs = [
         _inputs(lengths, H, [1] * len(lengths), seed=90 + i, gate_shift=4.0)
         for i, (H, lengths) in enumerate(batches)
@@ -720,8 +726,12 @@ def test_the_tensormap_workspace_is_resident():
             if sweep == 1:
                 # the first sweep took the buffer and a view for every grid: the second takes the same ones
                 assert buf.data_ptr() == held, f"batch {i}: the workspace was replaced"
-                assert all(views[n] is v for n, v in kept.items()), f"batch {i}: a new view"
-        assert key in backend._TMAP_WS_EAGER, "no eager launch took the resident workspace"
+                assert all(views[n] is v for n, v in kept.items()), (
+                    f"batch {i}: a new view"
+                )
+        assert key in backend._TMAP_WS_EAGER, (
+            "no eager launch took the resident workspace"
+        )
         held = backend._TMAP_WS_EAGER[key][0].data_ptr()
         views = dict(backend._TMAP_WS_EAGER[key][1])
 
