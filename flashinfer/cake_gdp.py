@@ -23,7 +23,8 @@ follows the last one.  Per batch row and head, over the state
 ``S [V = 64, K = 128]`` of the row's pool slot (kept in FP32 within a call),
 for each real token ``t`` and its sub-steps ``j = 0 .. n - 1``::
 
-    alpha_t = exp(-exp(A_log) * softplus(a_t + dt_bias))      # softplus threshold 20
+    g_t = -exp(A_log) * softplus(a_t + dt_bias)               # softplus threshold 20
+    alpha_t = exp(max(g_t, lower_bound))                      # no bound by default
     beta_tj = sigmoid(b_tj)
     S = alpha_t * S
     for j:  kq = l2norm(k_tj);  u = S kq;  S += (beta_tj * (v_tj - u)) (x) kq
@@ -35,10 +36,11 @@ state pool uses FlashInfer's K-last layout ``[pool_size, HV, V, K]``; batch
 rows read the slot ``initial_state_indices[b]`` and write the slot
 ``output_state_indices[b]`` (the read slot by default) after their last
 token, or scatter the state after every token to ``ssm_state_indices[b, t]``.
-The pool is FP32, or FP16 on SM100 / SM103 / SM107: an FP16 pool is widened to
-FP32 on load and each store rounds the FP32 state to FP16, to nearest even or,
-with a ``rand_seed``, stochastically (Philox random bits and the hardware
-``cvt.rs`` conversion).
+The pool is FP32 or FP16: an FP16 pool is widened to FP32 on load and each
+store rounds the FP32 state to FP16, to nearest even or, with a ``rand_seed``,
+stochastically (Philox random bits added below the FP16 precision, then
+truncated: the hardware ``cvt.rs`` conversion on SM100 / SM103 / SM107, the
+same rounding in integer arithmetic on SM90).
 
 Usage::
 
@@ -89,6 +91,7 @@ def cake_gated_delta_product_mtp(
     output_state_indices: Optional[torch.Tensor] = None,
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
+    lower_bound: Optional[float] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Gated DeltaProduct decode / MTP verification over an FP32 or FP16 state pool.
 
@@ -96,8 +99,9 @@ def cake_gated_delta_product_mtp(
     from its pool slot, decayed once per token, updated by the token's
     ``num_householder`` Householder sub-steps, read out at the real token and,
     after the last token, written back to the row's write slot.  The gate is
-    fused: ``alpha_t = exp(-exp(A_log) * softplus(a_t + dt_bias))`` per token
-    (softplus threshold 20) and ``beta_tj = sigmoid(b_tj)`` per sub-step.  The
+    fused: ``alpha_t = exp(max(-exp(A_log) * softplus(a_t + dt_bias), lower_bound))``
+    per token (softplus threshold 20; no bound by default) and
+    ``beta_tj = sigmoid(b_tj)`` per sub-step.  The
     parameters are those of :func:`flashinfer.gated_delta_rule_mtp`, with
     ``k``, ``v`` and ``b`` carrying the Householder axis.
 
@@ -117,9 +121,9 @@ def cake_gated_delta_product_mtp(
         Values ``[B, T, num_householder, HV, 64]`` in ``q.dtype``.  ``HV``
         must equal ``H`` (no GQA / GVA).
     initial_state : torch.Tensor
-        State pool ``[pool_size, HV, 64, 128]`` (K-last), float32 or (SM100 /
-        SM103 / SM107 only) float16, read and written in place.  Its rows must be
-        dense, its strides multiples of four elements and its base address
+        State pool ``[pool_size, HV, 64, 128]`` (K-last), float32 or float16,
+        read and written in place.  Its rows must be dense, its strides
+        multiples of four elements and its base address
         16-byte (float32) or 8-byte (float16) aligned; a non-contiguous pool
         with these properties (padding between heads or slots) is used as
         is.  The recurrence runs in FP32 either way: a float16 pool is
@@ -196,6 +200,16 @@ def cake_gated_delta_product_mtp(
         Philox rounds of the stochastic rounding, an ``int`` from 5 to 16
         (default 10); read only with ``rand_seed``.  Fewer than 5 rounds
         bias the low bits of neighbouring counters and are refused.
+    lower_bound : float, optional
+        Lower bound ``L`` of the per-token log decay:
+        ``g_t = max(-exp(A_log) * softplus(a_t + dt_bias), L)`` and
+        ``alpha_t = exp(g_t)``, so no token decays the state by more than
+        ``exp(L)`` (for example ``L = -10``).  A float ``<= 0``, applied in
+        float32; ``None`` (the default) applies no bound and ``-inf`` is the
+        same as ``None``.  This is a hard clamp of the decay, not the
+        sigmoid-scaled gate that :func:`flashinfer.recurrent_kda` takes as its
+        ``lower_bound``.  The value is a kernel argument, so a captured CUDA
+        graph replays the value it was captured with.
 
     Returns
     -------
@@ -207,9 +221,8 @@ def cake_gated_delta_product_mtp(
     Notes
     -----
     - Requires an SM90, SM100, SM103 or SM107 device (``sm_90a`` /
-      ``sm_100a`` / ``sm_103a`` / ``sm_107a`` programs); a float16 pool
-      requires SM100, SM103 or SM107 (the hardware ``cvt.rs`` conversion) and
-      is refused with ``ValueError`` on SM90.
+      ``sm_100a`` / ``sm_103a`` / ``sm_107a`` programs), for a float32 or a
+      float16 pool.
     - ``T`` is a runtime value up to the exported maximum (16); ``T`` of 1 to 8
       and 16 with ``num_householder == 3`` run programs compiled for that token
       count, selected by ``B x HV``.
@@ -258,6 +271,7 @@ def cake_gated_delta_product_mtp(
         output_state_indices=output_state_indices,
         rand_seed=rand_seed,
         philox_rounds=philox_rounds,
+        lower_bound=lower_bound,
     )
 
 

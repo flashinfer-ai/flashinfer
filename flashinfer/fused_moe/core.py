@@ -88,7 +88,7 @@ from .shared.inputs import (
     unpack_trtllm_moe_output as _unpack_trtllm_moe_output,
 )
 from .shared.validation import (
-    validate_bf16_gemm1_activation_params as _validate_bf16_gemm1_activation_params,
+    validate_bf16_gemm1_activation_params as _validate_shared_bf16_gemm1_activation_params,
 )
 
 # Aliased to avoid clashing with the CUTLASS runner class of the same name that
@@ -3917,6 +3917,7 @@ def _build_trtllm_moe_namespace(module):
         hidden_states_scale_layout: Optional[int],
         nvfp4_4over6_code: int,
         output: Optional[torch.Tensor],
+        localized_sm_count: int = 0,
     ) -> Optional[int]:
         num_tokens = hidden_states.shape[0]
         hidden_size = hidden_states.shape[-1] * (
@@ -3960,19 +3961,22 @@ def _build_trtllm_moe_namespace(module):
             valid_hidden_size=valid_hidden_size,
             hidden_states_scale_layout=hidden_states_scale_layout,
             nvfp4_4over6_code=nvfp4_4over6_code,
-            localized_sm_count=0,
+            localized_sm_count=localized_sm_count,
         )
         tuner = AutoTuner.get()
         # Outside tuning mode choose_one is the call's own cache lookup; it never profiles.
-        if not tuner.is_tuning_mode:
-            _, tactic = tuner.choose_one(
-                "flashinfer::trtllm_fp4_block_scale_moe",
-                [moe_runner],
-                tuning_config,
-                moe_inputs.to_list(),
-            )
-            if tactic != -1:
-                return int(tactic[0])
+        # Held across both so another thread cannot enter autotune() in between (RLock).
+        tactic: Any = -1
+        with tuner._lock:
+            if not tuner.is_tuning_mode:
+                _, tactic = tuner.choose_one(
+                    "flashinfer::trtllm_fp4_block_scale_moe",
+                    [moe_runner],
+                    tuning_config,
+                    moe_inputs.to_list(),
+                )
+        if tactic != -1:
+            return int(tactic[0])
         # The launch's tile fallback loads cubins in the device's context.
         with torch.cuda.device(topk_ids.device):
             tile_n = int(
@@ -3989,6 +3993,24 @@ def _build_trtllm_moe_namespace(module):
                     moe_runner.use_per_token_scaling,
                 )
             )
+            if localized_sm_count > 0:
+                # As the localized launch: the default tile if it can run localized, else the
+                # first tile that can.
+                tiles = [
+                    int(candidate[0])
+                    for candidate in moe_op.trtllm_get_valid_localized_moe_configs(
+                        top_k,
+                        moe_runner.hidden_size,
+                        intermediate_size,
+                        num_local_experts,
+                        num_experts,
+                        num_tokens,
+                        activation_type,
+                        localized_sm_count,
+                    )
+                ]
+                if tile_n not in tiles:
+                    tile_n = tiles[0] if tiles else -1
         return None if tile_n == -1 else tile_n
 
     @register_custom_op(
@@ -4053,8 +4075,6 @@ def _build_trtllm_moe_namespace(module):
     ) -> List[torch.Tensor]:
         localized_weights = list(localized_weights or [])
         localized_streams = list(localized_streams or [])
-        if localized_weights and routing_metadata is not None:
-            raise ValueError("localized_weights does not support routing_metadata")
         if routing_logits is None:
             assert topk_ids is not None, (
                 "either topk_ids or routing_logits must be provided."
@@ -4923,10 +4943,12 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(
     hidden_states_scale_layout: Optional[SfLayout] = None,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     output: Optional[torch.Tensor] = None,
+    localized_sm_count: Optional[int] = None,
 ) -> Optional[int]:
     """The tile_N :func:`trtllm_fp4_block_scale_routed_moe` runs with the same arguments:
     the autotuned tile if the tactic cache has one, else the default tile after the call's
     tile fallback. ``None`` when no tile can run, so route inside the call instead.
+    Pass the call's ``localized_sm_count`` when it runs localized.
 
     It only looks the cache up (inside a tuning context it returns the default tile,
     so tune the call without ``routing_metadata``). Only the shapes and dtypes of the
@@ -4954,6 +4976,7 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(
         hidden_states_scale_layout,
         _trtllm_fp4_nvfp4_4over6_code(nvfp4_4over6, per_token_scale, hidden_states),
         output,
+        localized_sm_count or 0,
     )
 
 
@@ -5380,6 +5403,45 @@ def _validate_routing_replay_out(
         raise ValueError("routing_replay_out must be contiguous (packed row-major)")
 
 
+# GEMM1 K alignment the NVFP4 kernels need; see pad_trtllm_moe_weights.
+_TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT = 256
+
+
+def _validate_fp4_nvfp4_hidden_size(
+    hidden_states: torch.Tensor,
+    hidden_states_scale: Optional[torch.Tensor],
+) -> None:
+    """Reject an NVFP4 GEMM1 K that is not a multiple of 256.
+
+    With NVFP4 activations the trtllm-gen FP4 MoE accepts a ``hidden_size``
+    that is 128- but not 256-aligned (e.g. Nemotron Nano's 2688) and silently
+    returns wrong output, NaN included, with static and per-token scales alike
+    (#9333).  ``hidden_size`` here is what the kernel sees, i.e. the padded
+    width; a caller with such a model pads to a multiple of 256
+    (:func:`pad_trtllm_moe_weights` plus zero-padded activations) and passes the
+    real width as ``valid_hidden_size``.  Other activations (BF16, MxFP8,
+    MxFP4) are not checked here.
+    """
+    if hidden_states.dtype != torch.uint8 or hidden_states_scale is None:
+        return
+    # Same deduction the launcher uses to pick the activation type.
+    if (
+        deduce_trtllm_gen_tensor_dtype(hidden_states, hidden_states_scale)
+        != DtypeTrtllmGen.E2m1
+    ):
+        return
+    hidden_size = hidden_states.shape[-1] * 2  # packed FP4: two elements per byte
+    if hidden_size % _TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT:
+        raise ValueError(
+            "NVFP4 hidden_states require hidden_size to be a multiple of "
+            f"{_TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT}, got {hidden_size}; otherwise the "
+            "kernel returns wrong results without an error. Pad the weights "
+            "(pad_trtllm_moe_weights) and activations to a multiple of "
+            f"{_TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT} and pass the real width as "
+            "valid_hidden_size."
+        )
+
+
 def _validate_fused_shared_experts(
     num_fused_shared_experts: Optional[int],
     local_expert_offset: int,
@@ -5428,6 +5490,58 @@ def _validate_fp8_per_tensor_step_limit(
     )
 
 
+def _validate_clamped_relu2_params(
+    gemm1_alpha: Optional[torch.Tensor],
+    gemm1_beta: Optional[torch.Tensor],
+    gemm1_clamp_limit: Optional[torch.Tensor],
+) -> None:
+    if gemm1_alpha is not None or gemm1_beta is not None:
+        raise ValueError("ClampedRelu2 accepts gemm1_clamp_limit only.")
+    if gemm1_clamp_limit is None:
+        raise ValueError("ClampedRelu2 requires gemm1_clamp_limit.")
+    if (
+        gemm1_clamp_limit.dtype != torch.float32
+        or gemm1_clamp_limit.ndim != 1
+        or not gemm1_clamp_limit.is_cuda
+        or not gemm1_clamp_limit.is_contiguous()
+    ):
+        raise ValueError(
+            "ClampedRelu2 gemm1_clamp_limit must be a contiguous 1D CUDA "
+            "float32 tensor, with one positive finite scale per local expert."
+        )
+    # Do not read device values here: this validation also runs during capture.
+    # C++ checks the expert count and device; positive finite values are the
+    # caller's responsibility.
+
+
+def _validate_bf16_gemm1_activation_params(
+    activation_type: int,
+    gemm1_alpha: Optional[torch.Tensor],
+    gemm1_beta: Optional[torch.Tensor],
+    gemm1_clamp_limit: Optional[torch.Tensor],
+    local_num_experts: int,
+    device: torch.device,
+) -> None:
+    if int(activation_type) == int(ActivationType.ClampedRelu2):
+        _validate_clamped_relu2_params(gemm1_alpha, gemm1_beta, gemm1_clamp_limit)
+        check_shape_dtype_device(
+            gemm1_clamp_limit,
+            (local_num_experts,),
+            torch.float32,
+            device,
+            "gemm1_clamp_limit",
+        )
+        return
+    _validate_shared_bf16_gemm1_activation_params(
+        activation_type,
+        gemm1_alpha,
+        gemm1_beta,
+        gemm1_clamp_limit,
+        local_num_experts,
+        device,
+    )
+
+
 def _validate_fp8_block_scale_gemm1_activation_params(
     fp8_quantization_type: Fp8QuantizationType,
     activation_type: int,
@@ -5435,6 +5549,11 @@ def _validate_fp8_block_scale_gemm1_activation_params(
     gemm1_beta: Optional[torch.Tensor],
     gemm1_clamp_limit: Optional[torch.Tensor],
 ) -> None:
+    if int(activation_type) == int(ActivationType.ClampedRelu2):
+        if Fp8QuantizationType(fp8_quantization_type) != Fp8QuantizationType.MxFp8:
+            raise ValueError("TRTLLM ClampedRelu2 requires MXFP8.")
+        _validate_clamped_relu2_params(gemm1_alpha, gemm1_beta, gemm1_clamp_limit)
+        return
     if int(activation_type) == int(ActivationType.SwigluStep):
         if Fp8QuantizationType(fp8_quantization_type) != Fp8QuantizationType.MxFp8:
             raise ValueError("SwigluStep requires the fused MxFp8 GEMM1 epilogue.")
@@ -5561,6 +5680,12 @@ def trtllm_bf16_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5585,6 +5710,7 @@ def trtllm_bf16_moe(
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu;
         ``6`` Relu2 (non-gated); ``7`` SwigluStep.
+        ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
     routing_replay_out : Optional[torch.Tensor]
@@ -5615,6 +5741,11 @@ def trtllm_bf16_moe(
         With ``SwigluStep``, clamps ``X1`` to ``[-limit, limit]`` and
         ``silu(X2)`` from above.  ``None`` uses a physical limit of ``7``.
         BF16 uses physical and raw accumulator units interchangeably.
+        With ``ClampedRelu2``, required: contiguous CUDA float32 positive finite
+        scales ``s``, one per local expert. FC1 applies
+        ``(s * tanh(relu(x) / s)) ** 2`` before conversion to BF16.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent.
+        Scale values are a caller contract; no host readback.
         A trainer-side SwiGLU given as a clamp value ``v`` (linear half
         clamped to ``[-v, v]``, gate capped at ``v``) and a linear offset
         ``o`` (``act(gate) * (linear + o)``), such as Megatron-Core's
@@ -5803,6 +5934,12 @@ def trtllm_bf16_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5828,6 +5965,7 @@ def trtllm_bf16_routed_moe(
         Maximum number of tokens for autotuning (default ``8192``).
     activation_type : int
         Activation type (default ``3`` — Swiglu). ``7`` selects SwigluStep.
+        ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column
@@ -5858,6 +5996,11 @@ def trtllm_bf16_routed_moe(
         BF16 has no global FC1 dequant scale, so raw accumulator and
         physical limits coincide. SwigluStep rejects ``gemm1_alpha`` and
         ``gemm1_beta``.
+        With ``ClampedRelu2``, required: contiguous CUDA float32 positive finite
+        scales ``s``, one per local expert. FC1 applies
+        ``(s * tanh(relu(x) / s)) ** 2`` before conversion to BF16.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent.
+        Scale values are a caller contract; no host readback.
         A trainer-side SwiGLU given as a clamp value ``v`` (linear half
         clamped to ``[-v, v]``, gate capped at ``v``) and a linear offset
         ``o`` (``act(gate) * (linear + o)``), such as Megatron-Core's
@@ -6041,6 +6184,12 @@ def trtllm_fp8_per_tensor_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -6704,7 +6853,8 @@ def trtllm_fp8_block_scale_moe(
         otherwise a ``ValueError`` is raised.
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu; ``4`` Geglu;
-        ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity.
+        ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity; ``12`` ClampedRelu2
+        (MXFP8 only; requires ``gemm1_clamp_limit``).
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
     routing_replay_out : Optional[torch.Tensor]
@@ -6733,6 +6883,13 @@ def trtllm_fp8_block_scale_moe(
         ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.
         When ``None`` (default), ``beta=0.0`` is used.
     gemm1_clamp_limit : Optional[torch.Tensor]
+        For ``ActivationType.ClampedRelu2`` (MXFP8 only), this is required:
+        a contiguous CUDA float32 tensor containing a positive finite scale
+        ``s`` for each local expert (including fused shared experts, if any).
+        FC1 applies ``(s * tanh(relu(x) / s)) ** 2`` before MXFP8 quantization.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent. Scale values are a
+        caller contract and are not read back during CUDA graph capture.
+
         Optional ``[local_num_experts]`` float32 per-expert clamp limit.
         With ``Swiglu``, supported for MxFp8 and DeepSeekFp8 and clamps
         ``X1`` to ``[-limit, limit]`` and ``X2`` from above before SiLU.
@@ -6994,6 +7151,12 @@ def trtllm_fp8_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``False``).
     weight_layout : int
@@ -7027,7 +7190,8 @@ def trtllm_fp8_block_scale_routed_moe(
         FP8 quantization scheme (default ``Fp8QuantizationType.DeepSeekFp8``).
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu; ``4`` Geglu;
-        ``6`` Relu2; ``7`` SwigluStep; ``9`` Identity.
+        ``6`` Relu2; ``7`` SwigluStep; ``9`` Identity; ``12`` ClampedRelu2
+        (MXFP8 only; requires ``gemm1_clamp_limit``).
     gemm1_alpha : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 per-expert SwiGLU OA alpha
         parameter.  Supported for ``Fp8QuantizationType.MxFp8`` and
@@ -7045,6 +7209,13 @@ def trtllm_fp8_block_scale_routed_moe(
         ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.
         When ``None`` (default), ``beta=0.0`` is used.
     gemm1_clamp_limit : Optional[torch.Tensor]
+        For ``ActivationType.ClampedRelu2`` (MXFP8 only), this is required:
+        a contiguous CUDA float32 tensor containing a positive finite scale
+        ``s`` for each local expert (including fused shared experts, if any).
+        FC1 applies ``(s * tanh(relu(x) / s)) ** 2`` before MXFP8 quantization.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent. Scale values are a
+        caller contract and are not read back during CUDA graph capture.
+
         Optional ``[local_num_experts]`` float32 per-expert clamp limit.
         With ``ActivationType.Swiglu``, supported for MxFp8 and
         DeepSeekFp8; it clamps ``X1`` to ``[-limit, limit]`` and ``X2``
@@ -7469,6 +7640,12 @@ def trtllm_fp4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7653,6 +7830,7 @@ def trtllm_fp4_block_scale_moe(
     nvfp4_4over6_code_value = _trtllm_fp4_nvfp4_4over6_code(
         nvfp4_4over6, per_token_scale, hidden_states
     )
+    _validate_fp4_nvfp4_hidden_size(hidden_states, hidden_states_scale)
     _nfse = _validate_fused_shared_experts(
         num_fused_shared_experts,
         local_expert_offset,
@@ -7874,6 +8052,12 @@ def trtllm_fp4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7967,11 +8151,14 @@ def trtllm_fp4_block_scale_routed_moe(
         call runs, the tuned one when there is one. The body
         allocates its own buffers. Not supported with ``gemm1_lora_delta``,
         fused shared experts or ``workspace_buffer`` (``ValueError``).
+        With ``do_finalize=False`` the returned routing outputs share the slot's storage:
+        consume them before the slot is repopulated, or copy them to keep them.
         Default ``None`` (route inside the call).
     localized_weights : Optional[List[Dict[str, torch.Tensor]]]
         Per-locality-domain weight shards for uGPU localization; see
         :func:`trtllm_fp4_block_scale_moe`. Not supported with
-        ``routing_metadata`` or ``gemm1_lora_delta``.
+        ``gemm1_lora_delta``. With ``routing_metadata``, both domains run from
+        the same metadata.
     localized_streams : Optional[List[torch.cuda.Stream]]
         One stream per locality domain; see :func:`trtllm_fp4_block_scale_moe`.
     localized_sm_count : Optional[int]
@@ -8012,6 +8199,7 @@ def trtllm_fp4_block_scale_routed_moe(
     nvfp4_4over6_code_value = _trtllm_fp4_nvfp4_4over6_code(
         nvfp4_4over6, per_token_scale, hidden_states
     )
+    _validate_fp4_nvfp4_hidden_size(hidden_states, hidden_states_scale)
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
     localized = _flatten_localized_moe_args(
         localized_weights, localized_streams, localized_sm_count, hidden_states.device
@@ -8200,6 +8388,12 @@ def trtllm_mxint4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8384,6 +8578,12 @@ def trtllm_mxint4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to run the finalize stage (default ``True``).
     enable_pdl : Optional[bool]
