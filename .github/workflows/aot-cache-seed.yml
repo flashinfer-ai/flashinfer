@@ -1,0 +1,72 @@
+# Seeds the PR AOT lanes' sccache S3 cache after merges to main.
+#
+# Pull requests from forks build the AOT lanes read-only: they get no AWS
+# credentials, so they cannot write the cache. Before this workflow, only the
+# scheduled PR Test runs on main (three a day, often hours late) and pull
+# requests from branches in this repository wrote it. After a merge that changes
+# a widely included header, every fork pull request paid a cold build (about
+# 1.75 h on x64, 2-3.5 h on arm64, instead of 13-19 min) until one of those
+# writers happened to run.
+#
+# This runs the same AOT build as the PR lane on main, with write access, right
+# after each merge that can change compile inputs. sccache uploads every object
+# as soon as it is compiled, so a seed that is still running already speeds up
+# the pull requests started after it. The concurrency group never cancels: one
+# seed runs, and only the newest pending one waits. A seed after a broad header
+# change can therefore delay the next one, but none of its work is thrown away,
+# unlike the per-merge PR Test runs #6968 removed (90% were cancelled).
+#
+# A seed builds and imports the provider wheels but tests nothing else, and a
+# failure opens no issue: the scheduled PR Test run on main reports build
+# breakage. It skips the provider spec lint, which the merged code already passed
+# on its pull request.
+name: AOT Cache Seed
+
+on:
+  push:
+    branches: [main]
+    # Anything that can change an AOT compile command, a compiled source or
+    # the build image. A false positive costs one warm run (13-19 min per lane).
+    paths:
+      - 'include/**'
+      - 'csrc/**'
+      - '3rdparty/**'
+      - '**/*.cu'
+      - '**/*.cuh'
+      - '**/*.h'
+      - '**/*.hpp'
+      - '**/*.cpp'
+      - '**/*.cc'
+      - '**/*.inc'
+      - '**/*.jinja'
+      - 'flashinfer/aot.py'
+      # Pins the TRT-LLM manifests and export headers that kernels compile against.
+      - 'flashinfer/artifacts.py'
+      - 'flashinfer/compilation_context.py'
+      - 'flashinfer/jit/**'
+      - 'flashinfer/**/*jit*.py'
+      - 'flashinfer-jit-cache/**'
+      - 'ci/docker-tags.yml'
+      - 'ci/cuda-versions.json'
+      - 'scripts/infra/jit_cache_build_common.sh'
+      - 'scripts/infra/task_test_jit_cache_package_build_import.sh'
+      - '.github/workflows/aot-cache-seed.yml'
+      - '.github/workflows/aot-cache-seed-build.yml'
+      - '.github/workflows/release-authorize.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: aot-cache-seed
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    # Forks have no cache credentials; a seed there would only build read-only.
+    if: github.repository == 'flashinfer-ai/flashinfer'
+    uses: flashinfer-ai/flashinfer/.github/workflows/aot-cache-seed-build.yml@main
+    secrets:
+      SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+      SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}

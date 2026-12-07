@@ -21,8 +21,16 @@ from cutlass import Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import from_dlpack, make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+    LamportPeerStoreConfig,
+    bind_peer_store_args,
+    make_lamport_peer_store_config,
+    split_peer_store_config,
+    store_tile_to_peers,
+)
 
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
 _SMEM_CAPACITY_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
@@ -169,7 +177,9 @@ def validate_tactic(
         raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
     if n <= 0:
         raise ValueError(f"N must be positive, got {n}")
-    if k <= 0 or k % _CTA_K or (k // _CTA_K) % tactic.split_k:
+    if k <= 0 or k % _CTA_K:
+        raise ValueError(f"K must be a positive multiple of CTA_K={_CTA_K}, got {k}")
+    if (k // _CTA_K) % tactic.split_k:
         raise ValueError(
             f"K={k} with CTA_K={_CTA_K} does not divide evenly across "
             f"split_k={tactic.split_k}"
@@ -378,6 +388,7 @@ __all__ = [
     "autotune_tactics",
     "default_tactic",
     "run_splitk_dense",
+    "run_splitk_dense_peer_store",
 ]
 
 
@@ -506,7 +517,9 @@ class SplitKDenseGemmKernel:
         use_pdl: bool,
         has_bias: bool,
         arch: str = "sm_100",
+        peer_store: LamportPeerStoreConfig | None = None,
     ) -> None:
+        self.peer_store = peer_store
         self.acc_dtype = cutlass.Float32
         # Dynamic SMEM requested at launch: the capacity of ``arch``.
         self.arch = arch
@@ -545,9 +558,10 @@ class SplitKDenseGemmKernel:
         c: cute.Tensor,
         bias: cute.Tensor,
         stream: _cuda.CUstream,
+        peer_args=None,
     ):
         # Grid-y packs output-N tile and cluster rank.
-        self.kernel(a, b, c, bias).launch(
+        self.kernel(a, b, c, bias, peer_args).launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
                 cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
@@ -567,6 +581,7 @@ class SplitKDenseGemmKernel:
         mB: cute.Tensor,  # (Gemm_N, Gemm_K, Gemm_L), K-major
         mC: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L), M-major
         mBias: cute.Tensor,  # Broadcast bias; dead when has_bias=False
+        peer_args,
     ):
         """Allocate storage and dispatch the specialized warps."""
         stages = self.num_ab_stage
@@ -663,6 +678,11 @@ class SplitKDenseGemmKernel:
             mailbox = sA
             bar_reduce = bar_mma_epilog
 
+        # None compiles the peer-store epilogue out.
+        peer_store_operands = None
+        if cutlass.const_expr(self.peer_store is not None):
+            peer_store_operands = (sA, mC, bidx, n_idx, peer_args)
+
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(stages):
@@ -744,6 +764,7 @@ class SplitKDenseGemmKernel:
                 mailbox,
                 bar_reduce,
                 split_rank,
+                peer_store_operands=peer_store_operands,
             )
 
     @cute.experimental.jit
@@ -762,6 +783,10 @@ class SplitKDenseGemmKernel:
         stages = self.num_ab_stage
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.peer_store is not None):
+                # A pre-pushed consumer reads the epoch at launch: release it only after
+                # this wait, once every earlier push-plane kernel has finished.
+                cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
@@ -786,7 +811,7 @@ class SplitKDenseGemmKernel:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(is_a and self.use_pdl):
+        if cutlass.const_expr(is_a and self.use_pdl and self.peer_store is None):
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -878,6 +903,7 @@ class SplitKDenseGemmKernel:
         mailbox,
         bar_reduce,
         split_rank: cutlass.Int32,
+        peer_store_operands=None,
     ):
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
@@ -998,8 +1024,26 @@ class SplitKDenseGemmKernel:
                 rAcc.store(rAcc.load() + rBiasAcc.load())
 
             rD.store(rAcc.load().to(c_dtype))
-            # Preserve TMEM coordinates; the copy predicates output tails.
-            cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            if cutlass.const_expr(self.peer_store is None):
+                # Preserve TMEM coordinates; the copy predicates output tails.
+                cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            else:
+                sA, mC, bidx, n_idx, peer_args = peer_store_operands
+                assert self.cta_n <= self.cta_k  # the tile fits in one A stage
+                store_tile_to_peers(
+                    bind_peer_store_args(self.peer_store, peer_args),
+                    rD,
+                    tiled_copy_t2r,
+                    epi_tid,
+                    d_layout,
+                    self.acc_dtype,
+                    sA,
+                    mC,
+                    bidx,
+                    n_idx,
+                    self.cta_m,
+                    self.cta_n,
+                )
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
@@ -1007,6 +1051,8 @@ class SplitKDenseGemmKernel:
 import torch as _torch
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
+# Peer-store kernels keyed without addresses; functools.cache would key on the launch arguments.
+_PEER_STORE_KERNELS: dict = {}
 
 
 @cute.experimental.jit
@@ -1016,6 +1062,7 @@ def _bmm_no_bias(
     b: cute.Tensor,
     c: cute.Tensor,
     stream: _cuda.CUstream,
+    peer_args=None,
 ):
     c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
     gemm_op(
@@ -1024,6 +1071,7 @@ def _bmm_no_bias(
         c,
         cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
         stream,
+        peer_args,
     )
 
 
@@ -1059,9 +1107,14 @@ def _detect_leading_dim(tensor: _torch.Tensor) -> int:
     raise ValueError("tensor has no stride-1 dimension")
 
 
+_CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Float16}
+
+
 def _make_layout_tensor(
     shape: tuple[int, ...], dtype: _torch.dtype, leading_dim: int
 ) -> _torch.Tensor:
+    """A CUDA tensor of `shape` whose `leading_dim` is contiguous (used by
+    flashinfer.experimental.hc_sum_sm100)."""
     permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [
         leading_dim
     ]
@@ -1077,29 +1130,30 @@ def _make_compile_repr_tensors(
     b_leading: int,
     c_leading: int,
 ):
-    m, n, k, batch = 64, 8, _CTA_K, 1
+    """Fake swapped ``A``, ``B``, ``C`` (and bias) with the runtime layouts.
+
+    They match what ``_to_cute_swap`` builds from the runtime tensors (every
+    extent and the non-unit strides dynamic, the leading dim stride 1, 32-byte
+    aligned; the bias broadcast with strides (0, 1, 0)) without allocating
+    device memory.
+    """
+    element = _CUTLASS_DTYPES[dtype]
+
+    def extents():
+        return tuple(cute.sym_int() for _ in range(3))
+
     tensors = tuple(
-        _from_dlpack_dynamic(
-            _make_layout_tensor(shape, dtype, leading_dim), leading_dim
+        make_fake_tensor(
+            element,
+            extents(),
+            tuple(1 if dim == leading else cute.sym_int(width=64) for dim in range(3)),
+            assumed_align=32,
         )
-        for shape, leading_dim in (
-            ((batch, n, k), a_leading),
-            ((batch, k, m), b_leading),
-            ((batch, n, m), c_leading),
-        )
+        for leading in (a_leading, b_leading, c_leading)
     )
     if not has_bias:
         return (*tensors, None)
-    return (
-        *tensors,
-        _from_dlpack_dynamic(
-            _torch.empty((n,), dtype=dtype, device="cuda").as_strided(
-                size=(batch, n, m), stride=(0, 1, 0)
-            ),
-            1,
-            2,
-        ),
-    )
+    return (*tensors, make_fake_tensor(element, extents(), (0, 1, 0), assumed_align=2))
 
 
 def _to_cute_swap(a, b, out, bias):
@@ -1123,6 +1177,67 @@ def _to_cute_swap(a, b, out, bias):
     )
 
 
+#: On-disk module of the compiled kernels (see ``flashinfer.jit.cute_dsl_core``).
+_DISK_MODULE = "bf16_gemm_splitk"
+
+
+def _disk_kernel_name(
+    dtype,
+    tactic: SplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    leading_dims: tuple[int, int, int],
+    arch: str,
+) -> str:
+    """On-disk name covering every compile parameter; M, N and K are dynamic."""
+    return (
+        f"{str(dtype).removeprefix('torch.')}_{arch}_mma{tactic.mma_m}x{tactic.mma_n}"
+        f"_sk{tactic.split_k}_st{tactic.ab_stages}_pdl{int(use_pdl)}"
+        f"_bias{int(has_bias)}_ld{''.join(map(str, leading_dims))}"
+    )
+
+
+def _make_compile_fn(
+    dtype,
+    tactic: SplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    leading_dims: tuple[int, int, int],
+    arch: str,
+):
+    def compile_fn():
+        compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
+        return cute_ext.compile(
+            _bmm_bias if has_bias else _bmm_no_bias,
+            SplitKDenseGemmKernel(
+                tactic=tactic,
+                use_pdl=use_pdl,
+                has_bias=has_bias,
+                arch=arch,
+            ),
+            *(compile_tensors if has_bias else compile_tensors[:3]),
+            make_fake_stream(),
+        )
+
+    return compile_fn
+
+
+def _cache_key_files() -> tuple[str, ...]:
+    # The kernel reuses helpers of the warp split-K module, whose key files
+    # include the precompile module.
+    from . import dense_bf16_gemm_warp_splitk
+
+    return (__file__, *dense_bf16_gemm_warp_splitk._cache_key_files())
+
+
+def _leading_dims(a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor):
+    """Leading dims of the swapped operands, as ``_to_cute_swap`` computes them."""
+    return tuple(
+        _detect_leading_dim(tensor.unsqueeze(0).transpose(-2, -1))
+        for tensor in (b, a, out)
+    )
+
+
 @functools.cache
 def _get_compiled_splitk_kernel(
     device_index: int,
@@ -1137,18 +1252,17 @@ def _get_compiled_splitk_kernel(
             f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}"
         )
 
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # The on-disk module directory and its metadata name the current device's arch.
+    arch = _arch(device_index)
     with _torch.cuda.device(device_index):
-        compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
-        return cute_ext.compile(
-            _bmm_bias if has_bias else _bmm_no_bias,
-            SplitKDenseGemmKernel(
-                tactic=tactic,
-                use_pdl=use_pdl,
-                has_bias=has_bias,
-                arch=_arch(device_index),
-            ),
-            *(compile_tensors if has_bias else compile_tensors[:3]),
-            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+        return build_and_load_cute_dsl_kernel(
+            _DISK_MODULE,
+            _disk_kernel_name(dtype, tactic, use_pdl, has_bias, leading_dims, arch),
+            _make_compile_fn(dtype, tactic, use_pdl, has_bias, leading_dims, arch),
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
         )
 
 
@@ -1223,3 +1337,59 @@ def run_splitk_dense(
             _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream),
         )
     return out
+
+
+def run_splitk_dense_peer_store(
+    a,
+    b,
+    out,
+    tactic: SplitKTactic,
+    *,
+    peer_ptrs=None,
+    multicast_ptr=None,
+    epoch_ptr: int,
+    slot_bytes: int,
+    rank: int,
+    world_size: int,
+    layout: str = "broadcast",
+    pdl: bool = True,
+) -> None:
+    """``run_splitk_dense`` (BF16, no bias) storing into peer buffers (``LamportPeerStoreConfig``); ``out`` is not written."""
+    m, n, k = _validate_runtime_tensors(a, b, None, out)
+    smem_capacity = _smem_capacity_bytes(a.get_device())
+    validate_tactic(tactic, m, n, k, smem_capacity=smem_capacity)
+    if a.dtype != _torch.bfloat16:
+        raise ValueError("split-K peer store supports bfloat16 only")
+    # The epilogue stages the tile for a row-major output.
+    if not out.is_contiguous():
+        raise ValueError("split-K peer store needs a row-major out")
+    # The peer-store epilogue stores 16 B chunks (8 features), predicated against N.
+    if n % 8:
+        raise ValueError(f"N={n} must be a multiple of 8")
+    peer_store = make_lamport_peer_store_config(
+        peer_ptrs=peer_ptrs,
+        multicast_ptr=multicast_ptr,
+        epoch_ptr=epoch_ptr,
+        slot_bytes=slot_bytes,
+        rank=rank,
+        world_size=world_size,
+        layout=layout,
+        m=m,
+        n=n,
+    )
+    peer_store, peer_args = split_peer_store_config(peer_store)
+    with _torch.cuda.device(a.device):
+        tensors = _to_cute_swap(a, b, out, None)
+        stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
+        args = (*tensors[:3], stream, peer_args)
+        key = (a.get_device(), tactic, pdl, tensors[4], peer_store)
+        if key not in _PEER_STORE_KERNELS:
+            kernel = SplitKDenseGemmKernel(
+                tactic=tactic,
+                use_pdl=pdl,
+                has_bias=False,
+                arch=_arch(a.get_device()),
+                peer_store=peer_store,
+            )
+            _PEER_STORE_KERNELS[key] = cute_ext.compile(_bmm_no_bias, kernel, *args)
+        _PEER_STORE_KERNELS[key](*args)
