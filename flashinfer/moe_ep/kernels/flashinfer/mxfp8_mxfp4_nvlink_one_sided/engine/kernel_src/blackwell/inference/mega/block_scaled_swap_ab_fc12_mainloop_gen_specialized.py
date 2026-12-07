@@ -189,6 +189,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "die_local_weights": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_bounded": OptionalRequirement(bool),
+            "fc1_pool_ring_slots": OptionalRequirement(int),
+            "fc1_pool_ring_slot_rows": OptionalRequirement(int),
             "idle_warp_pull_mailbox": OptionalRequirement(bool),
             "gather_index_after_gate": OptionalRequirement(bool),
             "shared_expert_marker": OptionalRequirement(Optional[int]),
@@ -399,6 +401,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "fc1_token_pool_bounded", False
         )
         self.idle_warp_pull_mailbox = bool(impl_desc.get("idle_warp_pull_mailbox", False))
+        self.fc1_pool_ring_slots = impl_desc.get("fc1_pool_ring_slots", 0)
+        self.fc1_pool_ring_slot_rows = impl_desc.get("fc1_pool_ring_slot_rows", 0)
         # Whether a tile's gather indices are written behind its readiness gate
         # (the pull dispatch's walk writes the index lists of the routes it
         # fetches), so Gather-B loads them once TMA-B has passed it rather than
@@ -2485,7 +2489,19 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             fc1_cta_rows = self._instruction_n(work_tile) // Int32(
                                 self.mma_cta_count
                             )
-                        if cutlass.const_expr(self.fc1_token_pool_bounded):
+                        if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
+                            in_pool = cutlass.Boolean(True)
+                            gathers = cutlass.Boolean(False)
+                            tb_in = (
+                                work_tile.cumulative_token_block_count + work_tile.tile_n_idx
+                            )
+                            fc1_tile_row = (
+                                (tb_in & Int32(self.fc1_pool_ring_slots - 1))
+                                * Int32(self.fc1_pool_ring_slot_rows)
+                                + Int32(self.mma_cta_index) * fc1_cta_rows
+                            )
+                            gather_expected_tx = fc1_expected_tx
+                        elif cutlass.const_expr(self.fc1_token_pool_bounded):
                             # Under a capacity the tile's rows start at its first route in
                             # processing order, and a tile whose routes end past the
                             # launch's capacity gathers instead (see the gather case below).
@@ -3098,7 +3114,19 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 fc1_cta_rows = self._instruction_n(work_tile) // Int32(
                     self.mma_cta_count
                 )
-            if cutlass.const_expr(self.fc1_token_pool_bounded):
+            if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
+                in_pool = cutlass.Boolean(True)
+                gathers = cutlass.Boolean(False)
+                tb_in = (
+                    work_tile.cumulative_token_block_count + work_tile.tile_n_idx
+                )
+                fc1_tile_row = (
+                    (tb_in & Int32(self.fc1_pool_ring_slots - 1))
+                    * Int32(self.fc1_pool_ring_slot_rows)
+                    + Int32(self.mma_cta_index) * fc1_cta_rows
+                )
+                gather_expected_tx = fc1_expected_tx
+            elif cutlass.const_expr(self.fc1_token_pool_bounded):
                 # Under a capacity the tile's rows start at its first route in
                 # processing order, and a tile whose routes end past the
                 # launch's capacity gathers instead (see the gather case below).

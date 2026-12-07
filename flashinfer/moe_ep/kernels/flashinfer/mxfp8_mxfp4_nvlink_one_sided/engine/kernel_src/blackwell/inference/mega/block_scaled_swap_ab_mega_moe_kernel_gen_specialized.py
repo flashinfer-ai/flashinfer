@@ -387,6 +387,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_capacity": OptionalRequirement(int),
             "fc1_token_pool_fallback": OptionalRequirement(str),
+            "fc1_pool_ring_auto": OptionalRequirement(bool),
             "pull_walk_dedup": OptionalRequirement(bool),
             "pull_tile_ready": OptionalRequirement(bool),
             "stamps": OptionalRequirement(bool),
@@ -709,6 +710,25 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         )
         self.cta_tile_m = self.mma_tiler_mnk[0] // mma_cta_count
         self.cta_tile_n = self.mma_tiler_mnk[1]
+        self.fc1_pool_ring_slot_rows = token_slot_rows(self.cta_tile_n)
+        _fc1_m_blocks = (
+            max(1, ceil_div(self.intermediate_gateup_size, self.mma_tiler_mnk[0]))
+            if isinstance(self.intermediate_gateup_size, int)
+            else 16
+        )
+        _min_ring_slots = max(16, 2 * ceil_div(self.launch_cluster_count, _fc1_m_blocks))
+        _auto_ring_slots = 1 << (_min_ring_slots - 1).bit_length()
+        self.fc1_pool_ring_slots = (
+            _auto_ring_slots
+            if (
+                impl_desc.get("fc1_pool_ring_auto", False)
+                and self.idle_warp_pull
+                and self.fc1_token_pool
+                and impl_desc.get("pull_tile_ready", True)
+                and self.fc1_pool_ring_slot_rows % 128 == 0
+            )
+            else 0
+        )
 
         self._configure_shared_expert(problem_desc, impl_desc)
         # The claim gate (``claim_gate_region``) paces lazy claims and a
@@ -723,6 +743,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "dispatch_protocol": self.dispatch_protocol,
                 "pull_warps": self.pull_warps,
                 "idle_warp_pull": self.idle_warp_pull,
+                "fc1_pool_ring_slots": self.fc1_pool_ring_slots,
                 "idle_pull_lead_tiles": (
                     ceil_div(
                         self.launch_cluster_count,
@@ -815,7 +836,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "num_scheduler_consumer_threads": self.scheduler_consumer_thread_count,
                 "gather_b_warps": self.active_gather_b_warp_count,
                 "fc1_token_pool_bounded": self.token_pool_capacity > 0,
-                "idle_warp_pull_mailbox": self.idle_warp_pull and self.token_pool_capacity > 0,
+                "idle_warp_pull_mailbox": self.idle_warp_pull and self.token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0,
+                "fc1_pool_ring_slots": self.fc1_pool_ring_slots,
+                "fc1_pool_ring_slot_rows": self.fc1_pool_ring_slot_rows,
                 # The walk writes each route's index lists as it fetches the route
                 # (``_open_walk_claim``), behind the token tile's readiness count.
                 "gather_index_after_gate": self.token_comm.pull_walks,
@@ -1637,6 +1660,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             f"{self.token_comm.variant_suffix()}{alternate}"
             f"{'_dielocal' if self.die_local_weights else ''}"
             f"{self._shared_expert_name()}"
+            f"{f'_inring{self.fc1_pool_ring_slots}' if self.fc1_pool_ring_slots else ''}"
             f"{self._workspace_layout_name()}"
         )
 
@@ -3828,6 +3852,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                             pull_activation,
                             pull_activation_sf,
                             staging_peer_rank_ptr_mapper,
+                            fc1_done_counter.iterator,
+                            Int32(fc2_spin_threshold),
                         )
                 else:
                     if cutlass.const_expr(self.token_pool_capacity > 0):

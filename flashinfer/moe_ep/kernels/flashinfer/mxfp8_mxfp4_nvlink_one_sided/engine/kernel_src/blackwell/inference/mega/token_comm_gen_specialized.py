@@ -873,6 +873,7 @@ class GenphaseTokenComm(KernelComponent):
             "fc1_token_pool_capacity": OptionalRequirement(int),
             "fc1_token_pool_fallback": OptionalRequirement(str),
             "idle_warp_pull": OptionalRequirement(bool),
+            "fc1_pool_ring_slots": OptionalRequirement(int),
             "idle_pull_lead_tiles": OptionalRequirement(int),
             "stamps": OptionalRequirement(bool),
             "shared_expert_rows": OptionalRequirement(tuple),
@@ -994,6 +995,7 @@ class GenphaseTokenComm(KernelComponent):
         # of gathering them by index; the landing slots then go unused.
         self.fc1_token_pool = bool(impl_desc.get("fc1_token_pool", False))
         self.idle_warp_pull = bool(impl_desc.get("idle_warp_pull", False))
+        self.fc1_pool_ring_slots = int(impl_desc.get("fc1_pool_ring_slots", 0))
         self.idle_pull_body_rows = 4
         self.idle_pull_lead_rows = 2
         self.idle_pull_lead_tiles = int(impl_desc.get("idle_pull_lead_tiles", 3))
@@ -1488,7 +1490,9 @@ class GenphaseTokenComm(KernelComponent):
 
     @property
     def fc1_token_pool_rows(self) -> int:
-        """Rows of the token pool: its capacity, or every data row of the worst case."""
+        """Rows of the token pool: ring slots if ringed, else capacity or worst case."""
+        if self.fc1_pool_ring_slots > 0:
+            return self.fc1_pool_ring_slots * self.token_slot_rows
         return self.fc1_token_pool_capacity or self.worst_case_data_rows
 
     @property
@@ -2794,7 +2798,7 @@ class GenphaseTokenComm(KernelComponent):
         if cutlass.const_expr(self.pull_walks):
             if cutlass.const_expr(self.idle_warp_pull):
                 do_helper_pull = cutlass.Boolean(False)
-                if cutlass.const_expr(self.fc1_token_pool_capacity > 0):
+                if cutlass.const_expr(self.fc1_token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0):
                     if linear_cta_idx != Int32(self.helper_cta_index):
                         if thread_idx == Int32(0):
                             spin_wait(
@@ -7368,7 +7372,7 @@ class GenphaseTokenComm(KernelComponent):
             )
         cute.arch.sync_warp()
         overflow = cutlass.Boolean(False)
-        if cutlass.const_expr(self.fc1_token_pool_capacity > 0):
+        if cutlass.const_expr(self.fc1_token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0):
             chunk_dev = device_workspace.tensor(self.idle_chunk_table_dev_region)
             route_total = chunk_dev[Int32(5), self.local_expert_bucket_count]
             overflow = route_total > Int32(self.fc1_token_pool_capacity)
@@ -7433,7 +7437,13 @@ class GenphaseTokenComm(KernelComponent):
         index_row = expert_token_base[expert] + pool_row
         sf_row = expert_sf_base[expert] + pool_row
         store_row_base = index_row
-        if cutlass.const_expr(self.fc1_token_pool_capacity > 0):
+        if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
+            store_row_base = (
+                (ready_slot & Int32(self.fc1_pool_ring_slots - 1))
+                * Int32(self.token_slot_rows)
+                + first_in_tile
+            )
+        elif cutlass.const_expr(self.fc1_token_pool_capacity > 0):
             store_row_base = (
                 chunk_dev[Int32(5), expert] + tile * tile_rows + first_in_tile
             )
@@ -7595,6 +7605,8 @@ class GenphaseTokenComm(KernelComponent):
         activation: cute.Tensor,
         activation_sf: cute.Tensor,
         staging_peer_rank_ptr_mapper: SymmetricBufferDevice,
+        fc1_done_counter_ptr: Optional[cute.Pointer] = None,
+        fc1_done_threshold: Int32 = Int32(0),
     ) -> None:
         """Zero-spill 1-row/RTT pull executed by the idle Gather-B warpgroup into fc1_token_pool."""
         tokens = Int32(self.max_tokens_per_rank)
@@ -7763,6 +7775,17 @@ class GenphaseTokenComm(KernelComponent):
                             lane,
                         )
 
+                if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
+                    if (r0 == Int32(0)) & (ready_slot >= Int32(self.fc1_pool_ring_slots)):
+                        if lane == Int32(0):
+                            spin_wait(
+                                fc1_done_counter_ptr
+                                + (ready_slot - Int32(self.fc1_pool_ring_slots)),
+                                lambda value: value >= fc1_done_threshold,
+                                scope="gpu",
+                                sleep_cycles=64,
+                            )
+                        cute.arch.sync_warp()
                 self._store_idle_row(
                     store_base,
                     canonical_base,
