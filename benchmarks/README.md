@@ -49,8 +49,9 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
     - All four wrapper attention routines above accept `--backends prims-ts` on SM100/SM103/SM107.
 - Sparse attention / DSA indexer:
     - `MSAProxyScore`, `MSASparseAttention`, `MSASparseDecode`, `MSAPipeline`, `MSATopKSelect` - MiniMax Sparse Attention ops (`flashinfer.msa_ops`, backend `cudsl` = the public call; `MSASparseDecode` also `trtllm-gen` = `trtllm_batch_decode_with_kv_cache(enable_block_sparse_attention=True)`).
-    - `paged_mqa_logits` - DSA lightning-indexer logits over a paged KV cache (`fp8_paged_mqa_logits` / `fp4_paged_mqa_logits`, `cute-dsl`).
-    - `BlockSparseAttentionWrapper` - block-sparse (VSA) attention, backends `cutile`, `vsa_sm100_blk64`, `vsa_sm120_blk64`.
+        - MSA paged and packed caches use 128-token pages. In causal decode with `trtllm-gen`, the selection retains all pages that intersect the query span so the two backends mask the same tokens. `trtllm-gen` is skipped if top-k cannot retain that span or if noncausal multi-token decode is requested.
+    - `paged_mqa_logits` - DSA lightning-indexer logits over a paged KV cache (`fp8_paged_mqa_logits` / `fp4_paged_mqa_logits`, `cute-dsl`). Set `--page_size` here to change the default 64-token page size.
+    - `BlockSparseAttentionWrapper` - block-sparse (VSA) attention, backends `cutile`, `vsa_sm100_blk64`, `vsa_sm120_blk64`. The default is `vsa_sm120_blk64` (Cake VSA) on SM120/SM121 and `cutile` on SM100/SM103/SM107.
     - `top_k_varlen` - DSA indexer top-K KV selection (`radix`, `gvr`, `gvr_2`, `radix_cutlass`, `radix_filter`, `auto`); `--topk_mode prefill` (windowed `row_starts` mode) and `--page_size` (fused page-table output) are served by `gvr_2`/`auto`.
     - `BatchDecodeWithPagedKVCacheWrapper` and `BatchPrefillWithPagedKVCacheWrapper` accept `--backends cake` on SM100 for the Nemotron 3.5 Super NVFP4-KV geometry (32 query heads, 2 KV heads, head dimension 128, `--page_size 128`, FP8 Q/O).
 - GEMM:

@@ -176,6 +176,73 @@ def run_topk_varlen_test(args):
     raise ValueError(f"Unsupported routine: {args.routine}")
 
 
+def _refcheck_topk(args, logits, lengths, outputs, *, row_starts=None, page_table=None):
+    """Check index validity, selected scores, and any scores returned by the API."""
+    num_rows, width = logits.shape
+    starts = 0 if row_starts is None else row_starts.long().unsqueeze(1)
+    lengths = lengths.unsqueeze(1)
+    columns = torch.arange(width, device=logits.device).unsqueeze(0)
+    in_window = (columns >= starts) & (columns < starts + lengths)
+    masked = logits.float().masked_fill(~in_window, float("-inf"))
+    k = min(args.top_k, width)
+    reference = masked.topk(k, dim=-1, sorted=False).values
+    reference = torch.nn.functional.pad(
+        reference, (0, args.top_k - k), value=float("-inf")
+    )
+    reference = reference.sort(dim=-1).values
+
+    if page_table is not None:
+        # The fixture uses a permutation of dense physical page IDs. Invert
+        # the entire table so a slot carries its owner as well as local column.
+        pages_per_request = page_table.shape[1]
+        num_pages = page_table.numel()
+        inverse_pages = torch.empty(num_pages, dtype=torch.long, device=logits.device)
+        inverse_pages[page_table.flatten().long()] = torch.arange(
+            num_pages, device=logits.device
+        )
+        requests = torch.arange(num_rows, device=logits.device) // args.next_n
+
+    for backend, (indices, output_scores) in outputs.items():
+        local = indices.long()
+        valid = local >= 0
+        if page_table is not None:
+            physical_pages = local // args.page_size
+            flat_pages = inverse_pages[physical_pages.clamp(0, num_pages - 1)]
+            valid &= (physical_pages < num_pages) & (
+                flat_pages // pages_per_request == requests.unsqueeze(1)
+            )
+            local_page = flat_pages % pages_per_request
+            local = local_page * args.page_size + local % args.page_size
+        valid &= local < lengths
+
+        # Invalid indices must fail even if a legal position has the same
+        # score as the clamped gather. Padded score values vary by backend.
+        row_bad = (~valid & (indices != -1)).any(dim=-1)
+        row_bad |= valid.sum(dim=-1) != lengths.squeeze(1).clamp_max(args.top_k)
+        ordered_indices = local.masked_fill(~valid, -1).sort(dim=-1).values
+        repeated = (ordered_indices[:, 1:] >= 0) & (
+            ordered_indices[:, 1:] == ordered_indices[:, :-1]
+        )
+        row_bad |= repeated.any(dim=-1)
+        selected = masked.gather(1, (local + starts).clamp(0, width - 1))
+        if args.return_values:
+            if output_scores is None:
+                row_bad.fill_(True)
+            else:
+                row_bad |= (valid & (output_scores != selected)).any(dim=-1)
+        scores = selected.masked_fill(~valid, float("-inf")).sort(dim=-1).values
+        row_bad |= (scores != reference).any(dim=-1)
+        mismatches = int(row_bad.sum().item())
+        if mismatches > 0:
+            pct = 100.0 * mismatches / num_rows
+            print(
+                f"[REFCHECK] Backend {backend}: {mismatches}/{num_rows} rows "
+                f"({pct:.1f}%) differ from torch.topk reference"
+            )
+            if not args.allow_output_mismatch:
+                raise AssertionError(f"[ERROR] Backend {backend} output mismatch")
+
+
 def testTopKVarlen(args):
     """Benchmark top_k_varlen with its runners: 'radix', 'radix_cutlass', 'gvr',
     'gvr_2', 'radix_filter', 'auto'.
@@ -202,6 +269,24 @@ def testTopKVarlen(args):
     if args.verbose >= 1:
         print("[INFO] Running testTopKVarlen")
         print(f"[INFO] FlashInfer version: {flashinfer.__version__}")
+
+    prefill = args.topk_mode == "prefill"
+    paged = args.page_size > 0
+    if args.page_size < 0:
+        raise ValueError("--page_size must be nonnegative")
+    if prefill:
+        if args.next_n != 1 or args.compress_ratio != 1 or paged:
+            raise ValueError(
+                "--topk_mode prefill takes no --next_n, --compress_ratio or --page_size"
+            )
+        if args.seq_len_distribution != "uniform":
+            raise ValueError(
+                "--topk_mode prefill requires --seq_len_distribution uniform"
+            )
+    elif args.chunk_len != 0:
+        raise ValueError("--chunk_len requires --topk_mode prefill")
+    if paged and args.return_values:
+        raise ValueError("--page_size output is indices only (no --return_values)")
 
     device = get_device(args)
     if args.generate_repro_command:
@@ -240,14 +325,6 @@ def testTopKVarlen(args):
         print("[ERROR] No backends to test. Exiting.")
         return res
 
-    prefill = args.topk_mode == "prefill"
-    paged = args.page_size > 0
-    if prefill and (next_n != 1 or compress_ratio != 1 or paged):
-        raise ValueError(
-            "--topk_mode prefill takes no --next_n, --compress_ratio or --page_size"
-        )
-    if paged and args.return_values:
-        raise ValueError("--page_size output is indices only (no --return_values)")
     if prefill or paged:
         # Windowed (row_starts) and paged-output modes are served by gvr_2 only
         # (topk_varlen.py backend docs); auto resolves to it.
@@ -302,7 +379,7 @@ def testTopKVarlen(args):
     if args.verbose >= 2:
         print(f"[VVERBOSE] {logits.shape = }, {seq_lens.shape = }, {top_k = }")
 
-    page_kwargs = {}
+    page_table = None
     if paged:
         # Each request owns a random permutation of distinct physical pages.
         pages_per_req = -(-width // args.page_size)
@@ -311,7 +388,6 @@ def testTopKVarlen(args):
             .view(batch_size, pages_per_req)
             .int()
         )
-        page_kwargs = dict(page_table=page_table, page_size=args.page_size)
 
     def run_backend(backend, logits):
         # radix / radix_cutlass / radix_filter are hint-free; gvr needs the hint,
@@ -327,7 +403,8 @@ def testTopKVarlen(args):
             return_values=args.return_values,
             backend=backend,
             load_balance=load_balance,
-            **page_kwargs,
+            page_table=page_table,
+            page_size=args.page_size if paged else None,
         )
 
     # One probe call per backend: the library's @backend_requirement problem
@@ -336,7 +413,9 @@ def testTopKVarlen(args):
     outputs = {}
     for backend in list(backends):
         try:
-            outputs[backend] = run_backend(backend, logits)[0].detach().clone()
+            output = run_backend(backend, logits)
+            if run_refcheck:
+                outputs[backend] = output
         except BackendSupportedError as e:
             reason = str(e)
         except ValueError as e:
@@ -374,41 +453,9 @@ def testTopKVarlen(args):
         logit_cols = num_rows * width
 
     if run_refcheck:
-        col_idx = torch.arange(width, device=device).unsqueeze(0)
-        masked = logits.float().masked_fill(
-            col_idx >= valid.unsqueeze(1), float("-inf")
-        )
-        ref_vals = torch.topk(masked, k=top_k, dim=-1).values.sort(dim=-1).values
+        _refcheck_topk(args, logits, valid, outputs, page_table=page_table)
 
-        if paged:
-            # Physical slot -> logical column of the row's own request.
-            ps = args.page_size
-            local_page = torch.empty(
-                page_table.numel(), dtype=torch.long, device=device
-            )
-            local_page[page_table.flatten().long()] = torch.arange(
-                page_table.shape[1], device=device
-            ).repeat(batch_size)
-        for backend, out_indices in outputs.items():
-            if paged:
-                slots = out_indices.long().clamp_min(0)
-                out_indices = torch.where(
-                    out_indices >= 0,
-                    local_page[slots // ps] * ps + slots % ps,
-                    out_indices.long(),
-                )
-            got = torch.gather(masked, 1, out_indices.long().clamp_min(0))
-            got = got.masked_fill(out_indices < 0, float("-inf")).sort(dim=-1).values
-            row_bad = ~((got == ref_vals) | (got.isinf() & ref_vals.isinf())).all(-1)
-            mismatches = int(row_bad.sum().item())
-            if mismatches > 0:
-                pct = 100.0 * mismatches / num_rows
-                print(
-                    f"[REFCHECK] Backend {backend}: {mismatches}/{num_rows} rows "
-                    f"({pct:.1f}%) differ from torch.topk reference"
-                )
-                if not args.allow_output_mismatch:
-                    raise AssertionError(f"[ERROR] Backend {backend} output mismatch")
+    output_itemsize = 4 + (input_dtype.itemsize if args.return_values else 0)
 
     for backend in backends:
         if len(backend_times[backend]) > 0:
@@ -422,7 +469,7 @@ def testTopKVarlen(args):
                 + batch_size * top_k * 4
                 # page-table read for paged output
                 + (page_table.numel() * 4 if paged else 0)
-                + num_rows * top_k * 4  # indices write (int32)
+                + num_rows * top_k * output_itemsize  # indices and optional scores
             )
             tb_per_sec = problem_bytes / (1e9 * median_time)
 
@@ -489,7 +536,9 @@ def _test_topk_varlen_prefill(args, backends, device):
     outputs = {}
     for backend in list(backends):
         try:
-            outputs[backend] = run_backend(backend, logits)[0].detach().clone()
+            output = run_backend(backend, logits)
+            if args.refcheck:
+                outputs[backend] = output
         except BackendSupportedError as e:
             reason = str(e)
         except ValueError as e:
@@ -517,36 +566,17 @@ def _test_topk_varlen_prefill(args, backends, device):
     }
 
     if args.refcheck:
-        col = torch.arange(num_cols, device=device).unsqueeze(0)
-        start = row_starts.long().unsqueeze(1)
-        in_window = (col >= start) & (col < start + seq_lens.long().unsqueeze(1))
-        masked = logits.float().masked_fill(~in_window, float("-inf"))
-        k = min(top_k, num_cols)
-        ref_vals = torch.topk(masked, k=k, dim=-1).values.sort(dim=-1).values
-        for backend, out_indices in outputs.items():
-            # Window-local positions -> logits columns.
-            cols = (out_indices.long() + start).clamp(0, num_cols - 1)
-            got = torch.gather(masked, 1, cols)
-            got = got.masked_fill(out_indices < 0, float("-inf"))
-            got = got.sort(dim=-1).values[:, -k:]
-            row_bad = ~((got == ref_vals) | (got.isinf() & ref_vals.isinf())).all(-1)
-            mismatches = int(row_bad.sum().item())
-            if mismatches > 0:
-                print(
-                    f"[REFCHECK] Backend {backend}: {mismatches}/{num_rows} rows "
-                    "differ from torch.topk reference"
-                )
-                if not args.allow_output_mismatch:
-                    raise AssertionError(f"[ERROR] Backend {backend} output mismatch")
+        _refcheck_topk(args, logits, seq_lens, outputs, row_starts=row_starts)
 
     window_cols = int(seq_lens.sum().item())
+    output_itemsize = 4 + (input_dtype.itemsize if args.return_values else 0)
     for backend in backends:
         median_time = np.median(backend_times[backend])
         std_time = np.std(backend_times[backend])
         problem_bytes = (
             window_cols * input_dtype.itemsize  # in-window logits read
             + num_rows * 8  # row_starts + seq_lens
-            + num_rows * top_k * 4  # indices write
+            + num_rows * top_k * output_itemsize  # indices and optional scores
         )
         tb_per_sec = problem_bytes / (1e9 * median_time)
         print_perf_metrics(backend, median_time, std_time, 0, tb_per_sec)

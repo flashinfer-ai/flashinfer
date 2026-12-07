@@ -110,10 +110,10 @@ def _trtllm_ragged_row_activity_kwargs(mode, q_seq_lens_cpu, kv_seq_lens_cpu):
 
 
 def _drop_backend(backends, backend, reason):
-    """Remove an unsupported backend while keeping CLI behavior non-fatal."""
+    """Remove every occurrence of an unsupported backend."""
     if backend in backends:
         print(f"[INFO] {backend} backend {reason}. Skipping.")
-        backends.remove(backend)
+        backends[:] = [candidate for candidate in backends if candidate != backend]
 
 
 def _drop_backends_without_mode(backends, args, window_ok, soft_cap_ok, sinks_ok):
@@ -141,6 +141,7 @@ def _has_ignored_mode_flags(args, consumed=()):
         "use_token_head_sf": args.use_token_head_sf,
         "use_fp16_softmax": args.use_fp16_softmax,
         "uses_spcompress": args.uses_spcompress,
+        "sparse_mla_top_k": getattr(args, "sparse_mla_top_k", 0) != 0,
         "skip_softmax_threshold_scale_factor": (
             args.skip_softmax_threshold_scale_factor is not None
         ),
@@ -326,11 +327,11 @@ def _prims_ts_decode_supports_head_dim(head_dim, q_dtype, *, is_nvfp4_kv):
 
 
 def _select_reference_output(outputs, priority):
-    """Return the first available reference backend and output."""
+    """Prefer a named reference, then fall back to a backend that ran."""
     for backend in priority:
         if backend in outputs:
             return backend, outputs[backend]
-    return None, None
+    return next(iter(outputs.items()), (None, None))
 
 
 def _context_reference_sample_points(qo_indptr_host, num_qo_heads, limit=8):
@@ -1519,6 +1520,43 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
     # Prepare wrappers
     backend_wrappers = {}
     resolved_backends = {}
+
+    def prepare_paged_wrapper(backend):
+        plan_kv_indptr = (
+            kv_indptr.clone().detach() if backend == "trtllm-gen" else kv_indptr
+        )
+        # fa2_tc is the FA2 backend with tensor cores enabled.
+        actual_backend = "fa2" if backend == "fa2_tc" else backend
+        wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            workspace_buffer,
+            "HND",
+            use_cuda_graph=is_cuda_graph_compatible,
+            use_tensor_cores=(backend not in ("fa2", "cudnn")),
+            paged_kv_indptr_buffer=plan_kv_indptr,
+            paged_kv_indices_buffer=kv_indices,
+            paged_kv_last_page_len_buffer=kv_last_page_len,
+            backend=actual_backend,
+        )
+        wrapper.plan(
+            plan_kv_indptr,
+            kv_indices,
+            kv_last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim_qk,
+            page_size,
+            q_data_type=q_dtype,
+            data_type=kv_dtype,
+            o_data_type=o_data_type,
+            block_tables=block_tables,
+            # Multi-token rows are a plan-time property.
+            q_len_per_req=s_qo,
+            **plan_mode_kwargs,
+            **({"use_token_head_sf": True} if args.use_token_head_sf else {}),
+        )
+        backend_wrappers[backend] = wrapper
+        resolved_backends[backend] = wrapper.resolved_backend
+
     for backend in list(backends):
         if backend in [
             "fa2",
@@ -1528,49 +1566,14 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
             "cudnn",
             "cute-dsl",
         ]:
-            plan_kv_indptr = (
-                kv_indptr.clone().detach() if backend == "trtllm-gen" else kv_indptr
-            )
-            # Map fa2_tc to fa2 for the actual backend parameter
-            # fa2_tc is a benchmark-specific name meaning "fa2 with tensor cores"
-            actual_backend = "fa2" if backend == "fa2_tc" else backend
-            backend_wrappers[backend] = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
-                workspace_buffer,
-                "HND",
-                use_cuda_graph=is_cuda_graph_compatible,
-                use_tensor_cores=(backend not in ("fa2", "cudnn")),
-                paged_kv_indptr_buffer=plan_kv_indptr,
-                paged_kv_indices_buffer=kv_indices,
-                paged_kv_last_page_len_buffer=kv_last_page_len,
-                backend=actual_backend,
-            )
-            plan_call = functools.partial(
-                backend_wrappers[backend].plan,
-                plan_kv_indptr,
-                kv_indices,
-                kv_last_page_len,
-                num_qo_heads,
-                num_kv_heads,
-                head_dim_qk,
-                page_size,
-                q_data_type=q_dtype,
-                data_type=kv_dtype,
-                o_data_type=o_data_type,
-                block_tables=block_tables,
-                # Multi-token rows are a plan-time property (the deprecated
-                # run-time q_len_per_req only validates against it).
-                q_len_per_req=s_qo,
-                **plan_mode_kwargs,
-                **({"use_token_head_sf": True} if args.use_token_head_sf else {}),
-            )
             if backend == "cute-dsl":
-                # The CuTe DSL backend compiles at plan(); a failed compile skips it.
-                if not _probe_backend(backend, plan_call):
+                # Construction imports CuTe DSL, and plan() can compile kernels.
+                if not _probe_backend(
+                    backend, functools.partial(prepare_paged_wrapper, backend)
+                ):
                     backends.remove(backend)
-                    continue
             else:
-                plan_call()
-            resolved_backends[backend] = backend_wrappers[backend].resolved_backend
+                prepare_paged_wrapper(backend)
         elif backend == "trtllm-native":
             # backend="auto" in trtllm_batch_decode_with_kv_cache (decode.py)
             resolved_backends[backend] = (
@@ -2197,7 +2200,12 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
             _drop_backend(
                 backends, "batch-attention", "requires one fp16/bf16 q/kv/out dtype"
             )
-        elif max(head_dim_qk, head_dim_vo) > 256:
+        elif head_dim_qk != head_dim_vo:
+            # The packed cache allocates K and V at the same width.
+            _drop_backend(
+                backends, "batch-attention", "requires head_dim_qk == head_dim_vo"
+            )
+        elif head_dim_qk > 256:
             _drop_backend(backends, "batch-attention", "requires head_dim <= 256")
     if "trtllm-fmha-v2" in backends and is_nvfp4_kv:
         print("[INFO] trtllm-fmha-v2 backend does not support NVFP4. Skipping.")
@@ -2258,7 +2266,10 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
     # Sliding windows on fmha-v2 / prims-ts require causal masking.
     window_ok = ["fa2", "fa3", "auto", "trtllm-gen", "trtllm-native", "cute-dsl"]
     if causal:
-        window_ok += ["trtllm-fmha-v2", "prims-ts"]
+        window_ok.append("prims-ts")
+        # The FMHAv2 launcher uses full causal masking for a zero window.
+        if args.window_left > 0:
+            window_ok.append("trtllm-fmha-v2")
     _drop_backends_without_mode(
         backends,
         args,
@@ -2592,20 +2603,19 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
     backend_wrappers = {}
     resolved_backends = {}
     if "cute-dsl" in backends:
-        # The CuTe DSL backend compiles at plan(); a failed compile skips it.
-        cute_dsl_wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
-            workspace_buffer,
-            "HND",
-            use_cuda_graph=is_cuda_graph_compatible,
-            qo_indptr_buf=qo_indptr,
-            paged_kv_indptr_buf=kv_indptr,
-            paged_kv_indices_buf=kv_indices,
-            paged_kv_last_page_len_buf=kv_last_page_len,
-            backend="cute-dsl",
-        )
-        if _probe_backend(
-            "cute-dsl",
-            lambda: cute_dsl_wrapper.plan(
+        # Construction imports CuTe DSL, and plan() can compile kernels.
+        def prepare_cute_dsl():
+            wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+                workspace_buffer,
+                "HND",
+                use_cuda_graph=is_cuda_graph_compatible,
+                qo_indptr_buf=qo_indptr,
+                paged_kv_indptr_buf=kv_indptr,
+                paged_kv_indices_buf=kv_indices,
+                paged_kv_last_page_len_buf=kv_last_page_len,
+                backend="cute-dsl",
+            )
+            wrapper.plan(
                 qo_indptr,
                 kv_indptr,
                 kv_indices,
@@ -2619,9 +2629,10 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
                 kv_data_type=kv_dtype,
                 o_data_type=o_data_type,
                 **plan_mode_kwargs,
-            ),
-        ):
-            backend_wrappers["cute-dsl"] = cute_dsl_wrapper
+            )
+            backend_wrappers["cute-dsl"] = wrapper
+
+        if _probe_backend("cute-dsl", prepare_cute_dsl):
             resolved_backends["cute-dsl"] = "cute-dsl"
         else:
             backends.remove("cute-dsl")
@@ -2816,6 +2827,7 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
                 q_scale=q_scale,
                 k_scale=k_scale,
                 v_scale=v_scale,
+                kv_cache_sf=kv_cache_sf,
                 enable_pdl=args.enable_pdl,
                 out=out,
             )
@@ -3125,29 +3137,23 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
                     f"max_abs_error={graph_max_abs_error:.6g}"
                 )
 
-    # When cases where FA2 is not available, try to find an alternative reference
-    # Priority: cudnn > cudnn-native > trtllm-gen > trtllm-native > trtllm-fmha-v2
     if run_refcheck and not has_reference_output and len(tested_backends) > 1:
-        reference_priority = [
-            "cudnn",
-            "cudnn-native",
-            "trtllm-gen",
-            "trtllm-native",
-            "trtllm-fmha-v2",
-            "auto",
-            "prims-ts",
-            "cute-dsl",
-        ]
-        for candidate in reference_priority:
-            if candidate in tested_backends:
-                has_reference_output = True
-                reference_backend = candidate
-                reference_output = outputs[candidate]
-                if args.verbose >= 1:
-                    print(
-                        f"[INFO] FA2 not available for reference. Using {candidate} as reference backend for cross-comparison."
-                    )
-                break
+        reference_backend, reference_output = _select_reference_output(
+            outputs,
+            (
+                "cudnn",
+                "cudnn-native",
+                "trtllm-gen",
+                "trtllm-native",
+                "trtllm-fmha-v2",
+                "auto",
+                "prims-ts",
+                "cute-dsl",
+            ),
+        )
+        has_reference_output = reference_backend is not None
+        if has_reference_output and args.verbose >= 1:
+            print(f"[INFO] Using {reference_backend} for cross-backend refcheck.")
 
     if len(tested_backends) > 1:
         if run_refcheck and has_reference_output:
@@ -3850,8 +3856,17 @@ def testBatchPrefillWithRaggedKVCacheWrapper(args):
         out,
     ):
         if backend in ["cutlass", "fa2", "fa3", "trtllm-gen", "auto", "cutile"]:
+            # These kernels consume raw mixed-dtype FP8 K/V. Restore the
+            # calibration used to quantize them, including through auto.
+            calibration = (
+                {"k_scale": k_scale, "v_scale": v_scale}
+                if resolved_backends[backend] in ("fa2", "fa3")
+                and q_scale is None
+                and k_scale is not None
+                else {}
+            )
             return backend_wrappers[backend].run_return_lse(
-                q, k, v, enable_pdl=args.enable_pdl, out=out
+                q, k, v, enable_pdl=args.enable_pdl, out=out, **calibration
             )[0]
         elif backend == "cute-dsl-prims":
             return backend_wrappers[backend].run(
@@ -4410,82 +4425,52 @@ def testAppendPagedKVCache(args):
         )
         sf_a = sf_b = None
 
-    slot_mapping = None
-    if args.slot_mapping:
+    append_rows = (append_a, append_b, batch_indices, positions)
+    page_metadata = (kv_indices, kv_indptr, kv_last_page_len)
+    append_kwargs = {} if is_mla else {"kv_layout": kv_layout}
+    if is_mla and is_nvfp4:
+        run_append = flashinfer.nvfp4_quantize_append_paged_mla_kv_cache
+        append_args = (
+            *append_rows,
+            cache_a,
+            sf_a,
+            cache_b,
+            *page_metadata,
+            scale_a,
+            scale_b,
+        )
+    elif is_mla:
+        run_append = flashinfer.append_paged_mla_kv_cache
+        append_args = (*append_rows, cache_a, cache_b, *page_metadata)
+    elif args.slot_mapping:
+        run_append = flashinfer.nvfp4_quantize_append_paged_kv_cache_with_slot_mapping
         page_ids = kv_indices[kv_indptr[batch_indices.long()] + positions // page_size]
         slot_mapping = (page_ids * page_size + positions % page_size).int()
-        k_scale_t = torch.tensor([scale_a], dtype=torch.float32, device=device)
-        v_scale_t = torch.tensor([scale_b], dtype=torch.float32, device=device)
-
-    def run_append():
-        if is_mla and is_nvfp4:
-            flashinfer.nvfp4_quantize_append_paged_mla_kv_cache(
-                append_a,
-                append_b,
-                batch_indices,
-                positions,
-                cache_a,
-                sf_a,
-                cache_b,
-                kv_indices,
-                kv_indptr,
-                kv_last_page_len,
-                scale_a,
-                scale_b,
-            )
-        elif is_mla:
-            flashinfer.append_paged_mla_kv_cache(
-                append_a,
-                append_b,
-                batch_indices,
-                positions,
-                cache_a,
-                cache_b,
-                kv_indices,
-                kv_indptr,
-                kv_last_page_len,
-            )
-        elif args.slot_mapping:
-            flashinfer.nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
-                append_a,
-                append_b,
-                slot_mapping,
-                (cache_a, cache_b),
-                (sf_a, sf_b),
-                k_scale_t,
-                v_scale_t,
-                kv_layout=kv_layout,
-            )
-        elif is_nvfp4:
-            flashinfer.nvfp4_quantize_append_paged_kv_cache(
-                append_a,
-                append_b,
-                batch_indices,
-                positions,
-                (cache_a, cache_b),
-                (sf_a, sf_b),
-                kv_indices,
-                kv_indptr,
-                kv_last_page_len,
-                scale_a,
-                scale_b,
-                kv_layout=kv_layout,
-            )
-        else:
-            flashinfer.append_paged_kv_cache(
-                append_a,
-                append_b,
-                batch_indices,
-                positions,
-                (cache_a, cache_b),
-                kv_indices,
-                kv_indptr,
-                kv_last_page_len,
-                kv_layout=kv_layout,
-            )
+        append_args = (
+            append_a,
+            append_b,
+            slot_mapping,
+            (cache_a, cache_b),
+            (sf_a, sf_b),
+            torch.tensor([scale_a], dtype=torch.float32, device=device),
+            torch.tensor([scale_b], dtype=torch.float32, device=device),
+        )
+    elif is_nvfp4:
+        run_append = flashinfer.nvfp4_quantize_append_paged_kv_cache
+        append_args = (
+            *append_rows,
+            (cache_a, cache_b),
+            (sf_a, sf_b),
+            *page_metadata,
+            scale_a,
+            scale_b,
+        )
+    else:
+        run_append = flashinfer.append_paged_kv_cache
+        append_args = (*append_rows, (cache_a, cache_b), *page_metadata)
 
     if args.refcheck:
-        run_append()
+        run_append(*append_args, **append_kwargs)
         if is_nvfp4:
             print("[INFO] refcheck skipped for NVFP4 quantize-append (lossy write).")
         else:
@@ -4515,6 +4500,8 @@ def testAppendPagedKVCache(args):
         enable_cupti=args.use_cupti,
         use_cuda_graph=not args.no_cuda_graph,
         cold_l2_cache=True,
+        input_args=append_args,
+        input_kwargs=append_kwargs,
     )
     median_time = np.median(times)
     std_time = np.std(times)
@@ -4604,16 +4591,20 @@ def testMergeStates(args):
         seq_len, num_states, num_heads, head_dim, device=device, dtype=v_dtype
     )
     s = torch.randn(seq_len, num_states, num_heads, device=device, dtype=torch.float32)
-    v_a, v_b = v[:, 0].contiguous(), v[:, 1].contiguous()
-    s_a, s_b = s[:, 0].contiguous(), s[:, 1].contiguous()
-
-    def run_merge():
-        if num_states == 2:
-            return flashinfer.merge_state(v_a, s_a, v_b, s_b)
-        return flashinfer.merge_states(v, s)
+    if num_states == 2:
+        run_merge = flashinfer.merge_state
+        merge_args = (
+            v[:, 0].contiguous(),
+            s[:, 0].contiguous(),
+            v[:, 1].contiguous(),
+            s[:, 1].contiguous(),
+        )
+    else:
+        run_merge = flashinfer.merge_states
+        merge_args = (v, s)
 
     if args.refcheck:
-        v_out, s_out = run_merge()
+        v_out, _ = run_merge(*merge_args)
         s_max = s.amax(dim=1, keepdim=True)
         w = torch.exp2(s - s_max)  # flashinfer LSE is base-2
         v_ref = (v.float() * w.unsqueeze(-1)).sum(1) / w.sum(1).unsqueeze(-1)
@@ -4634,6 +4625,7 @@ def testMergeStates(args):
         enable_cupti=args.use_cupti,
         use_cuda_graph=not args.no_cuda_graph,
         cold_l2_cache=True,
+        input_args=merge_args,
     )
     median_time = np.median(times)
     std_time = np.std(times)
@@ -4696,7 +4688,7 @@ def testBatchMLAPagedAttentionWrapper(args):
     rtol = 2e-1
     atol = 1e-2
     res = []
-    if _has_ignored_mode_flags(args, ("use_fp16_softmax",)):
+    if _has_ignored_mode_flags(args, ("use_fp16_softmax", "sparse_mla_top_k")):
         return res
 
     # Handle different query data types.
@@ -4864,11 +4856,8 @@ def testBatchMLAPagedAttentionWrapper(args):
                 _drop_backend(
                     backends, backend, "does not run token-sparse MLA in this benchmark"
                 )
-    if args.use_fp16_softmax and "trtllm-native" in backends:
-        if get_compute_capability(device) != (10, 7):
-            _drop_backend(
-                backends, "trtllm-native", "supports use_fp16_softmax on SM107 only"
-            )
+    # Only the direct trtllm-native runner forwards this option.
+    _drop_backends_without_trtllm_knobs(backends, args, device, ("trtllm-native",))
     if s_qo > 1:
         for backend in ("fa2", "fa3", "cutlass"):
             _drop_backend(
@@ -5040,6 +5029,37 @@ def testBatchMLAPagedAttentionWrapper(args):
     # routines, but MLA CSR metadata requires one KV length per request.
     mla_kv_len_arr = actual_seq_lens_kv.flatten()
     backend_wrappers = {}
+
+    def plan_dense_wrapper(backend):
+        wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
+            float_workspace_buffer=workspace_buffer,
+            use_cuda_graph=is_cuda_graph_compatible,
+            backend=backend,
+        )
+        wrapper.plan(
+            metadata=flashinfer.mla.MLAPlanMetadata.dense(
+                cum_seq_lens_q=qo_indptr,
+                block_tables=block_tables,
+                seq_lens=mla_kv_len_arr,
+                max_q_len=s_qo,
+            ),
+            num_heads=num_qo_heads,
+            head_dim_ckv=head_dim_ckv,
+            head_dim_kpe=head_dim_kpe,
+            page_size=page_size,
+            causal=causal,
+            sm_scale=sm_scale,
+            q_data_type=q_dtype,
+            kv_data_type=kv_dtype,
+            output_dtype=(
+                torch.float8_e4m3fn
+                if backend == "cute-dsl-rubin-mtp"
+                else torch.bfloat16
+            ),
+            enable_pdl=(args.enable_pdl if backend == "trtllm-gen" else None),
+        )
+        backend_wrappers[backend] = wrapper
+
     for backend in list(backends):
         if backend in ["fa2", "fa3", "cutlass"]:
             backend_wrappers[backend] = flashinfer.mla.BatchMLAPagedAttentionWrapper(
@@ -5067,43 +5087,10 @@ def testBatchMLAPagedAttentionWrapper(args):
                     kv_data_type=kv_dtype,
                 )
         elif backend in ("cutile", "trtllm-gen", "cute-dsl-rubin-mtp"):
-            # Wrapper-native backends planned from the canonical dense metadata
-            # and run on packed [total_q, H, ckv + kpe] / [pages, page, ckv + kpe]
-            # tensors. cute-dsl-rubin-mtp (SM107) writes FP8 output.
-            backend_wrappers[backend] = flashinfer.mla.BatchMLAPagedAttentionWrapper(
-                float_workspace_buffer=workspace_buffer,
-                use_cuda_graph=is_cuda_graph_compatible,
-                backend=backend,
-            )
-            plan_call = lambda backend=backend: backend_wrappers[backend].plan(
-                metadata=flashinfer.mla.MLAPlanMetadata.dense(
-                    cum_seq_lens_q=qo_indptr,
-                    block_tables=block_tables,
-                    seq_lens=mla_kv_len_arr,
-                    max_q_len=s_qo,
-                ),
-                num_heads=num_qo_heads,
-                head_dim_ckv=head_dim_ckv,
-                head_dim_kpe=head_dim_kpe,
-                page_size=page_size,
-                causal=causal,
-                sm_scale=sm_scale,
-                q_data_type=q_dtype,
-                kv_data_type=kv_dtype,
-                output_dtype=(
-                    torch.float8_e4m3fn
-                    if backend == "cute-dsl-rubin-mtp"
-                    else torch.bfloat16
-                ),
-                enable_pdl=(args.enable_pdl if backend == "trtllm-gen" else None),
-            )
-            if backend in ("cute-dsl-rubin-mtp", "cutile"):
-                # CuTe DSL compiles at plan(); cutile needs cuda-tile + tileiras
-                # in the environment. A failed plan skips the backend.
-                if not _probe_backend(backend, plan_call):
-                    backends.remove(backend)
-            else:
-                plan_call()
+            # Optional toolchains and the native kernel selector can reject
+            # the configuration during construction or planning.
+            if not _probe_backend(backend, lambda: plan_dense_wrapper(backend)):
+                backends.remove(backend)
 
     if q_dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
         q = q.to(q_dtype)
@@ -5330,45 +5317,31 @@ def testBatchMLAPagedAttentionWrapper(args):
             print(f"[ERROR] Unsupported backend: {backend}")
             return None
 
-    # Autotune warmup: pre-tunes supported backends so the steady-state bench
-    # reflects the chosen tactic rather than the fallback. Only the ``auto``
-    # backend has runner choice today (it profiles both trtllm-gen and cute-dsl
-    # internally).
-    autotune_supported_backends = {"auto"}
+    # Autotune can reject the case while choosing a runner. Keep warmup and the
+    # normal dispatch in the same rejection probe for that backend.
+    enable_autotune = getattr(args, "autotune", False)
     cache_path = getattr(args, "autotune_cache", None)
-    if getattr(args, "autotune", False):
-        warmup_iters = (
-            args.dry_run_iters if args.dry_run_iters and args.dry_run_iters > 0 else 10
-        )
-        for cur_backend in backends:
-            if cur_backend in autotune_supported_backends:
-                if args.verbose >= 1:
-                    print(
-                        f"[INFO] Autotune warmup for BatchMLAPagedAttentionWrapper "
-                        f"backend={cur_backend}: {warmup_iters} iters"
-                    )
-                workspace_buffer.zero_()
-                with autotune(True, cache=cache_path):
-                    for _ in range(warmup_iters):
-                        run_backend_wrapper(
-                            cur_backend,
-                            q_nope,
-                            q_pe,
-                            ckv_cache,
-                            kpe_cache,
-                            q,
-                            kv_cache,
-                            workspace_buffer,
-                            block_tables,
-                            actual_seq_lens_kv,
-                            direct_out,
-                        )
-    elif cache_path:
+    if cache_path and not enable_autotune:
         with autotune(False, cache=cache_path):
             pass
 
+    def prepare_backend(backend, runtime_args):
+        if enable_autotune and backend == "auto":
+            warmup_iters = args.dry_run_iters if (args.dry_run_iters or 0) > 0 else 10
+            if args.verbose >= 1:
+                print(
+                    "[INFO] Autotune warmup for BatchMLAPagedAttentionWrapper "
+                    f"backend={backend}: {warmup_iters} iters"
+                )
+            with autotune(True, cache=cache_path):
+                for _ in range(warmup_iters):
+                    run_backend_wrapper(backend, *runtime_args)
+            workspace_buffer.zero_()
+        run_backend_wrapper(backend, *runtime_args)
+
     has_reference_output = False
     reference_backend = None
+    output_specs = {}
     # Iterate over each backend:
     for cur_backend in backends:
         # Clear workspace buffer to prevent unexpected interactions between backends.
@@ -5400,23 +5373,21 @@ def testBatchMLAPagedAttentionWrapper(args):
             if direct_backend
             else None
         )
-        # The direct-API backends accept or refuse a shape only when called
-        # (no cubin / no kernel for this head count or page size): probe.
+        runtime_args = (
+            runtime_q_nope,
+            runtime_q_pe,
+            runtime_ckv_cache,
+            runtime_kpe_cache,
+            runtime_q,
+            runtime_kv_cache,
+            runtime_workspace,
+            block_tables,
+            actual_seq_lens_kv,
+            runtime_out,
+        )
+        # A provider can reject a shape or cubin at dispatch.
         if direct_backend and not _probe_backend(
-            cur_backend,
-            lambda: run_backend_wrapper(
-                cur_backend,
-                runtime_q_nope,
-                runtime_q_pe,
-                runtime_ckv_cache,
-                runtime_kpe_cache,
-                runtime_q,
-                runtime_kv_cache,
-                runtime_workspace,
-                block_tables,
-                actual_seq_lens_kv,
-                runtime_out,
-            ),
+            cur_backend, lambda: prepare_backend(cur_backend, runtime_args)
         ):
             continue
         if run_refcheck:
@@ -5426,21 +5397,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 # cannot pass by matching the previous backend's result.
                 runtime_out.fill_(float("nan"))
             outputs[cur_backend] = (
-                run_backend_wrapper(
-                    cur_backend,
-                    runtime_q_nope,
-                    runtime_q_pe,
-                    runtime_ckv_cache,
-                    runtime_kpe_cache,
-                    runtime_q,
-                    runtime_kv_cache,
-                    runtime_workspace,
-                    block_tables,
-                    actual_seq_lens_kv,
-                    runtime_out,
-                )
-                .detach()
-                .clone()
+                run_backend_wrapper(cur_backend, *runtime_args).detach().clone()
             )
             if cur_backend == "fa2":
                 has_reference_output = True
@@ -5487,6 +5444,12 @@ def testBatchMLAPagedAttentionWrapper(args):
                 runtime_kv_cache,
                 runtime_out,
             ),
+        )
+        # The legacy wrappers allocate an output matching q_nope.
+        output_tensor = runtime_out if runtime_out is not None else q_nope
+        output_specs[cur_backend] = (
+            output_tensor.dtype,
+            output_tensor.numel() * output_tensor.element_size(),
         )
 
     # Perform reference check
@@ -5595,9 +5558,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 actual_kv_tokens * (head_dim_ckv + head_dim_kpe) * kv_elem_size
             )
 
-            # Output bytes: batch_size * num_heads * head_dim_ckv
-            o_elem_size = torch.empty((), dtype=torch.bfloat16).element_size()
-            o_mem_bytes = batch_size * s_qo * num_qo_heads * head_dim_ckv * o_elem_size
+            out_dtype, o_mem_bytes = output_specs[backend]
 
             total_mem_bytes = q_mem_bytes + kv_mem_bytes + o_mem_bytes
             tb_per_sec = total_mem_bytes / (median_time * 1e9)
@@ -5646,6 +5607,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 cur_res["causal"] = causal
                 cur_res["q_dtype"] = q_dtype
                 cur_res["kv_dtype"] = kv_dtype
+                cur_res["out_dtype"] = out_dtype
                 cur_res["avg_actual_seq_len"] = avg_seq_len_kv
                 cur_res["random_actual_seq_len"] = args.random_actual_seq_len
                 # Leave empty (null) when not explicitly overridden so legacy
@@ -5656,10 +5618,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 if mla_cute_dsl_impl_arg is not None:
                     cur_res["cute_dsl_impl"] = mla_cute_dsl_impl_arg
                 cur_res["sparse_mla_top_k"] = sparse_mla_top_k
-                # use_fp16_softmax only reaches the trtllm-native call.
-                cur_res["use_fp16_softmax"] = bool(
-                    args.use_fp16_softmax and backend == "trtllm-native"
-                )
+                cur_res["use_fp16_softmax"] = args.use_fp16_softmax
                 # Same null-preserving rule for the prims-ts skip-correction threshold.
                 if backend == "prims-ts" and mla_softmax_rescale_threshold_log2 != 0.0:
                     cur_res["softmax_rescale_threshold_log2"] = (

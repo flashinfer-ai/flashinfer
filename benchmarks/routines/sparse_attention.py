@@ -70,11 +70,6 @@ _ROUTINE_BACKENDS = {
         "vsa_sm120_blk64",
     ],
 }
-# Backend used when a line passes no --backends.
-_DEFAULT_BACKEND = {
-    "paged_mqa_logits": "cute-dsl",
-    "BlockSparseAttentionWrapper": "cutile",
-}
 _MSA_ROUTINES = (
     "MSAProxyScore",
     "MSASparseAttention",
@@ -124,7 +119,7 @@ def parse_sparse_attention_args(line, parser):
             "MSASparseDecode also takes 'trtllm-gen' "
             "(trtllm_batch_decode_with_kv_cache block-sparse). "
             "Default: cudsl for MSA, cute-dsl for paged_mqa_logits, cutile for "
-            "BlockSparseAttentionWrapper."
+            "BlockSparseAttentionWrapper (vsa_sm120_blk64 on SM120/SM121)."
         ),
     )
     parser.add_argument("--batch_size", type=int, default=1, help="Number of requests.")
@@ -203,8 +198,7 @@ def parse_sparse_attention_args(line, parser):
     parser.add_argument(
         "--page_size",
         type=int,
-        default=64,
-        help="paged_mqa_logits: KV block size of the fused paged cache.",
+        help="paged_mqa_logits: KV block size of the fused paged cache (default 64).",
     )
     parser.add_argument(
         "--block_r",
@@ -225,8 +219,15 @@ def parse_sparse_attention_args(line, parser):
         help="Block-sparse wrappers: fraction of KV blocks attended per query block row.",
     )
     args = parser.parse_args(line)
-    if args.backends is None:
-        args.backends = [_DEFAULT_BACKEND.get(args.routine, "cudsl")]
+    if args.backends is None and args.routine != "BlockSparseAttentionWrapper":
+        args.backends = ["cute-dsl" if args.routine == "paged_mqa_logits" else "cudsl"]
+    if args.routine == "paged_mqa_logits":
+        if args.page_size is None:
+            args.page_size = 64
+    else:
+        if args.page_size is not None:
+            raise ValueError("--page_size can only be set for paged_mqa_logits")
+        args.page_size = BLK_KV if args.kv_layout != "flat" else 0
     if args.s_qo is None:
         args.s_qo = 1 if args.routine == "MSASparseDecode" else 4096
     if args.verbose >= 1:
@@ -240,8 +241,13 @@ def parse_sparse_attention_args(line, parser):
 def _resolve_backends(args, device):
     """Drop backends the routine does not implement or the cc whitelist excludes."""
     supported = _ROUTINE_BACKENDS[args.routine]
+    backends = args.backends
+    if backends is None:
+        # The block-sparse default depends on the device, which parse time lacks.
+        cc = get_compute_capability(device)
+        backends = ["vsa_sm120_blk64" if cc in ((12, 0), (12, 1)) else "cutile"]
     out = []
-    for b in args.backends:
+    for b in backends:
         if b in supported:
             out.append(b)
         else:
@@ -254,14 +260,25 @@ def _resolve_backends(args, device):
     return out
 
 
+def _causal_query_blocks(s_qo, s_kv):
+    """Count the KV blocks intersecting the right-aligned query positions."""
+    return (s_kv - 1) // BLK_KV - (s_kv - s_qo) // BLK_KV + 1
+
+
 def _msa_decline(args, backend, cc):
     """Reason the library route for ``backend`` does not serve this MSA case on
-    ``cc``, or None. Only arch-determined dtype/layout splits are checked here;
-    shape limits are left to the library so a bad testlist line still fails."""
+    ``cc``, or None. Check known dtype/layout splits and whether the benchmark
+    can construct equivalent masks. Leave other shape limits to the library."""
     nvfp4 = args.kv_dtype == "nvfp4"
     if backend == "trtllm-gen":
         if args.kv_layout != "paged" or args.kv_dtype != args.q_dtype:
             return "trtllm-gen block-sparse decode is benchmarked on paged KV with kv_dtype == q_dtype"
+        if args.s_qo > 1 and not args.causal:
+            return "trtllm-gen always applies a causal mask to multi-token decode"
+        if not 1 <= args.s_qo <= args.s_kv:
+            return "trtllm-gen requires 1 <= s_qo <= s_kv"
+        if args.causal and args.topk < _causal_query_blocks(args.s_qo, args.s_kv):
+            return "topk is too small to retain every KV block in the causal query span"
         return None
     if cc[0] == 10:
         if nvfp4 and args.kv_layout != "paged":
@@ -286,7 +303,7 @@ def _rand_q2k(
     device,
     *,
     causal_valid=False,
-    per_request=False,
+    required_suffix_blocks=0,
 ):
     """Random ascending, -1-padded block selection (msa_topk_select output format),
     shape ``(num_kv_heads, batch_size * s_qo, topk)``.
@@ -294,12 +311,12 @@ def _rand_q2k(
     Default: an independent random subset of all KV blocks per (head, token).
     ``causal_valid``: token i of a request sits at ``s_kv - s_qo + i`` and picks
     only blocks at or before its own, always including its own.
-    ``per_request``: one selection per (head, request), always including the
-    last block, shared by the request's ``s_qo`` decode tokens.
+    ``required_suffix_blocks``: one selection per (head, request), shared by
+    its ``s_qo`` decode tokens, with this many trailing blocks always retained.
     """
     nb = -(-s_kv // BLK_KV)
     total_q = batch_size * s_qo
-    rows = batch_size if per_request else total_q
+    rows = batch_size if required_suffix_blocks else total_q
     score = torch.rand(num_kv_heads, rows, nb, device=device)
     blk = torch.arange(nb, device=device)
     if causal_valid:
@@ -307,15 +324,15 @@ def _rand_q2k(
         own = pos // BLK_KV
         score = score.masked_fill(blk[None, None, :] > own[None, :, None], -1.0)
         score = score.masked_fill(blk[None, None, :] == own[None, :, None], 2.0)
-    elif per_request:
-        score[..., nb - 1] = 2.0
+    elif required_suffix_blocks:
+        score[..., -required_suffix_blocks:] = 2.0
     nsel = min(topk, nb)
     top = score.topk(nsel, dim=-1)
     idx = torch.where(top.values >= 0, top.indices, nb).sort(dim=-1).values
     idx = torch.where(idx == nb, -1, idx).to(torch.int32)
     out = torch.full((num_kv_heads, rows, topk), -1, dtype=torch.int32, device=device)
     out[..., :nsel] = idx
-    if per_request:
+    if required_suffix_blocks:
         out = out.repeat_interleave(s_qo, dim=1)
     return out.contiguous()
 
@@ -478,6 +495,7 @@ def _record(
     cur["total_kv"] = total_kv
     cur["s_qo"] = args.s_qo
     cur["s_kv"] = args.s_kv
+    cur["page_size"] = args.page_size
     cur["head_dim_qk"] = args.head_dim
     cur["head_dim_vo"] = args.head_dim
     cur["causal"] = args.causal
@@ -787,7 +805,16 @@ def testMSASparseDecode(args):
     kv_dtype = dtype_str_to_torch_dtype(args.kv_dtype)
     total_q, total_kv = bs * seqlen_q, bs * s_kv
     q = _rand_q(total_q, Hq, device, q_dtype)
-    q2k = _rand_q2k(bs, seqlen_q, s_kv, Hkv, args.topk, device, per_request=True)
+    # TRT-LLM masks over compacted KV positions. Retaining every block in the
+    # query span preserves its original right alignment after compaction.
+    suffix_blocks = (
+        _causal_query_blocks(seqlen_q, s_kv)
+        if args.causal and "trtllm-gen" in backends
+        else 1
+    )
+    q2k = _rand_q2k(
+        bs, seqlen_q, s_kv, Hkv, args.topk, device, required_suffix_blocks=suffix_blocks
+    )
     k_in, v_in, extra, planar = _msa_kv(args, device, q_dtype, kv_dtype, cc)
     if args.kv_layout == "flat":
         extra = dict(cu_seqlens_k=_cu_seqlens(bs, s_kv, device), **extra)
@@ -1085,10 +1112,12 @@ def testPagedMqaLogits(args):
                 tb_per_sec=nbytes / (1e9 * median),
                 total_q=bs * next_n,
                 total_kv=bs * s_kv,
+                s_qo=next_n,
+                num_kv_heads=1,
+                causal=True,
                 q_dtype=mqa_type,
                 kv_dtype=mqa_type,
                 topk=0,
-                page_size=args.page_size,
             )
         )
     return res
@@ -1183,8 +1212,8 @@ def testBlockSparseAttentionWrapper(args):
                 total_q=M,
                 total_kv=N,
                 causal=False,
+                kv_dtype=args.q_dtype,  # The wrapper uses one input dtype for Q/K/V.
                 topk=nnz,
-                page_size=0,
             )
         )
     _refcheck(args, outputs)
