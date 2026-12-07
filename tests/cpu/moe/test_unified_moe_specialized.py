@@ -349,7 +349,11 @@ def _stub_binding(monkeypatch):
     runner = SpecializedMoERunner(config, torch.device("cuda", 0))
     kernel = _StubKernel(config, runner.device)
     runner.kernels = [kernel]
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
     weights = SimpleNamespace(native_views={kernel.weight_view: {}})
     return runner, kernel, act, weights
 
@@ -380,7 +384,9 @@ def test_reset_winner_forgets_eager_admissions(monkeypatch):
     assert kernel.eager_num_tokens == {6} and runner._admitted_by == {6: kernel}
     layer = SimpleNamespace(
         runners=[runner],
-        _winners=OrderedDict({(8, act.routing_input_mode, (0,)): (runner, -1)}),
+        _winners=OrderedDict(
+            {(8, 128, act.routing_input_mode, (0,), ()): (runner, -1)}
+        ),
         _last_winner_backend=runner.backend_key,
     )
     MoELayer.reset_winner(layer)
@@ -516,16 +522,20 @@ def test_capture_selection_never_takes_the_full_pool_entry(monkeypatch):
     layer = _cpu_layer(plain, special)
     capturing = [True]
     timed = _bench_outside_capture(monkeypatch, capturing, _cost)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "plain"
     assert timed == []  # one candidate left in capture: nothing is timed
-    assert [key[2] for key in layer._winners] == [(0,)]
+    assert [key[3] for key in layer._winners] == [(0,)]
 
     capturing[0] = False
     assert layer(act, None) == "specialized"
     assert timed == ["plain", "specialized"]
-    assert [key[2] for key in layer._winners] == [(0,), (0, 1)]
+    assert [key[3] for key in layer._winners] == [(0,), (0, 1)]
 
     # a later capture of the bucket replays the eager selection
     capturing[0] = True
@@ -544,7 +554,11 @@ def test_capture_pick_is_selected_again_outside_capture(monkeypatch):
     layer = _cpu_layer(slow, fast)
     capturing = [True]
     timed = _bench_outside_capture(monkeypatch, capturing, _cost)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "slow" and timed == []
     assert layer(act, None) == "slow" and timed == []  # cached for captures
@@ -552,8 +566,8 @@ def test_capture_pick_is_selected_again_outside_capture(monkeypatch):
     capturing[0] = False
     assert layer(act, None) == "fast"
     assert timed == ["slow", "fast"]
-    assert [key[2] for key in layer._winners] == [(0, 1)]
-    assert type(layer._winners[(8, act.routing_input_mode, (0, 1), ())]) is tuple
+    assert [key[3] for key in layer._winners] == [(0, 1)]
+    assert type(layer._winners[(8, 128, act.routing_input_mode, (0, 1), ())]) is tuple
 
     capturing[0] = True
     assert layer(act, None) == "fast" and len(timed) == 2
@@ -593,7 +607,11 @@ def test_capture_is_checked_on_the_layer_device(monkeypatch):
 
     layer = _cpu_layer(_layer_runner("slow", cost=2.0), _layer_runner("fast", 1.0))
     layer.device = torch.device("cuda", 1)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "slow" and timed == []
     assert [type(w) for w in layer._winners.values()] == [layer_module._CaptureWinner]
@@ -614,7 +632,11 @@ def test_capture_miss_under_autotune_does_not_profile(monkeypatch, candidates):
     layer.tuner.is_tuning_mode = True  # flashinfer.autotune(True)
     capturing = [True]
     timed = _bench_outside_capture(monkeypatch, capturing, _cost)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "slow"
     assert timed == [] and layer.tuner.tuned == []
@@ -648,7 +670,11 @@ def test_capture_miss_does_not_precompile(monkeypatch, candidates):
         runner._precompile_bucket_variants = precompile
     layer = _cpu_layer(*runners[:candidates])
     timed = _bench_outside_capture(monkeypatch, capturing, _cost)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "first" and compiled == [] and timed == []
     capturing[0] = False
@@ -677,7 +703,11 @@ def test_preferred_backend_wins_untimed_outside_autotune(monkeypatch):
     special = _preferred_runner("specialized", cost=2.0)
     layer = _cpu_layer(special, plain)
     timed = _bench_outside_capture(monkeypatch, [False], _cost)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "specialized" and timed == []
     assert layer(act, None) == "specialized" and timed == []
@@ -706,7 +736,11 @@ def test_preferred_backend_is_not_taken_inside_a_capture(monkeypatch):
     layer = _cpu_layer(special, plain)
     capturing = [True]
     timed = _bench_outside_capture(monkeypatch, capturing, _cost)
-    act = SimpleNamespace(routing_input_mode=RoutingInputMode.FromLogits, num_tokens=6)
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
 
     assert layer(act, None) == "plain" and timed == []
     capturing[0] = False

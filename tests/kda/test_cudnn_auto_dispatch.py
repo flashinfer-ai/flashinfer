@@ -135,6 +135,28 @@ def test_auto_preserves_math_dtype_and_fresh_bindings(
 
 
 @pytest.mark.parametrize(
+    ("use_gate_in_kernel", "lower_bound", "expected"),
+    [
+        (True, None, "native"),
+        (False, None, "native"),
+        (False, -5.0, "native"),
+        (True, -5.0, "cudnn"),
+    ],
+)
+def test_auto_offers_cudnn_only_its_bounded_in_kernel_gate(
+    monkeypatch, use_gate_in_kernel, lower_bound, expected
+):
+    seen = []
+    # The CuTe DSL branch asserts a bounded gate before it would try cuDNN.
+    _force_native_route(monkeypatch, "small-bh", seen)
+    values = _inputs()
+    values["use_gate_in_kernel"] = use_gate_in_kernel
+    values["lower_bound"] = lower_bound
+    kda.recurrent_kda(**values, backend="auto")
+    assert [provider for provider, _ in seen] == [expected]
+
+
+@pytest.mark.parametrize(
     "excluded",
     [
         "ssm_state_indices",

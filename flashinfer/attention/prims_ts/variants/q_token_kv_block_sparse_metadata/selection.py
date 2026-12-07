@@ -88,16 +88,16 @@ class LatencyModel(NamedTuple):
 # context its last query sees (``mean_route_union_tokens``).
 LATENCY_MODELS = {
     False: LatencyModel(
-        tile_us={64: 2.072, 128: 3.332},
-        item_us={64: 13.834, 128: 16.355},
-        metadata_us={4: 8.156, 8: 10.829, 16: 12.911, 32: 18.033},
-        reduce_us=1.861,
+        tile_us={64: 1.68, 128: 1.98},
+        item_us={64: 9.80, 128: 11.80},
+        metadata_us={4: 5.80, 8: 7.20, 16: 8.40, 32: 13.80},
+        reduce_us=0.45,
     ),
     True: LatencyModel(
-        tile_us={64: 1.446, 128: 2.232},
-        item_us={64: 9.827, 128: 12.048},
-        metadata_us={4: 5.898, 8: 9.522, 16: 11.238, 32: 14.935},
-        reduce_us=0.718,
+        tile_us={64: 1.60, 128: 1.88},
+        item_us={64: 9.50, 128: 11.40},
+        metadata_us={4: 5.70, 8: 7.10, 16: 8.30, 32: 13.60},
+        reduce_us=0.40,
     ),
 }
 
@@ -186,6 +186,83 @@ def prefers_nvfp4_keeps(q_dtype_key: str, group_size: int, heads_q_per_kv: int) 
     return q_dtype_key == "bfloat16"
 
 
+def cap_nvfp4_prims_cluster_splits(
+    logical_routes: int,
+    multi_processor_count: int,
+    *,
+    group_size: int,
+    split_kv: bool,
+    work_tokens: int,
+    maximum: int,
+) -> tuple[int, int | None]:
+    """Cap NVFP4 BF16-Q split fanout to 1-wave hardware cluster occupancy.
+
+    Returns ``(updated_maximum, forced_splits)``. When ``forced_splits`` is
+    not None, the caller returns that split count directly (multi-wave
+    Cluster-2 DSMEM for large grouped routes or 1-wave L2 fused S=9 when
+    16 routes would otherwise overflow the 15-cluster hardware cap at S=8).
+    """
+    # 1-wave hardware cluster capacities on 152-SM Blackwell (scaled conservatively
+    # by multi_processor_count on smaller SM counts such as 148-SM B200):
+    # S=8 -> 15 clusters, S=6 -> 23, S=5 -> 28, S=4 -> 36, S=3 -> 46, S=2 -> 76.
+    scale = min(1.0, multi_processor_count / 152.0)
+    cap_16 = max(1, int(4 * scale))
+    cap_8 = max(1, int(15 * scale))
+    cap_6 = max(1, int(23 * scale))
+    cap_5 = max(1, int(28 * scale))
+    cap_4 = max(1, int(36 * scale))
+    cap_3 = max(1, int(46 * scale))
+    cap_2 = max(1, int(76 * scale))
+
+    if group_size == 1:
+        if not split_kv:
+            return maximum, None
+        if logical_routes <= cap_16:
+            return min(maximum, 16), None
+        if logical_routes <= cap_8:
+            return min(maximum, 8), None
+        if (
+            logical_routes == cap_8 + 1
+            and maximum >= 9
+            and multi_processor_count >= logical_routes * 9
+        ):
+            # 16 routes x 9 splits = 144 CTAs (1-wave L2 fused; avoids 16-cluster S=8 overflow).
+            return maximum, 9
+        if logical_routes <= cap_6:
+            return min(maximum, 6), None
+        if logical_routes <= cap_5:
+            return min(maximum, 5), None
+        if logical_routes <= cap_4:
+            return min(maximum, 4), None
+        if logical_routes <= cap_3:
+            return min(maximum, 3), None
+        if logical_routes <= cap_2:
+            return min(maximum, 2), None
+        return 1, None
+
+    if logical_routes <= cap_8:
+        return min(maximum, 8), None
+    if logical_routes <= cap_6:
+        return min(maximum, 6), None
+    if logical_routes <= cap_5:
+        return min(maximum, 5), None
+    if logical_routes <= cap_4:
+        return min(maximum, 4), None
+    if logical_routes <= cap_3:
+        return min(maximum, 3), None
+    if logical_routes <= cap_2:
+        return min(maximum, 2), None
+    if (
+        split_kv
+        and group_size >= 8
+        and work_tokens > 4096
+        and (cap_2 < logical_routes <= 128)
+    ):
+        # Multi-wave Cluster-2 DSMEM eliminates wave-quantization stragglers.
+        return maximum, 2
+    return maximum, None
+
+
 def select_sparse_launch(
     *,
     group_size: int,
@@ -251,6 +328,17 @@ def select_sparse_launch(
     def fanout(instances: int) -> int:
         maximum = MAX_SPLITS_KV
         minimum_iterations = MIN_LOOP_ITERS_PER_SPLIT
+        if nvfp4_kv and q_dtype_key == "bfloat16" and group_size >= 2:
+            maximum, forced = cap_nvfp4_prims_cluster_splits(
+                num_routes * num_kv_heads,
+                multi_processor_count,
+                group_size=group_size,
+                split_kv=split_kv,
+                work_tokens=work_tokens,
+                maximum=maximum,
+            )
+            if forced is not None:
+                return forced
         if group_size == 1:
             # Staged FP8 Keeps has one KV tile per iteration, whereas Swaps
             # has two. Preserve a two-tile work floor for FP8 in either recipe:
@@ -264,6 +352,17 @@ def select_sparse_launch(
             maximum = min(
                 maximum, max(1, work_tokens // (TILE_SIZE_KV * minimum_tiles))
             )
+            if nvfp4_kv and q_dtype_key == "bfloat16" and split_kv:
+                maximum, forced = cap_nvfp4_prims_cluster_splits(
+                    num_routes * num_kv_heads,
+                    multi_processor_count,
+                    group_size=1,
+                    split_kv=True,
+                    work_tokens=work_tokens,
+                    maximum=maximum,
+                )
+                if forced is not None:
+                    return forced
         return select_splits_kv(
             seq_len_kv=work_tokens,
             batch_size=num_routes,

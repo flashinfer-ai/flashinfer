@@ -117,7 +117,13 @@ def _make_bf16_case(
     grouped = routing_method == RoutingMethodType.DeepSeekV3
     bias = (
         torch.rand(NUM_EXPERTS, device="cuda", generator=generator)
-        if routing_method in (RoutingMethodType.DeepSeekV3, RoutingMethodType.MiniMax2)
+        if routing_method
+        in (
+            RoutingMethodType.DeepSeekV3,
+            RoutingMethodType.MiniMax2,
+            RoutingMethodType.LogitBiasSigmoidRenorm,
+            RoutingMethodType.LogitBiasSigmoid,
+        )
         else None
     )
 

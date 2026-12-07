@@ -778,28 +778,39 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 **kwargs,
             )
         else:
-            workspace.x[:n].view(torch.uint8).copy_(t.hidden_states.view(torch.uint8))
-            width = cfg.hidden // cfg.sf_vec_size
-            workspace.x_sf[:n].view(torch.uint8).zero_()
-            workspace.x_sf[:n, :width].view(torch.uint8).copy_(
-                t.scales[:, :width].view(torch.uint8)
-            )
-            if self._kind() == "mxfp4_mxfp8" or eplb_routing is not None:
-                from ..routing_staging import stage_routes
+            from ..routing_staging import stage_packed_inputs
 
-                stage_routes(
-                    t.topk_ids,
-                    t.topk_weights,
-                    workspace.topk_idx,
-                    workspace.topk_weights,
-                    workspace=workspace,
-                    zero_masked_scores=self._kind() == "mxfp4_mxfp8",
-                    eplb_routing=eplb_routing,
+            width = cfg.hidden // cfg.sf_vec_size
+            if not stage_packed_inputs(
+                t,
+                workspace,
+                scale_cols=width,
+                zero_masked_scores=self._kind() == "mxfp4_mxfp8",
+                eplb_routing=eplb_routing,
+            ):
+                workspace.x[:n].view(torch.uint8).copy_(
+                    t.hidden_states.view(torch.uint8)
                 )
-            else:
-                workspace.topk_idx[:n].copy_(t.topk_ids)
-                workspace.topk_weights[:n].copy_(t.topk_weights)
-            workspace.topk_idx[n:].fill_(-1)
+                workspace.x_sf[:n].view(torch.uint8).zero_()
+                workspace.x_sf[:n, :width].view(torch.uint8).copy_(
+                    t.scales[:, :width].view(torch.uint8)
+                )
+                if self._kind() == "mxfp4_mxfp8" or eplb_routing is not None:
+                    from ..routing_staging import stage_routes
+
+                    stage_routes(
+                        t.topk_ids,
+                        t.topk_weights,
+                        workspace.topk_idx,
+                        workspace.topk_weights,
+                        workspace=workspace,
+                        zero_masked_scores=self._kind() == "mxfp4_mxfp8",
+                        eplb_routing=eplb_routing,
+                    )
+                else:
+                    workspace.topk_idx[:n].copy_(t.topk_ids)
+                    workspace.topk_weights[:n].copy_(t.topk_weights)
+                workspace.topk_idx[n:].fill_(-1)
             from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
                 note_staged_tokens,
             )

@@ -59,7 +59,7 @@ out = wrapper.run(q, (k, v), block_table, indexer_block_ids, seq_lens=seq_lens)
 | GPU | SM100a, SM103a, SM107a; PDL handoff on SM90 and newer |
 | Q | Packed `[total_q, Hq, D]` with Int32 `qo_indptr` routes, or fixed `[B, Nq, G, Hq, D]` (plan `batch_size = B * Nq`) |
 | Indexer IDs | Int32 `indexer_block_ids` `[total_q, block_topk]` (shared pattern, default) or `[total_q, Hkv, block_topk]`, last dim contiguous |
-| K/V cache | Separate HND `(K, V)`, each `[num_pages, Hkv, page_size, D]`; dense Int32 `block_table[num_requests, max_storage_pages]` |
+| K/V cache | Separate HND `(K, V)` `[num_pages, Hkv, page_size, D]` or transposed NHD views (NVFP4 `prims/` supports both compact HND and compact NHD); dense Int32 `block_table[num_requests, max_storage_pages]` |
 | `kv_block_size` | 4, 8, 16, 32, 64, 128 (semantic indexer block) |
 | `page_size` | Positive multiple of 4; blocks may cross pages, resolved per fragment of `gcd(kv_block_size, page_size)` tokens |
 | Head dim | 64, 128, 192, 256 |
@@ -75,7 +75,16 @@ NVFP4 K/V comes as `[pages, Hkv, page_size, D/2]` with
 FP8 MMA on K/V rounded to E4M3. A transform task converts NVFP4 into TMEM
 (Swaps) or into SMEM K/V tiles (Keeps). The policy takes Keeps for BF16 Q,
 for G > 8 or more than 32 rows per KV head, and for FP8 Q with G >= 5 or more
-than 16 rows.
+than 16 rows. Calls that satisfy the full eligibility rules in
+[`supports_nvfp4_prims`](prims/config.py) (including BF16 Q, D256 NVFP4 K/V,
+`kv_block_size = 4`, `page_size % 4 == 0`, compact HND or NHD, and
+`count_current_block_in_topk = True` for direct G1) dispatch from
+[`decode/launch.py`](../decode/launch.py) to the dedicated 16-warp `tcgen05`
+kernel in [`prims/`](prims/README.md); ineligible calls fall back to the
+`TaskManager` decode kernel. For split-KV launches, the launcher selects
+in-kernel Cluster-DSMEM (`S = 2..8`, and `S = 16` for direct G1), adaptive
+water-filling, or ordinary 1-pass L2 reduction (for eligible `S > 8` up to
+`32`); non-split launches write outputs directly without a reducer.
 
 ## Lifecycle and ownership
 
@@ -158,6 +167,7 @@ tile. Nonsplit grids larger than one wave use the CLC persistent scheduler.
 flowchart TD
   API["__init__.py"] --> META["metadata.py"]
   API --> DPLAN["../decode/plan.py"]
+  DPLAN --> PRIMS["prims/ (NVFP4 direct kernels)"]
   META --> GRP["grouping.py"]
   GRP --> POL["selection.py"]
   META --> JIT["flashinfer/jit/q_token_kv_block_sparse_metadata.py"]
@@ -176,6 +186,7 @@ flowchart TD
 | [`prims_ts_q_token_kv_block_sparse_metadata.cu`](../../../../../csrc/prims_ts_q_token_kv_block_sparse_metadata.cu) | TVM-FFI host entry points that check geometry and call the launchers |
 | [`q_token_kv_block_sparse_metadata.cuh`](../../../../../include/flashinfer/attention/prims_ts/q_token_kv_block_sparse_metadata.cuh) | Metadata kernels, their launchers and the PDL release |
 | [`direct_sparse_metadata.py`](../decode/kernel/device/direct_sparse_metadata.py) | G1 metadata resolved inside attention |
+| [`prims/`](prims/README.md) | Direct CuTe-DSL + primitives NVFP4 attention kernels (`config.py`, `ptx_intrinsics.py`, `kv_loader.py`, `kv_transform.py`, `split_kv_reduce.py`, `nvfp4_tcgen05_kernel.py`, `launch.py`) |
 
 ## Tests
 

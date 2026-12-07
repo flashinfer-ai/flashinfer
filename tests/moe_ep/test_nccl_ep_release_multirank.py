@@ -100,7 +100,7 @@ def test_collective_assertion_reports_remote_failure(released_runtime):
 
 
 @pytest.fixture(scope="module")
-def released_runtime():
+def released_runtime(require_ep_cuda13):
     if int(os.environ.get("WORLD_SIZE", "1")) < 4 or not torch.cuda.is_available():
         pytest.skip("requires torchrun with at least four GPUs")
     ep = pytest.importorskip("nccl.ep")
