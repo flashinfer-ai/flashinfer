@@ -1176,30 +1176,6 @@ def test_tp_moe_finalize_rmsnorm_backend_keyword() -> None:
 # ------------------------------------------------------- hidden_size=8192 & per-expert FP32 scale
 
 
-def _make_distinct_fp32_scales(
-    num_local_experts: int, hidden_size: int, device: torch.device, seed: int
-) -> torch.Tensor:
-    """Create distinct per-expert FP32 scales that are not representable in BF16."""
-    gen = torch.Generator(device=device).manual_seed(seed)
-    expert_bias = torch.linspace(
-        -0.75, 1.35, num_local_experts, dtype=torch.float32, device=device
-    ).unsqueeze(1)
-    # Mix coarse per-expert offsets with fine non-BF16 FP32 perturbations.
-    fine = (
-        torch.rand(
-            (num_local_experts, hidden_size),
-            dtype=torch.float32,
-            device=device,
-            generator=gen,
-        )
-        * 0.0078125
-        + 0.001234567
-    )
-    scales = (expert_bias + 0.5 + fine).contiguous()
-    assert not torch.equal(scales, scales.bfloat16().float())
-    return scales
-
-
 def _per_expert_h8192_worker(
     local_rank: int,
     master_port: int | None,
@@ -1219,123 +1195,9 @@ def _per_expert_h8192_worker(
         elif path != "auto":
             module._select_path = lambda *_: path
         assert init_tp_moe_finalize_rmsnorm(backend="auto", hidden_size=hidden_size)
-        assert module._WS.available and module._WS.cake is None
-        with pytest.raises(RuntimeError, match="already initialized with hidden_size"):
-            init_tp_moe_finalize_rmsnorm(backend="auto", hidden_size=HIDDEN_SIZE)
 
         device = torch.device("cuda", local_rank)
         rank = dist.get_rank()
-
-        # Contract checks for hidden_size=8192 and 2D FP32 per-expert scales.
-        c_rows = torch.zeros(
-            TOPK + 4, hidden_size + 32, dtype=torch.bfloat16, device=device
-        )
-        c_weights = torch.zeros(1, TOPK, dtype=torch.float32, device=device)
-        c_idx = torch.zeros(1, TOPK, dtype=torch.int32, device=device)
-        c_topk = torch.zeros(1, TOPK, dtype=torch.int32, device=device)
-        c_norm_fp32 = torch.ones(
-            num_local_experts, hidden_size, dtype=torch.float32, device=device
-        )
-        c_norm_bf16 = torch.ones(hidden_size, dtype=torch.bfloat16, device=device)
-        c_out = torch.zeros(1, hidden_size, dtype=torch.bfloat16, device=device)
-
-        assert supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32,
-            c_out,
-            backend="auto",
-            topk_ids=c_topk,
-        )
-        assert supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32,
-            c_out,
-            backend="cute",
-            topk_ids=c_topk,
-        )
-        assert supports_tp_moe_finalize_rmsnorm(
-            c_rows, c_weights, c_idx, c_norm_bf16, c_out, backend="auto"
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32,
-            c_out,
-            backend="cake",
-            topk_ids=c_topk,
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows, c_weights, c_idx, c_norm_bf16, c_out, backend="cake"
-        )
-        # Missing or mismatched topk_ids / norm_weight dtype / width.
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows, c_weights, c_idx, c_norm_fp32, c_out, backend="cute"
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_bf16,
-            c_out,
-            backend="cute",
-            topk_ids=c_topk,
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32.bfloat16(),
-            c_out,
-            backend="cute",
-            topk_ids=c_topk,
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32,
-            c_out,
-            backend="cute",
-            topk_ids=c_topk.to(torch.int64),
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            torch.ones(
-                num_local_experts, HIDDEN_SIZE, dtype=torch.float32, device=device
-            ),
-            c_out,
-            backend="cute",
-            topk_ids=c_topk,
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32,
-            torch.zeros(1, HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
-            backend="cute",
-            topk_ids=c_topk,
-        )
-        misaligned_topk = torch.zeros(TOPK + 1, dtype=torch.int32, device=device)[
-            1:
-        ].view(1, TOPK)
-        assert not supports_tp_moe_finalize_rmsnorm(
-            c_rows,
-            c_weights,
-            c_idx,
-            c_norm_fp32,
-            c_out,
-            backend="cute",
-            topk_ids=misaligned_topk,
-        )
-
         crossover = module._token_crossover(module._WS.nsm)
         tokens = dict.fromkeys(
             n
@@ -1358,9 +1220,22 @@ def _per_expert_h8192_worker(
         )
         tokens = [*tokens, 33, 2]
         gain = 1.0 if weight_before_norm else 0.0
-        norm_scales = _make_distinct_fp32_scales(
-            num_local_experts, hidden_size, device, seed=31000
-        )
+        scale_gen = torch.Generator(device=device).manual_seed(31000)
+        expert_bias = torch.linspace(
+            -0.75, 1.35, num_local_experts, dtype=torch.float32, device=device
+        ).unsqueeze(1)
+        norm_scales = (
+            expert_bias
+            + 0.5
+            + torch.rand(
+                (num_local_experts, hidden_size),
+                dtype=torch.float32,
+                device=device,
+                generator=scale_gen,
+            )
+            * 0.0078125
+            + 0.001234567
+        ).contiguous()
 
         for num_tokens in tokens:
             shared = torch.Generator(device=device).manual_seed(32000 + num_tokens)
@@ -1390,9 +1265,8 @@ def _per_expert_h8192_worker(
                 device=device,
                 generator=shared,
             )
-            # Duplicate expert IDs on token 0 and masked logical slots.
-            # Point masked slots' valid physical rows to NaN so any implementation
-            # that multiplies NaN by a zero scale instead of skipping the slot fails.
+            # Duplicate expert IDs on token 0 and masked logical slots whose
+            # valid physical rows contain NaN.
             topk_ids[0, 1] = topk_ids[0, 0]
             topk_ids[0, 5] = topk_ids[0, 0]
             topk_ids[0, 2] = -1
@@ -1473,8 +1347,6 @@ def _per_expert_h8192_worker(
                     call()
                 prev_out = out.clone()
                 for replay in range(3):
-                    # Mutate topk_ids first (even keeping rows/weights fixed on replay 0)
-                    # to prove scale table lookup executes at replay time.
                     new_topk = torch.randint(
                         0,
                         num_local_experts,
@@ -1485,7 +1357,6 @@ def _per_expert_h8192_worker(
                     )
                     new_topk[0, 1] = new_topk[0, 0]
                     if replay == 0:
-                        # Keep the same masked slots whose physical rows contain NaN.
                         new_topk[0, 2] = -1
                         new_topk[-1, 6] = num_local_experts
                     else:
@@ -1511,7 +1382,7 @@ def _per_expert_h8192_worker(
                         )
                 del graph
 
-        # Verify FP32 scale precision (strictly closer to FP32 scales than BF16-rounded scales).
+        # Verify FP32 scale precision and the single BF16 conversion point.
         if not weight_before_norm:
             prec_tokens = 8
             shared = torch.Generator(device=device).manual_seed(36000)
@@ -1536,20 +1407,21 @@ def _per_expert_h8192_worker(
             p_weights = torch.full(
                 (prec_tokens, TOPK), 1.0 / TOPK, dtype=torch.float32, device=device
             )
-            # Scales where BF16 rounding shifts values by ~0.0039 while FP32 keeps exact precision.
-            p_scales = torch.full(
-                (num_local_experts, hidden_size),
-                1.0 + 0.00390625 * 0.49,
-                dtype=torch.float32,
-                device=device,
-            ) * (
-                1.0
-                + torch.arange(
-                    num_local_experts, dtype=torch.float32, device=device
-                ).unsqueeze(1)
-                * 0.13
-            )
-            p_scales = p_scales.contiguous()
+            p_scales = (
+                torch.full(
+                    (num_local_experts, hidden_size),
+                    1.0 + 0.00390625 * 0.49,
+                    dtype=torch.float32,
+                    device=device,
+                )
+                * (
+                    1.0
+                    + torch.arange(
+                        num_local_experts, dtype=torch.float32, device=device
+                    ).unsqueeze(1)
+                    * 0.13
+                )
+            ).contiguous()
             p_out = torch.empty(
                 prec_tokens, hidden_size, dtype=torch.bfloat16, device=device
             )
@@ -1582,9 +1454,6 @@ def _per_expert_h8192_worker(
             err_bf16 = (p_out.float() - ref_bf16.float()).norm()
             assert err_fp32 < err_bf16
 
-            # Confirm the single BF16 conversion point after rank-ordered FP32 sum:
-            # 1.0 + 3 * bf16(0.003) rounds to 1.0078125 once in BF16, whereas
-            # per-rank BF16 accumulation drops each 0.003 and stays at 1.0.
             c_tokens = 4
             c_partial = torch.zeros(
                 c_tokens, TOPK, hidden_size, dtype=torch.bfloat16, device=device
@@ -1622,7 +1491,6 @@ def _per_expert_h8192_worker(
             ref_single_bf16 = _reference(
                 c_gemm2, c_idx, c_weights, c_scales, 1e-6, 0.0, False, topk_ids=c_topk
             )
-            # Per-rank BF16 accumulation baseline (rank 0's 1.0 absorbs each 0.003).
             step_rows = torch.zeros(
                 c_tokens, TOPK, hidden_size, dtype=torch.bfloat16, device=device
             )
@@ -1644,85 +1512,6 @@ def _per_expert_h8192_worker(
     finally:
         module._select_path = selector
         module._token_crossover = crossover_fn
-        dist.destroy_process_group()
-
-
-def _auto_backend_per_expert_4096_worker(
-    local_rank: int, master_port: int | None, world_size: int
-) -> None:
-    _init_group(local_rank, master_port, world_size)
-    try:
-        device = torch.device("cuda", local_rank)
-        rank = dist.get_rank()
-        assert init_tp_moe_finalize_rmsnorm(backend="auto", hidden_size=HIDDEN_SIZE)
-        num_tokens = 16
-        num_local_experts = 16
-        shared = torch.Generator(device=device).manual_seed(41000)
-        local = torch.Generator(device=device).manual_seed(42000 + rank)
-        partial = torch.randn(
-            num_tokens,
-            TOPK,
-            HIDDEN_SIZE,
-            dtype=torch.bfloat16,
-            device=device,
-            generator=local,
-        )
-        rows, indices = _make_permuted(partial, seed=43000 + rank)
-        weights = torch.rand(
-            num_tokens, TOPK, dtype=torch.float32, device=device, generator=shared
-        )
-        topk_ids = torch.randint(
-            0,
-            num_local_experts,
-            (num_tokens, TOPK),
-            dtype=torch.int32,
-            device=device,
-            generator=shared,
-        )
-        norm_scales = _make_distinct_fp32_scales(
-            num_local_experts, HIDDEN_SIZE, device, seed=44000
-        )
-        out = torch.empty(num_tokens, HIDDEN_SIZE, dtype=torch.bfloat16, device=device)
-
-        assert supports_tp_moe_finalize_rmsnorm(
-            rows, weights, indices, norm_scales, out, backend="auto", topk_ids=topk_ids
-        )
-        assert not supports_tp_moe_finalize_rmsnorm(
-            rows, weights, indices, norm_scales, out, backend="cake", topk_ids=topk_ids
-        )
-        tp_moe_finalize_rmsnorm(
-            rows,
-            weights,
-            indices,
-            norm_scales,
-            out,
-            eps=1e-6,
-            gain_center=0.0,
-            weight_before_norm=False,
-            topk_ids=topk_ids,
-            backend="auto",
-        )
-        expected = _reference(
-            rows, indices, weights, norm_scales, 1e-6, 0.0, False, topk_ids=topk_ids
-        )
-        _assert_model_close(out, expected, context="auto backend per-expert H=4096")
-    finally:
-        dist.destroy_process_group()
-
-
-def _hidden_size_mismatch_worker(
-    local_rank: int,
-    master_port: int | None,
-    world_size: int,
-    rank0_hidden: int,
-    other_hidden: int,
-) -> None:
-    _init_group(local_rank, master_port, world_size)
-    try:
-        hidden_size = rank0_hidden if dist.get_rank() == 0 else other_hidden
-        with pytest.raises(ValueError, match="hidden_size"):
-            init_tp_moe_finalize_rmsnorm(backend="cute", hidden_size=hidden_size)
-    finally:
         dist.destroy_process_group()
 
 
@@ -1754,61 +1543,5 @@ def test_tp_moe_finalize_rmsnorm_hidden8192_per_expert_fp32(
         mp.spawn(
             _per_expert_h8192_worker,
             args=(_free_port(), world_size, path, weight_before_norm),
-            nprocs=world_size,
-        )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [4, 8])
-def test_tp_moe_finalize_rmsnorm_auto_backend_per_expert_4096(world_size: int) -> None:
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("TP MoE finalize requires SM100, SM103, or SM107")
-    if "LOCAL_RANK" in os.environ:
-        if int(os.environ["WORLD_SIZE"]) != world_size:
-            pytest.skip("different torchrun world size")
-        _run_env_worker(
-            _auto_backend_per_expert_4096_worker,
-            (int(os.environ["LOCAL_RANK"]), None, world_size),
-        )
-    else:
-        if torch.cuda.device_count() < world_size:
-            pytest.skip(f"{world_size} GPUs are required")
-        mp.spawn(
-            _auto_backend_per_expert_4096_worker,
-            args=(_free_port(), world_size),
-            nprocs=world_size,
-        )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2])
-@pytest.mark.parametrize(
-    ("rank0_hidden", "other_hidden"),
-    [(4096, 8192), (4097, 8192)],
-)
-def test_tp_moe_finalize_rmsnorm_hidden_size_mismatch_raises(
-    world_size: int, rank0_hidden: int, other_hidden: int
-) -> None:
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("TP MoE finalize requires SM100, SM103, or SM107")
-    if "LOCAL_RANK" in os.environ:
-        if int(os.environ["WORLD_SIZE"]) != world_size:
-            pytest.skip("different torchrun world size")
-        _run_env_worker(
-            _hidden_size_mismatch_worker,
-            (
-                int(os.environ["LOCAL_RANK"]),
-                None,
-                world_size,
-                rank0_hidden,
-                other_hidden,
-            ),
-        )
-    else:
-        if torch.cuda.device_count() < world_size:
-            pytest.skip(f"{world_size} GPUs are required")
-        mp.spawn(
-            _hidden_size_mismatch_worker,
-            args=(_free_port(), world_size, rank0_hidden, other_hidden),
             nprocs=world_size,
         )

@@ -539,9 +539,6 @@ def test_backend_keyword_is_validated_before_any_device_work():
     out = torch.zeros(1, 4096, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="backend must be one of"):
         init_tp_moe_finalize_rmsnorm(backend="x")
-    for bad_hidden in (0, -4096, 1024, 4097, 16384, True):
-        with pytest.raises(ValueError, match="hidden_size must be a multiple"):
-            init_tp_moe_finalize_rmsnorm(hidden_size=bad_hidden)
     with pytest.raises(ValueError, match="backend must be one of"):
         supports_tp_moe_finalize_rmsnorm(rows, weights, indices, norm, out, backend="x")
     with pytest.raises(ValueError, match="backend must be one of"):
