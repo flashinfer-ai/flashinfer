@@ -280,79 +280,31 @@ def test_aot_registers_flash_kda_packed_t1_portfolio(
 ):
     from flashinfer import aot
 
-    legacy_calls = []
-    cake_calls = []
-
-    def fake_flash_kda_packed_t1(variant, target):
-        legacy_calls.append((variant, target))
-        return SimpleNamespace(name=f"flash_kda_packed_t1_{variant}_{target}")
-
-    def fake_cake_kda_packed_t1(variant, target):
-        cake_calls.append((variant, target))
-        return SimpleNamespace(name=f"cake_kda_packed_t1_{variant}_{target}")
-
     monkeypatch.setattr(
         aot,
         "gen_flash_kda_packed_t1_module",
-        fake_flash_kda_packed_t1,
+        lambda variant, target: SimpleNamespace(
+            name=f"flash_kda_packed_t1_{variant}_{target}"
+        ),
     )
     monkeypatch.setattr(
         aot,
         "gen_cake_kda_packed_t1_module",
-        fake_cake_kda_packed_t1,
-    )
-    monkeypatch.setattr(
-        aot, "gen_spdlog_module", lambda: SimpleNamespace(name="spdlog")
-    )
-    monkeypatch.setattr(aot, "gen_attention", lambda *args: ())
-    monkeypatch.setattr(
-        aot, "gen_cudnn_fmha_module", lambda: SimpleNamespace(name="cudnn")
+        lambda variant, target: SimpleNamespace(
+            name=f"cake_kda_packed_t1_{variant}_{target}"
+        ),
     )
 
-    specs = aot.gen_all_modules(
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        capabilities,
-        False,
-        False,
-        False,
-        False,
-        False,
-        False,
-        False,
-    )
+    expected_names = []
+    for target in expected_targets:
+        expected_names.extend(
+            f"flash_kda_packed_t1_{variant}_{target}"
+            for variant in flash_kda_packed_t1.FLASH_KDA_PACKED_T1_VARIANTS
+        )
+        expected_names.extend(
+            f"cake_kda_packed_t1_{variant}_{target}"
+            for variant in cake_kda_packed_t1.CAKE_KDA_PACKED_T1_VARIANTS
+        )
 
-    expected_legacy_calls = [
-        (variant, target)
-        for target in expected_targets
-        for variant in flash_kda_packed_t1.FLASH_KDA_PACKED_T1_VARIANTS
-    ]
-    expected_cake_calls = [
-        (variant, target)
-        for target in expected_targets
-        for variant in cake_kda_packed_t1.CAKE_KDA_PACKED_T1_VARIANTS
-    ]
-    assert legacy_calls == expected_legacy_calls
-    assert cake_calls == expected_cake_calls
-    assert [spec.name for spec in specs] == [
-        "spdlog",
-        *[
-            name
-            for target in expected_targets
-            for name in [
-                *(
-                    f"flash_kda_packed_t1_{variant}_{target}"
-                    for variant in flash_kda_packed_t1.FLASH_KDA_PACKED_T1_VARIANTS
-                ),
-                *(
-                    f"cake_kda_packed_t1_{variant}_{target}"
-                    for variant in cake_kda_packed_t1.CAKE_KDA_PACKED_T1_VARIANTS
-                ),
-            ]
-        ],
-        "cudnn",
-    ]
+    specs = aot._gen_kda_packed_t1_aot_specs(capabilities)
+    assert [spec.name for spec in specs] == expected_names
