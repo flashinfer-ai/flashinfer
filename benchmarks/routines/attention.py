@@ -3553,9 +3553,11 @@ def testBatchMLAPagedAttentionWrapper(args):
                 f"[ERROR] --sparse_mla_top_k requires s_kv ({s_kv}) divisible by page_size ({page_size}). Exiting."
             )
             return res
-        if s_kv < sparse_mla_top_k:
+        min_sparse_kv = sparse_mla_top_k + s_qo - 1
+        if s_kv < min_sparse_kv:
             print(
-                f"[ERROR] --sparse_mla_top_k ({sparse_mla_top_k}) cannot exceed s_kv ({s_kv}). Exiting."
+                f"[ERROR] --sparse_mla_top_k ({sparse_mla_top_k}) with s_qo ({s_qo}) "
+                f"requires s_kv >= {min_sparse_kv}; got {s_kv}. Exiting."
             )
             return res
     if mla_cute_dsl_impl_arg is not None:
@@ -3681,9 +3683,10 @@ def testBatchMLAPagedAttentionWrapper(args):
     backend_times = {backend: [] for backend in backends}
     outputs = {}
 
+    min_seq_kv = (sparse_mla_top_k + s_qo - 1) if sparse_mla_top_k > 0 else s_qo
     actual_seq_lens_kv = sample_actual_seq_lens(
         s_kv, batch_size, device, args.random_actual_seq_len
-    ).clamp_min(max(s_qo, sparse_mla_top_k))
+    ).clamp_min(min_seq_kv)
     sum_seq_kv = torch.sum(actual_seq_lens_kv).item()
     avg_seq_len_kv = sum_seq_kv // batch_size
 
@@ -3720,8 +3723,10 @@ def testBatchMLAPagedAttentionWrapper(args):
         ckv_cache = None
         kpe_cache = None
         sparse_mla_width = (sparse_mla_top_k + 3) // 4 * 4
-        min_kv = int(actual_seq_lens_kv.min().item())
-        prefix = min(max(min_kv - batch_size * s_qo, sparse_mla_top_k), min_kv)
+        causal_prefix = int(actual_seq_lens_kv.min().item()) - s_qo + 1
+        prefix = min(
+            max(causal_prefix - batch_size * s_qo, sparse_mla_top_k), causal_prefix
+        )
         base = torch.randperm(prefix, device=device)[:sparse_mla_top_k]
         shifts = torch.randint(prefix, (batch_size * s_qo, 1), device=device)
         indices = ((base + shifts) % prefix).to(torch.int32)
