@@ -23,6 +23,7 @@ import re
 from shutil import which
 import subprocess
 import sys
+import sysconfig
 import tempfile
 
 import click
@@ -307,8 +308,20 @@ def _build_jit_cache_index_url(cuda_index_label: str, nightly: bool) -> str:
     return f"{base_url}/{cuda_index_label}"
 
 
+def _find_uv() -> str | None:
+    """Find uv where it may be when this environment has no pip. `uv run`
+    exports its own path as UV, and `pip install uv` puts it in the
+    environment's scripts directory, which is only on PATH when activated."""
+    candidates = (
+        os.environ.get("UV"),
+        which("uv", path=sysconfig.get_path("scripts")),
+        which("uv"),
+    )
+    return next((uv for uv in candidates if uv and which(uv)), None)
+
+
 def _get_pip_install_cmd() -> list[str]:
-    uv = which("uv")
+    uv = _find_uv()
     if uv is not None:
         try:
             config = (Path(sys.prefix) / "pyvenv.cfg").read_text(encoding="utf-8")
