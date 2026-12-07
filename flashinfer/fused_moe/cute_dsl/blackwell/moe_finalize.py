@@ -519,8 +519,6 @@ def moe_unpermute(
             _kernel_cache[cache_key] = compiled
     if torch.cuda.current_device() == output.device.index:
         compiled(input_ptr, output_ptr, mapping_ptr, scales_ptr, num_tokens, stream)
-    else:
-        with torch.cuda.device(output.device):
-            compiled(
-                input_ptr, output_ptr, mapping_ptr, scales_ptr, num_tokens, stream
-            )
+        return
+    with torch.cuda.device(output.device):
+        compiled(input_ptr, output_ptr, mapping_ptr, scales_ptr, num_tokens, stream)

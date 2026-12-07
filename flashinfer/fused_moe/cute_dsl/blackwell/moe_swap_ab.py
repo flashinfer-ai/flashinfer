@@ -177,15 +177,11 @@ def _run_blockscaled_gemm(
         | expert_idx_ptr
         | mn_limit_ptr
         | num_tiles_ptr
+        | (output_sf_ptr or 0)
+        | (norm_const_ptr or 0)
+        | (token_final_scales_ptr or 0)
+        | (per_token_scale_ptr or 0)
     )
-    if output_sf_ptr is not None:
-        align16_bits |= output_sf_ptr
-    if norm_const_ptr is not None:
-        align16_bits |= norm_const_ptr
-    if token_final_scales_ptr is not None:
-        align16_bits |= token_final_scales_ptr
-    if per_token_scale_ptr is not None:
-        align16_bits |= per_token_scale_ptr
     if align16_bits % 16:
         raise ValueError("scale and metadata tensors must be 16-byte aligned")
     if (gather_input and activation_sf_ptr % 4) or (
