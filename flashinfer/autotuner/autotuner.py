@@ -196,8 +196,37 @@ def make_bucket_mapper(
     return _mapper
 
 
+def _op_entry(table: Mapping[str, Any], custom_op: str) -> Any:
+    """The entry of ``custom_op`` in a per-op table; ``"bf16_gemm"`` also
+    covers ``"bf16_gemm_pdl"`` (an ``X`` entry covers ``X_pdl``)."""
+    entry = table.get(custom_op)
+    if entry is None and custom_op.endswith("_pdl"):
+        entry = table.get(custom_op[: -len("_pdl")])
+    return entry
+
+
+def _tuned_range_bucket_mapper(
+    buckets: tuple[int, ...], round_up: bool, own: Callable[[int], int]
+) -> Callable[[int], int]:
+    """Map a size to one of the tuned ``buckets`` only when the rounding finds
+    one (``round_up``: a bucket >= x, else a bucket <= x); a size above the
+    tuned range, or below it when rounding down, keeps the op's own mapper
+    ``own``, so it is never served by a bucket tuned for smaller sizes."""
+    low, high = buckets[0], buckets[-1]
+
+    def mapper(x: int) -> int:
+        if x <= high and (round_up or x >= low):
+            return round_to_nearest_bucket(x, buckets, round_up)
+        return own(x)
+
+    return mapper
+
+
 _METADATA_KEY = "_metadata"
 _NAMESPACED_RECORDS_KEY = "_records"
+# Namespaced record (in ``_records`` of a cache file) of the per-op tuning
+# buckets: {op: {"buckets": [...], "round_up": bool}}.
+_TUNING_BUCKETS_NAMESPACE = "autotuner.tuning_buckets"
 _CACHE_GENERATION_KEY = "_generation"
 
 # Metadata values a writer records when it cannot determine a field.
@@ -1020,7 +1049,7 @@ class TunableRunner(ABC):
 def autotune(
     tune_mode: bool = True,
     cache: str | None = None,
-    tuning_buckets: tuple[int, ...] | None = None,
+    tuning_buckets: Sequence[int] | Mapping[str, Sequence[int]] | None = None,
     round_up: bool | None = None,
     skip_ops: str | set[str] | None = None,
     cuda_graph_profile_replays: int | None = None,
@@ -1061,6 +1090,19 @@ def autotune(
             those batch sizes.  Duplicates are removed and values are sorted
             automatically.  Must contain **at least one** value when provided;
             pass ``None`` (or omit) to inherit the current buckets.
+
+            A mapping ``{op: buckets}`` sets buckets for the named ops only
+            (an ``"X"`` entry also covers ``"X_pdl"``, e.g. ``"bf16_gemm"``);
+            ``round_up`` then applies to those ops, and every other op keeps
+            its own buckets and mapping.  The buckets a ``tune_mode=True``
+            context tunes an op with stay in effect after the context and
+            are saved to and loaded from cache files, so later lookups,
+            outside any ``autotune()``, map sizes as the tuning did: with
+            ``round_up=True`` a size is served by the smallest tuned bucket
+            >= it.  A size above the tuned range keeps the op's own mapping
+            (it is never served by a bucket tuned for smaller sizes).  Tuning
+            passes with different buckets for an op add up; an op cannot be
+            tuned with both rounding directions.
 
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
@@ -1167,6 +1209,11 @@ def autotune(
         with autotune(True, tuning_buckets=(100, 300, 600), round_up=True):
             model(inputs)  # profiles at 100, 300, 600
 
+        # Buckets for one op; lookups after the context use them too
+        with autotune(True, tuning_buckets={"bf16_gemm": (8, 16, 24)}, round_up=True):
+            model(inputs)  # bf16 GEMMs profiled at 8, 16, 24; other ops as usual
+        model(inputs)  # a bf16 GEMM with M=20 runs the winner tuned at 24
+
         # Nested contexts: inner overrides, outer restored on exit
         with autotune(True, tuning_buckets=(128, 256)):
             model(inputs)   # uses (128, 256)
@@ -1188,7 +1235,13 @@ def autotune(
     """
     tuner = AutoTuner.get()
 
-    if tuning_buckets is not None and len(tuning_buckets) == 0:
+    if tuning_buckets is not None and (
+        len(tuning_buckets) == 0
+        or (
+            isinstance(tuning_buckets, Mapping)
+            and any(len(b) == 0 for b in tuning_buckets.values())
+        )
+    ):
         raise ValueError(
             "tuning_buckets must contain at least one value when provided; "
             "pass None (or omit) to inherit the current buckets"
@@ -1219,14 +1272,6 @@ def autotune(
         else:
             tuner._observe_cache_generation(cache, None)
 
-    # Push skip_ops onto per-thread stack.  Each entry is the cumulative
-    # union so that _effective_skip_ops is an O(1) read from the top.
-    skip_ops_stack = tuner._get_skip_ops_stack()
-    if skip_ops is not None:
-        skip_ops_set = {skip_ops} if isinstance(skip_ops, str) else skip_ops
-        current = skip_ops_stack[-1] if skip_ops_stack else frozenset()
-        skip_ops_stack.append(current | frozenset(skip_ops_set))
-
     # Push tuning bucket overrides onto per-thread stack.  Inherits from the
     # current top-of-stack when a parameter is not explicitly supplied.
     override_stack = tuner._get_override_stack()
@@ -1234,12 +1279,24 @@ def autotune(
     current_round_up = override_stack[-1][1] if override_stack else False
     current_profile_replays = override_stack[-1][2] if override_stack else None
     current_tie_tolerance = override_stack[-1][3] if override_stack else None
-    new_buckets = (
-        tuple(sorted(set(tuning_buckets)))
-        if tuning_buckets is not None
-        else current_buckets
-    )
+    current_op_buckets = override_stack[-1][4] if override_stack else {}
+    new_buckets = current_buckets
     new_round_up = round_up if round_up is not None else current_round_up
+    new_op_buckets = current_op_buckets
+    if isinstance(tuning_buckets, Mapping):
+        # Per-op buckets: round_up goes with them; other ops keep the
+        # enclosing rounding.
+        op_buckets = {
+            op: (tuple(sorted(set(b))), new_round_up)
+            for op, b in tuning_buckets.items()
+        }
+        new_op_buckets = {**current_op_buckets, **op_buckets}
+        new_round_up = current_round_up
+        if tune_mode:
+            for op, (op_bucket_values, op_round_up) in op_buckets.items():
+                tuner._add_op_tuning_buckets(op, op_bucket_values, op_round_up)
+    elif tuning_buckets is not None:
+        new_buckets = tuple(sorted(set(tuning_buckets)))
     new_profile_replays = (
         cuda_graph_profile_replays
         if cuda_graph_profile_replays is not None
@@ -1248,6 +1305,15 @@ def autotune(
     new_tie_tolerance = (
         tie_tolerance if tie_tolerance is not None else current_tie_tolerance
     )
+
+    # Push skip_ops onto per-thread stack.  Each entry is the cumulative
+    # union so that _effective_skip_ops is an O(1) read from the top.
+    skip_ops_stack = tuner._get_skip_ops_stack()
+    if skip_ops is not None:
+        skip_ops_set = {skip_ops} if isinstance(skip_ops, str) else skip_ops
+        current = skip_ops_stack[-1] if skip_ops_stack else frozenset()
+        skip_ops_stack.append(current | frozenset(skip_ops_set))
+
     pushed = (
         tuning_buckets is not None
         or round_up is not None
@@ -1256,7 +1322,13 @@ def autotune(
     )
     if pushed:
         override_stack.append(
-            (new_buckets, new_round_up, new_profile_replays, new_tie_tolerance)
+            (
+                new_buckets,
+                new_round_up,
+                new_profile_replays,
+                new_tie_tolerance,
+                new_op_buckets,
+            )
         )
 
     scope_token = _tuning_scope.set(object())
@@ -2011,8 +2083,13 @@ def _bundled_configs_hold_runner_class(runner_class_name: str) -> bool:
 # (None means "inherit from enclosing context / use default"), second element
 # is the round_up flag that controls whether runtime shapes are rounded up to
 # the nearest bucket, the third is the optional CUDA graph replay count, and
-# the fourth the optional near-tie tolerance, which leaves TuningConfig alone.
-Override: TypeAlias = tuple[tuple[int, ...] | None, bool, int | None, float | None]
+# the fourth the optional near-tie tolerance, which leaves TuningConfig alone,
+# and the fifth the per-op buckets of autotune(tuning_buckets={op: buckets}):
+# op -> (sorted buckets, round_up).
+OpTuningBuckets: TypeAlias = dict[str, tuple[tuple[int, ...], bool]]
+Override: TypeAlias = tuple[
+    tuple[int, ...] | None, bool, int | None, float | None, OpTuningBuckets
+]
 
 # Per-thread stack of Override entries.  The top of the stack (index -1) is
 # the currently active override; inner autotune() contexts push, outer ones pop.
@@ -2246,6 +2323,15 @@ class AutoTuner:
             TuningConfig,
             dict[tuple[tuple[int, ...] | None, bool, int | None], TuningConfig],
         ] = weakref.WeakKeyDictionary()
+        # Buckets that autotune(True, tuning_buckets={op: ...}) tuned ops with,
+        # and those of loaded cache files: op -> (sorted buckets, round_up).
+        # Kept after the context, so later lookups map sizes as the tuning did.
+        self._op_tuning_buckets: OpTuningBuckets = {}
+        # custom_op -> (config, bucket entry, in_range, config with the buckets):
+        # one entry per op keeps the per-call lookup an identity check.
+        self._op_buckets_config_cache: dict[
+            str, tuple[TuningConfig, tuple[tuple[int, ...], bool], bool, TuningConfig]
+        ] = {}
 
         # Timing backend: globaltimer kernel vs cuda events.
         # FLASHINFER_AUTOTUNE_TIMER env var overrides auto-detection:
@@ -2634,11 +2720,13 @@ class AutoTuner:
         self,
         tuning_config: "TuningConfig",
         spec_idx: int = 0,
+        custom_op: str | None = None,
     ) -> Callable[[int], int]:
         """Return the currently effective ``map_to_tuning_buckets`` callable.
 
         Reflects any active ``autotune(tuning_buckets=..., round_up=...)``
-        overrides on the current thread.  When no override is active,
+        overrides on the current thread and, given ``custom_op``, the per-op
+        buckets that op is looked up with.  When no override is active,
         returns
         ``tuning_config.dynamic_tensor_specs[spec_idx].map_to_tuning_buckets``
         unchanged.
@@ -2656,13 +2744,18 @@ class AutoTuner:
             spec_idx: Index into ``tuning_config.dynamic_tensor_specs``
                 whose mapper to return.  Defaults to 0 (single dynamic
                 dimension, the common case).
+            custom_op: The op name the runner passes to ``choose_one``, so
+                that per-op buckets (``autotune(tuning_buckets={op: ...})``)
+                apply; ``None`` applies only the context-wide overrides.
 
         Returns:
             A callable ``int -> int`` mapping a runtime size to the
             currently effective bucket value.
         """
         with self._lock:
-            if self._override_tuning_buckets is not None or self._override_round_up:
+            if custom_op is not None:
+                tuning_config = self._effective_tuning_config(custom_op, tuning_config)
+            elif self._override_tuning_buckets is not None or self._override_round_up:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
         return tuning_config.dynamic_tensor_specs[spec_idx].map_to_tuning_buckets
 
@@ -3224,6 +3317,85 @@ class AutoTuner:
         )
         return new_config
 
+    def _add_op_tuning_buckets(
+        self, custom_op: str, buckets: Sequence[int], round_up: bool
+    ) -> None:
+        """Remember the buckets ``custom_op`` is tuned with, adding to earlier
+        ones; an op has one rounding direction."""
+        with self._lock:
+            old = self._op_tuning_buckets.get(custom_op)
+            if old is not None and old[1] != round_up:
+                raise ValueError(
+                    f"tuning_buckets of {custom_op!r} use round_up={old[1]}; "
+                    f"they cannot be extended with round_up={round_up}"
+                )
+            merged = tuple(sorted(set(buckets) | set(old[0] if old else ())))
+            if old is None or merged != old[0]:
+                self._op_tuning_buckets[custom_op] = (merged, round_up)
+
+    def _effective_tuning_config(
+        self, custom_op: str, tuning_config: TuningConfig
+    ) -> TuningConfig:
+        """``tuning_config`` with the active ``autotune()`` overrides and the
+        buckets of ``custom_op`` applied.
+
+        The op's buckets come from the innermost ``autotune(tuning_buckets=
+        {op: ...})`` naming it, else (unless a context sets buckets for all
+        ops) from the buckets it was tuned with, which serve only sizes within
+        their range (``_tuned_range_bucket_mapper``).
+        """
+        stack = self._get_override_stack()
+        top = stack[-1] if stack else None
+        entry, in_range = None, False
+        if top is not None:
+            if top[0] is not None or top[1] or top[2] is not None:
+                tuning_config = self._apply_tuning_overrides(tuning_config)
+            if top[4]:
+                entry = _op_entry(top[4], custom_op)
+        if (
+            entry is None
+            and self._op_tuning_buckets
+            and (top is None or top[0] is None)
+        ):
+            entry, in_range = _op_entry(self._op_tuning_buckets, custom_op), True
+        if entry is None:
+            return tuning_config
+
+        cached = self._op_buckets_config_cache.get(custom_op)
+        if (
+            cached is not None
+            and cached[0] is tuning_config
+            and cached[1] is entry
+            and cached[2] == in_range
+        ):
+            return cached[3]
+        buckets, round_up = entry
+        specs = []
+        for spec in tuning_config.dynamic_tensor_specs:
+            mapper = (
+                _tuned_range_bucket_mapper(
+                    buckets, round_up, spec.map_to_tuning_buckets
+                )
+                if in_range
+                else make_bucket_mapper(buckets, round_map=round_up)
+            )
+            specs.append(
+                DynamicTensorSpec(
+                    input_idx=spec.input_idx,
+                    dim_idx=spec.dim_idx,
+                    gen_tuning_buckets=buckets,
+                    map_to_tuning_buckets=mapper,
+                )
+            )
+        new_config = replace(tuning_config, dynamic_tensor_specs=tuple(specs))
+        self._op_buckets_config_cache[custom_op] = (
+            tuning_config,
+            entry,
+            in_range,
+            new_config,
+        )
+        return new_config
+
     def protocol_context(
         self, custom_op: str, *, force_tune: bool = False
     ) -> TuningContext:
@@ -3384,12 +3556,7 @@ class AutoTuner:
             # Apply tuning bucket / rounding overrides from autotune() context.
             if self._v2_local.replay_report is not None and self.is_tuning_mode:
                 raise RuntimeError("replay diagnostics forbid tuning")
-            if (
-                self._override_tuning_buckets is not None
-                or self._override_round_up
-                or self._override_cuda_graph_profile_replays is not None
-            ):
-                tuning_config = self._apply_tuning_overrides(tuning_config)
+            tuning_config = self._effective_tuning_config(custom_op, tuning_config)
             # Apply the autotune_v2 measurement policy (how tactics are
             # timed during profiling); inert when no policy is active.
             # Design doc: docs/design_docs/autotuner_v2.md §2.5 -- the policy
@@ -4268,12 +4435,7 @@ class AutoTuner:
             return [-1]
 
         with self._lock:
-            if (
-                self._override_tuning_buckets is not None
-                or self._override_round_up
-                or self._override_cuda_graph_profile_replays is not None
-            ):
-                tuning_config = self._apply_tuning_overrides(tuning_config)
+            tuning_config = self._effective_tuning_config(custom_op, tuning_config)
             if self._effective_measure_policy is not None:
                 tuning_config = self._apply_measure_policy(
                     tuning_config, self._effective_measure_policy
@@ -5391,6 +5553,11 @@ class AutoTuner:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
             namespaced_records = copy.deepcopy(self._namespaced_records)
+            if self._op_tuning_buckets:
+                namespaced_records[_TUNING_BUCKETS_NAMESPACE] = {
+                    op: {"buckets": list(buckets), "round_up": round_up}
+                    for op, (buckets, round_up) in self._op_tuning_buckets.items()
+                }
             dirty_namespaces = frozenset(self._dirty_namespaces)
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
             blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
@@ -5495,6 +5662,18 @@ class AutoTuner:
                 configs = disk_configs
                 original_metadata = disk_meta
                 if isinstance(disk_namespaced_records, dict):
+                    # Per-op buckets merge per op, like the entries they key.
+                    disk_buckets = disk_namespaced_records.get(
+                        _TUNING_BUCKETS_NAMESPACE
+                    )
+                    if (
+                        isinstance(disk_buckets, dict)
+                        and _TUNING_BUCKETS_NAMESPACE in namespaced_records
+                    ):
+                        namespaced_records[_TUNING_BUCKETS_NAMESPACE] = {
+                            **disk_buckets,
+                            **namespaced_records[_TUNING_BUCKETS_NAMESPACE],
+                        }
                     disk_namespaced_records.update(namespaced_records)
                     namespaced_records = disk_namespaced_records
             # else: the on-disk entries were tuned in an environment the
@@ -5680,6 +5859,12 @@ class AutoTuner:
             if not isinstance(namespaced_records, dict):
                 raise ValueError("Autotuner namespaced records must be a JSON object")
             self._namespaced_records = copy.deepcopy(namespaced_records)
+            # Per-op tuning buckets of the file: lookups map sizes as the
+            # tuning did.  A legacy file has none.
+            for op, record in namespaced_records.get(
+                _TUNING_BUCKETS_NAMESPACE, {}
+            ).items():
+                self._add_op_tuning_buckets(op, record["buckets"], record["round_up"])
             self._dirty_namespaces.clear()
             for key, value in configs.items():
                 runner_name = value[0]
@@ -5920,6 +6105,8 @@ class AutoTuner:
             self._observed_cache_generations.clear()
             self._logged_file_hits.clear()
             self._logged_cache_miss_oor.clear()
+            self._op_tuning_buckets.clear()
+            self._op_buckets_config_cache.clear()
             self._tune_data_memo.clear()
             self._dirty = False
             self._dirty_seq = 0

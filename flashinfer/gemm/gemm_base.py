@@ -3213,7 +3213,7 @@ def get_mm_bf16_cublaslt_module():
                 a, b, bias, _, out, workspace_buffer = inputs
                 compute_dt = self._compute_dtype(out.dtype)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
-                    _BF16_GEMM_SM100_TUNING_CONFIG
+                    _BF16_GEMM_SM100_TUNING_CONFIG, custom_op="bf16_gemm"
                 )(a.shape[0])
                 key = (
                     _cublaslt_device_key(a.device),
@@ -5547,7 +5547,9 @@ def _validate_bf16_output_dtype(dtype: torch.dtype):
         )
 
 
-def _effective_cache_m(tuning_config, actual_m: int, spec_idx: int = 0) -> int:
+def _effective_cache_m(
+    tuning_config, actual_m: int, spec_idx: int = 0, custom_op: str | None = None
+) -> int:
     """Bucket ``actual_m`` with the *currently effective* tuning buckets.
 
     Resolved per call rather than captured when the runner is built: the mapper
@@ -5559,7 +5561,7 @@ def _effective_cache_m(tuning_config, actual_m: int, spec_idx: int = 0) -> int:
     the AutoTuner looks the tactic up under.
     """
     return AutoTuner.get().get_effective_map_to_tuning_buckets(
-        tuning_config, spec_idx=spec_idx
+        tuning_config, spec_idx=spec_idx, custom_op=custom_op
     )(actual_m)
 
 
@@ -7092,7 +7094,9 @@ def _cudnn_gemm_bf16_runner(
             # contiguous tensor regardless of the real layout, so reading
             # its stride would build a different graph than the runtime
             # call, breaking tactic-index alignment.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op="bf16_gemm"
+            )
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_bf16_graph_override_shape,
