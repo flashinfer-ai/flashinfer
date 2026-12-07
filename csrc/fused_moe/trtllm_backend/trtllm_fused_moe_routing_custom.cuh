@@ -411,7 +411,8 @@ __device__ __forceinline__ void warpExclusiveScan(int32_t val1, int32_t val2, in
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
 // 1a. Cooperative block kernel — single-block fused kernel for ≤4 tokens and ≤1024 experts,
-//     raw-scores input, ELEMENTWISE preprocess policies only (None / Sigmoid / SigmoidBias).
+//     raw-scores input, ELEMENTWISE preprocess policies only
+//     (None / Sigmoid / SigmoidBias / LogitBias).
 //
 //     Motivation: routingIndicesBlockKernel runs TopK with one warp per token over
 //     VecSize = MaxNumExperts/32 register-resident candidates. For large-expert tiers
@@ -485,6 +486,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     if (params.mUsePdl) {
       cudaGridDependencySynchronize();
+      // Downstream kernels wait on this grid before reading any routing output (the batched
+      // GEMMs guard every routing-dependent load with a grid dependency), so they can launch
+      // and run their prologue while this kernel computes the routing.
+      cudaTriggerProgrammaticLaunchCompletion();
     }
 #endif
 
@@ -752,14 +757,6 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
         }
       }
     }
-
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    // Trigger the secondary kernel AFTER all global memory writes (including permutation
-    // indices) — downstream kernels depend on all routing outputs being visible.
-    if (params.mUsePdl) {
-      cudaTriggerProgrammaticLaunchCompletion();
-    }
-#endif
   } else {
     // Unsupported instantiation — never launched (see run()).
     (void)params;

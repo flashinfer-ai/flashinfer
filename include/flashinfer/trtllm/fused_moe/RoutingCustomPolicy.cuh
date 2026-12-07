@@ -273,10 +273,7 @@ struct SigmoidBiasPreprocess {
 /// sigmoid(score): the selection key needs no transcendental, so sigmoid is evaluated only for
 /// the K selected experts on the warp-per-token path.
 struct LogitBiasPreprocess {
-  /// Elementwise: each score is transformed independently of the others.
-  /// Elementwise preprocess policies can run with any expert-to-thread partitioning
-  /// (see routingIndicesCoopBlockKernel); non-elementwise ones (softmax) require the
-  /// one-warp-per-token layout of the classic kernels.
+  /// Elementwise — see NoOpPreprocess.
   static constexpr bool IsElementwise = true;
 
   /// Opts into the block-per-token kernel (provides applyToSmem below).
