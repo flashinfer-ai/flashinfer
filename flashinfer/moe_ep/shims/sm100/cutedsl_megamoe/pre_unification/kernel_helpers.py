@@ -116,6 +116,10 @@ _LAZY = {
         "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.moe_utils",
         "fmin",
     ),
+    "fns_b32": (
+        "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.ptx_helpers",
+        "fns_b32",
+    ),
     "get_cutedsl_target_arch": (
         "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.host_utils",
         "get_cutedsl_target_arch",
@@ -139,6 +143,14 @@ _LAZY = {
     "store_i32_to_peer_cluster_smem_async": (
         "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.moe_utils",
         "store_i32_to_peer_cluster_smem_async",
+    ),
+    "tma_load_1d_raw": (
+        "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.ptx_helpers",
+        "tma_load_1d_raw",
+    ),
+    "tma_store_1d": (
+        "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.ptx_helpers",
+        "tma_store_1d",
     ),
     "CombineFormat": (
         "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.token_comm",

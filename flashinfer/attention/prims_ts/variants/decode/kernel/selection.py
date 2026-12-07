@@ -26,6 +26,7 @@ from cutlass import BFloat16, Float16
 from dataclasses import dataclass, replace
 from ....common.hardware import is_sm107_compile_target
 from ....common.split_kv_mode import select_split_kv_modes
+from ....device.quant_output import quant_output_format
 from .config import (
     FmhaDecodeConfig,
     LAUNCH_SELECTION_FIELDS,
@@ -615,6 +616,7 @@ def make_decode_config(
     qkv_dtype: type | None = None,
     kv_dtype: type | None = None,
     o_dtype: type = Float16,
+    out_sf_dtype: type | None = None,
     qkv_layout: str = "contiguousKv",
     num_tokens_per_page: int = 32,
     storage_tokens_per_page: int | None = None,
@@ -637,6 +639,9 @@ def make_decode_config(
     additionally runs the decode kernel-selection workflow below.
 
     ``q_dtype``, ``k_dtype``, and ``v_dtype`` select independent storage types.
+    ``o_dtype`` is the stored output dtype; with a block-scale ``out_sf_dtype``
+    it selects a quantized output (e.g. ``Float8E4M3FN`` + ``Float8E8M0FNU``
+    for MXFP8), planned as the 16-bit output of its inputs.
     The legacy ``qkv_dtype`` sets their common default, while ``kv_dtype``
     sets a common K/V default. Mixed-profile scheduling derives from the
     effective dtypes before Q-tile or launch-mode selection.
@@ -704,13 +709,22 @@ def make_decode_config(
     )
     shape_values = (seq_len_kv, batch_size, num_heads_q, num_heads_kv)
     if all(value is None for value in shape_values):
-        if dtype_keywords_supplied:
+        if dtype_keywords_supplied or out_sf_dtype is not None:
+            # A quantized output plans on its 16-bit carrier, as in
+            # ``apply_dtype_config``.
+            quantized = quant_output_format(o_dtype, out_sf_dtype) is not None
             args = (
                 {
                     "q_dtype": q_dtype,
                     "k_dtype": k_dtype,
                     "v_dtype": v_dtype,
-                    "out_dtype": o_dtype,
+                    "out_dtype": (
+                        (Float16 if q_dtype == Float16 else BFloat16)
+                        if quantized
+                        else o_dtype
+                    ),
+                    "out_data_dtype": o_dtype if quantized else None,
+                    "out_sf_dtype": out_sf_dtype,
                 },
                 args,
             )
@@ -780,6 +794,7 @@ def make_decode_config(
         k_dtype=k_dtype,
         v_dtype=v_dtype,
         o_dtype=o_dtype,
+        out_sf_dtype=out_sf_dtype,
     )
     apply_feature_config(
         cfg,

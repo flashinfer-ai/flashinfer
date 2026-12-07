@@ -40,9 +40,9 @@ _POOLS: Dict[Tuple[int, int, int, torch.device], "GdnPool"] = {}
 
 @functools.cache
 def _module():
-    from ...jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
+    from .step import StepModule
 
-    return gen_gdn_batch_invariant_module().build_and_load()
+    return StepModule
 
 
 def pool_key(pool: torch.Tensor) -> Tuple[int, int, int, torch.device]:
@@ -100,6 +100,17 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
     pool's offset, released when that storage is freed, so any view of a long-lived buffer keeps its state)."""
     key = pool_key(pool)
     gp = _POOLS.get(key)
+    if gp is not None:
+        held = gp.storage()
+        if held is None or held.data_ptr() != key[0]:
+            # registered for a storage whose memory has since moved or been released
+            gp = None
+        elif int(pool.shape[0]) > gp.slots:
+            raise unsupported(
+                CLASS,
+                f"a pool of {int(pool.shape[0])} slots on memory the class holds the state of {gp.slots} slots for",
+                "the pool the first call named, or a view of it",
+            )
     if gp is None:
         if capturing(pool.device):
             raise RuntimeError(
@@ -111,8 +122,13 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
         capacity = (storage.nbytes() - 4 * pool.storage_offset()) // slot_bytes
         gp = GdnPool(max(capacity, int(pool.shape[0])), pool, num_q_heads)
         _POOLS[key] = gp
-        weakref.finalize(storage, _POOLS.pop, key, None)
+        weakref.finalize(storage, _release, key, weakref.ref(gp))
     return gp
+
+
+def _release(key, gp_ref) -> None:
+    if _POOLS.get(key) is gp_ref():
+        _POOLS.pop(key, None)
 
 
 def _raise_if_misaligned(e: Exception) -> None:
@@ -243,6 +259,7 @@ class GdnPool:
         S, HV, HQ = int(slots), int(pool.shape[1]), int(num_q_heads)
         dev = pool.device
         self.slots, self.HV, self.HQ, self.device = S, HV, HQ, dev
+        self.storage = weakref.ref(pool.untyped_storage())
 
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)
@@ -262,6 +279,8 @@ class GdnPool:
         self.pending: Dict[int, int] = {}
         self._hist: Optional[Tuple[torch.Tensor, ...]] = None
         self._no_out = torch.empty((0, HV, HEAD_DIM), dtype=_IO, device=dev)
+        # a pool is never created inside a graph capture: the kernels' first launches happen here
+        _module().load(dev)
 
     def _side(self):
         return (
@@ -289,9 +308,7 @@ class GdnPool:
                 torch.zeros((n, *x.shape[1:]), dtype=x.dtype, device=self.device)
                 for x in rows
             )
-        _module().gdn_batch_invariant_stash(
-            *rows, slots, starts, ends, pool, self.cnt, *self._hist
-        )
+        _module().stash(*rows, slots, starts, ends, pool, self.cnt, *self._hist)
         for slot, n in zip(slot_list, tails, strict=True):
             if n:
                 self.pending[slot] = n
@@ -338,9 +355,7 @@ class GdnPool:
         """One token per slot: ``out[i]`` is the row of ``slots[i]``'s sequence at its position."""
         self.rebuild(pool)
         try:
-            _module().gdn_batch_invariant_decode_step(
-                q, k, v, g, beta, slots, out, pool, *self._side(), scale
-            )
+            _module().step(q, k, v, g, beta, slots, out, pool, *self._side(), scale)
         except RuntimeError as e:
             _raise_if_misaligned(e)
             raise
@@ -352,7 +367,7 @@ class GdnPool:
         only marks the bf16 state copy for a refresh."""
         q, k, v, g, beta = packed
         try:
-            _module().gdn_batch_invariant_decode_span(
+            _module().span(
                 q,
                 k,
                 v,
