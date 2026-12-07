@@ -587,6 +587,28 @@ def parse_attention_args(line, parser):
         ),
     )
     parser.add_argument(
+        "--sinks",
+        action="store_true",
+        default=False,
+        help=(
+            "MLA-only (BatchMLAPagedAttentionWrapper): pass per-head FP32 attention "
+            "sinks to trtllm_batch_decode_with_kv_cache_mla (supported with "
+            "trtllm-native, cute-dsl, and auto backends)."
+        ),
+    )
+    parser.add_argument(
+        "--sparse_mla_top_k",
+        type=int,
+        default=0,
+        help=(
+            "MLA-only (BatchMLAPagedAttentionWrapper): enable token-sparse MLA "
+            "indexing with top-k physical tokens per query row via "
+            "trtllm_batch_decode_with_kv_cache_mla (backends: trtllm-native, cudnn, "
+            "auto). On SM100/SM103, backend=auto selects cuDNN DSA at >=128 total "
+            "query rows and retains TRTLLM-GEN below 128. 0 (default) runs dense MLA."
+        ),
+    )
+    parser.add_argument(
         "--swa_topk",
         type=int,
         default=128,
@@ -642,6 +664,8 @@ def parse_attention_args(line, parser):
         raise ValueError("--calls_per_sample must be positive")
     if args.row_activity_mode is None and args.calls_per_sample != 1:
         raise ValueError("--calls_per_sample requires --row_activity_mode")
+    if args.sparse_mla_top_k < 0:
+        raise ValueError("--sparse_mla_top_k must be non-negative")
     if args.row_activity_mode is not None:
         if args.routine != "BatchPrefillWithRaggedKVCacheWrapper":
             raise ValueError("--row_activity_mode only supports ragged prefill")
@@ -3519,11 +3543,36 @@ def testBatchMLAPagedAttentionWrapper(args):
     mla_softmax_rescale_threshold_log2 = float(
         getattr(args, "mla_softmax_rescale_threshold_log2", 0.0)
     )
+    use_sinks = bool(getattr(args, "sinks", False))
+    sparse_mla_top_k = int(getattr(args, "sparse_mla_top_k", 0) or 0)
+    if sparse_mla_top_k > 0:
+        if page_size <= 0 or s_kv % page_size != 0:
+            print(
+                f"[ERROR] --sparse_mla_top_k requires s_kv ({s_kv}) divisible by page_size ({page_size}). Exiting."
+            )
+            return res
+        if s_kv < sparse_mla_top_k:
+            print(
+                f"[ERROR] --sparse_mla_top_k ({sparse_mla_top_k}) cannot exceed s_kv ({s_kv}). Exiting."
+            )
+            return res
     if mla_cute_dsl_impl_arg is not None:
         mla_api_extra_kwargs["cute_dsl_impl"] = mla_cute_dsl_impl_arg
 
     backends = filter_backends_by_compute_capability(backends, args.routine, device)
     # Check for backend-specific constraints
+    if sparse_mla_top_k == 0 and "cudnn" in backends:
+        _drop_backend(backends, "cudnn", "requires --sparse_mla_top_k > 0")
+    if sparse_mla_top_k > 0:
+        for backend in ("fa2", "fa3", "cutlass", "cute-dsl", "prims-ts"):
+            _drop_backend(backends, backend, "does not support --sparse_mla_top_k")
+        if "cudnn" in backends and args.enable_pdl:
+            _drop_backend(
+                backends, "cudnn", "does not support --enable_pdl with sparse MLA"
+            )
+    if use_sinks:
+        for backend in ("fa2", "fa3", "cutlass", "prims-ts", "cudnn"):
+            _drop_backend(backends, backend, "does not support --sinks")
     if "fa2" in backends:
         remove_fa2 = False
         if q_dtype in [torch.float8_e4m3fn, torch.float8_e5m2] or kv_dtype in [
@@ -3615,7 +3664,7 @@ def testBatchMLAPagedAttentionWrapper(args):
 
     actual_seq_lens_kv = sample_actual_seq_lens(
         s_kv, batch_size, device, args.random_actual_seq_len
-    ).clamp_min(s_qo)
+    ).clamp_min(max(s_qo, sparse_mla_top_k))
     sum_seq_kv = torch.sum(actual_seq_lens_kv).item()
     avg_seq_len_kv = sum_seq_kv // batch_size
 
@@ -3624,87 +3673,146 @@ def testBatchMLAPagedAttentionWrapper(args):
     if args.verbose >= 2:
         print(f"[VVERBOSE] {actual_seq_lens_kv.flatten() = }")
 
-    q_nope = torch.rand(
-        batch_size * s_qo,
-        num_qo_heads,
-        head_dim_ckv,
-        dtype=q_init_dtype,
-        device=device,
+    qk_nope_head_dim = (
+        (192 if head_dim_kpe == 64 else 256) if sparse_mla_top_k > 0 else 128
     )
-    q_pe = torch.zeros(
-        batch_size * s_qo,
-        num_qo_heads,
-        head_dim_kpe,
-        dtype=q_init_dtype,
-        device=device,
-    )
-    q = torch.cat([q_nope, q_pe], dim=2)
-
-    if args.verbose >= 2:
-        print(f"[VVERBOSE] {q_nope.shape = }")
-        print(f"[VVERBOSE] {q_pe.shape = }")
-        print(f"[VVERBOSE] {q.shape = }")
-
-    # Create KV cache
-    num_pages_per_seq = (s_kv + page_size - 1) // page_size
-    total_num_pages = num_pages_per_seq * batch_size
-
-    # Now initialize the page tables
-    block_tables = torch.tensor(
-        [
-            [k + i * num_pages_per_seq for k in torch.randperm(num_pages_per_seq)]
-            for i in range(batch_size)
-        ],
-        dtype=torch.int,
-        device=device,
-    )
-
-    if args.verbose >= 2:
-        print(f"[VVERBOSE] {num_pages_per_seq = }")
-        print(f"[VVERBOSE] {total_num_pages = }")
-        print(f"[VVERBOSE] {block_tables.shape = }")
-
-    # Initialize KV cache with appropriate shape and stride
-    ckv_cache_shape = (
-        total_num_pages,
-        page_size,
-        head_dim_ckv,
-    )
-    ckv_cache = torch.randn(size=ckv_cache_shape, dtype=kv_init_dtype, device=device)
-
-    kpe_cache_shape = (
-        total_num_pages,
-        page_size,
-        head_dim_kpe,
-    )
-    kpe_cache = torch.randn(size=kpe_cache_shape, dtype=kv_init_dtype, device=device)
-    kv_cache = torch.cat([ckv_cache, kpe_cache], dim=2)
-
-    qo_indptr = torch.arange(0, batch_size + 1, device=device, dtype=torch.int32) * s_qo
-    kv_indptr = (
-        torch.cat(
-            [
-                torch.tensor([0], device=device),
-                torch.cumsum(
-                    (actual_seq_lens_kv.flatten() + page_size - 1) // page_size, dim=0
-                ),
-            ]
+    if sparse_mla_top_k > 0:
+        q = (
+            torch.randn(
+                batch_size * s_qo,
+                num_qo_heads,
+                head_dim_ckv + head_dim_kpe,
+                dtype=q_init_dtype,
+                device=device,
+            )
+            * 0.5
         )
-        .int()
-        .to(device)
-    )
+        q_nope = None
+        q_pe = None
+        num_pages = s_kv // page_size
+        kv_cache = (
+            torch.randn(
+                (num_pages, page_size, head_dim_ckv + head_dim_kpe),
+                dtype=kv_init_dtype,
+                device=device,
+            )
+            * 0.5
+        )
+        ckv_cache = None
+        kpe_cache = None
+        sparse_mla_width = (sparse_mla_top_k + 3) // 4 * 4
+        min_kv = int(actual_seq_lens_kv.min().item())
+        prefix = min(max(min_kv - batch_size * s_qo, sparse_mla_top_k), min_kv)
+        base = torch.randperm(prefix, device=device)[:sparse_mla_top_k]
+        shifts = torch.randint(prefix, (batch_size * s_qo, 1), device=device)
+        indices = ((base + shifts) % prefix).to(torch.int32)
+        if sparse_mla_width > sparse_mla_top_k:
+            indices = torch.nn.functional.pad(
+                indices, (0, sparse_mla_width - sparse_mla_top_k), value=-1
+            )
+        block_tables = indices.view(batch_size, s_qo, sparse_mla_width)
+        qo_indptr = None
+        kv_indptr = None
+        kv_indices = None
+        mla_api_extra_kwargs["sparse_mla_top_k"] = sparse_mla_width
+        if head_dim_kpe == 0:
+            mla_api_extra_kwargs["sparse_mla_top_k_lens"] = torch.full(
+                (batch_size * s_qo,), sparse_mla_top_k, dtype=torch.int32, device=device
+            )
+    else:
+        q_nope = torch.rand(
+            batch_size * s_qo,
+            num_qo_heads,
+            head_dim_ckv,
+            dtype=q_init_dtype,
+            device=device,
+        )
+        q_pe = torch.zeros(
+            batch_size * s_qo,
+            num_qo_heads,
+            head_dim_kpe,
+            dtype=q_init_dtype,
+            device=device,
+        )
+        q = torch.cat([q_nope, q_pe], dim=2)
 
-    # kv_indices[-1] is the total number of actual pages
-    kv_indices = torch.zeros(kv_indptr[-1], device=device, dtype=torch.int32)
-    for i in range(len(kv_indptr) - 1):
-        start_idx = kv_indptr[i]
-        end_idx = kv_indptr[i + 1]
-        kv_indices[start_idx:end_idx] = block_tables[i, : end_idx - start_idx]
+        if args.verbose >= 2:
+            print(f"[VVERBOSE] {q_nope.shape = }")
+            print(f"[VVERBOSE] {q_pe.shape = }")
+            print(f"[VVERBOSE] {q.shape = }")
 
-    sm_scale = 1.0 / ((128 + 64) ** 0.5)  # For DeepSeek-R1
+        # Create KV cache
+        num_pages_per_seq = (s_kv + page_size - 1) // page_size
+        total_num_pages = num_pages_per_seq * batch_size
+
+        # Now initialize the page tables
+        block_tables = torch.tensor(
+            [
+                [k + i * num_pages_per_seq for k in torch.randperm(num_pages_per_seq)]
+                for i in range(batch_size)
+            ],
+            dtype=torch.int,
+            device=device,
+        )
+
+        if args.verbose >= 2:
+            print(f"[VVERBOSE] {num_pages_per_seq = }")
+            print(f"[VVERBOSE] {total_num_pages = }")
+            print(f"[VVERBOSE] {block_tables.shape = }")
+
+        # Initialize KV cache with appropriate shape and stride
+        ckv_cache_shape = (
+            total_num_pages,
+            page_size,
+            head_dim_ckv,
+        )
+        ckv_cache = torch.randn(
+            size=ckv_cache_shape, dtype=kv_init_dtype, device=device
+        )
+
+        kpe_cache_shape = (
+            total_num_pages,
+            page_size,
+            head_dim_kpe,
+        )
+        kpe_cache = torch.randn(
+            size=kpe_cache_shape, dtype=kv_init_dtype, device=device
+        )
+        kv_cache = torch.cat([ckv_cache, kpe_cache], dim=2)
+
+        qo_indptr = (
+            torch.arange(0, batch_size + 1, device=device, dtype=torch.int32) * s_qo
+        )
+        kv_indptr = (
+            torch.cat(
+                [
+                    torch.tensor([0], device=device),
+                    torch.cumsum(
+                        (actual_seq_lens_kv.flatten() + page_size - 1) // page_size,
+                        dim=0,
+                    ),
+                ]
+            )
+            .int()
+            .to(device)
+        )
+
+        # kv_indices[-1] is the total number of actual pages
+        kv_indices = torch.zeros(kv_indptr[-1], device=device, dtype=torch.int32)
+        for i in range(len(kv_indptr) - 1):
+            start_idx = kv_indptr[i]
+            end_idx = kv_indptr[i + 1]
+            kv_indices[start_idx:end_idx] = block_tables[i, : end_idx - start_idx]
+
+    if use_sinks:
+        mla_api_extra_kwargs["sinks"] = torch.zeros(
+            num_qo_heads, dtype=torch.float32, device=device
+        )
+
+    sm_scale = 1.0 / ((qk_nope_head_dim + head_dim_kpe) ** 0.5)
     workspace_buffer = torch.empty(512 * 1024 * 1024, dtype=torch.int8, device=device)
     mla_multi_ctas_kv_counter_buffer = None
-    if "trtllm-native" in backends:
+    if "trtllm-native" in backends and sparse_mla_top_k == 0:
         counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
             batch_size, num_qo_heads, get_device_sm_count(device)
         )
@@ -3712,7 +3820,7 @@ def testBatchMLAPagedAttentionWrapper(args):
             counter_bytes, dtype=torch.uint8, device=device
         )
 
-    if args.verbose >= 2:
+    if args.verbose >= 2 and sparse_mla_top_k == 0:
         print(f"[VVERBOSE] {ckv_cache.shape = }")
         print(f"[VVERBOSE] {kpe_cache.shape = }")
         print(f"[VVERBOSE] {kv_cache.shape = }")
@@ -3757,11 +3865,15 @@ def testBatchMLAPagedAttentionWrapper(args):
 
     if q_dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
         q = q.to(q_dtype)
-        q_pe = q_pe.to(q_dtype)
-        q_nope = q_nope.to(q_dtype)
+        if q_pe is not None:
+            q_pe = q_pe.to(q_dtype)
+        if q_nope is not None:
+            q_nope = q_nope.to(q_dtype)
     if kv_dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
-        ckv_cache = ckv_cache.to(kv_dtype)
-        kpe_cache = kpe_cache.to(kv_dtype)
+        if ckv_cache is not None:
+            ckv_cache = ckv_cache.to(kv_dtype)
+        if kpe_cache is not None:
+            kpe_cache = kpe_cache.to(kv_dtype)
         kv_cache = kv_cache.to(kv_dtype)
 
     prims_ts_out = None
@@ -3797,7 +3909,10 @@ def testBatchMLAPagedAttentionWrapper(args):
         )
 
     direct_out = None
-    if any(backend in backends for backend in ("trtllm-native", "auto", "cute-dsl")):
+    if any(
+        backend in backends
+        for backend in ("trtllm-native", "auto", "cute-dsl", "cudnn")
+    ):
         direct_out = torch.empty(
             batch_size,
             s_qo,
@@ -3862,7 +3977,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 ),
                 kv_cache=kv_cache.unsqueeze(1),
                 workspace_buffer=workspace_buffer,
-                qk_nope_head_dim=128,  # To-do: Why??
+                qk_nope_head_dim=qk_nope_head_dim,
                 kv_lora_rank=head_dim_ckv,
                 qk_rope_head_dim=head_dim_kpe,
                 block_tables=block_tables,
@@ -3876,10 +3991,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 multi_ctas_kv_counter_buffer=mla_multi_ctas_kv_counter_buffer,
                 **mla_api_extra_kwargs,
             ).reshape(-1, num_qo_heads, head_dim_ckv)
-        elif backend == "auto":
-            # Autotune dispatcher: picks between trtllm-gen and cute-dsl per
-            # input shape. Becomes meaningful when combined with --autotune,
-            # which pre-tunes the cache before the timed bench loop.
+        elif backend in ("auto", "cute-dsl", "cudnn"):
             return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
                 query=q.view(
                     batch_size,
@@ -3889,7 +4001,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 ),
                 kv_cache=kv_cache.unsqueeze(1),
                 workspace_buffer=workspace_buffer,
-                qk_nope_head_dim=128,
+                qk_nope_head_dim=qk_nope_head_dim,
                 kv_lora_rank=head_dim_ckv,
                 qk_rope_head_dim=head_dim_kpe,
                 block_tables=block_tables,
@@ -3898,30 +4010,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                 out=out,
                 bmm1_scale=sm_scale,
                 bmm2_scale=1.0,
-                backend="auto",
-                enable_pdl=args.enable_pdl,
-                **mla_api_extra_kwargs,
-            ).reshape(-1, num_qo_heads, head_dim_ckv)
-        elif backend == "cute-dsl":
-            return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
-                query=q.view(
-                    batch_size,
-                    s_qo,
-                    num_qo_heads,
-                    head_dim_ckv + head_dim_kpe,
-                ),
-                kv_cache=kv_cache.unsqueeze(1),
-                workspace_buffer=workspace_buffer,
-                qk_nope_head_dim=128,
-                kv_lora_rank=head_dim_ckv,
-                qk_rope_head_dim=head_dim_kpe,
-                block_tables=block_tables,
-                seq_lens=actual_seq_lens_kv.flatten(),
-                max_seq_len=s_kv,
-                out=out,
-                bmm1_scale=sm_scale,
-                bmm2_scale=1.0,
-                backend="cute-dsl",
+                backend=backend,
                 enable_pdl=args.enable_pdl,
                 **mla_api_extra_kwargs,
             ).reshape(-1, num_qo_heads, head_dim_ckv)
@@ -3953,7 +4042,9 @@ def testBatchMLAPagedAttentionWrapper(args):
     # reflects the chosen tactic rather than the fallback. Only the ``auto``
     # backend has runner choice today (it profiles both trtllm-gen and cute-dsl
     # internally).
-    autotune_supported_backends = {"auto"}
+    autotune_supported_backends = (
+        {"auto", "trtllm-native"} if sparse_mla_top_k > 0 else {"auto"}
+    )
     cache_path = getattr(args, "autotune_cache", None)
     if getattr(args, "autotune", False):
         warmup_iters = (
@@ -3993,7 +4084,7 @@ def testBatchMLAPagedAttentionWrapper(args):
         # Clear workspace buffer to prevent unexpected interactions between backends.
         workspace_buffer.zero_()
         legacy_wrapper = cur_backend in ("fa2", "fa3", "cutlass")
-        direct_backend = cur_backend in ("trtllm-native", "auto", "cute-dsl")
+        direct_backend = cur_backend in ("trtllm-native", "auto", "cute-dsl", "cudnn")
         runtime_q_nope = q_nope if legacy_wrapper else None
         runtime_q_pe = q_pe if legacy_wrapper else None
         runtime_ckv_cache = ckv_cache if legacy_wrapper else None
@@ -4103,7 +4194,7 @@ def testBatchMLAPagedAttentionWrapper(args):
     if run_refcheck and not has_reference_output and len(tested_backends) > 1:
         reference_backend, reference_output = _select_reference_output(
             outputs,
-            ["trtllm-native", "auto", "cute-dsl", "cutlass"],
+            ["trtllm-native", "auto", "cute-dsl", "cudnn", "cutlass"],
         )
         has_reference_output = reference_backend is not None
     if len(tested_backends) > 1:
@@ -4137,14 +4228,26 @@ def testBatchMLAPagedAttentionWrapper(args):
             )
 
             # Query bytes (q_nope + q_pe): batch_size * num_heads * head_dim
-            q_mem_bytes = (
-                q_nope.numel() * q_nope.element_size()
-                + q_pe.numel() * q_pe.element_size()
-            )
+            q_mem_bytes = q.numel() * q.element_size()
 
             # KV cache bytes: based on actual sequence lengths accessed, not full allocation
-            actual_kv_tokens = actual_seq_lens_kv_flat.sum().item()
-            kv_elem_size = ckv_cache.element_size()  # Same dtype for ckv and kpe
+            kv_elem_size = kv_cache.element_size()
+            if sparse_mla_top_k > 0:
+                actual_kv_tokens = batch_size * s_qo * sparse_mla_top_k
+                attended_pairs = torch.tensor(
+                    float(batch_size * s_qo * sparse_mla_top_k), dtype=torch.float32
+                )
+            else:
+                actual_kv_tokens = actual_seq_lens_kv_flat.sum().item()
+                attended_pairs = (
+                    torch.dot(
+                        actual_seq_lens_q_flat.to(torch.float32),
+                        2 * actual_seq_lens_kv_flat.to(torch.float32)
+                        - actual_seq_lens_q_flat.to(torch.float32)
+                        + 1,
+                    )
+                    / 2
+                )
             kv_mem_bytes = (
                 actual_kv_tokens * (head_dim_ckv + head_dim_kpe) * kv_elem_size
             )
@@ -4155,15 +4258,6 @@ def testBatchMLAPagedAttentionWrapper(args):
 
             total_mem_bytes = q_mem_bytes + kv_mem_bytes + o_mem_bytes
             tb_per_sec = total_mem_bytes / (median_time * 1e9)
-            attended_pairs = (
-                torch.dot(
-                    actual_seq_lens_q_flat.to(torch.float32),
-                    2 * actual_seq_lens_kv_flat.to(torch.float32)
-                    - actual_seq_lens_q_flat.to(torch.float32)
-                    + 1,
-                )
-                / 2
-            )
             tflops_total = (
                 2 * attended_pairs * num_qo_heads * (2 * head_dim_ckv + head_dim_kpe)
             )
@@ -4204,6 +4298,10 @@ def testBatchMLAPagedAttentionWrapper(args):
                     cur_res["softmax_rescale_threshold_log2"] = (
                         mla_softmax_rescale_threshold_log2
                     )
+                if use_sinks:
+                    cur_res["sinks"] = True
+                if sparse_mla_top_k > 0:
+                    cur_res["sparse_mla_top_k"] = sparse_mla_top_k
                 cur_res["case_tag"] = args.case_tag
                 res.append(cur_res)
     return res
