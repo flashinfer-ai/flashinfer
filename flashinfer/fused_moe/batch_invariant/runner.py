@@ -390,6 +390,13 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             raise unsupported(self.CLASS, "hidden_states_scale", self.SCALE_RULE)
         return [x.contiguous()]
 
+    def _act_tensors_of(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> Tuple[List[torch.Tensor], Any]:
+        """The pack's activation tensors for this weight pack, and the weights when the class read the view for them (else
+        ``None``: the pack reads it); a class whose activation layout follows the prepared weights overrides this."""
+        return self._act_tensors(act), None
+
     def _plan_form(self, T: int, H: int) -> dict:
         """The fused route + plan launch's form at this token count (``route_plan``'s ``align`` / ``dual`` / ``pad_align``):
         the dense plan by default."""
@@ -411,12 +418,13 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         cfg = self.config
         cls = self.CLASS
         plan: List[torch.Tensor] = []
-        xs = self._act_tensors(act)
+        xs, w = self._act_tensors_of(act, weights)
         x = xs[0]
         T = x.shape[0]
         k, E = cfg.routing.top_k, cfg.routing.num_experts
         e_off, e_local = self._local_experts()
-        w = self._weights_from_view(weights.get_view(self.backend_key))
+        if w is None:
+            w = self._weights_from_view(weights.get_view(self.backend_key))
         if (
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
