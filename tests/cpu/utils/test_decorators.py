@@ -4,6 +4,7 @@ import pytest
 
 import flashinfer.api_logging as api_logging
 from flashinfer.utils import (
+    BackendSupportedError,
     supported_compute_capability,
     backend_requirement,
     experimental_backend,
@@ -248,3 +249,187 @@ def test_bypass_skips_backend_selection_and_checks():
 
     assert my_kernel(1) == "a"
     assert calls == ["common", "check_a", "heuristic"]
+
+
+@pytest.mark.cpu_only
+def test_skip_check_auto_backend_cold_call_default_positional_and_kwonly():
+    """skip_check=True resolves backend='auto' on a cold call regardless of how backend is passed."""
+
+    def _check_a(x, backend="auto"):
+        return True
+
+    _check_a.is_compute_capability_supported = lambda cc: True
+
+    def _heuristic(backends, x, backend="auto"):
+        return list(backends)
+
+    @backend_requirement({"a": _check_a}, heuristic_func=_heuristic)
+    def default_auto(x, backend="auto"):
+        return default_auto.suitable_auto_backends[0] if backend == "auto" else backend
+
+    @backend_requirement({"a": _check_a}, heuristic_func=_heuristic)
+    def positional_auto(x, backend="a"):
+        return (
+            positional_auto.suitable_auto_backends[0] if backend == "auto" else backend
+        )
+
+    @backend_requirement({"a": _check_a}, heuristic_func=_heuristic)
+    def kwonly_auto(x, *, backend="auto"):
+        return kwonly_auto.suitable_auto_backends[0] if backend == "auto" else backend
+
+    # Each function is called cold with skip_check=True (never populated before).
+    assert default_auto(1, skip_check=True) == "a"
+    assert positional_auto(1, "auto", skip_check=True) == "a"
+    assert kwonly_auto(1, skip_check=True) == "a"
+
+
+@pytest.mark.cpu_only
+def test_skip_check_auto_backend_binds_positional_args_and_defaults():
+    """skip_check=True with backend='auto' binds positional args and defaults before calling checkers/heuristic.
+
+    Mirrors APIs such as mm_fp8 whose checkers accept fewer positional parameters
+    plus ``**_`` and rely on keyword-bound arguments from the wrapper signature.
+    """
+    seen = {}
+
+    def _check_two_pos(a, b, **_):
+        return a > 0 and b > 0
+
+    _check_two_pos.is_compute_capability_supported = lambda cc: True
+
+    def _heuristic(backends, a, b, alpha=None, scale=1.0, backend="auto"):
+        seen["alpha"] = alpha
+        seen["scale"] = scale
+        seen["backend"] = backend
+        return list(backends)
+
+    @backend_requirement({"fast": _check_two_pos}, heuristic_func=_heuristic)
+    def my_gemm(a, b, alpha=None, scale=1.0, backend="fast"):
+        return my_gemm.suitable_auto_backends[0] if backend == "auto" else backend
+
+    # 3 positional args would raise TypeError on _check_two_pos(a, b, **_) if
+    # raw *args were forwarded instead of bound kwargs.
+    assert my_gemm(2, 3, 0.5, backend="auto", skip_check=True) == "fast"
+    assert seen == {"alpha": 0.5, "scale": 1.0, "backend": "auto"}
+
+    # Positional "auto" binds all arguments identically.
+    seen.clear()
+    assert my_gemm(2, 3, 0.25, 4.0, "auto", skip_check=True) == "fast"
+    assert seen == {"alpha": 0.25, "scale": 4.0, "backend": "auto"}
+
+
+@pytest.mark.cpu_only
+def test_skip_check_auto_backend_avoids_stale_dispatch_and_raises_when_empty(
+    monkeypatch,
+):
+    """skip_check=True refreshes auto selection per call and raises BackendSupportedError if none match."""
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+
+    def _check_a(x, backend="auto"):
+        return 0 < x < 50
+
+    def _check_b(x, backend="auto"):
+        return x < 0
+
+    @experimental_backend
+    def _check_exp(x, backend="auto"):
+        return x == 99
+
+    for checker in (_check_a, _check_b, _check_exp):
+        checker.is_compute_capability_supported = lambda cc: True
+
+    @backend_requirement(
+        {"a": _check_a, "b": _check_b, "exp": _check_exp},
+        heuristic_func=lambda backends, x, backend="auto": list(backends),
+    )
+    def my_kernel(x, backend="auto"):
+        return (
+            list(my_kernel.suitable_auto_backends) if backend == "auto" else [backend]
+        )
+
+    # Seed suitable_auto_backends via a normal call.
+    assert my_kernel(1) == ["a"]
+
+    # Default backend="auto" and positional "auto" must recompute instead of reusing ["a"].
+    assert my_kernel(-1, skip_check=True) == ["b"]
+    assert my_kernel(1, "auto", skip_check=True) == ["a"]
+
+    # No eligible backend must raise BackendSupportedError rather than falling through with stale ["a"].
+    with pytest.raises(
+        BackendSupportedError, match="No suitable auto backends found for my_kernel"
+    ):
+        my_kernel(0, skip_check=True)
+
+    with pytest.raises(
+        BackendSupportedError, match="No suitable auto backends found for my_kernel"
+    ):
+        my_kernel(0, backend="auto", skip_check=True)
+
+    # When only an experimental backend matches, include the opt-in hint just like skip_check=False.
+    with pytest.raises(
+        BackendSupportedError, match="FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1"
+    ):
+        my_kernel(99, skip_check=True)
+
+
+@pytest.mark.cpu_only
+def test_skip_check_explicit_backend_skips_checks_and_warns_experimental(monkeypatch):
+    """Explicit non-auto skip_check=True bypasses checkers/heuristics and still warns on experimental backends."""
+    monkeypatch.setattr(api_logging, "_WARNED_EXPERIMENTAL_BACKENDS", set())
+    calls = []
+
+    def _common(x, backend="auto"):
+        calls.append("common")
+        return False
+
+    def _check_stable(x, backend="auto"):
+        calls.append("stable")
+        return False
+
+    @experimental_backend
+    def _check_risky(x, backend="auto"):
+        calls.append("risky")
+        return False
+
+    for checker in (_check_stable, _check_risky):
+        checker.is_compute_capability_supported = lambda cc: False
+
+    def _heuristic(backends, x, backend="auto"):
+        calls.append("heuristic")
+        return list(backends)
+
+    @backend_requirement(
+        {"stable": _check_stable, "risky": _check_risky},
+        common_check=_common,
+        heuristic_func=_heuristic,
+    )
+    def my_kernel(x, backend="auto"):
+        return backend
+
+    @backend_requirement(
+        {"risky": _check_risky},
+        common_check=_common,
+    )
+    def default_experimental(x, backend="risky"):
+        return backend
+
+    @backend_requirement({}, common_check=lambda x: calls.append("no_choices") or False)
+    def no_choices(x):
+        return x
+
+    # Explicit non-auto (keyword, positional, None) and empty backend_checks skip all checkers.
+    assert my_kernel(1, backend="stable", skip_check=True) == "stable"
+    assert my_kernel(1, "stable", skip_check=True) == "stable"
+    assert my_kernel(1, backend=None, skip_check=True) is None
+    assert no_choices(42, skip_check=True) == 42
+    assert calls == []
+
+    # Positional experimental backend with skip_check=True still emits ExperimentalWarning once.
+    with pytest.warns(UserWarning, match="risky"):
+        assert my_kernel(1, "risky", skip_check=True) == "risky"
+    assert calls == []
+
+    # Default experimental backend with skip_check=True also emits ExperimentalWarning once.
+    with pytest.warns(UserWarning, match="risky"):
+        assert default_experimental(1, skip_check=True) == "risky"
+    assert calls == []
