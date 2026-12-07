@@ -14,8 +14,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-``MoELayer`` times its eligible backends once per (token bucket, routing mode,
-eligible set) and caches the winner; a CUDA graph captured afterwards keeps it.
+``MoELayer`` times its eligible backends once per (token bucket, activation
+width, routing mode, eligible set) and caches the winner; a CUDA graph captured
+afterwards keeps it.
 The first call of a bucket is usually a framework's warm-up batch. Frameworks
 capture CUDA graphs on static placeholder buffers, often zero-filled, and warm
 up on them, so every token in that batch is identical: router logits are
@@ -75,14 +76,6 @@ ExpertLoad = Union[torch.Tensor, Sequence[float]]
 def selects_on_call_inputs() -> bool:
     """Whether ``FLASHINFER_MOE_SELECT_ON_CALL_INPUTS=1`` is set now."""
     return os.environ.get(SELECT_ON_CALL_INPUTS_ENV, "") == "1"
-
-
-def is_capturing(act_pack) -> bool:
-    """Whether the current CUDA stream is capturing a graph (CUDA packs only)."""
-    hidden = getattr(act_pack, "hidden_states_q", None)
-    if not isinstance(hidden, torch.Tensor) or hidden.device.type != "cuda":
-        return False
-    return bool(torch.cuda.is_current_stream_capturing())
 
 
 def validate_expert_load(

@@ -15,7 +15,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 Builds one runner per compatible backend, picks the cross-backend winner
-by measuring each runner's best tactic, then dispatches to the winner.
+by measuring each runner's best tactic on serving-like inputs (see
+``selection``), then dispatches to the winner.
 """
 
 from __future__ import annotations
@@ -150,7 +151,6 @@ from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
 from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from .selection import (
-    is_capturing,
     representative_pack,
     selects_on_call_inputs,
     validate_expert_load,
@@ -343,6 +343,7 @@ class MoELayer:
     Example
     -------
     >>> layer = MoELayer(config)
+    >>> layer.warmup(act_pack, weight_pack)  # optional: select before capture
     >>> out = layer(act_pack, weight_pack)
     """
 
@@ -502,8 +503,8 @@ class MoELayer:
         Candidate pools containing Frost low-latency use exact token counts
         because their bounded tactics need not cover every row in a bucket.
 
-        The first call of a bucket selects its winner. With several eligible
-        backends they are timed on a synthetic pack with this call's shapes,
+        The first call of a bucket selects its winner. When several eligible
+        backends are timed, they are timed on a synthetic pack with this call's shapes,
         dtypes, strides, weights and routing bias but serving-like values
         (iid routing, normal activations, fixed seed), not on this call's
         tensors: frameworks usually make that call with a warm-up batch on
@@ -532,10 +533,10 @@ class MoELayer:
         (``capture_requires_eager_selection``), with the tactic the autotuner
         already has for it, else the fallback tactic. The next call of that
         bucket outside a capture selects again among every eligible candidate,
-        even when there is only one, so that it is tuned and precompiled then.
-        Select before capture (an eager call per captured token count) so that
-        a graph records the selected winner. Capture is checked on the layer's
-        device.
+        even when there is only one, so that it is tuned and precompiled then
+        (timed on the serving-like pack above). Select before capture (an eager
+        call or ``warmup()`` per captured token count) so that a graph records
+        the selected winner. Capture is checked on the layer's device.
 
         Parameters
         ----------
@@ -564,7 +565,6 @@ class MoELayer:
             If no usable backend supports this pack's ``routing_input_mode``.
         """
         eligible = self._eligible_runners(act_pack, weight_pack)
-        runners = [self.runners[index] for index in eligible]
         winner_key = self._winner_key(act_pack, weight_pack, eligible)
         winner = self._winners.get(winner_key)
         inputs = None
@@ -643,6 +643,12 @@ class MoELayer:
         ``__call__`` selects on its first call of a bucket, on synthetic
         serving-like inputs.
 
+        It selects as that first call would. Outside
+        ``flashinfer.autotune(True)``, a backend that prefers itself
+        (``prefer_when_accepted``) and accepts the pack wins untimed, and
+        ``expert_load`` and ``use_pack_values`` then have no effect; under
+        ``autotune(True)`` every eligible backend is timed, that one included.
+
         Parameters
         ----------
         act_pack : MoEActivationPack
@@ -664,6 +670,8 @@ class MoELayer:
             e.g. logits recorded from served traffic, instead of synthetic
             values. Exclusive with ``expert_load``.
 
+        Both apply only when the candidates are timed (see above).
+
         Returns
         -------
         str
@@ -672,15 +680,15 @@ class MoELayer:
         Raises
         ------
         RuntimeError
-            Inside a CUDA-graph capture: selection times the candidates and
-            must run before capture.
+            Inside a CUDA-graph capture on the layer's device: selection times
+            the candidates and must run before capture.
         ValueError
             For a malformed ``expert_load``, both ``expert_load`` and
             ``use_pack_values``, or a token count above the layer's ceiling.
         NotImplementedError
             If no usable backend supports this pack's ``routing_input_mode``.
         """
-        if _stream_capturing(self.device) or is_capturing(act_pack):
+        if _stream_capturing(self.device):
             raise RuntimeError(
                 "MoELayer.warmup times the candidate backends and cannot run "
                 "inside a CUDA-graph capture; call it before capturing."
@@ -690,12 +698,17 @@ class MoELayer:
         validate_expert_load(expert_load, self.config.routing)
         eligible = self._eligible_runners(act_pack, weight_pack)
         runners = [self.runners[index] for index in eligible]
-        selection_pack = (
-            act_pack
-            if use_pack_values
-            else self._selection_pack(act_pack, runners, expert_load=expert_load)
-        )
-        winner = self._select_winner(selection_pack, weight_pack, runners)
+        # As on a first call: a preferred backend that accepts the pack wins
+        # untimed outside autotune(True) (it is not timed on the synthetic pack
+        # against the others), and under autotune(True) every backend is timed.
+        winner = self._preferred_winner(act_pack, weight_pack, runners)
+        if winner is None:
+            selection_pack = (
+                act_pack
+                if use_pack_values
+                else self._selection_pack(act_pack, runners, expert_load=expert_load)
+            )
+            winner = self._select_winner(selection_pack, weight_pack, runners)
         self._cache_winner(self._winner_key(act_pack, weight_pack, eligible), winner)
         return winner[0].backend_key
 
@@ -763,12 +776,13 @@ class MoELayer:
 
         A serving-like synthetic pack (``selection.representative_pack``),
         except with a single candidate (no cross-backend timing; its tactic
-        choice never reads the pack's values) and inside a CUDA-graph capture,
-        where nothing may be generated into the caller's graph.
+        choice never reads the pack's values) and inside a CUDA-graph capture
+        on the layer's device, where nothing may be generated into the caller's
+        graph (``_select_winner`` times nothing there).
         """
         if len(runners) < 2 or not isinstance(act_pack, MoEActivationPack):
             return act_pack
-        if _stream_capturing(self.device) or is_capturing(act_pack):
+        if _stream_capturing(self.device):
             return act_pack
         return representative_pack(
             act_pack,

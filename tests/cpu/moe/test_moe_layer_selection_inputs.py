@@ -470,41 +470,141 @@ def test_single_candidate_times_the_callers_pack(monkeypatch):
     assert seen == [caller]
 
 
+def _record_selection(monkeypatch, capturing):
+    """Record what ``MoELayer`` times and synthesizes, and fake a CUDA-graph
+    capture on the layer's device while ``capturing[0]``. Returns the lists of
+    timed costs, synthesized packs and devices the capture check was asked
+    about; timing inside the capture fails, as the real timing does."""
+    from flashinfer.testing import utils as testing_utils
+
+    timed, synthesized, checked = [], [], []
+
+    def bench(fn, **kwargs):
+        assert not capturing[0], "a candidate was timed inside a capture"
+        fn()
+        timed.append(_FakeRunner.cost)
+        return [_FakeRunner.cost]
+
+    def stream_capturing(device=None):
+        checked.append(device)
+        return capturing[0]
+
+    real_representative_pack = layer_module.representative_pack
+
+    def representative_pack(*args, **kwargs):
+        assert not capturing[0], "a selection pack was built inside a capture"
+        synthesized.append(args[0])
+        return real_representative_pack(*args, **kwargs)
+
+    monkeypatch.setattr(testing_utils, "bench_gpu_time", bench)
+    monkeypatch.setattr(layer_module, "_stream_capturing", stream_capturing)
+    monkeypatch.setattr(layer_module, "representative_pack", representative_pack)
+    return timed, synthesized, checked
+
+
 def test_nothing_is_selected_or_synthesized_inside_capture(monkeypatch):
     monkeypatch.delenv(selection.SELECT_ON_CALL_INPUTS_ENV, raising=False)
     layer = _layer(monkeypatch)
     layer(_degenerate(6), WEIGHTS)  # eager: selects the 6-token bucket
     assert layer.winner_backend == "spread"
 
-    selected = []
-    original = layer._select_winner
-    monkeypatch.setattr(
-        layer,
-        "_select_winner",
-        lambda pack, weights, runners: selected.append(pack)
-        or original(pack, weights, runners),
-    )
-    synthesized = []
-    monkeypatch.setattr(
-        layer_module,
-        "representative_pack",
-        lambda *args, **kwargs: synthesized.append(args),
-    )
-    monkeypatch.setattr(layer_module, "is_capturing", lambda act: True)
+    capturing = [True]
+    timed, synthesized, checked = _record_selection(monkeypatch, capturing)
+    monkeypatch.setattr(layer, "_capture_tactic", lambda runner, inputs: -1)
 
     # A captured call of a selected bucket replays the cached winner.
     layer(_degenerate(6), WEIGHTS)
-    assert selected == [] and layer.winner_backend == "spread"
+    assert layer.winner_backend == "spread" and timed == [] and synthesized == []
     # A first call under capture generates nothing into the caller's graph and
-    # keeps selecting on its own tensors (real candidates cannot be timed
-    # inside a capture, so a framework warms every captured size up first).
-    caller = _degenerate(12)
-    layer(caller, WEIGHTS)
-    assert selected == [caller] and synthesized == []
+    # times nothing: it takes the first candidate untimed for the capture.
+    layer(_degenerate(12), WEIGHTS)
+    assert layer.winner_backend == "shared_experts"
+    assert timed == [] and synthesized == []
+    assert type(list(layer._winners.values())[-1]) is layer_module._CaptureWinner
     # The explicit hook refuses to run at all.
     with pytest.raises(RuntimeError, match="capture"):
         layer.warmup(_degenerate(24), WEIGHTS)
-    assert selected == [caller]
+    assert timed == [] and synthesized == []
+
+    # The next call of that bucket outside a capture selects again, timing the
+    # candidates on the serving-like pack rather than the call's own tensors.
+    capturing[0] = False
+    caller = _degenerate(12)
+    layer(caller, WEIGHTS)
+    assert layer.winner_backend == "spread"
+    assert len(timed) == 2 and synthesized == [caller]
+    assert type(list(layer._winners.values())[-1]) is tuple
+    # Every capture check reads the layer's device.
+    assert checked and set(checked) == {layer.device}
+
+
+def test_one_capture_check_on_the_layer_device(monkeypatch):
+    """The selection pack and ``warmup()`` use the layer's device-aware capture
+    check (the one ``MoELayer.__call__`` uses), not a second check of the
+    current stream: a capture on another device does not stop them."""
+    monkeypatch.delenv(selection.SELECT_ON_CALL_INPUTS_ENV, raising=False)
+    assert not hasattr(selection, "is_capturing")
+    layer = _layer(monkeypatch)
+    timed, synthesized, checked = _record_selection(monkeypatch, [False])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert layer.warmup(_degenerate(6), WEIGHTS) == "spread"
+    assert len(synthesized) == 1 and len(timed) == 2
+    assert checked and set(checked) == {layer.device}
+
+
+def _preferred(runner):
+    runner.prefer_when_accepted = True
+    return runner
+
+
+def test_warmup_takes_a_preferred_backend_untimed(monkeypatch):
+    """``warmup()`` selects as a first call does: outside ``autotune(True)`` a
+    backend that prefers itself and accepts the pack wins untimed, whatever
+    ``expert_load`` or ``use_pack_values`` say, and is not timed on the
+    synthetic pack against the others. Under ``autotune(True)`` every backend
+    is timed on the serving-like pack, and that measured winner stays."""
+    monkeypatch.delenv(selection.SELECT_ON_CALL_INPUTS_ENV, raising=False)
+    # On serving-like routing spread is faster; shared_experts prefers itself.
+    layer = _layer(
+        monkeypatch,
+        _preferred(_FakeRunner("shared_experts", fixed=10.0, per_expert=4.0)),
+        _FakeRunner("spread", fixed=60.0, per_expert=0.0),
+    )
+    timed, synthesized, _ = _record_selection(monkeypatch, [False])
+    load = torch.ones(NUM_EXPERTS)
+
+    assert layer.warmup(_degenerate(6), WEIGHTS) == "shared_experts"
+    assert layer.warmup(_degenerate(6), WEIGHTS, expert_load=load) == "shared_experts"
+    assert layer.warmup(_served(6), WEIGHTS, use_pack_values=True) == ("shared_experts")
+    assert timed == [] and synthesized == []
+    (winner,) = layer._winners.values()
+    assert type(winner) is layer_module._PreferredWinner
+    layer(_served(6), WEIGHTS)  # the first call replays it
+    assert layer.winner_backend == "shared_experts" and timed == []
+
+    layer.tuner.is_tuning_mode = True  # flashinfer.autotune(True)
+    assert layer.warmup(_degenerate(6), WEIGHTS) == "spread"
+    assert len(timed) == 2 and len(synthesized) == 1
+    (winner,) = layer._winners.values()
+    assert type(winner) is tuple
+    layer.tuner.is_tuning_mode = False
+    layer(_degenerate(6), WEIGHTS)
+    assert layer.winner_backend == "spread" and len(timed) == 2
+
+
+def test_first_call_takes_a_preferred_backend_untimed(monkeypatch):
+    """A first call agrees with ``warmup()``: the preferred backend is taken
+    untimed and no selection pack is built for it."""
+    monkeypatch.delenv(selection.SELECT_ON_CALL_INPUTS_ENV, raising=False)
+    layer = _layer(
+        monkeypatch,
+        _FakeRunner("spread", fixed=60.0, per_expert=0.0),
+        _preferred(_FakeRunner("shared_experts", fixed=10.0, per_expert=4.0)),
+    )
+    timed, synthesized, _ = _record_selection(monkeypatch, [False])
+    layer(_degenerate(6), WEIGHTS)
+    assert layer.winner_backend == "shared_experts"
+    assert timed == [] and synthesized == []
 
 
 def test_warmup_selects_ahead_and_replaces_the_cached_winner(monkeypatch):
@@ -560,8 +660,6 @@ def test_layer_device_capture_defers_representative_selection(monkeypatch):
     monkeypatch.setattr(
         layer_module, "_stream_capturing", lambda device=None: capturing[0]
     )
-    # A different current device does not report the layer device's capture.
-    monkeypatch.setattr(layer_module, "is_capturing", lambda act: False)
     monkeypatch.setattr(layer_module, "representative_pack", representative)
     monkeypatch.setattr(layer.tuner, "choose_one", choose)
     monkeypatch.setattr(testing_utils, "bench_gpu_time", bench)
