@@ -275,7 +275,7 @@ def create_fp8_keeps_transform_task(
                 smem_kv_raw.release()
 
         transform_one(smem_k0)
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             transform_one(smem_k0)
             transform_one(smem_v0)
         transform_one(smem_v0)

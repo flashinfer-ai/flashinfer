@@ -143,7 +143,7 @@ class SmemKvFromFp8Resource(SmemKvTileResource):
         lane = cute.arch.lane_idx()
         token = warp * Int32(16) + (lane >> Int32(1))
         half = lane & Int32(1)
-        src_row = raw.band_row(raw.state_src.consumer_work_stage, token)
+        src_row = raw.band_row(consumer_work_stage(raw), token)
         dst_base = Int32(self.stage_base(stage_info).data_ptr().toint())
         slab_bytes = cfg.tile_size_kv * SW128_ROW_BYTES
         dst_row = dst_base + half * Int32(slab_bytes) + token * Int32(SW128_ROW_BYTES)
