@@ -8231,7 +8231,10 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         self._inner: Any = None
 
     def _cache_key_extras(self) -> tuple:
-        extras = super()._cache_key_extras()
+        # PDL changes the compiled GEMMs (use_pdl, skip_early_exit_pdl) and the
+        # launch overlap the tactics are timed under, so PDL-on and PDL-off
+        # layers are tuned separately.
+        extras = super()._cache_key_extras() + (bool(self._enable_pdl),)
         if self._is_rubin_nvfp4():
             extras += (self.config.finalize.use_fused_finalize,)
         return (*extras, get_compute_capability(self.device))
