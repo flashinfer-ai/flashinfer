@@ -1173,9 +1173,6 @@ def test_tp_moe_finalize_rmsnorm_backend_keyword() -> None:
         )
 
 
-# ------------------------------------------------------- hidden_size=8192 & per-expert FP32 scale
-
-
 def _per_expert_h8192_worker(
     local_rank: int,
     master_port: int | None,
