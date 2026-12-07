@@ -25790,6 +25790,7 @@ def prefill_v6_launch(
         and state_dtype == "f32"
         and not pool
         and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
+        and _zx_may_match(data, width, H, arch, total)
     ):
         route, joint_fn = _zx_native_route(native)
         if joint_fn is not None:
@@ -26800,6 +26801,21 @@ def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
         if c[1] <= length <= c[2]:
             return q, c
     return None
+
+
+def _zx_may_match(data: bytes, width: int, H: int, arch: str, total: int) -> bool:
+    """Whether some ZX_CLASSES class of ``arch`` may hold the call (False: ``_zx_match`` and the native route find
+    none, so the call skips them).  A class holds one sequence of more than one token beside ``N - 1`` 1-token ones;
+    every sequence then has a length of at least 1, so the clamped offsets rise at each sequence and the long one's
+    length is the clamped span of the offsets less ``N - 1``."""
+    ones = len(data) // width - 2
+    cls = _ZX_BY_KEY.get(arch, {}).get((H, ones))
+    if not cls:
+        return False
+    lo = min(max(int.from_bytes(data[:width], "little", signed=True), 0), total)
+    hi = min(max(int.from_bytes(data[-width:], "little", signed=True), 0), total)
+    length = hi - lo - ones
+    return any(c[1] <= length <= c[2] for c in cls)
 
 
 def _zx_layout(blocks: int, P: int, cls, arch: str):
