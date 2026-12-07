@@ -1172,6 +1172,28 @@ class TestKernelInputValidation:
         with pytest.raises(ValueError, match=f"{name} must be contiguous"):
             op(**kwargs)
 
+    def test_unit_token_scales_accepts_strided_placeholder(self):
+        """With unit_token_scales the kernel never reads token_final_scales, so
+        a strided placeholder passes the layout check; the next check fails."""
+        from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_grouped_gemm_finalize_fusion import (
+            blockscaled_contiguous_grouped_gemm_finalize_fusion,
+        )
+
+        kwargs = self._finalize_kwargs()
+        kwargs.update(a_dtype="float4_e2m1fn", b_dtype="float4_e2m1fn")
+        kwargs["token_final_scales"] = torch.ones(
+            (1, 1), dtype=torch.float32, device="cuda"
+        ).expand(2, 2)
+        bad_per_token_scale = torch.ones(
+            kwargs["a"].shape[0], dtype=torch.float16, device="cuda"
+        )
+        with pytest.raises(ValueError, match="dtype torch.float32"):
+            blockscaled_contiguous_grouped_gemm_finalize_fusion(
+                **kwargs,
+                unit_token_scales=True,
+                a_per_token_scale=bad_per_token_scale,
+            )
+
     @pytest.mark.parametrize("scale_name", ["out_scale", "global_scale"])
     def test_rejects_output_scales_for_non_fp4_output(self, scale_name):
         from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
@@ -1186,12 +1208,6 @@ class TestKernelInputValidation:
             )
 
 
-# =============================================================================
-# Test Class: Tactic-enumeration structural invariants (no GPU required)
-# =============================================================================
-
-
-@cute_dsl_available
 @cute_dsl_available
 @pytest.mark.parametrize("name", ["x", "x_sf", "token_final_scales"])
 def test_w4a4_default_path_rejects_strided_inputs(name):
@@ -1249,6 +1265,12 @@ def test_w4a4_default_path_rejects_strided_inputs(name):
         )
 
 
+# =============================================================================
+# Test Class: Tactic-enumeration structural invariants (no GPU required)
+# =============================================================================
+
+
+@cute_dsl_available
 class TestTacticEnumeration:
     """Structural invariants for the tactic-enumeration helpers in
     flashinfer.fused_moe.cute_dsl.tuner.
