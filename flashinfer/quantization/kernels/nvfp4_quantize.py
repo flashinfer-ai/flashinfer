@@ -31,6 +31,7 @@ Key differences from MXFP4:
 """
 
 import functools
+import math
 import os
 from typing import Callable, Optional, Tuple, Union, cast
 
@@ -973,9 +974,9 @@ class NVFP4QuantizePerTokenKernel:
         nvfp4_4over6_config: NVFP44Over6Config | None = None,
         fold_out_scale: bool = False,
         threads: int | None = None,
-        threads_per_row: int | None = None,
         rows_per_group: int = 0,
         sf_rows_per_group: int = 0,
+        threads_per_row: int | None = None,
         sf_zero_alignment: int = 0,
         use_f32x2: bool = False,
     ):
@@ -993,6 +994,20 @@ class NVFP4QuantizePerTokenKernel:
         self.sf_zero_alignment = sf_zero_alignment
         self.sf_is_128x4 = sf_layout == SF_LAYOUT_128x4
         self.sf_is_8x4 = sf_layout == SF_LAYOUT_8x4
+        tile_align = (
+            rows_per_group
+            if sf_rows_per_group
+            else 128
+            if self.sf_is_128x4
+            else 8
+            if self.sf_is_8x4
+            else 1
+        )
+        self.sf_loop_align = (
+            math.lcm(tile_align, sf_zero_alignment)
+            if sf_zero_alignment > 0
+            else tile_align
+        )
 
         assert dtype != cutlass.Float8E4M3FN, (
             "per-token NVFP4 does not support FP8 input"
@@ -1158,16 +1173,17 @@ class NVFP4QuantizePerTokenKernel:
 
         if cutlass.const_expr(mValidRows is not None):
             # The count is produced on device, so read it after the dependency
-            # wait. Only complete SF atoms containing live rows need padding.
+            # wait. Visit every complete SF layout tile and requested zero
+            # alignment containing live rows, capped to the allocated extent.
+            max_padded_M = padded_M
             M = mValidRows[0]
-            if cutlass.const_expr(self.sf_rows_per_group):
-                padded_M = cute.ceil_div(M, self.rows_per_group) * self.rows_per_group
-            elif cutlass.const_expr(self.sf_is_128x4):
-                padded_M = cute.ceil_div(M, 128) * 128
-            elif cutlass.const_expr(self.sf_is_8x4):
-                padded_M = cute.ceil_div(M, 8) * 8
+            if cutlass.const_expr(self.sf_loop_align > 1):
+                padded_M = cutlass.min(
+                    max_padded_M,
+                    cute.ceil_div(M, self.sf_loop_align) * self.sf_loop_align,
+                )
             else:
-                padded_M = M
+                padded_M = cutlass.min(max_padded_M, M)
         num_sf_blocks_per_row = self.num_sf_blocks_per_row
         padded_sf_cols = self.padded_sf_cols
         threads_per_row = Int32(self.threads_per_row)
@@ -1184,22 +1200,26 @@ class NVFP4QuantizePerTokenKernel:
             row_is_valid = row_idx < M
             needs_sf_zero = cutlass.Boolean(True)
             if cutlass.const_expr(mRowLimits is not None):
-                if row_is_valid:
-                    group_idx = row_idx // self.rows_per_group
-                    group_limit = mRowLimits[group_idx]
+                group_idx = row_idx // self.rows_per_group
+                group_start = group_idx * self.rows_per_group
+                if group_start < M:
+                    group_limit = cutlass.min(mRowLimits[group_idx], M)
                     row_is_valid = row_idx < group_limit
                     if cutlass.const_expr(self.sf_zero_alignment > 0):
                         # Only zero inactive rows up to the rounded MMA N
                         # boundary within each group; trailing rows are unread.
-                        group_start = group_idx * self.rows_per_group
-                        valid_in_group = group_limit - group_start
+                        valid_in_group = cutlass.max(
+                            Int32(0), group_limit - group_start
+                        )
                         zero_limit = group_start + (
                             (valid_in_group + Int32(self.sf_zero_alignment - 1))
                             & Int32(-self.sf_zero_alignment)
                         )
                         needs_sf_zero = row_idx < zero_limit
-                elif cutlass.const_expr(self.sf_zero_alignment > 0):
-                    needs_sf_zero = cutlass.Boolean(False)
+                else:
+                    row_is_valid = cutlass.Boolean(False)
+                    if cutlass.const_expr(self.sf_zero_alignment > 0):
+                        needs_sf_zero = cutlass.Boolean(False)
             if not row_is_valid:
                 # Inactive rows can be inside the live prefix. Define their
                 # SF slots in every layout; rounded MMA lanes may read them.
@@ -1292,11 +1312,16 @@ class NVFP4QuantizePerTokenKernel:
                     local_amax = fmax_f32(local_amax, block_max)
                     sf_col_idx = sf_col_idx + threads_per_row
 
-                row_amax = warp_reduce(local_amax, fmax_f32)
-                if cutlass.const_expr(self.warps_per_row > 1):
-                    row_amax = block_reduce(
-                        row_amax, fmax_f32, reduction_buffer, Float32(0.0)
+                if cutlass.const_expr(self.threads_per_row < WARP_SIZE):
+                    row_amax = _subwarp_max_reduce(
+                        local_amax, self.threads_per_row, cute.arch.lane_idx()
                     )
+                else:
+                    row_amax = warp_reduce(local_amax, fmax_f32)
+                    if cutlass.const_expr(self.warps_per_row > 1):
+                        row_amax = block_reduce(
+                            row_amax, fmax_f32, reduction_buffer, Float32(0.0)
+                        )
                 global_scale_inv = Float32(mGlobalScaleInv[Int32(0)])
                 global_encode_scale, per_token_scale = self._row_scales(
                     row_amax, global_scale_inv

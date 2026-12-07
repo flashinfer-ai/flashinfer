@@ -1080,8 +1080,10 @@ class CuteDslFusedMoERunner(TunableRunner):
                  w1_weight, w1_weight_sf, w1_alpha, fc2_input_scale,
                  w2_weight, w2_weight_sf, w2_alpha, per_token_scale (optional),
                  moe_output (optional)]
-            tactic: Tactic tuple (tile_size, gemm1_tactic, gemm2_tactic), with
-                k_steps_pair and use_clc appended for swap-AB, or None for default.
+            tactic: Tactic tuple (tile_size, gemm1_tactic, gemm2_tactic), or for
+                swap-AB the 4-tuple (tile_size, gemm1_tactic, gemm2_tactic,
+                k_steps_pair) with an optional legacy 5th boolean controlling
+                dynamic scheduling for both GEMMs, or None for default.
             do_preparation: If True, perform one-time setup (not used).
             **kwargs: Additional keyword arguments passed to forward_impl.
 
