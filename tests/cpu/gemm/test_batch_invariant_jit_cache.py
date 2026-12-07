@@ -285,6 +285,30 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/blocks/swap.py",
         ),
     ),
+    # the KDA verify's settle kernel: its own source and the step kernel's layout it imports, none of the class's host code
+    "batch_invariant_kda_verify": (
+        {
+            "batch_invariant/kda/settle_kernel.py",
+            "batch_invariant/kda/step_kernel.py",
+            "batch_invariant/kda/cute_ext.py",
+            "batch_invariant/kda/ptx.py",
+            "batch_invariant/fp_interface/cute.py",
+            "batch_invariant/jit.py",
+        },
+        (
+            "batch_invariant/kda/api.py",
+            "batch_invariant/kda/pool.py",
+            "batch_invariant/kda/classes.py",
+            "batch_invariant/kda/spec.py",
+            "batch_invariant/gdn/",
+            "batch_invariant/sampling/",
+            "batch_invariant/quantization/",
+            "kda_kernels/",
+            "attention/",
+            "gemm/",
+            "fused_moe/",
+        ),
+    ),
 }
 
 
@@ -299,3 +323,68 @@ def test_other_kernel_modules_keep_their_sources_and_drop_the_surfaces(module):
     assert not outside, outside
     host = [s for s in srcs if s in GEMM_HOST_SOURCES]
     assert not host, host
+
+
+def test_kda_settle_kernel_key_is_exactly_its_sources():
+    """Nothing but the settle kernel, the step kernel's layout it imports, their instruction sets and the packages on
+    the way keys the settle kernel's objects."""
+    assert set(J.relative_sources("batch_invariant_kda_verify")) == {
+        "batch_invariant/__init__.py",
+        "batch_invariant/fp_interface/__init__.py",
+        "batch_invariant/fp_interface/cute.py",
+        "batch_invariant/fp_interface/term.py",
+        "batch_invariant/jit.py",
+        "batch_invariant/kda/__init__.py",
+        "batch_invariant/kda/cute_ext.py",
+        "batch_invariant/kda/ptx.py",
+        "batch_invariant/kda/settle_kernel.py",
+        "batch_invariant/kda/step_kernel.py",
+    }
+
+
+def test_kda_settle_kernel_is_built_for_the_pool_devices_arch(monkeypatch):
+    """The settle kernel's name carries no architecture: the cache directory's does. So the build runs with the pool's
+    device current (the directory is keyed on the current device) and compiles for that device's architecture, once
+    per architecture."""
+    pytest.importorskip("cutlass")
+    import contextlib
+    import types
+
+    from flashinfer.batch_invariant.kda import settle_kernel as sk
+
+    archs = {"cuda:0": "sm_100a", "cuda:1": "sm_103a", "cuda:2": "sm_100a"}
+    current, built, seen = [], [], []
+
+    @contextlib.contextmanager
+    def device(dev):
+        current.append(dev)
+        try:
+            yield
+        finally:
+            current.pop()
+
+    def fake_build_and_load(module, name, compile_fn):
+        built.append((module, name, current[-1]))
+        compile_fn()
+        return object()
+
+    monkeypatch.setattr(sk, "_KERNELS", {})
+    monkeypatch.setattr(
+        sk, "gdn_device_target", lambda dev: types.SimpleNamespace(arch=archs[dev])
+    )
+    monkeypatch.setattr(sk.torch.cuda, "device", device)
+    monkeypatch.setattr(J, "build_and_load", fake_build_and_load)
+    monkeypatch.setattr(sk, "_fake", lambda *a: None)
+    monkeypatch.setattr(sk.cute.runtime, "make_fake_stream", lambda **kw: None)
+    monkeypatch.setattr(
+        sk.cute, "compile", lambda *a, options, **kw: seen.append(options)
+    )
+    fns = [sk.kernel(dev) for dev in ("cuda:0", "cuda:1", "cuda:2", "cuda:1")]
+    assert fns[2] is fns[0] and fns[3] is fns[1] and fns[1] is not fns[0]
+    assert built == [
+        ("batch_invariant_kda_verify", "settle", "cuda:0"),
+        ("batch_invariant_kda_verify", "settle", "cuda:1"),
+    ]
+    assert len(seen) == 2
+    assert "--gpu-arch sm_100a" in seen[0] and "--gpu-arch sm_103a" in seen[1]
+    assert not current

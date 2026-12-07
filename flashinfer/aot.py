@@ -34,6 +34,9 @@ from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
 from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.allreduce_fusion_ws2_specialized import (
+    gen_allreduce_fusion_ws2_specialized_module,
+)
 from .jit.attention import (
     gen_batch_decode_module,
     gen_batch_mla_module,
@@ -229,8 +232,6 @@ from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
 from .jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
-from .jit.kda_batch_invariant import gen_kda_batch_invariant_module
-from .jit.kda_batch_invariant_verify import gen_kda_batch_invariant_verify_module
 from .jit.sampling import gen_sampling_module
 from .jit.top_p_renorm_specialized import gen_top_p_renorm_specialized_module
 from .jit.spdlog import gen_spdlog_module
@@ -1224,6 +1225,10 @@ def gen_all_modules(
             jit_specs.append(gen_trtllm_comm_module())
         if has_sm100 or has_sm103:
             jit_specs.append(gen_trtllm_mnnvl_comm_module())
+        # Specialized two-rank AR + residual + RMSNorm (allreduce_fusion on compute
+        # capability 10.3): one module, built for the exact sm_103a target only.
+        if has_sm103a_exact:
+            jit_specs.append(gen_allreduce_fusion_ws2_specialized_module())
         if has_sm100 or has_sm103 or has_sm110:
             # dcp_alltoall: kernel itself supports SM90+, but ptxas 12.6.0 has
             # a known state-space inference bug on cp.async.bulk that aborts
@@ -1298,8 +1303,6 @@ def gen_all_modules(
             jit_specs.append(gen_blackwell_softmax_module())
         if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_gdn_batch_invariant_module())
-            jit_specs.append(gen_kda_batch_invariant_module())
-            jit_specs.append(gen_kda_batch_invariant_verify_module())
         # Cake radix sampling: one fatbin over every 9.x-12.x target (clusters + DSM only).
         if any(
             (has_sm90, has_sm100, has_sm103, has_sm107, has_sm110, has_sm120, has_sm121)

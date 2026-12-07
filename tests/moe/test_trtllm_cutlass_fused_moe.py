@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 from contextlib import nullcontext
+import math
 import os
 import struct
 
@@ -3166,6 +3167,470 @@ def test_moe_nvfp4_unswizzled_input_sf(hidden_size):
     )
 
     torch.testing.assert_close(output_swizzled, output_linear, rtol=1e-3, atol=1e-3)
+
+
+def _build_prequantized_nvfp4_moe_case(
+    num_tokens: int,
+    hidden_size: int,
+    intermediate_size: int,
+    num_experts: int,
+    otype: torch.dtype = torch.bfloat16,
+    seed: int = 0,
+):
+    """Build pre-quantized NVFP4 MoE inputs (both swizzled and linear SF) and weights."""
+    torch.manual_seed(seed)
+    quant_blocksize = 16
+    round_up = lambda val, align: (val + align - 1) // align * align
+
+    w1_n = 2 * intermediate_size
+    w1 = (
+        torch.randn((num_experts, w1_n, hidden_size), device="cuda", dtype=otype) * 0.05
+    )
+    w2 = (
+        torch.randn(
+            (num_experts, hidden_size, intermediate_size), device="cuda", dtype=otype
+        )
+        * 0.05
+    )
+
+    sf_w1_2n = round_up(w1_n, 128)
+    sf_w1_k = round_up(hidden_size // quant_blocksize, 4)
+    sf_w2_k = round_up(hidden_size, 128)
+    sf_w2_n = round_up(intermediate_size // quant_blocksize, 4)
+
+    w1_bs = torch.empty(
+        (num_experts, sf_w1_2n, sf_w1_k), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    w2_bs = torch.empty(
+        (num_experts, sf_w2_k, sf_w2_n), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    w1_q = torch.empty(
+        (num_experts, w1_n, hidden_size // 2), device="cuda", dtype=torch.uint8
+    )
+    w2_q = torch.empty(
+        (num_experts, hidden_size, intermediate_size // 2),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    w1_gs = torch.empty((num_experts,), device="cuda", dtype=torch.float32)
+    w2_gs = torch.empty((num_experts,), device="cuda", dtype=torch.float32)
+
+    for expert in range(num_experts):
+        w1_amax = w1[expert].abs().max().float().clamp_min(1e-6)
+        w2_amax = w2[expert].abs().max().float().clamp_min(1e-6)
+        w1_gs[expert] = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / w1_amax
+        w2_gs[expert] = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / w2_amax
+        w1_q[expert], w1_bs[expert] = fp4_quantize(w1[expert], w1_gs[expert])
+        w2_q[expert], w2_bs[expert] = fp4_quantize(w2[expert], w2_gs[expert])
+
+    x = torch.randn((num_tokens, hidden_size), device="cuda", dtype=otype)
+    a1_gs = torch.tensor(1.0, device="cuda", dtype=torch.float32)
+    a2_gs = torch.tensor(1.0, device="cuda", dtype=torch.float32)
+    x_q_swiz, x_sf_swiz = fp4_quantize(x, a1_gs, is_sf_swizzled_layout=True)
+    x_q_lin, x_sf_lin = fp4_quantize(x, a1_gs, is_sf_swizzled_layout=False)
+    assert torch.equal(x_q_swiz, x_q_lin)
+
+    quant_scales = [
+        a1_gs,
+        w1_bs.view(torch.int32),
+        1.0 / (a1_gs * w1_gs),
+        a2_gs,
+        w2_bs.view(torch.int32),
+        1.0 / (a2_gs * w2_gs),
+    ]
+    return {
+        "x": x,
+        "x_q": x_q_swiz,
+        "x_sf_swiz": x_sf_swiz,
+        "x_sf_lin": x_sf_lin,
+        "w1_q": w1_q.contiguous().view(torch.long),
+        "w2_q": w2_q.contiguous().view(torch.long),
+        "w1_q_u8": w1_q,
+        "w2_q_u8": w2_q,
+        "w1_bs": w1_bs,
+        "w2_bs": w2_bs,
+        "w1_gs": w1_gs,
+        "w2_gs": w2_gs,
+        "a1_gs": a1_gs,
+        "a2_gs": a2_gs,
+        "quant_scales": quant_scales,
+        "otype": otype,
+    }
+
+
+def _nvfp4_two_step_num_tokens(top_k: int) -> int:
+    """Return a token count that forces every CTA in expandPrequantizedFp4RowsKernel to run >= 2 steps."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    threads_per_block = 256
+    max_blocks_per_sm = props.max_threads_per_multi_processor // threads_per_block
+    max_grid = props.multi_processor_count * max_blocks_per_sm
+    # Strictly more than threads_per_block rows per CTA at maximum occupancy.
+    expanded_rows = max_grid * (threads_per_block + 8)
+    return math.ceil(expanded_rows / top_k)
+
+
+@pytest.mark.skipif(
+    not is_sm100a_supported(torch.device("cuda"))
+    and not is_sm12x_supported(torch.device("cuda")),
+    reason="NVFP4 is only supported on SM100+",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize(
+    "swizzled_input_sf", [True, False], ids=["swizzled_sf", "linear_sf"]
+)
+@pytest.mark.parametrize("num_tokens", [1, 3, 8192, "two_steps_per_block"])
+def test_moe_nvfp4_prequantized_skewed_routing(num_tokens, swizzled_input_sf):
+    """Test pre-quantized NVFP4 row expansion with skewed routing, empty experts, and multi-step CTAs."""
+    num_experts, top_k, hidden_size, intermediate_size = 64, 4, 256, 256
+    single_row_tokens = ((7, 3), (15, 5))
+    if num_tokens == "two_steps_per_block":
+        num_tokens = _nvfp4_two_step_num_tokens(top_k)
+
+    case = _build_prequantized_nvfp4_moe_case(
+        num_tokens,
+        hidden_size,
+        intermediate_size,
+        num_experts,
+        otype=torch.bfloat16,
+        seed=0,
+    )
+
+    # 7/8 of tokens route to experts 0, 7, 8, 40; others route to 41-63 except tokens 7 and 15
+    # which send a single row each to experts 3 and 5. Experts 1, 2, 4, 6, 9-39 receive 0 rows.
+    router_logits = torch.randn(
+        (num_tokens, num_experts), device="cuda", dtype=torch.bfloat16
+    )
+    token = torch.arange(num_tokens, device="cuda")
+    hot = token % 8 != 7
+    router_logits[
+        hot.nonzero().flatten()[:, None], torch.tensor([0, 7, 8, 40], device="cuda")
+    ] += 20.0
+    router_logits[
+        (~hot).nonzero().flatten()[:, None], torch.arange(41, 64, device="cuda")
+    ] += 20.0
+    for single_token, expert in single_row_tokens:
+        if single_token < num_tokens:
+            router_logits[single_token, expert] += 40.0
+
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+    counts = torch.bincount(selected_experts.flatten(), minlength=num_experts)
+    if num_tokens >= 8192:
+        empty_experts = [1, 2, 4, 6, *range(9, 40)]
+        assert counts[empty_experts].sum() == 0
+        assert counts[3] == 1 and counts[5] == 1
+
+    x_sf = case["x_sf_swiz"] if swizzled_input_sf else case["x_sf_lin"]
+    output = torch.empty((num_tokens, hidden_size), device="cuda", dtype=case["otype"])
+    fused_moe.cutlass_fused_moe(
+        case["x_q"],
+        selected_experts.to(torch.int),
+        routing_weights,
+        case["w1_q"],
+        case["w2_q"],
+        case["otype"],
+        quant_scales=case["quant_scales"],
+        input_sf=x_sf,
+        swizzled_input_sf=swizzled_input_sf,
+        output=output,
+    )
+    assert torch.isfinite(output).all()
+
+    # Cross-check swizzled vs linear layout bitwise on the same quantized input.
+    other_sf = case["x_sf_lin"] if swizzled_input_sf else case["x_sf_swiz"]
+    other_output = torch.empty_like(output)
+    fused_moe.cutlass_fused_moe(
+        case["x_q"],
+        selected_experts.to(torch.int),
+        routing_weights,
+        case["w1_q"],
+        case["w2_q"],
+        case["otype"],
+        quant_scales=case["quant_scales"],
+        input_sf=other_sf,
+        swizzled_input_sf=not swizzled_input_sf,
+        output=other_output,
+    )
+    torch.testing.assert_close(output, other_output, rtol=0, atol=0)
+
+    # Check dequantized reference on representative rows (all rows when small, plus single-row expert tokens).
+    if num_tokens <= 8192:
+        check_rows = (
+            list(range(num_tokens))
+            if num_tokens <= 32
+            else [0, 1, 7, 15, 255, 256, num_tokens - 1]
+        )
+    else:
+        check_rows = [0, 7, 15, 256, num_tokens // 2, num_tokens - 1]
+    a_dequant = dequantize_nvfp4_to_dtype(
+        case["x_q"],
+        case["x_sf_swiz"],
+        case["a1_gs"],
+        dtype=case["otype"],
+        device="cuda",
+        block_size=16,
+    )
+    w1_d = torch.empty(
+        (num_experts, 2 * intermediate_size, hidden_size),
+        device="cuda",
+        dtype=case["otype"],
+    )
+    w2_d = torch.empty(
+        (num_experts, hidden_size, intermediate_size),
+        device="cuda",
+        dtype=case["otype"],
+    )
+    for e_idx in range(num_experts):
+        w1_d[e_idx] = dequantize_nvfp4_to_dtype(
+            case["w1_q_u8"][e_idx],
+            case["w1_bs"][e_idx],
+            case["w1_gs"][e_idx],
+            dtype=case["otype"],
+            device="cuda",
+            block_size=16,
+        )
+        w2_d[e_idx] = dequantize_nvfp4_to_dtype(
+            case["w2_q_u8"][e_idx],
+            case["w2_bs"][e_idx],
+            case["w2_gs"][e_idx],
+            dtype=case["otype"],
+            device="cuda",
+            block_size=16,
+        )
+    idx = torch.tensor(check_rows, device="cuda")
+    ref_sub = torch_moe_nvfp4(
+        a_dequant[idx],
+        w1_d,
+        w2_d,
+        top_k,
+        routing_weights[idx],
+        selected_experts[idx],
+        ActivationType.Swiglu,
+    )
+    torch.testing.assert_close(
+        output[idx].float(), ref_sub.float(), rtol=1e-1, atol=1e-1
+    )
+
+
+@pytest.mark.skipif(
+    not is_sm100a_supported(torch.device("cuda"))
+    and not is_sm12x_supported(torch.device("cuda")),
+    reason="NVFP4 is only supported on SM100+",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_nvfp4_prequantized_partial_sf_group_empty_expert():
+    """Pre-quantized NVFP4 rows ending in a partial 4-SF group with an empty expert between active ones."""
+    num_experts, hidden_size, intermediate_size, num_tokens = 4, 96, 128, 300
+    case = _build_prequantized_nvfp4_moe_case(
+        num_tokens,
+        hidden_size,
+        intermediate_size,
+        num_experts,
+        otype=torch.bfloat16,
+        seed=0,
+    )
+    selected = (
+        torch.arange(num_tokens, device="cuda", dtype=torch.int32) % 2 * 2
+    ).unsqueeze(1)
+    assert torch.bincount(selected.flatten(), minlength=num_experts).tolist() == [
+        150,
+        0,
+        150,
+        0,
+    ]
+    weights = torch.ones((num_tokens, 1), device="cuda", dtype=torch.float32)
+
+    out_swiz = torch.empty(
+        (num_tokens, hidden_size), device="cuda", dtype=case["otype"]
+    )
+    out_lin = torch.empty((num_tokens, hidden_size), device="cuda", dtype=case["otype"])
+    for swiz, x_sf, out in (
+        (True, case["x_sf_swiz"], out_swiz),
+        (False, case["x_sf_lin"], out_lin),
+    ):
+        fused_moe.cutlass_fused_moe(
+            case["x_q"],
+            selected,
+            weights,
+            case["w1_q"],
+            case["w2_q"],
+            case["otype"],
+            quant_scales=case["quant_scales"],
+            input_sf=x_sf,
+            swizzled_input_sf=swiz,
+            output=out,
+        )
+
+    assert torch.isfinite(out_swiz).all()
+    torch.testing.assert_close(out_lin, out_swiz, rtol=0, atol=0)
+
+    a_dequant = dequantize_nvfp4_to_dtype(
+        case["x_q"],
+        case["x_sf_swiz"],
+        case["a1_gs"],
+        dtype=case["otype"],
+        device="cuda",
+        block_size=16,
+    )
+    w1_d = torch.empty(
+        (num_experts, 2 * intermediate_size, hidden_size),
+        device="cuda",
+        dtype=case["otype"],
+    )
+    w2_d = torch.empty(
+        (num_experts, hidden_size, intermediate_size),
+        device="cuda",
+        dtype=case["otype"],
+    )
+    for e_idx in range(num_experts):
+        w1_d[e_idx] = dequantize_nvfp4_to_dtype(
+            case["w1_q_u8"][e_idx],
+            case["w1_bs"][e_idx],
+            case["w1_gs"][e_idx],
+            dtype=case["otype"],
+            device="cuda",
+            block_size=16,
+        )
+        w2_d[e_idx] = dequantize_nvfp4_to_dtype(
+            case["w2_q_u8"][e_idx],
+            case["w2_bs"][e_idx],
+            case["w2_gs"][e_idx],
+            dtype=case["otype"],
+            device="cuda",
+            block_size=16,
+        )
+    ref_out = torch_moe_nvfp4(
+        a_dequant, w1_d, w2_d, 1, weights, selected, ActivationType.Swiglu
+    )
+    torch.testing.assert_close(out_swiz.float(), ref_out.float(), rtol=1e-1, atol=1e-1)
+
+
+@pytest.mark.skipif(
+    not is_sm100a_supported(torch.device("cuda"))
+    and not is_sm12x_supported(torch.device("cuda")),
+    reason="NVFP4 is only supported on SM100+",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("num_experts", [1, 2])
+def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
+    """Pre-quantized NVFP4 allows a [1] per-expert FC1 scale for 1 expert, and rejects >1 experts."""
+    hidden_size, intermediate_size, num_tokens = 128, 128, 64
+    case = _build_prequantized_nvfp4_moe_case(
+        num_tokens,
+        hidden_size,
+        intermediate_size,
+        num_experts,
+        otype=torch.bfloat16,
+        seed=0,
+    )
+    selected = (
+        torch.arange(num_tokens, device="cuda", dtype=torch.int32) % num_experts
+    ).unsqueeze(1)
+    weights = torch.ones((num_tokens, 1), device="cuda", dtype=torch.float32)
+
+    per_expert_scales = list(case["quant_scales"])
+    per_expert_scales[0] = case["a1_gs"].repeat(num_experts)
+
+    out_per_expert = torch.empty(
+        (num_tokens, hidden_size), device="cuda", dtype=case["otype"]
+    )
+    if num_experts > 1:
+        with pytest.raises(RuntimeError, match="per-expert FC1 activation scale"):
+            fused_moe.cutlass_fused_moe(
+                case["x_q"],
+                selected,
+                weights,
+                case["w1_q"],
+                case["w2_q"],
+                case["otype"],
+                quant_scales=per_expert_scales,
+                input_sf=case["x_sf_swiz"],
+                swizzled_input_sf=True,
+                output=out_per_expert,
+            )
+        return
+
+    out_scalar = torch.empty_like(out_per_expert)
+    fused_moe.cutlass_fused_moe(
+        case["x_q"],
+        selected,
+        weights,
+        case["w1_q"],
+        case["w2_q"],
+        case["otype"],
+        quant_scales=case["quant_scales"],
+        input_sf=case["x_sf_swiz"],
+        swizzled_input_sf=True,
+        output=out_scalar,
+    )
+    fused_moe.cutlass_fused_moe(
+        case["x_q"],
+        selected,
+        weights,
+        case["w1_q"],
+        case["w2_q"],
+        case["otype"],
+        quant_scales=per_expert_scales,
+        input_sf=case["x_sf_swiz"],
+        swizzled_input_sf=True,
+        output=out_per_expert,
+    )
+    torch.testing.assert_close(out_per_expert, out_scalar, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not is_sm100a_supported(torch.device("cuda"))
+    and not is_sm12x_supported(torch.device("cuda")),
+    reason="NVFP4 is only supported on SM100+",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("misaligned", ["rows", "scale_factors"])
+def test_moe_nvfp4_prequantized_misaligned_input_raises(misaligned):
+    """Pre-quantized NVFP4 row expansion rejects misaligned row/SF pointers cleanly on host."""
+    num_experts, top_k, hidden_size, intermediate_size, num_tokens = 8, 2, 512, 512, 16
+    case = _build_prequantized_nvfp4_moe_case(
+        num_tokens,
+        hidden_size,
+        intermediate_size,
+        num_experts,
+        otype=torch.bfloat16,
+        seed=0,
+    )
+    router_logits = torch.randn(
+        (num_tokens, num_experts), device="cuda", dtype=case["otype"]
+    )
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+
+    def run(x_q, x_sf):
+        out = torch.empty((num_tokens, hidden_size), device="cuda", dtype=case["otype"])
+        fused_moe.cutlass_fused_moe(
+            x_q,
+            selected_experts.to(torch.int),
+            routing_weights,
+            case["w1_q"],
+            case["w2_q"],
+            case["otype"],
+            quant_scales=case["quant_scales"],
+            input_sf=x_sf,
+            swizzled_input_sf=False,
+            output=out,
+        )
+        return out
+
+    offset, aligned_to, tensor = (
+        (4, 16, case["x_q"]) if misaligned == "rows" else (1, 4, case["x_sf_lin"])
+    )
+    storage = torch.empty(tensor.numel() + 64, device="cuda", dtype=tensor.dtype)
+    moved = storage[offset : offset + tensor.numel()].view(tensor.shape).copy_(tensor)
+    assert moved.data_ptr() % aligned_to != 0
+    with pytest.raises(RuntimeError, match=f"must be {aligned_to}-byte aligned"):
+        if misaligned == "rows":
+            run(moved, case["x_sf_lin"])
+        else:
+            run(case["x_q"], moved)
+
+    # Subsequent valid call still succeeds cleanly.
+    out = run(case["x_q"], case["x_sf_lin"])
+    assert torch.isfinite(out).all()
 
 
 @pytest.mark.skipif(

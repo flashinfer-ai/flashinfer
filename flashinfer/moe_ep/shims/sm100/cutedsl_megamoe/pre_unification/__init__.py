@@ -139,7 +139,7 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.bf16_stage im
     fused_bf16_stage,
 )
 
-# Fused bf16 -> quant + routing staging (single-launch DataPreprocess).
+# Fused BF16 quantization and route staging.
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage import (
     forget_staged_tokens,
     fused_quant_stage,

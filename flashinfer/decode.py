@@ -1498,7 +1498,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             sliding window (``window_left``) and attention ``sinks``, but not RoPE,
             soft-cap, fp8 or NVFP4 KV. A sink at ``q_len_per_req == 1`` is served when
             the cuDNN stack's SDPA engines accept it (cudnn-frontend 1.30+ with the
-            FROST engines enabled); the backend engine raises a not-supported error
+            FROST engines enabled); otherwise, the backend engine raises a not-supported error
             at the first run.
             Pass a fixed ``block_tables`` to :meth:`plan` when capturing CUDA graphs so
             the captured block-table buffer is stable across re-plans.
@@ -4796,8 +4796,8 @@ def trtllm_batch_decode_with_kv_cache(
         be allocated internally.
 
     return_lse : bool = False
-        Whether to return the Log-Sum-Exp (LSE) values. Only supported by the
-        ``trtllm-gen`` backend. When True, the function returns a tuple
+        Whether to return the Log-Sum-Exp (LSE) values. Supported by the
+        ``trtllm-gen`` and ``cake`` backends. When True, the function returns a tuple
         ``(out, lse)`` where ``lse`` has shape ``[num_tokens, num_qo_heads]`` and
         dtype ``torch.float32``.
 

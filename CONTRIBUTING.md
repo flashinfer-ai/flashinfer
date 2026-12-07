@@ -166,7 +166,9 @@ updated for a week, pushes and `status` say so. On NVIDIA's network or VPN, the 
 scanner when they install themselves with a person there, or at the first push to GitHub. The
 scanner's address is never stored in this repository; it is kept only in the scanner checkout,
 `~/.flashinfer-guardwords-scan`, which every clone on the machine shares. The devcontainers keep
-that directory in a volume across rebuilds.
+that directory in a volume across rebuilds. Their images lack NVIDIA's certificates, which the
+short link needs, so in a new devcontainer run `setup` once and paste the location, or set
+`FLASHINFER_SCAN_REPO_URL` on your host: the devcontainers pass it through.
 
 To set up by hand, or to check for pre-commit and `gh` as well, run:
 
@@ -174,11 +176,14 @@ To set up by hand, or to check for pre-commit and `gh` as well, run:
 python3 scripts/infra/guardword_hooks.py setup
 ```
 
-It installs both checks and clones the scanner. Off NVIDIA's network, it asks for the scanner's
-location from the internal setup instructions instead. Until the scanner is cloned, pushes to
-GitHub are blocked; commits go through unscanned.
+It installs both checks and clones the scanner. Off NVIDIA's network, or where the short link
+can't be used, it asks for the scanner's location instead: open <https://nv/flashinfer-scanner>
+in a browser on NVIDIA's network or VPN, and paste the address of the page it opens. Until the
+scanner is cloned, pushes to GitHub are blocked; commits go through unscanned.
 
-The scanner is cloned over HTTPS and updates without credentials. A checkout cloned over SSH
+The scanner is cloned over HTTPS and updates without credentials. If you turned off git's
+certificate checks (`http.sslVerify` false, or `GIT_SSL_NO_VERIFY`), its clone and updates go
+unverified too, and `setup` and `status` say so. A checkout cloned over SSH
 instead updates over SSH: if both it and GitHub use a key that has a passphrase and no
 ssh-agent holds it, a push asks for the passphrase twice, once for GitHub and once for the
 update. To be asked only once, load the key into a running agent with `ssh-add`, or add

@@ -7,6 +7,11 @@ Some of the code in this project are adapted from other open-source projects wit
 licenses. This product also bundles some third-party components under other open source licenses.
 See licenses/ for text of these licenses.
 
+The MegaMoE BF16 stager and block-scale recipes are adapted from the bundled
+CuTe DSL MegaMoE sources, Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES,
+under BSD-3-Clause. See flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification/common/moe_utils.py
+for the license text.
+
 The persistent CuTe DSL KDA kernels are adapted from humanfia/kda-for-kda-release,
 Copyright (c) 2026 KDA Team, under the MIT License (licenses/LICENSE.kda-for-kda).
 
