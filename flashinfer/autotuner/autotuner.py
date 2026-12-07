@@ -196,12 +196,17 @@ def make_bucket_mapper(
     return _mapper
 
 
+def _base_op(custom_op: str) -> str:
+    """``"X"`` for ``"X_pdl"``: an op and its PDL variant share buckets."""
+    return custom_op[: -len("_pdl")] if custom_op.endswith("_pdl") else custom_op
+
+
 def _op_entry(table: Mapping[str, Any], custom_op: str) -> Any:
     """The entry of ``custom_op`` in a per-op table; ``"bf16_gemm"`` also
     covers ``"bf16_gemm_pdl"`` (an ``X`` entry covers ``X_pdl``)."""
     entry = table.get(custom_op)
-    if entry is None and custom_op.endswith("_pdl"):
-        entry = table.get(custom_op[: -len("_pdl")])
+    if entry is None:
+        entry = table.get(_base_op(custom_op))
     return entry
 
 
@@ -1094,15 +1099,17 @@ def autotune(
             A mapping ``{op: buckets}`` sets buckets for the named ops only
             (an ``"X"`` entry also covers ``"X_pdl"``, e.g. ``"bf16_gemm"``);
             ``round_up`` then applies to those ops, and every other op keeps
-            its own buckets and mapping.  The buckets a ``tune_mode=True``
-            context tunes an op with stay in effect after the context and
-            are saved to and loaded from cache files, so later lookups,
-            outside any ``autotune()``, map sizes as the tuning did: with
-            ``round_up=True`` a size is served by the smallest tuned bucket
-            >= it.  A size above the tuned range keeps the op's own mapping
-            (it is never served by a bucket tuned for smaller sizes).  Tuning
-            passes with different buckets for an op add up; an op cannot be
-            tuned with both rounding directions.
+            its own buckets and rounding.
+
+            The buckets and ``round_up`` an op is tuned with (either form)
+            stay in effect after the context and are saved to and loaded from
+            cache files, so later lookups outside any ``autotune()`` map
+            sizes as the tuning did: with ``round_up=True`` a size is served
+            by the smallest tuned bucket >= it.  A size above the tuned range
+            keeps the op's own mapping (it is never served by a bucket tuned
+            for smaller sizes).  An op has one bucket configuration: tuning
+            or loading it with other buckets or another ``round_up`` raises
+            :class:`ValueError`.  Autotuner v2 is not affected.
 
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
@@ -1183,7 +1190,8 @@ def autotune(
 
     **Nested / sequential contexts** -- Overrides are managed on a per-thread
     stack.  A nested ``autotune()`` pushes its overrides; on exit the outer
-    context's values are restored.  Sequential contexts are fully independent.
+    context's values are restored.  Sequential contexts are independent, except
+    that the buckets an op is tuned with are kept (see ``tuning_buckets``).
     Different buckets produce different cache keys, so entries never collide.
 
     **Using both parameters together** is fully supported:
@@ -1292,9 +1300,6 @@ def autotune(
         }
         new_op_buckets = {**current_op_buckets, **op_buckets}
         new_round_up = current_round_up
-        if tune_mode:
-            for op, (op_bucket_values, op_round_up) in op_buckets.items():
-                tuner._add_op_tuning_buckets(op, op_bucket_values, op_round_up)
     elif tuning_buckets is not None:
         new_buckets = tuple(sorted(set(tuning_buckets)))
     new_profile_replays = (
@@ -3317,47 +3322,68 @@ class AutoTuner:
         )
         return new_config
 
-    def _add_op_tuning_buckets(
+    @property
+    def _v1_op_buckets_enabled(self) -> bool:
+        """Per-op tuning buckets are autotuner v1 only: they neither apply nor
+        are recorded while autotune_v2 is in use (an active ``autotune_v2``
+        context, or a managed store attached to the process)."""
+        return not self._v2_local.active and self._managed_cache is None
+
+    def _register_op_tuning_buckets(
         self, custom_op: str, buckets: Sequence[int], round_up: bool
     ) -> None:
-        """Remember the buckets ``custom_op`` is tuned with, adding to earlier
-        ones; an op has one rounding direction."""
+        """Remember the bucket configuration ``custom_op`` (and its PDL
+        variant) is tuned with.  An op has one; a different one raises."""
+        op = _base_op(custom_op)
+        entry = (tuple(sorted(set(buckets))), bool(round_up))
         with self._lock:
-            old = self._op_tuning_buckets.get(custom_op)
-            if old is not None and old[1] != round_up:
+            old = self._op_tuning_buckets.get(op)
+            if old is None:
+                self._op_tuning_buckets[op] = entry
+            elif old != entry:
                 raise ValueError(
-                    f"tuning_buckets of {custom_op!r} use round_up={old[1]}; "
-                    f"they cannot be extended with round_up={round_up}"
+                    f"{op!r} is already tuned with tuning_buckets={old[0]}, "
+                    f"round_up={old[1]}; it cannot also be tuned or loaded with "
+                    f"tuning_buckets={entry[0]}, round_up={entry[1]}.  An op has "
+                    "one bucket configuration (AutoTuner.clear_cache() resets it)."
                 )
-            merged = tuple(sorted(set(buckets) | set(old[0] if old else ())))
-            if old is None or merged != old[0]:
-                self._op_tuning_buckets[custom_op] = (merged, round_up)
 
     def _effective_tuning_config(
-        self, custom_op: str, tuning_config: TuningConfig
+        self, custom_op: str, tuning_config: TuningConfig, register: bool = False
     ) -> TuningConfig:
         """``tuning_config`` with the active ``autotune()`` overrides and the
         buckets of ``custom_op`` applied.
 
         The op's buckets come from the innermost ``autotune(tuning_buckets=
-        {op: ...})`` naming it, else (unless a context sets buckets for all
-        ops) from the buckets it was tuned with, which serve only sizes within
-        their range (``_tuned_range_bucket_mapper``).
+        {op: ...})`` naming it, else from an active tuple ``tuning_buckets``
+        (as before), else from the buckets the op was tuned with, which serve
+        only sizes within their range (``_tuned_range_bucket_mapper``).  With
+        ``register`` in tuning mode, the buckets of the active context are
+        recorded as the op's.  Under autotune_v2 only the context-wide
+        overrides apply, as before.
         """
         stack = self._get_override_stack()
         top = stack[-1] if stack else None
-        entry, in_range = None, False
-        if top is not None:
-            if top[0] is not None or top[1] or top[2] is not None:
-                tuning_config = self._apply_tuning_overrides(tuning_config)
-            if top[4]:
-                entry = _op_entry(top[4], custom_op)
+        if top is not None and (top[0] is not None or top[1] or top[2] is not None):
+            tuning_config = self._apply_tuning_overrides(tuning_config)
+        if not self._v1_op_buckets_enabled:
+            return tuning_config
+
+        entry = _op_entry(top[4], custom_op) if top is not None and top[4] else None
+        if register and self.is_tuning_mode:
+            tuned_with = entry
+            if tuned_with is None and top is not None and top[0] is not None:
+                tuned_with = (top[0], top[1])
+            if tuned_with is not None:
+                self._register_op_tuning_buckets(custom_op, *tuned_with)
+        in_range = False
         if (
             entry is None
-            and self._op_tuning_buckets
             and (top is None or top[0] is None)
+            and self._op_tuning_buckets
         ):
-            entry, in_range = _op_entry(self._op_tuning_buckets, custom_op), True
+            entry = self._op_tuning_buckets.get(_base_op(custom_op))
+            in_range = True
         if entry is None:
             return tuning_config
 
@@ -3556,7 +3582,9 @@ class AutoTuner:
             # Apply tuning bucket / rounding overrides from autotune() context.
             if self._v2_local.replay_report is not None and self.is_tuning_mode:
                 raise RuntimeError("replay diagnostics forbid tuning")
-            tuning_config = self._effective_tuning_config(custom_op, tuning_config)
+            tuning_config = self._effective_tuning_config(
+                custom_op, tuning_config, register=True
+            )
             # Apply the autotune_v2 measurement policy (how tactics are
             # timed during profiling); inert when no policy is active.
             # Design doc: docs/design_docs/autotuner_v2.md §2.5 -- the policy
@@ -4435,7 +4463,9 @@ class AutoTuner:
             return [-1]
 
         with self._lock:
-            tuning_config = self._effective_tuning_config(custom_op, tuning_config)
+            tuning_config = self._effective_tuning_config(
+                custom_op, tuning_config, register=True
+            )
             if self._effective_measure_policy is not None:
                 tuning_config = self._apply_measure_policy(
                     tuning_config, self._effective_measure_policy
@@ -5864,7 +5894,9 @@ class AutoTuner:
             for op, record in namespaced_records.get(
                 _TUNING_BUCKETS_NAMESPACE, {}
             ).items():
-                self._add_op_tuning_buckets(op, record["buckets"], record["round_up"])
+                self._register_op_tuning_buckets(
+                    op, record["buckets"], record["round_up"]
+                )
             self._dirty_namespaces.clear()
             for key, value in configs.items():
                 runner_name = value[0]

@@ -94,6 +94,7 @@ def test_other_ops_keep_their_buckets_and_mapping(profiled):
         k.nearest_profile[0][0] for k in tuner.profiling_cache if k.custom_op == "moe"
     }
     assert keys == {8, 16, 32, 64}
+    assert set(tuner._op_tuning_buckets) == {"bf16_gemm"}
     # The op's own mapping: 20 -> 32 (tuned at 32), not 24.
     assert _choose(tuner, "moe", 20) == 4
 
@@ -127,29 +128,26 @@ def test_round_down(profiled):
     assert _choose(tuner, "bf16_gemm", 5) == 1
 
 
-def test_multiple_passes_add_up(profiled):
+def test_one_bucket_configuration_per_op(profiled):
+    """Tuning again with the same buckets and rounding is fine; other buckets
+    or another rounding for an op raise instead of being merged."""
     tuner = reset_autotuner()
-    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (8, 16)}, m=16)
-    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (24, 32)})
-    assert tuner._op_tuning_buckets["bf16_gemm"] == (BUCKETS, True)
-    for m, tactic in ((7, 1), (12, 2), (20, 3), (30, 4)):
-        assert _choose(tuner, "bf16_gemm", m) == tactic, m
-
-
-def test_an_op_has_one_rounding_direction(profiled):
-    tuner = reset_autotuner()
-    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": BUCKETS}, round_up=True)
-    with (
-        pytest.raises(ValueError, match="round_up"),
-        autotune(True, tuning_buckets={"bf16_gemm": (8,)}, round_up=False),
-    ):
-        pass
-    assert not tuner._get_override_stack() and not tuner._get_skip_ops_stack()
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": BUCKETS})
+    _tune(tuner, ["bf16_gemm", "bf16_gemm_pdl"], {"bf16_gemm": BUCKETS})
+    assert tuner._op_tuning_buckets == {"bf16_gemm": (BUCKETS, True)}
+    with pytest.raises(ValueError, match="already tuned"):
+        _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (8, 16)})
+    with pytest.raises(ValueError, match="already tuned"):
+        _tune(tuner, ["bf16_gemm_pdl"], {"bf16_gemm": BUCKETS}, round_up=False)
+    with pytest.raises(ValueError, match="already tuned"):
+        _tune(tuner, ["bf16_gemm"], (8, 16, 24))
+    assert tuner._op_tuning_buckets == {"bf16_gemm": (BUCKETS, True)}
+    assert not tuner._get_override_stack()
 
 
 def test_nested_contexts(profiled):
     """Inner per-op buckets add to the outer ones; an inner tuple applies to
-    every op; leaving the inner context restores the outer one."""
+    every op not named in the dict; every op keeps what it was tuned with."""
     tuner = reset_autotuner()
     with autotune(True, tuning_buckets={"bf16_gemm": BUCKETS}, round_up=True):
         with autotune(True, tuning_buckets={"other": (8, 24)}, round_up=True):
@@ -157,23 +155,49 @@ def test_nested_contexts(profiled):
             _choose(tuner, "other", 32)
         with autotune(True, tuning_buckets=(16, 32)):
             _choose(tuner, "third", 32)
+            _choose(tuner, "bf16_gemm", 32)  # still the dict entry
     assert sorted(set(profiled["bf16_gemm"])) == list(BUCKETS)
     assert sorted(set(profiled["other"])) == [8, 24]
     assert sorted(set(profiled["third"])) == [16, 32]
-    assert _choose(tuner, "other", 20) == 3  # rounds up to 24
-    # The tuple context is not kept: "third" maps with its own (pow2) mapper.
-    assert _choose(tuner, "third", 20) == 4
+    assert tuner._op_tuning_buckets == {
+        "bf16_gemm": (BUCKETS, True),
+        "other": ((8, 24), True),
+        "third": ((16, 32), False),  # the context-wide round_up
+    }
+    assert _choose(tuner, "other", 20) == 3  # up to 24
+    assert _choose(tuner, "third", 20) == 2  # down to 16
 
 
-def test_tuple_buckets_are_unchanged(profiled):
-    """The tuple form still applies to every op inside the context only."""
+def test_tuple_buckets_are_kept(profiled):
+    """The tuple form tunes every op in the context with the buckets; each op
+    keeps them after the context."""
     tuner = reset_autotuner()
-    _tune(tuner, ["bf16_gemm"], BUCKETS)
-    assert sorted(set(profiled["bf16_gemm"])) == list(BUCKETS)
-    assert not tuner._op_tuning_buckets
-    with autotune(False, tuning_buckets=BUCKETS, round_up=True):
-        assert _choose(tuner, "bf16_gemm", 20) == 3
-    assert _choose(tuner, "bf16_gemm", 20) == 4  # own mapping: 20 -> 32
+    _tune(tuner, ["bf16_gemm", "moe"], BUCKETS)
+    assert sorted(set(profiled["moe"])) == list(BUCKETS)
+    assert tuner._op_tuning_buckets == {
+        "bf16_gemm": (BUCKETS, True),
+        "moe": (BUCKETS, True),
+    }
+    for op in ("bf16_gemm", "moe"):
+        assert _choose(tuner, op, 20) == 3
+        assert _choose(tuner, op, 40) == -1  # above the tuned range
+
+
+def test_tuple_off_grid_top_bucket_matches_inference(profiled):
+    """#8545: tuning with tuple buckets whose top (24) the op's own mapper
+    never produces (it maps 17..32 to 32); inference outside the context finds
+    the winner tuned at 24, and sizes above 24 are not clamped to it."""
+    tuner = reset_autotuner()
+    _tune(tuner, ["off_grid"], (8, 16, 24), m=24)
+    keys = {
+        k.nearest_profile[0][0]
+        for k in tuner.profiling_cache
+        if k.custom_op == "off_grid"
+    }
+    assert keys == {8, 16, 24}
+    assert _choose(tuner, "off_grid", 24) == 3
+    assert _choose(tuner, "off_grid", 20) == 3
+    assert _choose(tuner, "off_grid", 30) == -1  # 32: the op's own key, untuned
 
 
 def _fresh_tuner(monkeypatch):
@@ -184,9 +208,9 @@ def _fresh_tuner(monkeypatch):
 
 
 def test_schedule_file_round_trip(profiled, tmp_path, monkeypatch):
-    """Offline: the buckets are saved with the schedule; a fresh process that
-    loads it with autotune(False, cache=...) looks up as the tuning did,
-    without profiling."""
+    """The schedule stores the buckets and rounding; a fresh process warms up
+    with autotune(False, cache=...) (no buckets or round_up passed) and selects
+    the tuned winners there and afterwards, without profiling."""
     monkeypatch.setattr(autotuner_module, "_collect_metadata", lambda: {"gpu": "test"})
     path = str(tmp_path / "schedule.json")
     tuner = reset_autotuner()
@@ -202,27 +226,47 @@ def test_schedule_file_round_trip(profiled, tmp_path, monkeypatch):
 
     fresh = _fresh_tuner(monkeypatch)
     calls = sum(len(v) for v in profiled.values())
-    with autotune(False, cache=path, round_up=True):
-        pass
-    assert fresh._op_tuning_buckets == {"bf16_gemm": (BUCKETS, True)}
-    for m, tactic in ((24, 3), (20, 3), (9, 2), (40, -1)):
+    expected = ((24, 3), (20, 3), (9, 2), (40, -1))
+    with autotune(False, cache=path):  # warmup
+        assert fresh._op_tuning_buckets == {"bf16_gemm": (BUCKETS, True)}
+        for m, tactic in expected:
+            assert _choose(fresh, "bf16_gemm", m) == tactic, m
+        assert _choose(fresh, "moe", 20) == 4  # its own mapping: 20 -> 32
+    for m, tactic in expected:  # inference
         assert _choose(fresh, "bf16_gemm", m) == tactic, m
         assert _choose(fresh, "bf16_gemm_pdl", m) == -1  # never tuned
     assert _choose(fresh, "moe", 20) == 4
     assert sum(len(v) for v in profiled.values()) == calls
 
 
-def test_legacy_schedule_without_buckets(profiled, tmp_path, monkeypatch):
-    """A file without the record loads as before: the op's own mapping."""
+def test_loading_a_conflicting_schedule_raises(profiled, tmp_path, monkeypatch):
     monkeypatch.setattr(autotuner_module, "_collect_metadata", lambda: {"gpu": "test"})
-    path = str(tmp_path / "legacy.json")
+    path = str(tmp_path / "schedule.json")
+    tuner = reset_autotuner()
+    with autotune(
+        True, cache=path, tuning_buckets={"bf16_gemm": BUCKETS}, round_up=True
+    ):
+        _choose(tuner, "bf16_gemm", 32)
+    fresh = _fresh_tuner(monkeypatch)
+    _tune(fresh, ["bf16_gemm"], {"bf16_gemm": BUCKETS}, round_up=False)
+    with pytest.raises(ValueError, match="already tuned"):
+        fresh.load_configs(path)
+
+
+def test_legacy_schedule_without_buckets(profiled, tmp_path, monkeypatch):
+    """A file written before the buckets were saved loads as before: the op's
+    own mapping."""
+    monkeypatch.setattr(autotuner_module, "_collect_metadata", lambda: {"gpu": "test"})
+    path = tmp_path / "legacy.json"
     tuner = reset_autotuner()
     _tune(tuner, ["bf16_gemm"], BUCKETS)
-    tuner.save_configs(path)
-    assert "_records" not in json.loads(Path(path).read_text())
+    tuner.save_configs(str(path))
+    data = json.loads(path.read_text())
+    del data["_records"]
+    path.write_text(json.dumps(data))
 
     fresh = _fresh_tuner(monkeypatch)
-    assert fresh.load_configs(path)
+    assert fresh.load_configs(str(path))
     assert not fresh._op_tuning_buckets
     assert _choose(fresh, "bf16_gemm", 20) == 4  # own mapping: 20 -> 32
     assert _choose(fresh, "bf16_gemm", 24) == 4
@@ -236,3 +280,19 @@ def test_runner_mapper_matches_the_lookup(profiled):
     mapper = tuner.get_effective_map_to_tuning_buckets(CONFIG, custom_op="bf16_gemm")
     assert [mapper(m) for m in (5, 20, 24, 40)] == [8, 24, 24, 64]
     assert tuner.get_effective_map_to_tuning_buckets(CONFIG)(20) == 32
+
+
+def test_autotuner_v2_is_not_affected(profiled):
+    """Under autotune_v2 the v1 buckets neither apply nor are recorded."""
+    from flashinfer.autotune_cache import autotune_v2
+
+    tuner = reset_autotuner()
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": BUCKETS})
+    with autotune_v2(persistent_cache=False):
+        mapper = tuner.get_effective_map_to_tuning_buckets(
+            CONFIG, custom_op="bf16_gemm"
+        )
+        assert mapper(20) == 32  # the op's own mapping
+        _tune(tuner, ["v2_op"], {"v2_op": (8, 24)})
+        _tune(tuner, ["v2_tuple_op"], (8, 24))
+    assert set(tuner._op_tuning_buckets) == {"bf16_gemm"}
