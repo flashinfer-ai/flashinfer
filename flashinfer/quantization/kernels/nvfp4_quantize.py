@@ -857,41 +857,76 @@ _PER_TOKEN_MAX_REG_BLOCKS = 8
 # (starting at 64 threads, up to 5 register blocks/thread) maximize throughput.
 _PER_TOKEN_LATENCY_MAX_M = 256
 _PER_TOKEN_WIDE_MAX_M = 1024
+_PER_TOKEN_SUBWARP_WIDE_MIN_M = 4096
 _PER_TOKEN_THROUGHPUT_BLOCKS = 5
+# 4over6 with >= 4 register-resident blocks/thread needs ~75-80 registers;
+# capping occupancy at 768 threads/SM avoids 64-reg spills on Blackwell.
+_PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM = 768
+
+
+def _per_token_cta_config(k: int, m: int) -> Tuple[int, int]:
+    """Return ``(threads, threads_per_row)`` for per-token quantization."""
+    if "FLASHINFER_NVFP4_PER_TOKEN_THREADS" in os.environ:
+        threads = int(os.environ["FLASHINFER_NVFP4_PER_TOKEN_THREADS"])
+        return threads, threads
+    return _per_token_cta_config_default(k, m)
 
 
 def _per_token_cta_threads(k: int, m: int) -> int:
     """CTA width of the per-token kernel for a row of ``k`` elements at ``m`` rows."""
-    if "FLASHINFER_NVFP4_PER_TOKEN_THREADS" in os.environ:
-        return int(os.environ["FLASHINFER_NVFP4_PER_TOKEN_THREADS"])
-    return _per_token_cta_threads_default(k, m)
+    return _per_token_cta_config(k, m)[0]
 
 
 @functools.lru_cache(maxsize=None)
-def _per_token_cta_threads_default(k: int, m: int) -> int:
+def _per_token_cta_config_default(k: int, m: int) -> Tuple[int, int]:
     num_blocks = k // NVFP4_SF_VEC_SIZE
     row_warp_threads = max(1, (num_blocks + WARP_SIZE - 1) // WARP_SIZE) * WARP_SIZE
     if m <= _PER_TOKEN_LATENCY_MAX_M:
         threads = min(_PER_TOKEN_THREADS, row_warp_threads)
         while threads < _PER_TOKEN_MAX_THREADS and threads < num_blocks:
             threads *= 2
-        return threads
+        return threads, threads
     if m <= _PER_TOKEN_WIDE_MAX_M:
         max_mid = 128 if (m > 512 and num_blocks <= 320) else 256
         threads = min(_PER_TOKEN_THREADS, row_warp_threads)
         while threads < max_mid and threads < num_blocks:
             threads *= 2
-        return min(threads, max_mid)
-    # Throughput-bound: start narrow (64 threads when K allows) to raise CTA
-    # occupancy and reduce cross-warp barrier cost, doubling only while each
-    # thread would otherwise carry too many blocks.
-    threads = min(64, row_warp_threads)
+        threads = min(threads, max_mid)
+        return threads, threads
+    # Throughput-bound: choose the narrowest power-of-two threads_per_row
+    # (starting at 8) whose register-resident block count fits within
+    # _PER_TOKEN_THROUGHPUT_BLOCKS. Narrow rows pack multiple independent rows
+    # per warp/CTA with sub-warp butterfly reductions and zero SMEM barriers.
+    tpr = 8
     while (
-        threads < _PER_TOKEN_MAX_THREADS
-        and (num_blocks + threads - 1) // threads > _PER_TOKEN_THROUGHPUT_BLOCKS
+        tpr < _PER_TOKEN_MAX_THREADS
+        and (num_blocks + tpr - 1) // tpr > _PER_TOKEN_THROUGHPUT_BLOCKS
     ):
-        threads *= 2
-    return threads
+        tpr *= 2
+    if m < _PER_TOKEN_SUBWARP_WIDE_MIN_M and tpr == 8 and num_blocks > 16:
+        # At ~1K-4K rows, 16 rows/CTA under-saturates SM count; 4 rows/CTA
+        # keeps all SMs busy while avoiding multi-warp barriers.
+        tpr = 16
+    if tpr <= WARP_SIZE:
+        threads = 128 if m >= _PER_TOKEN_SUBWARP_WIDE_MIN_M else 64
+        return threads, tpr
+    return tpr, tpr
+
+
+@cute.jit
+def _subwarp_max_reduce(
+    val: Float32, width: cutlass.Constexpr[int], lane_id: Int32
+) -> Float32:
+    """Butterfly max-reduction scoped to one ``width``-lane sub-warp."""
+    if cutlass.const_expr(width == WARP_SIZE):
+        return warp_reduce(val, fmax_f32)
+    subwarp_base = (lane_id // Int32(width)) * Int32(width)
+    mask = Uint32((1 << width) - 1) << Uint32(subwarp_base)
+    offset = width // 2
+    for _ in cutlass.range_constexpr(width.bit_length() - 1):
+        val = fmax_f32(val, cute.arch.shuffle_sync_bfly(val, offset=offset, mask=mask))
+        offset //= 2
+    return val
 
 
 class NVFP4QuantizePerTokenKernel:
@@ -917,6 +952,7 @@ class NVFP4QuantizePerTokenKernel:
         nvfp4_4over6_config: NVFP44Over6Config | None = None,
         fold_out_scale: bool = False,
         threads: int | None = None,
+        threads_per_row: int | None = None,
         rows_per_group: int = 0,
         sf_rows_per_group: int = 0,
         sf_zero_alignment: int = 0,
@@ -944,19 +980,43 @@ class NVFP4QuantizePerTokenKernel:
             self.padded_sf_cols = self.num_sf_blocks_per_row
         else:
             self.padded_sf_cols = ((self.num_sf_blocks_per_row + 3) // 4) * 4
-        # CTA width (32..512): chosen by the host from K and M, see
-        # _per_token_cta_threads; the default is the latency-bound choice.
+        # CTA width (32..512) and threads_per_row (8..512): chosen by the host
+        # from K and M, see _per_token_cta_config.
         if threads is None:
-            threads = _per_token_cta_threads(K, 1)
+            threads, default_tpr = _per_token_cta_config(K, 1)
+            if threads_per_row is None:
+                threads_per_row = default_tpr
+        elif threads_per_row is None:
+            threads_per_row = threads
         assert (
             WARP_SIZE <= threads <= _PER_TOKEN_MAX_THREADS and threads % WARP_SIZE == 0
         ), threads
+        assert (
+            threads_per_row >= 4
+            and (threads_per_row & (threads_per_row - 1)) == 0
+            and threads % threads_per_row == 0
+            and (threads_per_row <= WARP_SIZE or threads_per_row == threads)
+        ), (threads, threads_per_row)
         self.threads = threads
+        self.threads_per_row = threads_per_row
+        self.rows_per_cta = threads // threads_per_row
+        self.warps_per_row = max(1, threads_per_row // WARP_SIZE)
         self.warps = threads // WARP_SIZE
-        self.blocks_per_thread = (self.num_sf_blocks_per_row + threads - 1) // threads
+        self.blocks_per_thread = (
+            self.num_sf_blocks_per_row + threads_per_row - 1
+        ) // threads_per_row
         self.register_resident = self.blocks_per_thread <= _PER_TOKEN_MAX_REG_BLOCKS
-        # launch-bounds hint: keep 1024 threads/SM worth of CTAs resident
-        self.min_blocks_per_mp = max(1, _MAX_THREADS_PER_BLOCK // threads)
+        # Launch-bounds hint: 1024 threads/SM (64 regs/thread) normally, or
+        # 768 threads/SM (80 regs/thread) for 4over6 with >= 4 blocks/thread
+        # so register-resident 4over6 compiles with zero local spills.
+        target_threads_per_sm = (
+            _PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM
+            if nvfp4_4over6_config is not None
+            and self.register_resident
+            and self.blocks_per_thread >= 4
+            else _MAX_THREADS_PER_BLOCK
+        )
+        self.min_blocks_per_mp = max(1, target_threads_per_sm // threads)
 
     @cute.jit
     def _compute_sf_offset(
@@ -1077,7 +1137,7 @@ class NVFP4QuantizePerTokenKernel:
         smem = cutlass.utils.SmemAllocator()
         reduction_buffer = smem.allocate_tensor(
             Float32,
-            cute.make_layout((1, self.warps)),
+            cute.make_layout((1, self.warps_per_row)),
             byte_alignment=4,
         )
 
@@ -1095,9 +1155,17 @@ class NVFP4QuantizePerTokenKernel:
                 padded_M = M
         num_sf_blocks_per_row = self.num_sf_blocks_per_row
         padded_sf_cols = self.padded_sf_cols
-        threads = Int32(self.threads)
+        threads_per_row = Int32(self.threads_per_row)
+        if cutlass.const_expr(self.rows_per_cta > 1):
+            row_in_cta = tidx // threads_per_row
+            lane_in_row = tidx % threads_per_row
+        else:
+            row_in_cta = Int32(0)
+            lane_in_row = tidx
         grid_stride, _, _ = cute.arch.grid_dim()
-        for row_idx in cutlass.range(bidx, padded_M, grid_stride):
+        start_row = bidx * Int32(self.rows_per_cta) + row_in_cta
+        row_step = grid_stride * Int32(self.rows_per_cta)
+        for row_idx in cutlass.range(start_row, padded_M, row_step):
             row_is_valid = row_idx < M
             needs_sf_zero = cutlass.Boolean(True)
             if cutlass.const_expr(mRowLimits is not None):
@@ -1124,7 +1192,7 @@ class NVFP4QuantizePerTokenKernel:
                     if cutlass.const_expr(self.sf_is_128x4):
                         # In 128x4 layout, each 4-column group for a row is 4
                         # contiguous, 4-byte-aligned bytes.
-                        col_group = tidx
+                        col_group = lane_in_row
                         num_col_groups = Int32(padded_sf_cols // 4)
                         while col_group < num_col_groups:
                             sf_offset = self._compute_sf_offset(
@@ -1133,15 +1201,15 @@ class NVFP4QuantizePerTokenKernel:
                             st_global_u32(
                                 get_ptr_as_int64(mScales, sf_offset), Uint32(0)
                             )
-                            col_group = col_group + threads
+                            col_group = col_group + threads_per_row
                     else:
-                        sf_col_idx = tidx
+                        sf_col_idx = lane_in_row
                         while sf_col_idx < padded_sf_cols:
                             sf_offset = self._compute_sf_offset(
                                 row_idx, sf_col_idx, padded_sf_cols
                             )
                             mScales[sf_offset] = Uint8(0)
-                            sf_col_idx = sf_col_idx + threads
+                            sf_col_idx = sf_col_idx + threads_per_row
             elif cutlass.const_expr(self.register_resident):
                 self._quantize_row_register_resident(
                     mInput,
@@ -1152,10 +1220,10 @@ class NVFP4QuantizePerTokenKernel:
                     mOutScale,
                     reduction_buffer,
                     row_idx,
-                    tidx,
+                    lane_in_row,
                 )
                 # A subsequent active row reuses the CTA-wide reduction buffer.
-                if cutlass.const_expr(self.warps > 1):
+                if cutlass.const_expr(self.warps_per_row > 1):
                     cute.arch.barrier()
             else:
                 # Build the row views from 64-bit byte addresses. Slicing with
@@ -1189,7 +1257,7 @@ class NVFP4QuantizePerTokenKernel:
                 )
 
                 local_amax = Float32(0.0)
-                sf_col_idx = tidx
+                sf_col_idx = lane_in_row
                 while sf_col_idx < num_sf_blocks_per_row:
                     elem_base = sf_col_idx * NVFP4_SF_VEC_SIZE
                     ptr0 = get_ptr_as_int64(row_input, elem_base)
@@ -1207,10 +1275,10 @@ class NVFP4QuantizePerTokenKernel:
                         )
                         block_max = hmax_reduce_to_f32(block_max_h2)
                     local_amax = fmax_f32(local_amax, block_max)
-                    sf_col_idx = sf_col_idx + threads
+                    sf_col_idx = sf_col_idx + threads_per_row
 
                 row_amax = warp_reduce(local_amax, fmax_f32)
-                if cutlass.const_expr(self.warps > 1):
+                if cutlass.const_expr(self.warps_per_row > 1):
                     row_amax = block_reduce(
                         row_amax, fmax_f32, reduction_buffer, Float32(0.0)
                     )
@@ -1220,10 +1288,10 @@ class NVFP4QuantizePerTokenKernel:
                 )
                 if cutlass.const_expr(self.fold_out_scale):
                     per_token_scale = per_token_scale * Float32(mOutScale[Int32(0)])
-                if tidx == Int32(0):
+                if lane_in_row == Int32(0):
                     mPerTokenScale[row_idx] = per_token_scale
 
-                sf_col_idx = tidx
+                sf_col_idx = lane_in_row
                 while sf_col_idx < num_sf_blocks_per_row:
                     elem_base = sf_col_idx * NVFP4_SF_VEC_SIZE
                     if cutlass.const_expr(self.is_bfloat16):
@@ -1254,18 +1322,18 @@ class NVFP4QuantizePerTokenKernel:
                     out_ptr = get_ptr_as_int64(row_output, out_base)
                     st_global_u64(out_ptr, packed64)
 
-                    sf_col_idx = sf_col_idx + threads
+                    sf_col_idx = sf_col_idx + threads_per_row
 
                 if cutlass.const_expr(self.sf_layout != SF_LAYOUT_LINEAR):
-                    sf_col_idx = num_sf_blocks_per_row + tidx
+                    sf_col_idx = num_sf_blocks_per_row + lane_in_row
                     while sf_col_idx < padded_sf_cols:
                         sf_offset = self._compute_sf_offset(
                             row_idx, sf_col_idx, padded_sf_cols
                         )
                         mScales[sf_offset] = Uint8(0)
-                        sf_col_idx = sf_col_idx + threads
+                        sf_col_idx = sf_col_idx + threads_per_row
                 # A subsequent active row reuses the CTA-wide reduction buffer.
-                if cutlass.const_expr(self.warps > 1):
+                if cutlass.const_expr(self.warps_per_row > 1):
                     cute.arch.barrier()
 
     @cute.jit
@@ -1285,7 +1353,7 @@ class NVFP4QuantizePerTokenKernel:
         amax pass and the quantisation pass."""
         num_sf_blocks_per_row = Int32(self.num_sf_blocks_per_row)
         padded_sf_cols = Int32(self.padded_sf_cols)
-        threads = Int32(self.threads)
+        threads = Int32(self.threads_per_row)
         # 64-bit row bases (row_idx * K overflows Int32 for MoE-sized M, see
         # the two-pass variant).
         input_row_addr = get_ptr_as_int64(mInput, Int32(0)) + Int64(row_idx) * Int64(
@@ -1317,9 +1385,10 @@ class NVFP4QuantizePerTokenKernel:
         # block re-reads the last block (a real block of this row, so it does
         # not perturb the amax) and is masked at store time.
         words = []
+        block_maxes = []
         local_amax = Float32(0.0)
         for j in cutlass.range_constexpr(self.blocks_per_thread):
-            sf_col_idx = tidx + Int32(j * self.threads)
+            sf_col_idx = tidx + Int32(j * self.threads_per_row)
             sf_col_ld = cutlass.min(sf_col_idx, num_sf_blocks_per_row - Int32(1))
             elem_base = sf_col_ld * NVFP4_SF_VEC_SIZE
             ptr0 = get_ptr_as_int64(row_input, elem_base)
@@ -1333,15 +1402,30 @@ class NVFP4QuantizePerTokenKernel:
             else:
                 block_max_h2 = half2_max_abs_8_fn(h0, h1, h2, h3, h4, h5, h6, h7)
                 block_max = hmax_reduce_to_f32(block_max_h2)
+            block_maxes.append(block_max)
             local_amax = fmax_f32(local_amax, block_max)
 
-        row_amax = warp_reduce(local_amax, fmax_f32)
-        if cutlass.const_expr(self.warps > 1):
-            row_amax = block_reduce(row_amax, fmax_f32, reduction_buffer, Float32(0.0))
+        if cutlass.const_expr(self.threads_per_row < WARP_SIZE):
+            row_amax = _subwarp_max_reduce(
+                local_amax, self.threads_per_row, cute.arch.lane_idx()
+            )
+        else:
+            row_amax = warp_reduce(local_amax, fmax_f32)
+            if cutlass.const_expr(self.warps_per_row > 1):
+                row_amax = block_reduce(
+                    row_amax, fmax_f32, reduction_buffer, Float32(0.0)
+                )
         global_scale_inv = Float32(mGlobalScaleInv[Int32(0)])
-        global_encode_scale, per_token_scale = self._row_scales(
+        global_encode_scale, raw_per_token_scale = self._row_scales(
             row_amax, global_scale_inv
         )
+        # Hoist row-invariant 1 / global_encode_scale once per row; in strict
+        # math mode _row_scales already computed fdiv_rn(1.0, global_encode_scale).
+        if cutlass.const_expr(self.disable_fp4_quant_fast_math):
+            global_decode_scale = raw_per_token_scale
+        else:
+            global_decode_scale = rcp_approx_ftz(global_encode_scale)
+        per_token_scale = raw_per_token_scale
         if cutlass.const_expr(self.fold_out_scale):
             per_token_scale = per_token_scale * Float32(mOutScale[Int32(0)])
         if tidx == Int32(0):
@@ -1349,7 +1433,7 @@ class NVFP4QuantizePerTokenKernel:
 
         # Pass 2: quantise the register copy.
         for j in cutlass.range_constexpr(self.blocks_per_thread):
-            sf_col_idx = tidx + Int32(j * self.threads)
+            sf_col_idx = tidx + Int32(j * self.threads_per_row)
             if sf_col_idx < num_sf_blocks_per_row:
                 h0, h1, h2, h3, h4, h5, h6, h7 = words[j]
                 if cutlass.const_expr(self.is_bfloat16):
@@ -1366,6 +1450,8 @@ class NVFP4QuantizePerTokenKernel:
                         self.disable_fp4_quant_fast_math,
                         self.nvfp4_4over6_config,
                         row_amax,
+                        global_decode_scale=global_decode_scale,
+                        block_max_in=block_maxes[j],
                     )
                 else:
                     scale_fp8, packed64 = _quantize_nvfp4_from_h2x8_half(
@@ -1381,6 +1467,8 @@ class NVFP4QuantizePerTokenKernel:
                         self.disable_fp4_quant_fast_math,
                         self.nvfp4_4over6_config,
                         row_amax,
+                        global_decode_scale=global_decode_scale,
+                        block_max_in=block_maxes[j],
                     )
                 sf_offset = self._compute_sf_offset(row_idx, sf_col_idx, padded_sf_cols)
                 mScales[sf_offset] = scale_fp8
@@ -1956,6 +2044,7 @@ def _nvfp4_kernel_name(
     pair_fp8_blocks: bool = False,
     fold_out_scale: bool = False,
     threads: int | None = None,
+    threads_per_row: int | None = None,
     has_valid_rows: bool = False,
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
@@ -1990,6 +2079,8 @@ def _nvfp4_kernel_name(
         name += "_folded"
     if threads is not None:
         name += f"_t{threads}"
+    if threads_per_row is not None and threads_per_row != threads:
+        name += f"_tpr{threads_per_row}"
     return name
 
 
@@ -2424,6 +2515,7 @@ def _get_compiled_kernel_nvfp4_per_token(
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     fold_out_scale: bool = False,
     threads: int | None = None,
+    threads_per_row: int | None = None,
     has_valid_rows: bool = False,
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
@@ -2478,6 +2570,7 @@ def _get_compiled_kernel_nvfp4_per_token(
         nvfp4_4over6_config=nvfp4_4over6_config,
         fold_out_scale=fold_out_scale,
         threads=threads,
+        threads_per_row=threads_per_row,
         rows_per_group=rows_per_group,
         sf_rows_per_group=sf_rows_per_group,
         sf_zero_alignment=sf_zero_alignment,
@@ -2496,6 +2589,7 @@ def _get_compiled_kernel_nvfp4_per_token(
             nvfp4_4over6_config=nvfp4_4over6_config,
             fold_out_scale=fold_out_scale,
             threads=threads,
+            threads_per_row=threads_per_row,
             has_valid_rows=has_valid_rows,
             rows_per_group=rows_per_group,
             sf_rows_per_group=sf_rows_per_group,
@@ -3497,12 +3591,21 @@ def nvfp4_quantize_per_token_cute_dsl(
         ):
             out_scale = out_scale.float().reshape(1).contiguous().to(input.device)
     rows_for_cta = m if expected_rows is None else max(1, min(m, int(expected_rows)))
-    threads = _per_token_cta_threads(k, rows_for_cta)
+    threads, threads_per_row = _per_token_cta_config(k, rows_for_cta)
+    rows_per_cta = threads // threads_per_row
+    blocks_per_thread = (num_sf_blocks_per_row + threads_per_row - 1) // threads_per_row
+    target_threads_per_sm = (
+        _PER_TOKEN_4OVER6_SPILL_FREE_THREADS_PER_SM
+        if nvfp4_4over6_config is not None
+        and blocks_per_thread <= _PER_TOKEN_MAX_REG_BLOCKS
+        and blocks_per_thread >= 4
+        else _MAX_THREADS_PER_BLOCK
+    )
     # Match the compiled minimum-occupancy budget instead of launching a CTA
     # for every row in the worst-case allocation.
     num_blocks = min(
-        padded_m,
-        get_device_sm_count(input.device) * (_MAX_THREADS_PER_BLOCK // threads),
+        (padded_m + rows_per_cta - 1) // rows_per_cta,
+        get_device_sm_count(input.device) * max(1, target_threads_per_sm // threads),
     )
     kernel_fn = _get_compiled_kernel_nvfp4_per_token(
         dtype_key,
@@ -3513,6 +3616,7 @@ def nvfp4_quantize_per_token_cute_dsl(
         nvfp4_4over6_config,
         fold_out_scale,
         threads,
+        threads_per_row,
         valid_rows is not None,
         group_rows,
         scale_group_rows,

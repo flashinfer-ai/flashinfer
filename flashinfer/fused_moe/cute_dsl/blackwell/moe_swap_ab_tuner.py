@@ -117,8 +117,17 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
         gemm1_c_dtype = activation_dtype
     gemm2_c_dtype = torch_to_cutlass_dtype(runner.output_dtype)
 
+    # Each token selects distinct experts, so no expert can receive more than
+    # num_tokens tokens. Larger routing tiles only add zero-padding.
+    num_tokens = x.shape[0]
+    max_route_tile = (
+        max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
+    )
+
     def tactic_ok(tactic):
         tile_size, gemm1, gemm2, k_steps = tactic[:4]
+        if tile_size > max_route_tile:
+            return False
         route_slots = get_max_num_permuted_tokens(
             x.shape[0], runner.top_k, runner.num_local_experts, tile_size
         )

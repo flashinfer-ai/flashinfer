@@ -1436,10 +1436,17 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 use_2cta_instrs=mma_tiler_m == 256,
             )
 
+        # Each token selects distinct experts, so no expert can receive more
+        # than num_tokens tokens. Larger routing tiles only add zero-padding.
+        max_route_tile = (
+            max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
+        )
         valid_tactics = []
         for tactic in W4A16_MOE_TACTICS:
             gemm1_tactic, gemm2_tactic = tactic
             route_tile = gemm1_tactic[0][1]
+            if route_tile > max_route_tile:
+                continue
             route_slots = get_max_num_permuted_tokens(
                 num_tokens,
                 self.top_k,

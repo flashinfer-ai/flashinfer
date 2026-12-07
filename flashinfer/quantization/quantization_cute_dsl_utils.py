@@ -1338,6 +1338,34 @@ def _half2x8_to_f32x16(
     )
 
 
+@dsl_user_op
+def _bfloat2_to_f32x2(bf2: Uint32, *, loc=None, ip=None) -> tuple:
+    """Convert BFloat16x2 to Float32x2 without a redundant scale multiply."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(bf2).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 lo, hi;
+            shl.b32 lo, $2, 16;
+            and.b32 hi, $2, 0xFFFF0000;
+            mov.b32 $0, lo;
+            mov.b32 $1, hi;
+        }
+        """,
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def _bfloat2x8_to_f32x16(
     h0: Uint32,
@@ -1349,15 +1377,14 @@ def _bfloat2x8_to_f32x16(
     h6: Uint32,
     h7: Uint32,
 ) -> tuple:
-    one = Float32(1.0)
-    x0, x1 = bfloat2_to_float2_scaled(h0, one)
-    x2, x3 = bfloat2_to_float2_scaled(h1, one)
-    x4, x5 = bfloat2_to_float2_scaled(h2, one)
-    x6, x7 = bfloat2_to_float2_scaled(h3, one)
-    x8, x9 = bfloat2_to_float2_scaled(h4, one)
-    x10, x11 = bfloat2_to_float2_scaled(h5, one)
-    x12, x13 = bfloat2_to_float2_scaled(h6, one)
-    x14, x15 = bfloat2_to_float2_scaled(h7, one)
+    x0, x1 = _bfloat2_to_f32x2(h0)
+    x2, x3 = _bfloat2_to_f32x2(h1)
+    x4, x5 = _bfloat2_to_f32x2(h2)
+    x6, x7 = _bfloat2_to_f32x2(h3)
+    x8, x9 = _bfloat2_to_f32x2(h4)
+    x10, x11 = _bfloat2_to_f32x2(h5)
+    x12, x13 = _bfloat2_to_f32x2(h6)
+    x14, x15 = _bfloat2_to_f32x2(h7)
     return (
         x0,
         x1,
@@ -1611,110 +1638,6 @@ def _nvfp4_4over6_dequant_from_code(code: Uint32, dequant_abs: tuple) -> Float32
     return dequant
 
 
-@dsl_user_op
-def _e2m1x2_scaled_e4m3_to_f32x2(
-    byte_val: Uint32, scale_fp8: Uint32, *, loc=None, ip=None
-) -> tuple:
-    """Decode E2M1x2 and multiply by an E4M3 scale in f16."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [
-            Uint32(byte_val).ir_value(loc=loc, ip=ip),
-            Uint32(scale_fp8).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .b8 byte0, byte1, byte2, byte3;
-            .reg .b16 fp8_pair;
-            .reg .b16 scale_h, unused_h;
-            .reg .b16 lo, hi;
-            .reg .b32 q_h2;
-            .reg .b32 scale_h2;
-            .reg .b32 prod_h2;
-
-            mov.b32 {byte0, byte1, byte2, byte3}, $2;
-            cvt.rn.f16x2.e2m1x2 q_h2, byte0;
-            cvt.u16.u32 fp8_pair, $3;
-            cvt.rn.f16x2.e4m3x2 scale_h2, fp8_pair;
-            mov.b32 {scale_h, unused_h}, scale_h2;
-            mov.b32 scale_h2, {scale_h, scale_h};
-            mul.rn.f16x2 prod_h2, q_h2, scale_h2;
-            mov.b32 {lo, hi}, prod_h2;
-            cvt.f32.f16 $0, lo;
-            cvt.f32.f16 $1, hi;
-        }
-        """,
-        "=f,=f,r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@cute.jit
-def _decode_e2m1x16_scaled_e4m3_to_f32(
-    packed_lo: Uint32, packed_hi: Uint32, scale_fp8: Uint32
-) -> tuple:
-    q0, q1 = _e2m1x2_scaled_e4m3_to_f32x2(packed_lo, scale_fp8)
-    q2, q3 = _e2m1x2_scaled_e4m3_to_f32x2(packed_lo >> Uint32(8), scale_fp8)
-    q4, q5 = _e2m1x2_scaled_e4m3_to_f32x2(packed_lo >> Uint32(16), scale_fp8)
-    q6, q7 = _e2m1x2_scaled_e4m3_to_f32x2(packed_lo >> Uint32(24), scale_fp8)
-    q8, q9 = _e2m1x2_scaled_e4m3_to_f32x2(packed_hi, scale_fp8)
-    q10, q11 = _e2m1x2_scaled_e4m3_to_f32x2(packed_hi >> Uint32(8), scale_fp8)
-    q12, q13 = _e2m1x2_scaled_e4m3_to_f32x2(packed_hi >> Uint32(16), scale_fp8)
-    q14, q15 = _e2m1x2_scaled_e4m3_to_f32x2(packed_hi >> Uint32(24), scale_fp8)
-    return (
-        q0,
-        q1,
-        q2,
-        q3,
-        q4,
-        q5,
-        q6,
-        q7,
-        q8,
-        q9,
-        q10,
-        q11,
-        q12,
-        q13,
-        q14,
-        q15,
-    )
-
-
-@cute.jit
-def _nvfp4_4over6_fp16_error(
-    original_scaled: tuple,
-    candidate_scaled: tuple,
-    nvfp4_4over6_config: NVFP44Over6Config,
-) -> Float32:
-    from ..cute_dsl.fp4_common import (
-        fadd_rn,
-        fabs_f32,
-        fmul_rn,
-        fsub_rn,
-    )
-
-    err = Float32(0.0)
-    for i in cutlass.range_constexpr(16):
-        diff = fsub_rn(candidate_scaled[i], original_scaled[i])
-        if cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE):
-            term = fmul_rn(diff, diff)
-        elif cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE):
-            term = fabs_f32(diff)
-        else:
-            raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
-        err = fadd_rn(err, term)
-    return err
-
-
 @cute.jit
 def _nvfp4_4over6_error_strict_from_packed(
     original: tuple,
@@ -1782,6 +1705,147 @@ def _nvfp4_standard_quant_from_amax(
     return scale_fp8, output_scale
 
 
+@dsl_user_op
+def _e4m3_to_f32_and_scale_h2(scale_fp8: Uint32, *, loc=None, ip=None) -> tuple:
+    """Decode one E4M3 scale byte to both FP32 and broadcasted FP16x2."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.i32()]),
+        [Uint32(scale_fp8).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b16 fp8_pair, scale_h, unused_h;
+            .reg .b32 scale_h2;
+            cvt.u16.u32 fp8_pair, $2;
+            cvt.rn.f16x2.e4m3x2 scale_h2, fp8_pair;
+            mov.b32 {scale_h, unused_h}, scale_h2;
+            cvt.f32.f16 $0, scale_h;
+            mov.b32 $1, {scale_h, scale_h};
+        }
+        """,
+        "=f,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _decode_e2m1x8_with_scale_h2_to_f32x8(
+    packed_word: Uint32, scale_h2: Uint32, *, loc=None, ip=None
+) -> tuple:
+    """Decode 8 packed E2M1 values multiplied by a broadcasted FP16x2 scale."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [
+            Uint32(packed_word).ir_value(loc=loc, ip=ip),
+            Uint32(scale_h2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b8 b0, b1, b2, b3;
+            .reg .b32 q0, q1, q2, q3;
+            .reg .b32 p0, p1, p2, p3;
+            .reg .b16 l0, h0, l1, h1, l2, h2, l3, h3;
+
+            mov.b32 {b0, b1, b2, b3}, $8;
+            cvt.rn.f16x2.e2m1x2 q0, b0;
+            cvt.rn.f16x2.e2m1x2 q1, b1;
+            cvt.rn.f16x2.e2m1x2 q2, b2;
+            cvt.rn.f16x2.e2m1x2 q3, b3;
+            mul.rn.f16x2 p0, q0, $9;
+            mul.rn.f16x2 p1, q1, $9;
+            mul.rn.f16x2 p2, q2, $9;
+            mul.rn.f16x2 p3, q3, $9;
+            mov.b32 {l0, h0}, p0;
+            mov.b32 {l1, h1}, p1;
+            mov.b32 {l2, h2}, p2;
+            mov.b32 {l3, h3}, p3;
+            cvt.f32.f16 $0, l0;
+            cvt.f32.f16 $1, h0;
+            cvt.f32.f16 $2, l1;
+            cvt.f32.f16 $3, h1;
+            cvt.f32.f16 $4, l2;
+            cvt.f32.f16 $5, h2;
+            cvt.f32.f16 $6, l3;
+            cvt.f32.f16 $7, h3;
+        }
+        """,
+        "=f,=f,=f,=f,=f,=f,=f,=f,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
+        for i in range(8)
+    )
+
+
+@cute.jit
+def _nvfp4_4over6_fp16_errors_interleaved(
+    values: tuple,
+    global_scale: Float32,
+    packed4_lo: Uint32,
+    packed4_hi: Uint32,
+    scale4_h2: Uint32,
+    packed6_lo: Uint32,
+    packed6_hi: Uint32,
+    scale6_h2: Uint32,
+    nvfp4_4over6_config: NVFP44Over6Config,
+) -> tuple:
+    """Stream lo/hi 8-element halves to halve live registers while preserving exact fadd order."""
+    from ..cute_dsl.fp4_common import (
+        fadd_rn,
+        fabs_f32,
+        fmul_rn,
+        fsub_rn,
+    )
+
+    err4 = Float32(0.0)
+    err6 = Float32(0.0)
+    c4_lo = _decode_e2m1x8_with_scale_h2_to_f32x8(packed4_lo, scale4_h2)
+    c6_lo = _decode_e2m1x8_with_scale_h2_to_f32x8(packed6_lo, scale6_h2)
+    for i in cutlass.range_constexpr(8):
+        orig = fmul_rn(values[i], global_scale)
+        d4 = fsub_rn(c4_lo[i], orig)
+        d6 = fsub_rn(c6_lo[i], orig)
+        if cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE):
+            t4 = fmul_rn(d4, d4)
+            t6 = fmul_rn(d6, d6)
+        elif cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE):
+            t4 = fabs_f32(d4)
+            t6 = fabs_f32(d6)
+        else:
+            raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
+        err4 = fadd_rn(err4, t4)
+        err6 = fadd_rn(err6, t6)
+    c4_hi = _decode_e2m1x8_with_scale_h2_to_f32x8(packed4_hi, scale4_h2)
+    c6_hi = _decode_e2m1x8_with_scale_h2_to_f32x8(packed6_hi, scale6_h2)
+    for i in cutlass.range_constexpr(8):
+        orig = fmul_rn(values[8 + i], global_scale)
+        d4 = fsub_rn(c4_hi[i], orig)
+        d6 = fsub_rn(c6_hi[i], orig)
+        if cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE):
+            t4 = fmul_rn(d4, d4)
+            t6 = fmul_rn(d6, d6)
+        elif cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE):
+            t4 = fabs_f32(d4)
+            t6 = fabs_f32(d6)
+        else:
+            raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
+        err4 = fadd_rn(err4, t4)
+        err6 = fadd_rn(err6, t6)
+    return err4, err6
+
+
 @cute.jit
 def _nvfp4_4over6_quant_from_values(
     values: tuple,
@@ -1790,11 +1854,11 @@ def _nvfp4_4over6_quant_from_values(
     row_amax: Float32,
     disable_fp4_quant_fast_math: bool,
     nvfp4_4over6_config: NVFP44Over6Config,
+    global_decode_scale: Float32 | None = None,
 ) -> tuple:
     from cutlass import Uint8
 
     from ..cute_dsl.fp4_common import (
-        cvt_e4m3_to_f32_via_f16,
         cvt_f32_to_e4m3,
         fdiv_rn,
         fmin_f32,
@@ -1816,11 +1880,14 @@ def _nvfp4_4over6_quant_from_values(
 
         scale4_u32 = cvt_f32_to_e4m3(sf4_high_precision)
         scale6_u32 = cvt_f32_to_e4m3(sf6_high_precision)
-        scale4 = cvt_e4m3_to_f32_via_f16(scale4_u32)
-        scale6 = cvt_e4m3_to_f32_via_f16(scale6_u32)
+        scale4, scale4_h2 = _e4m3_to_f32_and_scale_h2(scale4_u32)
+        scale6, scale6_h2 = _e4m3_to_f32_and_scale_h2(scale6_u32)
 
         if cutlass.const_expr(disable_fp4_quant_fast_math):
-            output_global_decode_scale = fdiv_rn(Float32(1.0), global_scale)
+            if cutlass.const_expr(global_decode_scale is not None):
+                output_global_decode_scale = global_decode_scale
+            else:
+                output_global_decode_scale = fdiv_rn(Float32(1.0), global_scale)
             output_scale4 = fmin_f32(
                 fdiv_rn(Float32(1.0), fmul_rn(scale4, output_global_decode_scale)),
                 Float32(FLOAT32_MAX),
@@ -1830,39 +1897,28 @@ def _nvfp4_4over6_quant_from_values(
                 Float32(FLOAT32_MAX),
             )
         else:
-            output_global_decode_scale = rcp_approx_ftz(global_scale)
+            if cutlass.const_expr(global_decode_scale is not None):
+                output_global_decode_scale = global_decode_scale
+            else:
+                output_global_decode_scale = rcp_approx_ftz(global_scale)
             output_scale4 = rcp_approx_ftz(scale4 * output_global_decode_scale)
             output_scale6 = rcp_approx_ftz(scale6 * output_global_decode_scale)
 
         scaled4 = _scale_f32x16(values, output_scale4, disable_fp4_quant_fast_math)
-        scaled6 = _scale_f32x16(values, output_scale6, disable_fp4_quant_fast_math)
         packed4_lo, packed4_hi, packed4 = _pack_f32x16_to_e2m1(scaled4)
+        scaled6 = _scale_f32x16(values, output_scale6, disable_fp4_quant_fast_math)
         packed6_lo, packed6_hi, packed6 = _pack_f32x16_to_e2m1(scaled6)
 
         if cutlass.const_expr(nvfp4_4over6_config.err_use_fast_math):
-            original_scaled = _scale_f32x16(
+            err4, err6 = _nvfp4_4over6_fp16_errors_interleaved(
                 values,
                 global_scale,
-                True,
-            )
-            candidate4_scaled = _decode_e2m1x16_scaled_e4m3_to_f32(
                 packed4_lo,
                 packed4_hi,
-                scale4_u32,
-            )
-            candidate6_scaled = _decode_e2m1x16_scaled_e4m3_to_f32(
+                scale4_h2,
                 packed6_lo,
                 packed6_hi,
-                scale6_u32,
-            )
-            err4 = _nvfp4_4over6_fp16_error(
-                original_scaled,
-                candidate4_scaled,
-                nvfp4_4over6_config,
-            )
-            err6 = _nvfp4_4over6_fp16_error(
-                original_scaled,
-                candidate6_scaled,
+                scale6_h2,
                 nvfp4_4over6_config,
             )
         else:
@@ -1941,11 +1997,15 @@ def _quantize_nvfp4_from_h2x8_half(
     disable_fp4_quant_fast_math: bool = False,
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     row_amax: Float32 | None = None,
+    global_decode_scale: Float32 | None = None,
+    block_max_in: Float32 | None = None,
 ) -> tuple:
     """Quantize 16 FP16 values to an E4M3 scale and packed E2M1 output."""
-    # Compute max absolute value across 16 elements
-    block_max_h2 = half2_max_abs_8(h0, h1, h2, h3, h4, h5, h6, h7)
-    block_max = hmax_reduce_to_f32(block_max_h2)
+    if cutlass.const_expr(block_max_in is not None):
+        block_max = block_max_in
+    else:
+        block_max_h2 = half2_max_abs_8(h0, h1, h2, h3, h4, h5, h6, h7)
+        block_max = hmax_reduce_to_f32(block_max_h2)
 
     if cutlass.const_expr(nvfp4_4over6_config is not None):
         values = _half2x8_to_f32x16(h0, h1, h2, h3, h4, h5, h6, h7)
@@ -1956,6 +2016,7 @@ def _quantize_nvfp4_from_h2x8_half(
             row_amax,
             disable_fp4_quant_fast_math,
             nvfp4_4over6_config,
+            global_decode_scale=global_decode_scale,
         )
 
     scale_fp8, output_scale = _nvfp4_standard_quant_from_amax(
@@ -1980,11 +2041,15 @@ def _quantize_nvfp4_from_h2x8_bfloat(
     disable_fp4_quant_fast_math: bool = False,
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     row_amax: Float32 | None = None,
+    global_decode_scale: Float32 | None = None,
+    block_max_in: Float32 | None = None,
 ) -> tuple:
     """Quantize 16 BF16 values to an E4M3 scale and packed E2M1 output."""
-    # Compute max absolute value across 16 elements
-    block_max_h2 = bfloat2_max_abs_8(h0, h1, h2, h3, h4, h5, h6, h7)
-    block_max = bfloat2_hmax_reduce_to_f32(block_max_h2)
+    if cutlass.const_expr(block_max_in is not None):
+        block_max = block_max_in
+    else:
+        block_max_h2 = bfloat2_max_abs_8(h0, h1, h2, h3, h4, h5, h6, h7)
+        block_max = bfloat2_hmax_reduce_to_f32(block_max_h2)
 
     if cutlass.const_expr(nvfp4_4over6_config is not None):
         values = _bfloat2x8_to_f32x16(h0, h1, h2, h3, h4, h5, h6, h7)
@@ -1995,6 +2060,7 @@ def _quantize_nvfp4_from_h2x8_bfloat(
             row_amax,
             disable_fp4_quant_fast_math,
             nvfp4_4over6_config,
+            global_decode_scale=global_decode_scale,
         )
 
     scale_fp8, output_scale = _nvfp4_standard_quant_from_amax(
