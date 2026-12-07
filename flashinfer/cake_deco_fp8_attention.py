@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal, Optional
+from functools import lru_cache
+from typing import TYPE_CHECKING, Literal, Optional
 
 import torch
 import tvm_ffi
 
-from .jit import cake_deco_fp8_attention as _jit
-from .jit import cake_program
+if TYPE_CHECKING:
+    from .jit import cake_program
 
 __all__ = [
     "DecoFP8AttentionRunner",
@@ -46,60 +47,82 @@ _ALIGN = 128
 _SUPPORTED_HEAD_DIMS = (64, 128)
 _SUPPORTED_TARGETS = ("sm_90a", "sm_100a", "sm_103a", "sm_107a")
 
-_SM90_QUANT_TABLE: dict[tuple[int, str, int], cake_program.CakeProgram] = {
-    (16, "head", 128): _jit.SM90_QUANT_R16_HEAD_D128,
-    (32, "head", 128): _jit.SM90_QUANT_R32_HEAD_D128,
-    (0, "head", 128): _jit.SM90_QUANT_R0_HEAD_D128,
-    (16, "block", 128): _jit.SM90_QUANT_R16_BLOCK_D128,
-    (32, "block", 128): _jit.SM90_QUANT_R32_BLOCK_D128,
-    (16, "head", 64): _jit.SM90_QUANT_R16_HEAD_D64,
-    (32, "head", 64): _jit.SM90_QUANT_R32_HEAD_D64,
-    (0, "head", 64): _jit.SM90_QUANT_R0_HEAD_D64,
-    (16, "block", 64): _jit.SM90_QUANT_R16_BLOCK_D64,
-    (32, "block", 64): _jit.SM90_QUANT_R32_BLOCK_D64,
-}
-_SM90_ATTN_TABLE: dict[tuple[int, str, int], cake_program.CakeProgram] = {
-    (16, "head", 128): _jit.SM90_ATTN_R16_HEAD_D128,
-    (32, "head", 128): _jit.SM90_ATTN_R32_HEAD_D128,
-    (0, "head", 128): _jit.SM90_ATTN_R0_HEAD_D128,
-    (16, "block", 128): _jit.SM90_ATTN_R16_BLOCK_D128,
-    (32, "block", 128): _jit.SM90_ATTN_R32_BLOCK_D128,
-    (16, "head", 64): _jit.SM90_ATTN_R16_HEAD_D64,
-    (32, "head", 64): _jit.SM90_ATTN_R32_HEAD_D64,
-    (0, "head", 64): _jit.SM90_ATTN_R0_HEAD_D64,
-    (16, "block", 64): _jit.SM90_ATTN_R16_BLOCK_D64,
-    (32, "block", 64): _jit.SM90_ATTN_R32_BLOCK_D64,
-}
-_SM100_QUANT_TABLE: dict[tuple[int, int], cake_program.CakeProgram] = {
-    (16, 128): _jit.SM100_QUANT_R16_D128,
-    (32, 128): _jit.SM100_QUANT_R32_D128,
-    (0, 128): _jit.SM100_QUANT_R0_D128,
-    (16, 64): _jit.SM100_QUANT_R16_D64,
-    (32, 64): _jit.SM100_QUANT_R32_D64,
-    (0, 64): _jit.SM100_QUANT_R0_D64,
-}
-_SM100_ATTN_TABLE: dict[tuple[int, int], dict[str, cake_program.CakeProgram]] = {
-    (16, 128): _jit.SM100_ATTN_R16_D128,
-    (32, 128): _jit.SM100_ATTN_R32_D128,
-    (0, 128): _jit.SM100_ATTN_R0_D128,
-    (16, 64): _jit.SM100_ATTN_R16_D64,
-    (32, 64): _jit.SM100_ATTN_R32_D64,
-    (0, 64): _jit.SM100_ATTN_R0_D64,
-}
-_STATS_PARTIALS_TABLE: dict[int, dict[str, cake_program.CakeProgram]] = {
-    128: _jit.STATS_PARTIALS_D128,
-    64: _jit.STATS_PARTIALS_D64,
-}
-_STATS_FINALIZE_TABLE: dict[int, cake_program.CakeProgram] = {
-    128: _jit.STATS_FINALIZE_D128,
-    64: _jit.STATS_FINALIZE_D64,
-}
-_BASIS_TABLE: dict[tuple[int, int], dict[str, cake_program.CakeProgram]] = {
-    (16, 128): _jit.BASIS_R16_D128,
-    (32, 128): _jit.BASIS_R32_D128,
-    (16, 64): _jit.BASIS_R16_D64,
-    (32, 64): _jit.BASIS_R32_D64,
-}
+
+@lru_cache(maxsize=1)
+def _program_tables() -> tuple[
+    dict[tuple[int, str, int], cake_program.CakeProgram],
+    dict[tuple[int, str, int], cake_program.CakeProgram],
+    dict[tuple[int, int], cake_program.CakeProgram],
+    dict[tuple[int, int], dict[str, cake_program.CakeProgram]],
+    dict[int, dict[str, cake_program.CakeProgram]],
+    dict[int, cake_program.CakeProgram],
+    dict[tuple[int, int], dict[str, cake_program.CakeProgram]],
+]:
+    from .jit import cake_deco_fp8_attention as _jit
+
+    sm90_quant: dict[tuple[int, str, int], cake_program.CakeProgram] = {
+        (16, "head", 128): _jit.SM90_QUANT_R16_HEAD_D128,
+        (32, "head", 128): _jit.SM90_QUANT_R32_HEAD_D128,
+        (0, "head", 128): _jit.SM90_QUANT_R0_HEAD_D128,
+        (16, "block", 128): _jit.SM90_QUANT_R16_BLOCK_D128,
+        (32, "block", 128): _jit.SM90_QUANT_R32_BLOCK_D128,
+        (16, "head", 64): _jit.SM90_QUANT_R16_HEAD_D64,
+        (32, "head", 64): _jit.SM90_QUANT_R32_HEAD_D64,
+        (0, "head", 64): _jit.SM90_QUANT_R0_HEAD_D64,
+        (16, "block", 64): _jit.SM90_QUANT_R16_BLOCK_D64,
+        (32, "block", 64): _jit.SM90_QUANT_R32_BLOCK_D64,
+    }
+    sm90_attn: dict[tuple[int, str, int], cake_program.CakeProgram] = {
+        (16, "head", 128): _jit.SM90_ATTN_R16_HEAD_D128,
+        (32, "head", 128): _jit.SM90_ATTN_R32_HEAD_D128,
+        (0, "head", 128): _jit.SM90_ATTN_R0_HEAD_D128,
+        (16, "block", 128): _jit.SM90_ATTN_R16_BLOCK_D128,
+        (32, "block", 128): _jit.SM90_ATTN_R32_BLOCK_D128,
+        (16, "head", 64): _jit.SM90_ATTN_R16_HEAD_D64,
+        (32, "head", 64): _jit.SM90_ATTN_R32_HEAD_D64,
+        (0, "head", 64): _jit.SM90_ATTN_R0_HEAD_D64,
+        (16, "block", 64): _jit.SM90_ATTN_R16_BLOCK_D64,
+        (32, "block", 64): _jit.SM90_ATTN_R32_BLOCK_D64,
+    }
+    sm100_quant: dict[tuple[int, int], cake_program.CakeProgram] = {
+        (16, 128): _jit.SM100_QUANT_R16_D128,
+        (32, 128): _jit.SM100_QUANT_R32_D128,
+        (0, 128): _jit.SM100_QUANT_R0_D128,
+        (16, 64): _jit.SM100_QUANT_R16_D64,
+        (32, 64): _jit.SM100_QUANT_R32_D64,
+        (0, 64): _jit.SM100_QUANT_R0_D64,
+    }
+    sm100_attn: dict[tuple[int, int], dict[str, cake_program.CakeProgram]] = {
+        (16, 128): _jit.SM100_ATTN_R16_D128,
+        (32, 128): _jit.SM100_ATTN_R32_D128,
+        (0, 128): _jit.SM100_ATTN_R0_D128,
+        (16, 64): _jit.SM100_ATTN_R16_D64,
+        (32, 64): _jit.SM100_ATTN_R32_D64,
+        (0, 64): _jit.SM100_ATTN_R0_D64,
+    }
+    stats_partials: dict[int, dict[str, cake_program.CakeProgram]] = {
+        128: _jit.STATS_PARTIALS_D128,
+        64: _jit.STATS_PARTIALS_D64,
+    }
+    stats_finalize: dict[int, cake_program.CakeProgram] = {
+        128: _jit.STATS_FINALIZE_D128,
+        64: _jit.STATS_FINALIZE_D64,
+    }
+    basis: dict[tuple[int, int], dict[str, cake_program.CakeProgram]] = {
+        (16, 128): _jit.BASIS_R16_D128,
+        (32, 128): _jit.BASIS_R32_D128,
+        (16, 64): _jit.BASIS_R16_D64,
+        (32, 64): _jit.BASIS_R32_D64,
+    }
+    return (
+        sm90_quant,
+        sm90_attn,
+        sm100_quant,
+        sm100_attn,
+        stats_partials,
+        stats_finalize,
+        basis,
+    )
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -111,6 +134,8 @@ def _align_up(n: int, align: int = _ALIGN) -> int:
 
 
 def _resolve_target(device: torch.device) -> str:
+    from .jit import cake_program
+
     cap = torch.cuda.get_device_capability(device)
     target = cake_program.CAPABILITY_TARGET.get((int(cap[0]), int(cap[1])))
     if target not in _SUPPORTED_TARGETS:
@@ -159,6 +184,8 @@ def is_cake_deco_fp8_attention_available(
     """Return True when the device and variant are supported by Cake FP8 DeCo-Attention."""
     if not torch.cuda.is_available():
         return False
+    from .jit import cake_program
+
     dev = torch.device("cuda" if device is None else device)
     cap = torch.cuda.get_device_capability(dev)
     target = cake_program.CAPABILITY_TARGET.get((int(cap[0]), int(cap[1])))
@@ -367,15 +394,24 @@ def _select_programs(
     cake_program.CakeProgram,
     cake_program.CakeProgram,
 ]:
-    p_part = _STATS_PARTIALS_TABLE[head_dim][target]
-    p_fin = _STATS_FINALIZE_TABLE[head_dim]
-    p_basis = None if rank == 0 else _BASIS_TABLE[(rank, head_dim)][target]
+    (
+        sm90_quant,
+        sm90_attn,
+        sm100_quant,
+        sm100_attn,
+        stats_partials,
+        stats_finalize,
+        basis,
+    ) = _program_tables()
+    p_part = stats_partials[head_dim][target]
+    p_fin = stats_finalize[head_dim]
+    p_basis = None if rank == 0 else basis[(rank, head_dim)][target]
     if target == "sm_90a":
-        p_quant = _SM90_QUANT_TABLE[(rank, v_smooth, head_dim)]
-        p_attn = _SM90_ATTN_TABLE[(rank, v_smooth, head_dim)]
+        p_quant = sm90_quant[(rank, v_smooth, head_dim)]
+        p_attn = sm90_attn[(rank, v_smooth, head_dim)]
     else:
-        p_quant = _SM100_QUANT_TABLE[(rank, head_dim)]
-        p_attn = _SM100_ATTN_TABLE[(rank, head_dim)][target]
+        p_quant = sm100_quant[(rank, head_dim)]
+        p_attn = sm100_attn[(rank, head_dim)][target]
     return p_part, p_fin, p_basis, p_quant, p_attn
 
 
