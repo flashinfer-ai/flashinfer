@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from flashinfer.autotuner import TuningConfig, autotune
+from flashinfer.autotuner._graph_timing import profile_graph_pool
 
 from .utils import DummyRunner, reset_autotuner
 
@@ -92,3 +93,14 @@ def test_shared_pool_outlives_a_retained_capture_allocation(config):
     # still holds a live block fails, so every later tactic would fail to profile.
     assert tactic in range(4)
     assert "profile_graph_pool_retained_test" not in tuner.stats.failed_profiling_count
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_profile_pool_is_released_when_autotune_exits():
+    reset_autotuner()
+    with autotune(tune_mode=True):
+        first = profile_graph_pool()
+        assert profile_graph_pool() == first
+    with autotune(tune_mode=True):
+        # The previous context dropped its pool; a new one is created.
+        assert profile_graph_pool() != first

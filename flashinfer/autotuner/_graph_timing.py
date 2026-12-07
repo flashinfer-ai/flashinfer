@@ -2,12 +2,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Individual-invocation GPU timing for latency-oriented graph workloads."""
 
+from contextlib import contextmanager
 from statistics import median
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import torch
 
-_PROFILE_GRAPH_POOLS: dict[int, "torch.cuda.MemPool"] = {}
+from ._resources import get_tuning_resource
+
+_PROFILE_GRAPH_POOLS: dict[
+    int, tuple[Optional["torch.cuda.MemPool"], tuple[int, int]]
+] = {}
+
+
+def _new_profile_pool() -> tuple[Optional["torch.cuda.MemPool"], tuple[int, int]]:
+    try:
+        pool = torch.cuda.MemPool()
+    except RuntimeError:
+        # backend:cudaMallocAsync has no private pools and ignores the id.
+        return None, torch.cuda.graph_pool_handle()
+    return pool, pool.id
+
+
+@contextmanager
+def _scoped_profile_pool() -> Iterator[tuple[int, int]]:
+    # Held until the outermost autotune() exits; dropping the MemPool then
+    # returns the pool's cached memory.
+    pool, pool_id = _new_profile_pool()  # noqa: F841 (held, not read)
+    yield pool_id
 
 
 def profile_graph_pool() -> tuple[int, int]:
@@ -18,16 +40,20 @@ def profile_graph_pool() -> tuple[int, int]:
     Sharing one pool keeps that map bounded.
     Profiling graphs on a device must not be captured or replayed concurrently.
 
-    The pool is held by a ``MemPool``: a bare ``graph_pool_handle()`` id loses its
-    last reference when its graph is freed, and while a block allocated during that
-    capture is still alive, the next capture into the id fails PyTorch's pool
-    ``use_count`` assert, so every later tactic would fail to profile.
+    The pool is held by a ``MemPool``: a bare ``graph_pool_handle()`` id is not
+    a reference, so once no graph uses the pool, the next capture into the id
+    fails PyTorch's pool ``use_count`` assert and every later tactic fails to
+    profile. Inside ``autotune()`` the pool lives until the outermost context
+    exits; profiling outside one keeps it for the process.
     """
     device = torch.cuda.current_device()
-    pool = _PROFILE_GRAPH_POOLS.get(device)
-    if pool is None:
-        pool = _PROFILE_GRAPH_POOLS[device] = torch.cuda.MemPool()
-    return pool.id
+    pool_id = get_tuning_resource(("profile_graph_pool", device), _scoped_profile_pool)
+    if pool_id is None:
+        entry = _PROFILE_GRAPH_POOLS.get(device)
+        if entry is None:
+            entry = _PROFILE_GRAPH_POOLS[device] = _new_profile_pool()
+        pool_id = entry[1]
+    return pool_id
 
 
 def profile_individual_graph_calls(
