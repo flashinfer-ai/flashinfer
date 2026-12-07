@@ -11920,7 +11920,7 @@ def mm_fp4(
         Otherwise it chooses as it does without the flag and, when another
         backend can run the call, logs once per process that the flag did
         not narrow it to CUTLASS. With the flag, an ``"auto"``
-        call that CUTLASS can run and that finds no valid tuned tactic uses
+        call narrowed to CUTLASS that finds no valid tuned tactic uses
         CUTLASS's default tactic; under ``autotune_v2`` strict replay such a
         miss raises instead. On SM12x,
         ``"cutlass"`` requires N to be a multiple of 8, K a multiple of 32,
