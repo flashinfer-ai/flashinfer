@@ -1145,7 +1145,7 @@ std::set<int32_t> computeSelectedTileN(std::vector<int32_t> const& ascending_sup
   // Walk down the ascending tile ladder (checked sorted above) to add up to
   // num_smaller_tile_candidates tiles below the covering tile. The tuner receives two so that
   // adding a tile to the ladder (e.g. 192) does not push the best smaller tile out of its window;
-  // the default-tactic path keeps one.
+  // the default-tactic path asks for none (see selectDefaultTileN).
   auto down = it;
   for (int i = 0; i < num_smaller_tile_candidates && down != ascending_supported_tile_sizes.begin();
        ++i) {
@@ -1166,11 +1166,15 @@ std::set<int32_t> computeSelectedTileN(std::vector<int32_t> const& ascending_sup
   return selected_tile_nums;
 }
 
+// The tile used without a tuned tactic: the smallest tile covering the average rows per local
+// expert. A smaller tile splits each expert over more CTAs, and every CTA reads that expert's
+// whole weights again.
 int64_t selectDefaultTileN(std::vector<int32_t> const& ascending_supported_tile_sizes,
                            int64_t const num_tokens, int64_t const top_k,
                            int64_t const num_local_experts) {
   auto selected = computeSelectedTileN(ascending_supported_tile_sizes, num_tokens, top_k,
-                                       num_local_experts, /*num_experts=*/num_local_experts, 1);
+                                       num_local_experts, /*num_experts=*/num_local_experts,
+                                       /*num_smaller_tile_candidates=*/0);
   TVM_FFI_ICHECK(!selected.empty()) << "No selected tile_N candidates for current MoE input.";
   return *selected.begin();
 }
