@@ -2944,6 +2944,9 @@ void launchHopperF8MHA(
 #endif
     uint32_t* semaphores, void* scratch, bool enable_pdl, uint64_t kv_stride_page,
     uint64_t kv_stride_token, uint64_t kv_stride_head, cudaStream_t stream) {
+  if (batchSize == 0) {
+    return;
+  }
   if (beamWidth != 1) {
     throw std::runtime_error("not implemented");
   }
@@ -3056,6 +3059,9 @@ void launchHopperF8MHAFlashInfer(
 #endif
     uint32_t* semaphores, void* scratch, bool enable_pdl, uint64_t kv_stride_page,
     uint64_t kv_stride_token, uint64_t kv_stride_head, cudaStream_t stream) {
+  if (batchSize == 0) {
+    return;
+  }
   uint32_t const nbSubSeqPerSeq = [&]() -> uint32_t {
     float const factor = 0.25f;
     return mha::min<uint32_t>(
