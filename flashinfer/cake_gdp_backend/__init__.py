@@ -2174,13 +2174,12 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
 # word once the graph and every executable graph of it are destroyed and their launches done; the next capture or
 # workspace growth then drops the buffers of released graphs (``_release_split_workspaces``).  Without the hook a
 # captured buffer is kept for the life of the process.
-_SPLIT_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
-
-
 class _SplitWs(tuple):
     """A split workspace (buffer, zero words) and the views eager launches took of it, by (seed-done words, echo
     words, probe words): a view is the same slice of the same buffer at every launch, so a launch that took it
     before takes it again (no slice per call).  The views live and go with the buffer's entry."""
+
+    views: dict[tuple[int, int, int], torch.Tensor]
 
     def __new__(cls, buf: torch.Tensor, zero: int):
         entry = super().__new__(cls, (buf, zero))
@@ -2188,9 +2187,12 @@ class _SplitWs(tuple):
         return entry
 
 
+_SPLIT_WS_EAGER: dict[tuple[int, int], _SplitWs] = {}
+
+
 # the most views an entry keeps (distinct N x H, row count and probe words); past it they are dropped and taken again
 _SPLIT_WS_VIEWS_MAX = 64
-_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
+_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], _SplitWs] = {}
 # every buffer a capture took (a graph may read it at any replay) and the word its graph's release sets (None: kept)
 _SPLIT_WS_IN_GRAPHS: list[tuple[torch.Tensor, Optional[ctypes.c_int32]]] = []
 # the bytes of captured buffers kept for the life of the process with no release word, and their budget. The budget
@@ -2319,9 +2321,8 @@ def _split_workspace(
             _SPLIT_WS_IN_GRAPHS.append((entry[0], word))
     else:
         entry = _SPLIT_WS_EAGER.get((index, raw))
-        views = getattr(entry, "views", None)
-        if views is not None:
-            view = views.get((flag_words, echo_words, lead))
+        if entry is not None:
+            view = entry.views.get((flag_words, echo_words, lead))
             if view is not None:
                 return view
         if not fits(entry):
@@ -2807,7 +2808,9 @@ def _run_blackwell_v6(
             device=device,
         )
     else:
-        tmap_ws = _tmap_workspace(device, launch.grid * _loader.V6_TENSORMAP_BYTES, stream)
+        tmap_ws = _tmap_workspace(
+            device, launch.grid * _loader.V6_TENSORMAP_BYTES, stream
+        )
     values = {
         "q": q_in,
         "k": k_in,

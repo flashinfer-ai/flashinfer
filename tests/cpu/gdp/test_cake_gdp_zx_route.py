@@ -220,7 +220,11 @@ def test_the_route_pre_check_skips_no_class(arch):
                 cu = _cu(lengths)
                 assert loader._zx_match(_bytes(cu), 8, H, arch, cu[-1]) is not None
                 assert loader._zx_may_match(_bytes(cu), 8, H, arch, cu[-1]), lengths
-        for lengths in ([1] * dmin + [hi + 1], [1] * dmin + [lo - 1], [1] * (dmax + 1) + [hi]):
+        for lengths in (
+            [1] * dmin + [hi + 1],
+            [1] * dmin + [lo - 1],
+            [1] * (dmax + 1) + [hi],
+        ):
             cu = _cu(lengths)
             if loader._zx_match(_bytes(cu), 8, H, arch, cu[-1]) is None:
                 continue
