@@ -15,7 +15,12 @@ from flashinfer import autotune, mm_bf16
 from flashinfer.autotuner import AutoTuner
 from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE
 from flashinfer.gemm import is_cuda_tile_available
-from flashinfer.utils import LibraryError, get_compute_capability, is_sm100a_supported
+from flashinfer.utils import (
+    LibraryError,
+    get_compute_capability,
+    is_sm100a_supported,
+    is_sm120a_supported,
+)
 from tests.utils.test_helpers import pdl as pdl_helper
 from tests.utils.test_helpers.pdl import late_store
 
@@ -88,8 +93,12 @@ def test_mm_bf16(
             )
 
     if backend == "cute-dsl":
-        if not is_sm100a_supported(torch.device("cuda")):
-            pytest.skip("CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+.")
+        device = torch.device("cuda")
+        if not (is_sm100a_supported(device) or is_sm120a_supported(device)):
+            pytest.skip(
+                "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
+                "CUDA 12.8+."
+            )
 
         from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -130,6 +139,17 @@ def test_mm_bf16(
         reference = torch.mm(input, mat2.T)
 
     out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+    if (
+        backend == "cute-dsl"
+        and is_sm120a_supported(torch.device("cuda"))
+        and k % 256
+        and k // 128 > 64
+    ):
+        # SM120 has no cluster Split-K, and this K is neither within the warp
+        # Split-K tile bound nor a direct K tiling.
+        with pytest.raises(ValueError, match="on SM120"):
+            mm_bf16(input, mat2.T, bias, pdl, out, res_dtype, backend)
+        return
     with autotune(auto_tuning):
         mm_bf16(input, mat2.T, bias, pdl, out, res_dtype, backend)
 
@@ -711,8 +731,13 @@ def _skip_unless_runnable(backend: str) -> None:
 
         if not is_cute_dsl_available():
             pytest.skip("nvidia-cutlass-dsl is not available.")
-    if backend == "cute-dsl" and not is_sm100a_supported(torch.device("cuda")):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+.")
+    device = torch.device("cuda")
+    if backend == "cute-dsl" and not (
+        is_sm100a_supported(device) or is_sm120a_supported(device)
+    ):
+        pytest.skip(
+            "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with CUDA 12.8+."
+        )
 
 
 def _record_pdl_launches(monkeypatch, backend: str) -> list:

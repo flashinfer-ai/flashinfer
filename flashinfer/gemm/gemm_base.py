@@ -123,6 +123,7 @@ from ..utils import (
     get_native_fp4_dtype,
     is_sm100a_supported,
     is_sm100f_supported,
+    is_sm120a_supported,
     is_sm12x_supported,
     LibraryError,
     backend_requirement,
@@ -705,7 +706,7 @@ def _tgv_gemm_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([100, 103, 107, 120])
 def _cute_dsl_mm_bf16_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -723,9 +724,10 @@ def _cute_dsl_mm_bf16_requirement(
         raise ValueError("The CuTeDSL low-M backend requires bfloat16 output.")
     if out is not None and out.dtype != torch.bfloat16:
         raise ValueError("The CuTeDSL low-M backend requires a bfloat16 out tensor.")
-    if not is_sm100a_supported(a.device):
+    if not (is_sm100a_supported(a.device) or is_sm120a_supported(a.device)):
         raise ValueError(
-            "The CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+."
+            "The CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
+            "CUDA 12.8+."
         )
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError("The CuTeDSL low-M backend requires 2D inputs.")
@@ -767,9 +769,12 @@ def _cute_dsl_mm_bf16_requirement(
             f"128 for M <= {_CUTE_DSL_BF16_MAX_M}, got K={a.shape[1]}."
         )
 
-    from .kernels.dense_bf16_gemm_sm100_splitk import default_tactic
+    if not is_sm120a_supported(a.device):
+        from .kernels.dense_bf16_gemm_sm100_splitk import default_tactic
 
-    default_tactic(a.shape[0], b.shape[1], a.shape[1])
+        default_tactic(a.shape[0], b.shape[1], a.shape[1])
+        return True
+    _check_cute_dsl_bf16_sm120_shape(a, b, out, bias)
     return True
 
 
@@ -811,6 +816,44 @@ def _check_cute_dsl_sm107_persistent_bf16(
         validate_inputs(a, b, out)
     # Raises when no tactic implements the shape.
     default_tactic(m, n, k, a.device)
+
+
+def _check_cute_dsl_bf16_sm120_shape(a, b, out, bias) -> None:
+    """SM120 has no cluster Split-K (it needs tcgen05): warp Split-K or direct
+    must serve the problem."""
+    from ..cute_dsl.availability import is_cute_dsl_experimental_available
+
+    if any(t is not None and t.data_ptr() % 32 for t in (a, b, out)):
+        raise ValueError(
+            "The CuTeDSL low-M backend on SM120 needs 32-byte aligned A, B and out."
+        )
+    m, k = a.shape
+    n = b.shape[1]
+    if is_cute_dsl_experimental_available():
+        from .kernels.dense_bf16_gemm_warp_splitk import (
+            default_tactic as warp_default_tactic,
+        )
+
+        try:
+            with torch.cuda.device(a.device):
+                warp_default_tactic(m, n, k)
+            return
+        except ValueError:
+            pass
+    if bias is None:
+        from .kernels.dense_bf16_gemm_direct import (
+            default_tactic as direct_default_tactic,
+        )
+
+        try:
+            direct_default_tactic(m, n, k)
+            return
+        except ValueError:
+            pass
+    raise ValueError(
+        "The CuTeDSL low-M backend on SM120 needs N % 16 == 0 and K <= 16384 "
+        f"(warp Split-K, CuTe DSL >= 4.7) or no bias (direct); got N={n}, K={k}."
+    )
 
 
 @supported_compute_capability([90, 100, 103, 107, 110, 120, 121])
@@ -1092,7 +1135,9 @@ def mm_bf16(
         direct kernel runs where its shape heuristic applies, otherwise the
         warp Split-K kernel whenever it is eligible (N % 16 == 0, K % 128 == 0
         with at most 64 K tiles; requires CuTe DSL >= 4.7), and
-        cluster Split-K otherwise. With autotuning, one call profiles the
+        cluster Split-K otherwise. SM120 has no cluster Split-K (it needs
+        tcgen05), so there it serves only the shapes direct or warp Split-K
+        accept. With autotuning, one call profiles the
         available low-M kernels on every M <= 32 bucket; under ``"auto"`` a
         single large-M warm-up also tunes these buckets. The direct kernel is
         profiled only for M <= 3 or M * N <= 4096, and never with bias. The
@@ -3749,9 +3794,11 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                 return False
             a, b, *_ = inputs
             try:
-                validate_tactic(
-                    WarpSplitKTactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
-                )
+                # The SMEM bound is the device's.
+                with torch.cuda.device(a.device):
+                    validate_tactic(
+                        WarpSplitKTactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
+                    )
             except (TypeError, ValueError):
                 return False
             return True
@@ -4027,7 +4074,10 @@ def _cute_dsl_bf16_runners(
         if is_cute_dsl_experimental_available()
         else None
     )
-    cluster_splitk = _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+    # Cluster Split-K needs tcgen05, which SM120 lacks.
+    cluster_splitk = (
+        None if major == 12 else _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+    )
     sm107_persistent = (
         _cute_dsl_sm107_persistent_bf16_gemm_runner(compute_capability)
         if include_sm107_persistent
