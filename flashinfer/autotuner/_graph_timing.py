@@ -16,11 +16,10 @@ _PROFILE_GRAPH_POOLS: dict[
 
 
 def _new_profile_pool() -> tuple[Optional["torch.cuda.MemPool"], tuple[int, int]]:
-    try:
-        pool = torch.cuda.MemPool()
-    except RuntimeError:
-        # backend:cudaMallocAsync has no private pools and ignores the id.
+    if torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync":
+        # No private pools on this backend; it ignores the id.
         return None, torch.cuda.graph_pool_handle()
+    pool = torch.cuda.MemPool()
     return pool, pool.id
 
 
@@ -37,14 +36,16 @@ def profile_graph_pool() -> tuple[int, int]:
 
     A capture without ``pool=`` creates a new private pool, and PyTorch keeps a
     per-pool entry in ``torch.cuda.memory_stats()`` after the pool is released.
-    Sharing one pool keeps that map bounded.
+    Reusing one pool per device within each outermost ``autotune()`` context
+    adds one entry per tuning context instead of one per profiled tactic; the
+    pool's ownership is released when that context exits, which returns its
+    cached memory. Profiling outside a context keeps one pool for the process.
     Profiling graphs on a device must not be captured or replayed concurrently.
 
     The pool is held by a ``MemPool``: a bare ``graph_pool_handle()`` id is not
     a reference, so once no graph uses the pool, the next capture into the id
     fails PyTorch's pool ``use_count`` assert and every later tactic fails to
-    profile. Inside ``autotune()`` the pool lives until the outermost context
-    exits; profiling outside one keeps it for the process.
+    profile.
     """
     device = torch.cuda.current_device()
     pool_id = get_tuning_resource(("profile_graph_pool", device), _scoped_profile_pool)

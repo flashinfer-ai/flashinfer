@@ -95,12 +95,35 @@ def test_shared_pool_outlives_a_retained_capture_allocation(config):
     assert "profile_graph_pool_retained_test" not in tuner.stats.failed_profiling_count
 
 
+def _pool_segments(pool_id) -> list:
+    snapshot = torch.cuda.memory._snapshot()
+    return [
+        s
+        for s in snapshot["segments"]
+        if tuple(s.get("segment_pool_id", (0, 0))) == tuple(pool_id)
+    ]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_profile_pool_is_released_when_autotune_exits():
-    reset_autotuner()
+def test_profile_pool_memory_is_returned_when_autotune_exits():
+    if torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync":
+        pytest.skip("cudaMallocAsync has no private pools")
+    tuner = reset_autotuner()
+    inputs = [torch.zeros(16, device="cuda")]
+    runner = AllocatingRunner(valid_tactics=tuple(range(4)))
     with autotune(tune_mode=True):
-        first = profile_graph_pool()
-        assert profile_graph_pool() == first
+        tuner.choose_one(
+            "profile_graph_pool_release_test",
+            [runner],
+            TuningConfig(use_cuda_graph=True),
+            inputs,
+        )
+        pool = profile_graph_pool()
+        assert profile_graph_pool() == pool
+        # The captures' workspaces stay cached in the pool while tuning.
+        assert _pool_segments(pool)
+    torch.cuda.synchronize()
+    # Exiting the outermost context drops the pool and returns its memory.
+    assert not _pool_segments(pool)
     with autotune(tune_mode=True):
-        # The previous context dropped its pool; a new one is created.
-        assert profile_graph_pool() != first
+        assert profile_graph_pool() != pool
