@@ -492,6 +492,36 @@ def test_mm_fp4_cute_dsl_misaligned_n_raises():
         )
 
 
+@pytest.mark.parametrize("m", [8, 1024])
+def test_mm_fp4_cute_dsl_rejects_strided_out(m):
+    """A row window of a wider buffer is refused, and nothing in the buffer
+    is written: the kernels write out as a compact (m, n) matrix."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    n, k = 512, 256
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    storage = torch.full([m, n + 64], -1234.0, device="cuda", dtype=torch.bfloat16)
+    out = storage[:, :n]
+    assert not out.is_contiguous()
+    with pytest.raises(ValueError, match="requires a contiguous output tensor"):
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            alpha,
+            torch.bfloat16,
+            out,
+            block_size=16,
+            use_8x4_sf_layout=False,
+            backend="cute-dsl",
+            use_nvfp4=True,
+        )
+    torch.cuda.synchronize()
+    assert torch.all(storage == -1234.0)
+
+
 def _run_cute_dsl_fp4_tactic(m, n, k, fp4_type, tactic):
     """Launch one forced tactic through the cute-dsl FP4 runner; check output."""
     from flashinfer.gemm import gemm_base
