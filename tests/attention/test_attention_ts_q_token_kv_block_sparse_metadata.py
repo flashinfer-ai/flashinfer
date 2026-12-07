@@ -4996,7 +4996,7 @@ def test_wide_group_suggestion_for_long_nvfp4_prefill() -> None:
     fresh_4_1 = suggest(1, 4096, 2051, 4, 1, 148, seq_len_kv=4096, **packed)
     long_16_2 = suggest(1, 2048, 2051, 16, 2, 148, seq_len_kv=65536 + 2048, **packed)
     short = suggest(1, 4, 2051, 16, 2, 148, seq_len_kv=65536 + 4, **packed)
-    assert (long_4_1, fresh_4_1, long_16_2) == (16, 32, 8) and short <= 4
+    assert (long_4_1, fresh_4_1, long_16_2) == (32, 32, 16) and short <= 4
     assert suggest(1, 4096, 2051, 4, 1, 148, seq_len_kv=4096, nvfp4_kv=True) <= 8
 
 
@@ -5049,7 +5049,7 @@ def test_group_suggestion_follows_nvfp4_layout_and_wide_head_groups() -> None:
 
     suggest = suggest_prims_ts_q_token_kv_block_sparse_group_size
     packed = dict(nvfp4_kv=True, packed_query=True)
-    for interleaved, group_size in ((False, 4), (True, 8)):
+    for interleaved, group_size in ((False, 8), (True, 8)):
         assert (
             suggest(
                 1,
@@ -6253,3 +6253,557 @@ def test_qtoken_direct_q1_pdl_query_offsets():
         out.fill_(torch.nan)
         execute()
         check(0.125, 0.75)
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_nvfp4_prims_split_cap_and_non_nvfp4_policy() -> None:
+    """Verify NVFP4 prims >32-split rejection/cap and non-NVFP4 policy isolation."""
+    from dataclasses import replace
+
+    import cutlass
+
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
+        FmhaDecodeConfig,
+    )
+    from flashinfer.attention.prims_ts.variants.decode.kernel.device.kv_transform import (
+        has_direct_bf16_fp4_fp8_cvt,
+    )
+    from flashinfer.attention.prims_ts.variants.decode.launch import (
+        make_decode_compile_spec,
+        resolve_decode_launch_spec,
+        uses_nvfp4_prims_scratch,
+    )
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.prims import (
+        supports_nvfp4_prims,
+    )
+
+    device_index = torch.cuda.current_device()
+    # 1. Non-NVFP4 BF16-Q QToken plans must keep their resolved split count and
+    # must NOT inherit the NVFP4 runtime_split_kv=True / splits_kv=32 pin.
+    bf16_kv_spec = resolve_decode_launch_spec(
+        batch_size=2,
+        num_qo_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        page_size=4,
+        max_kv_len=4096,
+        seq_len_q=4,
+        q_dtype_key="bfloat16",
+        k_dtype_key="bfloat16",
+        v_dtype_key="bfloat16",
+        out_dtype_key="bfloat16",
+        kv_layout="HND",
+        mask_type="causal",
+        packed_query=True,
+        window_left=-1,
+        storage_page_size=16,
+        device_index=device_index,
+        use_q_token_kv_block_sparse_route=True,
+        use_pdl=False,
+        split_kv=True,
+        share_pattern_across_kv_heads=True,
+    )
+    assert not bf16_kv_spec.config.runtime_split_kv
+    assert bf16_kv_spec.config.splits_kv == bf16_kv_spec.requested_splits
+
+    # 2. NVFP4-KV QToken split plan: pinned runtime path caps requested_splits <= 32,
+    # non-NVFP4 K/V dtypes (e.g. FP8 K/V) are excluded from uses_nvfp4_prims_scratch,
+    # and any non-pinned config with splits_kv > 32 is rejected by supports_nvfp4_prims.
+    nvfp4_spec = resolve_decode_launch_spec(
+        batch_size=1,
+        num_qo_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        page_size=4,
+        max_kv_len=65536,
+        seq_len_q=4,
+        q_dtype_key="bfloat16",
+        k_dtype_key="float4_e2m1fn",
+        v_dtype_key="float4_e2m1fn",
+        out_dtype_key="bfloat16",
+        kv_layout="HND",
+        mask_type="causal",
+        packed_query=True,
+        window_left=-1,
+        storage_page_size=16,
+        device_index=device_index,
+        use_q_token_kv_block_sparse_route=True,
+        use_pdl=False,
+        split_kv=True,
+        share_pattern_across_kv_heads=True,
+    )
+    assert not uses_nvfp4_prims_scratch(
+        replace(
+            nvfp4_spec.config,
+            k_dtype=cutlass.Float8E4M3FN,
+            v_dtype=cutlass.Float8E4M3FN,
+        ),
+        256,
+    )
+    if nvfp4_spec.config.use_split_kv and has_direct_bf16_fp4_fp8_cvt():
+        assert nvfp4_spec.config.runtime_split_kv
+        assert nvfp4_spec.requested_splits is not None
+        assert nvfp4_spec.requested_splits <= 32
+        assert nvfp4_spec.config.splits_kv <= 32
+
+    def make_fixed_split_compile(fanout: int):
+        fixed_cfg = replace(
+            nvfp4_spec.config,
+            use_split_kv=True,
+            use_persistent_scheduler=False,
+            use_cluster_smem_reduction=False,
+            use_separate_reduction_kernel=True,
+            splits_kv=fanout,
+            max_splits_kv=fanout,
+            runtime_split_kv=False,
+            use_nvfp4_interleaved_kv=True,
+        )
+        fixed_spec = replace(nvfp4_spec, config=fixed_cfg, requested_splits=fanout)
+        fixed_compile = make_decode_compile_spec(
+            fixed_spec,
+            device_index=device_index,
+            num_qo_heads=16,
+            num_kv_heads=1,
+            head_dim=256,
+            page_size=4,
+            q_dtype_key="bfloat16",
+            k_dtype_key="float4_e2m1fn",
+            v_dtype_key="float4_e2m1fn",
+            out_dtype_key="bfloat16",
+            q_token_sparse_block_size=4,
+            kv_cache_layout="HND",
+        )
+        return fixed_compile, FmhaDecodeConfig(**dict(fixed_compile.config_items))
+
+    at_cap_compile, at_cap_cfg = make_fixed_split_compile(32)
+    over_cap_compile, over_cap_cfg = make_fixed_split_compile(40)
+    if has_direct_bf16_fp4_fp8_cvt():
+        # Positive control: exact same fixture is accepted at 32 fixed splits,
+        # isolating the 32-split ceiling when fanout increases to 40.
+        assert supports_nvfp4_prims(at_cap_compile, at_cap_cfg)
+        assert not supports_nvfp4_prims(over_cap_compile, over_cap_cfg)
+    else:
+        assert not supports_nvfp4_prims(at_cap_compile, at_cap_cfg)
+        assert not supports_nvfp4_prims(over_cap_compile, over_cap_cfg)
+
+    # 3. Water-filling split-KV scratch scales with device SM count (e.g. 212-SM
+    # Rubin / SM107 with 64 NVFP4 G4 routes and 17 KV128 tiles -> 192 slots).
+    from unittest.mock import patch
+
+    with (
+        patch(
+            "flashinfer.attention.prims_ts.variants.decode.launch.get_device_sm_count",
+            return_value=212,
+        ),
+        patch(
+            "flashinfer.attention.prims_ts.variants.decode.kernel.config."
+            "get_max_active_clusters_for_cluster_size",
+            return_value=212,
+        ),
+    ):
+        wf_212_spec = resolve_decode_launch_spec(
+            batch_size=64,
+            num_qo_heads=16,
+            num_kv_heads=1,
+            head_dim=256,
+            page_size=4,
+            max_kv_len=17 * 128,
+            seq_len_q=4,
+            q_dtype_key="bfloat16",
+            k_dtype_key="float4_e2m1fn",
+            v_dtype_key="float4_e2m1fn",
+            out_dtype_key="bfloat16",
+            kv_layout="HND",
+            mask_type="causal",
+            packed_query=True,
+            window_left=-1,
+            storage_page_size=16,
+            device_index=device_index,
+            use_q_token_kv_block_sparse_route=True,
+            use_pdl=False,
+            split_kv=True,
+            share_pattern_across_kv_heads=True,
+        )
+    if wf_212_spec.config.use_split_kv and has_direct_bf16_fp4_fp8_cvt():
+        assert wf_212_spec.scratch_shapes[0][0] >= 212
+        assert wf_212_spec.scratch_shapes[1][0] >= 212
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("case_name", "heads_q_per_kv", "num_kv_heads", "fixed_seqlens", "split_kv"),
+    (
+        ("fixed-seqlens-g1", 16, 2, True, True),
+        ("packed-g1-h32-split", 32, 1, False, True),
+        ("packed-g1-h12-split", 12, 1, False, True),
+    ),
+    ids=("fixed-seqlens-g1", "packed-g1-h32-split", "packed-g1-h12-split"),
+)
+def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
+    case_name: str,
+    heads_q_per_kv: int,
+    num_kv_heads: int,
+    fixed_seqlens: bool,
+    split_kv: bool,
+) -> None:
+    """Validate direct-G1 NVFP4 fixed-seqlens, 32-head Q64, and 12-head DSMEM split reduction."""
+    _ = case_name
+    head_dim = 256
+    block_size = 4
+    page_size = 16
+    block_topk = 256
+    num_requests = 4 if fixed_seqlens else 2
+    num_pages = 256
+    num_qo_heads = heads_q_per_kv * num_kv_heads
+    generator = torch.Generator(device="cuda").manual_seed(2031)
+
+    shape = (num_pages, num_kv_heads, page_size)
+    payload = [
+        torch.randint(
+            0, 256, (*shape, head_dim // 2), generator=generator, device="cuda"
+        ).to(torch.uint8)
+        for _ in range(2)
+    ]
+    scales = [
+        (torch.rand((*shape, head_dim // 16), generator=generator, device="cuda") / 2)
+        .add(0.05)
+        .to(torch.float8_e4m3fn)
+        for _ in range(2)
+    ]
+    caches = tuple(
+        torch.cat((data, scale.view(torch.uint8)), dim=-1).contiguous()
+        for data, scale in zip(payload, scales, strict=True)
+    )
+    table = (
+        torch.randperm(num_pages, generator=generator, device="cuda")
+        .to(torch.int32)
+        .repeat(num_requests, 1)
+    )
+    kv_lengths = torch.tensor(
+        [1029 + 17 * r for r in range(num_requests)], dtype=torch.int64, device="cuda"
+    )
+    blocks = torch.arange(block_topk, dtype=torch.int32, device="cuda").repeat(
+        num_requests, 1
+    )
+    query = torch.randn(
+        (num_requests, num_qo_heads, head_dim),
+        generator=generator,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    max_seq_len_kv = num_pages * page_size
+
+    if fixed_seqlens:
+        run_query = query.view(num_requests, 1, 1, num_qo_heads, head_dim)
+        qo_indptr = None
+        token_to_request = None
+        query_positions = None
+        seq_lens = kv_lengths
+    else:
+        run_query = query
+        qo_indptr = torch.arange(num_requests + 1, dtype=torch.int32, device="cuda")
+        token_to_request = torch.arange(num_requests, dtype=torch.int32, device="cuda")
+        query_positions = kv_lengths - 1
+        seq_lens = None
+
+    output = torch.empty(run_query.shape, dtype=torch.bfloat16, device="cuda")
+    workspace = torch.zeros(
+        get_q_token_kv_block_sparse_workspace_size(
+            run_query,
+            caches[0],
+            table,
+            block_topk=block_topk,
+            max_seq_len_kv=max_seq_len_kv,
+            out_dtype=output.dtype,
+            qo_indptr=qo_indptr,
+            group_size=1,
+            kv_block_size=block_size,
+            split_kv=split_kv,
+        ),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    q_token_kv_block_sparse_attention_with_paged_kv_cache(
+        run_query,
+        caches,
+        table,
+        blocks,
+        token_to_request,
+        query_positions,
+        workspace,
+        max_seq_len_kv=max_seq_len_kv,
+        group_size=1,
+        kv_block_size=block_size,
+        out=output,
+        qo_indptr=qo_indptr,
+        seq_lens=seq_lens,
+        split_kv=split_kv,
+    )
+
+    keys, values = (
+        dequantize_nvfp4_reference(data, scale)
+        for data, scale in zip(payload, scales, strict=True)
+    )
+    out_flat = output.reshape(num_requests, num_qo_heads, head_dim)
+    for req in range(num_requests):
+        visible = int(kv_lengths[req])
+        selected = blocks[req, : min(visible // block_size, block_topk)].long()
+        token_ids = (
+            selected[:, None] * block_size + torch.arange(block_size, device="cuda")
+        ).flatten()
+        if visible % block_size:
+            token_ids = torch.cat(
+                (
+                    token_ids,
+                    torch.arange(
+                        visible - visible % block_size, visible, device="cuda"
+                    ),
+                )
+            )
+        pages = table[req, token_ids // page_size].long()
+        slots = token_ids % page_size
+        for kv_head in range(num_kv_heads):
+            heads = slice(kv_head * heads_q_per_kv, (kv_head + 1) * heads_q_per_kv)
+            scores = query[req, heads].float() @ keys[pages, kv_head, slots].T
+            probs = torch.softmax(scores * (head_dim**-0.5), dim=-1)
+            expected = (probs @ values[pages, kv_head, slots]).to(torch.bfloat16)
+            torch.testing.assert_close(
+                out_flat[req, heads].float(),
+                expected.float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize("split_kv", (False, True), ids=("unsplit", "split"))
+def test_nvfp4_prims_direct_q1_invalid_and_empty_routes(split_kv: bool) -> None:
+    """Validate direct-G1 NVFP4 bounds checks for empty routes, OOB requests, and Int64 positions."""
+    head_dim = 256
+    block_size = 4
+    page_size = 16
+    block_topk = 64
+    heads_q_per_kv = 16
+    num_kv_heads = 1
+    num_pages = 128
+    num_requests = 2
+    max_seq_len_kv = num_pages * page_size
+    generator = torch.Generator(device="cuda").manual_seed(2032)
+
+    shape = (num_pages, num_kv_heads, page_size)
+    payload = [
+        torch.randint(
+            0, 256, (*shape, head_dim // 2), generator=generator, device="cuda"
+        ).to(torch.uint8)
+        for _ in range(2)
+    ]
+    scales = [
+        (torch.rand((*shape, head_dim // 16), generator=generator, device="cuda") / 2)
+        .add(0.05)
+        .to(torch.float8_e4m3fn)
+        for _ in range(2)
+    ]
+    caches = tuple(
+        torch.cat((data, scale.view(torch.uint8)), dim=-1).contiguous()
+        for data, scale in zip(payload, scales, strict=True)
+    )
+    table = (
+        torch.randperm(num_pages, generator=generator, device="cuda")
+        .to(torch.int32)
+        .repeat(num_requests, 1)
+    )
+    # 4 routes over 4 packed query rows:
+    #   route 0 -> row 0 (valid)
+    #   route 1 -> empty [1, 1) (inactive route; must not touch row 3 sentinel)
+    #   route 2 -> row 1 (OOB token_to_request == num_requests -> zero output)
+    #   route 3 -> row 2 (Int64 position == (1 << 32) + 5 >= model_len -> zero output)
+    query = torch.randn(
+        (4, heads_q_per_kv, head_dim),
+        generator=generator,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    qo_indptr = torch.tensor([0, 1, 1, 2, 3], dtype=torch.int32, device="cuda")
+    token_to_request = torch.tensor(
+        [0, num_requests, 1, 0], dtype=torch.int32, device="cuda"
+    )
+    query_positions = torch.tensor(
+        [515, 515, (1 << 32) + 5, 515], dtype=torch.int64, device="cuda"
+    )
+    blocks = torch.arange(block_topk, dtype=torch.int32, device="cuda").repeat(4, 1)
+    output = torch.full_like(query, float("nan"))
+    workspace = torch.zeros(
+        get_q_token_kv_block_sparse_workspace_size(
+            query,
+            caches[0],
+            table,
+            block_topk=block_topk,
+            max_seq_len_kv=max_seq_len_kv,
+            out_dtype=output.dtype,
+            qo_indptr=qo_indptr,
+            group_size=1,
+            kv_block_size=block_size,
+            split_kv=split_kv,
+        ),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    q_token_kv_block_sparse_attention_with_paged_kv_cache(
+        query,
+        caches,
+        table,
+        blocks,
+        token_to_request,
+        query_positions,
+        workspace,
+        max_seq_len_kv=max_seq_len_kv,
+        group_size=1,
+        kv_block_size=block_size,
+        out=output,
+        qo_indptr=qo_indptr,
+        split_kv=split_kv,
+    )
+
+    keys, values = (
+        dequantize_nvfp4_reference(data, scale)
+        for data, scale in zip(payload, scales, strict=True)
+    )
+    visible = 516
+    selected = blocks[0, : min(visible // block_size, block_topk)].long()
+    token_ids = (
+        selected[:, None] * block_size + torch.arange(block_size, device="cuda")
+    ).flatten()
+    pages = table[0, token_ids // page_size].long()
+    slots = token_ids % page_size
+    scores = query[0].float() @ keys[pages, 0, slots].T
+    expected0 = (
+        torch.softmax(scores * (head_dim**-0.5), dim=-1) @ values[pages, 0, slots]
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(
+        output[0].float(), expected0.float(), atol=2e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(output[1], torch.zeros_like(output[1]))
+    torch.testing.assert_close(output[2], torch.zeros_like(output[2]))
+    assert torch.isnan(output[3]).all()
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_nvfp4_prims_direct_q1_fixed_query_len_cache_reuse() -> None:
+    """Validate fixed-G1 seq_lens reuse across (B, Nq) = (2, 1) then (1, 2) sharing one cache key."""
+    head_dim = 256
+    block_size = 4
+    page_size = 16
+    block_topk = 64
+    heads_q_per_kv = 16
+    num_kv_heads = 1
+    num_pages = 128
+    max_seq_len_kv = num_pages * page_size
+    generator = torch.Generator(device="cuda").manual_seed(2033)
+
+    shape = (num_pages, num_kv_heads, page_size)
+    payload = [
+        torch.randint(
+            0, 256, (*shape, head_dim // 2), generator=generator, device="cuda"
+        ).to(torch.uint8)
+        for _ in range(2)
+    ]
+    scales = [
+        (torch.rand((*shape, head_dim // 16), generator=generator, device="cuda") / 2)
+        .add(0.05)
+        .to(torch.float8_e4m3fn)
+        for _ in range(2)
+    ]
+    caches = tuple(
+        torch.cat((data, scale.view(torch.uint8)), dim=-1).contiguous()
+        for data, scale in zip(payload, scales, strict=True)
+    )
+    keys, values = (
+        dequantize_nvfp4_reference(data, scale)
+        for data, scale in zip(payload, scales, strict=True)
+    )
+
+    # First populate the compiled cache with (B=2, Nq=1), then immediately run
+    # (B=1, Nq=2) which shares the exact same DirectQ1CompileSpec cache key.
+    for batch_size, fixed_q_len, kv_lens in (
+        (2, 1, [1029, 1046]),
+        (1, 2, [1029]),
+    ):
+        total_q = batch_size * fixed_q_len
+        table = (
+            torch.randperm(num_pages, generator=generator, device="cuda")
+            .to(torch.int32)
+            .repeat(batch_size, 1)
+        )
+        seq_lens = torch.tensor(kv_lens, dtype=torch.int64, device="cuda")
+        blocks = torch.arange(block_topk, dtype=torch.int32, device="cuda").repeat(
+            total_q, 1
+        )
+        query = torch.randn(
+            (batch_size, fixed_q_len, 1, heads_q_per_kv, head_dim),
+            generator=generator,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        output = torch.empty_like(query)
+        workspace = torch.zeros(
+            get_q_token_kv_block_sparse_workspace_size(
+                query,
+                caches[0],
+                table,
+                block_topk=block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                out_dtype=output.dtype,
+                group_size=1,
+                kv_block_size=block_size,
+                split_kv=True,
+            ),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        q_token_kv_block_sparse_attention_with_paged_kv_cache(
+            query,
+            caches,
+            table,
+            blocks,
+            None,
+            None,
+            workspace,
+            max_seq_len_kv=max_seq_len_kv,
+            group_size=1,
+            kv_block_size=block_size,
+            out=output,
+            seq_lens=seq_lens,
+            split_kv=True,
+        )
+        out_flat = output.reshape(total_q, heads_q_per_kv, head_dim)
+        q_flat = query.reshape(total_q, heads_q_per_kv, head_dim)
+        for row in range(total_q):
+            req = row // fixed_q_len
+            tok_in_req = row % fixed_q_len
+            visible = kv_lens[req] - fixed_q_len + tok_in_req + 1
+            selected = blocks[row, : min(visible // block_size, block_topk)].long()
+            token_ids = (
+                selected[:, None] * block_size + torch.arange(block_size, device="cuda")
+            ).flatten()
+            if visible % block_size:
+                token_ids = torch.cat(
+                    (
+                        token_ids,
+                        torch.arange(
+                            visible - visible % block_size, visible, device="cuda"
+                        ),
+                    )
+                )
+            pages = table[req, token_ids // page_size].long()
+            slots = token_ids % page_size
+            scores = q_flat[row].float() @ keys[pages, 0, slots].T
+            expected = (
+                torch.softmax(scores * (head_dim**-0.5), dim=-1)
+                @ values[pages, 0, slots]
+            ).to(torch.bfloat16)
+            torch.testing.assert_close(
+                out_flat[row].float(),
+                expected.float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )

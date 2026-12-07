@@ -137,6 +137,10 @@ class MegaKernelBackend(ABC):
     # this capability during backend registration.  Keep the default false so
     # existing backends retain the materializing output path.
     supports_output_view: bool = False
+    # The final reduction can write a caller-owned ``t.output`` itself
+    # (``forward(direct_output=True)``) and add ``output_addend`` to it.
+    supports_direct_output: bool = False
+    supports_output_addend: bool = False
     supports_unfinalized_output: bool = False
     supports_live_token_tuning: bool = False
     # Opt-out adapters must support use_cache=False in their knob resolver.
@@ -538,13 +542,49 @@ class MegaKernelBackend(ABC):
         transformed_weights: Any,
         *,
         output: "torch.Tensor | None",
+        direct_output: bool = False,
+        output_addend: "torch.Tensor | None" = None,
+        before_reduce: "Callable[[], None] | None" = None,
     ) -> "torch.Tensor":
         """Execute immediately after the layer validates and stages a forward.
 
         Backends may omit checks already covered by that path. Public staged
-        execution continues through ``compute``.
+        execution continues through ``compute``. The three optional keywords
+        are passed on only when set, to backends that support them.
         """
-        return self.compute(workspace, transformed_weights, output=output)
+        if not direct_output:
+            return self.compute(workspace, transformed_weights, output=output)
+        options: dict[str, Any] = {
+            "direct_output": True,
+            "output_addend": output_addend,
+            "before_reduce": before_reduce,
+        }
+        return self.compute(workspace, transformed_weights, output=output, **options)
+
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> "tuple[int, ...] | None":
+        """Per-rank token capacities the default tactics of this model shape
+        and world size were measured at, ascending; None without such a table."""
+        return None
+
+    def eager_flat_plan(self, workspace: Any, transformed_weights: Any) -> Any:
+        """Backend state for the layer's flat path behind a completed direct
+        forward on ``workspace``, or None (not supported)."""
+        return None
+
+    def _compute_eager_flat(
+        self,
+        plan: Any,
+        workspace: Any,
+        transformed_weights: Any,
+        output: "torch.Tensor",
+        output_addend: "torch.Tensor | None" = None,
+        before_reduce: "Callable[[], None] | None" = None,
+    ) -> "torch.Tensor | None":
+        """``_compute_prepared(direct_output=True)`` for a launch ``plan`` covers;
+        None = nothing was launched and ``before_reduce`` was not called."""
+        return None
 
     def compute_unfinalized(
         self,

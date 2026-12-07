@@ -2352,6 +2352,349 @@ class TestCuteDslMoeW4A16:
         perm = torch.randperm(pool, device="cuda", generator=gen)
         assert torch.equal(run(perm), full[perm])
 
+    @pytest.mark.parametrize("enable_pdl", [False, True])
+    def test_dynamic_counter_concurrent_streams_and_graphs(self, enable_pdl: bool):
+        """Multi-wave dynamic counter scheduling stays bit-exact across
+        concurrent streams and independent CUDA Graph replays with mutated
+        routing inputs, both with PDL off and on."""
+        if is_sm107():
+            pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
+        from flashinfer.cute_dsl.utils import get_max_active_clusters
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import (
+            _uses_dynamic_scheduler,
+            launch_w4a16_moe,
+        )
+        from flashinfer.fused_moe.cute_dsl.moe_utils import (
+            get_max_num_permuted_tokens,
+        )
+
+        num_tokens, hidden_size, intermediate_size = 256, 2048, 5120
+        num_experts, num_local_experts, local_expert_offset, top_k = 512, 64, 64, 22
+        gemm_tactic = ((256, 32, 256), (2, 1), True)
+        tactic = (gemm_tactic, gemm_tactic)
+
+        base = create_moe_tensors(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            gated=False,
+            swap_ab=True,
+        )
+        max_active_clusters = get_max_active_clusters(2)
+        route_slots = get_max_num_permuted_tokens(
+            num_tokens, top_k, num_local_experts, 32
+        )
+        assert _uses_dynamic_scheduler(
+            m=intermediate_size,
+            n=route_slots,
+            activation_type=ActivationType.Relu2,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+        )
+        # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
+        # which must fit in a single wave so graph replay tests both branches.
+        gemm1_m_clusters = intermediate_size // gemm_tactic[0][0]
+        assert gemm1_m_clusters <= max_active_clusters
+
+        def make_batch(seed: int, *, sparse: bool = False):
+            gen = torch.Generator(device="cuda").manual_seed(seed)
+            x = torch.randn(
+                (num_tokens, hidden_size),
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=gen,
+            )
+            if sparse:
+                # Route all 16 local rows to a single local expert (1 route tile)
+                # so GEMM1 work stays within max_active_clusters (single-wave).
+                ids = torch.randint(
+                    0,
+                    local_expert_offset,
+                    (num_tokens, top_k),
+                    dtype=torch.int32,
+                    device="cuda",
+                    generator=gen,
+                )
+                ids[:16, 0] = local_expert_offset
+            else:
+                # Guarantee multi-wave local work (> max_active_clusters) while
+                # mixing local and non-local experts.
+                scores = torch.randn(
+                    (num_tokens, num_experts),
+                    dtype=torch.float32,
+                    device="cuda",
+                    generator=gen,
+                )
+                scores[
+                    :, local_expert_offset : local_expert_offset + num_local_experts
+                ] += 1.5
+                ids = torch.topk(scores, top_k, dim=-1).indices.to(torch.int32)
+                local_mask = (ids >= local_expert_offset) & (
+                    ids < local_expert_offset + num_local_experts
+                )
+                local_counts = torch.bincount(
+                    ids[local_mask] - local_expert_offset, minlength=num_local_experts
+                )
+                active_route_tiles = int(((local_counts + 31) // 32).sum().item())
+                assert gemm1_m_clusters * active_route_tiles > max_active_clusters
+            scales = torch.rand(
+                (num_tokens, top_k),
+                dtype=torch.float32,
+                device="cuda",
+                generator=gen,
+            )
+            batch_tensors = {
+                **base,
+                "x_bf16": x,
+                "token_selected_experts": ids,
+                "token_final_scales": scales,
+            }
+            ref = split_w4a16_reference_from_tensors(
+                batch_tensors,
+                swap_ab=True,
+                activation_type=ActivationType.Relu2,
+                local_expert_offset=local_expert_offset,
+            )
+            return x, ids, scales, ref
+
+        def run_moe(x, ids, scales, out):
+            return launch_w4a16_moe(
+                x=x,
+                token_selected_experts=ids,
+                token_final_scales=scales,
+                w1_weight=base["w1_weight"],
+                w1_weight_sf=base["w1_weight_sf"],
+                w1_alpha=base["w1_alpha"],
+                w2_weight=base["w2_weight"],
+                w2_weight_sf=base["w2_weight_sf"],
+                w2_alpha=base["w2_alpha"],
+                num_experts=num_experts,
+                num_local_experts=num_local_experts,
+                local_expert_offset=local_expert_offset,
+                moe_output=out,
+                use_fused_finalize=False,
+                enable_pdl=enable_pdl,
+                activation_type=ActivationType.Relu2,
+                tactic=tactic,
+                swap_ab=True,
+            )
+
+        batches = [
+            make_batch(101),
+            make_batch(202),
+            make_batch(303),
+            make_batch(404),
+            make_batch(505, sparse=True),
+        ]
+        # Warm up compilation and pre-zeroed capture pool outside streams/graphs.
+        warm_out = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda"
+        )
+        run_moe(*batches[0][:3], warm_out)
+        torch.cuda.synchronize()
+        assert_w4a16_bits(warm_out, batches[0][3])
+
+        # 1) Concurrent eager streams running back-to-back multi-wave launches.
+        streams = [torch.cuda.Stream() for _ in range(3)]
+        eager_outs = [
+            torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+            for _ in range(3)
+        ]
+        for _ in range(3):
+            for idx, stream in enumerate(streams):
+                with torch.cuda.stream(stream):
+                    run_moe(*batches[idx][:3], eager_outs[idx])
+        torch.cuda.synchronize()
+        for idx in range(3):
+            assert_w4a16_bits(eager_outs[idx], batches[idx][3])
+
+        # 2) Independent CUDA Graph captures + concurrent replays + concurrent eager,
+        # then replay again after mutating static routing/activation inputs.
+        static_inputs = [
+            (b[0].clone(), b[1].clone(), b[2].clone()) for b in batches[:2]
+        ]
+        graph_outs = [
+            torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+            for _ in range(2)
+        ]
+        graphs = []
+        try:
+            for idx in range(2):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=streams[idx]):
+                    run_moe(*static_inputs[idx], graph_outs[idx])
+                graphs.append(g)
+
+            for _ in range(3):
+                for idx in range(2):
+                    with torch.cuda.stream(streams[idx]):
+                        graphs[idx].replay()
+                with torch.cuda.stream(streams[2]):
+                    run_moe(*batches[2][:3], eager_outs[2])
+            torch.cuda.synchronize()
+            assert_w4a16_bits(graph_outs[0], batches[0][3])
+            assert_w4a16_bits(graph_outs[1], batches[1][3])
+            assert_w4a16_bits(eager_outs[2], batches[2][3])
+
+            # Mutate routing inputs in place (multi-wave -> different multi-wave
+            # and multi-wave -> sparse single-wave) and replay concurrently.
+            updated = (batches[3], batches[4])
+            for idx, new_b in enumerate(updated):
+                static_inputs[idx][0].copy_(new_b[0])
+                static_inputs[idx][1].copy_(new_b[1])
+                static_inputs[idx][2].copy_(new_b[2])
+            torch.cuda.synchronize()
+
+            for _ in range(3):
+                for idx in range(2):
+                    with torch.cuda.stream(streams[idx]):
+                        graphs[idx].replay()
+                with torch.cuda.stream(streams[2]):
+                    run_moe(*batches[0][:3], eager_outs[2])
+            torch.cuda.synchronize()
+            assert_w4a16_bits(graph_outs[0], updated[0][3])
+            assert_w4a16_bits(graph_outs[1], updated[1][3])
+            assert_w4a16_bits(eager_outs[2], batches[0][3])
+            assert not torch.equal(graph_outs[0], batches[0][3])
+            assert not torch.equal(graph_outs[1], batches[1][3])
+        finally:
+            for g in graphs:
+                g.reset()
+
+    def test_dynamic_counter_per_thread_stream_thread_exit(self):
+        """CU_STREAM_PER_THREAD (0x2) counters are owned by thread lifetime and
+        stay alive after thread exit until queued GPU work completes."""
+        import gc
+        import os
+        import threading
+        import weakref
+
+        import cuda.bindings.driver as cuda
+
+        if is_sm107():
+            pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
+        if os.environ.get("CUDA_LAUNCH_BLOCKING", "0") not in ("", "0"):
+            pytest.skip("CUDA_LAUNCH_BLOCKING blocks gated async stream work")
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
+
+        device = torch.device("cuda")
+        # Warm up device context, gate buffer, release stream, and capture pool
+        # before opening any gated per-thread work.
+        gate = torch.zeros((1,), dtype=torch.int32, device=device)
+        release_stream = torch.cuda.Stream(device=device)
+        moe_w4a16._acquire_sched_counter(device)
+        torch.cuda.synchronize()
+
+        worker1_state: dict[str, object] = {}
+        worker2_state: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def worker1() -> None:
+            try:
+                per_thread_stream = torch.cuda.ExternalStream(2)
+                with torch.cuda.stream(per_thread_stream):
+                    counter, event = moe_w4a16._acquire_sched_counter(device)
+                    assert event is not None
+                    (err,) = cuda.cuStreamWaitValue32(
+                        cuda.CUstream(per_thread_stream.cuda_stream),
+                        gate.data_ptr(),
+                        1,
+                        cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ.value,
+                    )
+                    if err != cuda.CUresult.CUDA_SUCCESS:
+                        raise RuntimeError(f"cuStreamWaitValue32 failed: {err}")
+                    counter.zero_()
+                    event.record(per_thread_stream)
+                    worker1_state["counter_ref"] = weakref.ref(counter)
+                    worker1_state["counter_ptr"] = counter.data_ptr()
+                    worker1_state["event"] = event
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def worker2() -> None:
+            try:
+                per_thread_stream = torch.cuda.ExternalStream(2)
+                with torch.cuda.stream(per_thread_stream):
+                    counter, event = moe_w4a16._acquire_sched_counter(device)
+                    assert event is not None
+                    worker2_state["counter_ptr"] = counter.data_ptr()
+                    worker2_state["same_as_worker1"] = (
+                        counter is worker1_state["counter_ref"]()
+                    )
+                    worker2_state["event"] = event
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def release_gate() -> None:
+            with torch.cuda.stream(release_stream):
+                gate.fill_(1)
+            release_stream.synchronize()
+
+        def join_or_unblock(worker: threading.Thread, name: str) -> None:
+            worker.join(timeout=10.0)
+            if worker.is_alive():
+                release_gate()
+                worker.join(timeout=10.0)
+                pytest.fail(f"{name} timed out before gate release")
+
+        try:
+            t1 = threading.Thread(target=worker1)
+            t1.start()
+            join_or_unblock(t1, "worker1")
+            assert not errors, f"Worker1 errors: {errors}"
+
+            event1 = worker1_state["event"]
+            counter1_ref = worker1_state["counter_ref"]
+            counter1_ptr = worker1_state["counter_ptr"]
+            assert isinstance(event1, torch.cuda.Event)
+            assert isinstance(counter1_ref, weakref.ReferenceType)
+
+            # While worker1's gated work is still pending, GC and reaping must
+            # keep its retired counter alive and prevent reuse by new workers.
+            gc.collect()
+            assert not event1.query()
+            assert counter1_ref() is not None
+            moe_w4a16._acquire_sched_counter(device)
+            gc.collect()
+            assert not event1.query()
+            assert counter1_ref() is not None
+            with moe_w4a16._sched_counter_lock:
+                assert any(
+                    c.data_ptr() == counter1_ptr
+                    for c, _ in moe_w4a16._retired_sched_counters
+                )
+
+            t2 = threading.Thread(target=worker2)
+            t2.start()
+            join_or_unblock(t2, "worker2")
+            assert not errors, f"Worker2 errors: {errors}"
+            assert not worker2_state["same_as_worker1"]
+            assert worker2_state["counter_ptr"] != counter1_ptr
+
+            # Releasing the gate lets worker1's queued work finish; subsequent
+            # reaping must drop the retired counter so GC can collect it.
+            release_gate()
+            event1.synchronize()
+            event2 = worker2_state["event"]
+            assert isinstance(event2, torch.cuda.Event)
+            event2.synchronize()
+            assert event1.query()
+
+            gc.collect()
+            moe_w4a16._acquire_sched_counter(device)
+            gc.collect()
+            assert counter1_ref() is None
+            with moe_w4a16._sched_counter_lock:
+                assert len(moe_w4a16._retired_sched_counters) == 0
+        finally:
+            release_gate()
+            torch.cuda.synchronize()
+            gc.collect()
+            moe_w4a16._acquire_sched_counter(device)
+
 
 # =============================================================================
 # Test Class: Functional API (cute_dsl_fused_moe)
