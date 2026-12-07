@@ -81,6 +81,16 @@ def _as_str(value) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+# NVML answers by CUDA_VISIBLE_DEVICES value. Every CompilationContext() probes
+# the devices, and resolving one module's AOT artifacts builds a new context, so
+# before CUDA is initialized each lookup paid an NVML init/shutdown. On 8-GPU
+# hosts that made `flashinfer show-config` spend 0.15-0.6 s per registered
+# module, 8-23 minutes per CI job. A device's capability never changes, so a
+# non-empty answer is kept; an empty one is not, so callers that retry empty
+# detection still probe again.
+_nvml_capabilities: dict[str | None, tuple[tuple[int, int], ...]] = {}
+
+
 def get_visible_device_capabilities() -> list[tuple[int, int]]:
     """Return (major, minor) per CUDA-visible device without creating a context.
 
@@ -92,6 +102,11 @@ def get_visible_device_capabilities() -> list[tuple[int, int]]:
     """
     if torch.cuda.is_initialized():
         return _torch_capabilities()
+
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cached = _nvml_capabilities.get(visible)
+    if cached is not None:
+        return list(cached)
 
     try:
         import pynvml
@@ -105,6 +120,8 @@ def get_visible_device_capabilities() -> list[tuple[int, int]]:
         for handle in _visible_nvml_handles(pynvml):
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
             caps.append((int(major), int(minor)))
+        if caps:
+            _nvml_capabilities[visible] = tuple(caps)
         return caps
     except pynvml.NVMLError as e:
         logger.debug("NVML query failed (%s); querying capabilities through torch", e)

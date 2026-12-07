@@ -44,6 +44,14 @@ def test_forked_child_can_use_cuda_after_import():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.fixture(autouse=True)
+def _fresh_nvml_capabilities(monkeypatch):
+    """Each test sees its own fake NVML, not answers cached from another."""
+    import flashinfer.compilation_context as cc
+
+    monkeypatch.setattr(cc, "_nvml_capabilities", {})
+
+
 class _FakeNvml:
     """Two GPUs, NVML order: index 0 = GPU-aaaa..., index 1 = GPU-b152...; MIG on 1."""
 
@@ -102,6 +110,50 @@ def test_visible_device_capabilities_follow_cuda_visible_devices(
     else:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     assert cc.get_visible_device_capabilities() == expected
+
+
+class _CountingNvml(_FakeNvml):
+    def __init__(self):
+        self.inits = 0
+
+    def nvmlInit(self):
+        self.inits += 1
+
+
+def test_visible_device_capabilities_reuse_one_nvml_answer(monkeypatch):
+    # CompilationContext() probes on every construction; show-config builds one
+    # per registered module, so each probe must not pay an NVML init.
+    import flashinfer.compilation_context as cc
+
+    nvml = _CountingNvml()
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+    for _ in range(3):
+        assert cc.get_visible_device_capabilities() == [(9, 0), (8, 0)]
+    assert nvml.inits == 1
+
+    first = cc.get_visible_device_capabilities()
+    first.append((12, 0))  # callers get a copy
+    assert cc.get_visible_device_capabilities() == [(9, 0), (8, 0)]
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert cc.get_visible_device_capabilities() == [(8, 0)]
+    assert nvml.inits == 2
+
+
+def test_empty_visible_device_capabilities_are_probed_again(monkeypatch):
+    # check_cuda_arch() and refresh_current_compilation_context() retry an
+    # empty detection, so it must not be cached.
+    import flashinfer.compilation_context as cc
+
+    nvml = _CountingNvml()
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert cc.get_visible_device_capabilities() == []
+    assert cc.get_visible_device_capabilities() == []
+    assert nvml.inits == 2
 
 
 def test_visible_device_capabilities_fall_back_without_nvml(monkeypatch):
