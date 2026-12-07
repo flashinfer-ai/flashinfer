@@ -429,16 +429,16 @@ AFFINE_BF16_COST_MODEL_US: dict[tuple[str, str], tuple[float, float, float, floa
     # owner/helper schedule, and the composite's parts take the serving ABI.
     # The composite's passes other than its scan, which the kind adds from
     # ``AFFINE_SCAN_MODEL_US``. Fitted by least squares on CUDA-graph replays,
-    # 2026-12-05: the sequential terms on forced-sequential calls of 100 shapes
-    # per architecture (1 to 8 sequences of 1024 to 8192 tokens at 1 to 32
-    # heads), the composite terms on 203 forced-composite runs per architecture
-    # (these and other shapes, some on each scan body), less their scan. With
-    # the scan model, the fit picks the faster schedule on 98 of the 100 GB300
-    # shapes and 97 of the B200 ones, missing by at most 3%; the
-    # ``lower_bound`` fits picked the slower one on 19 and 18 of them, by up to
-    # 28% (one 2304-token sequence at 4 heads: 83.9 us instead of 66.2).
-    ("sm_100a", "lower_bound_fp32_pool"): (23.4, 3.95, 9.8, 1.02),
-    ("sm_103a", "lower_bound_fp32_pool"): (21.9, 3.70, 10.4, 0.96),
+    # 2026-12-07, of 159 shapes per architecture (1 to 16 sequences of 1024 to
+    # 16384 tokens at 1 to 32 heads): the sequential terms on forced-sequential
+    # calls, the composite terms on forced-composite calls on each scan body,
+    # less their scan and the beta padding copy. With the scan model, the fit
+    # takes the fastest schedule and scan body on 157 of the B200 shapes and
+    # 155 of the GB300 ones, missing by at most 1.5% and 3.7% (GB300: one
+    # 8192-token sequence at 32 heads stays sequential, 275 us against 265 on
+    # the banded body).
+    ("sm_100a", "lower_bound_fp32_pool"): (23.0, 4.02, 10.3, 1.01),
+    ("sm_103a", "lower_bound_fp32_pool"): (22.1, 3.70, 8.9, 0.98),
 }
 # The model kinds whose composite estimate adds the scan of ``AFFINE_SCAN_MODEL_US``;
 # the composite fixed part of the other kinds covers their scan.
@@ -450,19 +450,31 @@ AFFINE_SCANNED_MODEL_KINDS = frozenset({"lower_bound_fp32_pool"})
 # banded body of the head-count route N (``_RENDERED_HEAD_ROUTES``, ceil(128 / N)
 # CTAs of N rows: 11 CTAs of 12 rows or 8 CTAs of 16 rows, with packed FMAs and
 # the carry broadcast from shared memory), and a scan-body route
-# (``_RENDERED_SCAN_BODY_ROUTES``) keys its own terms by its name. A window
+# (``_RENDERED_SCAN_BODY_ROUTES``) keys its own terms by its name: ``split_k``
+# keeps 32 CTAs of 4 rows but splits each window's 128-step reduction over the
+# CTA's four warps (another summation order, so other output bits). A window
 # costs about a fixed part plus a part per state row on the busiest SM: banded
 # rows cost far less, but one banded CTA has more of them. Fitted by least
-# squares on the scan kernels of the 203 composite runs per architecture above,
-# 2026-12-05 (rms 1.07 us on GB300, 1.12 on B200).
+# squares on the scan kernels of the forced-composite calls above (159 shapes
+# per architecture on each body), 2026-12-07 (rms 0.85 us on both).
 AFFINE_SCAN_MODEL_US: dict[str, tuple[float, dict[str, tuple[float, float]]]] = {
     "sm_100a": (
-        1.49,
-        {"rpw": (1.19, 0.85), "band12": (1.53, 0.57), "band16": (1.72, 0.76)},
+        1.10,
+        {
+            "rpw": (1.19, 0.85),
+            "band12": (1.50, 0.72),
+            "band16": (1.70, 0.81),
+            "split_k": (0.65, 0.37),
+        },
     ),
     "sm_103a": (
-        1.61,
-        {"rpw": (1.11, 0.74), "band12": (1.42, 0.50), "band16": (1.59, 0.67)},
+        1.24,
+        {
+            "rpw": (1.10, 0.76),
+            "band12": (1.39, 0.65),
+            "band16": (1.58, 0.72),
+            "split_k": (0.59, 0.34),
+        },
     ),
 }
 SMALL_BH_GROUP_SIZE = 8

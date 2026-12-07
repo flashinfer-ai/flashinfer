@@ -3199,25 +3199,29 @@ def test_bridge_calls_check_scale_and_seq_order(flash_kda_device):
 
 
 @pytest.mark.parametrize(
-    ("seq_lens", "composite", "scan_ctas"),
-    [([2048], True, 11), ([2048, 2048], True, 8), ([1024, 1024], False, None)],
+    ("seq_lens", "composite", "scan"),
+    [
+        ([2048], True, ("split_k", 32)),
+        ([2048, 2048], True, (None, 8)),
+        ([1024, 1024], False, None),
+    ],
     ids=["one-sequence", "two-sequences", "two-short-sequences"],
 )
 @pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_bounded_bridge_calls_take_the_faster_measured_schedule(
-    flash_kda_device, seq_lens, composite, scan_ctas
+    flash_kda_device, seq_lens, composite, scan
 ):
     """A bounded call on an FP32 pool with an explicit workspace takes the
     affine split composite where the ``lower_bound_fp32_pool`` cost model
     finds it faster than the sequential body, and the composite's scan takes
-    the body with the cheapest modelled window at the call's load.
+    the body with the cheapest modelled window at the call's load: a body of
+    the scan-body routes (``scan_body``) or a head-count route's CTAs.
 
-    At 8 heads, one 2048-token sequence takes the composite with the 11-CTA
-    banded scan (63.6 us instead of 71.5 on GB300, 67.5 instead of 74.7 on
-    B200), and two take it with the 8-CTA banded scan (67.2 instead of 71.9,
-    72.1 instead of 75.0). Two 1024-token sequences keep the sequential body
-    (41.2 instead of 60.2, 43.3 instead of 63.9). All match an FP64
-    recurrence.
+    At 8 heads, one 2048-token sequence takes the composite with the split-K
+    scan (59.2 us instead of 71.6 on GB300, 62.8 instead of 74.6 on B200), and
+    two take it with the 8-CTA banded scan (67.5 instead of 72.7, 72.8
+    instead of 76.0). Two 1024-token sequences keep the sequential body (41.4
+    instead of 59.4, 43.7 instead of 63.2). All match an FP64 recurrence.
     """
 
     num_heads = 8
@@ -3252,7 +3256,11 @@ def test_bounded_bridge_calls_take_the_faster_measured_schedule(
     prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
     assert ("affine" in str(prepared.schedule)) == composite, prepared.schedule
     if composite:
-        assert prepared._scan_ctas_per_head == scan_ctas
+        taken = (
+            getattr(prepared._scan_module, "scan_body", None),
+            prepared._scan_ctas_per_head,
+        )
+        assert taken == scan, prepared.schedule
     assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
     assert (
         _max_head_relative_error(
