@@ -33,6 +33,8 @@ from ..autotuner import AutoTuner
 from ..quantization.nvfp4_quantization_utils import _UNSET
 from ..utils import get_compute_capability
 from .api import (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     BackendOptions,
     CudnnFrostBf16Config,
     CudnnFrostMxfp8Config,
@@ -139,6 +141,7 @@ from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner
 from .backends.cudnn_frost.nvfp4.moe import CudnnFrostNvfp4MoeRunner
 from .backends.cudnn_frost.mxfp8_mxfp4.moe import CudnnFrostMxfp8Mxfp4MoeRunner
+from .backends.colonels.runner import ColonelsRunnerBF16, ColonelsRunnerFP8
 from .backends.frost_low_latency.runner import FrostLowLatencyRunner
 from .batch_invariant.runner import BatchInvariantMoeRunner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
@@ -148,6 +151,8 @@ from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
+    ColonelsRunnerBF16,
+    ColonelsRunnerFP8,
     SpecializedW4A16Runner,
     W4A16MxFp4LatentRunner,
     BatchInvariantMoeRunner,
@@ -203,7 +208,11 @@ _RunnerT = Union[
 ]
 
 # Map backend-config class -> runner class
+
+
 _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
+    ColonelsBf16Config: ColonelsRunnerBF16,
+    ColonelsFp8BlockConfig: ColonelsRunnerFP8,
     SpecializedW4A16Config: SpecializedW4A16Runner,
     W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
     BatchInvariantBf16Config: BatchInvariantMoeRunner,
@@ -409,15 +418,8 @@ class MoELayer:
                 f"runners: [{mvp}].{hint}{reasons}"
             )
 
-        # Cross-backend winner cache, keyed by token-count bucket, routing
-        # mode, eligible runners, and Prims-TS layout, bias, and finalization.
-        # See the MoELayer reuse contract (CR4): the
-        # fastest backend can differ across token-count buckets, so each bucket
-        # caches its own winner; the mode qualifier keeps a winner tuned for
-        # one routing input style (e.g. pre-routed → CuteDSL) from being
-        # dispatched a pack it cannot execute (FromLogits).
-        # Exact-shape automatic candidates can introduce arbitrarily many keys;
-        # retain only the 128 most recently used selections.
+        # Exact-shape candidates can introduce arbitrarily many winner keys.
+        # Retain only the 128 most recently used selections.
         self._winners: OrderedDict[tuple, Tuple[_RunnerT, Any]] = OrderedDict()
         # Backend key selected on the most recent call (introspection hook).
         self._last_winner_backend: Optional[str] = None
@@ -432,8 +434,8 @@ class MoELayer:
 
         Only runners that support this pack's ``routing_input_mode`` compete —
         not every backend has an in-kernel router — and the winner is cached
-        per token-count bucket, routing mode, eligible runners, and effective
-        Prims-TS layout, bias, and finalization mode. Repeated calls reuse the winner.
+        per token-count bucket, activation width, routing mode, eligible runners,
+        and effective Prims-TS layout, bias, and finalization mode.
         Candidate pools containing Frost low-latency use exact token counts
         because their bounded tactics need not cover every row in a bucket.
 
@@ -490,7 +492,13 @@ class MoELayer:
             for runner in runners
             if isinstance(runner, PrimsTsRunner)
         )
-        winner_key = (bucket, mode, eligible, prims_modes)
+        winner_key = (
+            bucket,
+            act_pack.hidden_states_q.shape[1],
+            mode,
+            eligible,
+            prims_modes,
+        )
         winner = self._winners.get(winner_key)
         inputs = None
         if winner is not None and isinstance(cached_runner := winner[0], PrimsTsRunner):
