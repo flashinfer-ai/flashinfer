@@ -3568,10 +3568,27 @@ def testBatchMLAPagedAttentionWrapper(args):
     if sparse_mla_top_k > 0:
         for backend in ("fa2", "fa3", "cutlass", "cute-dsl", "prims-ts"):
             _drop_backend(backends, backend, "does not support --sparse_mla_top_k")
-        if "cudnn" in backends and args.enable_pdl:
-            _drop_backend(
-                backends, "cudnn", "does not support --enable_pdl with sparse MLA"
-            )
+        if "cudnn" in backends:
+            if args.enable_pdl:
+                _drop_backend(
+                    backends, "cudnn", "does not support --enable_pdl with sparse MLA"
+                )
+            elif num_qo_heads != 64:
+                _drop_backend(
+                    backends,
+                    "cudnn",
+                    f"requires 64 query heads for sparse MLA; got {num_qo_heads}",
+                )
+            elif q_dtype != torch.bfloat16 or kv_dtype != torch.bfloat16:
+                _drop_backend(
+                    backends, "cudnn", "requires BF16 query and KV cache for sparse MLA"
+                )
+            elif head_dim_ckv != 512 or head_dim_kpe not in (0, 64):
+                _drop_backend(
+                    backends,
+                    "cudnn",
+                    "requires head_dim_ckv=512 and head_dim_kpe in {0, 64} for sparse MLA",
+                )
     if use_sinks:
         for backend in ("fa2", "fa3", "cutlass", "prims-ts", "cudnn"):
             _drop_backend(backends, backend, "does not support --sinks")
