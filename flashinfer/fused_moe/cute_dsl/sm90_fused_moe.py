@@ -330,7 +330,7 @@ def cute_dsl_fused_moe_bf16(
     bucket (:meth:`~.sm90_tuner.CuteDslFusedMoESm90Runner.get_valid_tactics`)
     is profiled and the per-bucket winner is cached; outside it the cached
     winner (or the fixed default, :data:`~.sm90_tuner.DEFAULT_SM90_MOE_TACTIC`:
-    tile 128, 64-wide N tiles, cluster (1, 1), N-major walks) dispatches. An
+    tile 128, 128-wide N tiles, cluster (1, 1), N-major walks) dispatches. An
     explicit ``tactic`` bypasses the tuner::
 
         with autotune(True):
