@@ -2181,6 +2181,12 @@ class AutoTuner:
             set()
         )
         self._logged_cache_miss_no_op_data: set[str] = set()
+        # (custom_op, input_shapes) -> (tuning_config, nearest profile) of
+        # inference misses, so that counting a repeated miss stays cheap.
+        self._cache_miss_profiles: dict[
+            tuple[str, tuple[tuple[int, ...], ...]],
+            tuple[TuningConfig, tuple[tuple[int, ...], ...]],
+        ] = {}
         # Per-op memo of _has_tune_data's in-memory scan, valid for one value of
         # _dirty_seq (every winner publication bumps it; clear_cache resets it
         # and empties this memo).
@@ -3388,12 +3394,23 @@ class AutoTuner:
 
                     # Count the miss, so that a caller can check after warm-up
                     # (or at shutdown) which ops ran on their fallback tactic.
-                    try:
-                        miss_profile = self._find_nearest_profile(
-                            input_shapes, tuning_config
+                    memo_key = (custom_op, input_shapes)
+                    memo = self._cache_miss_profiles.get(memo_key)
+                    if memo is not None and memo[0] is tuning_config:
+                        miss_profile = memo[1]
+                    else:
+                        try:
+                            miss_profile = self._find_nearest_profile(
+                                input_shapes, tuning_config
+                            )
+                        except Exception:
+                            miss_profile = tuple(tuple(s) for s in input_shapes)
+                        if len(self._cache_miss_profiles) >= 4096:
+                            self._cache_miss_profiles.clear()
+                        self._cache_miss_profiles[memo_key] = (
+                            tuning_config,
+                            miss_profile,
                         )
-                    except Exception:
-                        miss_profile = tuple(tuple(s) for s in input_shapes)
                     self.stats.cache_misses += 1
                     self.stats.cache_miss_config_collection.setdefault(
                         custom_op, set()
@@ -3423,9 +3440,8 @@ class AutoTuner:
                     # Both probes are O(cache size); `or` short-circuits, and the
                     # file scan is skipped entirely when no config file is loaded.
                     file_key_op_prefix = f"({repr(custom_op)}, "
-                    has_tune_data = any(
-                        k.custom_op == custom_op for k in self._winner_cache()
-                    ) or (
+                    winners = self._winner_cache()
+                    has_tune_data = any(k.custom_op == custom_op for k in winners) or (
                         not self._isolate_legacy_configs
                         and bool(self._file_configs)
                         and any(
@@ -3433,13 +3449,7 @@ class AutoTuner:
                         )
                     )
                     if has_tune_data:
-                        try:
-                            signature = self._find_nearest_profile(
-                                input_shapes, tuning_config
-                            )
-                        except Exception:
-                            signature = tuple(tuple(s) for s in input_shapes)
-                        warn_key = (custom_op, signature)
+                        warn_key = (custom_op, miss_profile)
                         if warn_key not in self._logged_cache_miss_oor:
                             self._logged_cache_miss_oor.add(warn_key)
                             logger.warning(
@@ -3452,7 +3462,11 @@ class AutoTuner:
                                 f"pass to avoid this perf cliff."
                             )
                     else:
-                        if custom_op not in self._logged_cache_miss_no_op_data:
+                        # Users who never tune take this branch on every call:
+                        # scan for other ops' data only when there is any.
+                        if custom_op not in self._logged_cache_miss_no_op_data and (
+                            self._file_configs or winners
+                        ):
                             tuned_ops = self._ops_with_tune_data()
                             if tuned_ops:
                                 self._logged_cache_miss_no_op_data.add(custom_op)
@@ -5816,6 +5830,7 @@ class AutoTuner:
             self._logged_file_hits.clear()
             self._logged_cache_miss_oor.clear()
             self._logged_cache_miss_no_op_data.clear()
+            self._cache_miss_profiles.clear()
             self._tune_data_memo.clear()
             self._dirty = False
             self._dirty_seq = 0

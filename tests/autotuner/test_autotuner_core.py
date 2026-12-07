@@ -577,6 +577,39 @@ def test_choose_one_inference_is_silent_without_any_tuned_data():
     assert warn.call_count == 0
 
 
+def test_choose_one_inference_miss_path_stays_cheap_without_tuned_data():
+    """Without tuned data, a miss does not scan for other ops' data; a repeated
+    miss reuses its profile, which the out-of-range warning also uses."""
+    tuner = reset_autotuner()
+    runner = DummyRunner()
+    config = TuningConfig()
+    inputs = [torch.empty((4, 8), dtype=torch.float32)]
+    with (
+        patch.object(
+            tuner, "_ops_with_tune_data", wraps=tuner._ops_with_tune_data
+        ) as scan,
+        patch.object(
+            tuner, "_find_nearest_profile", wraps=tuner._find_nearest_profile
+        ) as nearest,
+        patch.object(autotuner_module.logger, "warning") as warn,
+    ):
+        for _ in range(3):
+            tuner.choose_one("dummy", [runner], config, inputs)
+        assert scan.call_count == 0
+        assert nearest.call_count == 1  # one profile per op and shapes
+
+        key = AutoTuner._get_cache_key("dummy", runner, (inputs[0].shape,), config)
+        tuner.profiling_cache[key] = (2, None)
+        nearest.reset_mock()
+        other_inputs = [torch.empty((6, 8), dtype=torch.float32)]
+        tuner.choose_one("dummy", [runner], config, other_inputs)
+        tuner.choose_one("dummy", [runner], config, other_inputs)
+        assert nearest.call_count == 1
+    assert tuner.stats.cache_misses == 5
+    assert warn.call_count == 1
+    assert "outside the tuning" in warn.call_args.args[0]
+
+
 def test_choose_one_tuning_selects_best_tactic_and_populates_cache(monkeypatch):
     """Tuning path should select lowest-profile-time tactic and cache result."""
     tuner = reset_autotuner()
