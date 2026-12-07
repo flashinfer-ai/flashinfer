@@ -420,6 +420,14 @@ def test_generated_plans_bind_from_the_shipped_plans():
                 assert (kind == "parameter") == (shipped[name] == "parameter"), where
 
 
+def test_runtime_bound_buffers_are_the_typed_state_pointers_a_launch_binds():
+    """The buffers of ``RUNTIME_BOUND_ARGS`` are the typed state pointers that
+    the fused M128 launch binds (``_typed_state_pointer_args``), so a plan that
+    names one always finds it bound."""
+    buffers = {name for kind, name in runtime.RUNTIME_BOUND_ARGS if kind == "buffer"}
+    assert set(runtime._typed_state_pointer_args(None, None, None)) == buffers
+
+
 @requires_programs
 @pytest.mark.parametrize("arch", sorted(registry.ARCHES))
 def test_factory_resolves_a_head_count_through_the_head_routes(monkeypatch, arch):

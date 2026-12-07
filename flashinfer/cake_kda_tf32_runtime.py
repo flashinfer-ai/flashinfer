@@ -6085,14 +6085,22 @@ def _affine_window_table(
 
 # Arguments a launch binds itself for the generated programs whose plans name
 # them (no shipped module plan does): the tensor map of the caller's FP32
-# final state that a program built with final_state_warp_tma stores through.
-RUNTIME_BOUND_ARGS = (("tma_buffer", "final_state_f32_tma"),)
+# final state that a program built with final_state_warp_tma stores through,
+# and the state indices, checkpoint rows and checkpoint row table that the
+# fused M128 programs take as typed pointers (``_typed_state_pointer_args``).
+RUNTIME_BOUND_ARGS = (
+    ("tma_buffer", "final_state_f32_tma"),
+    ("buffer", "state_indices"),
+    ("buffer", "state_indices64"),
+    ("buffer", "state_checkpoints"),
+    ("buffer", "checkpoint_cu_starts"),
+)
 
 
 def _takes_final_state_tma(module) -> bool:
     """``module`` stores the FP32 final state through ``final_state_f32_tma``."""
     plan = getattr(module, "_arg_plan", ())
-    return any(name == RUNTIME_BOUND_ARGS[0][1] for _kind, name in plan)
+    return any(name == "final_state_f32_tma" for _kind, name in plan)
 
 
 def _gathers_window_indices(launch) -> bool:
