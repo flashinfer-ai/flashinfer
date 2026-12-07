@@ -788,9 +788,10 @@ def _make_program(
         slot_k: Int32,
         h0: Int32,
     ):
-        """Load one expert's 8 FP32 norm scales; masked expert IDs yield zero."""
+        """Load one expert's 8 FP32 norm scales and validity flag (0/1)."""
         num_local_experts = gNw.shape[0]
         expert_id = cutlass.Int32(gTopkIds[tok_idx, slot_k])
+        valid = cutlass.Int32(0)
         s0 = cutlass.Float32(0.0)
         s1 = cutlass.Float32(0.0)
         s2 = cutlass.Float32(0.0)
@@ -800,6 +801,7 @@ def _make_program(
         s6 = cutlass.Float32(0.0)
         s7 = cutlass.Float32(0.0)
         if expert_id >= 0 and expert_id < num_local_experts:
+            valid = cutlass.Int32(1)
             row_off = expert_id * h_dim + h0
             a0, a1, a2, a3 = ld_global_v4(gNw.iterator + row_off)
             b0, b1, b2, b3 = ld_global_v4(gNw.iterator + (row_off + 4))
@@ -820,7 +822,7 @@ def _make_program(
                 s5 = s5 + gain_center
                 s6 = s6 + gain_center
                 s7 = s7 + gain_center
-        return (s0, s1, s2, s3, s4, s5, s6, s7)
+        return valid, (s0, s1, s2, s3, s4, s5, s6, s7)
 
     def sum_ranks(rows):
         """FP32 sum of one expert's BF16 rows, in the given (rank) order."""
@@ -1029,7 +1031,7 @@ def _make_program(
         ssq = []
         for ko in cutlass.range_constexpr(NLOC):
             if cutlass.const_expr(per_expert_norm and mode == 1):
-                nw_k = load_expert_scale(
+                _, nw_k = load_expert_scale(
                     gNw, gTopkIds, tok, cutlass.Int32(my_experts[ko]), h0
                 )
                 ssq.append(warp_ssq(packed[ko], nw_k))
@@ -1043,18 +1045,41 @@ def _make_program(
 
         # ---- routing-weight multiply and ordered accumulation of the experts
         # this rank owns
-        accs = [cutlass.Float32(0.0) for _ in range(8)]
+        a0 = cutlass.Float32(0.0)
+        a1 = cutlass.Float32(0.0)
+        a2 = cutlass.Float32(0.0)
+        a3 = cutlass.Float32(0.0)
+        a4 = cutlass.Float32(0.0)
+        a5 = cutlass.Float32(0.0)
+        a6 = cutlass.Float32(0.0)
+        a7 = cutlass.Float32(0.0)
         for ko in cutlass.range_constexpr(NLOC):
             wk = ew[my_experts[ko]]
             if cutlass.const_expr(per_expert_norm):
-                nw_k = load_expert_scale(
+                valid_k, nw_k = load_expert_scale(
                     gNw, gTopkIds, tok, cutlass.Int32(my_experts[ko]), h0
                 )
-                y = norm_row(packed[ko], srstd[ko], nw_k)
+                if valid_k == 1:
+                    y = norm_row(packed[ko], srstd[ko], nw_k)
+                    a0 = a0 + y[0] * wk
+                    a1 = a1 + y[1] * wk
+                    a2 = a2 + y[2] * wk
+                    a3 = a3 + y[3] * wk
+                    a4 = a4 + y[4] * wk
+                    a5 = a5 + y[5] * wk
+                    a6 = a6 + y[6] * wk
+                    a7 = a7 + y[7] * wk
             else:
                 y = norm_row(packed[ko], srstd[ko], nw)
-            for i in cutlass.range_constexpr(8):
-                accs[i] = accs[i] + y[i] * wk
+                a0 = a0 + y[0] * wk
+                a1 = a1 + y[1] * wk
+                a2 = a2 + y[2] * wk
+                a3 = a3 + y[3] * wk
+                a4 = a4 + y[4] * wk
+                a5 = a5 + y[5] * wk
+                a6 = a6 + y[6] * wk
+                a7 = a7 + y[7] * wk
+        accs = [a0, a1, a2, a3, a4, a5, a6, a7]
 
         if cutlass.const_expr(comm and not token_owner):
             gm = gen % NGEN
@@ -1378,7 +1403,7 @@ def _make_program(
             ssq = []
             for jj in cutlass.range_constexpr(NJ):
                 if cutlass.const_expr(per_expert_norm and mode == 1):
-                    nw_j = load_expert_scale(gNw, gTopkIds, t_own, d + jj * XP, h0)
+                    _, nw_j = load_expert_scale(gNw, gTopkIds, t_own, d + jj * XP, h0)
                     ssq.append(warp_ssq(packed[jj], nw_j))
                 else:
                     ssq.append(warp_ssq(packed[jj], nw))
@@ -1390,18 +1415,40 @@ def _make_program(
 
             if cutlass.const_expr(XP == 1):
                 # every expert is in registers: combine in expert order here
-                acc = [cutlass.Float32(0.0) for _ in range(8)]
+                a0 = cutlass.Float32(0.0)
+                a1 = cutlass.Float32(0.0)
+                a2 = cutlass.Float32(0.0)
+                a3 = cutlass.Float32(0.0)
+                a4 = cutlass.Float32(0.0)
+                a5 = cutlass.Float32(0.0)
+                a6 = cutlass.Float32(0.0)
+                a7 = cutlass.Float32(0.0)
                 for jj in cutlass.range_constexpr(NJ):
                     if cutlass.const_expr(per_expert_norm):
-                        nw_j = load_expert_scale(
+                        valid_j, nw_j = load_expert_scale(
                             gNw, gTopkIds, t_own, cutlass.Int32(jj), h0
                         )
-                        y = norm_row(packed[jj], srstd[jj], nw_j)
+                        if valid_j == 1:
+                            y = norm_row(packed[jj], srstd[jj], nw_j)
+                            a0 = a0 + y[0] * ew[jj]
+                            a1 = a1 + y[1] * ew[jj]
+                            a2 = a2 + y[2] * ew[jj]
+                            a3 = a3 + y[3] * ew[jj]
+                            a4 = a4 + y[4] * ew[jj]
+                            a5 = a5 + y[5] * ew[jj]
+                            a6 = a6 + y[6] * ew[jj]
+                            a7 = a7 + y[7] * ew[jj]
                     else:
                         y = norm_row(packed[jj], srstd[jj], nw)
-                    for i in cutlass.range_constexpr(8):
-                        acc[i] = acc[i] + y[i] * ew[jj]
-                publish_row(acc, gOut, t_own, gm, slot, h0)
+                        a0 = a0 + y[0] * ew[jj]
+                        a1 = a1 + y[1] * ew[jj]
+                        a2 = a2 + y[2] * ew[jj]
+                        a3 = a3 + y[3] * ew[jj]
+                        a4 = a4 + y[4] * ew[jj]
+                        a5 = a5 + y[5] * ew[jj]
+                        a6 = a6 + y[6] * ew[jj]
+                        a7 = a7 + y[7] * ew[jj]
+                publish_row([a0, a1, a2, a3, a4, a5, a6, a7], gOut, t_own, gm, slot, h0)
             else:
                 for jj in cutlass.range_constexpr(NJ):
                     k = d + jj * XP
@@ -1409,15 +1456,39 @@ def _make_program(
                     for kk in cutlass.range_constexpr(1, K_EXPERTS):
                         if k == kk:
                             wk = ew[kk]
+                    y0 = cutlass.Int32(0)
+                    y1 = cutlass.Int32(0)
+                    y2 = cutlass.Int32(0)
+                    y3 = cutlass.Int32(0)
+                    y4 = cutlass.Int32(0)
+                    y5 = cutlass.Int32(0)
+                    y6 = cutlass.Int32(0)
+                    y7 = cutlass.Int32(0)
                     if cutlass.const_expr(per_expert_norm):
-                        nw_j = load_expert_scale(gNw, gTopkIds, t_own, k, h0)
-                        normed = norm_row(packed[jj], srstd[jj], nw_j)
+                        valid_j, nw_j = load_expert_scale(gNw, gTopkIds, t_own, k, h0)
+                        if valid_j == 1:
+                            normed = norm_row(packed[jj], srstd[jj], nw_j)
+                            y0 = bitcast_f32_i32(normed[0] * wk)
+                            y1 = bitcast_f32_i32(normed[1] * wk)
+                            y2 = bitcast_f32_i32(normed[2] * wk)
+                            y3 = bitcast_f32_i32(normed[3] * wk)
+                            y4 = bitcast_f32_i32(normed[4] * wk)
+                            y5 = bitcast_f32_i32(normed[5] * wk)
+                            y6 = bitcast_f32_i32(normed[6] * wk)
+                            y7 = bitcast_f32_i32(normed[7] * wk)
                     else:
                         normed = norm_row(packed[jj], srstd[jj], nw)
-                    y = [bitcast_f32_i32(v * wk) for v in normed]
+                        y0 = bitcast_f32_i32(normed[0] * wk)
+                        y1 = bitcast_f32_i32(normed[1] * wk)
+                        y2 = bitcast_f32_i32(normed[2] * wk)
+                        y3 = bitcast_f32_i32(normed[3] * wk)
+                        y4 = bitcast_f32_i32(normed[4] * wk)
+                        y5 = bitcast_f32_i32(normed[5] * wk)
+                        y6 = bitcast_f32_i32(normed[6] * wk)
+                        y7 = bitcast_f32_i32(normed[7] * wk)
                     yp = py + ((slot * K_EXPERTS + k) * h_dim + h0)
-                    st_global_v4(yp, y[0], y[1], y[2], y[3])
-                    st_global_v4(yp + 4, y[4], y[5], y[6], y[7])
+                    st_global_v4(yp, y0, y1, y2, y3)
+                    st_global_v4(yp + 4, y4, y5, y6, y7)
 
                 # ---- C: the slot's last expert CTA on this band combines them
                 cute.arch.fence_acq_rel_gpu()
@@ -1734,14 +1805,17 @@ def _check_backend(backend: str) -> None:
         raise ValueError(f"backend must be one of {_BACKENDS}, got {backend!r}")
 
 
+def _is_valid_hidden_size(hidden_size: Any) -> bool:
+    return (
+        not isinstance(hidden_size, bool)
+        and isinstance(hidden_size, int)
+        and _MIN_H_DIM <= hidden_size <= _MAX_H_DIM
+        and hidden_size % _H_DIM_MULTIPLE == 0
+    )
+
+
 def _check_hidden_size(hidden_size: int) -> None:
-    if (
-        isinstance(hidden_size, bool)
-        or not isinstance(hidden_size, int)
-        or hidden_size < _MIN_H_DIM
-        or hidden_size > _MAX_H_DIM
-        or hidden_size % _H_DIM_MULTIPLE != 0
-    ):
+    if not _is_valid_hidden_size(hidden_size):
         raise ValueError(
             f"hidden_size must be a multiple of {_H_DIM_MULTIPLE} in "
             f"[{_MIN_H_DIM}, {_MAX_H_DIM}], got {hidden_size!r}"
@@ -1766,8 +1840,8 @@ def init_tp_moe_finalize_rmsnorm(
     verdict: whether a prepared backend serves the group.
     """
     _check_backend(backend)
-    _check_hidden_size(hidden_size)
     if _WS.initialized:
+        _check_hidden_size(hidden_size)
         if group is not None and group is not _WS.group:
             raise RuntimeError(
                 "TP MoE finalize is already initialized for another group"
@@ -1785,22 +1859,37 @@ def init_tp_moe_finalize_rmsnorm(
     import torch.distributed as dist
 
     if group is None:
+        if not dist.is_initialized():
+            _check_hidden_size(hidden_size)
         group = dist.group.WORLD
     world_size = dist.get_world_size(group)
     if world_size <= 1 or K_EXPERTS % world_size != 0:
+        _check_hidden_size(hidden_size)
         _WS.group = group
         _WS.backend = backend
         _WS.h_dim = hidden_size
         _WS.initialized = True
         return False
 
+    # Validate hidden_size collectively so one rank passing an invalid width
+    # cannot strand other ranks waiting in the collective.
     device = torch.device("cuda", torch.accelerator.current_device_index())
+    valid_local = _is_valid_hidden_size(hidden_size)
+    safe_width = hidden_size if valid_local else H_DIM
     width_check = torch.tensor(
-        [hidden_size, -hidden_size], dtype=torch.int64, device=device
+        [0 if valid_local else 1, safe_width, -safe_width],
+        dtype=torch.int64,
+        device=device,
     )
     dist.all_reduce(width_check, op=dist.ReduceOp.MAX, group=group)
-    largest = int(width_check[0].item())
-    smallest = -int(width_check[1].item())
+    if int(width_check[0].item()) != 0:
+        if not valid_local:
+            _check_hidden_size(hidden_size)
+        raise ValueError(
+            "another rank passed an invalid hidden_size to init_tp_moe_finalize_rmsnorm"
+        )
+    largest = int(width_check[1].item())
+    smallest = -int(width_check[2].item())
     if largest != hidden_size or smallest != hidden_size:
         raise ValueError(
             "all ranks must initialize TP MoE finalize with the same hidden_size; "

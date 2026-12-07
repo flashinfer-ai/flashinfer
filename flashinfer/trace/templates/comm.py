@@ -47,10 +47,12 @@ def _tp_moe_finalize_rmsnorm_reference(
         rows = rows.reshape(num_tokens, num_experts, hidden_size)
         rows = rows.masked_fill(~valid.reshape(num_tokens, num_experts, 1), 0)
     rows = rows.to(torch.float32)
+    valid_expert = None
     if norm_weight.ndim == 2:
         if topk_ids is None:
             raise ValueError("2-D norm_weight requires topk_ids")
         num_local_experts = norm_weight.shape[0]
+        valid_expert = (topk_ids >= 0) & (topk_ids < num_local_experts)
         if num_local_experts == 0:
             scale = torch.zeros(
                 (num_tokens, num_experts, hidden_size),
@@ -58,7 +60,6 @@ def _tp_moe_finalize_rmsnorm_reference(
                 device=norm_weight.device,
             )
         else:
-            valid_expert = (topk_ids >= 0) & (topk_ids < num_local_experts)
             safe_ids = topk_ids.clamp(0, num_local_experts - 1).to(torch.int64)
             scale = norm_weight[safe_ids].to(torch.float32) + float(gain_center)
             scale = scale.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
@@ -70,11 +71,10 @@ def _tp_moe_finalize_rmsnorm_reference(
     normalized = rows * inv_rms
     if not weight_before_norm:
         normalized = normalized * scale
-    return (
-        normalized.mul(expert_weights.to(torch.float32).unsqueeze(-1))
-        .sum(dim=1)
-        .to(torch.bfloat16)
-    )
+    weighted = normalized.mul(expert_weights.to(torch.float32).unsqueeze(-1))
+    if valid_expert is not None:
+        weighted = weighted.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
+    return weighted.sum(dim=1).to(torch.bfloat16)
 
 
 tp_moe_finalize_rmsnorm_trace = TraceTemplate(

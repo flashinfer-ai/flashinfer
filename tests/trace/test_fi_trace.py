@@ -916,6 +916,48 @@ def test_tp_moe_finalize_rmsnorm_per_expert_fi_trace():
     assert defn["inputs"]["norm_weight"]["dtype"] == "float32"
     assert defn["inputs"]["topk_ids"]["dtype"] == "int32"
 
+    # Masked topk_ids pointing at a valid physical row containing NaN must not
+    # contaminate the output under either weight_before_norm mode.
+    from flashinfer.trace.templates.comm import _tp_moe_finalize_rmsnorm_reference
+
+    gen = torch.Generator().manual_seed(0)
+    rows = torch.randn(16, 64, dtype=torch.bfloat16, generator=gen)
+    rows[2] = float("nan")
+    idx = torch.arange(16, dtype=torch.int32).view(2, 8)
+    weights = torch.full((2, 8), 0.125, dtype=torch.float32)
+    scales = torch.randn(4, 64, dtype=torch.float32, generator=gen)
+    ids = torch.arange(16, dtype=torch.int32).view(2, 8) % 4
+    ids[0, 2] = -1
+    clean_rows = rows.clone()
+    clean_rows[2] = 0.0
+    clean_weights = weights.clone()
+    clean_weights[0, 2] = 0.0
+    clean_ids = ids.clone()
+    clean_ids[0, 2] = 0
+    for weight_before_norm in (False, True):
+        actual = _tp_moe_finalize_rmsnorm_reference(
+            rows,
+            weights,
+            idx,
+            scales,
+            1e-6,
+            0.0,
+            weight_before_norm,
+            topk_ids=ids,
+        )
+        expected = _tp_moe_finalize_rmsnorm_reference(
+            clean_rows,
+            clean_weights,
+            idx,
+            scales,
+            1e-6,
+            0.0,
+            weight_before_norm,
+            topk_ids=clean_ids,
+        )
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
 
 # ---------------------------------------------------------------------------
 # sampling

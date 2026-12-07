@@ -72,6 +72,7 @@ def _reference(
             total += peer.float()
         reduced[start : start + 32] = total.bfloat16()
     rows = reduced.float()
+    valid_expert = None
     if norm_weight.ndim == 2:
         assert topk_ids is not None
         num_local_experts = norm_weight.shape[0]
@@ -89,9 +90,12 @@ def _reference(
         normalized *= scale
     result = torch.zeros_like(normalized[:, 0])
     for expert in range(TOPK):
-        result += normalized[:, expert] * expert_weights[:, expert].float().unsqueeze(
+        contrib = normalized[:, expert] * expert_weights[:, expert].float().unsqueeze(
             -1
         )
+        if valid_expert is not None:
+            contrib = contrib.masked_fill(~valid_expert[:, expert].unsqueeze(-1), 0.0)
+        result += contrib
     return result.bfloat16()
 
 
@@ -1387,10 +1391,14 @@ def _per_expert_h8192_worker(
                 generator=shared,
             )
             # Duplicate expert IDs on token 0 and masked logical slots.
+            # Point masked slots' valid physical rows to NaN so any implementation
+            # that multiplies NaN by a zero scale instead of skipping the slot fails.
             topk_ids[0, 1] = topk_ids[0, 0]
             topk_ids[0, 5] = topk_ids[0, 0]
             topk_ids[0, 2] = -1
+            rows[int(indices[0, 2].item()), :hidden_size] = float("nan")
             topk_ids[-1, 6] = num_local_experts
+            rows[int(indices[-1, 6].item()), :hidden_size] = float("nan")
 
             weights = torch.rand(
                 num_tokens,
@@ -1476,7 +1484,12 @@ def _per_expert_h8192_worker(
                         generator=shared,
                     )
                     new_topk[0, 1] = new_topk[0, 0]
-                    new_topk[0, 4] = -1
+                    if replay == 0:
+                        # Keep the same masked slots whose physical rows contain NaN.
+                        new_topk[0, 2] = -1
+                        new_topk[-1, 6] = num_local_experts
+                    else:
+                        new_topk[0, 4] = -1
                     topk_ids.copy_(new_topk)
                     if replay > 0:
                         partial.normal_(generator=local)
@@ -1485,6 +1498,9 @@ def _per_expert_h8192_worker(
                         )
                         if rank == 0:
                             new_indices[0, 3] = -1
+                        new_rows[int(new_indices[0, 4].item()), :hidden_size] = float(
+                            "nan"
+                        )
                         rows.copy_(new_rows)
                         indices.copy_(new_indices)
                     graph.replay()
@@ -1695,12 +1711,16 @@ def _auto_backend_per_expert_4096_worker(
 
 
 def _hidden_size_mismatch_worker(
-    local_rank: int, master_port: int | None, world_size: int
+    local_rank: int,
+    master_port: int | None,
+    world_size: int,
+    rank0_hidden: int,
+    other_hidden: int,
 ) -> None:
     _init_group(local_rank, master_port, world_size)
     try:
-        hidden_size = 4096 if dist.get_rank() == 0 else 8192
-        with pytest.raises(ValueError, match="same hidden_size"):
+        hidden_size = rank0_hidden if dist.get_rank() == 0 else other_hidden
+        with pytest.raises(ValueError, match="hidden_size"):
             init_tp_moe_finalize_rmsnorm(backend="cute", hidden_size=hidden_size)
     finally:
         dist.destroy_process_group()
@@ -1762,7 +1782,13 @@ def test_tp_moe_finalize_rmsnorm_auto_backend_per_expert_4096(world_size: int) -
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("world_size", [2])
-def test_tp_moe_finalize_rmsnorm_hidden_size_mismatch_raises(world_size: int) -> None:
+@pytest.mark.parametrize(
+    ("rank0_hidden", "other_hidden"),
+    [(4096, 8192), (4097, 8192)],
+)
+def test_tp_moe_finalize_rmsnorm_hidden_size_mismatch_raises(
+    world_size: int, rank0_hidden: int, other_hidden: int
+) -> None:
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("TP MoE finalize requires SM100, SM103, or SM107")
     if "LOCAL_RANK" in os.environ:
@@ -1770,13 +1796,19 @@ def test_tp_moe_finalize_rmsnorm_hidden_size_mismatch_raises(world_size: int) ->
             pytest.skip("different torchrun world size")
         _run_env_worker(
             _hidden_size_mismatch_worker,
-            (int(os.environ["LOCAL_RANK"]), None, world_size),
+            (
+                int(os.environ["LOCAL_RANK"]),
+                None,
+                world_size,
+                rank0_hidden,
+                other_hidden,
+            ),
         )
     else:
         if torch.cuda.device_count() < world_size:
             pytest.skip(f"{world_size} GPUs are required")
         mp.spawn(
             _hidden_size_mismatch_worker,
-            args=(_free_port(), world_size),
+            args=(_free_port(), world_size, rank0_hidden, other_hidden),
             nprocs=world_size,
         )
