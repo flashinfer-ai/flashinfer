@@ -119,10 +119,11 @@ experts of at least 4 MiB (`DIE_LARGE_EXPERT`; smaller ones keep the ordinary
 layout and gain nothing), batches long enough for the long-batch path
 (`schedule.select_schedule`: M x topk >= 8192 and enough routes per expert;
 M >= 2048 on the test shapes), and most where the GPU runs at its power
-limit (sustained large batches, as in prefill; over all M = 1-16384 the
-geometric mean is 0.955-0.97x at the power limit, 0.993-0.997x in short
-bursts). A workload that is mostly M <= 4 (decode) gains nothing and pays
-up to 2.5% with `"split"`; `"copy"` avoids that if the memory is there.
+limit (sustained large batches, as in prefill; geometric mean 0.955-0.97x
+over the cells that reach the power limit, M >= 2048 and a few at 1024;
+over all M = 1-16384 in short bursts 0.993-0.997x). A workload that is
+mostly M <= 4 (decode) gains nothing and pays up to 2.5% with `"split"`;
+`"copy"` avoids that if the memory is there.
 
 A requested layout is not guaranteed on SM107 either: where the SM-to-die
 probe fails (`locality.sm_table` returns None) the view keeps the ordinary

@@ -219,14 +219,17 @@ def long_by_die(
     shapes with experts of at least 4 MiB (``split_layout``; per-token and per-tensor input, both finalize settings),
     the split layout against the ordinary weights at M = 2048-16384: GB300 0.94-0.995x in short bursts, 0.93-0.999x at
     the power limit (Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x in short bursts, level at the power limit); GB200
-    0.90-1.00x in both. The gain is energy, so it is largest at the power limit (geometric mean over M = 1-16384 about
-    0.97x on GB300, 0.955x on GB200; in short bursts 0.993-0.997x). The split layout itself costs the short batches
-    and the direct path (read off-die, below): 0.99-1.01x at M = 8-1024, up to 1.025x at M <= 4.
+    0.90-1.00x in both. The gain is energy, so it is largest at the power limit (geometric mean over the cells that
+    reach it, M >= 2048 and a few at 1024: about 0.97x on GB300, 0.955x on GB200; over M = 1-16384 in short bursts
+    0.993-0.997x). The split layout itself costs the short batches and the direct path (read off-die, below):
+    0.99-1.01x at M = 8-1024, up to 1.025x at M <= 4.
 
     Not by die:
     - the short batches: at M = 2-8 1-5% slower (bound by the weights' DRAM traffic with many bytes in flight: the own
       die's lower latency does not help), at M = 16-2048 level;
-    - the gate/up of a non-gated activation from DIE_GU_NONGATED_RPE routes per expert (``die_gate_up``).
+    - the gate/up of a non-gated activation from DIE_GU_NONGATED_RPE routes per expert (``die_gate_up``);
+    - after a CTA-pair gate/up, a down other than the token-major CTA pairs: it skips the empty row blocks of the
+      pairs' padding (``GroupedGemm(skip_empty)``), which the per-die tile lists do not.
     Each die takes half of the tiles: by die both dies' throughput is about equal (80 or 72 SMs), so lists balanced by
     the dies' SM counts were slower (the larger die ended last).
 
@@ -253,6 +256,10 @@ class DieRules:
         self.sm107, self.device_smem = sm107, device_smem
         # the long batches' 1-CTA token-major down by die (long_down_smem): sm_107a bn 256, else the default
         self.long_down_bn = 256 if sm107 else None
+        # whether a batch's geometry (direct or grouped, row padding, CTA pairs) over the split layout can differ from
+        # the ordinary weights': on sm_107a (split_direct, die_schedule's pair limits and long downs); SM100 / SM103
+        # run by die with the ordinary weights' tiles and CTA pairs
+        self.changes_geometry = sm107
 
     @staticmethod
     def claim_words(sms):

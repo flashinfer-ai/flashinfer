@@ -360,9 +360,10 @@ def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
 
     - "split" (or True): the split layout only (4-D w1 / w1_sf, w2 / w2_sf; the caller drops ``w``): one copy, read
       by every path through remapped tiles. The kernels outside the die schedule then read each tile from one die's
-      memory rather than from both; so the short batches run by die and the unit direct path keeps one wave
-      (``schedule_die.die_schedule(split)``, ``split_direct``; not the per-token direct path), and experts smaller than
-      ``schedule_die.DIE_LARGE_EXPERT`` keep the ordinary layout (``split_layout``);
+      memory rather than from both; so on sm_107a the short batches run by die and the unit direct path keeps one
+      wave (``schedule_die.die_schedule(split)``, ``split_direct``; not the per-token direct path), while SM100 /
+      SM103 run them off-die (up to 1.025x the time at M <= 4); experts smaller than ``schedule_die.DIE_LARGE_EXPERT``
+      keep the ordinary layout (``split_layout``);
     - "copy": the split layout as a copy (w1d / w1d_sf, w2d / w2d_sf) next to the ordinary weights: twice the weight
       memory; the die schedule reads the copy, every other kernel the ordinary weights;
     - False: ``w`` itself.

@@ -702,7 +702,9 @@ class CuteMoE:
             self.die_rules,
         )
         direct_ok = rules.direct_ok()
-        if local.w1_split:
+        # the split layout's direct limits come with the die rules; without them (no two locality domains) the split
+        # layout only remaps the tiles, under the ordinary limits
+        if local.w1_split and dr is not None:
             direct_ok = dr.direct_ok(direct_ok)
         # (routes per expert: of all experts)
         s = select_schedule(
@@ -767,11 +769,11 @@ class CuteMoE:
         return g
 
     def _sizes(self, m):
-        """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): with two
-        locality domains for ordinary weights and the split layout's (``_geometry(local)``: the grouped path where the
-        direct one would read the split layout)."""
+        """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): for ordinary
+        weights, and where the die rules change the geometry (``DieRules.changes_geometry``) the split layout's too
+        (``_geometry(local)``: the grouped path where the direct one would read the split layout)."""
         sz = self._sizes_of(m, ORDINARY)
-        if self.ld:
+        if self.die_rules is not None and self.die_rules.changes_geometry:
             for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
