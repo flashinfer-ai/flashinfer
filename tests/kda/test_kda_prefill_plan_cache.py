@@ -11,6 +11,8 @@ state pool rows and checkpoint rows), across changing tensor addresses,
 interleaved shapes and CUDA-graph capture/replay of the hit path.
 """
 
+import gc
+
 import pytest
 import torch
 
@@ -545,13 +547,14 @@ def test_strided_qkv_views_take_the_same_route_as_dense_bitwise(lengths, heads):
     _assert_same(_snapshot(strided), dense_got)
 
 
-def _packed_qkv(d, heads, *, extra=0):
+def _packed_qkv(d, heads, *, extra=0, order=("q", "k", "v")):
     """Replace dense q / k / v with split views of one packed [T, pitch] row.
 
     Serving hands the export the ``split(dim=-1)`` views of the fused
     projection's conv output (token pitch 3 * H * 128 plus any allocator
     padding, dense per-token payload).  Every exported body reads that pitch
-    in place through its TensorView strides; nothing is densified.
+    in place through its TensorView strides; nothing is densified.  ``order``
+    names the operands from the start of the row.
     """
     tokens = d["q"].shape[1]
     width = heads * HEAD_DIM
@@ -559,13 +562,13 @@ def _packed_qkv(d, heads, *, extra=0):
     packed = torch.full(
         (tokens, pitch), float("nan"), device="cuda", dtype=torch.bfloat16
     )
-    views = []
-    for index, name in enumerate(("q", "k", "v")):
+    views = {}
+    for index, name in enumerate(order):
         view = packed[:, index * width : (index + 1) * width]
         view.copy_(d[name][0].reshape(tokens, width))
-        views.append(view.unflatten(-1, (heads, HEAD_DIM)).unsqueeze(0))
-    assert not views[0].is_contiguous() and views[0].stride(1) == pitch
-    d = dict(d, q=views[0], k=views[1], v=views[2])
+        views[name] = view.unflatten(-1, (heads, HEAD_DIM)).unsqueeze(0)
+    assert not views["q"].is_contiguous() and views["q"].stride(1) == pitch
+    d = dict(d, **views)
     d["_packed"] = packed  # keep the storage alive
     return d
 
@@ -637,6 +640,34 @@ def test_hit_rebinds_strided_qkv_views_in_place(heads, lengths):
     second["pool"].copy_(pool_third)
     _run(second, checkpoints=False, lower_bound=-1.0)
     _assert_same(got, _snapshot(second))
+
+
+@pytest.mark.parametrize("heads,lengths", [(12, [512]), (16, [1024])])
+def test_qkv_views_that_trade_places_in_one_row_miss_the_cache(heads, lengths):
+    """The rebind plan records the q / k / v views of a packed row at their
+    distances from q, and the cache key holds those distances: a row moved as
+    a whole hits, and a row with k and v in each other's place misses and
+    gives the bits of a fresh preparation."""
+    cache = KDAPrefillPlanCache(8)
+    _run(
+        _packed_qkv(_inputs(lengths, heads, seed=41), heads),
+        cache,
+        checkpoints=False,
+        lower_bound=-1.0,
+    )
+    moved = _packed_qkv(_inputs(lengths, heads, seed=42), heads)
+    _run(moved, cache, checkpoints=False, lower_bound=-1.0)
+    assert (cache.misses, cache.hits) == (1, 1)
+    swapped = _packed_qkv(
+        _inputs(lengths, heads, seed=43), heads, order=("q", "v", "k")
+    )
+    pool = swapped["pool"].clone()
+    _run(swapped, cache, checkpoints=False, lower_bound=-1.0)
+    assert (cache.misses, cache.hits) == (2, 1)
+    got = _snapshot(swapped)
+    swapped["pool"].copy_(pool)
+    _run(swapped, checkpoints=False, lower_bound=-1.0)
+    _assert_same(got, _snapshot(swapped))
 
 
 def _head_padded_g(d, heads, *, extra=8):
@@ -1064,3 +1095,41 @@ def test_stored_launch_graph_replays_new_tensor_contents(route, captured):
     d["state_checkpoints"].zero_()
     _run(d, lower_bound=lower_bound)
     _assert_same(got, _snapshot(d))
+
+
+@pytest.mark.parametrize("route", [*sorted(_STORED_LAUNCH_ROUTES), "mixed_length"])
+def test_released_launch_frees_the_tensors_its_launch_sequence_exported(route):
+    """``release_other_inputs`` lets go of every caller tensor of a launch,
+    also of those its stored launch sequence exported for reuse.
+
+    The second launch of a binding stores the sequence with tvm-ffi exports of
+    the tensors (the parts of a mixed-length split store theirs on the first);
+    a launch of another structure then releases the first launch, whose tensors
+    are freed when the caller drops them.
+    """
+    cache = KDAPrefillPlanCache(8)
+    if route == "mixed_length":
+        # The 33 + 1025-token H12 split of test_bf16_one_wave_route.py.
+        first, lower_bound = _inputs([33, 1025], 12, seed=35), -5.0
+        first["beta"] = first["beta"].contiguous()
+    else:
+        first, lower_bound = _route_inputs(route, seed=35)
+    call = _run(first, cache, lower_bound=lower_bound)
+    if route == "mixed_length":
+        assert str(call.schedule).startswith("mixlen"), call.schedule
+    else:
+        _assert_route(call, route)
+    _run(first, cache, lower_bound=lower_bound)  # stores the exported sequence
+    cache.release_other_inputs(_run(_inputs([64] * 4, 12, seed=36), cache))
+    torch.cuda.synchronize()
+    first_bytes = sum(
+        value.untyped_storage().nbytes()
+        for value in first.values()
+        if isinstance(value, torch.Tensor)
+    )
+    gc.collect()
+    allocated = torch.cuda.memory_allocated()
+    del first, call
+    gc.collect()
+    assert first_bytes > 1 << 20
+    assert allocated - torch.cuda.memory_allocated() >= first_bytes

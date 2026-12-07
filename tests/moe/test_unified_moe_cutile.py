@@ -340,7 +340,11 @@ def test_cutile_single_runner_precompiles_bucket_before_caching(
         side_effect=AssertionError("single runner must not be benchmarked")
     )
     monkeypatch.setattr(testing_utils, "bench_gpu_time", benchmark)
-    activations = SimpleNamespace(num_tokens=17, routing_input_mode="pre_routed")
+    activations = SimpleNamespace(
+        hidden_states_q=inputs[0],
+        num_tokens=17,
+        routing_input_mode="pre_routed",
+    )
     weights = object()
 
     if precompile_fails:

@@ -14,9 +14,9 @@ reference files.
 Geometry defaults (the drop's DSV4 P03 case; all are CLI flags):
 tokens/rank sweep 8..32768 (powers of two), topk=6, 384 total experts
 (EP4 -> 96 local), hidden=7168, intermediate=3072 (FI post-SwiGLU convention;
-the drop's ``INTERMEDIATE_GATEUP=6144`` is 2x), gate_up_clamp=10.0,
-kind=fp8_e4m3, 1xacc, load_balance_mode=atomic_counter and
-token-back=reuse_dispatch_warps (both the drop's P03 perf-run settings),
+the drop's ``INTERMEDIATE_GATEUP=6144`` is 2x), gate_up_clamp off,
+kind=fp8_e4m3, 1xacc, load_balance_mode=static (the provider default),
+token-back=reuse_dispatch_warps (the drop's P03 perf-run setting),
 warmup=3, iters=20, tile K=128.
 
 Default tiles per layout (== the shim's per-layout defaults):
@@ -120,6 +120,8 @@ FC2_ACT_SCALE = 8.0 / (0.95 * E4M3_MAX)
 # Shim per-layout default tiles (K fixed at 128 = Fp8DispatchScaleAtomK), and
 # the drop reference CSV each default maps to (see module docstring).
 DEFAULT_TILE = {"non_swap_ab": (64, 128), "swap_ab": (256, 32)}
+# Blockwise forms each 1x128 FC2-activation scale from one N256 task tile.
+DEFAULT_TILE_BLOCKWISE = {**DEFAULT_TILE, "non_swap_ab": (64, 256)}
 REF_DATE = "20260720"  # Vincent's reference run under benchmark_data/<date>/
 
 CSV_FIELDS = (
@@ -150,19 +152,32 @@ HEUR_CSV_FIELDS = (
 
 
 def _heuristic_cols(
-    backend: str, scale_mode: str, operand_order: str, tokens: int
+    backend: str,
+    scale_mode: str,
+    operand_order: str,
+    tokens: int,
+    *,
+    world_size: int,
+    num_experts: int,
+    num_topk: int,
 ) -> list[str]:
     """The launch config the shim resolves for this point (heuristic mode)."""
     if backend != FP8_BACKEND or operand_order != "heuristic":
         return [""] * 12
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-        bootstrap_paths,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import bootstrap_paths
 
     bootstrap_paths()
-    from moe_hopper_fp8.heuristic_config import select_heuristic_config
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+        select_heuristic_config,
+    )
 
-    sel = select_heuristic_config(scale_mode, tokens)
+    sel = select_heuristic_config(
+        scale_mode,
+        tokens,
+        world_size=world_size,
+        num_experts=num_experts,
+        num_topk=num_topk,
+    )
     c = sel.config
     return [
         str(int(c.swap_ab)),
@@ -265,6 +280,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "bypasses cache/heuristic selection and conflicts with manual tactic flags.",
     )
     p.add_argument(
+        "--fc2-act-scale-k",
+        type=int,
+        choices=(64, 128),
+        default=None,
+        help="MXFP4 FC2-activation (h) scale block; omitted uses the backend "
+        "default (128, M=256 cooperative tactics only). Pass 64 to replay M=128 "
+        "or ping-pong tactics.",
+    )
+    p.add_argument(
         "--group-hint",
         type=int,
         default=None,
@@ -303,7 +327,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=3072,
         help="post-SwiGLU (downproj) width; gate+up is 2x (drop's 6144)",
     )
-    p.add_argument("--gate-up-clamp", type=float, default=10.0)
+    p.add_argument(
+        "--gate-up-clamp",
+        type=float,
+        default=None,
+        help="SwiGLU gate/up clamp (e.g. 10.0 for DeepSeek-V4); off by default "
+        "like the provider API and the kernel repo's runner",
+    )
     p.add_argument("--kind", choices=["fp8_e4m3", "fp8_e5m2"], default="fp8_e4m3")
     p.add_argument(
         "--fp8-accum-mode",
@@ -313,8 +343,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--load-balance-mode",
         choices=["static", "atomic_counter"],
-        default="atomic_counter",
-        help="atomic_counter matches the drop's perf-run setting",
+        default="static",
+        help="static matches the provider API default and the kernel repo's "
+        "runner; atomic_counter can rank tile geometries differently",
     )
     p.add_argument(
         "--mxfp4-fc2-tail-n8",
@@ -354,6 +385,20 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="combine dedup: pre-reduce each (src_rank, src_token) group in "
         "fp32 on the expert rank and return one row per contributing rank "
         "(forces token-back reuse_dispatch_warps)",
+    )
+    p.add_argument(
+        "--rank-dedup",
+        choices=["off", "dispatch", "both"],
+        default="off",
+        help="FP8 provider rank dedup: 'dispatch' sends each token once per "
+        "expert rank; 'both' also returns one rank partial per token and rank "
+        "(forces token-back reuse_dispatch_warps)",
+    )
+    p.add_argument(
+        "--rank-return-dtype",
+        choices=["bf16", "fp32"],
+        default="bf16",
+        help="wire type of the rank partials under --rank-dedup both",
     )
     p.add_argument(
         "--combine-format",
@@ -431,6 +476,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="training forward: also write the raw pre-SwiGLU fc1 gate+up "
         "tensor (generate_c=True on every point, both layouts); default off",
+    )
+    p.add_argument(
+        "--deterministic",
+        action="store_true",
+        default=False,
+        help="launch-order-independent dispatch slots (reproducible pool row "
+        "order) on every point; default off",
     )
     p.add_argument(
         "--epi-mode",
@@ -599,7 +651,7 @@ def _parse_knobs_json(value: str, backend: str) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise ValueError(f"{option} must decode to a JSON object")
     if backend == MXFP4_BACKEND:
-        from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel.shim.mxfp4_optimization import (
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
             normalize_mxfp4_optimization_tactic,
         )
 
@@ -675,7 +727,7 @@ def _parse_knobs_json(value: str, backend: str) -> dict[str, object]:
     epi = knobs.get("epi_flag_batch")
     if epi is not None and any(not 1 <= v <= 32 for v in epi):
         raise ValueError("--fp8-knobs-json epi_flag_batch values must be in [1, 32]")
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import is_valid
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import is_valid
 
     if not is_valid(knobs):
         raise ValueError("--fp8-knobs-json is not a valid Hopper FP8 tactic")
@@ -702,6 +754,7 @@ _MANUAL_TACTIC_OPTIONS = (
         "--dispatch-pull-rotate",
         "--no-dispatch-pull-rotate",
         "--generate-c",
+        "--deterministic",
     }
 )
 
@@ -739,6 +792,7 @@ def _resolve_sweep(
                 "--generate-c",
                 "--compact-pull-buffer",
                 "--no-compact-pull-buffer",
+                "--deterministic",
                 "--dispatch-pull-batch",
                 "--dispatch-pull-rotate",
                 "--no-dispatch-pull-rotate",
@@ -798,7 +852,7 @@ def _resolve_sweep(
                 )
             tile = None
         else:
-            from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel.shim.mxfp4_optimization import (
+            from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
                 resolve_mxfp4_tactic_optimizations,
             )
 
@@ -833,7 +887,27 @@ def _resolve_sweep(
         )
     scale_mode = args.scale_mode
     scale_modes = ("per_tensor", "blockwise") if scale_mode == "both" else (scale_mode,)
+    epi_mode = getattr(args, "epi_mode", "auto")
+    if (
+        "blockwise" in scale_modes
+        and args.operand_order == "heuristic"
+        and epi_mode in ("basic", "pingpong")
+    ):
+        raise ValueError(
+            f"--epi-mode {epi_mode} runs 128-wide task tiles, which blockwise "
+            "rejects (its 1x128 FC2-activation scales need cooperative N256 / "
+            "M256 tiles); pass --scale-mode per_tensor"
+        )
     if args.knobs is not None:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
+            is_valid,
+        )
+
+        for mode in scale_modes:
+            if not is_valid(args.knobs, fp8_scale_mode=mode):
+                raise ValueError(
+                    f"--fp8-knobs-json is not a valid Hopper FP8 {mode} tactic"
+                )
         mma = args.knobs["mma_tiler_mnk"]
         order = "swap_ab" if args.knobs["swap_ab"] else "non_swap_ab"
         return scale_modes, (order,), mma[:2]
@@ -1075,7 +1149,9 @@ def _pingpong_tile_ok(c) -> bool:
     return (n == 128) if not c.swap_ab else (m == 128)
 
 
-def _megakernel_config(args, scale_mode: str, operand_order: str, tile, tokens=None):
+def _megakernel_config(
+    args, scale_mode: str, operand_order: str, tile, tokens=None, world_size=4
+):
     if args.backend == MXFP4_BACKEND:
         from flashinfer.moe_ep import (
             Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig,
@@ -1096,6 +1172,11 @@ def _megakernel_config(args, scale_mode: str, operand_order: str, tile, tokens=N
             gate_up_clamp=args.gate_up_clamp,
             enable_in_kernel_fc2_reduce=False,
             routing_profile=sm90_routing_profile_from_benchmark_mode(args.routing_mode),
+            **(
+                {}
+                if args.fc2_act_scale_k is None
+                else {"fc2_act_scale_k": args.fc2_act_scale_k}
+            ),
         )
 
     from flashinfer.moe_ep import Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig
@@ -1126,14 +1207,20 @@ def _megakernel_config(args, scale_mode: str, operand_order: str, tile, tokens=N
             # manual-geometry branch (default tiles).  Resolve the bucket's
             # heuristic config here and pass the full geometry with only
             # pingpong flipped, so the comparison keeps the bucket's tile.
-            from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-                bootstrap_paths,
-            )
+            from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import bootstrap_paths
 
             bootstrap_paths()
-            from moe_hopper_fp8.heuristic_config import select_heuristic_config
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+                select_heuristic_config,
+            )
 
-            c = select_heuristic_config(scale_mode, tokens).config
+            c = select_heuristic_config(
+                scale_mode,
+                tokens,
+                world_size=world_size,
+                num_experts=args.num_experts,
+                num_topk=args.top_k,
+            ).config
             swap_ab = c.swap_ab
             mma_tiler_mnk = tuple(c.mma_tiler_mnk)
             # Explicit geometry flips the shim into manual mode, which fills
@@ -1198,7 +1285,7 @@ def _megakernel_config(args, scale_mode: str, operand_order: str, tile, tokens=N
         enable_in_kernel_fc2_reduce=False,
         token_back_mode=(
             "reuse_dispatch_warps"
-            if grouped_token_back
+            if grouped_token_back or args.rank_dedup == "both"
             else (
                 token_back_override
                 if args.token_back == "heuristic"
@@ -1209,6 +1296,8 @@ def _megakernel_config(args, scale_mode: str, operand_order: str, tile, tokens=N
         dedup_dispatch=args.dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
+        rank_dedup=args.rank_dedup,
+        rank_return_dtype=args.rank_return_dtype,
         active_dispatch_warps=args.active_dispatch_warps,
         compact_pull_buffer=args.compact_pull_buffer,
         dispatch_pull_batch=args.dispatch_pull_batch,
@@ -1218,6 +1307,7 @@ def _megakernel_config(args, scale_mode: str, operand_order: str, tile, tokens=N
         fold_producer_warps=args.fold_producer_warps,
         knobs=fp8_knobs,
         generate_c=args.generate_c,
+        deterministic=args.deterministic,
         fc1_activation_dequant_scale=FC1_ACT_SCALE,
         fc2_activation_dequant_scale=FC2_ACT_SCALE,
     )
@@ -1252,7 +1342,7 @@ def _runtime_tactic(args: argparse.Namespace, workspace) -> dict[str, object]:
         "dispatch_pull_batch": int(kernel.token_comm.pull_batch),
         "dispatch_pull_rotate": bool(kernel.token_comm.pull_rotate),
         "generate_c": config.generate_c,
-        "dedup_dispatch": bool(kernel.dedup_dispatch),
+        "dedup_dispatch": config.effective_rank_dedup == "dispatch",
         "grouped_token_back": bool(kernel.grouped_token_back),
         "combine_format": str(kernel.combine_format),
         "active_dispatch_warps": int(kernel.token_comm.active_dispatch_warps),
@@ -1350,7 +1440,9 @@ def _run_point(
     bench_workspace = None
     compute_call = None
     try:
-        kcfg = _megakernel_config(args, scale_mode, operand_order, tile, tokens=tokens)
+        kcfg = _megakernel_config(
+            args, scale_mode, operand_order, tile, tokens=tokens, world_size=world_size
+        )
         transformed = _make_transformed_weights(
             args,
             args.backend,
@@ -1595,7 +1687,15 @@ def _emit_row(
     if result.status != "pass" and result.error:
         print(f"# SKIP detail: {result.error}", flush=True)
     if csv_file is not None:
-        heur = _heuristic_cols(args.backend, scale_mode, operand_order, tokens)
+        heur = _heuristic_cols(
+            args.backend,
+            scale_mode,
+            operand_order,
+            tokens,
+            world_size=world_size,
+            num_experts=args.num_experts,
+            num_topk=args.top_k,
+        )
         csv.writer(csv_file, lineterminator="\n").writerow(
             [*row.split(","), *heur, *extra]
         )
@@ -1699,7 +1799,12 @@ def main() -> int:
                 if operand_order == "heuristic":
                     tile = ("auto", "auto")
                 else:
-                    tile = tile_override or DEFAULT_TILE[operand_order]
+                    default_tile = (
+                        DEFAULT_TILE_BLOCKWISE
+                        if scale_mode == "blockwise"
+                        else DEFAULT_TILE
+                    )
+                    tile = tile_override or default_tile[operand_order]
                 for tokens in tokens_list:
                     if rank == 0:
                         print(

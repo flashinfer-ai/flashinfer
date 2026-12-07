@@ -82,6 +82,16 @@ def check_lse_layout(lse_layout: str) -> None:
         raise ValueError(f"lse_layout must be one of {LSE_LAYOUTS}, got {lse_layout!r}")
 
 
+def check_has_sinks_undeclared(has_sinks: Optional[bool]) -> None:
+    """``plan(has_sinks=)`` is a declaration of the batch-invariant attention; the other backends that support sinks take
+    them per ``run()``."""
+    if has_sinks is not None:
+        raise ValueError(
+            f"has_sinks={has_sinks} is only supported with batch_invariant=True; "
+            "without it, leave has_sinks unset; sinks are passed at run(), on the backends that support them."
+        )
+
+
 class GPUArchitectureError(Exception):
     """Custom exception for GPU architecture-related errors."""
 
@@ -986,6 +996,20 @@ def device_support_pdl(device: torch.device) -> bool:
         return False
     major, _ = get_compute_capability(device)
     return major >= 9
+
+
+def resolve_enable_pdl(enable_pdl: Optional[bool], device: torch.device) -> bool:
+    """Resolve an ``enable_pdl`` argument for ``device``.
+
+    ``None`` enables programmatic dependent launch (PDL) where the device
+    supports it; ``True`` and ``False`` are returned unchanged; any other value
+    raises ``TypeError``.
+    """
+    if enable_pdl is None:
+        return device_support_pdl(device)
+    if not isinstance(enable_pdl, bool):
+        raise TypeError("enable_pdl must be a bool or None")
+    return enable_pdl
 
 
 def ceil_div(x: int, y: int) -> int:
