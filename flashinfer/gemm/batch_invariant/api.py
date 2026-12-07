@@ -22,7 +22,7 @@ applied inside the block-scaled MMA instruction, for e4m3 A (M, K) row-major and
 (N, K) weight (the instruction takes K-major operands only), bf16 or fp16 output; the class is the device
 architecture's (`schedule.mx_class_for`: the sm_107 instruction folds 64 elements per step, the sm_100 / sm_103 one 32).
 
-``gemm_fp8_nt_groupwise_batch_invariant`` is what :func:`flashinfer.gemm_fp8_nt_groupwise` runs under
+``gemm_fp8_nt_groupwise_batch_invariant`` is what :func:`flashinfer.gemm.gemm_fp8_nt_groupwise` runs under
 ``batch_invariant=True``: the DeepSeek-style block-scale class ``gemm.e4m3.kblock128`` -- e4m3 A (M, K) and B (N, K)
 row-major, fp32 scales per 1x128 block of A and per 128x128 block of B in the operator's ``K`` or ``MN`` layout, each
 128-element K block folded by the 32-wide fp8 step from +0 and the block partials folded in block order with
@@ -116,7 +116,7 @@ MM_FP4_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
 #: The mixed MX class's output dtypes: ``mm_mxfp8_mxfp4``'s bf16 / fp16; fp32 on the direct entry exposes the chain's input for tests.
 MM_MXW48_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
 MM_MXW48_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
-#: The block-scale fp8 class of :func:`flashinfer.gemm_fp8_nt_groupwise` (``scale_granularity_mnk = (1, 128, 128)``).
+#: The block-scale fp8 class of :func:`flashinfer.gemm.gemm_fp8_nt_groupwise` (``scale_granularity_mnk = (1, 128, 128)``).
 CLASS_FP8BS = "gemm.e4m3.kblock128"
 GEMM_FP8BS_ARCHS = MM_BF16_ARCHS
 GEMM_FP8BS_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
@@ -1840,7 +1840,7 @@ def _blockscale_scale_view(
     device: torch.device,
 ) -> torch.Tensor:
     """The (rows, KB) view of a block-scale tensor: ``major == "K"`` takes it as ``(rows, KB)``, ``"MN"`` as ``(KB, rows)``
-    (:func:`flashinfer.gemm_fp8_nt_groupwise`'s ``scale_major_mode``); fp32 on the operands' device, any strides (the
+    (:func:`flashinfer.gemm.gemm_fp8_nt_groupwise`'s ``scale_major_mode``); fp32 on the operands' device, any strides (the
     kernel's producer warp stages a block's scales in smem from the tensor's own layout; the ``K`` layout's staging is
     the callers' choice, :func:`gemm_fp8_nt_groupwise_batch_invariant`)."""
     if not isinstance(s, torch.Tensor) or s.dtype != torch.float32:
@@ -1947,7 +1947,7 @@ def gemm_fp8_nt_groupwise_batch_invariant(
     config: Optional[Knobs] = None,
     native_k: Optional[bool] = None,
 ) -> torch.Tensor:
-    """The block-scale class ``gemm.e4m3.kblock128`` of :func:`flashinfer.gemm_fp8_nt_groupwise` (``scale_granularity_mnk =
+    """The block-scale class ``gemm.e4m3.kblock128`` of :func:`flashinfer.gemm.gemm_fp8_nt_groupwise` (``scale_granularity_mnk =
     (1, 128, 128)``): per element ``out = cvt(fold_kb fma.rn(mul.rn(s_a[m, kb], s_b[n // 128, kb]), P_kb, acc))`` with
     ``P_kb`` the 32-wide fp8 fold of K block ``kb`` from +0 and the block fold from +0 in block order. ``a`` (M, K) and
     ``b`` (N, K) e4m3 row-major; ``a_scale`` (M, K / 128) and ``b_scale`` (ceil(N / 128), K / 128) fp32 in the ``K``

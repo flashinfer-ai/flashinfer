@@ -374,7 +374,7 @@ def gdn_fused_decode_step(
         entirely**: neither ``conv_state`` nor ``ssm_state`` is read or
         written for it, and its ``output`` row is written as **zero**. This
         is the same contract the float32 path of
-        :func:`~flashinfer.gated_delta_rule_decode_pretranspose` documents,
+        :func:`~flashinfer.gdn_decode.gated_delta_rule_decode_pretranspose` documents,
         so the two FlashInfer GDN decode entry points treat padding
         identically. The check is in-kernel by necessity: inspecting index
         *values* on the host costs a device-to-host sync per layer per decode
