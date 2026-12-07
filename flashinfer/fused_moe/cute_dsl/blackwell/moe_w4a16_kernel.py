@@ -316,6 +316,7 @@ class Sm100W4A16GroupedGemmKernel:
                 f"unsupported W4A16 epilogue activation: {activation_type}"
             )
         self.fuse_activation = activation_type is not None
+        self.is_low_latency_tile = mma_tiler_mnk[1] < 64
         self.use_dynamic_scheduler = use_dynamic_scheduler
         self.raster_along_m = raster_along_m
         self.transform_fragment_size = transform_fragment_size
@@ -1919,12 +1920,6 @@ class Sm100W4A16GroupedGemmKernel:
                 tile_info_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.num_tile_info_stage
                 )
-                if cutlass.const_expr(
-                    self.use_dynamic_scheduler
-                    and self.enable_pdl
-                    and not self.gather_input
-                ):
-                    griddepcontrol_wait()
                 num_non_exiting_tiles_value = num_non_exiting_tiles[0]
                 if cutlass.const_expr(self.use_dynamic_scheduler):
                     num_active_clusters = cutlass.Int32(cute.arch.grid_dim()[2])
@@ -1933,11 +1928,16 @@ class Sm100W4A16GroupedGemmKernel:
                     )
                     num_n_clusters = num_non_exiting_tiles_value
                     total_units = cutlass.Int32(num_m_clusters_const) * num_n_clusters
-                    is_multi_wave = total_units > num_active_clusters
+                    use_dynamic_claim = total_units > (
+                        2 * num_active_clusters
+                        if cutlass.const_expr(self.is_low_latency_tile)
+                        else num_active_clusters
+                    )
                     cluster_size = cute.size(self.cluster_shape_mn)
                     lane_idx = tidx & 31
                     linear_idx = cutlass.Int32(bidz)
                     sched_claim_idx = cutlass.Int32(0)
+                    sched_waited_pdl = cutlass.Boolean(0)
                     sched_broadcast_view = (
                         cute.make_tensor(
                             sched_broadcast_ptr,
@@ -1979,7 +1979,16 @@ class Sm100W4A16GroupedGemmKernel:
                             group_count,
                         )
                         if is_valid:
-                            if is_multi_wave:
+                            if use_dynamic_claim:
+                                # Wave 0 is already published for weight TMA
+                                # prefetch; wait once before touching the
+                                # self-resetting dynamic counter.
+                                if cutlass.const_expr(
+                                    self.enable_pdl and not self.gather_input
+                                ):
+                                    if not sched_waited_pdl:
+                                        griddepcontrol_wait()
+                                        sched_waited_pdl = cutlass.Boolean(1)
                                 linear_idx, sched_claim_idx = claim_next_dynamic_work(
                                     sched_counter.iterator,
                                     sched_broadcast_ptr,
@@ -1993,7 +2002,7 @@ class Sm100W4A16GroupedGemmKernel:
                                     lane_idx,
                                 )
                             else:
-                                linear_idx = total_units
+                                linear_idx = linear_idx + num_active_clusters
                         else:
                             not_last_tile = cutlass.Boolean(0)
                         if cutlass.const_expr(self.enable_iket):
@@ -2002,7 +2011,7 @@ class Sm100W4A16GroupedGemmKernel:
                     # Once a cluster exits the claim loop it never touches
                     # sched_counter again; reset before producer_tail so the
                     # exit barrier overlaps with the final wave's epilogue.
-                    if is_multi_wave:
+                    if use_dynamic_claim:
                         finish_dynamic_scheduler(
                             sched_counter.iterator,
                             sched_empty_mbar_base,
@@ -2012,6 +2021,9 @@ class Sm100W4A16GroupedGemmKernel:
                             is_first_cta_in_cluster,
                             lane_idx,
                         )
+                    elif cutlass.const_expr(self.enable_pdl and not self.gather_input):
+                        if not sched_waited_pdl:
+                            griddepcontrol_wait()
                     tile_info_pipeline.producer_tail(tile_info_producer_state)
                 else:
                     tile_sched = utils.StaticPersistentRuntimeTileScheduler.create(
@@ -3351,9 +3363,13 @@ class Sm100W4A16GroupedGemmKernel:
                 accumulator_stage_count = 1
 
         bytes_per_pipeline_stage = 16
-        # Limit how far dynamic scheduling can claim work ahead of consumers.
+        # Limit how far dynamic scheduling can claim work ahead of consumers:
+        # FC1 stays at 1 stage to prevent tail tile hoarding, while prefill FC2
+        # (no fused activation) uses 3 stages to hide epilogue/broadcast latency.
         num_tile_info_stage = (
-            1 if use_dynamic_scheduler else max(3, min(accumulator_stage_count, 6))
+            (1 if self.fuse_activation else 3)
+            if use_dynamic_scheduler
+            else max(3, min(accumulator_stage_count, 6))
         )
         tile_info_bytes = (
             cute.size_in_bytes(cute.Int32, cute.make_layout((4, num_tile_info_stage)))

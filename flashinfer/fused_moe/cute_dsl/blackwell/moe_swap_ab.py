@@ -14,6 +14,7 @@
 
 """Host launchers for SM100 split MoE with activations on MMA operand B."""
 
+import hashlib
 from typing import Any, Dict, Optional, Tuple, Union
 
 import cutlass
@@ -29,6 +30,7 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -42,8 +44,18 @@ from ..moe_utils import (
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
+from . import moe_scheduler as _moe_scheduler
+from . import moe_swap_ab_kernel as _moe_swap_ab_kernel
+from . import utils as _blackwell_utils
 from .moe_scheduler import acquire_sched_counter
 from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
+
+_CUTE_DSL_KEY_FILES = (
+    __file__,
+    _moe_swap_ab_kernel.__file__,
+    _moe_scheduler.__file__,
+    _blackwell_utils.__file__,
+)
 
 
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
@@ -149,8 +161,25 @@ def _run_blockscaled_gemm(
         get_max_active_clusters(cta_group_size), num_sms // cta_group_size
     )
     work_clusters = ((channels + mma_m - 1) // mma_m) * (routes // route_tile)
-    use_dynamic_scheduler = use_dynamic_scheduler and (
-        work_clusters > max_active_clusters
+    tile_k, native_mma_k = (
+        (256, 64)
+        if activation_dtype is cutlass.Float4E2M1FN
+        and weight_dtype is cutlass.Float4E2M1FN
+        else (128, 32)
+    )
+    is_low_latency_tile = route_tile < 64
+    effective_tile_k = tile_k * (k_steps if k_steps is not None else 4) // 4
+    k_tiles = (reduction + effective_tile_k - 1) // effective_tile_k
+    # Dynamic scheduling eliminates load imbalance on multi-wave problems,
+    # except when work fits in one wave, at ultra-low token counts (<= 4,
+    # where every active expert has ~1 token so tile work is uniform), or on
+    # short-K low-latency decode tiles (k_tiles <= 3) where MMA finishes
+    # faster than the scheduler's atomic claim / broadcast round-trip.
+    use_dynamic_scheduler = (
+        use_dynamic_scheduler
+        and (work_clusters > max_active_clusters)
+        and (num_tokens > 4)
+        and not (is_low_latency_tile and k_tiles <= 3)
     )
     sched_counter: Optional[torch.Tensor] = None
     sched_counter_event: Optional[torch.cuda.Event] = None
@@ -216,6 +245,8 @@ def _run_blockscaled_gemm(
         situ_beta,
         situ_linear_beta,
         per_token_scale is not None,
+        token_final_scales is not None,
+        clamped_relu2_limit is not None,
         use_fused_finalize,
         enable_pdl,
     )
@@ -237,12 +268,6 @@ def _run_blockscaled_gemm(
             raise ValueError(
                 "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
             )
-        tile_k, native_mma_k = (
-            (256, 64)
-            if activation_dtype is cutlass.Float4E2M1FN
-            and weight_dtype is cutlass.Float4E2M1FN
-            else (128, 32)
-        )
         if (
             native_mma_k == 64
             and sf_vec_size == 16
@@ -254,9 +279,6 @@ def _run_blockscaled_gemm(
         # decode tiles with long K avoid tail tile hoarding at 1 stage, while
         # prefill tiles (route_tile >= 64) use >= 2 stages to hide epilogue
         # and cluster-broadcast latency.
-        is_low_latency_tile = route_tile < 64
-        effective_tile_k = tile_k * (k_steps if k_steps is not None else 4) // 4
-        k_tiles = (reduction + effective_tile_k - 1) // effective_tile_k
         if k_tiles <= 3:
             num_tile_info_stages = 4
         elif is_low_latency_tile:
@@ -300,7 +322,14 @@ def _run_blockscaled_gemm(
             max_active_clusters=max_active_clusters,
         )
         args = (*pointers, channels, routes, reduction, experts, num_tokens)
-        compiled = cute.compile(kernel.wrapper, *args, stream=stream)
+        kernel_digest = hashlib.sha256(repr(key[1:]).encode()).hexdigest()[:32]
+        compiled = build_and_load_cute_dsl_kernel(
+            "moe_swap_ab_gemm",
+            f"k_{kernel_digest}",
+            lambda: cute.compile(kernel.wrapper, *args, stream=stream),
+            extra_key_files=_CUTE_DSL_KEY_FILES,
+            enable_tvm_ffi=False,
+        )
         _blockscaled_kernel_cache[key] = compiled
     # Channels, reduction, and experts already specialize the cache entry.
     # Only routed capacity and token count remain runtime shape arguments.

@@ -850,10 +850,14 @@ _PER_TOKEN_MAX_THREADS = 512
 # 8 x 32-bit words per 16-element block kept in registers between the amax
 # pass and the quantisation pass; 8 blocks = 64 registers of row data.
 _PER_TOKEN_MAX_REG_BLOCKS = 8
-# Up to this many rows the launch is latency-bound (few CTAs per SM) and a
-# wide CTA that streams the whole row in one pass wins; above it the kernel
-# is throughput-bound and narrow CTAs with more blocks per thread win.
+# Up to _PER_TOKEN_LATENCY_MAX_M rows the launch is latency-bound (<= ~2 CTAs
+# per SM) and a wide CTA that streams the whole row in one pass wins. Between
+# _PER_TOKEN_LATENCY_MAX_M and _PER_TOKEN_WIDE_MAX_M a mid-width CTA balances
+# per-row latency and SM occupancy; above _PER_TOKEN_WIDE_MAX_M narrow CTAs
+# (starting at 64 threads, up to 5 register blocks/thread) maximize throughput.
+_PER_TOKEN_LATENCY_MAX_M = 256
 _PER_TOKEN_WIDE_MAX_M = 1024
+_PER_TOKEN_THROUGHPUT_BLOCKS = 5
 
 
 def _per_token_cta_threads(k: int, m: int) -> int:
@@ -866,18 +870,25 @@ def _per_token_cta_threads(k: int, m: int) -> int:
 @functools.lru_cache(maxsize=None)
 def _per_token_cta_threads_default(k: int, m: int) -> int:
     num_blocks = k // NVFP4_SF_VEC_SIZE
-    threads = min(
-        _PER_TOKEN_THREADS,
-        max(1, (num_blocks + WARP_SIZE - 1) // WARP_SIZE) * WARP_SIZE,
-    )
-    if m <= _PER_TOKEN_WIDE_MAX_M:
+    row_warp_threads = max(1, (num_blocks + WARP_SIZE - 1) // WARP_SIZE) * WARP_SIZE
+    if m <= _PER_TOKEN_LATENCY_MAX_M:
+        threads = min(_PER_TOKEN_THREADS, row_warp_threads)
         while threads < _PER_TOKEN_MAX_THREADS and threads < num_blocks:
             threads *= 2
         return threads
-    # narrow: the smallest width that still keeps the row in registers
+    if m <= _PER_TOKEN_WIDE_MAX_M:
+        max_mid = 128 if (m > 512 and num_blocks <= 320) else 256
+        threads = min(_PER_TOKEN_THREADS, row_warp_threads)
+        while threads < max_mid and threads < num_blocks:
+            threads *= 2
+        return min(threads, max_mid)
+    # Throughput-bound: start narrow (64 threads when K allows) to raise CTA
+    # occupancy and reduce cross-warp barrier cost, doubling only while each
+    # thread would otherwise carry too many blocks.
+    threads = min(64, row_warp_threads)
     while (
         threads < _PER_TOKEN_MAX_THREADS
-        and (num_blocks + threads - 1) // threads > _PER_TOKEN_MAX_REG_BLOCKS
+        and (num_blocks + threads - 1) // threads > _PER_TOKEN_THROUGHPUT_BLOCKS
     ):
         threads *= 2
     return threads
@@ -3260,6 +3271,7 @@ def nvfp4_quantize_per_token_cute_dsl(
     rows_per_group: int | None = None,
     sf_rows_per_group: int | None = None,
     sf_zero_alignment: int | None = None,
+    expected_rows: int | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Per-token NVFP4 activation quantization using the CuTe-DSL kernel.
 
@@ -3484,7 +3496,8 @@ def nvfp4_quantize_per_token_cute_dsl(
             and out_scale.device == input.device
         ):
             out_scale = out_scale.float().reshape(1).contiguous().to(input.device)
-    threads = _per_token_cta_threads(k, m)
+    rows_for_cta = m if expected_rows is None else max(1, min(m, int(expected_rows)))
+    threads = _per_token_cta_threads(k, rows_for_cta)
     # Match the compiled minimum-occupancy budget instead of launching a CTA
     # for every row in the worst-case allocation.
     num_blocks = min(

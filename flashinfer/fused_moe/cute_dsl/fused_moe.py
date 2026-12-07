@@ -1333,12 +1333,17 @@ def _moe_core_impl(
     if use_per_token_activation:
         quantizer_options = {}
         if swap_ab:
+            expected_active_rows = max(
+                tile_size,
+                (num_tokens * top_k * num_local_experts) // max(num_experts, 1),
+            )
             quantizer_options = {
                 "valid_rows": total_num_padded_tokens,
                 "row_limits": tile_idx_to_mn_limit,
                 "rows_per_group": tile_size,
                 "sf_rows_per_group": (tile_size + 127) // 128 * 128,
                 "sf_zero_alignment": 16,
+                "expected_rows": min(intermediate.shape[0], expected_active_rows),
             }
         intermediate, intermediate_sf, intermediate_per_token_scale = (
             nvfp4_quantize_per_token_cute_dsl(
