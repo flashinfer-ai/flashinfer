@@ -202,10 +202,199 @@ __device__ __forceinline__ uint32_t make_warp_uniform(uint32_t val) {
     return result;
 }
 
+__device__ __noinline__ void alt_grid_arrive(float* ag_gate, int* ag_items, unsigned int* ag_bar, int* ag_sm, int ag_ni, int ag_G, int ag_nseq, int ag_H, int ag_tt)
+{
+    const int tid = threadIdx.x;
+    const int warp = make_warp_uniform(tid / 32);
+    const int lane = tid % 32;
+    const int bid = blockIdx.x;
+    if ((int)bid >= ag_H) {
+        return;
+    }
+    int ag_tid = tid;
+    int ag_bid = bid;
+    int ag_W = ag_ni * 4 + ag_G + ag_nseq + 3;
+    int ag_wsw = ag_items[ag_W];
+    int ag_win = ag_items[ag_W + 4];
+    if (ag_wsw != 0 && ag_win > 0 && ag_H >= 1 && ag_H <= 128 && ag_G <= 256) {
+        int ag_rs = ag_items[ag_W + 3];
+        int ag_hc = (ag_H - ag_bid + ag_G - 1) / ag_G;
+        if (ag_hc == 1) {
+            int ag_acc = 0;
+            #pragma unroll 1
+            for (int ag_i = ag_tid; ag_i < ag_win; ag_i += 384) {
+                int ag_tok = ag_rs + ag_i;
+                float ag_g = 1.0f;
+                if (ag_tok < ag_tt) {
+                    ag_g = ag_gate[(long long)ag_tok * (long long)ag_H + (long long)ag_bid];
+                }
+                float ag_lg;
+                asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(ag_lg) : "f"(ag_g + 1e-10f));
+                int ag_v = __float2int_rn(ag_lg * 65536.0f);
+                if (ag_v < 0) {
+                    ag_acc = ag_acc + ag_v;
+                }
+            }
+            unsigned int _warp_redux_0;
+            asm volatile("redux.sync.add.u32 %0, %1, 0xFFFFFFFF;" : "=r"(_warp_redux_0) : "r"((unsigned int)ag_acc));
+            int ag_red = (int)_warp_redux_0;
+            if (lane == 0) {
+                ag_sm[ag_tid / 32] = ag_red;
+            }
+        } else {
+            if (ag_tid < 160) {
+                ag_sm[ag_tid] = 0;
+            }
+            __syncthreads();
+            #pragma unroll 1
+            for (int ag_i_1 = ag_tid; ag_i_1 < ag_hc * ag_win; ag_i_1 += 384) {
+                int ag_j = ag_i_1 / ag_win;
+                int ag_tok_1 = ag_rs + (ag_i_1 - ag_j * ag_win);
+                float ag_g_1 = 1.0f;
+                if (ag_tok_1 < ag_tt) {
+                    ag_g_1 = ag_gate[(long long)ag_tok_1 * (long long)ag_H + (long long)(ag_bid + ag_j * ag_G)];
+                }
+                float ag_lg_1;
+                asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(ag_lg_1) : "f"(ag_g_1 + 1e-10f));
+                int ag_v_1 = __float2int_rn(ag_lg_1 * 65536.0f);
+                if (ag_v_1 < 0) {
+                    atomicAdd(&ag_sm[ag_j], ag_v_1);
+                }
+            }
+        }
+        __syncthreads();
+        if (ag_tid == 352) {
+            int ag_pacc = 0;
+            if (ag_wsw > 12) {
+                ag_pacc = -(945684 * (ag_wsw - 12) / ag_wsw);
+            }
+            int ag_ns = 0;
+            #pragma unroll 1
+            for (int ag_jh = 0; ag_jh < ag_hc; ag_jh++) {
+                int ag_s = ag_sm[ag_jh];
+                if (ag_hc == 1) {
+                    ag_s = ag_s + ag_sm[1];
+                    ag_s = ag_s + ag_sm[2];
+                    ag_s = ag_s + ag_sm[3];
+                    ag_s = ag_s + ag_sm[4];
+                    ag_s = ag_s + ag_sm[5];
+                    ag_s = ag_s + ag_sm[6];
+                    ag_s = ag_s + ag_sm[7];
+                    ag_s = ag_s + ag_sm[8];
+                    ag_s = ag_s + ag_sm[9];
+                    ag_s = ag_s + ag_sm[10];
+                    ag_s = ag_s + ag_sm[11];
+                }
+                if (ag_pacc + ag_s > -945684) {
+                    int ag_h = ag_bid + ag_jh * ag_G;
+                    atomicOr(&ag_bar[4 + (ag_h >> 5)], 1u << (unsigned int)(ag_h & 31));
+                    ag_ns = ag_ns + 1;
+                }
+            }
+            if (ag_ns != 0) {
+                asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ag_bar) + (2))), "r"(static_cast<unsigned int>((unsigned int)ag_ns)) : "memory");
+            }
+            asm volatile("red.release.gpu.global.add.u32 [%0], %1;" :: "l"(reinterpret_cast<unsigned int*>(ag_bar)), "r"(static_cast<unsigned int>(1)) : "memory");
+        }
+    }
+}
+
+__device__ __noinline__ void alt_grid_decide(int* ad_items, unsigned int* ad_bar, int* ad_sm, int* ad_st, int ad_ni, int ad_G, int ad_nseq, int ad_H)
+{
+    const int tid = threadIdx.x;
+    const int warp = make_warp_uniform(tid / 32);
+    const int lane = tid % 32;
+    int ad_W = ad_ni * 4 + ad_G + ad_nseq + 3;
+    int ad_wsw = ad_items[ad_W];
+    int ad_win = ad_items[ad_W + 4];
+    int ad_m = -1;
+    if (ad_wsw != 0 && ad_win > 0 && ad_H >= 1 && ad_H <= 128 && ad_G <= 256) {
+        int ad_K = ad_items[ad_W + 1];
+        int ad_B = ad_W + 5;
+        int ad_n = ad_G * (ad_K + 1);
+        int ad_staged = ((ad_n <= 16384) ? 1 : 0);
+        if (ad_staged != 0) {
+            #pragma unroll 8
+            for (int ad_i = lane; ad_i < ad_n; ad_i += 32) {
+                ad_st[ad_i] = ad_items[ad_B + ad_i];
+            }
+        }
+        {
+            unsigned int _poll_v_0;
+            const unsigned long long _poll_t0_0 = clock64();
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_0) : "l"((reinterpret_cast<unsigned int*>(ad_bar) + (0))) : "memory");
+            while (static_cast<unsigned int>(_poll_v_0 - static_cast<unsigned int>((unsigned int)((ad_G < ad_H) ? ad_G : ad_H))) >= static_cast<unsigned int>(2147483648u)) {
+                const unsigned long long _poll_now_0 = clock64();
+                if (_poll_now_0 - _poll_t0_0 > 17179869184ull) {
+                    asm volatile("trap;" ::: "memory");
+                }
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_0) : "l"((reinterpret_cast<unsigned int*>(ad_bar) + (0))) : "memory");
+            }
+        }
+        uint32_t _ad_nsl;
+        asm volatile("ld.relaxed.gpu.u32 %0, [%1];" : "=r"(_ad_nsl) : "l"(ad_bar + 2) : "memory");
+        if (lane < 4) {
+            uint32_t _ad_mask;
+            asm volatile("ld.relaxed.gpu.u32 %0, [%1];" : "=r"(_ad_mask) : "l"(ad_bar + (4 + lane)) : "memory");
+            ad_sm[164 + lane] = (int)_ad_mask;
+        }
+        int ad_nsl = (int)_ad_nsl;
+        if (ad_nsl != 0) {
+            ad_m = ((ad_nsl >= ad_H) ? 0 : 1);
+        }
+        __syncwarp();
+        if (lane == 0) {
+            unsigned int ad_d;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                : "=r"(ad_d) : "l"(&ad_bar[1]), "r"(static_cast<uint32_t>(1)) : "memory");
+            if (ad_d == (unsigned int)(ad_G - 1)) {
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (0))), "r"(static_cast<unsigned int>(0)) : "memory");
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (2))), "r"(static_cast<unsigned int>(0)) : "memory");
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (4))), "r"(static_cast<unsigned int>(0)) : "memory");
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (5))), "r"(static_cast<unsigned int>(0)) : "memory");
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (6))), "r"(static_cast<unsigned int>(0)) : "memory");
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (7))), "r"(static_cast<unsigned int>(0)) : "memory");
+                asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(ad_bar) + (1))), "r"(static_cast<unsigned int>(0)) : "memory");
+            }
+        }
+        if (ad_m == 1) {
+            unsigned int ad_top = 0;
+            #pragma unroll 1
+            for (int ad_b = lane; ad_b < ad_G; ad_b += 32) {
+                unsigned int ad_l = (unsigned int)((ad_staged != 0) ? ad_st[ad_b] : ad_items[ad_B + ad_b]);
+                #pragma unroll 1
+                for (int ad_k = 0; ad_k < ad_K; ad_k++) {
+                    int ad_at = ad_G + ad_b * ad_K + ad_k;
+                    unsigned int ad_e = (unsigned int)((ad_staged != 0) ? ad_st[ad_at] : ad_items[ad_B + ad_at]);
+                    int ad_eh = (int)(ad_e & 127);
+                    unsigned int ad_sl = (unsigned int)ad_sm[164 + (ad_eh >> 5)] >> (unsigned int)(ad_eh & 31) & 1;
+                    if (ad_sl == (ad_e >> 7 & 1)) {
+                        ad_l = ad_l + (ad_e >> 8);
+                    }
+                }
+                if (ad_l > ad_top) {
+                    ad_top = ad_l;
+                }
+            }
+            unsigned int _warp_redux_1;
+            asm volatile("redux.sync.max.u32 %0, %1, 0xFFFFFFFF;" : "=r"(_warp_redux_1) : "r"(ad_top));
+            ad_top = _warp_redux_1;
+            ad_m = (((int)ad_top > ad_items[ad_W + 2]) ? 0 : -1);
+        }
+        if (ad_staged != 0) {
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        }
+    }
+    if (lane == 0) {
+        ad_sm[162] = ad_m;
+    }
+    __syncwarp();
+}
+
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs)
+kernel_cake_gdp_6c898d140623c154a030(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -295,6 +484,10 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
     const int smem_dump_addr = smem + 209920;
     int* smem_scan = reinterpret_cast<int*>(smem_raw + 211968);
     const int smem_scan_addr = smem + 211968;
+    int* smem_ag = reinterpret_cast<int*>(smem_raw + 209920);
+    const int smem_ag_addr = smem + 209920;
+    int* smem_agst = reinterpret_cast<int*>(smem_raw + 1024);
+    const int smem_agst_addr = smem + 1024;
     float* smem_ecs = reinterpret_cast<float*>(smem_raw + 220176);
     const int smem_ecs_addr = smem + 220176;
     float* smem_edec = reinterpret_cast<float*>(smem_raw + 221200);
@@ -310,6 +503,9 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
     int num_hh = 3;
     if (tid == 0) {
         smem_scan[0] = 0;
+    }
+    if ((flags & 16) != 0) {
+        alt_grid_arrive(gate, items, reinterpret_cast<unsigned int*>(split_ws) + -32ll, smem_ag, num_items, (int)num_bids, num_seqs, num_heads, total_tokens);
     }
 
     // Mbarrier init (55 barriers at smem_raw[0..440))
@@ -450,7 +646,7 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
             unsigned int tinv_cur0 = 0;
             unsigned int a_cur0 = 0;
             unsigned int acc_cur0 = 0;
-            asm volatile("barrier.sync 3, 384;" ::: "memory");
+            asm volatile("barrier.sync 4, 384;" ::: "memory");
             unsigned int _phase_acc_ready = 0;
             unsigned int _phase_gate_full = 0;
             unsigned int _phase_tinv_empty = 1;
@@ -1238,6 +1434,8 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
             int pl_nb = 1;
             int pl_echo0 = num_seqs * num_heads;
             int pl_wsw = items[num_items * 4 + (int)num_bids + num_seqs + 3];
+            asm volatile("barrier.sync 3, 160;" ::: "memory");
+            pl_wsw = pl_wsw & smem_ag[162];
             #pragma unroll 1
             for (int pl_it0 = pl_lo + warp1 * 1 * pl_nb; pl_it0 < pl_hi; pl_it0 += 128 * pl_nb) {
                 int pl_it = pl_it0 + lane * 4 * pl_nb;
@@ -1902,7 +2100,7 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
                 }
             }
             __threadfence_block();
-            asm volatile("barrier.sync 3, 384;" ::: "memory");
+            asm volatile("barrier.sync 4, 384;" ::: "memory");
             unsigned int _phase_gate_full_1 = 0;
             unsigned int _phase_state_full_0 = 0;
             unsigned int _phase_v_full = 0;
@@ -2494,7 +2692,7 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
             int lane8 = lane;
             int w8_cur = 0;
             int ord8 = 0;
-            asm volatile("barrier.sync 3, 384;" ::: "memory");
+            asm volatile("barrier.sync 4, 384;" ::: "memory");
             unsigned int _phase_gate_empty_cg0 = 1;
             #pragma unroll 1
             for (unsigned int it8 = ((smem_scan[0] == 0) ? (unsigned int)smem_scan[2] : (unsigned int)smem_scan[1]); it8 < (unsigned int)smem_scan[1]; it8++) {
@@ -2677,7 +2875,7 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&V))) : "memory");
             unsigned int kq_cur9 = 0;
             unsigned int v_cur9 = 0;
-            asm volatile("barrier.sync 3, 384;" ::: "memory");
+            asm volatile("barrier.sync 4, 384;" ::: "memory");
             unsigned int _phase_kq_empty = 1;
             unsigned int _phase_v_empty = 1;
             #pragma unroll 1
@@ -2789,7 +2987,7 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
             unsigned int a_cur10 = 0;
             unsigned int ad_cur10 = 0;
             unsigned int ar_cur10 = 0;
-            asm volatile("barrier.sync 3, 384;" ::: "memory");
+            asm volatile("barrier.sync 4, 384;" ::: "memory");
             unsigned int _phase_kq_full = 0;
             unsigned int _phase_acc_done = 1;
             unsigned int _phase_img_ready_0 = 0;
@@ -3431,6 +3629,12 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
         { // store_w_main
             int lane11 = lane;
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&Omap))) : "memory");
+            if ((flags & 16) != 0) {
+                alt_grid_decide(items, reinterpret_cast<unsigned int*>(split_ws) + -32ll, smem_ag, smem_agst, num_items, (int)num_bids, num_seqs, num_heads);
+            } else if (lane11 == 0) {
+                smem_ag[162] = -1;
+            }
+            asm volatile("barrier.arrive 3, 160;" ::: "memory");
             int gq_at = num_items * 4;
             gq_at = gq_at + (int)num_bids + 1;
             int gq_bad = 0;
@@ -3451,7 +3655,7 @@ kernel_cake_gdp_0b7627d1b3b2bad48c4c(const __grid_constant__ CUtensorMap Q, cons
                     smem_scan[0] = 1;
                 }
             }
-            asm volatile("barrier.sync 3, 384;" ::: "memory");
+            asm volatile("barrier.sync 4, 384;" ::: "memory");
             unsigned int _phase_o_stage_ready_0 = 0;
             #pragma unroll 1
             for (unsigned int it11 = ((smem_scan[0] == 0) ? (unsigned int)smem_scan[2] : (unsigned int)smem_scan[1]); it11 < (unsigned int)smem_scan[1]; it11++) {
