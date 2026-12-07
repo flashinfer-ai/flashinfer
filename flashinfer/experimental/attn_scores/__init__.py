@@ -15,7 +15,7 @@ import threading
 
 
 @functools.cache
-def _continuous_plan_type(backend):
+def _continuous_plan_factory(backend):
     outcome = []
 
     def load():
@@ -23,9 +23,38 @@ def _continuous_plan_type(backend):
             # Load capture helpers without retaining caller tensors.
             from . import _capture_status  # noqa: F401
 
-            from .selective_prefill import _CapacitySelectiveTopKPlan as Plan
+            from .selective_prefill import (
+                _CapacitySelectiveTopKPlan,
+                _complete_candidate_domain,
+            )
+            from .batched_prefill import _PackedCandidatePlan, _PackedWindowPlan
 
-            outcome.append(Plan)
+            def make_plan(**options):
+                batch = options["max_batch_size"]
+                if type(batch) is not int or not 0 < batch < 2**31:
+                    raise ValueError("max_batch_size must be a positive int32 value")
+                import torch
+
+                try:
+                    options["device"] = torch.device(options["device"])
+                except (TypeError, RuntimeError) as exc:
+                    raise ValueError("capacity device must be CUDA") from exc
+                if options["device"].type != "cuda":
+                    raise ValueError("capacity device must be CUDA")
+                complete = _complete_candidate_domain(options)
+                if complete:
+                    options["_complete_candidates"] = True
+                if (
+                    options["max_batch_size"] > 1
+                    and options.get("candidate_capacity")
+                    and not complete
+                ):
+                    return _PackedCandidatePlan(**options)
+                if options["max_batch_size"] > 1:
+                    return _PackedWindowPlan(**options)
+                return _CapacitySelectiveTopKPlan(**options)
+
+            outcome.append(make_plan)
         except BaseException as error:
             outcome.append(error)
 

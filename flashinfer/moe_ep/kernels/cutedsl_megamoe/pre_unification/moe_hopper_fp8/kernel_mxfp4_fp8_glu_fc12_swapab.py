@@ -43,6 +43,7 @@ from ..common.megamoe_constants import Fp8Mxfp4HybridFc2ActivationScaleK
 # stage holds 2048 bytes per warpgroup (fc2_row_store_blocker).
 FC2_ROW_K256_TILE = (256, 80, 256)
 FC2_ROW_N32_TILE = (256, 32, 128)
+FC2_ROW_N32_K256_TILE = (256, 32, 256)
 # (dispatch warps, dedup_dispatch) of the FC2 row store on tile 256x64x128.
 FC2_ROW_N64_DISPATCH = ((2, False), (4, True))
 
@@ -265,6 +266,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             )
         super()._setup_attributes()
         self._fc2_row_store_apply()
+        self._skip_empty_apply()
         self.mxfp4_optimizations = replace(
             self._resolve_mxfp4_optimizations(),
             peer32=self.fused_comm_optimizations.paired_bf16_stores,
@@ -925,7 +927,29 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         made that path's intermittent run-to-run output differences far more
         frequent (their cause is open).
         """
-        return self.mma_tiler[1] in (64, 72, 80) and not self.token_back_by_dispatch
+        return (
+            self.mma_tiler[1] in (64, 72, 80)
+            and not self.token_back_by_dispatch
+            and getattr(self, "_k128_mainloop_prefetch", True)
+        )
+
+    def _skip_empty_apply(self) -> None:
+        """Let the FC1 epilogue skip store chunks whose first token is not
+        valid, on the layouts this form was verified with."""
+        if (
+            not getattr(self, "_skip_empty_epilogue", False)
+            or type(self).__name__ != "Sm90MegaMoESwapABMxfp4Fp8Kernel"
+            or self.fp8_scale_mode != "mxfp4_hybrid"
+            or self.mma_tiler[2] != MXFP4_K_TILE
+            or getattr(self, "_mxfp4_fc1_ready_mode", "tile") != "tile"
+            or self.pingpong
+            or self.tail_split_pairs
+            or self.fold_producer_warps
+            or self.fc2_in_kernel_topk_reduce
+            or self.token_back_by_dispatch
+        ):
+            return
+        self.epilogue._skip_empty_fc1 = True
 
     @cute.jit
     def _wait_and_load_stage(
@@ -939,6 +963,74 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             smem_partition[(None, None, None, state.index)],
             copy_view,
         )
+
+    # ------------------------------------------------------------------
+    # Run-time token-width select (tactic field ``tail_width_select``)
+    # ------------------------------------------------------------------
+
+    def _tail_widths(self) -> tuple:
+        """Narrow WGMMA token widths of this kernel, ascending; () = off."""
+        return ()
+
+    def _mma_math_n(self, accum_temp) -> int:
+        """Token columns the MMA of this call computes (a trace-time int)."""
+        if not self._tail_widths():
+            return self.wgmma_tile_n
+        return cute.size(accum_temp)
+
+    @cute.jit
+    def _load_activation_scales_n(
+        self,
+        smem_activation_sf: cute.Tensor,
+        activation_scales: cute.Tensor,
+        stage_idx,
+        scale_plane,
+        tidx,
+        math_n: cutlass.Constexpr,
+    ) -> None:
+        """``_load_activation_scales_blockwise_fragment`` for the first
+        ``math_n`` token columns."""
+        lane_mod = (tidx % 32) % 4
+        for token_group in cutlass.range_constexpr(math_n // 8):
+            token0 = cutlass.Int32(token_group * 8) + lane_mod * cutlass.Int32(2)
+            token1 = token0 + cutlass.Int32(1)
+            activation_scales[token_group * 2] = Float32(
+                smem_activation_sf[token0, scale_plane, stage_idx]
+            )
+            activation_scales[token_group * 2 + 1] = Float32(
+                smem_activation_sf[token1, scale_plane, stage_idx]
+            )
+
+    @cute.jit
+    def _promote_accum_temp_fc1_n(
+        self,
+        accumulators: cute.Tensor,
+        accum_temp: cute.Tensor,
+        activation_scales: cute.Tensor,
+        weight_scale: Float32,
+        math_n: cutlass.Constexpr,
+    ) -> None:
+        """``_promote_accum_temp_blockwise_token_pairs`` for a source of ``math_n``
+        token columns; the columns from ``math_n`` on keep their 0.0."""
+        accum_regs_per_m64 = self.wgmma_tile_n // 2
+        for token_group in cutlass.range_constexpr(math_n // 8):
+            token0_scale = activation_scales[token_group * 2] * weight_scale
+            token1_scale = activation_scales[token_group * 2 + 1] * weight_scale
+            for m_sub in cutlass.range_constexpr(2):
+                base = m_sub * accum_regs_per_m64 + token_group * 4
+                src_base = m_sub * (math_n // 2) + token_group * 4
+                accumulators[base + 0] = (
+                    accumulators[base + 0] + accum_temp[src_base + 0] * token0_scale
+                )
+                accumulators[base + 1] = (
+                    accumulators[base + 1] + accum_temp[src_base + 1] * token1_scale
+                )
+                accumulators[base + 2] = (
+                    accumulators[base + 2] + accum_temp[src_base + 2] * token0_scale
+                )
+                accumulators[base + 3] = (
+                    accumulators[base + 3] + accum_temp[src_base + 3] * token1_scale
+                )
 
     @cute.jit
     def _mma_mxfp4_hybrid_fc1(
@@ -988,8 +1080,11 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             )
             thr_mma = tiled_mma.get_slice(tidx % cutlass.Int32(128))
             partitioned_offsets = thr_mma.partition_A(offsets_wg)
+            # Token columns of this call: the token tile, or a narrow width
+            # of the run-time width select (a trace-time constant).
+            math_n = self._mma_math_n(accum_temp)
             activation_scales = cute.make_rmem_tensor(
-                self._activation_scale_rmem_layout().shape,
+                cute.make_layout(2 * (math_n // 8)).shape,
                 Float32,
             )
 
@@ -1011,13 +1106,13 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
 
                 # Hybrid FC1 dispatch carries a replicated [token, 4] row.
                 # Plane zero is the single whole-hidden dequant scale.
-                self._load_activation_scales_blockwise_fragment(
+                self._load_activation_scales_n(
                     smem_activation_sf=smem_activation_sf,
                     activation_scales=activation_scales,
                     stage_idx=stage_idx,
                     scale_plane=cutlass.Int32(0),
-                    local_warp_idx=local_warp_idx,
                     tidx=tidx,
+                    math_n=math_n,
                 )
                 if cutlass.const_expr(not prefetch):
                     cute.copy(
@@ -1069,11 +1164,12 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 ab_consumer_state.advance()
 
             # The Humming per-expert residual stays in the FC1 epilogue.
-            self._promote_accum_temp_blockwise_fc1(
+            self._promote_accum_temp_fc1_n(
                 accumulators=accumulators,
                 accum_temp=accum_temp,
                 activation_scales=activation_scales,
                 weight_scale=Float32(1.0),
+                math_n=math_n,
             )
 
         return ab_consumer_state
@@ -1119,6 +1215,13 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 and warps in (2, 4)
                 and not dedup
             )
+        elif tile == FC2_ROW_N32_K256_TILE:
+            admitted = (
+                self.fc1_store_offload
+                and cluster == (1, 1)
+                and warps in (1, 2)
+                and not dedup
+            )
         elif tile == FC2_ROW_K256_TILE:
             admitted = self.fold_producer_warps and cluster == (2, 1) and not dedup
         else:
@@ -1130,7 +1233,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             return "hidden is not a whole number of 256-column CTA clusters"
         # One pass (8 tokens on N32, else 16, x 128 columns x BF16) must fit the
         # borrowed stage.
-        pass_bytes = (8 if tile == FC2_ROW_N32_TILE else 16) * 128 * 2
+        pass_bytes = (8 if tile[1] == 32 else 16) * 128 * 2
         if self.epilogue.bytes_per_stage < pass_bytes:
             return "FC1 store stage smaller than one row pass"
         return None
@@ -1142,9 +1245,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         if self.fc2_row_store_blocker() is not None:
             return
         self.epilogue._fc2_row_stores = True
-        self.epilogue._fc2_row_group8 = (
-            tuple(int(v) for v in self.mma_tiler_mnk) == FC2_ROW_N32_TILE
-        )
+        self.epilogue._fc2_row_group8 = int(self.mma_tiler_mnk[1]) == 32
 
     @cute.jit
     def _mma_mxfp4_hybrid_fc1_k256(
@@ -1367,9 +1468,12 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         lane_mod = (tidx % 32) % 4
         accum_regs_per_m64 = self.wgmma_tile_n // 2
         math_n = self.wgmma_tile_n
-        if cutlass.const_expr(self.mxfp4_optimizations.fc2_tail_n8):
+        if cutlass.const_expr(
+            self.mxfp4_optimizations.fc2_tail_n8 or len(self._tail_widths()) > 0
+        ):
             # Each M128 fragment has math_n registers per lane. Narrow only
-            # the source; the destination keeps the physical N64 layout.
+            # the source; the destination keeps the physical token-tile
+            # layout (N64 for fc2_tail_n8; the tile of the width select).
             math_n = cute.size(accum_temp)
         token_group_count = math_n // 8
         for token_group in cutlass.range_constexpr(token_group_count):
@@ -1901,6 +2005,94 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         return ab_consumer_state
 
     @cute.jit
+    def _mma_mxfp4_hybrid_narrow(
+        self,
+        layer,
+        width: cutlass.Constexpr,
+        local_warp_idx: int,
+        packed_smem_a: cute.Tensor,
+        tCrB: cute.Tensor,
+        accumulators: cute.Tensor,
+        ab_pipeline,
+        weight_sf_pipeline,
+        ab_consumer_state,
+        smem_activation_sf: cute.Tensor,
+        smem_weight_sf: cute.Tensor,
+        k_tile_cnt,
+        n_half,
+        tidx,
+    ):
+        """One layer's mainloop with m64n<width> WGMMA and a narrow temporary;
+        descriptors, pipelines and ``accumulators`` are the full-width ones."""
+        narrow_mma = sm90_utils.make_trivial_tiled_mma(
+            cutlass.Float8E4M3FN, cutlass.Float8E4M3FN,
+            self.a_major_mode, self.b_major_mode, self.acc_dtype,
+            self.atom_layout_mnk, tiler_mn=(64, width),
+            a_source=warpgroup.OperandSource.RMEM,
+        )
+        narrow_temp = cute.make_rmem_tensor(
+            narrow_mma.partition_shape_C((self.wgmma_tile_m, width)),
+            self.acc_dtype,
+        )
+        return layer(
+            local_warp_idx, narrow_mma, packed_smem_a, tCrB,
+            accumulators, narrow_temp, ab_pipeline, weight_sf_pipeline,
+            ab_consumer_state, smem_activation_sf, smem_weight_sf,
+            k_tile_cnt, n_half, tidx,
+        )
+
+    @cute.jit
+    def _mma_mxfp4_hybrid_narrow_layer(
+        self,
+        layer,
+        valid_tokens,
+        local_warp_idx: int,
+        tiled_mma,
+        packed_smem_a: cute.Tensor,
+        tCrB: cute.Tensor,
+        accumulators: cute.Tensor,
+        accum_temp: cute.Tensor,
+        ab_pipeline,
+        weight_sf_pipeline,
+        ab_consumer_state,
+        smem_activation_sf: cute.Tensor,
+        smem_weight_sf: cute.Tensor,
+        k_tile_cnt,
+        n_half,
+        tidx,
+    ):
+        """Run ``layer`` (the FC1 or FC2 mainloop) at the narrowest WGMMA token
+        width that holds the task's valid tokens (``tail_width_select``): a
+        valid column gets the same WGMMA chain and promotion as at full width,
+        the others stay 0.0 and are never stored.
+        """
+        widths = self._tail_widths()
+        if valid_tokens <= cutlass.Int32(widths[0]):
+            ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                layer, widths[0], local_warp_idx, packed_smem_a, tCrB,
+                accumulators, ab_pipeline, weight_sf_pipeline,
+                ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                k_tile_cnt, n_half, tidx,
+            )
+        else:
+            if valid_tokens <= cutlass.Int32(widths[1]):
+                ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                    layer, widths[1], local_warp_idx, packed_smem_a, tCrB,
+                    accumulators, ab_pipeline, weight_sf_pipeline,
+                    ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                    k_tile_cnt, n_half, tidx,
+                )
+            else:
+                ab_consumer_state = layer(
+                    local_warp_idx, tiled_mma, packed_smem_a, tCrB,
+                    accumulators, accum_temp, ab_pipeline,
+                    weight_sf_pipeline, ab_consumer_state,
+                    smem_activation_sf, smem_weight_sf, k_tile_cnt,
+                    n_half, tidx,
+                )
+        return ab_consumer_state
+
+    @cute.jit
     def run_wgmma_task_tile(
         self,
         work_tile_info,
@@ -1971,6 +2163,15 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                         n_half=n_half,
                         tidx=tidx,
                     )
+                elif cutlass.const_expr(len(self._tail_widths()) > 0):
+                    ab_consumer_state = self._mma_mxfp4_hybrid_narrow_layer(
+                        self._mma_mxfp4_hybrid_fc1,
+                        work_tile_info.valid_tokens_in_cta_tile,
+                        local_warp_idx, tiled_mma, tCrA, tCrB, accumulators,
+                        accum_temp, ab_pipeline, weight_sf_pipeline,
+                        ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                        k_tile_cnt, n_half, tidx,
+                    )
                 else:
                     ab_consumer_state = self._mma_mxfp4_hybrid_fc1(
                         local_warp_idx=local_warp_idx,
@@ -2010,6 +2211,15 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                             n_half=n_half,
                             tidx=tidx,
                         )
+                    )
+                elif cutlass.const_expr(len(self._tail_widths()) > 0):
+                    ab_consumer_state = self._mma_mxfp4_hybrid_narrow_layer(
+                        self._mma_mxfp4_hybrid_fc2,
+                        work_tile_info.valid_tokens_in_cta_tile,
+                        local_warp_idx, tiled_mma, tCrA, tCrB, accumulators,
+                        accum_temp, ab_pipeline, weight_sf_pipeline,
+                        ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                        k_tile_cnt, n_half, tidx,
                     )
                 else:
                     ab_consumer_state = self._mma_mxfp4_hybrid_fc2(

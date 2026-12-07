@@ -35,6 +35,7 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 
 from .....device.placeholders import placeholder_local_array
+from .....device.task import consumer_work_stage
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_KIND_V
 from ..device.common import (
@@ -105,7 +106,7 @@ class SmemKvFromNvfp4Resource(SmemKvTileResource):
         )
         dst_base = Int32(self.stage_base(stage_info).data_ptr().toint())
         slab_bytes = cfg.tile_size_kv * 128
-        src_stage = raw.state_src.consumer_work_stage
+        src_stage = consumer_work_stage(raw)
         captured = raw.uses_register_capture
         token, _, half = raw.bf16_unit(0)
         if cutlass.const_expr(not captured):
@@ -192,7 +193,7 @@ class SmemKvFromNvfp4Resource(SmemKvTileResource):
         half_scale_blocks = cfg.headdim // 32
         slab_bytes = cfg.tile_size_kv * 128
         raw = self.raw_src
-        src_stage = raw.state_src.consumer_work_stage
+        src_stage = consumer_work_stage(raw)
         for rep in cutlass.range_constexpr(units // num_threads):
             unit = thread + Int32(rep * num_threads)
             token = unit % Int32(cfg.tile_size_kv)
@@ -693,7 +694,7 @@ class TmemTransformedKvResource(DecodeGenResourceBase):
         ``head_dim_stage_idx``; scale rows always cover the full head dim.
         """
         cfg = self.cfg
-        src_stage_idx = self.src_smem_kv.state_src.consumer_work_stage
+        src_stage_idx = consumer_work_stage(self.src_smem_kv)
         slice_offset = 0
         if cutlass.const_expr(cfg.use_whole_tile_nvfp4_raw_stage):
             slice_offset = head_dim_stage_idx * cfg.raw_nvfp4_slice_bytes
