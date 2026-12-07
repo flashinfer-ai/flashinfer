@@ -98,7 +98,7 @@ exclude = [
 "flashinfer.cake_vsa_sm90_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_muse_spark_norm_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_tp_moe_finalize_rmsnorm_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_gdp_backend" = ["csrc/**", "build.json", "cake_gdp_qk_l2norm.cu"]
+"flashinfer.cake_gdp_backend" = ["csrc/**", "build.json", "cake_gdp_qk_l2norm.cu", "cake_gdp_zx_probe.cu", "zx_mi_schedule_*.bin"]
 "flashinfer.experimental.cake_rubin_mla_nvfp4_decode" = ["csrc/**", "build.json"]
 "flashinfer.experimental.cake_mok_bf16" = ["csrc/*.cu", "csrc/*/*.cu", "csrc/*.h", "sources.json", "build.json", "README.md"]
 "flashinfer.experimental.nvfp4_attention" = ["csrc/**", "build.json"]
@@ -203,6 +203,9 @@ exclude = [
 "flashinfer.experimental.cake_w8a8_megamoe_ep16" = ["csrc/**"]
 # Generated sources for the experimental exact-SM100a/SM103a StepFun fused-MoE backend (cake-build/1).
 "flashinfer.experimental.cake_stepfun_moe" = ["csrc/**", "build.json"]
+# Token-count allowlists of the specialized MoE backend's kernels (one subpackage each),
+# loaded at runtime via importlib.resources.
+"flashinfer.fused_moe.backends.specialized" = ["kernels/*/*.json"]
 # Standalone cuDNN Frost Python sources and the native MoE adapter, compiled on first use.
 "flashinfer.fused_moe.backends.cudnn_frost" = ["artifacts/*/*.json", "artifacts/*/sources/*.py", "csrc/**"]
 # Generated sources for the experimental exact-SM110 GQA decode backend.

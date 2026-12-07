@@ -35,11 +35,15 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
+from cutlass.experimental import primitives as prims
+
+from flashinfer.utils import resolve_enable_pdl
 
 from .. import (
     E4M3_MAX,
@@ -297,7 +301,12 @@ def scale_slot(
 
 
 class Shape:
-    """Compile-time geometry shared by the kernels of one preparation."""
+    """Compile-time geometry shared by the kernels of one preparation.
+
+    With ``enable_pdl`` every pass launches with programmatic dependent launch,
+    waits for the preceding grid before its first global memory access and
+    releases its dependent at its end.
+    """
 
     def __init__(
         self,
@@ -306,7 +315,10 @@ class Shape:
         seq_len_kv: int,
         num_heads: int,
         repair_tiles: int,
+        *,
+        enable_pdl: bool,
     ):
+        self.enable_pdl = enable_pdl
         self.is_bf16 = is_bf16
         self.batch = batch
         self.seq_len_kv = seq_len_kv
@@ -329,9 +341,24 @@ class Shape:
 
 class VcKvPass1(Shape):
     def __init__(
-        self, is_bf16, batch, seq_len_kv, num_heads, repair_tiles, demean: bool
+        self,
+        is_bf16,
+        batch,
+        seq_len_kv,
+        num_heads,
+        repair_tiles,
+        demean: bool,
+        *,
+        enable_pdl: bool,
     ):
-        super().__init__(is_bf16, batch, seq_len_kv, num_heads, repair_tiles)
+        super().__init__(
+            is_bf16,
+            batch,
+            seq_len_kv,
+            num_heads,
+            repair_tiles,
+            enable_pdl=enable_pdl,
+        )
         self.demean = demean
 
     @cute.jit
@@ -341,6 +368,7 @@ class VcKvPass1(Shape):
             block=[THREADS, 1, 1],
             smem=ROW_GROUPS * VC_K_BLOCK_SIZE * 4,
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -366,6 +394,10 @@ class VcKvPass1(Shape):
         t, bh, b, h, rg, col0 = coords(self.num_heads)
         smem = cutlass.utils.SmemAllocator()
         col_sums = smem.allocate_array(Float32, ROW_GROUPS * VC_K_BLOCK_SIZE)
+        if cutlass.const_expr(self.enable_pdl):
+            # The preceding grid may write the inputs or still read the
+            # memory the outputs reuse.
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         k_base = row_base(
             mK.iterator.toint(), b, self.seq_len_kv, h, col0, 2, self.row_bytes
         )
@@ -491,6 +523,9 @@ class VcKvPass1(Shape):
                     sign_bit=False,
                 )
 
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+
 
 class VcKvPass2(Shape):
     @cute.jit
@@ -502,6 +537,7 @@ class VcKvPass2(Shape):
             block=[THREADS, 1, 1],
             smem=THREADS * ROWS_PER_THREAD * 4,
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -542,6 +578,10 @@ class VcKvPass2(Shape):
         )
         smem = cutlass.utils.SmemAllocator()
         energy_part = smem.allocate_array(Float32, THREADS * ROWS_PER_THREAD)
+        if cutlass.const_expr(self.enable_pdl):
+            # The preceding grid may write the inputs or still read the
+            # memory the outputs reuse.
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
 
         # Step 1. The V scale of this thread's channels from the residual amax.
         vmax_base = stats_addr(mStats, bh, 1, 0)
@@ -722,6 +762,9 @@ class VcKvPass2(Shape):
                             dst + k_per_core * 2, mem_space=1, dtype=Int32
                         ).store(val1)
 
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+
 
 class VcQKPass(Shape):
     """QK8 quantization of Q and K in one launch, one CTA per 128-token block.
@@ -741,8 +784,17 @@ class VcQKPass(Shape):
         repair_tiles,
         seq_len_q: int,
         repair_tokens: int = 0,
+        *,
+        enable_pdl: bool,
     ):
-        super().__init__(is_bf16, batch, seq_len_kv, num_heads, repair_tiles)
+        super().__init__(
+            is_bf16,
+            batch,
+            seq_len_kv,
+            num_heads,
+            repair_tiles,
+            enable_pdl=enable_pdl,
+        )
         self.seq_len_q = seq_len_q
         self.repair_tokens = repair_tokens
         self.blocks_q = (seq_len_q + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
@@ -760,6 +812,7 @@ class VcQKPass(Shape):
             block=[THREADS, 1, 1],
             smem=(THREADS // 32) * 4,
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.jit
@@ -931,6 +984,10 @@ class VcQKPass(Shape):
         nb = co[0]
         smem = cutlass.utils.SmemAllocator()
         red = smem.allocate_array(Float32, THREADS // 32)
+        if cutlass.const_expr(self.enable_pdl):
+            # The preceding grid may write the inputs or still read the
+            # memory the outputs reuse.
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         kb = nb - self.blocks_q
         if nb < self.blocks_q:
             self.block(
@@ -978,6 +1035,9 @@ class VcQKPass(Shape):
                 self.seq_len_kv,
             )
 
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+
 
 class VcSelectPass(Shape):
     """The ``repair_tokens`` tokens of largest residual energy per sequence.
@@ -988,9 +1048,24 @@ class VcSelectPass(Shape):
     """
 
     def __init__(
-        self, is_bf16, batch, seq_len_kv, num_heads, repair_tiles, repair_tokens: int
+        self,
+        is_bf16,
+        batch,
+        seq_len_kv,
+        num_heads,
+        repair_tiles,
+        repair_tokens: int,
+        *,
+        enable_pdl: bool,
     ):
-        super().__init__(is_bf16, batch, seq_len_kv, num_heads, repair_tiles)
+        super().__init__(
+            is_bf16,
+            batch,
+            seq_len_kv,
+            num_heads,
+            repair_tiles,
+            enable_pdl=enable_pdl,
+        )
         self.repair_tokens = repair_tokens
 
     @cute.jit
@@ -1000,6 +1075,7 @@ class VcSelectPass(Shape):
             block=[THREADS, 1, 1],
             smem=((THREADS // 32) * SELECT_BINS + THREADS // 32 + 4) * 4,
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -1022,6 +1098,10 @@ class VcSelectPass(Shape):
         # The threshold prefix, the count still wanted at it, the count stored
         # above it and the count seen at it.
         state = smem.allocate_array(Int32, 4)
+        if cutlass.const_expr(self.enable_pdl):
+            # The preceding grid may write the inputs or still read the
+            # memory the outputs reuse.
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         e_base = mEnergy.iterator.toint() + Int64(bh) * self.seq_len_kv * 4
         out_base = mIndex.iterator.toint() + Int64(bh) * self.repair_tokens * 4
         # One CTA streams the whole row, so four loads per thread and
@@ -1118,6 +1198,9 @@ class VcSelectPass(Shape):
                             dtype=Int32,
                         ).store(i)
 
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+
 
 class VcRepairRowsPass(Shape):
     """The repair tiles and the padding after the shifted tail.
@@ -1128,9 +1211,24 @@ class VcRepairRowsPass(Shape):
     """
 
     def __init__(
-        self, is_bf16, batch, seq_len_kv, num_heads, repair_tiles, repair_tokens: int
+        self,
+        is_bf16,
+        batch,
+        seq_len_kv,
+        num_heads,
+        repair_tiles,
+        repair_tokens: int,
+        *,
+        enable_pdl: bool,
     ):
-        super().__init__(is_bf16, batch, seq_len_kv, num_heads, repair_tiles)
+        super().__init__(
+            is_bf16,
+            batch,
+            seq_len_kv,
+            num_heads,
+            repair_tiles,
+            enable_pdl=enable_pdl,
+        )
         self.repair_tokens = repair_tokens
 
     @cute.jit
@@ -1140,6 +1238,7 @@ class VcRepairRowsPass(Shape):
             block=[THREADS, 1, 1],
             smem=0,
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -1160,6 +1259,10 @@ class VcRepairRowsPass(Shape):
         past the selected count and the padding rows are zero.
         """
         j, bh, b, h, rg, col0 = coords(self.num_heads)
+        if cutlass.const_expr(self.enable_pdl):
+            # The preceding grid may write the inputs or still read the
+            # memory the outputs reuse.
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         v_base = row_base(
             mV.iterator.toint(), b, self.seq_len_kv, h, col0, 2, self.row_bytes
         )
@@ -1242,6 +1345,9 @@ class VcRepairRowsPass(Shape):
                             zeros.data_ptr().load(count=4, alignment=16), alignment=16
                         )
 
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+
 
 def fake1d(dtype, align=32):
     return cute.runtime.make_fake_compact_tensor(
@@ -1273,10 +1379,12 @@ def compiled(
     repair_tiles: int,
     seq_len_q: int,
     repair_tokens: int,
+    enable_pdl: bool,
 ):
     """The kernels of one geometry. ``seq_len_q`` is 0 under QK16 and ``repair_tokens`` is 0
     without repair. ``qk8_dtype`` is the Q/K code type the QK8 kernel writes. Absent
-    operands are ``None`` at compile time as at run time.
+    operands are ``None`` at compile time as at run time. ``enable_pdl`` compiles
+    every pass for programmatic dependent launch.
 
     Each kernel goes through the PrimTS on-disk CuTe DSL cache like the context
     kernels, keyed by this geometry and the attention source tree, so a process
@@ -1293,6 +1401,7 @@ def compiled(
         repair_tiles,
         seq_len_q,
         repair_tokens,
+        enable_pdl,
     )
 
     def build(kind, compile_fn):
@@ -1315,7 +1424,7 @@ def compiled(
         "p1": build(
             "p1",
             lambda: cute.compile(
-                VcKvPass1(*shape, demean),
+                VcKvPass1(*shape, demean, enable_pdl=enable_pdl),
                 x16(),
                 x16(),
                 perm,
@@ -1330,7 +1439,7 @@ def compiled(
         "p2": build(
             "p2",
             lambda: cute.compile(
-                VcKvPass2(*shape),
+                VcKvPass2(*shape, enable_pdl=enable_pdl),
                 x16(),
                 perm,
                 f32(),
@@ -1349,7 +1458,7 @@ def compiled(
         k["select"] = build(
             "select",
             lambda: cute.compile(
-                VcSelectPass(*shape, repair_tokens),
+                VcSelectPass(*shape, repair_tokens, enable_pdl=enable_pdl),
                 f32(),
                 i32(),
                 stream,
@@ -1359,7 +1468,7 @@ def compiled(
         k["rows"] = build(
             "rows",
             lambda: cute.compile(
-                VcRepairRowsPass(*shape, repair_tokens),
+                VcRepairRowsPass(*shape, repair_tokens, enable_pdl=enable_pdl),
                 None if qk8 else x16(),
                 x16(),
                 i32(),
@@ -1374,7 +1483,7 @@ def compiled(
         k["qk"] = build(
             "qk",
             lambda: cute.compile(
-                VcQKPass(*shape, seq_len_q, repair_tokens),
+                VcQKPass(*shape, seq_len_q, repair_tokens, enable_pdl=enable_pdl),
                 x16(),
                 x16(),
                 perm,
@@ -1393,7 +1502,12 @@ def compiled(
 
 @torch.no_grad()
 def vc_prepare(
-    k: torch.Tensor, v: torch.Tensor, perm: torch.Tensor, *, demean: bool = True
+    k: torch.Tensor,
+    v: torch.Tensor,
+    perm: torch.Tensor,
+    *,
+    demean: bool = True,
+    enable_pdl: Optional[bool] = None,
 ):
     """VC-Attention-QK16 operands ``(k_perm, v8, v_scale, mean, mu)`` of
     contiguous ``[B, S, H, D]`` K and V in ``perm`` order."""
@@ -1407,11 +1521,14 @@ def vc_prepare(
         demean=demean,
         repair_tiles=0,
         repair_tokens=0,
+        enable_pdl=enable_pdl,
     )[:5]
 
 
 @torch.no_grad()
-def prepare_qk8(q, k, v, perm, *, qk8_dtype: torch.dtype, demean: bool):
+def prepare_qk8(
+    q, k, v, perm, *, qk8_dtype: torch.dtype, demean: bool, enable_pdl: Optional[bool]
+):
     """VC-Attention-QK8 operands ``(q8, k8, v8, q_scale, k_scale, v_scale, mean,
     mu)`` of contiguous ``[B, S, H, D]`` Q, K and V, K and V in ``perm`` order,
     with Q/K codes of ``qk8_dtype``."""
@@ -1428,23 +1545,45 @@ def prepare_qk8(q, k, v, perm, *, qk8_dtype: torch.dtype, demean: bool):
         demean=demean,
         repair_tiles=0,
         repair_tokens=0,
+        enable_pdl=enable_pdl,
     )
     return q8, k8, v8, q_scale, k_scale, v_scale, mean, mu
 
 
-def vc_prepare_fp8(q, k, v, perm, *, demean: bool = True):
+def vc_prepare_fp8(
+    q, k, v, perm, *, demean: bool = True, enable_pdl: Optional[bool] = None
+):
     """``prepare_qk8`` with E4M3 Q/K codes."""
-    return prepare_qk8(q, k, v, perm, qk8_dtype=torch.float8_e4m3fn, demean=demean)
+    return prepare_qk8(
+        q,
+        k,
+        v,
+        perm,
+        qk8_dtype=torch.float8_e4m3fn,
+        demean=demean,
+        enable_pdl=enable_pdl,
+    )
 
 
-def vc_prepare_int8(q, k, v, perm, *, demean: bool = True):
+def vc_prepare_int8(
+    q, k, v, perm, *, demean: bool = True, enable_pdl: Optional[bool] = None
+):
     """``prepare_qk8`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
-    return prepare_qk8(q, k, v, perm, qk8_dtype=torch.int8, demean=demean)
+    return prepare_qk8(
+        q, k, v, perm, qk8_dtype=torch.int8, demean=demean, enable_pdl=enable_pdl
+    )
 
 
 @torch.no_grad()
 def prepare_repair(
-    q, k, v, *, qk8_dtype: torch.dtype, repair_tiles: int, repair_tokens: int
+    q,
+    k,
+    v,
+    *,
+    qk8_dtype: torch.dtype,
+    repair_tiles: int,
+    repair_tokens: int,
+    enable_pdl: Optional[bool],
 ):
     """V repair operands ``(q8, k_all, v_all, q_scale, k_scale, v_scale)`` in
     input order plus ``repair_tiles`` tiles of the ``repair_tokens`` largest-residual
@@ -1464,11 +1603,20 @@ def prepare_repair(
         demean=False,
         repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
+        enable_pdl=enable_pdl,
     )
     return q8, k_all, v_all, q_scale, k_scale, v_scale
 
 
-def vc_prepare_repair(q, k, v, *, repair_tiles: int, repair_tokens: int):
+def vc_prepare_repair(
+    q,
+    k,
+    v,
+    *,
+    repair_tiles: int,
+    repair_tokens: int,
+    enable_pdl: Optional[bool] = None,
+):
     """``prepare_repair`` with E4M3 Q/K codes under QK8."""
     return prepare_repair(
         q,
@@ -1477,10 +1625,19 @@ def vc_prepare_repair(q, k, v, *, repair_tiles: int, repair_tokens: int):
         qk8_dtype=torch.float8_e4m3fn,
         repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
+        enable_pdl=enable_pdl,
     )
 
 
-def vc_prepare_repair_int8(q, k, v, *, repair_tiles: int, repair_tokens: int):
+def vc_prepare_repair_int8(
+    q,
+    k,
+    v,
+    *,
+    repair_tiles: int,
+    repair_tokens: int,
+    enable_pdl: Optional[bool] = None,
+):
     """``prepare_repair`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
     return prepare_repair(
         q,
@@ -1489,6 +1646,7 @@ def vc_prepare_repair_int8(q, k, v, *, repair_tiles: int, repair_tokens: int):
         qk8_dtype=torch.int8,
         repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1502,10 +1660,17 @@ def prepare(
     demean: bool,
     repair_tiles: int,
     repair_tokens: int,
+    enable_pdl: Optional[bool],
 ):
     """Run the passes and return ``(k_out, v8, v_scale, mean, mu, q8, q_scale,
     k_scale)``. ``q`` selects QK8 and the QK8 outputs, Q/K codes of ``qk8_dtype``,
-    are ``None`` without it."""
+    are ``None`` without it.
+
+    ``enable_pdl`` (``None``: where the device supports it) launches every pass
+    with programmatic dependent launch. Each pass waits for the preceding grid
+    before its first global memory access, so the passes stay ordered as on a
+    plain stream.
+    """
     b, s_k, h, d = k.shape
     if d != VC_HEAD_DIM:
         raise ValueError(f"VC fused preparation supports head_dim {VC_HEAD_DIM} only")
@@ -1516,6 +1681,7 @@ def prepare(
     repair = repair_tiles > 0
     rows = vc_repair_kv_len(s_k, repair_tiles) if repair else s_k
     s_q = 0 if q is None else q.shape[1]
+    enable_pdl = resolve_enable_pdl(enable_pdl, dev)
     with torch.cuda.device(dev):
         ker = compiled(
             k.dtype,
@@ -1527,6 +1693,7 @@ def prepare(
             repair_tiles,
             s_q,
             repair_tokens,
+            enable_pdl,
         )
     if not repair and (
         perm is None or tuple(perm.shape) != (b, h, s_k) or perm.device != dev

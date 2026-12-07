@@ -13,8 +13,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-The probe launch of a routed Cake GDP prefill call on SM100 / SM103 (ZX ROUTE in the registry): one CTA of
-``cake_gdp_zx_probe.cu`` decides the call's mode from its gates and writes the call's route words.  The library is
+The probe launch of a routed Cake GDP prefill call on SM100 / SM103 (ZX ROUTE in the registry): one cluster of
+``cake_gdp_zx_probe.cu`` (one CTA per probe window) decides the call's mode from its gates and writes the call's route
+words.  The library is
 built through FlashInfer's JIT, named by the digest of its source.
 """
 
@@ -96,7 +97,8 @@ def zx_probe(
     spread evenly over the tokens ``rs .. re`` of the long sequence (the plan's host offsets; ``gate`` f32
     [T, heads] dense); on a slow call the ZX workspace's ``flag_words`` flag words at ``flags`` are zeroed. The launch
     follows every earlier launch of ``stream`` and lets the next launch (the C program, a programmatic dependent)
-    start once the mode is decided."""
+    start at once on a sequence of at most 2048 tokens, else once the mode is decided (it waits for the probe's
+    completion before its first read of a route word)."""
 
     _module(arch).run(
         gate,

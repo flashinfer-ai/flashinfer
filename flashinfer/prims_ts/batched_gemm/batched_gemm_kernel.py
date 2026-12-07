@@ -224,6 +224,56 @@ def _uses_clc_exit_cluster_barrier(cfg: BatchedGemmConfig) -> bool:
     )
 
 
+def _pdl_task_waits(cfg: BatchedGemmConfig) -> bool:
+    """Whether tasks, rather than the kernel entry, issue ``griddepcontrol.wait``.
+
+    The activation loaders then wait through a ``PdlWaitBarrier`` (the weight
+    loaders and the epilogue as well, see :func:`_pdl_weight_loads_wait` and
+    :func:`_pdl_epilogue_waits`), and inactive early-exit CTAs wait before they
+    exit.
+    """
+    return bool(cfg.use_pdl and not _pdl_wait_completed_before_tasks(cfg))
+
+
+def _pdl_weight_loads_wait(cfg: BatchedGemmConfig) -> bool:
+    """Whether the weight-side loaders wait before reading routing metadata.
+
+    They read ``tile_idx`` and ``mn_limit`` to address the expert's weights and
+    weight scale factors. ``skip_early_exit_pdl`` keeps that path ahead of the
+    wait, which its precondition allows for routing outputs; every other
+    task-level-wait config orders it after the wait.
+    """
+    return bool(_pdl_task_waits(cfg) and not cfg.skip_early_exit_pdl)
+
+
+def _epilogue_reads_token_scale(cfg: BatchedGemmConfig) -> bool:
+    """Whether the epilogue loads a per-token scale of the activation operand.
+
+    Per-token SF A runs along M and SF B along N, so the token side is SF B with
+    swap-AB and SF A without it; the other side holds per-channel weight scales.
+    """
+    if cfg.is_swap_ab:
+        return cfg.has_per_token_sf_b
+    return cfg.has_per_token_sf_a
+
+
+def _pdl_epilogue_waits(cfg: BatchedGemmConfig) -> bool:
+    """Whether the epilogue waits before its first global read.
+
+    Before its first TMEM-full wait the epilogue loads routing metadata
+    (``tile_idx``, ``mn_limit``, ``route_map``, the padded token count, and
+    with fused finalize the expanded-to-permuted index map and the expert
+    weights), the expert's scales and bias, and any per-token scales. Under
+    ``skip_early_exit_pdl`` only a per-token activation scale can come from the
+    predecessor: the routing outputs fall under the option's precondition and
+    the rest are static per-expert operands. Every other task-level-wait config
+    waits.
+    """
+    if not _pdl_task_waits(cfg):
+        return False
+    return bool(not cfg.skip_early_exit_pdl or _epilogue_reads_token_scale(cfg))
+
+
 def _register_pipeline_smem_resources(smem_allocator, *resources) -> None:
     """Register SMEM barriers owned by resources whose data lives elsewhere.
 
@@ -1370,12 +1420,14 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             pipeline_config=pcfgs["work_throttle"],
             name="WorkThrottle",
         )
-    pdl_wait_completed_before_tasks = _pdl_wait_completed_before_tasks(cfg)
-    pdl_wait_resource = (
-        PdlWaitBarrier(name="PdlWait")
-        if cfg.use_pdl and not pdl_wait_completed_before_tasks
-        else None
+    pdl_wait_resource = PdlWaitBarrier(name="PdlWait") if _pdl_task_waits(cfg) else None
+    # Weight-side loaders (and the weight SF loaders below) take the wait only
+    # when skip_early_exit_pdl is off; see _pdl_weight_loads_wait.
+    weight_pdl_wait_resource = (
+        pdl_wait_resource if _pdl_weight_loads_wait(cfg) else None
     )
+    # The epilogue too, unless it reads only what _pdl_epilogue_waits allows.
+    epilogue_pdl_wait_resource = pdl_wait_resource if _pdl_epilogue_waits(cfg) else None
     pdl_launch_resource = PdlLaunchBarrier(name="PdlLaunch") if cfg.use_pdl else None
 
     # Tasks: LoadA/LoadB (or Gather replacing one of them), MMA, Epilogue
@@ -1401,6 +1453,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 work_throttle=work_throttle,
+                pdl_wait_resource=weight_pdl_wait_resource,
             )
             gather = create_gather_task(
                 cfg,
@@ -1430,6 +1483,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 work_throttle=work_throttle,
+                pdl_wait_resource=weight_pdl_wait_resource,
             )
             smem_a = smem_gather
             task_list = [gather, load_b]
@@ -1450,6 +1504,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 work_throttle=work_throttle,
+                pdl_wait_resource=weight_pdl_wait_resource,
             )
             load_b = create_load_b_task(
                 cfg,
@@ -1473,7 +1528,14 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 pdl_wait_resource=pdl_wait_resource,
                 pdl_launch_resource=pdl_launch_resource,
             )
-            load_b = create_load_b_task(cfg, gmem_b, smem_b, work_queue, num_k_tiles)
+            load_b = create_load_b_task(
+                cfg,
+                gmem_b,
+                smem_b,
+                work_queue,
+                num_k_tiles,
+                pdl_wait_resource=weight_pdl_wait_resource,
+            )
             smem_a = smem_tma_gather
             task_list = [load_a, load_b]
     else:
@@ -1484,7 +1546,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             work_queue,
             num_k_tiles,
             work_throttle=work_throttle,
-            pdl_wait_resource=None if cfg.is_swap_ab else pdl_wait_resource,
+            pdl_wait_resource=(
+                weight_pdl_wait_resource if cfg.is_swap_ab else pdl_wait_resource
+            ),
             pdl_launch_resource=None if cfg.is_swap_ab else pdl_launch_resource,
         )
         load_b = create_load_b_task(
@@ -1493,7 +1557,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             smem_b,
             work_queue,
             num_k_tiles,
-            pdl_wait_resource=pdl_wait_resource if cfg.is_swap_ab else None,
+            pdl_wait_resource=(
+                pdl_wait_resource if cfg.is_swap_ab else weight_pdl_wait_resource
+            ),
             pdl_launch_resource=pdl_launch_resource if cfg.is_swap_ab else None,
         )
         task_list = [load_a, load_b]
@@ -1518,7 +1584,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             smem_sfa,
             work_queue,
             num_k_tiles,
-            pdl_wait_resource=None if cfg.is_swap_ab else pdl_wait_resource,
+            pdl_wait_resource=(
+                weight_pdl_wait_resource if cfg.is_swap_ab else pdl_wait_resource
+            ),
             pdl_launch_resource=None if cfg.is_swap_ab else pdl_launch_resource,
         )
         cast_a = create_cast_a_task(
@@ -1679,6 +1747,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                     work_queue,
                     num_k_tiles,
                     work_throttle=work_throttle,
+                    pdl_wait_resource=weight_pdl_wait_resource,
                 ),
                 create_fused_gather_sfb_task(
                     cfg,
@@ -1699,7 +1768,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 smem_sfa,
                 work_queue,
                 num_k_tiles,
-                pdl_wait_resource=None if cfg.is_swap_ab else pdl_wait_resource,
+                pdl_wait_resource=(
+                    weight_pdl_wait_resource if cfg.is_swap_ab else pdl_wait_resource
+                ),
                 pdl_launch_resource=None if cfg.is_swap_ab else pdl_launch_resource,
             )
             load_sfb = create_load_sfb_task(
@@ -1708,7 +1779,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 smem_sfb,
                 work_queue,
                 num_k_tiles,
-                pdl_wait_resource=pdl_wait_resource if cfg.is_swap_ab else None,
+                pdl_wait_resource=(
+                    pdl_wait_resource if cfg.is_swap_ab else weight_pdl_wait_resource
+                ),
                 pdl_launch_resource=pdl_launch_resource if cfg.is_swap_ab else None,
             )
             task_list += [load_sfa, load_sfb]
@@ -1896,11 +1969,24 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             pdl_launch_resource=pdl_launch_resource,
         )
         epi = create_epilogue_task_dsfp8(
-            cfg, tmem_c, smem_dsfp8_sfab, gmem_c, work_queue, num_k_tiles
+            cfg,
+            tmem_c,
+            smem_dsfp8_sfab,
+            gmem_c,
+            work_queue,
+            num_k_tiles,
+            pdl_wait_resource=epilogue_pdl_wait_resource,
         )
         task_list += [mma, load_sfab, epi]
     else:
-        epi = create_epilogue_task(cfg, tmem_c, gmem_c, work_queue, num_k_tiles)
+        epi = create_epilogue_task(
+            cfg,
+            tmem_c,
+            gmem_c,
+            work_queue,
+            num_k_tiles,
+            pdl_wait_resource=epilogue_pdl_wait_resource,
+        )
         task_list += [mma, epi]
 
     if cfg.warp_layout.num_padding_warps > 0:
@@ -1999,14 +2085,19 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
         resource_dependency_graph[pdl_launch_resource] = []
     if pdl_wait_resource is not None:
         resource_dependency_graph[pdl_wait_resource] = []
-        if cfg.is_swap_ab:
+        # Keep this block in sync with the GPU kernel body.
+        if cfg.is_swap_ab or weight_pdl_wait_resource is not None:
             resource_dependency_graph[gmem_b] = [pdl_wait_resource]
             if cfg.has_input_block_scaling:
                 resource_dependency_graph[gmem_sfb] = [pdl_wait_resource]
-        else:
+        if not cfg.is_swap_ab or weight_pdl_wait_resource is not None:
             resource_dependency_graph[gmem_a] = [pdl_wait_resource]
             if cfg.has_cast_a or cfg.has_input_block_scaling:
                 resource_dependency_graph[gmem_sfa] = [pdl_wait_resource]
+        if epilogue_pdl_wait_resource is not None:
+            resource_dependency_graph[gmem_c] = resource_dependency_graph[gmem_c] + [
+                pdl_wait_resource
+            ]
 
     # SMEM allocator
     smem_allocator = make_smem_allocator(cfg)
@@ -3147,8 +3238,20 @@ def _batched_gemm_kernel_bf16_body_impl(
         )
     pdl_wait_resource = (
         PdlWaitBarrier(name="PdlWait")
-        if cutlass.const_expr(cfg.use_pdl and not pdl_wait_completed_before_tasks)
+        if cutlass.const_expr(_pdl_task_waits(cfg))
         else None
+    )
+    # Under skip_early_exit_pdl the weight-side loaders (weights and weight
+    # SFs) read tile_idx/mn_limit and prefetch the expert's weights before the
+    # wait. The config's precondition makes those routing outputs complete
+    # before this grid launches; every other task-level-wait config waits.
+    weight_pdl_wait_resource = (
+        pdl_wait_resource if cutlass.const_expr(_pdl_weight_loads_wait(cfg)) else None
+    )
+    # The epilogue waits too, except under skip_early_exit_pdl when it reads no
+    # per-token activation scale; see _pdl_epilogue_waits.
+    epilogue_pdl_wait_resource = (
+        pdl_wait_resource if cutlass.const_expr(_pdl_epilogue_waits(cfg)) else None
     )
     pdl_launch_resource = (
         PdlLaunchBarrier(name="PdlLaunch") if cutlass.const_expr(cfg.use_pdl) else None
@@ -3167,6 +3270,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     work_queue,
                     k_tile_cnt,
                     work_throttle=work_throttle,
+                    pdl_wait_resource=weight_pdl_wait_resource,
                 )
                 gather = create_fused_gather_sfb_task(
                     cfg,
@@ -3187,6 +3291,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     work_queue,
                     k_tile_cnt,
                     work_throttle=work_throttle,
+                    pdl_wait_resource=weight_pdl_wait_resource,
                 )
                 gather = create_gather_task(
                     cfg,
@@ -3221,6 +3326,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 k_tile_cnt,
                 operand="b",
                 work_throttle=work_throttle,
+                pdl_wait_resource=weight_pdl_wait_resource,
             )
             task_list = [gather, load_b]
         else:
@@ -3252,7 +3358,9 @@ def _batched_gemm_kernel_bf16_body_impl(
             k_tile_cnt,
             work_throttle=work_throttle,
             pdl_wait_resource=(
-                None if cutlass.const_expr(cfg.is_swap_ab) else pdl_wait_resource
+                weight_pdl_wait_resource
+                if cutlass.const_expr(cfg.is_swap_ab)
+                else pdl_wait_resource
             ),
             pdl_launch_resource=(
                 None if cutlass.const_expr(cfg.is_swap_ab) else pdl_launch_resource
@@ -3265,7 +3373,9 @@ def _batched_gemm_kernel_bf16_body_impl(
             work_queue,
             k_tile_cnt,
             pdl_wait_resource=(
-                pdl_wait_resource if cutlass.const_expr(cfg.is_swap_ab) else None
+                pdl_wait_resource
+                if cutlass.const_expr(cfg.is_swap_ab)
+                else weight_pdl_wait_resource
             ),
             pdl_launch_resource=(
                 pdl_launch_resource if cutlass.const_expr(cfg.is_swap_ab) else None
@@ -3281,7 +3391,9 @@ def _batched_gemm_kernel_bf16_body_impl(
             work_queue,
             k_tile_cnt,
             pdl_wait_resource=(
-                None if cutlass.const_expr(cfg.is_swap_ab) else pdl_wait_resource
+                weight_pdl_wait_resource
+                if cutlass.const_expr(cfg.is_swap_ab)
+                else pdl_wait_resource
             ),
             pdl_launch_resource=(
                 None if cutlass.const_expr(cfg.is_swap_ab) else pdl_launch_resource
@@ -3307,7 +3419,9 @@ def _batched_gemm_kernel_bf16_body_impl(
             work_queue,
             k_tile_cnt,
             pdl_wait_resource=(
-                None if cutlass.const_expr(cfg.is_swap_ab) else pdl_wait_resource
+                weight_pdl_wait_resource
+                if cutlass.const_expr(cfg.is_swap_ab)
+                else pdl_wait_resource
             ),
             pdl_launch_resource=(
                 None if cutlass.const_expr(cfg.is_swap_ab) else pdl_launch_resource
@@ -3320,7 +3434,9 @@ def _batched_gemm_kernel_bf16_body_impl(
             work_queue,
             k_tile_cnt,
             pdl_wait_resource=(
-                pdl_wait_resource if cutlass.const_expr(cfg.is_swap_ab) else None
+                pdl_wait_resource
+                if cutlass.const_expr(cfg.is_swap_ab)
+                else weight_pdl_wait_resource
             ),
             pdl_launch_resource=(
                 pdl_launch_resource if cutlass.const_expr(cfg.is_swap_ab) else None
@@ -3496,11 +3612,24 @@ def _batched_gemm_kernel_bf16_body_impl(
             pdl_launch_resource=pdl_launch_resource,
         )
         epi = create_epilogue_task_dsfp8(
-            cfg, tmem_c, smem_dsfp8_sfab, gmem_c, work_queue, k_tile_cnt
+            cfg,
+            tmem_c,
+            smem_dsfp8_sfab,
+            gmem_c,
+            work_queue,
+            k_tile_cnt,
+            pdl_wait_resource=epilogue_pdl_wait_resource,
         )
         task_list += [mma, load_sfab, epi]
     else:
-        epi = create_epilogue_task(cfg, tmem_c, gmem_c, work_queue, k_tile_cnt)
+        epi = create_epilogue_task(
+            cfg,
+            tmem_c,
+            gmem_c,
+            work_queue,
+            k_tile_cnt,
+            pdl_wait_resource=epilogue_pdl_wait_resource,
+        )
         task_list += [mma, epi]
 
     if cutlass.const_expr(cfg.warp_layout.num_padding_warps > 0):
@@ -3617,14 +3746,25 @@ def _batched_gemm_kernel_bf16_body_impl(
         resource_dependency_graph[pdl_launch_resource] = []
     if cutlass.const_expr(pdl_wait_resource is not None):
         resource_dependency_graph[pdl_wait_resource] = []
-        if cutlass.const_expr(cfg.is_swap_ab):
+        # Declare every GMEM resource whose work reads predecessor-written
+        # memory so TaskManager verification checks the wait placement: the
+        # activation operand and its SFs always, the weight operand and its SFs
+        # unless skip_early_exit_pdl keeps them ahead of the wait, and GmemC
+        # whenever the epilogue waits (see _pdl_epilogue_waits).
+        if cutlass.const_expr(cfg.is_swap_ab or weight_pdl_wait_resource is not None):
             resource_dependency_graph[gmem_b] = [pdl_wait_resource]
             if cutlass.const_expr(cfg.has_input_block_scaling):
                 resource_dependency_graph[gmem_sfb] = [pdl_wait_resource]
-        else:
+        if cutlass.const_expr(
+            not cfg.is_swap_ab or weight_pdl_wait_resource is not None
+        ):
             resource_dependency_graph[gmem_a] = [pdl_wait_resource]
             if cutlass.const_expr(cfg.has_cast_a or cfg.has_input_block_scaling):
                 resource_dependency_graph[gmem_sfa] = [pdl_wait_resource]
+        if cutlass.const_expr(epilogue_pdl_wait_resource is not None):
+            resource_dependency_graph[gmem_c] = resource_dependency_graph[gmem_c] + [
+                pdl_wait_resource
+            ]
     _verify_rank_gated_register_donation(task_list)
     task_manager_cls = (
         _BatchedGemmTaskManager
@@ -3661,6 +3801,13 @@ def _batched_gemm_kernel_bf16_body_impl(
             token_cta_idx = block_m
         token_cga_idx = token_cta_idx // Int32(cfg.token_cluster_dim)
         is_active_cta = token_cga_idx < num_non_exiting_ctas
+        if cutlass.const_expr(_pdl_task_waits(cfg)):
+            # Inactive CTAs run no task, so without the entry wait they would
+            # exit without waiting.  When every CTA is inactive (no locally
+            # routed tokens) the grid could then complete before its
+            # predecessor, and a later grid's wait would not cover it.
+            if token_cga_idx >= num_non_exiting_ctas:
+                cute.arch.griddepcontrol_wait()
     else:
         is_active_cta = True
 

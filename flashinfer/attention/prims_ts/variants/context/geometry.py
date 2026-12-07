@@ -388,6 +388,7 @@ def make_context_kernel(
     vc_attention: str | None = None,
     sage_scale_layout: SageScaleLayout | None = None,
     out_sf_dtype=None,
+    enable_pdl: bool = False,
 ):
     """Build one context kernel from its batch-independent static topology."""
 
@@ -445,6 +446,7 @@ def make_context_kernel(
         ),
         sage_scale_layout=sage_scale_layout,
         out_sf_dtype=out_sf_dtype,
+        enable_pdl=enable_pdl,
         **paged_kwargs,
     )
     return fmha

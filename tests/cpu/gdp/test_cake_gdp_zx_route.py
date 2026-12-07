@@ -110,7 +110,7 @@ def test_a_class_batch_has_no_zx_launch_with_the_route_off():
 def test_every_class_names_a_routed_zx_program(arch):
     programs = loader._ZX_PROGRAMS[arch]
     assert programs, arch
-    for name in programs.values():
+    for key, name in programs.items():
         build = loader.MODULES[name]["build"]
         assert (
             build["zi"] == "exact"
@@ -118,13 +118,40 @@ def test_every_class_names_a_routed_zx_program(arch):
             and not build.get("split_items")
         )
         assert loader.v6_state_form(name) == ("f32", False)
+        # a multi-item program (zx_mi) only under its key
+        assert bool(build.get("zx_mi")) == bool(key & loader.ZX_MI), (key, name)
+        assert build["zx_ns"] == key % loader.ZX_MI, (key, name)
     for cls in loader.ZX_CLASSES[arch]:
-        assert len(cls) == 12 and cls[5] in programs, cls
+        assert len(cls) == 12 and loader._zx_key(cls) in programs, cls
         assert cls[8] in (loader.ZX_SCHED_RR, loader.ZX_SCHED_LS, loader.ZX_SCHED_SG), (
             cls
         )
     # a routed program is never the plan's program
     assert not set(programs.values()) & set(loader.v6_route_builds(arch).values())
+
+
+def test_the_multi_item_end_times_are_the_search():
+    """Every ZX_MI_ENDS entry is ``_zx_mi_end`` of its class, SM count and block count (bit for bit), and every
+    ZX_MI class has its entry at the device SM count."""
+    for (arch, *key, sm), (b0, ends) in loader.ZX_MI_ENDS.items():
+        cls = next(c for c in loader.ZX_CLASSES[arch] if list(c[:4]) == key)
+        assert cls[11] & loader.ZX_MI and sm == SMS[arch], (arch, key, sm)
+        H = cls[0]
+        m, D = divmod(sm - H, H)
+        assert b0 == -(-cls[1] // 64) and b0 + len(ends) - 1 == -(-cls[2] // 64), (
+            arch,
+            key,
+        )
+        for i, e in enumerate(ends):
+            assert loader._zx_mi_end(D, H, m, b0 + i, cls, arch) == e, (
+                arch,
+                key,
+                b0 + i,
+            )
+    for arch, classes in loader.ZX_CLASSES.items():
+        for c in classes:
+            if c[11] & loader.ZX_MI:
+                assert (arch, *c[:4], SMS[arch]) in loader.ZX_MI_ENDS, (arch, c)
 
 
 @pytest.mark.parametrize("arch", ARCHES)
@@ -196,8 +223,48 @@ def _rand_classes(rng, arch):
             sched,
             rng.randint(500, 3000),
             rng.randint(500, 3000),
-            rng.randint(1, 6),
+            rng.randint(1, 6) | rng.choice((0, loader.ZX_MI)),
         )
+
+
+def test_the_multi_item_schedules_are_the_list_schedule():
+    """The native table of every block count of a ZX_MI_SCHEDULES class (its order and CTAs read from the schedule) is
+    the Python table (the model, the sort and the list schedule), and every ZX_MI_ENDS class has its schedule."""
+    native = loader._v6_native_module()
+    if native is None or not hasattr(native, "zx_mi_schedule"):
+        pytest.skip("the native Blackwell prefill planner does not build here")
+    assert set(loader.ZX_MI_SCHEDULES) == set(loader.ZX_MI_ENDS)
+    for (arch, H, least, most, ones, sm), (b0, n, _) in loader.ZX_MI_SCHEDULES.items():
+        cls = next(
+            c
+            for c in loader.ZX_CLASSES[arch]
+            if c[:4] == (H, least, most, ones) and c[11] & loader.ZX_MI
+        )
+        ends = loader.ZX_MI_ENDS[(arch, H, least, most, ones, sm)]
+        assert (b0, n) == (ends[0], len(ends[1])), (arch, cls)
+        name = loader._ZX_PROGRAMS[arch][loader._zx_key(cls)]
+        for blocks in range(b0, b0 + n):
+            L = min(max(blocks * 64 - (blocks % 3) * 21, least), most)
+            cu = (0, L)
+            want = loader._zx_table(name, arch, H, sm, 0, cu, L, cls)
+            out = native.zx_table(
+                _bytes(list(cu)),
+                8,
+                0,
+                H,
+                sm,
+                L,
+                loader._ZX_CLASS_WORDS.pack(*cls),
+                loader._ZX_RATE_WORDS[arch],
+            )
+            grid, n_items, tcap, P, _n = loader._ZX_NATIVE_HEADER.unpack_from(out)
+            got = loader._zx_result(name, H, 0, grid, n_items, tcap, P, bytes(out[20:]))
+            assert got == want, (arch, cls, L)
+            assert array.array("i", bytes(want.words))[1] & loader.ZX_ZI_BIT, (
+                arch,
+                cls,
+                L,
+            )
 
 
 @pytest.mark.parametrize("arch", ARCHES)
@@ -207,10 +274,35 @@ def test_the_native_zx_table_is_the_python_table(arch):
         pytest.skip("the native Blackwell prefill planner does not build here")
     rng = random.Random(7)
     name = next(iter(loader._ZX_PROGRAMS[arch].values()))
-    checked = fitted = 0
+    checked = fitted = multi = 0
     kinds = set()
-    for cls in _rand_classes(rng, arch):
+
+    def check(cls, lengths, at, sm):
+        """The native table of a call is the Python table (or neither fits); whether it fits, whether multi-item."""
         H = cls[0]
+        cu = _cu(lengths)
+        want = loader._zx_table(name, arch, H, sm, at, tuple(cu), cu[-1], cls)
+        out = native.zx_table(
+            _bytes(cu),
+            8,
+            at,
+            H,
+            sm,
+            cu[-1],
+            loader._ZX_CLASS_WORDS.pack(*cls),
+            loader._ZX_RATE_WORDS[arch],
+        )
+        if want is None:
+            assert len(out) == 0, (cls, lengths, sm)
+            return False, False
+        grid, n_items, tcap, P, nwords = loader._ZX_NATIVE_HEADER.unpack_from(out)
+        got = loader._zx_result(name, H, at, grid, n_items, tcap, P, bytes(out[20:]))
+        assert got == want, (cls, lengths, sm)
+        assert nwords * 4 == len(want.words)
+        # the multi-item layout: CTA 0 a double ZI CTA
+        return True, bool(array.array("i", bytes(want.words))[1] & loader.ZX_ZI_BIT)
+
+    for cls in _rand_classes(rng, arch):
         for _ in range(6):
             L = rng.choice(
                 (
@@ -224,35 +316,38 @@ def test_the_native_zx_table_is_the_python_table(arch):
             )
             d = rng.randint(cls[3], cls[4])
             at = rng.randint(0, d)
-            lengths = [1] * at + [L] + [1] * (d - at)
-            cu = _cu(lengths)
             sm = rng.choice((SMS[arch], 132, 100))
-            want = loader._zx_table(name, arch, H, sm, at, tuple(cu), cu[-1], cls)
-            out = native.zx_table(
-                _bytes(cu),
-                8,
-                at,
-                H,
-                sm,
-                cu[-1],
-                loader._ZX_CLASS_WORDS.pack(*cls),
-                loader._ZX_RATE_WORDS[arch],
-            )
+            fit, mi = check(cls, [1] * at + [L] + [1] * (d - at), at, sm)
             checked += 1
-            if want is None:
-                assert len(out) == 0, (cls, lengths, sm)
-                continue
-            fitted += 1
-            kinds.add((cls[8], cls[7] == 0))
-            grid, n_items, tcap, P, nwords = loader._ZX_NATIVE_HEADER.unpack_from(out)
-            got = loader._zx_result(
-                name, H, at, grid, n_items, tcap, P, bytes(out[20:])
-            )
-            assert got == want, (cls, lengths, sm)
-            assert nwords * 4 == len(want.words)
+            fitted += fit
+            multi += mi
+            if fit and not mi:
+                kinds.add((cls[8], cls[7] == 0))
     assert fitted >= checked // 3, (fitted, checked)
     # every schedule, with the staggered and the even layout
     assert kinds == {(s, e) for s in (0, 1, 2) for e in (False, True)}, kinds
+    # the multi-item layout: one-sequence calls of a multi-item class with SMs left over (the shipped class's shape
+    # at 148 SMs and others), every schedule's run word
+    for H, sm in ((10, 148), (6, 148), (12, 152), (8, 100), (24, 132), (20, 148)):
+        for L in (32768, 30000, 24577, 16384, 4096):
+            run = rng.randint(1, 6) | loader.ZX_MI
+            cls = (
+                H,
+                1,
+                1 << 20,
+                0,
+                0,
+                2,
+                1050,
+                2000,
+                loader.ZX_SCHED_SG,
+                2200,
+                2200,
+                run,
+            )
+            fit, mi = check(cls, [L], 0, sm)
+            multi += mi
+    assert multi >= 4, multi
 
 
 @pytest.mark.parametrize("arch", ARCHES)
@@ -302,7 +397,7 @@ def test_the_native_zx_route_is_the_python_match_and_table(arch):
                     )
                     continue
                 assert (q, loader._ZX_ROUTE_CLASSES[arch][k]) == hit, (lengths, q, k)
-                name = loader._ZX_PROGRAMS[arch][hit[1][5]]
+                name = loader._ZX_PROGRAMS[arch][loader._zx_key(hit[1])]
                 want = loader._zx_table(name, arch, H, sm, q, tuple(cu), cu[-1], hit[1])
                 if want is None:
                     assert len(out) == loader._ZX_ROUTE_HEAD.size, (lengths, sm)
@@ -429,6 +524,19 @@ def _tiles(zx):
     return H, ns, P, tiles, offs, roles
 
 
+def _units(zx):
+    """Each unit's (seg0 row, first ZI row, segment count) and its item list (the rows of segments 1 .. P - 1)."""
+    words = array.array("i", bytes(zx.words))
+    n = 4 * zx.num_items
+    t = n + 1 + words[n] + 1
+    H, _ns, ntiles, P = words[t : t + 4]
+    units = [tuple(words[t + 4 + 3 * u : t + 7 + 3 * u]) for u in range(H)]
+    at = t + 4 + 3 * H + 4 * ntiles + 2 * zx.grid + 1
+    assert len(words) == at + H * P
+    lists = [list(words[at + u * P : at + u * P + P]) for u in range(H)]
+    return units, lists
+
+
 @pytest.mark.parametrize("arch", ARCHES)
 def test_each_table_covers_every_block_once(arch):
     """The correction tiles of a class's table cover each ZI segment's blocks of every head once; with the round
@@ -441,11 +549,29 @@ def test_each_table_covers_every_block_once(arch):
         h, ns, P, tiles, offs, roles = _tiles(zx)
         assert h == H and ns == cls[5] and offs[0] == 0 and offs[-1] == len(tiles)
         words = array.array("i", bytes(zx.words))
+        rows = [tuple(words[4 * i : 4 * i + 4]) for i in range(zx.num_items)]
+        if cls[11] & loader.ZX_MI:
+            # the multi-item layout: CTA 0 a double ZI CTA, at most two rows per CTA
+            assert rows[0][1] & loader.ZX_ZI_BIT and zx.num_items <= 2 * zx.grid, cls
+        # each unit's segments in order through its item list: seg0, then ZI segments that tile the sequence
+        units, lists = _units(zx)
+        blocks = -(-L // 64)
         spans = {}
-        for i in range(zx.num_items):
-            seq, head, cut, span = words[4 * i : 4 * i + 4]
-            if head & loader.ZX_ZI_BIT:
-                spans.setdefault(head & 0xFFFF, []).append(span)
+        for u, (s0r, z0, Pu) in enumerate(units):
+            assert rows[s0r][1] == u | loader.ZX_S0_BIT and rows[s0r][2] == 0, (cls, u)
+            items = lists[u][: Pu - 1]
+            assert items[0] == z0 and all(x == 0 for x in lists[u][Pu - 1 :]), (cls, u)
+            end = rows[s0r][3]
+            for it in items:
+                seq, head, cut, span = rows[it]
+                assert head == u | loader.ZX_ZI_BIT and cut == end and span >= 1, (
+                    cls,
+                    u,
+                    it,
+                )
+                end += span
+            assert end == blocks, (cls, u)
+            spans[u] = [rows[it][3] for it in items]
         seen = set()
         for w in tiles:
             u, nb, p, b = w >> 21, ((w >> 20) & 1) + 1, (w >> 12) & 255, w & 4095
@@ -455,7 +581,7 @@ def test_each_table_covers_every_block_once(arch):
         want = {
             (u, p, b)
             for u in range(H)
-            for p in range(1, P)
+            for p in range(1, units[u][2])
             for b in range(spans[u][p - 1])
         }
         assert seen == want, cls
@@ -516,7 +642,7 @@ def test_a_routed_batch_launches_the_plan_and_the_zx_program(arch, route_on):
                 for name in loader.v6_route_builds(arch).values()
             }
             assert (
-                zx.name == loader._ZX_PROGRAMS[arch][cls[5]]
+                zx.name == loader._ZX_PROGRAMS[arch][loader._zx_key(cls)]
                 and 1 <= zx.grid <= sm
                 and zx.q == d
             )
@@ -548,4 +674,29 @@ def test_the_probe_bound_is_the_scaled_inference_threshold():
         (-thr) * (loader.ZX_PROBE_WSW - loader.ZX_PROBE_CHUNKS) // loader.ZX_PROBE_WSW
     )
     assert loader.ZX_PROBE_BOUND == thr - pacc == -59106
-    assert 2 <= loader.ZX_PROBE_WINDOWS <= 16
+    assert 2 <= loader.ZX_PROBE_WINDOWS <= 8  # one CTA per window in one cluster
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_each_class_takes_its_probe_bound(arch, route_on):
+    """Every ZX class of the arch has its own probe bound, between the probe statistic of fast gates (shift 2: about
+    -860000) and that of slow ones (shift 6: about -17000), and a routed launch of the class carries it."""
+    sm = SMS[arch]
+    bounds = loader.ZX_PROBE_BOUNDS[arch]
+    assert set(bounds) == {tuple(c[:5]) for c in loader.ZX_CLASSES[arch]}
+    for cls in loader.ZX_CLASSES[arch]:
+        bound = bounds[tuple(cls[:5])]
+        assert -300_000 < bound < -22_000, (cls, bound)
+        H, hi, d = cls[0], cls[2], cls[4]
+        cu = _cu([1] * d + [hi])
+        launch = loader.prefill_v6_launch(
+            cu,
+            num_heads=H,
+            num_householder=3,
+            sm_count=sm,
+            arch=arch,
+            total_tokens=cu[-1],
+            hybrid=True,
+        )
+        assert launch.zx is not None, cls
+        assert launch.zx.bound == bound == loader.zx_probe_bound(arch, cls), cls

@@ -56,7 +56,7 @@ out = wrapper.run(q, (k, v), block_table, indexer_block_ids, seq_lens=seq_lens)
 
 | Feature | Support |
 | --- | --- |
-| GPU | SM100a, SM103a, SM107a; PDL handoff on SM90 and newer |
+| GPU | SM100a, SM103a, SM107a; PDL handoff under `enable_pdl` (default on where supported) |
 | Q | Packed `[total_q, Hq, D]` with Int32 `qo_indptr` routes, or fixed `[B, Nq, G, Hq, D]` (plan `batch_size = B * Nq`) |
 | Indexer IDs | Int32 `indexer_block_ids` `[total_q, block_topk]` (shared pattern, default) or `[total_q, Hkv, block_topk]`, last dim contiguous |
 | K/V cache | Separate HND `(K, V)` `[num_pages, Hkv, page_size, D]` or transposed NHD views (NVFP4 `prims/` supports both compact HND and compact NHD); dense Int32 `block_table[num_requests, max_storage_pages]` |
@@ -128,14 +128,24 @@ sequenceDiagram
   participant A as Decode attention kernel
   participant R as Split-KV reducer
   H->>M: indexer IDs, block_table, request IDs, positions
-  Note over M: one CTA per route, G1 skips this kernel
+  Note over M: one CTA per route, G1 skips this kernel; wait for the preceding grid
   M->>M: write page locators, memberships, seq lens to workspace
-  M-->>A: griddepcontrol.launch_dependents after last store
+  M-->>A: griddepcontrol.launch_dependents after the per-route stores
+  Note over M: with a longest-first route order, the last CTA then writes it
   Note over A: init barriers, SMEM, TMEM, then wait
   A->>A: read metadata, attend
   A-->>R: release after task completion and TMEM teardown
   Note over R: init, then wait before reading partials
 ```
+
+With `enable_pdl`
+([programmatic dependent launch](../../docs/runtime_contract.md#programmatic-dependent-launch)),
+the metadata kernel, attention and the split-KV reducer are programmatic
+dependent launches; `enable_pdl=False` keeps them in stream order. The
+metadata kernel waits for the preceding grid before reading its inputs, and
+attention's wait covers every metadata store, including a route order the last
+metadata CTA writes after its release. The standalone metadata builders launch
+without PDL unless the caller passes `enable_pdl`.
 
 G1 routes resolve selected blocks, the causal tail and physical locators
 inside attention, with no metadata launch. G2 and wider routes union at most
