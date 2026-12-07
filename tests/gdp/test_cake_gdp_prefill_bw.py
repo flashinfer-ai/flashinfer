@@ -690,6 +690,42 @@ def test_the_split_workspace_is_resident_and_left_zero():
         held = _resident(stream)[0].data_ptr()
 
 
+def test_the_tensormap_workspace_is_resident():
+    """Eager launches of batches of growing and shrinking grids on one stream take the stream's resident tensormap
+    workspace (the same buffer once it fits every grid, the same view for the same grid) and give bit for bit the
+    output and state of the same call on a fresh workspace."""
+    stream = torch.cuda.current_stream(_device())
+    key = (_device().index or 0, stream.cuda_stream)
+    batches = [(10, [8192]), (20, [1] * 15 + [4085]), (40, [8192]), (24, [4096]), (80, [4096])]
+    runs = [
+        _inputs(lengths, H, [1] * len(lengths), seed=90 + i, gate_shift=4.0)
+        for i, (H, lengths) in enumerate(batches)
+    ]
+    fresh = []
+    for inputs in runs:
+        backend._TMAP_WS_EAGER.clear()
+        fresh.append(_call(inputs, "cake"))
+        torch.cuda.synchronize()
+    backend._TMAP_WS_EAGER.clear()
+    held, views = None, {}
+    for sweep in range(2):
+        for i, inputs in enumerate(runs):
+            got = _call(inputs, "cake")
+            torch.cuda.synchronize()
+            assert torch.equal(got[0], fresh[i][0]), f"batch {i}: output"
+            assert torch.equal(got[1], fresh[i][1]), f"batch {i}: state"
+            if key not in backend._TMAP_WS_EAGER:
+                continue  # a routed call (ZX ROUTE) takes the route's buffers
+            buf, kept = backend._TMAP_WS_EAGER[key]
+            if sweep == 1:
+                # the first sweep took the buffer and a view for every grid: the second takes the same ones
+                assert buf.data_ptr() == held, f"batch {i}: the workspace was replaced"
+                assert all(views[n] is v for n, v in kept.items()), f"batch {i}: a new view"
+        assert key in backend._TMAP_WS_EAGER, "no eager launch took the resident workspace"
+        held = backend._TMAP_WS_EAGER[key][0].data_ptr()
+        views = dict(backend._TMAP_WS_EAGER[key][1])
+
+
 def test_split_workspaces_of_streams_and_graphs_are_their_own():
     """Two streams run split batches concurrently (no synchronization between them) while a graph captured on a third
     stream replays: each stream has its own resident workspace, the capture took its stream's warmed one (an eager
