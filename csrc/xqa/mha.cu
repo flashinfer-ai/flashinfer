@@ -155,7 +155,17 @@ static_assert(nbHeadSplits == 1 || grpLoadV);
 
 // number of shared memory buffers for latency hiding
 constexpr uint32_t nbQBuffers = mha::min(nbPartsPerInputQHead, 2u);  // for latency hiding
-constexpr uint32_t nbKBuffers = 2;                                   // for latency hiding
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 && SPEC_DEC && M_TILESIZE == 16 && \
+    CACHE_ELEM_ENUM == 0 && HEAD_ELEMS == 128 && BEAM_WIDTH == 1
+#define XQA_SM90_M16_K1 1
+#else
+#define XQA_SM90_M16_K1 0
+#endif
+#if XQA_SM90_M16_K1
+constexpr uint32_t nbKBuffers = 1;  // fit 2 CTAs/SM within SM90 227 KB shared memory
+#else
+constexpr uint32_t nbKBuffers = 2;  // for latency hiding
+#endif
 constexpr uint32_t nbVBuffers =
     2;  // @fixme: H100 SXM need more in-flight requests. may need to increase this.
 constexpr uint32_t nbXBuffers = 1;
@@ -430,6 +440,9 @@ struct alignas(128) SharedMem {
 CUBIN_EXPORT __device__ constexpr uint32_t smemSize = sizeof(SharedMem);
 #ifdef __CUDA_ARCH__
 static_assert(smemSize < kMAX_SMEM_SIZE);
+#if XQA_SM90_M16_K1
+static_assert(smemSize * 2 <= kMAX_SMEM_SIZE, "SM90 M16 K1 must fit 2 CTAs per SM");
+#endif
 #endif
 
 #if 0
@@ -1836,6 +1849,9 @@ CUBIN_EXPORT __global__
       return smem.kSf[warpIdx.x][idx];
     };
 #endif
+    bool const hasActiveTiles =
+        (seqIterInit < nbSeqIters) &&
+        (!SHORT_SEQ_OPT || ctaTile.x * seqIterInit + warpTile.x * warpIdx.x < cacheSeqLen);
 #if BEAM_WIDTH > 1
     auto loadCacheIndir = [&](uint32_t seqIter, uint32_t idxBeam) mutable {
       auto& dst = smem.gemm0CacheIndir[warpIdx.x];
@@ -1843,7 +1859,9 @@ CUBIN_EXPORT __global__
       loadIndicesForBeamSearchAsync<1, warpTile.x>(0, dst, beamSearchParams, idxReq, idxBeam,
                                                    offset, cacheSeqLen);
     };
-    loadCacheIndir(seqIterInit, 0U);
+    if (hasActiveTiles) {
+      loadCacheIndir(seqIterInit, 0U);
+    }
 #endif
 #if BEAM_WIDTH == 1
     KCachePageIndices pageIdx = KCachePageIndices::filled(kBAD_PAGE_INDEX);
@@ -1859,7 +1877,9 @@ CUBIN_EXPORT __global__
 #endif
     };
     uint32_t idxPageBeg = nbPagesPerCtaTile * seqIterInit + warpIdx.x * warpTile.x / tokensPerPage;
-    loadPages(idxPageBeg);
+    if (hasActiveTiles) {
+      loadPages(idxPageBeg);
+    }
     auto loadKTilePart = [&](uint32_t seqIter, uint32_t idxBeam, uint32_t idxPart) mutable {
       assert(idxBeam < beamWidth);
       assert(seqIter % nbSubSeqPerSeq == seqIterInit % nbSubSeqPerSeq);
@@ -1948,14 +1968,16 @@ CUBIN_EXPORT __global__
       }
     };
 
+    if (hasActiveTiles) {
 #if BEAM_WIDTH > 1
-    ldgsts::commitGroup();
-    ldgsts::waitGroup<0>();
-    __syncwarp();
+      ldgsts::commitGroup();
+      ldgsts::waitGroup<0>();
+      __syncwarp();
 #endif
-    loadKTilePart(seqIterInit, 0, 0);
-    ldgsts::commitGroup();  // @fixme: do prefetch for next iter tile if last part
-    idxCurrSMemKBuf++;
+      loadKTilePart(seqIterInit, 0, 0);
+      ldgsts::commitGroup();  // @fixme: do prefetch for next iter tile if last part
+      idxCurrSMemKBuf++;
+    }
 
     auto& xBar = smem.xBarriers[warpIdx.y][warpIdx.x];
     bool xBarConsumedParityNext = false;
@@ -2007,14 +2029,27 @@ CUBIN_EXPORT __global__
               isConvergedTile(seqIter) ? carryLE<nbPartsPerKHead, 1U>(p + 1, idxBeam, 0U)
                                        : carryLE<nbPartsPerKHead, beamWidth>(p + 1, idxBeam, 0U);
 
-          loadKTilePart(seqIter + seqStrideIters * nNextBias, idxBeamNext, idxPartNext);
-          ldgsts::commitGroup();
-          // @fixme: do L2 cache prefetch for next iter tile if last part
+          if constexpr (nbKBuffers > 1) {
+            // Double-buffered K writes into the distinct next buffer and clamps
+            // out-of-range tiles to zero inside loadKTilePart; keeping this
+            // unconditional avoids inner-loop branching and register inflation,
+            // and the post-loop waitGroup<0>() drains any trailing prefetch.
+            loadKTilePart(seqIter + seqStrideIters * nNextBias, idxBeamNext, idxPartNext);
+            ldgsts::commitGroup();
+            // @fixme: do L2 cache prefetch for next iter tile if last part
+          }
 
           // q is already synchronized
           if constexpr (!syncKTileEarly) {
             // synchronize k
-            ldgsts::waitGroup<1>();
+            if constexpr (nbKBuffers == 1) {
+              // Single-buffered K has no in-flight next-tile group; ensure all
+              // lanes observe completed cp.async writes before ldmatrix.
+              ldgsts::waitGroup<0>();
+              __syncwarp();
+            } else {
+              ldgsts::waitGroup<1>();
+            }
           }
           SharedMem::QSmemBuffer const& smemQ = smem.q[warpIdx.y][0];
           constexpr uint32_t qOffsetPerPart = exactDiv(elemsPerKHeadPart, inputElemsPerGrain);
@@ -2041,6 +2076,19 @@ CUBIN_EXPORT __global__
                                     smemKSfPart
 #endif
           );
+          if constexpr (nbKBuffers == 1) {
+            // K buffer is private to this gemm0 warp; wait for all lanes to
+            // finish reading before overwriting it with the next K part.
+            __syncwarp();
+            uint32_t const nextSeqIter = seqIter + seqStrideIters * nNextBias;
+            bool const hasNextKPart =
+                (nextSeqIter < nbSeqIters) &&
+                (!SHORT_SEQ_OPT || ctaTile.x * nextSeqIter + warpTile.x * warpIdx.x < cacheSeqLen);
+            if (hasNextKPart) {
+              loadKTilePart(nextSeqIter, idxBeamNext, idxPartNext);
+              ldgsts::commitGroup();
+            }
+          }
           idxCurrSMemKBuf++;
         }
         return acc;
@@ -2923,7 +2971,7 @@ CUBIN_EXPORT __global__
 }
 
 #if SPEC_DEC
-#if __CUDA_ARCH__ == 900 && M_TILESIZE == 16
+#if XQA_SM90_M16_K1
 constexpr uint32_t nbCtaPerSM = 2;
 #else
 constexpr uint32_t nbCtaPerSM = 1;
@@ -3003,6 +3051,30 @@ CUBIN_EXPORT __global__ __launch_bounds__(256, nbCtaPerSM) void kernel_mha(
 static constexpr auto kernel_mha = kernel_mha_impl;
 #endif
 
+static inline uint32_t computeMaxSeqTiles(uint32_t maxSeqLen, uint32_t slidingWinSize,
+                                          uint32_t qSeqLen) {
+  uint32_t maxSeqTiles = divUp(maxSeqLen, ctaTile.x);
+#if SLIDING_WINDOW
+  if (slidingWinSize > 0) {
+    uint64_t effWinTokens = uint64_t(slidingWinSize);
+#if SPEC_DEC && !IS_SPEC_DEC_TREE
+    effWinTokens += uint64_t(qSeqLen > 0 ? qSeqLen - 1 : 0);
+#else
+    (void)qSeqLen;
+#endif
+    if (effWinTokens < uint64_t(maxSeqLen)) {
+      uint64_t const maxWinTiles =
+          (effWinTokens + 2ULL * uint64_t(ctaTile.x) - 2ULL) / uint64_t(ctaTile.x);
+      maxSeqTiles = std::min<uint32_t>(maxSeqTiles, static_cast<uint32_t>(maxWinTiles));
+    }
+  }
+#else
+  (void)slidingWinSize;
+  (void)qSeqLen;
+#endif
+  return maxSeqTiles;
+}
+
 #ifndef GENERATE_CUBIN
 void launchMHA(
     cudaDeviceProp const& prop, uint32_t nbKHeads,
@@ -3061,6 +3133,18 @@ void launchMHA(
   uint32_t const nbVHeads = nbKHeads;
   uint32_t const nbQHeads = nbKHeads * headGrpSize;
 
+  uint32_t const maxSeqTiles = computeMaxSeqTiles(maxSeqLen,
+#if SLIDING_WINDOW
+                                                  slidingWinSize,
+#else
+                                                  0U,
+#endif
+#if SPEC_DEC
+                                                  qSeqLen
+#else
+                                                  1U
+#endif
+  );
   // const uint32_t nbSubSeqPerSeq = allowMultiBlockMode ? DBG_NB_CTAS_PER_SEQ : 1;
   uint32_t const nbSubSeqPerSeq = [&]() -> uint32_t {
     if (!allowMultiBlockMode) {
@@ -3074,8 +3158,7 @@ void launchMHA(
       }
     }
     return std::min<uint32_t>(
-        std::max<uint32_t>(1U, prop.multiProcessorCount / (batchSize * nbKHeads)),
-        divUp(maxSeqLen, ctaTile.x));
+        std::max<uint32_t>(1U, prop.multiProcessorCount / (batchSize * nbKHeads)), maxSeqTiles);
   }();
   // gridDim.z == batchSize && gridDim.y == nbKHeads && gridDim.x == nbSubSeqPerSeq
 #if SPEC_DEC
@@ -3176,12 +3259,19 @@ void launchMHAFlashInfer(uint32_t multiProcessorCount, uint32_t nbKHeads, uint32
 #else
   uint64_t const nbSeq = uint64_t(nbKHeads) * uint64_t(batchSize);
 #endif
+  uint32_t const maxSeqTiles = computeMaxSeqTiles(maxSeqLen, slidingWinSize,
+#if SPEC_DEC
+                                                  qSeqLen
+#else
+                                                  1U
+#endif
+  );
   uint32_t nbSubSeqPerSeq = [&]() -> uint32_t {
     if (!allowMultiBlockMode) {
       return 1;
     }
     return std::min<uint32_t>(std::max<uint32_t>(1U, multiProcessorCount / (batchSize * nbKHeads)),
-                              divUp(maxSeqLen, ctaTile.x));
+                              maxSeqTiles);
   }();
   if (nbSubSeqPerSeq > 1) {
     uint32_t const origNbSubSeqPerSeq = nbSubSeqPerSeq;
