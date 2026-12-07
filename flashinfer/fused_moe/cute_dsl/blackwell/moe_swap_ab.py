@@ -14,7 +14,6 @@
 
 """Host launchers for SM100 split MoE with activations on MMA operand B."""
 
-import hashlib
 from typing import Any, Dict, Optional, Tuple, Union
 
 import cutlass
@@ -30,7 +29,6 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
-from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -44,18 +42,8 @@ from ..moe_utils import (
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
-from . import moe_scheduler as _moe_scheduler
-from . import moe_swap_ab_kernel as _moe_swap_ab_kernel
-from . import utils as _blackwell_utils
 from .moe_scheduler import acquire_sched_counter
 from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
-
-_CUTE_DSL_KEY_FILES = (
-    __file__,
-    _moe_swap_ab_kernel.__file__,
-    _moe_scheduler.__file__,
-    _blackwell_utils.__file__,
-)
 
 
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
@@ -322,14 +310,7 @@ def _run_blockscaled_gemm(
             max_active_clusters=max_active_clusters,
         )
         args = (*pointers, channels, routes, reduction, experts, num_tokens)
-        kernel_digest = hashlib.sha256(repr(key[1:]).encode()).hexdigest()[:32]
-        compiled = build_and_load_cute_dsl_kernel(
-            "moe_swap_ab_gemm",
-            f"k_{kernel_digest}",
-            lambda: cute.compile(kernel.wrapper, *args, stream=stream),
-            extra_key_files=_CUTE_DSL_KEY_FILES,
-            enable_tvm_ffi=False,
-        )
+        compiled = cute.compile(kernel.wrapper, *args, stream=stream)
         _blockscaled_kernel_cache[key] = compiled
     # Channels, reduction, and experts already specialize the cache entry.
     # Only routed capacity and token count remain runtime shape arguments.

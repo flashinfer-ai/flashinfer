@@ -4,7 +4,6 @@
 """SM100 NVFP4-weight, BF16-activation fused MoE launcher."""
 
 from dataclasses import dataclass
-import hashlib
 from typing import Dict, Optional, Tuple
 
 import cutlass
@@ -16,7 +15,6 @@ from flashinfer.cute_dsl.utils import (
     get_max_active_clusters,
     make_ptr,
 )
-from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
     allocate_moe_sort_buffers,
     get_max_num_permuted_tokens,
@@ -33,10 +31,6 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
 )
 
-from . import moe_scheduler as _moe_scheduler
-from . import moe_w4a16_kernel as _moe_w4a16_kernel
-from . import moe_w4a16_utils as _moe_w4a16_utils
-from . import utils as _blackwell_utils
 from .moe_finalize import moe_unpermute
 from .moe_scheduler import (
     _CaptureCounterPool as _CaptureCounterPool,
@@ -47,14 +41,6 @@ from .moe_scheduler import (
     acquire_sched_counter as _acquire_sched_counter,
 )
 from .moe_w4a16_kernel import Sm100W4A16GroupedGemmKernel
-
-_CUTE_DSL_KEY_FILES = (
-    __file__,
-    _moe_w4a16_kernel.__file__,
-    _moe_w4a16_utils.__file__,
-    _moe_scheduler.__file__,
-    _blackwell_utils.__file__,
-)
 
 
 W4A16GemmTactic = Tuple[Tuple[int, int, int], Tuple[int, int], bool]
@@ -237,37 +223,31 @@ def _get_compiled_kernel(
             gather_input=gather_input,
             gather_top_k=top_k if gather_input else 1,
         )
-        compile_options = (
-            "--ptxas-options='-maxrregcount=96'" if kernel.threads_per_cta > 512 else ""
-        )
-        kernel_digest = hashlib.sha256(repr(cache_key).encode()).hexdigest()[:32]
-        compiled = build_and_load_cute_dsl_kernel(
-            "moe_w4a16_gemm",
-            f"k_{kernel_digest}",
-            lambda: cute.compile(
-                kernel.wrapper,
-                weight_ptr,
-                weight_sf_ptr,
-                activation_ptr,
-                tile_idx_to_expert_idx_ptr,
-                tile_idx_to_mn_limit_ptr,
-                num_non_exiting_tiles_ptr,
-                alpha_ptr,
-                output_ptr,
-                permuted_idx_to_expanded_idx_ptr,
-                token_final_scales_ptr,
-                sched_counter_ptr,
-                m,
-                n,
-                k,
-                num_tokens,
-                top_k,
-                max_active_clusters=max_active_clusters,
-                stream=stream,
-                options=compile_options,
+        compiled = cute.compile(
+            kernel.wrapper,
+            weight_ptr,
+            weight_sf_ptr,
+            activation_ptr,
+            tile_idx_to_expert_idx_ptr,
+            tile_idx_to_mn_limit_ptr,
+            num_non_exiting_tiles_ptr,
+            alpha_ptr,
+            output_ptr,
+            permuted_idx_to_expanded_idx_ptr,
+            token_final_scales_ptr,
+            sched_counter_ptr,
+            m,
+            n,
+            k,
+            num_tokens,
+            top_k,
+            max_active_clusters=max_active_clusters,
+            stream=stream,
+            options=(
+                "--ptxas-options='-maxrregcount=96'"
+                if kernel.threads_per_cta > 512
+                else ""
             ),
-            extra_key_files=_CUTE_DSL_KEY_FILES,
-            enable_tvm_ffi=False,
         )
         _kernel_cache[cache_key] = compiled
     return compiled

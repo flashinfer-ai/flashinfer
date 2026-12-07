@@ -3,7 +3,6 @@
 
 """Deterministic finalize for BF16 expert outputs in expanded or permuted order."""
 
-import hashlib
 from typing import Any
 
 import cuda.bindings.driver as cuda
@@ -18,7 +17,6 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
-from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 
 _kernel_cache: dict[tuple, Any] = {}
@@ -504,15 +502,6 @@ def moe_unpermute(
                 slot_batch,
                 vector_bits,
             )
-            kernel_digest = hashlib.sha256(repr(cache_key[1:]).encode()).hexdigest()[
-                :32
-            ]
-            compiled = build_and_load_cute_dsl_kernel(
-                "moe_finalize",
-                f"k_{kernel_digest}",
-                lambda: cute.compile(kernel, *pointers, num_tokens, stream),
-                extra_key_files=(__file__,),
-                enable_tvm_ffi=False,
-            )
+            compiled = cute.compile(kernel, *pointers, num_tokens, stream)
             _kernel_cache[cache_key] = compiled
         compiled(*pointers, num_tokens, stream)
