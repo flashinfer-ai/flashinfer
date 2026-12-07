@@ -97,16 +97,23 @@ _MXFP4_EPILOGUE_COMPENSATION = 64
 # Fp8Mxfp4HybridFc2ActivationScaleK: the hybrid FC2 activation keeps 1x64
 # scale blocks (blockwise FP8 moved to 1x128).
 _MXFP4_FC2_ACTIVATION_SCALE_K = 64
+# Relu2Fc2ActivationScaleK: ReLU^2 forms one h block per epilogue warpgroup.
+_RELU2_FC2_ACTIVATION_SCALE_K = 128
 
 
-def default_fp4_fc2_act_scale_k(num_total_experts: int, num_topk: int) -> int:
+def default_fp4_fc2_act_scale_k(
+    num_total_experts: int, num_topk: int, fc1_activation: str = "swiglu"
+) -> int:
     """FC2 activation scale block for ``fc2_act_scale_k=None``.
 
-    1x128 h scales run 2-4.5% faster than 1x64 on the tuned shape (384
-    experts, top-6) at 2048 / 8192 tokens per rank (EP4 / EP8 H100,
-    2026-11-28) and tie below; Qwen3.8 Flash Next (512 experts, top-10,
-    intermediate 640) runs 1-4% slower with them, so other shapes keep 1x64.
+    ReLU^2 has one block size. For SwiGLU, 1x128 h scales run 2-4.5% faster
+    than 1x64 on the tuned shape (384 experts, top-6) at 2048 / 8192 tokens
+    per rank (EP4 / EP8 H100, 2026-11-28) and tie below; Qwen3.8 Flash Next
+    (512 experts, top-10, intermediate 640) runs 1-4% slower with them, so
+    other shapes keep 1x64.
     """
+    if fc1_activation == "relu2":
+        return _RELU2_FC2_ACTIVATION_SCALE_K
     return 128 if (num_total_experts, num_topk) == (384, 6) else 64
 
 
@@ -214,13 +221,9 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     # tactic field, on when omitted; the kernel builds it only on the layouts
     # its fc2_row_store_blocker admits and is unchanged elsewhere.
     fc2_row_store: bool = field(default=True, kw_only=True)
-    # FC1 activation.  "swiglu": FC1 holds gate/up rows (2 * intermediate).
-    # "relu2": non-gated relu(x)^2, FC1 holds intermediate rows; each epilogue
-    # warpgroup forms one 128-channel h scale block, so it needs
-    # fc2_act_scale_k=128 but admits M=128 / ping-pong tiles.
+    # "relu2": non-gated relu(x)^2 with intermediate FC1 rows.
     fc1_activation: Literal["swiglu", "relu2"] = field(default="swiglu", kw_only=True)
-    # Leave the per-topk FC2 rows unreduced (no TopkReduce launch); the
-    # caller reads them through ``unreduced_expert_output`` and reduces.
+    # Skip TopkReduce; the caller reduces unreduced_expert_output().
     defer_topk_reduce: bool = field(default=False, kw_only=True)
     routing_profile: str = field(
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
@@ -343,10 +346,11 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
                 f"{self.fc1_activation!r}."
             )
         relu2 = self.fc1_activation == "relu2"
-        if relu2 and self.fc2_act_scale_k != 128:
+        if relu2 and self.fc2_act_scale_k != _RELU2_FC2_ACTIVATION_SCALE_K:
             raise ValueError(
                 f"{self._weight_format} fc1_activation='relu2' needs "
-                f"fc2_act_scale_k=128; got {self.fc2_act_scale_k!r}."
+                f"fc2_act_scale_k={_RELU2_FC2_ACTIVATION_SCALE_K}; "
+                f"got {self.fc2_act_scale_k!r}."
             )
         if relu2 and self.fc1_ready_mode != "tile":
             raise ValueError(
@@ -397,8 +401,7 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
         )
         proxy_cls = (
             _HybridBlockwiseProxyConfig
-            # ReLU^2 forms its 128-channel h block per warpgroup, so the
-            # 64-channel proxy's tile rule is the one it must satisfy.
+            # ReLU^2's h block is per warpgroup: the 64-channel tile rule.
             if self.fc2_act_scale_k == _MXFP4_FC2_ACTIVATION_SCALE_K or relu2
             else MegaMoEHopperFp8Config
         )
@@ -1019,7 +1022,6 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 tail_split_pairs=c.tail_split_pairs,
                 **self._kernel_extra_kwargs(),
             )
-            # Skip the TopkReduce launch; callers read unreduced_expert_output().
             kernel.defer_reductions = c.defer_topk_reduce
             launch_clusters = max(1, int(max_active_clusters * c.cluster_scale))
 
@@ -1341,14 +1343,18 @@ def resolve_hopper_mxfp4_knobs(
     gate_up_clamp: Optional[float] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    fc1_activation: Literal["swiglu", "relu2"] = "swiglu",
 ) -> Dict[str, Any]:
     """Resolve only MXFP4-keyed knobs; never consult FP8 heuristics/cache.
 
-    Cache entries are keyed by the h block, and the heuristic falls back only
-    to tactics that can form it (M=256 cooperative for 1x128).
+    Cache entries are keyed by the h block and the FC1 activation, and the
+    heuristic falls back only to tactics that can form the h block (M=256
+    cooperative for SwiGLU 1x128). ReLU^2 needs ``fc1_ready_mode='tile'``.
     """
     if fc2_act_scale_k is None:
-        fc2_act_scale_k = default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(
+            num_total_experts, num_topk, fc1_activation
+        )
     routing_profile = normalize_sm90_routing_profile(routing_profile)
     if isinstance(knobs, dict):
         return _validate_complete_mxfp4_tactic(
@@ -1387,6 +1393,7 @@ def resolve_hopper_mxfp4_knobs(
         tuning_provenance_sha256=hopper_mxfp4_cache_provenance_sha256(
             routing_profile=routing_profile,
             fc2_act_scale_k=fc2_act_scale_k,
+            fc1_activation=fc1_activation,
         ),
     )
     if cached is not None:
@@ -1399,12 +1406,13 @@ def resolve_hopper_mxfp4_knobs(
             hidden=hidden,
             intermediate=intermediate,
         ) or not is_hopper_mxfp4_tactic_h_block_compatible(
-            tactic, fc2_act_scale_k=fc2_act_scale_k
+            tactic, fc2_act_scale_k=fc2_act_scale_k, fc1_activation=fc1_activation
         ):
             raise ValueError(
                 "MXFP4 tuning-cache tactic is incompatible with "
                 f"hidden={hidden}, intermediate={intermediate}, "
-                f"fc2_act_scale_k={fc2_act_scale_k}"
+                f"fc2_act_scale_k={fc2_act_scale_k}, "
+                f"fc1_activation={fc1_activation!r}"
             )
         return tactic
 
@@ -1434,6 +1442,10 @@ def resolve_hopper_mxfp4_knobs(
             fc2_act_scale_k=fc2_act_scale_k,
         )
     if default is not None:
+        if fc1_activation == "relu2" and default.get("fc1_ready_mode") == "k256":
+            # The K256 readiness map assumes folded SwiGLU output; the tile
+            # mode runs the same geometry.
+            default = {**default, "fc1_ready_mode": "tile"}
         return _validate_complete_mxfp4_tactic(
             default, source="MXFP4 per-bucket default"
         )
@@ -1446,6 +1458,7 @@ def resolve_hopper_mxfp4_knobs(
             intermediate=intermediate,
             routing_profile=routing_profile,
             fc2_act_scale_k=fc2_act_scale_k,
+            fc1_activation=fc1_activation,
         )[0],
         source="MXFP4 legacy heuristic",
     )
@@ -1645,10 +1658,8 @@ def _resolve_hopper_mxfp4_mega_moe_config(
 ) -> MegaMoEHopperMxfp4Config:
     """Resolve the complete MXFP4 constructor request without allocation."""
     if fc2_act_scale_k is None:
-        fc2_act_scale_k = (
-            128
-            if fc1_activation == "relu2"
-            else default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(
+            num_total_experts, num_topk, fc1_activation
         )
 
     routing_profile = normalize_sm90_routing_profile(routing_profile)
@@ -1719,6 +1730,7 @@ def _resolve_hopper_mxfp4_mega_moe_config(
             gate_up_clamp=clamp,
             routing_profile=routing_profile,
             fc2_act_scale_k=fc2_act_scale_k,
+            fc1_activation=fc1_activation,
         )
         # Match the established FP8 shim's precedence rule: an explicit
         # caller token-back choice wins over a cache entry.

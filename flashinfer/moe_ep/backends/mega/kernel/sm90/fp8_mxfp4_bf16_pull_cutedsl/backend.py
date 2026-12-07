@@ -60,7 +60,6 @@ def _resolve_gate_up_clamp(
     config: Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig,
 ) -> float | None:
     if config.activation == "relu2":
-        # Non-gated FC1 has no gate/up clamp.
         return None
     if config.gate_up_clamp is not None:
         return config.gate_up_clamp
@@ -95,25 +94,20 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
 
         return getattr(pkg, template.format(self._frontend_format))
 
-    def _fc2_act_scale_k(self) -> int | None:
-        k = self._kernel_config
-        if k.activation == "relu2":
-            return 128
-        return k.fc2_act_scale_k
-
     def _format_config_kwargs(self) -> dict[str, Any]:
         k = self._kernel_config
         return {
             "compact_pull_buffer": k.compact_pull_buffer,
-            "fc2_act_scale_k": self._fc2_act_scale_k(),
+            "fc2_act_scale_k": k.fc2_act_scale_k,
             "split_reduce_tail": k.enable_output_addend,
             "fc1_activation": k.activation,
             "defer_topk_reduce": k.finalize_mode is FinalizeMode.NONE,
-            "apply_routing_weights_before_fc2": (k.apply_routing_weights_before_fc2),
+            "apply_routing_weights_before_fc2": k.apply_routing_weights_before_fc2,
         }
 
     def _knob_resolver_kwargs(self) -> dict[str, Any]:
-        return {"fc2_act_scale_k": self._fc2_act_scale_k()}
+        k = self._kernel_config
+        return {"fc2_act_scale_k": k.fc2_act_scale_k, "fc1_activation": k.activation}
 
     def _staging_kwargs(self) -> dict[str, Any]:
         return {}

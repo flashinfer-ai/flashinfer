@@ -24,6 +24,9 @@ HUMMING_FOLD_K = 128
 MXFP4_GATE_UP_INTERLEAVE = 8
 MXFP4_SETUP_EXPERT_CHUNK = 4
 MXFP4_FC1_ACTIVATIONS = ("swiglu", "relu2")
+# ReLU^2 forms one FC2 activation scale per epilogue warpgroup (128 channels;
+# kernel constant Relu2Fc2ActivationScaleK).
+RELU2_FC2_ACT_SCALE_K = 128
 
 
 def fc1_rows(intermediate_size: int, fc1_activation: str = "swiglu") -> int:
@@ -477,6 +480,7 @@ __all__ = [
     "HUMMING_MAX_EXP_RANGE",
     "MXFP4_GATE_UP_INTERLEAVE",
     "MXFP4_SETUP_EXPERT_CHUNK",
+    "RELU2_FC2_ACT_SCALE_K",
     "TransformedMegaWeights",
     "fc1_rows",
     "preprocess_mega_weights",

@@ -23,7 +23,7 @@ from ..comm.flag_batch import GpuReleaseFlagBatchTracker
 from ..comm.ptx_helpers import red_add_relaxed_sys_v2_bf16x2
 from ..comm.ptx_helpers import red_add_release_gpu_s32
 from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import BlockPhase
-from ..common.megamoe_constants import Fp8Fc2ActivationScaleK, fp8_fc2_activation_scale_k, Fp8E4M3RcpLimit
+from ..common.megamoe_constants import Fp8Fc2ActivationScaleK, fp8_fc2_activation_scale_k, Fp8E4M3RcpLimit, Relu2Fc2ActivationScaleK
 
 from ..common.moe_utils import fmax
 from cutlass.cute.typing import Float32
@@ -350,10 +350,10 @@ class SwapABFp8GluEpilogue:
                     "fc1_activation='relu2' has no gate/up clamp; pass "
                     "glu_clamp=None."
                 )
-            if fc2_activation_scale_k != 128:
+            if fc2_activation_scale_k != Relu2Fc2ActivationScaleK:
                 raise ValueError(
-                    "fc1_activation='relu2' forms one h scale per warpgroup "
-                    "(128 output channels); fc2_activation_scale_k must be 128."
+                    "fc1_activation='relu2' forms one h scale per warpgroup; "
+                    f"fc2_activation_scale_k must be {Relu2Fc2ActivationScaleK}."
                 )
         # (m_sub, row half) value slices per token pair: SwiGLU folds each
         # M64 fragment's gate rows r and up rows r+8 into one value, ReLU^2
@@ -1132,22 +1132,13 @@ class SwapABFp8GluEpilogue:
                 ),
             )
             if cutlass.const_expr(self._fc1_relu2):
-                # Slices 2 and 3 (second M64 fragment); ReLU^2 values are
-                # non-negative, so no absolute value is needed.
-                token0_max = fmax(
-                    token0_max,
-                    fmax(
-                        r_swiglu[2 * folded_values_per_chunk_m64 + idx0],
-                        r_swiglu[3 * folded_values_per_chunk_m64 + idx0],
-                    ),
-                )
-                token1_max = fmax(
-                    token1_max,
-                    fmax(
-                        r_swiglu[2 * folded_values_per_chunk_m64 + idx1],
-                        r_swiglu[3 * folded_values_per_chunk_m64 + idx1],
-                    ),
-                )
+                # Slices 2 and 3 (second M64 fragment). A negative routing
+                # weight applied before FC2 makes ReLU^2 values negative.
+                for value_slice in (2, 3):
+                    v0 = r_swiglu[value_slice * folded_values_per_chunk_m64 + idx0]
+                    v1 = r_swiglu[value_slice * folded_values_per_chunk_m64 + idx1]
+                    token0_max = fmax(token0_max, fmax(v0, -v0))
+                    token1_max = fmax(token1_max, fmax(v1, -v1))
             for delta in (4, 8, 16):
                 token0_max = fmax(
                     token0_max,

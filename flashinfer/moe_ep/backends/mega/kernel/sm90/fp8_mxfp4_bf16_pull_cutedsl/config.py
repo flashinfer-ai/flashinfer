@@ -16,6 +16,8 @@ from flashinfer.moe_ep.sm90_routing import (
     normalize_sm90_routing_profile,
 )
 
+from .weights import MXFP4_FC1_ACTIVATIONS, RELU2_FC2_ACT_SCALE_K
+
 
 @dataclass
 class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
@@ -89,20 +91,17 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
     # top-6 and 64 otherwise (default_fp4_fc2_act_scale_k).  Not a tactic
     # field.
     fc2_act_scale_k: int | None = field(default=None, kw_only=True)
-    # Expert activation. "swiglu": canonical FC1 holds 2 * intermediate_size
-    # gate||up rows. "relu2": non-gated relu(x)^2, FC1 holds
-    # intermediate_size rows; gate_up_clamp does not apply, and the FC2
-    # activation scale block is 128 (fc2_act_scale_k None or 128).
+    # "relu2": non-gated relu(x)^2 with intermediate_size FC1 rows.
     activation: Literal["swiglu", "relu2"] = field(default="swiglu", kw_only=True)
-    # False leaves the routing weights to the top-k reduction (or to the
-    # caller with finalize_mode=NONE) instead of folding them before FC2.
+    # False: the top-k reduction (or the caller) applies the routing weights.
     apply_routing_weights_before_fc2: bool = field(default=True, kw_only=True)
-    # NONE makes MoEEpMegaLayer.forward_unfinalized return the per-route
-    # FC2 rows instead of launching the top-k reduction.
+    # NONE: forward_unfinalized returns per-route FC2 rows, unreduced.
     finalize_mode: FinalizeMode = field(default=FinalizeMode.AUTO, kw_only=True)
 
     _weight_format: ClassVar[str] = "MXFP4"
     _kind_contract: ClassVar[str] = "MXFP4 x FP8 Humming"
+    # Only the MXFP4 kernel implements ReLU^2 and the unreduced output.
+    _supports_relu2_and_unfinalized: ClassVar[bool] = True
 
     def _validate_weight_format(self) -> None:
         if self.humming_max_range != 11:
@@ -238,14 +237,10 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             raise ValueError(
                 f"fc2_act_scale_k must be 64 or 128; got {self.fc2_act_scale_k!r}"
             )
-        if self.activation not in ("swiglu", "relu2"):
+        if self.activation not in MXFP4_FC1_ACTIVATIONS:
             raise ValueError(
-                f"activation must be 'swiglu' or 'relu2', got {self.activation!r}"
-            )
-        if self.activation == "relu2" and self.fc2_act_scale_k not in (None, 128):
-            raise ValueError(
-                "activation='relu2' forms 128-channel FC2 activation scale "
-                f"blocks; got fc2_act_scale_k={self.fc2_act_scale_k!r}"
+                f"activation must be one of {MXFP4_FC1_ACTIVATIONS}, "
+                f"got {self.activation!r}"
             )
         if not isinstance(self.apply_routing_weights_before_fc2, bool):
             raise ValueError("apply_routing_weights_before_fc2 must be a bool")
@@ -253,8 +248,39 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             self.finalize_mode,
             (FinalizeMode.AUTO, FinalizeMode.DEFAULT, FinalizeMode.NONE),
         )
+        if not self._supports_relu2_and_unfinalized and (
+            self.activation != "swiglu"
+            or self.finalize_mode is FinalizeMode.NONE
+            or not self.apply_routing_weights_before_fc2
+        ):
+            raise ValueError(
+                f"SM90 {self._weight_format} x FP8 supports only "
+                "activation='swiglu', apply_routing_weights_before_fc2=True "
+                "and a finalized output"
+            )
+        if self.activation == "relu2":
+            if self.fc2_act_scale_k not in (None, RELU2_FC2_ACT_SCALE_K):
+                raise ValueError(
+                    "activation='relu2' needs fc2_act_scale_k="
+                    f"{RELU2_FC2_ACT_SCALE_K}; got {self.fc2_act_scale_k!r}"
+                )
+            # gate_up_clamp defaults to the SwiGLU contract value; ReLU^2
+            # ignores that default but rejects any other clamp.
+            default_clamp = type(self).__dataclass_fields__["gate_up_clamp"].default
+            if self.activation_clamp is not None or self.gate_up_clamp not in (
+                None,
+                default_clamp,
+            ):
+                raise ValueError(
+                    "activation='relu2' has no gate/up clamp; leave "
+                    "gate_up_clamp and activation_clamp unset"
+                )
         if self.finalize_mode is FinalizeMode.NONE and self.knobs == "auto":
             raise ValueError("finalize_mode=NONE requires fixed/offline-tuned knobs.")
+        if self.finalize_mode is FinalizeMode.NONE and self.enable_output_addend:
+            raise ValueError(
+                "finalize_mode=NONE has no top-k reduction to add an output_addend to."
+            )
 
 
 __all__ = ["Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig"]
