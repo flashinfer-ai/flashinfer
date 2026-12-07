@@ -77,8 +77,13 @@ def gen_xqa_module(
         flag_kv_cache_dtype = ["-DCACHE_ELEM_ENUM=1"]
     elif kv_cache_dtype == torch.uint8:
         flag_kv_cache_dtype = ["-DCACHE_ELEM_ENUM=3"]
-    else:
+    elif kv_cache_dtype == input_dtype:
         flag_kv_cache_dtype = ["-DCACHE_ELEM_ENUM=0"]
+    else:
+        raise ValueError(
+            f"Unsupported kv_cache_dtype {kv_cache_dtype} for input_dtype {input_dtype}; "
+            "16-bit KV cache dtype must match input_dtype, or use float8_e4m3fn/int8/uint8"
+        )
 
     if page_size not in [16, 32, 64, 128]:
         raise ValueError(

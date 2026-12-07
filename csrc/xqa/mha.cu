@@ -81,6 +81,12 @@ constexpr uint3 ctaShapeInWarps = {4, 1, 2};
 static_assert(ctaShapeInWarps.z == 2);  // for warp specialization
 constexpr uint32_t nbWarpsPerCta = ctaShapeInWarps.x * ctaShapeInWarps.y * ctaShapeInWarps.z;
 constexpr uint32_t ctaSize = warp_size * nbWarpsPerCta;
+constexpr uint32_t gemm1CtaSize = warp_size * ctaShapeInWarps.x * ctaShapeInWarps.y;
+// Named barrier 0 is reserved for __syncthreads(); barrier 1 synchronizes gemm1
+// consumer warps after producer exit, and barrier 2 orders the producer->consumer
+// shared-memory handoff before PostProcSMem / MultiBlockSMem reuse.
+constexpr uint32_t kGemm1SyncBar = 1;
+constexpr uint32_t kGemm0DoneBar = 2;
 
 #if SPEC_DEC
 // Use 32 row size
@@ -664,7 +670,7 @@ __device__ inline QuadRegRowMax computeRowSum(Warp const& warp, GemmOutRegTile c
                      reinterpret_cast<uint32_t const(&)[2][1]>(b));
     }
   }
-  QuadRegRowMax rowSum;
+  QuadRegRowMax rowSum{};
 #pragma unroll
   for (uint32_t i = 0; i < acc.size; i++) {
 #pragma unroll
@@ -1535,13 +1541,14 @@ __device__ inline void addAttentionSinks(ThrdRegRowMax& globalRowSum,
 // SPEC_DEC version: handles head-token mixed layout
 __device__ inline void addAttentionSinksSpecDec(ThrdRegRowMax& globalRowSum,
                                                 ThrdRegRowMax const globalRowMax,
-                                                float const* attentionSinks, uint32_t headGrpSize) {
+                                                float const* attentionSinks,
+                                                uint32_t idxHeadTokenInGrp, uint32_t headGrpSize) {
   for (uint32_t i = 0; i < globalRowSum.size; i++) {
     uint32_t idxHeadToken = warp_size * i + laneId();
     // In SPEC_DEC, layout is [token0_head0, token0_head1, ..., token1_head0, ...]
-    // Extract head index from head-token index
-    uint32_t headIdx = idxHeadToken % headGrpSize;
-    if (headIdx < headGrpSize && idxHeadToken < rowsPerBlock) {
+    // Extract head index from global head-token index within the KV-head group.
+    if (idxHeadToken < rowsPerBlock) {
+      uint32_t headIdx = (idxHeadTokenInGrp + idxHeadToken) % headGrpSize;
       globalRowSum[i] += expf(attentionSinks[headIdx] - globalRowMax[i]);
     }
   }
@@ -2140,6 +2147,11 @@ CUBIN_EXPORT __global__
       smem.warpRowSum[warpIdx.y][warpIdx.x].storeFromReg<false>(warp, regRowSum);
       unused(xBar.produced.arrive());
     }
+    // Drain any committed cp.async groups and signal producer completion on
+    // kGemm0DoneBar so no in-flight Q/K writes can overlap shared-memory reuse
+    // (PostProcSMem / MultiBlockSMem) in warpIdx.z == 1.
+    ldgsts::waitGroup<0>();
+    NamedBarrier{kGemm0DoneBar, ctaSize}.arrive();
   } else {
     assert(warpIdx.z == 1);
 #if CTA_ROW_MAX_BACKWARD_METHOD == 3
@@ -2159,7 +2171,9 @@ CUBIN_EXPORT __global__
           grpLoadV ? warpIdxInGrp : 0U, dst, beamSearchParams, idxReq, idxBeam, seqOffset,
           cacheSeqLen);
     };
-    loadCacheIndir(seqIterInit, 0, 0, 0);
+    if (seqIterInit < nbSeqIters) {
+      loadCacheIndir(seqIterInit, 0, 0, 0);
+    }
 #endif
     unused(smem.xBarriers[warpIdx.y][warpIdx.x].consumed.arrive(gemm1WarpsPerGrp *
                                                                 nbWarpGrpsPerXTile));
@@ -2196,7 +2210,9 @@ CUBIN_EXPORT __global__
     };
     uint32_t idxPageBeg =
         nbPagesPerCtaTile * seqIterInit + cacheVTileSeqLen * warpGrpIdx / tokensPerPage;
-    loadPages(idxPageBeg);
+    if (seqIterInit < nbSeqIters) {
+      loadPages(idxPageBeg);
+    }
     auto nextStep = [&](uint32_t seqIter, uint32_t xIter, uint32_t vIter, uint32_t idxBeam) {
       uint32_t vIterNext, isNextBeam;
       mha::tie(vIterNext, isNextBeam) = carryLE<nbVItersPerXIter>(vIter + 1, 0);
@@ -2380,23 +2396,27 @@ CUBIN_EXPORT __global__
 #else
       assert(!alreadyComplete);
       ldgsts::waitGroup<nbVBuffers - 1>();
+      // Ensure all lanes observe completed cp.async V writes before ldmatrix.
+      __syncwarp();
 #endif
     };
     auto testVTileLoad = [&](uint32_t idxVBar, ParityOrNone<grpLoadV> parity) {
       return test_wait_parity<grpLoadV>(getSmemVBar(idxVBar), parity);
     };
 
+    if (seqIterInit < nbSeqIters) {
 #if BEAM_WIDTH > 1
-    // synchronize first page/cacheIndir loading to shared memory
-    ldgsts::commitGroup();
-    ldgsts::waitGroup<0>();
-    unused(arrive<grpLoadV>(pWarpGrpBar));
-    wait_parity<grpLoadV>(pWarpGrpBar, getAndFlip<grpLoadV>(warpGrpBarParityNext));
+      // synchronize first page/cacheIndir loading to shared memory
+      ldgsts::commitGroup();
+      ldgsts::waitGroup<0>();
+      unused(arrive<grpLoadV>(pWarpGrpBar));
+      wait_parity<grpLoadV>(pWarpGrpBar, getAndFlip<grpLoadV>(warpGrpBarParityNext));
 #endif
 
-    loadVTilePart(seqIterInit, 0, 0, 0);
-    commitVTileLoad(idxCurrSMemVBuf.next());
-    idxCurrSMemVBuf++;
+      loadVTilePart(seqIterInit, 0, 0, 0);
+      commitVTileLoad(idxCurrSMemVBuf.next());
+      idxCurrSMemVBuf++;
+    }
     ParityOrNone<grpLoadV> vBarParity{};
     // @fixme: do prefetch for next iter tile if last part
 
@@ -2406,7 +2426,7 @@ CUBIN_EXPORT __global__
     globalRowSum.fill(0);
     // the accumulators, one per head-dim slice owned by this warp
     Vec<WarpAcc, nbHeadSplits> accs{};
-    if (grpLoadV) {
+    if (grpLoadV && seqIterInit < nbSeqIters) {
       unused(pWarpGrpBar->arrive());
     }
     bool xBarProducedParityNext = false;
@@ -2582,15 +2602,29 @@ CUBIN_EXPORT __global__
       flip(xBarProducedParityNext);
     }  // seqIter
 
+    // Drain any in-flight V prefetch before PostProcSMem / MultiBlockSMem reuse.
+    if (seqIterInit < nbSeqIters) {
+#if GRP_LOAD_V
+      getSmemVBar(idxCurrSMemVBuf)->wait_parity(vBarParity);
+#else
+      ldgsts::waitGroup<0>();
+#endif
+    }
+    // Synchronize with all warpIdx.z == 0 producers (which arrived on kGemm0DoneBar
+    // after draining Q/K cp.async) and all warpIdx.z == 1 consumers before any
+    // shared-memory reuse (needMergeGlobal / PostProcSMem / MultiBlockSMem).
+    namedBarSync(kGemm0DoneBar, ctaSize);
+    auto const syncGemm1 = []() { namedBarSync(kGemm1SyncBar, gemm1CtaSize); };
+
     auto const fullRescaleMask = UniformRescaleMask::filled(~0U);
 
     constexpr bool needMergeGlobal = (gemm1NbWarpGrps > 1 && nbXTilesPerXIter > 1);
     if constexpr (needMergeGlobal) {
       assert(gemm1NbWarpGrps != 1);
-      __syncthreads();
+      // All producer and consumer warps already synchronized at kGemm0DoneBar above.
       smem.warpRowMax[warpIdx.y][warpIdx.x].template storeFromReg<false>(warp, globalRowMax);
       smem.warpRowSum[warpIdx.y][warpIdx.x].template storeFromReg<false>(warp, globalRowSum);
-      __syncthreads();
+      syncGemm1();
       for (uint32_t i = 1; i < nbXTilesPerXIter; i++) {  // i = 0 is for self and we can skip
         static_assert(nbXTilesPerXIter * nbWarpGrpsPerXTile == gemm1NbWarpGrps);
         uint32_t const otherWarpGrpIdx = (warpGrpIdx + nbWarpGrpsPerXTile * i) % gemm1NbWarpGrps;
@@ -2623,7 +2657,8 @@ CUBIN_EXPORT __global__
         // Attention sinks are per head.
 #if SPEC_DEC
         addAttentionSinksSpecDec(globalRowSum, globalRowMax,
-                                 attentionSinks + headGrpSize * idxHeadGrp, headGrpSize);
+                                 attentionSinks + headGrpSize * idxHeadGrp, idxHeadTokenInGrp,
+                                 headGrpSize);
 #else
         addAttentionSinks(globalRowSum, globalRowMax, attentionSinks + headGrpSize * idxHeadGrp);
 #endif
@@ -2642,12 +2677,12 @@ CUBIN_EXPORT __global__
       if constexpr (gemm1NbWarpGrps == 1) {
         // swizzle in shared memory and write output global memory
         auto& outSwizzleBuffer = smem.x[warpIdx.y][warpIdx.x];
-        __syncthreads();
+        syncGemm1();
         storeGemmOutTile(warp, outSwizzleBuffer, tile, reorder);
         __syncwarp();
         return &outSwizzleBuffer;
       } else {
-        __syncthreads();
+        syncGemm1();
         // store to shared memory, then merge groups.
         using PostProcSMem =
             SharedMem::XSmemBuffer[ctaShapeInWarps.y][gemm1WarpsPerGrp][gemm1NbWarpGrps];
@@ -2655,10 +2690,10 @@ CUBIN_EXPORT __global__
         SharedMem::XSmemBuffer(&postSMem)[gemm1NbWarpGrps] =
             reinterpret_cast<PostProcSMem&>(smem)[warpIdx.y][warpIdxInGrp];
         storeGemmOutTile(warp, postSMem[warpGrpIdx], tile, reorder);
-        __syncthreads();
+        syncGemm1();
         smemFp16ArraySum<false, gemm1NbWarpGrps, gemm1NbWarpGrps>(warpGrpIdx, postSMem[0],
                                                                   postSMem);
-        __syncthreads();
+        syncGemm1();
         return &postSMem[0];
       }
     };
@@ -2683,7 +2718,7 @@ CUBIN_EXPORT __global__
 #endif
     };
     if (!isMultiBlock) {
-      // The swizzle buffer is reused across splits; the __syncthreads() at the start of
+      // The swizzle buffer is reused across splits; the syncGemm1() at the start of
       // mergeAndSaveOutTile separates one split's global write from the next split's store.
 #pragma unroll
       for (uint32_t hs = 0; hs < nbHeadSplits; hs++) {
@@ -2730,7 +2765,7 @@ CUBIN_EXPORT __global__
         copyGrains<false, nbValidRows * ScratchBuf::cols, gemm1NbWarpGrps>(
             warpGrpIdx, &scratchBuffers[idxBuf][warpIdxInGrp + gemm1WarpsPerGrp * hs](0, 0),
             &(*smemOutTile)(0, 0));
-        __syncthreads();
+        syncGemm1();
       }
 #if __CUDA_ARCH__ == 1210
       // GB10 (sm121): device-scope release so the partials just written to global
@@ -2767,20 +2802,20 @@ CUBIN_EXPORT __global__
         assert(old < nbSubSeqPerSeq);
         mbsmem.isLastCta = (old == lastOld);
       }
-      __syncthreads();
+      syncGemm1();
 
       // merge if we are the last CTA.
       bool const isLastCta = mbsmem.isLastCta;
       if (isLastCta) {
         MultiBlockSMem::MBBuf& mbbuf = mbsmem.storage[warpIdx.y];
-        SMemWarpRowMax& smemRowMax = reinterpret_cast<SMemWarpRowMax&>(smem);
+        SMemWarpRowMax& smemRowMax = mbbuf.rowMax;
         // get row max.
         if (warpIdx.x == 0) {
           ThrdRegRowMax const mergedRowMax =
               mergeRowMax<8>(warp, rowMaxBuffers + idxBufBase, nbSubSeqPerSeq);
           smemRowMax.storeFromReg<false>(warp, mergedRowMax);
         }
-        __syncthreads();
+        syncGemm1();
         ThrdRegRowMax const mergedRowMax = smemRowMax.loadToReg<false>(warp);
 
         // rescale and accumulate
@@ -2808,10 +2843,12 @@ CUBIN_EXPORT __global__
         // Merge one head-dim slice at a time. mergedRowSum is recomputed per slice from
         // per-subseq scalars; the value is identical across slices. The smem regions used
         // by mbbuf tiles and the mergeAndSaveOutTile swizzle buffer are ordered by the
-        // __syncthreads() calls inside this loop and in mergeAndSaveOutTile.
+        // syncGemm1() calls inside this loop and in mergeAndSaveOutTile.
         for (uint32_t hs = 0; hs < nbHeadSplits; hs++) {
-          loadBufAsync(warpGrpIdx, hs);
-          ldgsts::commitGroup();
+          if (warpGrpIdx < nbSubSeqPerSeq) {
+            loadBufAsync(warpGrpIdx, hs);
+            ldgsts::commitGroup();
+          }
           WarpAcc sumAcc{};
           ThrdRegRowMax partialMergedRowSum{};
           for (uint32_t n = warpGrpIdx; n < nbSubSeqPerSeq; n += gemm1NbWarpGrps) {
@@ -2820,18 +2857,25 @@ CUBIN_EXPORT __global__
             }
             ldgsts::commitGroup();
             ldgsts::waitGroup<1>();
+            __syncwarp();
             uint32_t const d = n / gemm1NbWarpGrps % nbTileBuffers;
             WarpAcc tile =
                 toWarpAcc(loadGemmOutTile(warp, mbbuf.tiles[warpGrpIdx][warpIdxInGrp][d]));
             ThrdRegRowMax const tileRowMax = getTileBuf(mbbuf.tileRowMax, d).loadToReg<false>(warp);
             ThrdRegRowMax const tileRowSum =
                 getTileBuf(mbbuf.tileRowSums, d).loadToReg<false>(warp);
+            // Wait for all lanes to finish reading slot d before the next iteration
+            // can issue loadBufAsync refilling slot d (when nbSubSeqPerSeq > 2 * gemm1NbWarpGrps).
+            __syncwarp();
             ThrdRegRowMax const tileRowScales = expf(tileRowMax - mergedRowMax);
             ThrdRegRowMax const scaledTileRowSum = tileRowSum * tileRowScales;
             partialMergedRowSum = partialMergedRowSum + scaledTileRowSum;
             assert(std::isfinite(partialMergedRowSum[0]));
             rescaleAcc(warp, tile, fullRescaleMask, scaledTileRowSum);
             sumAcc = sumAcc + tile;
+          }
+          if (warpGrpIdx < nbSubSeqPerSeq) {
+            ldgsts::waitGroup<0>();
           }
 
           ThrdRegRowMax mergedRowSum{};
@@ -2841,11 +2885,11 @@ CUBIN_EXPORT __global__
             if (warpIdxInGrp == 0) {
               mbbuf.mergedRowSum[warpGrpIdx].storeFromReg<false>(warp, partialMergedRowSum);
             }
-            __syncthreads();
+            syncGemm1();
 #ifndef NDEBUG
             assert(
                 (mbbuf.mergedRowSum[warpGrpIdx].loadToReg<false>(warp) == partialMergedRowSum)[0]);
-            __syncthreads();
+            syncGemm1();
 #endif
 #pragma unroll
             for (uint32_t i = 0; i < gemm1NbWarpGrps; i++) {
@@ -2857,20 +2901,21 @@ CUBIN_EXPORT __global__
             // Attention sinks are per head.
 #if SPEC_DEC
             addAttentionSinksSpecDec(mergedRowSum, mergedRowMax,
-                                     attentionSinks + headGrpSize * idxHeadGrp, headGrpSize);
+                                     attentionSinks + headGrpSize * idxHeadGrp, idxHeadTokenInGrp,
+                                     headGrpSize);
 #else
             addAttentionSinks(mergedRowSum, mergedRowMax,
                               attentionSinks + headGrpSize * idxHeadGrp);
 #endif
           }
-          __syncthreads();
+          syncGemm1();
           rescaleAcc(warp, sumAcc, fullRescaleMask, __frcp_rn(mergedRowSum));
           GemmOutRegTile const mergedOutTile = toFp16(sumAcc);
           SharedMem::XSmemBuffer* smemOutTile = mergeAndSaveOutTile(mergedOutTile, false);
           if (warpGrpIdx == 0) {
             writeOutSlice(*smemOutTile, hs);
           }
-          __syncthreads();
+          syncGemm1();
         }
       }
     }
@@ -3118,21 +3163,73 @@ void launchMHAFlashInfer(uint32_t multiProcessorCount, uint32_t nbKHeads, uint32
 #if SPEC_DEC
                          uint32_t qSeqLen, uint32_t const* qCuSeqLens, MaskType const* mask,
 #endif
-                         uint32_t* semaphores, void* scratch, bool enable_pdl,
-                         uint64_t kv_stride_page, uint64_t kv_stride_token, uint64_t kv_stride_head,
+                         uint32_t* semaphores, size_t semaphores_u32_count, void* scratch,
+                         size_t scratch_bytes, bool enable_pdl, uint64_t kv_stride_page,
+                         uint64_t kv_stride_token, uint64_t kv_stride_head,
 #if ENABLE_4BIT_KV_CACHE
                          uint64_t sf_stride_page, uint64_t sf_stride_token, uint64_t sf_stride_head,
 #endif
                          cudaStream_t stream) {
-  uint32_t const nbSubSeqPerSeq = [&]() -> uint32_t {
+#if SPEC_DEC
+  uint32_t const nbTokenBlocksPerGrp = divUp(qSeqLen * headGrpSize, rowsPerBlock);
+  uint64_t const nbSeq = uint64_t(nbKHeads) * uint64_t(nbTokenBlocksPerGrp) * uint64_t(batchSize);
+#else
+  uint64_t const nbSeq = uint64_t(nbKHeads) * uint64_t(batchSize);
+#endif
+  uint32_t nbSubSeqPerSeq = [&]() -> uint32_t {
     if (!allowMultiBlockMode) {
       return 1;
     }
     return std::min<uint32_t>(std::max<uint32_t>(1U, multiProcessorCount / (batchSize * nbKHeads)),
                               divUp(maxSeqLen, ctaTile.x));
   }();
+  if (nbSubSeqPerSeq > 1) {
+    uint32_t const origNbSubSeqPerSeq = nbSubSeqPerSeq;
+    using ScratchBuf = Array2D<LdGrain, nbValidRows, SharedMem::XSmemBuffer::cols>;
+    constexpr uint32_t nbHeadSlices = gemm1WarpsPerGrp * nbHeadSplits;
+    using ScratchSliceVec = Vec<ScratchBuf, nbHeadSlices>;
+    constexpr uintptr_t kMinScratchAlign = std::max<uintptr_t>(
+        std::max<uintptr_t>(alignof(ScratchSliceVec), alignof(SMemWarpRowMax)), 128);
+    if (semaphores == nullptr || scratch == nullptr ||
+        (reinterpret_cast<uintptr_t>(semaphores) % alignof(uint32_t) != 0) ||
+        (reinterpret_cast<uintptr_t>(scratch) % kMinScratchAlign != 0) ||
+        static_cast<uint64_t>(semaphores_u32_count) < nbSeq) {
+      nbSubSeqPerSeq = 1;
+    } else {
+      auto const requiredScratchBytes = [](uint32_t nbSubSeq) -> uint64_t {
+        Segmenter<uint64_t> seg{0};
+        seg.newSeg<SMemWarpRowMax>(nbSubSeq, sizeof(SMemWarpRowMax));
+        seg.newSeg<SMemWarpRowMax>(nbSubSeq, sizeof(SMemWarpRowMax));
+        seg.newSeg<ScratchSliceVec>(nbSubSeq, sizeof(ScratchSliceVec));
+        return seg.getEndOffset();
+      };
+      // MemSegmenter<false> uses 32-bit offsets inside the kernel.
+      uint64_t const maxScratchBytes = std::min<uint64_t>(
+          static_cast<uint64_t>(scratch_bytes), uint64_t(std::numeric_limits<uint32_t>::max()));
+      constexpr uint64_t bytesPerSubSeq = 2ULL * sizeof(SMemWarpRowMax) + sizeof(ScratchSliceVec);
+      while (nbSubSeqPerSeq > 1) {
+        uint64_t const nbSubSeq = uint64_t(nbSubSeqPerSeq) * nbSeq;
+        if (nbSubSeq <= uint64_t(std::numeric_limits<uint32_t>::max()) &&
+            requiredScratchBytes(static_cast<uint32_t>(nbSubSeq)) <= maxScratchBytes) {
+          break;
+        }
+        uint64_t const maxFitSubSeq = maxScratchBytes / bytesPerSubSeq;
+        uint64_t const maxFitPerSeq = nbSeq > 0 ? (maxFitSubSeq / nbSeq) : 1ULL;
+        uint32_t const nextCandidate =
+            static_cast<uint32_t>(std::min<uint64_t>(uint64_t(nbSubSeqPerSeq - 1), maxFitPerSeq));
+        nbSubSeqPerSeq = nextCandidate < 2 ? 1 : nextCandidate;
+      }
+    }
+#ifndef NDEBUG
+    if (nbSubSeqPerSeq < origNbSubSeqPerSeq) {
+      fprintf(stderr,
+              "[flashinfer xqa] clamping split-KV nbSubSeqPerSeq (%u -> %u) to fit provided "
+              "semaphores/scratch buffers\n",
+              origNbSubSeqPerSeq, nbSubSeqPerSeq);
+    }
+#endif
+  }
 #if SPEC_DEC
-  const uint32_t nbTokenBlocksPerGrp = divUp(qSeqLen * headGrpSize, rowsPerBlock);
   dim3 const dimGrid{nbSubSeqPerSeq, nbKHeads * nbTokenBlocksPerGrp, batchSize};
 #else
   dim3 const dimGrid{nbSubSeqPerSeq, nbKHeads, batchSize};

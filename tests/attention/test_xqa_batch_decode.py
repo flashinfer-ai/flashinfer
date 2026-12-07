@@ -8,7 +8,7 @@ from tests.infra.test_helpers.parametrize import (
 
 import flashinfer
 from flashinfer import SfLayout
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, get_device_sm_count
 from flashinfer.fp4_quantization import (
     nvfp4_quantize,
     e2m1_and_ufp8sf_scale_to_float,
@@ -1328,6 +1328,464 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         rtol=2e-2,
         atol=5e-2,
     )
+
+
+def _run_reference_spec_dec(
+    ref_q,
+    ref_kv_cache,
+    page_table,
+    all_page_ids,
+    kv_indptr,
+    kv_last_page_len,
+    q_indptr,
+    seq_lens,
+    num_qo_heads,
+    num_kv_heads,
+    head_dim,
+    page_size,
+    window_left,
+    spec_dec_mask_mode,
+    enable_sink,
+    kv_layout,
+    workspace_buffer_ref,
+):
+    batch_size = int(seq_lens.shape[0])
+    sm_scale = float(1.0 / (head_dim**0.5))
+    ref_causal = spec_dec_mask_mode == "causal"
+    if not enable_sink:
+        wrapper_ref = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+            workspace_buffer_ref, kv_layout
+        )
+        wrapper_ref.plan(
+            qo_indptr=q_indptr,
+            paged_kv_indptr=kv_indptr,
+            paged_kv_indices=all_page_ids,
+            paged_kv_last_page_len=kv_last_page_len.to(GPU_DEVICE),
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            page_size=page_size,
+            causal=ref_causal,
+            logits_soft_cap=0.0,
+            pos_encoding_mode="NONE",
+            kv_data_type=ref_kv_cache.dtype,
+            q_data_type=ref_q.dtype,
+            window_left=window_left,
+        )
+        return wrapper_ref.run(ref_q, ref_kv_cache), None
+
+    k_flat, v_flat, kv_indptr_tokens = flatten_paged_kv(
+        ref_kv_cache,
+        page_table,
+        seq_lens.to(GPU_DEVICE),
+        page_size,
+        kv_last_page_len,
+        kv_layout,
+    )
+    sink = torch.rand(num_qo_heads, device=GPU_DEVICE, dtype=torch.float32) * 5
+    output_ref = sink_attention_unified(
+        ref_q,
+        k_flat,
+        v_flat,
+        sink,
+        window_left,
+        ref_causal,
+        sm_scale,
+        mode="varlen",
+        batch_size=batch_size,
+        qo_indptr=q_indptr,
+        kv_indptr=kv_indptr_tokens,
+    )
+    return output_ref, sink
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+@pytest.mark.parametrize("window_left", [-1, 127])
+def test_xqa_spec_dec_nondivisible_head_grp_sinks(dtype, window_left):
+    """Verify spec-dec attention-sink head indexing when head_grp_size (6) does
+    not divide M_TILESIZE (rows=42 spans 2 blocks at M=32 and 3 blocks at M=16)."""
+    torch.manual_seed(0)
+    q_len_per_req, page_size, num_kv_heads, head_grp_size, head_dim = 7, 32, 2, 6, 128
+    num_qo_heads = num_kv_heads * head_grp_size
+    seq_lens = torch.tensor([128, 30000], dtype=torch.int32)
+    batch_size = int(seq_lens.shape[0])
+    q_lens = torch.full((batch_size,), q_len_per_req, dtype=torch.int32)
+
+    q, q_scale, ref_q = create_query_tensor(q_lens, num_qo_heads, head_dim, dtype)
+    q_indptr = generate_cumsum_lens(q_lens)
+    kv_cache, k_scale, v_scale, _, _, ref_kv_cache = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, dtype, dtype, "NHD"
+    )
+    page_table, all_page_ids, page_per_seq = create_page_table(
+        batch_size, seq_lens, page_size
+    )
+    kv_indptr = generate_cumsum_lens(page_per_seq)
+    kv_last_page_len = get_last_page_len(seq_lens, page_size)
+    workspace_buffer, workspace_buffer_ref = create_workspace_buffers(GPU_DEVICE)
+    out, o_scale = create_output(q, dtype)
+
+    output_ref, sink = _run_reference_spec_dec(
+        ref_q,
+        ref_kv_cache,
+        page_table,
+        all_page_ids,
+        kv_indptr,
+        kv_last_page_len,
+        q_indptr,
+        seq_lens,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        window_left,
+        "causal",
+        True,
+        "NHD",
+        workspace_buffer_ref,
+    )
+    mask = generate_spec_dec_mask(batch_size, q_len_per_req, GPU_DEVICE, "causal")
+    output = flashinfer.decode.xqa_batch_decode_with_kv_cache(
+        q.contiguous(),
+        kv_cache,
+        workspace_buffer,
+        page_table,
+        seq_lens.to(GPU_DEVICE),
+        int(seq_lens.max().item()),
+        q_scale * k_scale * float(1.0 / (head_dim**0.5)),
+        v_scale / o_scale,
+        window_left,
+        out=out,
+        sinks=sink,
+        kv_layout="NHD",
+        q_len_per_req=q_len_per_req,
+        o_scale=o_scale,
+        mask=mask,
+    )
+    torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize("target_splits", [2, 3])
+def test_xqa_head_dim64_four_warp_groups_split_kv(target_splits):
+    """head_dim=64 uses 4 warp groups; verify split-KV reduction when
+    nbSubSeqPerSeq in {2, 3} (< 4) with exact-size scratch."""
+    torch.manual_seed(0)
+    q_len_per_req, page_size, num_kv_heads, head_grp_size, head_dim = 4, 64, 1, 4, 64
+    num_qo_heads = num_kv_heads * head_grp_size
+    seq_lens = torch.tensor([128, 30000], dtype=torch.int32)
+    batch_size = int(seq_lens.shape[0])
+    q_lens = torch.full((batch_size,), q_len_per_req, dtype=torch.int32)
+
+    q_flat, _, ref_q = create_query_tensor(q_lens, num_qo_heads, head_dim, "bf16")
+    q_indptr = generate_cumsum_lens(q_lens)
+    kv_cache, _, _, _, _, ref_kv_cache = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, "bf16", "bf16", "NHD"
+    )
+    k_cache, v_cache = kv_cache.unbind(dim=1)
+    page_table, all_page_ids, page_per_seq = create_page_table(
+        batch_size, seq_lens, page_size
+    )
+    kv_indptr = generate_cumsum_lens(page_per_seq)
+    kv_last_page_len = get_last_page_len(seq_lens, page_size)
+    _, workspace_buffer_ref = create_workspace_buffers(GPU_DEVICE)
+    output_ref, _ = _run_reference_spec_dec(
+        ref_q,
+        ref_kv_cache,
+        page_table,
+        all_page_ids,
+        kv_indptr,
+        kv_last_page_len,
+        q_indptr,
+        seq_lens,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        -1,
+        "causal",
+        False,
+        "NHD",
+        workspace_buffer_ref,
+    )
+
+    nb_seq = batch_size * num_kv_heads * ((q_len_per_req * head_grp_size + 31) // 32)
+    nb_sub_seq = target_splits * nb_seq
+    scratch_elem_bytes = 32 * 8 * 16
+    aligned_meta = (
+        (2 * 128 * nb_sub_seq + scratch_elem_bytes - 1) // scratch_elem_bytes
+    ) * scratch_elem_bytes
+    scratch = torch.full(
+        (aligned_meta + scratch_elem_bytes * nb_sub_seq,),
+        0x5A,
+        dtype=torch.uint8,
+        device=GPU_DEVICE,
+    )
+    semaphores = torch.zeros(nb_seq, dtype=torch.uint32, device=GPU_DEVICE)
+    q_5d = q_flat.view(
+        batch_size, 1, q_len_per_req, num_qo_heads, head_dim
+    ).contiguous()
+    out_5d = torch.empty_like(q_5d)
+    mask = generate_spec_dec_mask(batch_size, q_len_per_req, GPU_DEVICE, "causal")
+
+    flashinfer.xqa(
+        q_5d,
+        k_cache,
+        v_cache,
+        page_table,
+        seq_lens.to(dtype=torch.uint32, device=GPU_DEVICE).unsqueeze(1),
+        out_5d,
+        scratch,
+        semaphores,
+        num_kv_heads,
+        page_size,
+        kv_layout="NHD",
+        q_seq_len=q_len_per_req,
+        mask=mask,
+    )
+    torch.cuda.synchronize()
+    assert bool(torch.all(semaphores == 0))
+    if (
+        get_device_sm_count(torch.device(device="cuda"))
+        >= 2 * batch_size * num_kv_heads
+    ):
+        assert bool(torch.any(scratch != 0x5A))
+    torch.testing.assert_close(
+        out_5d.view_as(output_ref).float(), output_ref.float(), rtol=1e-2, atol=1e-2
+    )
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+def test_xqa_direct_buffer_validation_and_clamp():
+    """Verify non-contiguous/wrong-device buffers raise ValueError, misaligned
+    or tight buffers clamp safely, and SM90 FP8 clamps tight buffers."""
+    torch.manual_seed(0)
+    batch_size, q_len_per_req, page_size, num_kv_heads, head_grp_size, head_dim = (
+        2,
+        9,
+        64,
+        1,
+        8,
+        128,
+    )
+    num_qo_heads = num_kv_heads * head_grp_size
+    seq_lens = torch.tensor([128, 30000], dtype=torch.int32)
+    q_lens = torch.full((batch_size,), q_len_per_req, dtype=torch.int32)
+
+    q_flat, _, ref_q = create_query_tensor(q_lens, num_qo_heads, head_dim, "bf16")
+    q_indptr = generate_cumsum_lens(q_lens)
+    kv_cache, _, _, _, _, ref_kv_cache = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, "bf16", "bf16", "NHD"
+    )
+    k_cache, v_cache = kv_cache.unbind(dim=1)
+    page_table, all_page_ids, page_per_seq = create_page_table(
+        batch_size, seq_lens, page_size
+    )
+    kv_indptr = generate_cumsum_lens(page_per_seq)
+    kv_last_page_len = get_last_page_len(seq_lens, page_size)
+    _, workspace_buffer_ref = create_workspace_buffers(GPU_DEVICE)
+    output_ref, _ = _run_reference_spec_dec(
+        ref_q,
+        ref_kv_cache,
+        page_table,
+        all_page_ids,
+        kv_indptr,
+        kv_last_page_len,
+        q_indptr,
+        seq_lens,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        -1,
+        "causal",
+        False,
+        "NHD",
+        workspace_buffer_ref,
+    )
+    q_5d = q_flat.view(
+        batch_size, 1, q_len_per_req, num_qo_heads, head_dim
+    ).contiguous()
+    out_5d = torch.empty_like(q_5d)
+    mask = generate_spec_dec_mask(batch_size, q_len_per_req, GPU_DEVICE, "causal")
+    seq_lens_u32 = seq_lens.to(dtype=torch.uint32, device=GPU_DEVICE).unsqueeze(1)
+    valid_sem = torch.zeros(64, dtype=torch.uint32, device=GPU_DEVICE)
+    valid_scratch = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=GPU_DEVICE)
+
+    def _call(sem_buf, scr_buf):
+        flashinfer.xqa(
+            q_5d,
+            k_cache,
+            v_cache,
+            page_table,
+            seq_lens_u32,
+            out_5d,
+            scr_buf,
+            sem_buf,
+            num_kv_heads,
+            page_size,
+            kv_layout="NHD",
+            q_seq_len=q_len_per_req,
+            mask=mask,
+        )
+
+    for sem_buf, scr_buf, msg in (
+        (
+            torch.zeros(1, dtype=torch.uint32, device=GPU_DEVICE).expand(64),
+            valid_scratch,
+            "semaphores must be contiguous",
+        ),
+        (
+            valid_sem,
+            torch.empty(1, dtype=torch.uint8, device=GPU_DEVICE).expand(1024),
+            "scratch must be contiguous",
+        ),
+        (
+            torch.zeros(64, dtype=torch.uint32, device="cpu"),
+            valid_scratch,
+            "semaphores must be on the same device as output",
+        ),
+        (
+            valid_sem,
+            torch.empty(1024, dtype=torch.uint8, device="cpu"),
+            "scratch must be on the same device as output",
+        ),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            _call(sem_buf, scr_buf)
+
+    for sem_buf, scr_buf, expect_split in (
+        (torch.zeros(1, dtype=torch.uint32, device=GPU_DEVICE), valid_scratch, False),
+        (valid_sem, torch.empty(1024, dtype=torch.uint8, device=GPU_DEVICE), False),
+        (
+            torch.zeros(1025, dtype=torch.uint8, device=GPU_DEVICE)[1:],
+            valid_scratch,
+            False,
+        ),
+        (
+            valid_sem,
+            torch.empty(16 * 1024 * 1024 + 1, dtype=torch.uint8, device=GPU_DEVICE)[1:],
+            False,
+        ),
+        (
+            valid_sem,
+            torch.empty(200 * 1024, dtype=torch.uint8, device=GPU_DEVICE),
+            True,
+        ),
+    ):
+        scr_buf.fill_(0x5A)
+        out_5d.zero_()
+        _call(sem_buf, scr_buf)
+        torch.cuda.synchronize()
+        assert bool(torch.all(sem_buf == 0))
+        if not expect_split:
+            assert bool(torch.all(scr_buf == 0x5A))
+        elif (
+            get_device_sm_count(torch.device(device="cuda"))
+            >= 2 * batch_size * num_kv_heads
+        ):
+            assert bool(torch.any(scr_buf != 0x5A))
+        torch.testing.assert_close(
+            out_5d.view_as(output_ref).float(), output_ref.float(), rtol=1e-2, atol=1e-2
+        )
+
+    if get_compute_capability(torch.device(device="cuda"))[0] == 9:
+        q1_flat, _, ref_q1 = create_query_tensor(
+            torch.ones((batch_size,), dtype=torch.int32), num_qo_heads, head_dim, "bf16"
+        )
+        fp8_kv, k_scale, v_scale, _, _, ref_fp8_kv = create_kv_cache(
+            batch_size,
+            seq_lens,
+            page_size,
+            num_kv_heads,
+            head_dim,
+            "fp8",
+            "bf16",
+            "NHD",
+        )
+        fp8_k, fp8_v = fp8_kv.unbind(dim=1)
+        wrapper_ref = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
+            workspace_buffer_ref, "NHD", use_tensor_cores=True
+        )
+        wrapper_ref.plan(
+            indptr=kv_indptr,
+            indices=all_page_ids,
+            last_page_len=kv_last_page_len.to(GPU_DEVICE),
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            pos_encoding_mode="NONE",
+            kv_data_type=ref_fp8_kv.dtype,
+            q_data_type=ref_q1.dtype,
+            window_left=-1,
+        )
+        ref_fp8_out = wrapper_ref.run(ref_q1, ref_fp8_kv)
+        q1_4d = q1_flat.view(batch_size, 1, num_qo_heads, head_dim).contiguous()
+        out1_4d = torch.empty_like(q1_4d)
+        for sem_buf, scr_buf, expect_split in (
+            (
+                torch.zeros(1, dtype=torch.uint32, device=GPU_DEVICE),
+                valid_scratch,
+                False,
+            ),
+            (
+                torch.zeros(
+                    batch_size * num_kv_heads, dtype=torch.uint32, device=GPU_DEVICE
+                ),
+                torch.empty(1024, dtype=torch.uint8, device=GPU_DEVICE),
+                False,
+            ),
+            (
+                torch.zeros(
+                    batch_size * num_kv_heads, dtype=torch.uint32, device=GPU_DEVICE
+                ),
+                torch.empty(10240, dtype=torch.uint8, device=GPU_DEVICE),
+                True,
+            ),
+        ):
+            scr_buf.fill_(0x5A)
+            out1_4d.zero_()
+            flashinfer.xqa(
+                q1_4d,
+                fp8_k,
+                fp8_v,
+                page_table,
+                seq_lens_u32,
+                out1_4d,
+                scr_buf,
+                sem_buf,
+                num_kv_heads,
+                page_size,
+                q_scale=float(k_scale) / float(v_scale),
+                kv_scale=float(v_scale),
+                kv_layout="NHD",
+                q_seq_len=1,
+            )
+            torch.cuda.synchronize()
+            assert bool(torch.all(sem_buf == 0))
+            if not expect_split:
+                assert bool(torch.all(scr_buf == 0x5A))
+            elif (
+                get_device_sm_count(torch.device(device="cuda"))
+                >= 2 * batch_size * num_kv_heads
+            ):
+                assert bool(torch.any(scr_buf != 0x5A))
+            torch.testing.assert_close(
+                out1_4d.view_as(ref_fp8_out).float(),
+                ref_fp8_out.float(),
+                rtol=1e-1,
+                atol=1e-1,
+            )
 
 
 if __name__ == "__main__":
