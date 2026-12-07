@@ -588,6 +588,7 @@ def parse_attention_args(line, parser):
     )
     parser.add_argument(
         "--sinks",
+        dest="mla_sinks",
         action="store_true",
         default=False,
         help=(
@@ -598,6 +599,7 @@ def parse_attention_args(line, parser):
     )
     parser.add_argument(
         "--sparse_mla_top_k",
+        dest="mla_sparse_mla_top_k",
         type=int,
         default=0,
         help=(
@@ -664,7 +666,7 @@ def parse_attention_args(line, parser):
         raise ValueError("--calls_per_sample must be positive")
     if args.row_activity_mode is None and args.calls_per_sample != 1:
         raise ValueError("--calls_per_sample requires --row_activity_mode")
-    if args.sparse_mla_top_k < 0:
+    if args.mla_sparse_mla_top_k < 0:
         raise ValueError("--sparse_mla_top_k must be non-negative")
     if args.row_activity_mode is not None:
         if args.routine != "BatchPrefillWithRaggedKVCacheWrapper":
@@ -3543,8 +3545,8 @@ def testBatchMLAPagedAttentionWrapper(args):
     mla_softmax_rescale_threshold_log2 = float(
         getattr(args, "mla_softmax_rescale_threshold_log2", 0.0)
     )
-    use_sinks = bool(getattr(args, "sinks", False))
-    sparse_mla_top_k = int(getattr(args, "sparse_mla_top_k", 0) or 0)
+    use_sinks = bool(getattr(args, "mla_sinks", False))
+    sparse_mla_top_k = int(getattr(args, "mla_sparse_mla_top_k", 0) or 0)
     if sparse_mla_top_k > 0:
         if page_size <= 0 or s_kv % page_size != 0:
             print(
