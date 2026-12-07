@@ -216,9 +216,11 @@ def decode_launch_spec_from_config(
     seq_len_q: int,
     max_active_clusters: int,
     requested_splits: Optional[int] = None,
+    wf_slot_floor: Optional[int] = None,
 ) -> DecodeLaunchSpec:
     """Derive policy and scratch geometry from one finalized FMHA config."""
 
+    effective_wf_floor = max(int(max_active_clusters), int(wf_slot_floor or 0))
     scratch_shapes = decode_scratch_shapes(
         cfg,
         batch_size=batch_size,
@@ -227,6 +229,7 @@ def decode_launch_spec_from_config(
         head_dim=head_dim,
         seq_len_q=seq_len_q,
         requested_splits=requested_splits,
+        wf_slot_floor=effective_wf_floor,
     )
     # Every plan, split or not, reserves counters for two device-wide waves of
     # logical Q CTAs, so plans sharing one buffer keep the same state bytes.
@@ -287,11 +290,6 @@ def decode_policy_from_config(
     )
 
 
-# Minimum split-slot floor reserved for on-GPU 1-wave adaptive water-filling
-# on BF16-Q / NVFP4-KV QToken routes (covers one full SM wave on B200/GB300).
-NVFP4_PRIMS_WF_SLOT_FLOOR = 152
-
-
 def uses_nvfp4_prims_scratch(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
     """Return whether ``cfg`` may execute the direct BF16-Q / NVFP4-KV prims backend."""
     import cutlass
@@ -319,6 +317,7 @@ def decode_scratch_shapes(
     head_dim: int,
     seq_len_q: int,
     requested_splits: Optional[int] = None,
+    wf_slot_floor: int = 0,
 ):
     """Return split-workspace shapes for a static config and batch extent."""
 
@@ -369,8 +368,9 @@ def decode_scratch_shapes(
                 and uses_nvfp4_prims_scratch(cfg, head_dim)
                 and not cfg.use_persistent_scheduler
                 and batch_size * num_kv_heads <= 64
+                and wf_slot_floor > 0
             ):
-                num_slots = max(num_slots, NVFP4_PRIMS_WF_SLOT_FLOOR)
+                num_slots = max(num_slots, int(wf_slot_floor))
         partial_o_shape = (num_slots, head_ratio * seq_len_q, head_dim)
     else:
         splits_dim = int(cfg.max_splits_kv)
@@ -380,12 +380,11 @@ def decode_scratch_shapes(
             and uses_nvfp4_prims_scratch(cfg, head_dim)
             and not cfg.use_persistent_scheduler
             and batch_size * num_kv_heads <= 64
-            and batch_size * num_kv_heads * splits_dim < NVFP4_PRIMS_WF_SLOT_FLOOR
+            and wf_slot_floor > 0
+            and batch_size * num_kv_heads * splits_dim < int(wf_slot_floor)
         ):
             denom = num_kv_heads * splits_dim
-            batch_dim = max(
-                batch_size, (NVFP4_PRIMS_WF_SLOT_FLOOR + denom - 1) // denom
-            )
+            batch_dim = max(batch_size, (int(wf_slot_floor) + denom - 1) // denom)
         partial_o_shape = (
             batch_dim,
             num_kv_heads,
@@ -1738,6 +1737,7 @@ def resolve_decode_launch_spec(
             runtime_split_kv=compact_grid,
         )
     validate_decode_policy_kv_tile_size(cfg)
+    sm_count = get_device_sm_count(torch.device("cuda", device_index))
     resolved = decode_launch_spec_from_config(
         cfg,
         batch_size=batch_size,
@@ -1747,6 +1747,7 @@ def resolve_decode_launch_spec(
         seq_len_q=seq_len_q,
         max_active_clusters=int(max_active_clusters),
         requested_splits=requested_splits if cfg.use_split_kv else None,
+        wf_slot_floor=sm_count,
     )
     # Fused GMEM split plans publish through the counters, so they must fit the
     # shared reserve. Separate-reduction plans (e.g. FP8 page-4 encoded-subpage,

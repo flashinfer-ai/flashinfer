@@ -18,8 +18,8 @@ must hold; otherwise dispatch falls back to the `TaskManager` decode kernel):
 - **Layouts:** compact `HND` (2-D TMA `gather4`) or compact `NHD` (3-D TMA
   payload with async `cp.async.cg` / `mbarrier.arrive.noinc` scale staging for `sep`).
 - **Queries:** packed variable-length `qo_indptr` for any `group_size` (`G >= 1`,
-  `B >= 1`), or fixed-shape `G = 1` (`fixed_query_len = 1`). Direct `G = 1`
-  dispatch (both packed and `fixed_query_len = 1`) requires
+  `B >= 1`), or fixed-shape `G = 1` with `seq_lens` (any runtime
+  `fixed_query_len >= 1`). Direct `G = 1` dispatch requires
   `count_current_block_in_topk = True`.
 - **Unsupported options fall back to the `TaskManager` decode kernel:** CUDA
   toolkits older than 13.2, FP8 Q, BF16/FP8 K/V, non-256 head dims,

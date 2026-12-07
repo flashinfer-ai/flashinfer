@@ -170,7 +170,7 @@ class Nvfp4PrimsConfig:
     # False for compact HND KV caches (2-D TMA gather4); True for transposed compact NHD
     # KV caches (3-D TMA payload + async cp.async.cg scale staging for sep).
     is_nhd_kv: bool = False
-    # True for fixed-shape G = 1 launches (packed_query=False, fixed_query_len=1) where
+    # True for fixed-shape G = 1 launches (packed_query=False, fixed_query_len >= 1) where
     # token_to_request is None and query_positions holds per-request KV seq_lens.
     is_fixed_q1: bool = False
     # True for packed-query direct G = 1 launches (use_variable_seqlens_q=True) where
@@ -390,7 +390,6 @@ def supports_nvfp4_prims(
         if (
             dq1.kv_block_size != 4
             or not dq1.count_current_block_in_topk
-            or (dq1.fixed_query_layout and dq1.fixed_query_len != 1)
             or cfg.tile_size_q != 64
         ):
             return False
@@ -409,13 +408,11 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
     """Build an ``Nvfp4PrimsConfig`` from a validated ``DecodeCompileSpec`` and ``FmhaDecodeConfig``."""
     import torch
 
+    from flashinfer.utils import get_device_sm_count
+
     dq1 = compile_spec.direct_q1_spec
     heads_q_per_kv = compile_spec.num_qo_heads // compile_spec.num_kv_heads
-    sm_count = int(
-        torch.cuda.get_device_properties(
-            compile_spec.device_index
-        ).multi_processor_count
-    )
+    sm_count = int(get_device_sm_count(torch.device("cuda", compile_spec.device_index)))
     return Nvfp4PrimsConfig(
         tile_q=int(cfg.tile_size_q),
         heads_q_per_kv=int(heads_q_per_kv),

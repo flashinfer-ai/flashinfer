@@ -213,6 +213,7 @@ def launch_nvfp4_prims(
         g_q1_pos = q1_pos.iterator
         q1_pos_len = Int32(q1_pos.shape[0])
         q1_model_len = Int32(direct_q1_inputs[4])
+        q1_fixed_query_len = Int32(direct_q1_inputs[6])
     else:
         g_q1_block_ids = null_i32
         q1_block_ids_stride = Int64(0)
@@ -226,6 +227,7 @@ def launch_nvfp4_prims(
         g_q1_pos = null_i32
         q1_pos_len = Int32(0)
         q1_model_len = Int32(0)
+        q1_fixed_query_len = Int32(0)
 
     softmax_scale_log2 = Float32(softmax_scale * math.log2(math.e))
     grid_x = runtime_splits if prims_cfg.use_split_kv else Int32(1)
@@ -259,6 +261,7 @@ def launch_nvfp4_prims(
         g_q1_pos,
         q1_pos_len,
         q1_model_len,
+        q1_fixed_query_len,
         softmax_scale_log2,
         output_scale,
         num_routes,
@@ -312,7 +315,15 @@ def launch_nvfp4_prims(
             (runtime_splits <= Int32(8))
             | (cutlass.Boolean(prims_cfg.is_direct_q1) & (runtime_splits == Int32(16)))
         )
-        wf_budget = Int32(prims_cfg.sm_count) // h_k
+        if cutlass.const_expr(len(partial_o.shape) == 3):
+            partial_slots = Int32(partial_o.shape[0])
+        else:
+            partial_slots = (
+                Int32(partial_o.shape[0])
+                * Int32(partial_o.shape[1])
+                * Int32(partial_o.shape[2])
+            )
+        wf_budget = cute.math.min(Int32(prims_cfg.sm_count), partial_slots) // h_k
         if cutlass.const_expr(
             prims_cfg.interleaved_kv and (not prims_cfg.is_direct_q1)
         ) and (

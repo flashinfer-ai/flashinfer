@@ -127,6 +127,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
     g_q1_pos: cute.Pointer,
     q1_pos_len: Int32,
     q1_model_len: Int32,
+    q1_fixed_query_len: Int32,
     # Runtime scalars:
     softmax_scale_log2: Float32,
     output_scale: Float32,
@@ -237,6 +238,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                     q1_pos_len,
                     q1_block_topk,
                     q1_model_len,
+                    q1_fixed_query_len,
                     is_packed_q1=cfg.is_packed_q1,
                     is_fixed_q1=cfg.is_fixed_q1,
                 )
@@ -3782,6 +3784,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                                 q1_pos_len,
                                                 q1_block_topk,
                                                 q1_model_len,
+                                                q1_fixed_query_len,
                                                 is_packed_q1=cfg.is_packed_q1,
                                                 is_fixed_q1=cfg.is_fixed_q1,
                                             )
@@ -3927,6 +3930,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                             q1_pos_len,
                                             q1_block_topk,
                                             q1_model_len,
+                                            q1_fixed_query_len,
                                             is_packed_q1=cfg.is_packed_q1,
                                             is_fixed_q1=cfg.is_fixed_q1,
                                         )

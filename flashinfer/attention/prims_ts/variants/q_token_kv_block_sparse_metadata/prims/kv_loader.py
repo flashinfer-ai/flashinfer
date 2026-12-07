@@ -40,6 +40,7 @@ def resolve_direct_q1_route(
     q1_pos_len: Int32,
     q1_block_topk: Int32,
     q1_model_len: Int32,
+    q1_fixed_query_len: Int32,
     *,
     is_packed_q1: cutlass.Constexpr[bool],
     is_fixed_q1: cutlass.Constexpr[bool] = False,
@@ -57,11 +58,16 @@ def resolve_direct_q1_route(
     if valid_q:
         pos = Int64(-1)
         if cutlass.const_expr(is_fixed_q1):
-            req = row
-            if req < q1_pos_len:
+            tok_in_req = Int32(0)
+            if q1_fixed_query_len == Int32(1):
+                req = row
+            elif q1_fixed_query_len > Int32(1):
+                req = row // q1_fixed_query_len
+                tok_in_req = row - req * q1_fixed_query_len
+            if (req >= Int32(0)) & (req < q1_pos_len):
                 length = Int64(g_q1_pos[req])
                 if length > Int64(0):
-                    pos = length - Int64(1)
+                    pos = length - Int64(q1_fixed_query_len) + Int64(tok_in_req)
         else:
             req = Int32(g_q1_t2r[row])
             if row < q1_pos_len:

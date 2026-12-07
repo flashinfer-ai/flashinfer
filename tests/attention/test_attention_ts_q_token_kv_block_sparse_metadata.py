@@ -6386,6 +6386,48 @@ def test_nvfp4_prims_split_cap_and_non_nvfp4_policy() -> None:
         assert not supports_nvfp4_prims(at_cap_compile, at_cap_cfg)
         assert not supports_nvfp4_prims(over_cap_compile, over_cap_cfg)
 
+    # 3. Water-filling split-KV scratch scales with device SM count (e.g. 212-SM
+    # Rubin / SM107 with 64 NVFP4 G4 routes and 17 KV128 tiles -> 192 slots).
+    from unittest.mock import patch
+
+    with (
+        patch(
+            "flashinfer.attention.prims_ts.variants.decode.launch.get_device_sm_count",
+            return_value=212,
+        ),
+        patch(
+            "flashinfer.attention.prims_ts.variants.decode.kernel.config."
+            "get_max_active_clusters_for_cluster_size",
+            return_value=212,
+        ),
+    ):
+        wf_212_spec = resolve_decode_launch_spec(
+            batch_size=64,
+            num_qo_heads=16,
+            num_kv_heads=1,
+            head_dim=256,
+            page_size=4,
+            max_kv_len=17 * 128,
+            seq_len_q=4,
+            q_dtype_key="bfloat16",
+            k_dtype_key="float4_e2m1fn",
+            v_dtype_key="float4_e2m1fn",
+            out_dtype_key="bfloat16",
+            kv_layout="HND",
+            mask_type="causal",
+            packed_query=True,
+            window_left=-1,
+            storage_page_size=16,
+            device_index=device_index,
+            use_q_token_kv_block_sparse_route=True,
+            use_pdl=False,
+            split_kv=True,
+            share_pattern_across_kv_heads=True,
+        )
+    if wf_212_spec.config.use_split_kv and has_direct_bf16_fp4_fp8_cvt():
+        assert wf_212_spec.scratch_shapes[0][0] >= 212
+        assert wf_212_spec.scratch_shapes[1][0] >= 212
+
 
 @_REQUIRES_PRIMS_TS_ATTENTION
 @pytest.mark.parametrize(
@@ -6643,3 +6685,125 @@ def test_nvfp4_prims_direct_q1_invalid_and_empty_routes(split_kv: bool) -> None:
     torch.testing.assert_close(output[1], torch.zeros_like(output[1]))
     torch.testing.assert_close(output[2], torch.zeros_like(output[2]))
     assert torch.isnan(output[3]).all()
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_nvfp4_prims_direct_q1_fixed_query_len_cache_reuse() -> None:
+    """Validate fixed-G1 seq_lens reuse across (B, Nq) = (2, 1) then (1, 2) sharing one cache key."""
+    head_dim = 256
+    block_size = 4
+    page_size = 16
+    block_topk = 64
+    heads_q_per_kv = 16
+    num_kv_heads = 1
+    num_pages = 128
+    max_seq_len_kv = num_pages * page_size
+    generator = torch.Generator(device="cuda").manual_seed(2033)
+
+    shape = (num_pages, num_kv_heads, page_size)
+    payload = [
+        torch.randint(
+            0, 256, (*shape, head_dim // 2), generator=generator, device="cuda"
+        ).to(torch.uint8)
+        for _ in range(2)
+    ]
+    scales = [
+        (torch.rand((*shape, head_dim // 16), generator=generator, device="cuda") / 2)
+        .add(0.05)
+        .to(torch.float8_e4m3fn)
+        for _ in range(2)
+    ]
+    caches = tuple(
+        torch.cat((data, scale.view(torch.uint8)), dim=-1).contiguous()
+        for data, scale in zip(payload, scales, strict=True)
+    )
+    keys, values = (
+        dequantize_nvfp4_reference(data, scale)
+        for data, scale in zip(payload, scales, strict=True)
+    )
+
+    # First populate the compiled cache with (B=2, Nq=1), then immediately run
+    # (B=1, Nq=2) which shares the exact same DirectQ1CompileSpec cache key.
+    for batch_size, fixed_q_len, kv_lens in (
+        (2, 1, [1029, 1046]),
+        (1, 2, [1029]),
+    ):
+        total_q = batch_size * fixed_q_len
+        table = (
+            torch.randperm(num_pages, generator=generator, device="cuda")
+            .to(torch.int32)
+            .repeat(batch_size, 1)
+        )
+        seq_lens = torch.tensor(kv_lens, dtype=torch.int64, device="cuda")
+        blocks = torch.arange(block_topk, dtype=torch.int32, device="cuda").repeat(
+            total_q, 1
+        )
+        query = torch.randn(
+            (batch_size, fixed_q_len, 1, heads_q_per_kv, head_dim),
+            generator=generator,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        output = torch.empty_like(query)
+        workspace = torch.zeros(
+            get_q_token_kv_block_sparse_workspace_size(
+                query,
+                caches[0],
+                table,
+                block_topk=block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                out_dtype=output.dtype,
+                group_size=1,
+                kv_block_size=block_size,
+                split_kv=True,
+            ),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        q_token_kv_block_sparse_attention_with_paged_kv_cache(
+            query,
+            caches,
+            table,
+            blocks,
+            None,
+            None,
+            workspace,
+            max_seq_len_kv=max_seq_len_kv,
+            group_size=1,
+            kv_block_size=block_size,
+            out=output,
+            seq_lens=seq_lens,
+            split_kv=True,
+        )
+        out_flat = output.reshape(total_q, heads_q_per_kv, head_dim)
+        q_flat = query.reshape(total_q, heads_q_per_kv, head_dim)
+        for row in range(total_q):
+            req = row // fixed_q_len
+            tok_in_req = row % fixed_q_len
+            visible = kv_lens[req] - fixed_q_len + tok_in_req + 1
+            selected = blocks[row, : min(visible // block_size, block_topk)].long()
+            token_ids = (
+                selected[:, None] * block_size + torch.arange(block_size, device="cuda")
+            ).flatten()
+            if visible % block_size:
+                token_ids = torch.cat(
+                    (
+                        token_ids,
+                        torch.arange(
+                            visible - visible % block_size, visible, device="cuda"
+                        ),
+                    )
+                )
+            pages = table[req, token_ids // page_size].long()
+            slots = token_ids % page_size
+            scores = q_flat[row].float() @ keys[pages, 0, slots].T
+            expected = (
+                torch.softmax(scores * (head_dim**-0.5), dim=-1)
+                @ values[pages, 0, slots]
+            ).to(torch.bfloat16)
+            torch.testing.assert_close(
+                out_flat[row].float(),
+                expected.float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
