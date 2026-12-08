@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Profiling captures must not leave one private pool per profiled tactic."""
 
+import gc
+
 import pytest
 import torch
 
@@ -146,3 +148,40 @@ def test_profile_pool_outlives_a_graph_alive_at_autotune_exit():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(y, x + 1)
+    graph.reset()
+    with autotune(tune_mode=True):
+        profile_graph_pool()
+    # Once the graph is gone, the next pool creation releases the retained one.
+    assert all(p.id != pool for p in _graph_timing._RETAINED_PROFILE_POOLS)
+
+
+class FailingRunner(DummyRunner):
+    """Fails while capturing every tactic except 0."""
+
+    def forward(self, inputs, tactic=-1, **kwargs):
+        if tactic not in (-1, 0) and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("tactic unsupported")
+        return inputs[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_failed_tactic_graph_is_freed_before_autotune_exit():
+    if torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync":
+        pytest.skip("cudaMallocAsync has no private pools")
+    tuner = reset_autotuner()
+    inputs = [torch.zeros(16, device="cuda")]
+    gc.disable()
+    try:
+        with autotune(tune_mode=True):
+            _, tactic = tuner.choose_one(
+                "profile_graph_pool_failing_test",
+                [FailingRunner(valid_tactics=tuple(range(4)))],
+                TuningConfig(use_cuda_graph=True),
+                inputs,
+            )
+            pool = profile_graph_pool()
+    finally:
+        gc.enable()
+    assert tactic == 0
+    # Without a GC pass, no failed tactic's graph still holds the pool.
+    assert all(p.id != pool for p in _graph_timing._RETAINED_PROFILE_POOLS)
