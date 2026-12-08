@@ -190,3 +190,73 @@ def test_nvfp4_batch_m_output_requires_exact_row_pitch(rows, width, coeff_offset
         assert io["c0_dp"]._pointer == kwargs["gemm2_output"].data_ptr()
         if rows == 1:
             assert io["finalize_scale_dp"]._assumed_align == (2 if coeff_offset else 16)
+
+
+def _expert_scale_launch_io(mode):
+    """A launch-IO builder that reads the per-expert output scales, and compact
+    FC2 kwargs it accepts."""
+    from flashinfer.prims_ts.moe import config_mapper, tensor_adapter
+
+    metadata = torch.zeros(8, dtype=torch.int32)
+    kwargs = dict(
+        fc="fc2",
+        gemm2_output=torch.empty((512, 256), dtype=torch.bfloat16),
+        output1_scale_scalar=torch.ones(2),
+        output1_scale_gate_scalar=torch.ones(2),
+        output2_scale_scalar=torch.ones(2),
+        tile_idx=metadata,
+        mn_limit=metadata,
+        route_map=torch.zeros(512, dtype=torch.int32),
+        num_non_exiting_ctas=metadata,
+        total_num_padded_tokens=metadata,
+        routed_token_capacity=512,
+        activation_type=int(ActivationType.Swiglu),
+        num_experts=2,
+        num_tokens=17,
+        top_k=2,
+        intermediate_size=256,
+        hidden_size=256,
+    )
+    if mode == "nvfp4":
+        tactic = config_mapper.map_trtllm_nvfp4_moe_tactic([1024, 0], sm_arch=107)
+        data = torch.empty((512, 128), dtype=torch.uint8)
+        scales = torch.empty((512, 16), dtype=torch.float8_e4m3fn)
+        weights = torch.empty((2, 256, 128), dtype=torch.uint8)
+        kwargs.update(
+            hidden_states_scale=scales,
+            gemm1_weights_scale=scales,
+            gemm2_weights_scale=scales,
+            gemm1_output_scale=scales,
+        )
+        builder = tensor_adapter.build_nvfp4_launch_io
+    else:
+        tactic = config_mapper.map_trtllm_fp8_per_tensor_moe_tactic([8, 0], sm_arch=100)
+        data = torch.empty((512, 256), dtype=torch.float8_e4m3fn)
+        weights = torch.empty((2, 256, 256), dtype=torch.float8_e4m3fn)
+        builder = tensor_adapter.build_fp8_per_tensor_launch_io
+    kwargs.update(
+        cfg=tactic.fc2.cfg.build(),
+        hidden_states=data,
+        gemm1_weights=weights,
+        gemm2_weights=weights,
+        gemm1_output=data,
+    )
+    return builder, kwargs
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "name",
+    ["output1_scale_scalar", "output1_scale_gate_scalar", "output2_scale_scalar"],
+)
+@pytest.mark.parametrize("mode", ["nvfp4", "fp8_per_tensor"])
+def test_launch_io_rejects_strided_expert_scales(mode, name):
+    # The per-expert scales reach the kernel as raw pointers, so a strided
+    # view (one column of an [E, 2] table) was read as a compact vector and
+    # each expert got a neighbour's scale.
+    builder, kwargs = _expert_scale_launch_io(mode)
+    assert kwargs["cfg"].uses_global_scales
+    builder(**kwargs)
+    kwargs[name] = torch.ones((2, 2))[:, 0]
+    with pytest.raises(ValueError, match=f"{name} must be contiguous"):
+        builder(**kwargs)
