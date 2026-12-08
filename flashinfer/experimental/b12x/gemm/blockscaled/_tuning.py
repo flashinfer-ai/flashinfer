@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
+from b12x._lib.quant.block_codec import (
+    BLOCK_CODECS,
+    NRV1_CODEBOOKS,
+    DENSE_BLOCK_CODECS as _DENSE_BLOCK_CODECS,
+    NRV_DENSE_CODECS as _NRV_DENSE_CODECS,
+    dense_block_codec as _dense_block_codec,
+    nrv_family,
+    nrv_p1_codebook,
+)
 
 from dataclasses import asdict, dataclass, replace
 
@@ -14,6 +22,39 @@ from b12x.preparation.tuning import (
     TuningContract,
 )
 from b12x.gemm._tuning import _codegen_snapshot
+
+# NRV seed recipes (b12x._lib.quant.block_codec): P2 (one uint16 seed per K8),
+# P1 (one uint16 seed per K16, 32 seed bytes per row and K256 block) and P3
+# (one 12-bit seed per K4, 96 seed bytes per row and K256 block), each with
+# signed E4M3 scales per 128 ("nrv2"), 32 ("nrv2_g32") or 16 ("nrv2_g16")
+# weights. Byte counts are K * payload_bytes // block_weights; P3 has no
+# integer pack factor.
+NRV_RECIPES = tuple(_NRV_DENSE_CODECS)
+DENSE_BLOCK_CODECS = (
+    *_DENSE_BLOCK_CODECS,
+    *(name for name in NRV_RECIPES if name not in _DENSE_BLOCK_CODECS),
+)
+
+
+def dense_block_codec(name):
+    return _NRV_DENSE_CODECS.get(name) or _dense_block_codec(name)
+
+
+def dense_storage_bytes(name, k):
+    """Stored bytes of one weight row of K values (exact for every codec)."""
+    codec = dense_block_codec(name)
+    return k * codec.payload_bytes // codec.block_weights
+
+
+def _a16_tile_k_values(recipe):
+    # P1 stages tile_k / 8 and P3 3 * tile_k / 8 seed bytes per row; a TMA
+    # row needs a multiple of 16 bytes (P3 K64 = 24 B fails).
+    family = nrv_family(recipe) if recipe in NRV_RECIPES else recipe
+    if family in ("nrv1", "nrv3"):
+        return (128, 256)
+    if family in ("iq2_xs", "iq2_xxs", "q8_0", "nrv2", "nvfp4"):
+        return (64, 128, 256)
+    return (64, 128)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,6 +76,17 @@ class BlockscaledQuery:
     codegen: FrozenMapping | None = None
 
     def __post_init__(self):
+        if (
+            self.recipe in NRV_RECIPES
+            and nrv_family(self.recipe) == "nrv1"
+            and self.recipe.rsplit("_", 1)[-1] not in NRV1_CODEBOOKS
+        ):
+            # A plain P1 name follows B12X_NRV1_PRNG. Fix its codebook once, in
+            # the declaration: the kernels, their caches and check_plan_codec
+            # then share it, whatever the override is later.
+            object.__setattr__(
+                self, "recipe", f"{self.recipe}_{nrv_p1_codebook(self.recipe)}"
+            )
         if self.global_scale_kind is None:
             object.__setattr__(
                 self,
@@ -77,6 +129,7 @@ def _validate_query(query, device):
         "iq2_xs",
         "iq2_xxs",
         "q8_0",
+        *NRV_RECIPES,
     ):
         raise ValueError(
             "packed BF16 execution requires NVFP4, MXFP8, or IQ2_XS weights"
@@ -95,15 +148,33 @@ def _validate_query(query, device):
         raise ValueError("packed logical K must be aligned and fit its stored K")
     if query.padded_in_features % (16 if query.recipe == "nvfp4" else 32):
         raise ValueError("stored K must match the weight scale group")
-    if query.recipe in BLOCK_CODECS:
-        if (
-            query.in_features != query.padded_in_features
-            or query.in_features % block_codec(query.recipe).block_weights
+    if query.recipe in DENSE_BLOCK_CODECS:
+        if query.in_features != query.padded_in_features or query.in_features % (
+            # NRV stores a K tail as K64 units after the whole K256 blocks.
+            64
+            if query.recipe in NRV_RECIPES
+            else dense_block_codec(query.recipe).block_weights
         ):
-            raise ValueError("IQ2_XS requires unpadded K divisible by 256")
-        if query.activation_mode == "quantized" or query.activation_scale_available:
+            raise ValueError(
+                "NRV requires unpadded K divisible by 64"
+                if query.recipe in NRV_RECIPES
+                else "IQ2_XS requires unpadded K divisible by 256"
+            )
+        if query.recipe not in NRV_RECIPES and (
+            query.activation_mode == "quantized" or query.activation_scale_available
+        ):
             raise ValueError(
                 "IQ2_XS requires BF16 activations without activation scaling"
+            )
+        # The A16 child of a quantized regime plan (plan_regimes) keeps the
+        # parent's activation scale and ignores it, as NVFP4 A16 does.
+        if (
+            query.recipe in NRV_RECIPES
+            and query.activation_scale_available
+            and query.activation_mode == "auto"
+        ):
+            raise ValueError(
+                "NRV2 activation scaling requires explicit quantized (or A16) mode"
             )
     if query.activation_mode not in ("auto", "a16", "quantized"):
         raise ValueError("activation mode must be auto, a16, or quantized")
@@ -112,7 +183,13 @@ def _validate_query(query, device):
         "provided",
     ) or query.workspace_form not in ("provided", "owned"):
         raise ValueError("unknown packed output or workspace form")
-    kinds = ("multiplier", "reciprocal") if query.recipe == "nvfp4" else ("none",)
+    kinds = (
+        ("multiplier", "reciprocal")
+        if query.recipe == "nvfp4"
+        else ("none", "w2s")  # w2s: NRV A4 prefill with W2-s scales
+        if query.recipe in NRV_RECIPES
+        else ("none",)
+    )
     if query.global_scale_kind not in kinds:
         raise ValueError("weight global-scale semantics do not match the recipe")
     if any(
@@ -154,7 +231,7 @@ def _default_config(query, device):
         return BlockscaledConfig(mode="quantized")
     if _automatic_a16(query, device):
         return _a16_default_config(query, device)
-    if query.activation_mode == "a16" or query.recipe in BLOCK_CODECS:
+    if query.activation_mode == "a16" or query.recipe in DENSE_BLOCK_CODECS:
         return _a16_default_config(query, device)
     return BlockscaledConfig(mode="quantized")
 
@@ -166,10 +243,36 @@ def _a16_default_config(query, device):
         return BlockscaledConfig(mode="a16", tile_n=64, tile_k=64, split_k=1)
     m, n, k = query.num_tokens, query.out_features, query.in_features
     sms = device.sm_count
-    iq2 = query.recipe in ("iq2_xs", "iq2_xxs")
-    if query.recipe in BLOCK_CODECS and m <= 8:
+    iq2 = query.recipe in ("iq2_xs", "iq2_xxs", *NRV_RECIPES)
+    if (
+        query.recipe in NRV_RECIPES
+        and m <= 16
+        and n % 128 == 0
+        and k % 256 == 0
+        # P2/P3 keep split-K and narrow tiles when N128 tiles fill under half
+        # of the SMs (narrow, long-K projections); P1 used this rule before.
+        and (nrv_family(query.recipe) == "nrv1" or 2 * (n // 128) >= sms)
+    ):
+        # NRV decode: N128/K256 tiles, M8 rows up to 8 tokens,
+        # M16 above. A K256 stage holds enough seed bytes to keep DRAM busy; the
+        # K128 tiles and the SIMT GEMV waited on memory (ncu: sleeping and
+        # long_scoreboard stalls). P1, a 27B dense model down (N5120 K17408) / gate_up
+        # (N34816 K5120): M1 112.6 -> 55.1 / 118.6 -> 104.5 us, M8 71.7 -> 57.2 /
+        # 118.6 -> 107.3 us, M16 73.5 -> 61.2 / 139.1 -> 107.3 us (N1/m1_sweep.py).
+        # Nemotron-H shared expert and Mamba projections, M 1/8/16, GB10 (rotating
+        # weight copies, DA16/final_a16.py): P2/P3 run at 90-98 % of a pure read
+        # of the same bytes (98-106 % of triad), up to 1.43x faster than K128
+        # tiles or the GEMV; M8 rows up to 8 tokens give P1 M8 up to 1.17x.
+        return BlockscaledConfig(
+            mode="a16", tile_m=8 if m <= 8 else 16, tile_n=128, tile_k=256, split_k=1
+        )
+    if query.recipe in NRV_RECIPES and m == 1 and n >= k:
+        return BlockscaledConfig(mode="a16", tile_m=1, tile_n=4, tile_k=256, split_k=1)
+    if query.recipe in DENSE_BLOCK_CODECS and m <= 8:
         # SIMT avoids tile staging for N8 packing and low-reuse GEMVs.
-        if n % 128 or (m <= 2 and ((iq2 and n >= k) or k <= 1024)):
+        if query.recipe in BLOCK_CODECS and (
+            n % 128 or (m <= 2 and ((iq2 and n >= k) or k <= 1024))
+        ):
             rows = max(1, m // 4) if n % 128 else 1 << (m - 1).bit_length()
             return BlockscaledConfig(
                 mode="a16",
@@ -254,15 +357,21 @@ def _validate_config(query, config, device):
         raise ValueError("invalid packed precision configuration")
     if query.activation_mode != "auto" and config.mode != query.activation_mode:
         raise ValueError("configuration conflicts with caller activation precision")
-    if query.recipe in BLOCK_CODECS and config.mode != "a16":
+    if (
+        query.recipe in DENSE_BLOCK_CODECS
+        and query.recipe not in NRV_RECIPES
+        and config.mode != "a16"
+    ):
         raise ValueError("IQ2_XS supports only A16 execution")
     if config.mode == "a16":
-        simt = query.recipe in BLOCK_CODECS and config.tile_n == 4
+        simt = (
+            query.recipe in BLOCK_CODECS or query.recipe in NRV_RECIPES
+        ) and config.tile_n == 4
         row_tiles = (
             (1, 2, 4, 8)
             if simt
             else (8, 16, 32, 64)
-            if query.recipe in BLOCK_CODECS
+            if query.recipe in DENSE_BLOCK_CODECS
             else (16, 32, 64)
         )
         if (
@@ -280,13 +389,7 @@ def _validate_config(query, config, device):
             or config.tile_n not in ((4,) if simt else (64, 128))
             or type(config.tile_k) is not int
             or config.tile_k
-            not in (
-                (256,)
-                if simt
-                else (64, 128, 256)
-                if query.recipe in ("iq2_xs", "iq2_xxs", "q8_0", "nvfp4")
-                else (64, 128)
-            )
+            not in ((256,) if simt else _a16_tile_k_values(query.recipe))
             or type(config.split_k) is not int
             or config.split_k not in ((1,) if simt else (1, 2, 4, 8))
         ):
@@ -310,8 +413,9 @@ def _validate_config(query, config, device):
             for value in (config.tile_m, config.tile_n, config.tile_k, config.split_k)
         ):
             raise ValueError("quantized execution has no A16 launch knobs")
-        if query.padded_in_features % 128:
-            raise ValueError("quantized execution requires stored K128")
+        stored_k = 64 if query.recipe in ("nvfp4", *NRV_RECIPES) else 128
+        if query.padded_in_features % stored_k:
+            raise ValueError(f"quantized execution requires stored K{stored_k}")
         if query.workspace_nbytes is not None and not functional_mxfp8_quantization(
             query, config
         ):
@@ -321,7 +425,7 @@ def _validate_config(query, config, device):
                 query.num_tokens,
                 query.out_features,
                 query.padded_in_features,
-                query.recipe == "nvfp4",
+                query.recipe in ("nvfp4", *NRV_RECIPES),
                 (64, 64, 1),
             )[-1]
             if query.workspace_nbytes < needed:
@@ -335,7 +439,10 @@ def _validate_config(query, config, device):
                 raise ValueError(
                     "workspace quantization requires contiguous aligned source storage"
                 )
-        if query.recipe == "nvfp4" and not query.activation_scale_available:
+        if (
+            query.recipe in ("nvfp4", *NRV_RECIPES)
+            and not query.activation_scale_available
+        ):
             raise ValueError("quantized NVFP4 requires the caller's activation scale")
         if query.recipe == "mxfp8" and query.activation_scale_available:
             raise ValueError("MXFP8 does not use an activation global scale")
@@ -349,7 +456,11 @@ def _tuning_parameters(query, device):
             return True
         if parameters["tile_n"] == 4:
             return (
-                query.recipe in BLOCK_CODECS
+                (
+                    query.recipe in BLOCK_CODECS
+                    or query.recipe in NRV_RECIPES
+                    and query.num_tokens == 1
+                )
                 and query.num_tokens <= 8
                 and parameters["tile_m"] in (1, 2, 4, 8)
                 and parameters["tile_k"] == 256
@@ -357,18 +468,13 @@ def _tuning_parameters(query, device):
             )
         if parameters["tile_m"] == 8:
             return (
-                query.recipe in BLOCK_CODECS
+                query.recipe in DENSE_BLOCK_CODECS
                 and parameters["split_k"] == 1
                 and (parameters["tile_n"] == 64 or query.out_features > 64)
             )
         return (
             parameters["tile_m"] in (16, 32, 64)
-            and parameters["tile_k"]
-            in (
-                (64, 128, 256)
-                if query.recipe in ("iq2_xs", "iq2_xxs", "q8_0", "nvfp4")
-                else (64, 128)
-            )
+            and parameters["tile_k"] in _a16_tile_k_values(query.recipe)
             and (
                 parameters["tile_m"] == 16
                 or query.recipe != "mxfp8"
@@ -381,7 +487,7 @@ def _tuning_parameters(query, device):
         TUNING.knobs,
         values={
             "mode": ("a16",)
-            if query.recipe in BLOCK_CODECS
+            if query.recipe in DENSE_BLOCK_CODECS and query.activation_mode == "auto"
             else ("a16", "quantized")
             if query.activation_mode == "auto"
             else (query.activation_mode,)
@@ -417,7 +523,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=19,
+    candidate_contract_version=21,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
@@ -494,7 +600,14 @@ def _validate_fixed_query(query, device):
         if (
             query.recipe not in ("nvfp4", "mxfp4", "block_fp8")
             or query.in_features != query.padded_in_features
-            or query.in_features % (256 if query.recipe == "mxfp4" else 128)
+            or query.in_features
+            % (
+                256
+                if query.recipe == "mxfp4"
+                else 64
+                if query.recipe == "nvfp4"
+                else 128
+            )
             or query.out_features % (128 if query.recipe == "block_fp8" else 8)
         ):
             raise ValueError("unsupported serialized blockscaled recipe or geometry")
@@ -502,8 +615,9 @@ def _validate_fixed_query(query, device):
         if query.input_dtype != dtype:
             raise ValueError("serialized values do not match the operand recipe")
     elif query.call_kind == "packed":
-        if query.padded_in_features % 128:
-            raise ValueError("packed weights require stored K128")
+        stored_k = 64 if query.recipe in NRV_RECIPES else 128
+        if query.padded_in_features % stored_k:
+            raise ValueError(f"packed weights require stored K{stored_k}")
         if query.recipe == "tensor_fp8":
             if query.input_dtype != "float8_e4m3fn":
                 raise ValueError("tensor-FP8 requires prequantized E4M3 activations")

@@ -1,4 +1,4 @@
-"""Direct descriptor decoding and SIMT contraction for small-row IQ2_XS GEMM."""
+"""Direct block decoding and SIMT contraction for small-row weight-only GEMM."""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -14,9 +14,19 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     warp_reduce,
     iq2_xxs_descriptor_pair,
+    nrv1_seed_words,
+    nrv3_fp4_word,
+    nvfp4_pair_to_bf16x2_sm120,
     q8_0_pair_to_bf16x2,
 )
 from b12x._lib.program_cache import program_cache
+from b12x._lib.quant.block_codec import (
+    NRV_DENSE_CODECS,
+    nrv_family,
+    nrv_group_size,
+    nrv_p1_codebook,
+    nrv_scale_unit,
+)
 from b12x._lib.utils import (
     cuda_stream_from_int_or_current,
     current_cuda_stream,
@@ -88,6 +98,12 @@ class IQ2XSGemv:
         self.codec = codec
         self.q8 = codec == "q8_0"
         self.iq2_xxs = codec == "iq2_xxs"
+        nrv = codec in NRV_DENSE_CODECS
+        self.nrv2 = nrv and nrv_family(codec) == "nrv2"
+        self.nrv1 = nrv and nrv_family(codec) == "nrv1"
+        self.nrv3 = nrv and nrv_family(codec) == "nrv3"
+        self.nrv_group = nrv_group_size(codec) if nrv else 128
+        self.p1_codebook = nrv_p1_codebook(codec) if nrv else "dual32"
         self.n, self.k, self.tile_m = n, k, tile_m
         self.descriptor_tile_n = 128 if n % 128 == 0 else 8
 
@@ -115,6 +131,63 @@ class IQ2XSGemv:
             stream=stream,
         )
 
+    @cute.jit
+    def _nrv_scale(self, metadata, group, column):
+        """Signed E4M3 scale byte of K8 group ``group`` in output ``column``."""
+        scale = Uint32(0)
+        if cutlass.const_expr(self.k % 256):
+            # K tail: whole metadata units, then one partial unit [N, tail
+            # scales] (b12x._lib.quant.block_codec.nrv_metadata_bytes).
+            unit_k, unit_bytes = nrv_scale_unit(self.codec)
+            full = self.k // unit_k
+            inner = Int64(group * 8 % unit_k // self.nrv_group)
+            meta = (Int64(group * 8 // unit_k) * self.n + column) * unit_bytes
+            if group * 8 // unit_k >= full:
+                partial = (self.k % unit_k + self.nrv_group - 1) // self.nrv_group
+                meta = Int64(full * unit_bytes) * self.n + column * partial
+            scale = Uint32(metadata[meta + inner])
+        elif cutlass.const_expr(self.nrv_group == 128):
+            # G128: [K/256, N, 2], two scales per row and K256 block.
+            meta = (Int64(group // 32) * self.n + column) * 2
+            scale = Uint32(metadata[meta + Int64(group % 32 // 16)])
+        else:
+            # G32/G16: [K/128, N, 128 / G], one byte per G weights.
+            unit_bytes = 128 // self.nrv_group
+            meta = (Int64(group // 16) * self.n + column) * unit_bytes
+            scale = Uint32(metadata[meta + Int64(group % 16 * 8 // self.nrv_group)])
+        return scale
+
+    @cute.jit
+    def _nrv_seed_offset(self, group, column, words):
+        """uint16 offset of the K256 block of K8 group ``group`` (``words`` per K256).
+
+        The caller adds the in-block offset of ``group % 32``. Each block of B
+        rows stores its K256 blocks [B, words], then the K tail as K64 units
+        [B, words / 4] (b12x.gemm.blockscaled._iq2_xs.pack_nrv2_weight). A tail
+        row is words / 4 long, so the in-block offset of unit u (u * words / 4
+        for every codec) is part of the unit start.
+        """
+        tile = self.descriptor_tile_n
+        offset = (column // tile * (self.k // 256) + Int64(group // 32)) * (
+            tile * words
+        ) + column % tile * words
+        if cutlass.const_expr(self.k % 256):
+            if group // 32 >= self.k // 256:
+                unit = Int64(group % 32 // 8)
+                offset = (
+                    column // tile * (tile * self.k * words // 256)
+                    + Int64(self.k // 256 * tile * words)
+                    + unit * ((tile - 1) * (words // 4))
+                    + column % tile * (words // 4)
+                )
+            else:
+                offset = (
+                    column // tile * (tile * self.k * words // 256)
+                    + Int64(group // 32) * (tile * words)
+                    + column % tile * words
+                )
+        return offset
+
     @cute.kernel
     def kernel(
         self,
@@ -136,7 +209,53 @@ class IQ2XSGemv:
         if column < self.n:
             group = lane
             while group < self.k // 8:
-                if cutlass.const_expr(self.q8):
+                if cutlass.const_expr(self.nrv1):
+                    # P1: 16 seeds per row and K256 block; the seed of K16
+                    # unit group // 2 gives K8 group as its low or high word.
+                    offset = self._nrv_seed_offset(group, column, 16) + Int64(
+                        group % 32 // 2
+                    )
+                    scale = self._nrv_scale(metadata, group, column)
+                    lo, hi = nrv1_seed_words(
+                        Uint32(descriptors[offset]), self.p1_codebook
+                    )
+                    odd = Uint32(0) - (Uint32(group) & Uint32(1))
+                    word = lo ^ ((lo ^ hi) & odd)
+                    w0 = nvfp4_pair_to_bf16x2_sm120(word, scale)
+                    w1 = nvfp4_pair_to_bf16x2_sm120(word >> 8, scale)
+                    w2 = nvfp4_pair_to_bf16x2_sm120(word >> 16, scale)
+                    w3 = nvfp4_pair_to_bf16x2_sm120(word >> 24, scale)
+                elif cutlass.const_expr(self.nrv3):
+                    # P3: 48 uint16 (96 B) per row and K256 block; the 24-bit
+                    # container of K8 group g starts at byte 3 * (g % 32).
+                    offset = self._nrv_seed_offset(group, column, 48) + Int64(
+                        group % 32 * 3 // 2
+                    )
+                    scale = self._nrv_scale(metadata, group, column)
+                    pair = Uint32(descriptors[offset]) | (
+                        Uint32(descriptors[offset + 1]) << 16
+                    )
+                    word = nrv3_fp4_word(
+                        pair >> ((Uint32(group) & Uint32(1)) * Uint32(8)), Uint32(0)
+                    )
+                    w0 = nvfp4_pair_to_bf16x2_sm120(word, scale)
+                    w1 = nvfp4_pair_to_bf16x2_sm120(word >> 8, scale)
+                    w2 = nvfp4_pair_to_bf16x2_sm120(word >> 16, scale)
+                    w3 = nvfp4_pair_to_bf16x2_sm120(word >> 24, scale)
+                elif cutlass.const_expr(self.nrv2):
+                    offset = self._nrv_seed_offset(group, column, 32) + Int64(
+                        group % 32
+                    )
+                    # Each K256 block has two signed E4M3 scales for G128.
+                    scale = self._nrv_scale(metadata, group, column)
+                    word = Uint32(descriptors[offset]) * Uint32(1664525) + Uint32(
+                        1013904223
+                    )
+                    w0 = nvfp4_pair_to_bf16x2_sm120(word, scale)
+                    w1 = nvfp4_pair_to_bf16x2_sm120(word >> 8, scale)
+                    w2 = nvfp4_pair_to_bf16x2_sm120(word >> 16, scale)
+                    w3 = nvfp4_pair_to_bf16x2_sm120(word >> 24, scale)
+                elif cutlass.const_expr(self.q8):
                     meta = (Int64(group // 4) * self.n + column) * 2
                     base = Uint32(metadata[meta]) | (Uint32(metadata[meta + 1]) << 8)
                     offset = (
@@ -238,7 +357,14 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs"):
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.iq2_xs.simt", 5, (ordinal, n, k, tile_m, codec)
+                "gemm.iq2_xs.simt",
+                6,
+                (ordinal, n, k, tile_m, codec)
+                + (
+                    (("nrv1_prng", nrv_p1_codebook(codec)),)
+                    if codec in NRV_DENSE_CODECS and nrv_family(codec) == "nrv1"
+                    else ()
+                ),
             ),
         )
 
