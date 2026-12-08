@@ -1019,3 +1019,109 @@ def test_transformed_expert_updates_in_captured_graph(
         if layer is not None:
             layer.destroy()
         finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.parametrize("die_aware", ["on", "expert_half"])
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(die_aware, monkeypatch):
+    """die_aware places the weights by die and splits GenPhase's decode work
+    between the dies. It only reschedules: the outputs equal the die-blind
+    decode schedule's bit for bit, eagerly over changing live counts and in
+    CUDA graph replays of new inputs."""
+    import torch.distributed as dist
+
+    from flashinfer.locality_domain import sm_die_map
+
+    _require_cuda()
+    rank, world = _launcher_ranks()
+    if world < 2:
+        pytest.skip("requires torchrun with >= 2 ranks")
+    bootstrap = BootstrapConfig(world_size=world, rank=rank)
+    ensure_moe_ep_cuda_device(bootstrap)
+    if sm_die_map() is None:
+        pytest.skip("requires a GPU with two locality domains")
+    # Each die's half of the weight rows (2 * INTERMEDIATE / 2 and HIDDEN / 2)
+    # must be a whole number of GenPhase's (4, 1) cluster tiles, 512 rows.
+    monkeypatch.setitem(globals(), "HIDDEN", 1024)
+    monkeypatch.setitem(globals(), "INTERMEDIATE", 512)
+    w13, w2, x, topk_ids, topk_weights = _global_problem(world)
+    experts_per_rank = NUM_EXPERTS // world
+    local = slice(rank * experts_per_rank, (rank + 1) * experts_per_rank)
+    knobs = {
+        "mma_tiler_mnk": (256, 128, 256),
+        "cluster_shape_mn": (4, 1),
+        "fallback_cluster_shape_mn": None,
+        "schedule_policy": ("decode", None),
+        "work_id_mode": "atomic_counter",
+        "fc2_use_bulk": True,
+        "fc2_tma_stages": 2,
+        "epi_flag_batches": (1, 4),
+        "token_in_flag_batch": 1,
+        "token_back_mode": "epi_warps",
+        "reduce_topk_in_kernel": False,
+    }
+    configs = [
+        _megakernel_config(
+            "nvfp4",
+            kernel_variant="genphase",
+            cluster_shape_mn=(4, 1),
+            fc2_use_bulk=True,
+            knobs=knobs,
+            die_aware=mode,
+        )
+        for mode in ("off", die_aware)
+    ]
+    runtime = bootstrap_moe_ep_runtime(
+        bootstrap, create_mega_kernel(configs[0]).runtime_requirements(bootstrap)
+    )
+    layers = []
+    try:
+        for cfg in configs:
+            layers.append(
+                MoEEpLayer(
+                    bootstrap=BootstrapConfig(
+                        world_size=world, rank=rank, auto_bootstrap=False
+                    ),
+                    fleet_params=FleetParams(
+                        num_experts=NUM_EXPERTS,
+                        max_tokens_per_rank=MAX_TOKENS,
+                        token_hidden_size=HIDDEN,
+                    ),
+                    weights=MoEWeightPack(w13=w13[local].clone(), w2=w2[local].clone()),
+                    backend=MegaConfig(megakernel=cfg),
+                )
+            )
+        for iteration, live in enumerate(
+            (NUM_TOKENS, 1, 0 if rank == 0 else NUM_TOKENS - 5)
+        ):
+            t = MoEEpTensors(
+                hidden_states=x[rank, :live] * (1 + 0.1 * iteration),
+                topk_ids=(topk_ids[rank, :live] + iteration) % NUM_EXPERTS,
+                topk_weights=topk_weights[rank, :live],
+            )
+            outs = [layer.forward(t)[:live].clone() for layer in layers]
+            assert torch.equal(outs[0], outs[1]), (die_aware, iteration)
+        tensors = MoEEpTensors(
+            hidden_states=x[rank].clone(),
+            topk_ids=topk_ids[rank].clone(),
+            topk_weights=topk_weights[rank].clone(),
+        )
+        for layer in layers:
+            layer.warmup(tensors)
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+            outputs = [layer.forward(tensors) for layer in layers]
+        for iteration in range(3):
+            tensors.hidden_states.copy_(x[rank] * (1 + 0.2 * iteration))
+            tensors.topk_ids.copy_((topk_ids[rank] + iteration) % NUM_EXPERTS)
+            tensors.topk_ids[::3, 0] = -1
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(outputs[0], outputs[1]), (die_aware, "graph", iteration)
+    finally:
+        for layer in layers:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)

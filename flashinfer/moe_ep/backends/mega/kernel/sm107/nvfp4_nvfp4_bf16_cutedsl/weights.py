@@ -38,6 +38,7 @@ TransformedMegaWeights = Tuple[
 __all__ = [
     "MoEWeightPack",
     "TransformedMegaWeights",
+    "place_weights_by_die",
     "preprocess_mega_weights",
     "validate_transformed_mega_weights",
 ]
@@ -141,3 +142,58 @@ def validate_transformed_mega_weights(
     )
     for weight, scale in transformed:
         validate_weight_layout(weight, scale, scale_dtype=torch.float8_e4m3fn)
+
+
+def place_weights_by_die(
+    transformed: TransformedMegaWeights, die_aware: str
+) -> TransformedMegaWeights:
+    """Copies of the routed (weight, scale) pairs placed for a die-aware GenPhase.
+
+    From the standard layout: ``"expert_half"`` keeps it and homes the first half
+    of the local experts in die 0's memory and the second half in die 1's;
+    ``"on"`` re-lays every expert's weight rows die-major, weight ``(2E, K/2, N/2)``
+    and scales ``(2E, S/2)``, entry ``half * E + e`` holding expert ``e``'s half
+    (its first or second ``N / 2`` rows; the scales' 128-row blocks are outermost,
+    so that half is a contiguous half of its scale bytes), half 0 in die 0's memory.
+    The inputs stay valid. Raises where the device's memory has no two locality
+    domains.
+    """
+    import torch
+
+    from flashinfer.locality_domain import split_empty
+
+    def place(t: "torch.Tensor") -> "torch.Tensor":
+        n = t.numel() * t.element_size()
+        if t.shape[0] % 2 or t.stride(0) * t.shape[0] != t.numel():
+            raise MoEEpConfigError(
+                f"die_aware needs dense expert-major weights, got {tuple(t.shape)} "
+                f"with strides {tuple(t.stride())}"
+            )
+        buf = split_empty(n // 2, n - n // 2, t.device)
+        if buf is None:
+            raise MoEEpConfigError(
+                "die_aware needs memory in two locality domains, which this "
+                "device, driver or cuda-bindings does not provide"
+            )
+        if die_aware == "expert_half":
+            out = buf.view(t.dtype).as_strided(t.shape, t.stride())
+            out.copy_(t)
+            return out
+        raw = t.view(torch.uint8)
+        if t.dim() == 3:  # weight (E, K/2, N), K-major: stored (E, N, K/2)
+            e, k2, rows = t.shape
+            if t.stride() != (rows * k2, 1, k2) or rows % 2:
+                raise MoEEpConfigError("die_aware='on' needs K-major weights")
+            src = raw.as_strided(
+                (e, 2, rows // 2, k2), (rows * k2, rows // 2 * k2, k2, 1)
+            )
+            buf.view(2, e, rows // 2, k2).copy_(src.transpose(0, 1))
+            return buf.view(t.dtype).as_strided(
+                (2 * e, k2, rows // 2), (rows // 2 * k2, 1, k2)
+            )
+        e, size = t.shape  # scales (E, S)
+        buf.view(2, e, size // 2).copy_(raw.view(e, 2, size // 2).transpose(0, 1))
+        return buf.view(t.dtype).view(2 * e, size // 2)
+
+    (w1, s1), (w2, s2) = transformed
+    return (place(w1), place(s1)), (place(w2), place(s2))
