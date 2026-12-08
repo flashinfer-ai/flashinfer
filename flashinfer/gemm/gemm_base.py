@@ -260,7 +260,6 @@ class _CublasltAlgoCache:
 
     def __init__(self, max_entries: int = _CUBLASLT_ALGO_CACHE_MAX):
         self._entries: "OrderedDict[tuple, tuple[List[tuple], dict]]" = OrderedDict()
-        self._identities: dict = {}
         self._lock = threading.Lock()
         self._max_entries = max_entries
 
@@ -275,12 +274,9 @@ class _CublasltAlgoCache:
         with self._lock:
             # Publish descriptors and identities as one immutable snapshot.
             identity_map = identities or {}
-            if identities is not None:
-                self._identities[key] = identity_map
             self._entries[key] = (tactics, identity_map)
             if len(self._entries) > self._max_entries:
-                evicted, _ = self._entries.popitem(last=False)
-                self._identities.pop(evicted, None)
+                self._entries.popitem(last=False)
 
 
 def _cublaslt_device_key(device: torch.device) -> tuple:
@@ -408,16 +404,24 @@ def get_gemm_module():
             def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
                 return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
 
-            def _get_algos_and_identities(self, inputs) -> tuple[List[tuple], dict]:
+            def _get_algos_and_identities(
+                self, inputs, *, algo_m=None
+            ) -> tuple[List[tuple], dict]:
                 # Keep the descriptor/identity snapshot local to this lookup: a
                 # runner can be shared across problems and serving threads.
                 # Enumerate at the bucketed M that keys the tuned tactic, so the
-                # candidates are the same for every M of the bucket.
+                # candidates are the same for every M of the bucket. A cache
+                # lookup may supply a nearby winner's already-bucketed M rather
+                # than deriving it from the caller's runtime shape.
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs[:6]
                 bias = self._bias(inputs)
-                bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
-                    _FP8_GEMM_SM100_TUNING_CONFIG
-                )(a.shape[-2])
+                bucket_m = (
+                    AutoTuner.get().get_effective_map_to_tuning_buckets(
+                        _FP8_GEMM_SM100_TUNING_CONFIG
+                    )(a.shape[-2])
+                    if algo_m is None
+                    else algo_m
+                )
                 key = (
                     _cublaslt_device_key(a.device),
                     a.shape[0],
@@ -455,32 +459,38 @@ def get_gemm_module():
                     bucket_m,
                     bias,
                 )
-                tactics = _cublaslt_algos_to_tactics(algo_buf, count)
                 if count < 0:
                     raise RuntimeError(
                         f"cuBLASLt FP8 algorithm attribute {-count - 1001} is unavailable"
                     )
+                tactics = _cublaslt_algos_to_tactics(algo_buf, count)
                 identities = (
                     identity_buf[: count * _CUBLASLT_ALGO_IDENTITY_FIELDS]
                     .view(-1, _CUBLASLT_ALGO_IDENTITY_FIELDS)
                     .tolist()
                 )
-                identity_tuples = [tuple(identity) for identity in identities]
-                if len(set(identity_tuples)) != count:
-                    raise RuntimeError(
-                        "cuBLASLt FP8 algorithm configuration is not unique"
-                    )
-                identity_cache = dict(zip(tactics, identity_tuples, strict=True))
-                algo_cache.put(key, tactics, identity_cache)
-                return tactics, identity_cache
+                unique_tactics = []
+                identity_cache = {}
+                seen_identities = set()
+                for descriptor, identity in zip(tactics, identities, strict=True):
+                    identity = tuple(identity)
+                    if identity in seen_identities:
+                        continue
+                    seen_identities.add(identity)
+                    unique_tactics.append(descriptor)
+                    identity_cache[descriptor] = identity
+                algo_cache.put(key, unique_tactics, identity_cache)
+                return unique_tactics, identity_cache
 
             def _get_algos(self, inputs) -> List[tuple]:
                 return self._get_algos_and_identities(inputs)[0]
 
-            def get_tactic_identity(self, inputs, tactic):
+            def get_tactic_identity(self, inputs, tactic, *, algo_m=None):
                 if tactic == -1 or not _is_cublaslt_algo_tactic(tactic):
                     return tactic
-                _, identity_cache = self._get_algos_and_identities(inputs)
+                _, identity_cache = self._get_algos_and_identities(
+                    inputs, algo_m=algo_m
+                )
                 if tactic in identity_cache:
                     return ("cublasLt", identity_cache[tactic])
                 identity_buf = torch.empty(
@@ -498,15 +508,12 @@ def get_gemm_module():
                 return ("cublasLt", tuple(identity_buf.tolist()))
 
             def can_resolve_tactic(self, inputs, tactic):
-                return (
-                    _is_cublaslt_algo_tactic(tactic)
-                    and not torch.cuda.is_current_stream_capturing()
-                )
+                return not torch.cuda.is_current_stream_capturing()
 
-            def _local_descriptor(self, inputs, identity):
-                _, identity_cache = self._get_algos_and_identities(inputs)
-                if identity in identity_cache:
-                    return identity
+            def _local_descriptor(self, inputs, identity, *, algo_m=None):
+                _, identity_cache = self._get_algos_and_identities(
+                    inputs, algo_m=algo_m
+                )
                 for descriptor, candidate_identity in identity_cache.items():
                     if candidate_identity == identity:
                         return descriptor
@@ -520,6 +527,21 @@ def get_gemm_module():
                         inputs, self.get_tactic_identity(inputs, tactic)[1]
                     )
                 return self._local_descriptor(inputs, tuple(tactic))
+
+            def resolve_tactic_for_profile(self, inputs, tactic, profile):
+                if profile is None:
+                    return self.resolve_tactic(inputs, tactic)
+                if tactic == -1:
+                    return tactic
+                # The winner key belongs to this profile's bucket, which may
+                # differ from the runtime M used by the current call.
+                algo_m = profile.get_opt_shapes()[0][-2]
+                if _is_cublaslt_algo_tactic(tactic):
+                    identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[
+                        1
+                    ]
+                    return self._local_descriptor(inputs, identity, algo_m=algo_m)
+                return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
 
             def get_valid_tactics(
                 self,

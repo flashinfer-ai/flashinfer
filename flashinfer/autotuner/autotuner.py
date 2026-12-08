@@ -952,6 +952,15 @@ class TunableRunner(ABC):
         """Resolve an agreed algorithm identity to a local execution tactic."""
         return tactic
 
+    def resolve_tactic_for_profile(self, inputs, tactic, profile):
+        """Resolve a cached tactic using the profile that produced its key.
+
+        Most runners can use the caller's inputs directly.  Runners whose
+        descriptor pool depends on a bucketed shape override this hook so a
+        lookup for a nearby profile does not resolve against the runtime shape.
+        """
+        return self.resolve_tactic(inputs, tactic)
+
     def get_tactic_cache_key(
         self, inputs: list[torch.Tensor]
     ) -> tuple[Any, ...] | None:
@@ -2942,7 +2951,9 @@ class AutoTuner:
                     tactic = stored_tactic
                     if r.can_resolve_tactic(inputs, stored_tactic):
                         try:
-                            tactic = r.resolve_tactic(inputs, stored_tactic)
+                            tactic = r.resolve_tactic_for_profile(
+                                inputs, stored_tactic, validation_profile
+                            )
                         except Exception:
                             continue
                         if blocked(type(r).__name__, tactic):
@@ -3054,7 +3065,9 @@ class AutoTuner:
                             )
                         if runners[r_id].can_resolve_tactic(inputs, tactic):
                             try:
-                                tactic = runners[r_id].resolve_tactic(inputs, tactic)
+                                tactic = runners[r_id].resolve_tactic_for_profile(
+                                    inputs, tactic, validation_profile
+                                )
                             except Exception:
                                 continue
                             if blocked(runner_name, tactic):
@@ -3684,15 +3697,10 @@ class AutoTuner:
                         profiling_candidates=profiling_candidates,
                         validation_profile=p,
                     )
-                    if is_cache_hit and runners[runner_id].can_resolve_tactic(
-                        inputs, tactic
-                    ):
-                        try:
-                            tactic = runners[runner_id].resolve_tactic(inputs, tactic)
-                        except Exception:
-                            # A cache from another local algorithm pool is a miss.
-                            # Every rank must still reach the coordinated gate.
-                            is_cache_hit = False
+                    # search_cache already resolved the tactic against the
+                    # winner's profile and checked the local form against the
+                    # blocklist. Resolving again with the runtime shape can
+                    # select a different descriptor pool and lose the hit.
                     selection = (
                         (runner_id, type(runners[runner_id]).__name__, tactic)
                         if is_cache_hit
