@@ -363,7 +363,7 @@
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_extension.py": "04f7914538ff7c34e32b8842e4b727d1910bf18636b2ecfc4622f85c0128eb36",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop.py": "7816353ffcae4b91ba44e8e8f566c01eee79bdfa79ed99662106f180acac952b",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "7b9bb9e5a0da986a74bd1c9a06a1f69c6c4e4700cfee9190c14912df906cbb30",
-    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py": "9fbd6265466aebe0a47bc8602a515a6e01f3adeb1a2ea67255de48581feab652",
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py": "19c234f0f5c100b5979e6b06a924e6ea8942376b137598eb81b73a5e7b298421",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "61253bd096a0722be7bbc5aa515bea039a8ac3127d546900adfecdd121a1e300",
     "sources/kernel_src/rubin/inference/mega/dynamic_mainloop.py": "d85b41f1f605c8ce4ae97696e4c8aad5f02eb95412eb42e20d0cfca2dcc4e54a",
     "sources/kernel_src/rubin/inference/mega/genphase_tail.py": "30335b076f38e6f457fdaf52f69fbb70d1c4deb4a7900f9f4489a887e46fbe94",

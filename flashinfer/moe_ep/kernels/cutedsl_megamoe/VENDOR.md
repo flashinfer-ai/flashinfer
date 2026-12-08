@@ -134,9 +134,10 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
-Rubin inference uses ready-tagged route records for fused dispatch within
-one NVLink domain. Each activation pull waits on its own route record.
-Staged dispatch and dedicated communication CTAs keep the existing protocol.
+Rubin inference can use ready-tagged route records for fused dispatch within
+one NVLink domain. With this exchange, each activation pull waits on its own
+record. Staged dispatch, dedicated communication CTAs, and deduplicated
+epilogue-tail combine use the fenced protocol.
 Apply the route-exchange patch from the source export records and check the
 four updated file hashes when refreshing the package.
 
