@@ -437,233 +437,20 @@ kernel_cake_deco_fp8_attention_97ca66d4e336b3c3b9e6(const __grid_constant__ CUte
                         lim0 = ((c0_lim < s_kv) ? c0_lim : s_kv);
                         lim1 = ((c1_lim < s_kv) ? c1_lim : s_kv);
                     }
-                    int key_id_0 = key_base;
-                    int r_lim_0 = lim0;
-                    d_qk[0] = ((key_id_0 >= r_lim_0) ? -CUDART_INF_F : d_qk[0]);
-                    int key_id_1 = key_base + 1;
-                    int r_lim_1 = lim0;
-                    d_qk[1] = ((key_id_1 >= r_lim_1) ? -CUDART_INF_F : d_qk[1]);
-                    int key_id_2 = key_base;
-                    int r_lim_2 = lim1;
-                    d_qk[2] = ((key_id_2 >= r_lim_2) ? -CUDART_INF_F : d_qk[2]);
-                    int key_id_3 = key_base + 1;
-                    int r_lim_3 = lim1;
-                    d_qk[3] = ((key_id_3 >= r_lim_3) ? -CUDART_INF_F : d_qk[3]);
-                    int key_id_4 = key_base + 8;
-                    int r_lim_4 = lim0;
-                    d_qk[4] = ((key_id_4 >= r_lim_4) ? -CUDART_INF_F : d_qk[4]);
-                    int key_id_5 = key_base + 8 + 1;
-                    int r_lim_5 = lim0;
-                    d_qk[5] = ((key_id_5 >= r_lim_5) ? -CUDART_INF_F : d_qk[5]);
-                    int key_id_6 = key_base + 8;
-                    int r_lim_6 = lim1;
-                    d_qk[6] = ((key_id_6 >= r_lim_6) ? -CUDART_INF_F : d_qk[6]);
-                    int key_id_7 = key_base + 8 + 1;
-                    int r_lim_7 = lim1;
-                    d_qk[7] = ((key_id_7 >= r_lim_7) ? -CUDART_INF_F : d_qk[7]);
-                    int key_id_8 = key_base + 16;
-                    int r_lim_8 = lim0;
-                    d_qk[8] = ((key_id_8 >= r_lim_8) ? -CUDART_INF_F : d_qk[8]);
-                    int key_id_9 = key_base + 16 + 1;
-                    int r_lim_9 = lim0;
-                    d_qk[9] = ((key_id_9 >= r_lim_9) ? -CUDART_INF_F : d_qk[9]);
-                    int key_id_10 = key_base + 16;
-                    int r_lim_10 = lim1;
-                    d_qk[10] = ((key_id_10 >= r_lim_10) ? -CUDART_INF_F : d_qk[10]);
-                    int key_id_11 = key_base + 16 + 1;
-                    int r_lim_11 = lim1;
-                    d_qk[11] = ((key_id_11 >= r_lim_11) ? -CUDART_INF_F : d_qk[11]);
-                    int key_id_12 = key_base + 24;
-                    int r_lim_12 = lim0;
-                    d_qk[12] = ((key_id_12 >= r_lim_12) ? -CUDART_INF_F : d_qk[12]);
-                    int key_id_13 = key_base + 24 + 1;
-                    int r_lim_13 = lim0;
-                    d_qk[13] = ((key_id_13 >= r_lim_13) ? -CUDART_INF_F : d_qk[13]);
-                    int key_id_14 = key_base + 24;
-                    int r_lim_14 = lim1;
-                    d_qk[14] = ((key_id_14 >= r_lim_14) ? -CUDART_INF_F : d_qk[14]);
-                    int key_id_15 = key_base + 24 + 1;
-                    int r_lim_15 = lim1;
-                    d_qk[15] = ((key_id_15 >= r_lim_15) ? -CUDART_INF_F : d_qk[15]);
-                    int key_id_16 = key_base + 32;
-                    int r_lim_16 = lim0;
-                    d_qk[16] = ((key_id_16 >= r_lim_16) ? -CUDART_INF_F : d_qk[16]);
-                    int key_id_17 = key_base + 32 + 1;
-                    int r_lim_17 = lim0;
-                    d_qk[17] = ((key_id_17 >= r_lim_17) ? -CUDART_INF_F : d_qk[17]);
-                    int key_id_18 = key_base + 32;
-                    int r_lim_18 = lim1;
-                    d_qk[18] = ((key_id_18 >= r_lim_18) ? -CUDART_INF_F : d_qk[18]);
-                    int key_id_19 = key_base + 32 + 1;
-                    int r_lim_19 = lim1;
-                    d_qk[19] = ((key_id_19 >= r_lim_19) ? -CUDART_INF_F : d_qk[19]);
-                    int key_id_20 = key_base + 40;
-                    int r_lim_20 = lim0;
-                    d_qk[20] = ((key_id_20 >= r_lim_20) ? -CUDART_INF_F : d_qk[20]);
-                    int key_id_21 = key_base + 40 + 1;
-                    int r_lim_21 = lim0;
-                    d_qk[21] = ((key_id_21 >= r_lim_21) ? -CUDART_INF_F : d_qk[21]);
-                    int key_id_22 = key_base + 40;
-                    int r_lim_22 = lim1;
-                    d_qk[22] = ((key_id_22 >= r_lim_22) ? -CUDART_INF_F : d_qk[22]);
-                    int key_id_23 = key_base + 40 + 1;
-                    int r_lim_23 = lim1;
-                    d_qk[23] = ((key_id_23 >= r_lim_23) ? -CUDART_INF_F : d_qk[23]);
-                    int key_id_24 = key_base + 48;
-                    int r_lim_24 = lim0;
-                    d_qk[24] = ((key_id_24 >= r_lim_24) ? -CUDART_INF_F : d_qk[24]);
-                    int key_id_25 = key_base + 48 + 1;
-                    int r_lim_25 = lim0;
-                    d_qk[25] = ((key_id_25 >= r_lim_25) ? -CUDART_INF_F : d_qk[25]);
-                    int key_id_26 = key_base + 48;
-                    int r_lim_26 = lim1;
-                    d_qk[26] = ((key_id_26 >= r_lim_26) ? -CUDART_INF_F : d_qk[26]);
-                    int key_id_27 = key_base + 48 + 1;
-                    int r_lim_27 = lim1;
-                    d_qk[27] = ((key_id_27 >= r_lim_27) ? -CUDART_INF_F : d_qk[27]);
-                    int key_id_28 = key_base + 56;
-                    int r_lim_28 = lim0;
-                    d_qk[28] = ((key_id_28 >= r_lim_28) ? -CUDART_INF_F : d_qk[28]);
-                    int key_id_29 = key_base + 56 + 1;
-                    int r_lim_29 = lim0;
-                    d_qk[29] = ((key_id_29 >= r_lim_29) ? -CUDART_INF_F : d_qk[29]);
-                    int key_id_30 = key_base + 56;
-                    int r_lim_30 = lim1;
-                    d_qk[30] = ((key_id_30 >= r_lim_30) ? -CUDART_INF_F : d_qk[30]);
-                    int key_id_31 = key_base + 56 + 1;
-                    int r_lim_31 = lim1;
-                    d_qk[31] = ((key_id_31 >= r_lim_31) ? -CUDART_INF_F : d_qk[31]);
-                    int key_id_32 = key_base + 64;
-                    int r_lim_32 = lim0;
-                    d_qk[32] = ((key_id_32 >= r_lim_32) ? -CUDART_INF_F : d_qk[32]);
-                    int key_id_33 = key_base + 64 + 1;
-                    int r_lim_33 = lim0;
-                    d_qk[33] = ((key_id_33 >= r_lim_33) ? -CUDART_INF_F : d_qk[33]);
-                    int key_id_34 = key_base + 64;
-                    int r_lim_34 = lim1;
-                    d_qk[34] = ((key_id_34 >= r_lim_34) ? -CUDART_INF_F : d_qk[34]);
-                    int key_id_35 = key_base + 64 + 1;
-                    int r_lim_35 = lim1;
-                    d_qk[35] = ((key_id_35 >= r_lim_35) ? -CUDART_INF_F : d_qk[35]);
-                    int key_id_36 = key_base + 72;
-                    int r_lim_36 = lim0;
-                    d_qk[36] = ((key_id_36 >= r_lim_36) ? -CUDART_INF_F : d_qk[36]);
-                    int key_id_37 = key_base + 72 + 1;
-                    int r_lim_37 = lim0;
-                    d_qk[37] = ((key_id_37 >= r_lim_37) ? -CUDART_INF_F : d_qk[37]);
-                    int key_id_38 = key_base + 72;
-                    int r_lim_38 = lim1;
-                    d_qk[38] = ((key_id_38 >= r_lim_38) ? -CUDART_INF_F : d_qk[38]);
-                    int key_id_39 = key_base + 72 + 1;
-                    int r_lim_39 = lim1;
-                    d_qk[39] = ((key_id_39 >= r_lim_39) ? -CUDART_INF_F : d_qk[39]);
-                    int key_id_40 = key_base + 80;
-                    int r_lim_40 = lim0;
-                    d_qk[40] = ((key_id_40 >= r_lim_40) ? -CUDART_INF_F : d_qk[40]);
-                    int key_id_41 = key_base + 80 + 1;
-                    int r_lim_41 = lim0;
-                    d_qk[41] = ((key_id_41 >= r_lim_41) ? -CUDART_INF_F : d_qk[41]);
-                    int key_id_42 = key_base + 80;
-                    int r_lim_42 = lim1;
-                    d_qk[42] = ((key_id_42 >= r_lim_42) ? -CUDART_INF_F : d_qk[42]);
-                    int key_id_43 = key_base + 80 + 1;
-                    int r_lim_43 = lim1;
-                    d_qk[43] = ((key_id_43 >= r_lim_43) ? -CUDART_INF_F : d_qk[43]);
-                    int key_id_44 = key_base + 88;
-                    int r_lim_44 = lim0;
-                    d_qk[44] = ((key_id_44 >= r_lim_44) ? -CUDART_INF_F : d_qk[44]);
-                    int key_id_45 = key_base + 88 + 1;
-                    int r_lim_45 = lim0;
-                    d_qk[45] = ((key_id_45 >= r_lim_45) ? -CUDART_INF_F : d_qk[45]);
-                    int key_id_46 = key_base + 88;
-                    int r_lim_46 = lim1;
-                    d_qk[46] = ((key_id_46 >= r_lim_46) ? -CUDART_INF_F : d_qk[46]);
-                    int key_id_47 = key_base + 88 + 1;
-                    int r_lim_47 = lim1;
-                    d_qk[47] = ((key_id_47 >= r_lim_47) ? -CUDART_INF_F : d_qk[47]);
-                    int key_id_48 = key_base + 96;
-                    int r_lim_48 = lim0;
-                    d_qk[48] = ((key_id_48 >= r_lim_48) ? -CUDART_INF_F : d_qk[48]);
-                    int key_id_49 = key_base + 96 + 1;
-                    int r_lim_49 = lim0;
-                    d_qk[49] = ((key_id_49 >= r_lim_49) ? -CUDART_INF_F : d_qk[49]);
-                    int key_id_50 = key_base + 96;
-                    int r_lim_50 = lim1;
-                    d_qk[50] = ((key_id_50 >= r_lim_50) ? -CUDART_INF_F : d_qk[50]);
-                    int key_id_51 = key_base + 96 + 1;
-                    int r_lim_51 = lim1;
-                    d_qk[51] = ((key_id_51 >= r_lim_51) ? -CUDART_INF_F : d_qk[51]);
-                    int key_id_52 = key_base + 104;
-                    int r_lim_52 = lim0;
-                    d_qk[52] = ((key_id_52 >= r_lim_52) ? -CUDART_INF_F : d_qk[52]);
-                    int key_id_53 = key_base + 104 + 1;
-                    int r_lim_53 = lim0;
-                    d_qk[53] = ((key_id_53 >= r_lim_53) ? -CUDART_INF_F : d_qk[53]);
-                    int key_id_54 = key_base + 104;
-                    int r_lim_54 = lim1;
-                    d_qk[54] = ((key_id_54 >= r_lim_54) ? -CUDART_INF_F : d_qk[54]);
-                    int key_id_55 = key_base + 104 + 1;
-                    int r_lim_55 = lim1;
-                    d_qk[55] = ((key_id_55 >= r_lim_55) ? -CUDART_INF_F : d_qk[55]);
-                    int key_id_56 = key_base + 112;
-                    int r_lim_56 = lim0;
-                    d_qk[56] = ((key_id_56 >= r_lim_56) ? -CUDART_INF_F : d_qk[56]);
-                    int key_id_57 = key_base + 112 + 1;
-                    int r_lim_57 = lim0;
-                    d_qk[57] = ((key_id_57 >= r_lim_57) ? -CUDART_INF_F : d_qk[57]);
-                    int key_id_58 = key_base + 112;
-                    int r_lim_58 = lim1;
-                    d_qk[58] = ((key_id_58 >= r_lim_58) ? -CUDART_INF_F : d_qk[58]);
-                    int key_id_59 = key_base + 112 + 1;
-                    int r_lim_59 = lim1;
-                    d_qk[59] = ((key_id_59 >= r_lim_59) ? -CUDART_INF_F : d_qk[59]);
-                    int key_id_60 = key_base + 120;
-                    int r_lim_60 = lim0;
-                    d_qk[60] = ((key_id_60 >= r_lim_60) ? -CUDART_INF_F : d_qk[60]);
-                    int key_id_61 = key_base + 120 + 1;
-                    int r_lim_61 = lim0;
-                    d_qk[61] = ((key_id_61 >= r_lim_61) ? -CUDART_INF_F : d_qk[61]);
-                    int key_id_62 = key_base + 120;
-                    int r_lim_62 = lim1;
-                    d_qk[62] = ((key_id_62 >= r_lim_62) ? -CUDART_INF_F : d_qk[62]);
-                    int key_id_63 = key_base + 120 + 1;
-                    int r_lim_63 = lim1;
-                    d_qk[63] = ((key_id_63 >= r_lim_63) ? -CUDART_INF_F : d_qk[63]);
+                    #pragma unroll
+                    for (int k1 = 0; k1 < 64; k1++) {
+                        int key_id = key_base + 8 * (k1 >> 2) + (k1 & 1);
+                        int r_lim = (((k1 & 3) < 2) ? lim0 : lim1);
+                        d_qk[k1] = ((key_id >= r_lim) ? -CUDART_INF_F : d_qk[k1]);
+                    }
                 }
                 float mx0 = -CUDART_INF_F;
                 float mx1 = -CUDART_INF_F;
-                mx0 = fmaxf(mx0, fmaxf(d_qk[0], d_qk[1]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[2], d_qk[3]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[4], d_qk[5]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[6], d_qk[7]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[8], d_qk[9]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[10], d_qk[11]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[12], d_qk[13]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[14], d_qk[15]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[16], d_qk[17]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[18], d_qk[19]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[20], d_qk[21]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[22], d_qk[23]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[24], d_qk[25]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[26], d_qk[27]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[28], d_qk[29]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[30], d_qk[31]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[32], d_qk[33]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[34], d_qk[35]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[36], d_qk[37]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[38], d_qk[39]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[40], d_qk[41]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[42], d_qk[43]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[44], d_qk[45]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[46], d_qk[47]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[48], d_qk[49]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[50], d_qk[51]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[52], d_qk[53]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[54], d_qk[55]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[56], d_qk[57]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[58], d_qk[59]));
-                mx0 = fmaxf(mx0, fmaxf(d_qk[60], d_qk[61]));
-                mx1 = fmaxf(mx1, fmaxf(d_qk[62], d_qk[63]));
+                #pragma unroll
+                for (int t = 0; t < 16; t++) {
+                    mx0 = fmaxf(mx0, fmaxf(d_qk[4 * t], d_qk[1 + 4 * t]));
+                    mx1 = fmaxf(mx1, fmaxf(d_qk[2 + 4 * t], d_qk[3 + 4 * t]));
+                }
                 float _shfl_xor_sync_3 = __shfl_xor_sync(0xFFFFFFFF, mx0, 1);
                 mx0 = fmaxf(mx0, _shfl_xor_sync_3);
                 float _shfl_xor_sync_4 = __shfl_xor_sync(0xFFFFFFFF, mx0, 2);
@@ -695,468 +482,80 @@ kernel_cake_deco_fp8_attention_97ca66d4e336b3c3b9e6(const __grid_constant__ CUte
                 float bias1 = ((row_max1 > -CUDART_INF_F) ? __fmaf_rn(19.0f - row_max1, 1024.0f, 1.2582912e+07f) : 1.2582912e+07f);
                 unsigned int sum_h0 = 0;
                 unsigned int sum_h1 = 0;
-                float _fma_10;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_10) : "f"(d_qk[0]), "f"(c1024), "f"(bias0));
-                float u0_0 = fmaxf(_fma_10, 1.2582912e+07f);
-                float _fma_11;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_11) : "f"(d_qk[1]), "f"(c1024), "f"(bias0));
-                float u1_0 = fmaxf(_fma_11, 1.2582912e+07f);
-                float _fma_12;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_12) : "f"(d_qk[4]), "f"(c1024), "f"(bias0));
-                float u2_0 = fmaxf(_fma_12, 1.2582912e+07f);
-                float _fma_13;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_13) : "f"(d_qk[5]), "f"(c1024), "f"(bias0));
-                float u3_0 = fmaxf(_fma_13, 1.2582912e+07f);
-                uint32_t h_lo_0;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_0) : "r"(__as_u32(u0_0)), "r"(__as_u32(u1_0)));
-                uint32_t h_hi_0;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_0) : "r"(__as_u32(u2_0)), "r"(__as_u32(u3_0)));
-                uint32_t s0_a_0;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_0) : "r"(sum_h0), "r"(h_lo_0));
-                uint32_t s0_b_0;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_0) : "r"(s0_a_0), "r"(h_hi_0));
-                sum_h0 = s0_b_0;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_15;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_15) : "r"(h_lo_0));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_16;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_16) : "r"(h_hi_0));
-                uint32_t _mov_b32_pack_u16x2_14;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_14) : "h"(_cvt_satfinite_e4m3x2_f16x2_15), "h"(_cvt_satfinite_e4m3x2_f16x2_16));
-                p8[0] = _mov_b32_pack_u16x2_14;
-                float _fma_17;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_17) : "f"(d_qk[2]), "f"(c1024), "f"(bias1));
-                float u0_1 = fmaxf(_fma_17, 1.2582912e+07f);
-                float _fma_18;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_18) : "f"(d_qk[3]), "f"(c1024), "f"(bias1));
-                float u1_1 = fmaxf(_fma_18, 1.2582912e+07f);
-                float _fma_19;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_19) : "f"(d_qk[6]), "f"(c1024), "f"(bias1));
-                float u2_1 = fmaxf(_fma_19, 1.2582912e+07f);
-                float _fma_20;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_20) : "f"(d_qk[7]), "f"(c1024), "f"(bias1));
-                float u3_1 = fmaxf(_fma_20, 1.2582912e+07f);
-                uint32_t h_lo_1;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_1) : "r"(__as_u32(u0_1)), "r"(__as_u32(u1_1)));
-                uint32_t h_hi_1;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_1) : "r"(__as_u32(u2_1)), "r"(__as_u32(u3_1)));
-                uint32_t s1_a_0;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_0) : "r"(sum_h1), "r"(h_lo_1));
-                uint32_t s1_b_0;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_0) : "r"(s1_a_0), "r"(h_hi_1));
-                sum_h1 = s1_b_0;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_22;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_22) : "r"(h_lo_1));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_23;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_23) : "r"(h_hi_1));
-                uint32_t _mov_b32_pack_u16x2_21;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_21) : "h"(_cvt_satfinite_e4m3x2_f16x2_22), "h"(_cvt_satfinite_e4m3x2_f16x2_23));
-                p8[1] = _mov_b32_pack_u16x2_21;
-                float _fma_24;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_24) : "f"(d_qk[8]), "f"(c1024), "f"(bias0));
-                float u0_2 = fmaxf(_fma_24, 1.2582912e+07f);
-                float _fma_25;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_25) : "f"(d_qk[9]), "f"(c1024), "f"(bias0));
-                float u1_2 = fmaxf(_fma_25, 1.2582912e+07f);
-                float _fma_26;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_26) : "f"(d_qk[12]), "f"(c1024), "f"(bias0));
-                float u2_2 = fmaxf(_fma_26, 1.2582912e+07f);
-                float _fma_27;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_27) : "f"(d_qk[13]), "f"(c1024), "f"(bias0));
-                float u3_2 = fmaxf(_fma_27, 1.2582912e+07f);
-                uint32_t h_lo_2;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_2) : "r"(__as_u32(u0_2)), "r"(__as_u32(u1_2)));
-                uint32_t h_hi_2;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_2) : "r"(__as_u32(u2_2)), "r"(__as_u32(u3_2)));
-                uint32_t s0_a_1;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_1) : "r"(sum_h0), "r"(h_lo_2));
-                uint32_t s0_b_1;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_1) : "r"(s0_a_1), "r"(h_hi_2));
-                sum_h0 = s0_b_1;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_29;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_29) : "r"(h_lo_2));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_30;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_30) : "r"(h_hi_2));
-                uint32_t _mov_b32_pack_u16x2_28;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_28) : "h"(_cvt_satfinite_e4m3x2_f16x2_29), "h"(_cvt_satfinite_e4m3x2_f16x2_30));
-                p8[2] = _mov_b32_pack_u16x2_28;
-                float _fma_31;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_31) : "f"(d_qk[10]), "f"(c1024), "f"(bias1));
-                float u0_3 = fmaxf(_fma_31, 1.2582912e+07f);
-                float _fma_32;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_32) : "f"(d_qk[11]), "f"(c1024), "f"(bias1));
-                float u1_3 = fmaxf(_fma_32, 1.2582912e+07f);
-                float _fma_33;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_33) : "f"(d_qk[14]), "f"(c1024), "f"(bias1));
-                float u2_3 = fmaxf(_fma_33, 1.2582912e+07f);
-                float _fma_34;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_34) : "f"(d_qk[15]), "f"(c1024), "f"(bias1));
-                float u3_3 = fmaxf(_fma_34, 1.2582912e+07f);
-                uint32_t h_lo_3;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_3) : "r"(__as_u32(u0_3)), "r"(__as_u32(u1_3)));
-                uint32_t h_hi_3;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_3) : "r"(__as_u32(u2_3)), "r"(__as_u32(u3_3)));
-                uint32_t s1_a_1;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_1) : "r"(sum_h1), "r"(h_lo_3));
-                uint32_t s1_b_1;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_1) : "r"(s1_a_1), "r"(h_hi_3));
-                sum_h1 = s1_b_1;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_36;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_36) : "r"(h_lo_3));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_37;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_37) : "r"(h_hi_3));
-                uint32_t _mov_b32_pack_u16x2_35;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_35) : "h"(_cvt_satfinite_e4m3x2_f16x2_36), "h"(_cvt_satfinite_e4m3x2_f16x2_37));
-                p8[3] = _mov_b32_pack_u16x2_35;
-                float _fma_38;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_38) : "f"(d_qk[16]), "f"(c1024), "f"(bias0));
-                float u0_4 = fmaxf(_fma_38, 1.2582912e+07f);
-                float _fma_39;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_39) : "f"(d_qk[17]), "f"(c1024), "f"(bias0));
-                float u1_4 = fmaxf(_fma_39, 1.2582912e+07f);
-                float _fma_40;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_40) : "f"(d_qk[20]), "f"(c1024), "f"(bias0));
-                float u2_4 = fmaxf(_fma_40, 1.2582912e+07f);
-                float _fma_41;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_41) : "f"(d_qk[21]), "f"(c1024), "f"(bias0));
-                float u3_4 = fmaxf(_fma_41, 1.2582912e+07f);
-                uint32_t h_lo_4;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_4) : "r"(__as_u32(u0_4)), "r"(__as_u32(u1_4)));
-                uint32_t h_hi_4;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_4) : "r"(__as_u32(u2_4)), "r"(__as_u32(u3_4)));
-                uint32_t s0_a_2;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_2) : "r"(sum_h0), "r"(h_lo_4));
-                uint32_t s0_b_2;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_2) : "r"(s0_a_2), "r"(h_hi_4));
-                sum_h0 = s0_b_2;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_43;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_43) : "r"(h_lo_4));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_44;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_44) : "r"(h_hi_4));
-                uint32_t _mov_b32_pack_u16x2_42;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_42) : "h"(_cvt_satfinite_e4m3x2_f16x2_43), "h"(_cvt_satfinite_e4m3x2_f16x2_44));
-                p8[4] = _mov_b32_pack_u16x2_42;
-                float _fma_45;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_45) : "f"(d_qk[18]), "f"(c1024), "f"(bias1));
-                float u0_5 = fmaxf(_fma_45, 1.2582912e+07f);
-                float _fma_46;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_46) : "f"(d_qk[19]), "f"(c1024), "f"(bias1));
-                float u1_5 = fmaxf(_fma_46, 1.2582912e+07f);
-                float _fma_47;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_47) : "f"(d_qk[22]), "f"(c1024), "f"(bias1));
-                float u2_5 = fmaxf(_fma_47, 1.2582912e+07f);
-                float _fma_48;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_48) : "f"(d_qk[23]), "f"(c1024), "f"(bias1));
-                float u3_5 = fmaxf(_fma_48, 1.2582912e+07f);
-                uint32_t h_lo_5;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_5) : "r"(__as_u32(u0_5)), "r"(__as_u32(u1_5)));
-                uint32_t h_hi_5;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_5) : "r"(__as_u32(u2_5)), "r"(__as_u32(u3_5)));
-                uint32_t s1_a_2;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_2) : "r"(sum_h1), "r"(h_lo_5));
-                uint32_t s1_b_2;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_2) : "r"(s1_a_2), "r"(h_hi_5));
-                sum_h1 = s1_b_2;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_50;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_50) : "r"(h_lo_5));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_51;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_51) : "r"(h_hi_5));
-                uint32_t _mov_b32_pack_u16x2_49;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_49) : "h"(_cvt_satfinite_e4m3x2_f16x2_50), "h"(_cvt_satfinite_e4m3x2_f16x2_51));
-                p8[5] = _mov_b32_pack_u16x2_49;
-                float _fma_52;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_52) : "f"(d_qk[24]), "f"(c1024), "f"(bias0));
-                float u0_6 = fmaxf(_fma_52, 1.2582912e+07f);
-                float _fma_53;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_53) : "f"(d_qk[25]), "f"(c1024), "f"(bias0));
-                float u1_6 = fmaxf(_fma_53, 1.2582912e+07f);
-                float _fma_54;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_54) : "f"(d_qk[28]), "f"(c1024), "f"(bias0));
-                float u2_6 = fmaxf(_fma_54, 1.2582912e+07f);
-                float _fma_55;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_55) : "f"(d_qk[29]), "f"(c1024), "f"(bias0));
-                float u3_6 = fmaxf(_fma_55, 1.2582912e+07f);
-                uint32_t h_lo_6;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_6) : "r"(__as_u32(u0_6)), "r"(__as_u32(u1_6)));
-                uint32_t h_hi_6;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_6) : "r"(__as_u32(u2_6)), "r"(__as_u32(u3_6)));
-                uint32_t s0_a_3;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_3) : "r"(sum_h0), "r"(h_lo_6));
-                uint32_t s0_b_3;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_3) : "r"(s0_a_3), "r"(h_hi_6));
-                sum_h0 = s0_b_3;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_57;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_57) : "r"(h_lo_6));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_58;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_58) : "r"(h_hi_6));
-                uint32_t _mov_b32_pack_u16x2_56;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_56) : "h"(_cvt_satfinite_e4m3x2_f16x2_57), "h"(_cvt_satfinite_e4m3x2_f16x2_58));
-                p8[6] = _mov_b32_pack_u16x2_56;
-                float _fma_59;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_59) : "f"(d_qk[26]), "f"(c1024), "f"(bias1));
-                float u0_7 = fmaxf(_fma_59, 1.2582912e+07f);
-                float _fma_60;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_60) : "f"(d_qk[27]), "f"(c1024), "f"(bias1));
-                float u1_7 = fmaxf(_fma_60, 1.2582912e+07f);
-                float _fma_61;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_61) : "f"(d_qk[30]), "f"(c1024), "f"(bias1));
-                float u2_7 = fmaxf(_fma_61, 1.2582912e+07f);
-                float _fma_62;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_62) : "f"(d_qk[31]), "f"(c1024), "f"(bias1));
-                float u3_7 = fmaxf(_fma_62, 1.2582912e+07f);
-                uint32_t h_lo_7;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_7) : "r"(__as_u32(u0_7)), "r"(__as_u32(u1_7)));
-                uint32_t h_hi_7;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_7) : "r"(__as_u32(u2_7)), "r"(__as_u32(u3_7)));
-                uint32_t s1_a_3;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_3) : "r"(sum_h1), "r"(h_lo_7));
-                uint32_t s1_b_3;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_3) : "r"(s1_a_3), "r"(h_hi_7));
-                sum_h1 = s1_b_3;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_64;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_64) : "r"(h_lo_7));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_65;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_65) : "r"(h_hi_7));
-                uint32_t _mov_b32_pack_u16x2_63;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_63) : "h"(_cvt_satfinite_e4m3x2_f16x2_64), "h"(_cvt_satfinite_e4m3x2_f16x2_65));
-                p8[7] = _mov_b32_pack_u16x2_63;
-                float _fma_66;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_66) : "f"(d_qk[32]), "f"(c1024), "f"(bias0));
-                float u0_8 = fmaxf(_fma_66, 1.2582912e+07f);
-                float _fma_67;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_67) : "f"(d_qk[33]), "f"(c1024), "f"(bias0));
-                float u1_8 = fmaxf(_fma_67, 1.2582912e+07f);
-                float _fma_68;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_68) : "f"(d_qk[36]), "f"(c1024), "f"(bias0));
-                float u2_8 = fmaxf(_fma_68, 1.2582912e+07f);
-                float _fma_69;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_69) : "f"(d_qk[37]), "f"(c1024), "f"(bias0));
-                float u3_8 = fmaxf(_fma_69, 1.2582912e+07f);
-                uint32_t h_lo_8;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_8) : "r"(__as_u32(u0_8)), "r"(__as_u32(u1_8)));
-                uint32_t h_hi_8;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_8) : "r"(__as_u32(u2_8)), "r"(__as_u32(u3_8)));
-                uint32_t s0_a_4;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_4) : "r"(sum_h0), "r"(h_lo_8));
-                uint32_t s0_b_4;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_4) : "r"(s0_a_4), "r"(h_hi_8));
-                sum_h0 = s0_b_4;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_71;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_71) : "r"(h_lo_8));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_72;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_72) : "r"(h_hi_8));
-                uint32_t _mov_b32_pack_u16x2_70;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_70) : "h"(_cvt_satfinite_e4m3x2_f16x2_71), "h"(_cvt_satfinite_e4m3x2_f16x2_72));
-                p8[8] = _mov_b32_pack_u16x2_70;
-                float _fma_73;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_73) : "f"(d_qk[34]), "f"(c1024), "f"(bias1));
-                float u0_9 = fmaxf(_fma_73, 1.2582912e+07f);
-                float _fma_74;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_74) : "f"(d_qk[35]), "f"(c1024), "f"(bias1));
-                float u1_9 = fmaxf(_fma_74, 1.2582912e+07f);
-                float _fma_75;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_75) : "f"(d_qk[38]), "f"(c1024), "f"(bias1));
-                float u2_9 = fmaxf(_fma_75, 1.2582912e+07f);
-                float _fma_76;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_76) : "f"(d_qk[39]), "f"(c1024), "f"(bias1));
-                float u3_9 = fmaxf(_fma_76, 1.2582912e+07f);
-                uint32_t h_lo_9;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_9) : "r"(__as_u32(u0_9)), "r"(__as_u32(u1_9)));
-                uint32_t h_hi_9;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_9) : "r"(__as_u32(u2_9)), "r"(__as_u32(u3_9)));
-                uint32_t s1_a_4;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_4) : "r"(sum_h1), "r"(h_lo_9));
-                uint32_t s1_b_4;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_4) : "r"(s1_a_4), "r"(h_hi_9));
-                sum_h1 = s1_b_4;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_78;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_78) : "r"(h_lo_9));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_79;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_79) : "r"(h_hi_9));
-                uint32_t _mov_b32_pack_u16x2_77;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_77) : "h"(_cvt_satfinite_e4m3x2_f16x2_78), "h"(_cvt_satfinite_e4m3x2_f16x2_79));
-                p8[9] = _mov_b32_pack_u16x2_77;
-                float _fma_80;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_80) : "f"(d_qk[40]), "f"(c1024), "f"(bias0));
-                float u0_10 = fmaxf(_fma_80, 1.2582912e+07f);
-                float _fma_81;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_81) : "f"(d_qk[41]), "f"(c1024), "f"(bias0));
-                float u1_10 = fmaxf(_fma_81, 1.2582912e+07f);
-                float _fma_82;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_82) : "f"(d_qk[44]), "f"(c1024), "f"(bias0));
-                float u2_10 = fmaxf(_fma_82, 1.2582912e+07f);
-                float _fma_83;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_83) : "f"(d_qk[45]), "f"(c1024), "f"(bias0));
-                float u3_10 = fmaxf(_fma_83, 1.2582912e+07f);
-                uint32_t h_lo_10;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_10) : "r"(__as_u32(u0_10)), "r"(__as_u32(u1_10)));
-                uint32_t h_hi_10;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_10) : "r"(__as_u32(u2_10)), "r"(__as_u32(u3_10)));
-                uint32_t s0_a_5;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_5) : "r"(sum_h0), "r"(h_lo_10));
-                uint32_t s0_b_5;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_5) : "r"(s0_a_5), "r"(h_hi_10));
-                sum_h0 = s0_b_5;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_85;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_85) : "r"(h_lo_10));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_86;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_86) : "r"(h_hi_10));
-                uint32_t _mov_b32_pack_u16x2_84;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_84) : "h"(_cvt_satfinite_e4m3x2_f16x2_85), "h"(_cvt_satfinite_e4m3x2_f16x2_86));
-                p8[10] = _mov_b32_pack_u16x2_84;
-                float _fma_87;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_87) : "f"(d_qk[42]), "f"(c1024), "f"(bias1));
-                float u0_11 = fmaxf(_fma_87, 1.2582912e+07f);
-                float _fma_88;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_88) : "f"(d_qk[43]), "f"(c1024), "f"(bias1));
-                float u1_11 = fmaxf(_fma_88, 1.2582912e+07f);
-                float _fma_89;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_89) : "f"(d_qk[46]), "f"(c1024), "f"(bias1));
-                float u2_11 = fmaxf(_fma_89, 1.2582912e+07f);
-                float _fma_90;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_90) : "f"(d_qk[47]), "f"(c1024), "f"(bias1));
-                float u3_11 = fmaxf(_fma_90, 1.2582912e+07f);
-                uint32_t h_lo_11;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_11) : "r"(__as_u32(u0_11)), "r"(__as_u32(u1_11)));
-                uint32_t h_hi_11;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_11) : "r"(__as_u32(u2_11)), "r"(__as_u32(u3_11)));
-                uint32_t s1_a_5;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_5) : "r"(sum_h1), "r"(h_lo_11));
-                uint32_t s1_b_5;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_5) : "r"(s1_a_5), "r"(h_hi_11));
-                sum_h1 = s1_b_5;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_92;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_92) : "r"(h_lo_11));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_93;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_93) : "r"(h_hi_11));
-                uint32_t _mov_b32_pack_u16x2_91;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_91) : "h"(_cvt_satfinite_e4m3x2_f16x2_92), "h"(_cvt_satfinite_e4m3x2_f16x2_93));
-                p8[11] = _mov_b32_pack_u16x2_91;
-                float _fma_94;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_94) : "f"(d_qk[48]), "f"(c1024), "f"(bias0));
-                float u0_12 = fmaxf(_fma_94, 1.2582912e+07f);
-                float _fma_95;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_95) : "f"(d_qk[49]), "f"(c1024), "f"(bias0));
-                float u1_12 = fmaxf(_fma_95, 1.2582912e+07f);
-                float _fma_96;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_96) : "f"(d_qk[52]), "f"(c1024), "f"(bias0));
-                float u2_12 = fmaxf(_fma_96, 1.2582912e+07f);
-                float _fma_97;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_97) : "f"(d_qk[53]), "f"(c1024), "f"(bias0));
-                float u3_12 = fmaxf(_fma_97, 1.2582912e+07f);
-                uint32_t h_lo_12;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_12) : "r"(__as_u32(u0_12)), "r"(__as_u32(u1_12)));
-                uint32_t h_hi_12;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_12) : "r"(__as_u32(u2_12)), "r"(__as_u32(u3_12)));
-                uint32_t s0_a_6;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_6) : "r"(sum_h0), "r"(h_lo_12));
-                uint32_t s0_b_6;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_6) : "r"(s0_a_6), "r"(h_hi_12));
-                sum_h0 = s0_b_6;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_99;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_99) : "r"(h_lo_12));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_100;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_100) : "r"(h_hi_12));
-                uint32_t _mov_b32_pack_u16x2_98;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_98) : "h"(_cvt_satfinite_e4m3x2_f16x2_99), "h"(_cvt_satfinite_e4m3x2_f16x2_100));
-                p8[12] = _mov_b32_pack_u16x2_98;
-                float _fma_101;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_101) : "f"(d_qk[50]), "f"(c1024), "f"(bias1));
-                float u0_13 = fmaxf(_fma_101, 1.2582912e+07f);
-                float _fma_102;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_102) : "f"(d_qk[51]), "f"(c1024), "f"(bias1));
-                float u1_13 = fmaxf(_fma_102, 1.2582912e+07f);
-                float _fma_103;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_103) : "f"(d_qk[54]), "f"(c1024), "f"(bias1));
-                float u2_13 = fmaxf(_fma_103, 1.2582912e+07f);
-                float _fma_104;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_104) : "f"(d_qk[55]), "f"(c1024), "f"(bias1));
-                float u3_13 = fmaxf(_fma_104, 1.2582912e+07f);
-                uint32_t h_lo_13;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_13) : "r"(__as_u32(u0_13)), "r"(__as_u32(u1_13)));
-                uint32_t h_hi_13;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_13) : "r"(__as_u32(u2_13)), "r"(__as_u32(u3_13)));
-                uint32_t s1_a_6;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_6) : "r"(sum_h1), "r"(h_lo_13));
-                uint32_t s1_b_6;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_6) : "r"(s1_a_6), "r"(h_hi_13));
-                sum_h1 = s1_b_6;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_106;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_106) : "r"(h_lo_13));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_107;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_107) : "r"(h_hi_13));
-                uint32_t _mov_b32_pack_u16x2_105;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_105) : "h"(_cvt_satfinite_e4m3x2_f16x2_106), "h"(_cvt_satfinite_e4m3x2_f16x2_107));
-                p8[13] = _mov_b32_pack_u16x2_105;
-                float _fma_108;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_108) : "f"(d_qk[56]), "f"(c1024), "f"(bias0));
-                float u0_14 = fmaxf(_fma_108, 1.2582912e+07f);
-                float _fma_109;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_109) : "f"(d_qk[57]), "f"(c1024), "f"(bias0));
-                float u1_14 = fmaxf(_fma_109, 1.2582912e+07f);
-                float _fma_110;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_110) : "f"(d_qk[60]), "f"(c1024), "f"(bias0));
-                float u2_14 = fmaxf(_fma_110, 1.2582912e+07f);
-                float _fma_111;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_111) : "f"(d_qk[61]), "f"(c1024), "f"(bias0));
-                float u3_14 = fmaxf(_fma_111, 1.2582912e+07f);
-                uint32_t h_lo_14;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_14) : "r"(__as_u32(u0_14)), "r"(__as_u32(u1_14)));
-                uint32_t h_hi_14;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_14) : "r"(__as_u32(u2_14)), "r"(__as_u32(u3_14)));
-                uint32_t s0_a_7;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a_7) : "r"(sum_h0), "r"(h_lo_14));
-                uint32_t s0_b_7;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b_7) : "r"(s0_a_7), "r"(h_hi_14));
-                sum_h0 = s0_b_7;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_113;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_113) : "r"(h_lo_14));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_114;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_114) : "r"(h_hi_14));
-                uint32_t _mov_b32_pack_u16x2_112;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_112) : "h"(_cvt_satfinite_e4m3x2_f16x2_113), "h"(_cvt_satfinite_e4m3x2_f16x2_114));
-                p8[14] = _mov_b32_pack_u16x2_112;
-                float _fma_115;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_115) : "f"(d_qk[58]), "f"(c1024), "f"(bias1));
-                float u0_15 = fmaxf(_fma_115, 1.2582912e+07f);
-                float _fma_116;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_116) : "f"(d_qk[59]), "f"(c1024), "f"(bias1));
-                float u1_15 = fmaxf(_fma_116, 1.2582912e+07f);
-                float _fma_117;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_117) : "f"(d_qk[62]), "f"(c1024), "f"(bias1));
-                float u2_15 = fmaxf(_fma_117, 1.2582912e+07f);
-                float _fma_118;
-                asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_118) : "f"(d_qk[63]), "f"(c1024), "f"(bias1));
-                float u3_15 = fmaxf(_fma_118, 1.2582912e+07f);
-                uint32_t h_lo_15;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_lo_15) : "r"(__as_u32(u0_15)), "r"(__as_u32(u1_15)));
-                uint32_t h_hi_15;
-                asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h_hi_15) : "r"(__as_u32(u2_15)), "r"(__as_u32(u3_15)));
-                uint32_t s1_a_7;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a_7) : "r"(sum_h1), "r"(h_lo_15));
-                uint32_t s1_b_7;
-                asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b_7) : "r"(s1_a_7), "r"(h_hi_15));
-                sum_h1 = s1_b_7;
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_120;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_120) : "r"(h_lo_15));
-                uint16_t _cvt_satfinite_e4m3x2_f16x2_121;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_121) : "r"(h_hi_15));
-                uint32_t _mov_b32_pack_u16x2_119;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_119) : "h"(_cvt_satfinite_e4m3x2_f16x2_120), "h"(_cvt_satfinite_e4m3x2_f16x2_121));
-                p8[15] = _mov_b32_pack_u16x2_119;
-                float _cvt_f32_f16_122;
-                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_122) : "h"((uint16_t)(sum_h0 & 65535)));
-                float _cvt_f32_f16_123;
-                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_123) : "h"((uint16_t)(sum_h0 >> 16)));
-                float sum0 = _cvt_f32_f16_122 + _cvt_f32_f16_123;
-                float _cvt_f32_f16_124;
-                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_124) : "h"((uint16_t)(sum_h1 & 65535)));
-                float _cvt_f32_f16_125;
-                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_125) : "h"((uint16_t)(sum_h1 >> 16)));
-                float sum1 = _cvt_f32_f16_124 + _cvt_f32_f16_125;
+                #pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    int i0 = 8 * k;
+                    float _fma_10;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_10) : "f"(d_qk[i0]), "f"(c1024), "f"(bias0));
+                    float u0 = fmaxf(_fma_10, 1.2582912e+07f);
+                    float _fma_11;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_11) : "f"(d_qk[i0 + 1]), "f"(c1024), "f"(bias0));
+                    float u1 = fmaxf(_fma_11, 1.2582912e+07f);
+                    float _fma_12;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_12) : "f"(d_qk[i0 + 4]), "f"(c1024), "f"(bias0));
+                    float u2 = fmaxf(_fma_12, 1.2582912e+07f);
+                    float _fma_13;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_13) : "f"(d_qk[i0 + 5]), "f"(c1024), "f"(bias0));
+                    float u3 = fmaxf(_fma_13, 1.2582912e+07f);
+                    uint32_t h0_lo;
+                    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h0_lo) : "r"(__as_u32(u0)), "r"(__as_u32(u1)));
+                    uint32_t h0_hi;
+                    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h0_hi) : "r"(__as_u32(u2)), "r"(__as_u32(u3)));
+                    uint32_t s0_a;
+                    asm("add.f16x2 %0, %1, %2;" : "=r"(s0_a) : "r"(sum_h0), "r"(h0_lo));
+                    uint32_t s0_b;
+                    asm("add.f16x2 %0, %1, %2;" : "=r"(s0_b) : "r"(s0_a), "r"(h0_hi));
+                    sum_h0 = s0_b;
+                    uint16_t _cvt_satfinite_e4m3x2_f16x2_15;
+                    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_15) : "r"(h0_lo));
+                    uint16_t _cvt_satfinite_e4m3x2_f16x2_16;
+                    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_16) : "r"(h0_hi));
+                    uint32_t _mov_b32_pack_u16x2_14;
+                    asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_14) : "h"(_cvt_satfinite_e4m3x2_f16x2_15), "h"(_cvt_satfinite_e4m3x2_f16x2_16));
+                    p8[2 * k] = _mov_b32_pack_u16x2_14;
+                    float _fma_17;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_17) : "f"(d_qk[i0 + 2]), "f"(c1024), "f"(bias1));
+                    float v0 = fmaxf(_fma_17, 1.2582912e+07f);
+                    float _fma_18;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_18) : "f"(d_qk[i0 + 3]), "f"(c1024), "f"(bias1));
+                    float v1 = fmaxf(_fma_18, 1.2582912e+07f);
+                    float _fma_19;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_19) : "f"(d_qk[i0 + 6]), "f"(c1024), "f"(bias1));
+                    float v2 = fmaxf(_fma_19, 1.2582912e+07f);
+                    float _fma_20;
+                    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(_fma_20) : "f"(d_qk[i0 + 7]), "f"(c1024), "f"(bias1));
+                    float v3 = fmaxf(_fma_20, 1.2582912e+07f);
+                    uint32_t h1_lo;
+                    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h1_lo) : "r"(__as_u32(v0)), "r"(__as_u32(v1)));
+                    uint32_t h1_hi;
+                    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(h1_hi) : "r"(__as_u32(v2)), "r"(__as_u32(v3)));
+                    uint32_t s1_a;
+                    asm("add.f16x2 %0, %1, %2;" : "=r"(s1_a) : "r"(sum_h1), "r"(h1_lo));
+                    uint32_t s1_b;
+                    asm("add.f16x2 %0, %1, %2;" : "=r"(s1_b) : "r"(s1_a), "r"(h1_hi));
+                    sum_h1 = s1_b;
+                    uint16_t _cvt_satfinite_e4m3x2_f16x2_22;
+                    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_22) : "r"(h1_lo));
+                    uint16_t _cvt_satfinite_e4m3x2_f16x2_23;
+                    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(_cvt_satfinite_e4m3x2_f16x2_23) : "r"(h1_hi));
+                    uint32_t _mov_b32_pack_u16x2_21;
+                    asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_21) : "h"(_cvt_satfinite_e4m3x2_f16x2_22), "h"(_cvt_satfinite_e4m3x2_f16x2_23));
+                    p8[2 * k + 1] = _mov_b32_pack_u16x2_21;
+                }
+                float _cvt_f32_f16_24;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_24) : "h"((uint16_t)(sum_h0 & 65535)));
+                float _cvt_f32_f16_25;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_25) : "h"((uint16_t)(sum_h0 >> 16)));
+                float sum0 = _cvt_f32_f16_24 + _cvt_f32_f16_25;
+                float _cvt_f32_f16_26;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_26) : "h"((uint16_t)(sum_h1 & 65535)));
+                float _cvt_f32_f16_27;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(_cvt_f32_f16_27) : "h"((uint16_t)(sum_h1 >> 16)));
+                float sum1 = _cvt_f32_f16_26 + _cvt_f32_f16_27;
                 mbarrier_wait(kv_full_addr + (kv_cur) * 8, _phase_kv_full);
                 asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
-                uint64_t _wgmma_desc_126 = (((uint64_t)(((kv_smem_addr + (unsigned int)(kv_cur * 16384))) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
-                uint64_t wgmma_bv = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_126 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_126);
+                uint64_t _wgmma_desc_28 = (((uint64_t)(((kv_smem_addr + (unsigned int)(kv_cur * 16384))) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
+                uint64_t wgmma_bv = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_28 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_28);
                 asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 0, 1, 1;\n}\n"
                     : "+f"(d_qk[0]), "+f"(d_qk[1]), "+f"(d_qk[2]), "+f"(d_qk[3]), "+f"(d_qk[4]), "+f"(d_qk[5]), "+f"(d_qk[6]), "+f"(d_qk[7]), "+f"(d_qk[8]), "+f"(d_qk[9]), "+f"(d_qk[10]), "+f"(d_qk[11]), "+f"(d_qk[12]), "+f"(d_qk[13]), "+f"(d_qk[14]), "+f"(d_qk[15]), "+f"(d_qk[16]), "+f"(d_qk[17]), "+f"(d_qk[18]), "+f"(d_qk[19]), "+f"(d_qk[20]), "+f"(d_qk[21]), "+f"(d_qk[22]), "+f"(d_qk[23]), "+f"(d_qk[24]), "+f"(d_qk[25]), "+f"(d_qk[26]), "+f"(d_qk[27]), "+f"(d_qk[28]), "+f"(d_qk[29]), "+f"(d_qk[30]), "+f"(d_qk[31]), "+f"(d_qk[32]), "+f"(d_qk[33]), "+f"(d_qk[34]), "+f"(d_qk[35]), "+f"(d_qk[36]), "+f"(d_qk[37]), "+f"(d_qk[38]), "+f"(d_qk[39]), "+f"(d_qk[40]), "+f"(d_qk[41]), "+f"(d_qk[42]), "+f"(d_qk[43]), "+f"(d_qk[44]), "+f"(d_qk[45]), "+f"(d_qk[46]), "+f"(d_qk[47]), "+f"(d_qk[48]), "+f"(d_qk[49]), "+f"(d_qk[50]), "+f"(d_qk[51]), "+f"(d_qk[52]), "+f"(d_qk[53]), "+f"(d_qk[54]), "+f"(d_qk[55]), "+f"(d_qk[56]), "+f"(d_qk[57]), "+f"(d_qk[58]), "+f"(d_qk[59]), "+f"(d_qk[60]), "+f"(d_qk[61]), "+f"(d_qk[62]), "+f"(d_qk[63])
                     : "r"(p8[0]), "r"(p8[1]), "r"(p8[2]), "r"(p8[3]), "l"(wgmma_bv)
@@ -1177,70 +576,13 @@ kernel_cake_deco_fp8_attention_97ca66d4e336b3c3b9e6(const __grid_constant__ CUte
                 row_sum0 = __fmaf_rn(row_sum0, alpha0, sum0);
                 row_sum1 = __fmaf_rn(row_sum1, alpha1, sum1);
                 if (any_rescale != 0) {
-                    d_o[0] = d_o[0] * alpha0;
-                    d_o[1] = d_o[1] * alpha0;
-                    d_o[2] = d_o[2] * alpha1;
-                    d_o[3] = d_o[3] * alpha1;
-                    d_o[4] = d_o[4] * alpha0;
-                    d_o[5] = d_o[5] * alpha0;
-                    d_o[6] = d_o[6] * alpha1;
-                    d_o[7] = d_o[7] * alpha1;
-                    d_o[8] = d_o[8] * alpha0;
-                    d_o[9] = d_o[9] * alpha0;
-                    d_o[10] = d_o[10] * alpha1;
-                    d_o[11] = d_o[11] * alpha1;
-                    d_o[12] = d_o[12] * alpha0;
-                    d_o[13] = d_o[13] * alpha0;
-                    d_o[14] = d_o[14] * alpha1;
-                    d_o[15] = d_o[15] * alpha1;
-                    d_o[16] = d_o[16] * alpha0;
-                    d_o[17] = d_o[17] * alpha0;
-                    d_o[18] = d_o[18] * alpha1;
-                    d_o[19] = d_o[19] * alpha1;
-                    d_o[20] = d_o[20] * alpha0;
-                    d_o[21] = d_o[21] * alpha0;
-                    d_o[22] = d_o[22] * alpha1;
-                    d_o[23] = d_o[23] * alpha1;
-                    d_o[24] = d_o[24] * alpha0;
-                    d_o[25] = d_o[25] * alpha0;
-                    d_o[26] = d_o[26] * alpha1;
-                    d_o[27] = d_o[27] * alpha1;
-                    d_o[28] = d_o[28] * alpha0;
-                    d_o[29] = d_o[29] * alpha0;
-                    d_o[30] = d_o[30] * alpha1;
-                    d_o[31] = d_o[31] * alpha1;
-                    d_o[32] = d_o[32] * alpha0;
-                    d_o[33] = d_o[33] * alpha0;
-                    d_o[34] = d_o[34] * alpha1;
-                    d_o[35] = d_o[35] * alpha1;
-                    d_o[36] = d_o[36] * alpha0;
-                    d_o[37] = d_o[37] * alpha0;
-                    d_o[38] = d_o[38] * alpha1;
-                    d_o[39] = d_o[39] * alpha1;
-                    d_o[40] = d_o[40] * alpha0;
-                    d_o[41] = d_o[41] * alpha0;
-                    d_o[42] = d_o[42] * alpha1;
-                    d_o[43] = d_o[43] * alpha1;
-                    d_o[44] = d_o[44] * alpha0;
-                    d_o[45] = d_o[45] * alpha0;
-                    d_o[46] = d_o[46] * alpha1;
-                    d_o[47] = d_o[47] * alpha1;
-                    d_o[48] = d_o[48] * alpha0;
-                    d_o[49] = d_o[49] * alpha0;
-                    d_o[50] = d_o[50] * alpha1;
-                    d_o[51] = d_o[51] * alpha1;
-                    d_o[52] = d_o[52] * alpha0;
-                    d_o[53] = d_o[53] * alpha0;
-                    d_o[54] = d_o[54] * alpha1;
-                    d_o[55] = d_o[55] * alpha1;
-                    d_o[56] = d_o[56] * alpha0;
-                    d_o[57] = d_o[57] * alpha0;
-                    d_o[58] = d_o[58] * alpha1;
-                    d_o[59] = d_o[59] * alpha1;
-                    d_o[60] = d_o[60] * alpha0;
-                    d_o[61] = d_o[61] * alpha0;
-                    d_o[62] = d_o[62] * alpha1;
-                    d_o[63] = d_o[63] * alpha1;
+                    #pragma unroll
+                    for (int k_1 = 0; k_1 < 16; k_1++) {
+                        d_o[4 * k_1] = d_o[4 * k_1] * alpha0;
+                        d_o[1 + 4 * k_1] = d_o[1 + 4 * k_1] * alpha0;
+                        d_o[2 + 4 * k_1] = d_o[2 + 4 * k_1] * alpha1;
+                        d_o[3 + 4 * k_1] = d_o[3 + 4 * k_1] * alpha1;
+                    }
                 }
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 if (active_blocks > kt + 2) {
@@ -1257,634 +599,67 @@ kernel_cake_deco_fp8_attention_97ca66d4e336b3c3b9e6(const __grid_constant__ CUte
                 }
                 kv_cur += 1;
                 if (kv_cur == 3) { kv_cur = 0; _phase_kv_full ^= 1; }
-                d_o[0] = d_o[0] + d_qk[0];
-                d_o[1] = d_o[1] + d_qk[1];
-                d_o[2] = d_o[2] + d_qk[2];
-                d_o[3] = d_o[3] + d_qk[3];
-                d_o[4] = d_o[4] + d_qk[4];
-                d_o[5] = d_o[5] + d_qk[5];
-                d_o[6] = d_o[6] + d_qk[6];
-                d_o[7] = d_o[7] + d_qk[7];
-                d_o[8] = d_o[8] + d_qk[8];
-                d_o[9] = d_o[9] + d_qk[9];
-                d_o[10] = d_o[10] + d_qk[10];
-                d_o[11] = d_o[11] + d_qk[11];
-                d_o[12] = d_o[12] + d_qk[12];
-                d_o[13] = d_o[13] + d_qk[13];
-                d_o[14] = d_o[14] + d_qk[14];
-                d_o[15] = d_o[15] + d_qk[15];
-                d_o[16] = d_o[16] + d_qk[16];
-                d_o[17] = d_o[17] + d_qk[17];
-                d_o[18] = d_o[18] + d_qk[18];
-                d_o[19] = d_o[19] + d_qk[19];
-                d_o[20] = d_o[20] + d_qk[20];
-                d_o[21] = d_o[21] + d_qk[21];
-                d_o[22] = d_o[22] + d_qk[22];
-                d_o[23] = d_o[23] + d_qk[23];
-                d_o[24] = d_o[24] + d_qk[24];
-                d_o[25] = d_o[25] + d_qk[25];
-                d_o[26] = d_o[26] + d_qk[26];
-                d_o[27] = d_o[27] + d_qk[27];
-                d_o[28] = d_o[28] + d_qk[28];
-                d_o[29] = d_o[29] + d_qk[29];
-                d_o[30] = d_o[30] + d_qk[30];
-                d_o[31] = d_o[31] + d_qk[31];
-                d_o[32] = d_o[32] + d_qk[32];
-                d_o[33] = d_o[33] + d_qk[33];
-                d_o[34] = d_o[34] + d_qk[34];
-                d_o[35] = d_o[35] + d_qk[35];
-                d_o[36] = d_o[36] + d_qk[36];
-                d_o[37] = d_o[37] + d_qk[37];
-                d_o[38] = d_o[38] + d_qk[38];
-                d_o[39] = d_o[39] + d_qk[39];
-                d_o[40] = d_o[40] + d_qk[40];
-                d_o[41] = d_o[41] + d_qk[41];
-                d_o[42] = d_o[42] + d_qk[42];
-                d_o[43] = d_o[43] + d_qk[43];
-                d_o[44] = d_o[44] + d_qk[44];
-                d_o[45] = d_o[45] + d_qk[45];
-                d_o[46] = d_o[46] + d_qk[46];
-                d_o[47] = d_o[47] + d_qk[47];
-                d_o[48] = d_o[48] + d_qk[48];
-                d_o[49] = d_o[49] + d_qk[49];
-                d_o[50] = d_o[50] + d_qk[50];
-                d_o[51] = d_o[51] + d_qk[51];
-                d_o[52] = d_o[52] + d_qk[52];
-                d_o[53] = d_o[53] + d_qk[53];
-                d_o[54] = d_o[54] + d_qk[54];
-                d_o[55] = d_o[55] + d_qk[55];
-                d_o[56] = d_o[56] + d_qk[56];
-                d_o[57] = d_o[57] + d_qk[57];
-                d_o[58] = d_o[58] + d_qk[58];
-                d_o[59] = d_o[59] + d_qk[59];
-                d_o[60] = d_o[60] + d_qk[60];
-                d_o[61] = d_o[61] + d_qk[61];
-                d_o[62] = d_o[62] + d_qk[62];
-                d_o[63] = d_o[63] + d_qk[63];
+                #pragma unroll
+                for (int k_2 = 0; k_2 < 64; k_2++) {
+                    d_o[k_2] = d_o[k_2] + d_qk[k_2];
+                }
             }
-            float _shfl_xor_sync_127 = __shfl_xor_sync(0xFFFFFFFF, row_sum0, 1);
-            row_sum0 = row_sum0 + _shfl_xor_sync_127;
-            float _shfl_xor_sync_128 = __shfl_xor_sync(0xFFFFFFFF, row_sum0, 2);
-            row_sum0 = row_sum0 + _shfl_xor_sync_128;
-            float _shfl_xor_sync_129 = __shfl_xor_sync(0xFFFFFFFF, row_sum1, 1);
-            row_sum1 = row_sum1 + _shfl_xor_sync_129;
-            float _shfl_xor_sync_130 = __shfl_xor_sync(0xFFFFFFFF, row_sum1, 2);
-            row_sum1 = row_sum1 + _shfl_xor_sync_130;
+            float _shfl_xor_sync_29 = __shfl_xor_sync(0xFFFFFFFF, row_sum0, 1);
+            row_sum0 = row_sum0 + _shfl_xor_sync_29;
+            float _shfl_xor_sync_30 = __shfl_xor_sync(0xFFFFFFFF, row_sum0, 2);
+            row_sum0 = row_sum0 + _shfl_xor_sync_30;
+            float _shfl_xor_sync_31 = __shfl_xor_sync(0xFFFFFFFF, row_sum1, 1);
+            row_sum1 = row_sum1 + _shfl_xor_sync_31;
+            float _shfl_xor_sync_32 = __shfl_xor_sync(0xFFFFFFFF, row_sum1, 2);
+            row_sum1 = row_sum1 + _shfl_xor_sync_32;
         }
         int has_m0 = ((row_sum0 > 0.0f) ? 1 : 0);
         int has_m1 = ((row_sum1 > 0.0f) ? 1 : 0);
-        float _rcp_131 = approx_rcp(row_sum0);
-        float inv0 = ((has_m0 == 1) ? _rcp_131 : 0.0f);
-        float _rcp_132 = approx_rcp(row_sum1);
-        float inv1 = ((has_m1 == 1) ? _rcp_132 : 0.0f);
+        float _rcp_33 = approx_rcp(row_sum0);
+        float inv0 = ((has_m0 == 1) ? _rcp_33 : 0.0f);
+        float _rcp_34 = approx_rcp(row_sum1);
+        float inv1 = ((has_m1 == 1) ? _rcp_34 : 0.0f);
         int o_base = ((is_varlen != 0) ? q_start * o_stride_s : batch * o_stride_b) + h_q * o_stride_h;
         int o_row0 = o_base + row0 * o_stride_s + 2 * lane_q;
         int o_row1 = o_row0 + 8 * o_stride_s;
         int vs_base = bh_kv * 128 + 2 * lane_q;
         alignas(8) float o_tmp[4];
-        alignas(8) float vs_0[2];
-        {
-            float2 _v2_133 = *reinterpret_cast<const float2*>(v_scale + vs_base + 0);
-            vs_0[0] = _v2_133.x;
-            vs_0[0 + 1] = _v2_133.y;
-        }
-        alignas(8) float vh_0[2];
-        {
-            float2 _v2_134 = *reinterpret_cast<const float2*>(v_mean_aux + vs_base + 0);
-            vh_0[0] = _v2_134.x;
-            vh_0[0 + 1] = _v2_134.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[0] * inv0, vs_0[0], vh_0[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[1] * inv0, vs_0[1], vh_0[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[2] * inv1, vs_0[0], vh_0[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[3] * inv1, vs_0[1], vh_0[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_0[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_0[_lp] = *(uint32_t*)&_bf2;
+        #pragma unroll
+        for (int k_3 = 0; k_3 < 16; k_3++) {
+            alignas(8) float vs[2];
+            {
+                float2 _v2_35 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 8 * k_3) + 0);
+                vs[0] = _v2_35.x;
+                vs[0 + 1] = _v2_35.y;
             }
-            reinterpret_cast<unsigned*>(O + o_row0)[0] = reinterpret_cast<unsigned*>(packed0_0)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_0[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_0[_lp] = *(uint32_t*)&_bf2;
+            alignas(8) float vh[2];
+            {
+                float2 _v2_36 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 8 * k_3) + 0);
+                vh[0] = _v2_36.x;
+                vh[0 + 1] = _v2_36.y;
             }
-            reinterpret_cast<unsigned*>(O + o_row1)[0] = reinterpret_cast<unsigned*>(packed1_0)[0];
-        }
-        alignas(8) float vs_1[2];
-        {
-            float2 _v2_135 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 8) + 0);
-            vs_1[0] = _v2_135.x;
-            vs_1[0 + 1] = _v2_135.y;
-        }
-        alignas(8) float vh_1[2];
-        {
-            float2 _v2_136 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 8) + 0);
-            vh_1[0] = _v2_136.x;
-            vh_1[0 + 1] = _v2_136.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[4] * inv0, vs_1[0], vh_1[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[5] * inv0, vs_1[1], vh_1[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[6] * inv1, vs_1[0], vh_1[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[7] * inv1, vs_1[1], vh_1[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_1[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_1[_lp] = *(uint32_t*)&_bf2;
+            o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[4 * k_3] * inv0, vs[0], vh[0]) : 0.0f);
+            o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[1 + 4 * k_3] * inv0, vs[1], vh[1]) : 0.0f);
+            o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[2 + 4 * k_3] * inv1, vs[0], vh[0]) : 0.0f);
+            o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[3 + 4 * k_3] * inv1, vs[1], vh[1]) : 0.0f);
+            if (row0 < s_q) {
+                alignas(8) unsigned int packed0[1];
+                #pragma unroll
+                for (int _lp = 0; _lp < 1; _lp++) {
+                    __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
+                    packed0[_lp] = *(uint32_t*)&_bf2;
+                }
+                reinterpret_cast<unsigned*>(O + (o_row0 + 8 * k_3))[0] = reinterpret_cast<unsigned*>(packed0)[0];
             }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 8))[0] = reinterpret_cast<unsigned*>(packed0_1)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_1[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_1[_lp] = *(uint32_t*)&_bf2;
+            if (row1 < s_q) {
+                alignas(8) unsigned int packed1[1];
+                #pragma unroll
+                for (int _lp = 0; _lp < 1; _lp++) {
+                    __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
+                    packed1[_lp] = *(uint32_t*)&_bf2;
+                }
+                reinterpret_cast<unsigned*>(O + (o_row1 + 8 * k_3))[0] = reinterpret_cast<unsigned*>(packed1)[0];
             }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 8))[0] = reinterpret_cast<unsigned*>(packed1_1)[0];
-        }
-        alignas(8) float vs_2[2];
-        {
-            float2 _v2_137 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 16) + 0);
-            vs_2[0] = _v2_137.x;
-            vs_2[0 + 1] = _v2_137.y;
-        }
-        alignas(8) float vh_2[2];
-        {
-            float2 _v2_138 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 16) + 0);
-            vh_2[0] = _v2_138.x;
-            vh_2[0 + 1] = _v2_138.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[8] * inv0, vs_2[0], vh_2[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[9] * inv0, vs_2[1], vh_2[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[10] * inv1, vs_2[0], vh_2[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[11] * inv1, vs_2[1], vh_2[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_2[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_2[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 16))[0] = reinterpret_cast<unsigned*>(packed0_2)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_2[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_2[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 16))[0] = reinterpret_cast<unsigned*>(packed1_2)[0];
-        }
-        alignas(8) float vs_3[2];
-        {
-            float2 _v2_139 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 24) + 0);
-            vs_3[0] = _v2_139.x;
-            vs_3[0 + 1] = _v2_139.y;
-        }
-        alignas(8) float vh_3[2];
-        {
-            float2 _v2_140 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 24) + 0);
-            vh_3[0] = _v2_140.x;
-            vh_3[0 + 1] = _v2_140.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[12] * inv0, vs_3[0], vh_3[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[13] * inv0, vs_3[1], vh_3[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[14] * inv1, vs_3[0], vh_3[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[15] * inv1, vs_3[1], vh_3[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_3[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_3[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 24))[0] = reinterpret_cast<unsigned*>(packed0_3)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_3[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_3[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 24))[0] = reinterpret_cast<unsigned*>(packed1_3)[0];
-        }
-        alignas(8) float vs_4[2];
-        {
-            float2 _v2_141 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 32) + 0);
-            vs_4[0] = _v2_141.x;
-            vs_4[0 + 1] = _v2_141.y;
-        }
-        alignas(8) float vh_4[2];
-        {
-            float2 _v2_142 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 32) + 0);
-            vh_4[0] = _v2_142.x;
-            vh_4[0 + 1] = _v2_142.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[16] * inv0, vs_4[0], vh_4[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[17] * inv0, vs_4[1], vh_4[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[18] * inv1, vs_4[0], vh_4[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[19] * inv1, vs_4[1], vh_4[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_4[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_4[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 32))[0] = reinterpret_cast<unsigned*>(packed0_4)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_4[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_4[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 32))[0] = reinterpret_cast<unsigned*>(packed1_4)[0];
-        }
-        alignas(8) float vs_5[2];
-        {
-            float2 _v2_143 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 40) + 0);
-            vs_5[0] = _v2_143.x;
-            vs_5[0 + 1] = _v2_143.y;
-        }
-        alignas(8) float vh_5[2];
-        {
-            float2 _v2_144 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 40) + 0);
-            vh_5[0] = _v2_144.x;
-            vh_5[0 + 1] = _v2_144.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[20] * inv0, vs_5[0], vh_5[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[21] * inv0, vs_5[1], vh_5[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[22] * inv1, vs_5[0], vh_5[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[23] * inv1, vs_5[1], vh_5[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_5[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_5[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 40))[0] = reinterpret_cast<unsigned*>(packed0_5)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_5[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_5[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 40))[0] = reinterpret_cast<unsigned*>(packed1_5)[0];
-        }
-        alignas(8) float vs_6[2];
-        {
-            float2 _v2_145 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 48) + 0);
-            vs_6[0] = _v2_145.x;
-            vs_6[0 + 1] = _v2_145.y;
-        }
-        alignas(8) float vh_6[2];
-        {
-            float2 _v2_146 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 48) + 0);
-            vh_6[0] = _v2_146.x;
-            vh_6[0 + 1] = _v2_146.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[24] * inv0, vs_6[0], vh_6[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[25] * inv0, vs_6[1], vh_6[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[26] * inv1, vs_6[0], vh_6[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[27] * inv1, vs_6[1], vh_6[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_6[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_6[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 48))[0] = reinterpret_cast<unsigned*>(packed0_6)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_6[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_6[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 48))[0] = reinterpret_cast<unsigned*>(packed1_6)[0];
-        }
-        alignas(8) float vs_7[2];
-        {
-            float2 _v2_147 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 56) + 0);
-            vs_7[0] = _v2_147.x;
-            vs_7[0 + 1] = _v2_147.y;
-        }
-        alignas(8) float vh_7[2];
-        {
-            float2 _v2_148 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 56) + 0);
-            vh_7[0] = _v2_148.x;
-            vh_7[0 + 1] = _v2_148.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[28] * inv0, vs_7[0], vh_7[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[29] * inv0, vs_7[1], vh_7[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[30] * inv1, vs_7[0], vh_7[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[31] * inv1, vs_7[1], vh_7[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_7[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_7[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 56))[0] = reinterpret_cast<unsigned*>(packed0_7)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_7[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_7[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 56))[0] = reinterpret_cast<unsigned*>(packed1_7)[0];
-        }
-        alignas(8) float vs_8[2];
-        {
-            float2 _v2_149 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 64) + 0);
-            vs_8[0] = _v2_149.x;
-            vs_8[0 + 1] = _v2_149.y;
-        }
-        alignas(8) float vh_8[2];
-        {
-            float2 _v2_150 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 64) + 0);
-            vh_8[0] = _v2_150.x;
-            vh_8[0 + 1] = _v2_150.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[32] * inv0, vs_8[0], vh_8[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[33] * inv0, vs_8[1], vh_8[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[34] * inv1, vs_8[0], vh_8[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[35] * inv1, vs_8[1], vh_8[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_8[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_8[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 64))[0] = reinterpret_cast<unsigned*>(packed0_8)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_8[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_8[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 64))[0] = reinterpret_cast<unsigned*>(packed1_8)[0];
-        }
-        alignas(8) float vs_9[2];
-        {
-            float2 _v2_151 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 72) + 0);
-            vs_9[0] = _v2_151.x;
-            vs_9[0 + 1] = _v2_151.y;
-        }
-        alignas(8) float vh_9[2];
-        {
-            float2 _v2_152 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 72) + 0);
-            vh_9[0] = _v2_152.x;
-            vh_9[0 + 1] = _v2_152.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[36] * inv0, vs_9[0], vh_9[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[37] * inv0, vs_9[1], vh_9[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[38] * inv1, vs_9[0], vh_9[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[39] * inv1, vs_9[1], vh_9[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_9[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_9[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 72))[0] = reinterpret_cast<unsigned*>(packed0_9)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_9[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_9[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 72))[0] = reinterpret_cast<unsigned*>(packed1_9)[0];
-        }
-        alignas(8) float vs_10[2];
-        {
-            float2 _v2_153 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 80) + 0);
-            vs_10[0] = _v2_153.x;
-            vs_10[0 + 1] = _v2_153.y;
-        }
-        alignas(8) float vh_10[2];
-        {
-            float2 _v2_154 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 80) + 0);
-            vh_10[0] = _v2_154.x;
-            vh_10[0 + 1] = _v2_154.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[40] * inv0, vs_10[0], vh_10[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[41] * inv0, vs_10[1], vh_10[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[42] * inv1, vs_10[0], vh_10[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[43] * inv1, vs_10[1], vh_10[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_10[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_10[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 80))[0] = reinterpret_cast<unsigned*>(packed0_10)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_10[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_10[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 80))[0] = reinterpret_cast<unsigned*>(packed1_10)[0];
-        }
-        alignas(8) float vs_11[2];
-        {
-            float2 _v2_155 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 88) + 0);
-            vs_11[0] = _v2_155.x;
-            vs_11[0 + 1] = _v2_155.y;
-        }
-        alignas(8) float vh_11[2];
-        {
-            float2 _v2_156 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 88) + 0);
-            vh_11[0] = _v2_156.x;
-            vh_11[0 + 1] = _v2_156.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[44] * inv0, vs_11[0], vh_11[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[45] * inv0, vs_11[1], vh_11[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[46] * inv1, vs_11[0], vh_11[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[47] * inv1, vs_11[1], vh_11[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_11[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_11[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 88))[0] = reinterpret_cast<unsigned*>(packed0_11)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_11[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_11[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 88))[0] = reinterpret_cast<unsigned*>(packed1_11)[0];
-        }
-        alignas(8) float vs_12[2];
-        {
-            float2 _v2_157 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 96) + 0);
-            vs_12[0] = _v2_157.x;
-            vs_12[0 + 1] = _v2_157.y;
-        }
-        alignas(8) float vh_12[2];
-        {
-            float2 _v2_158 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 96) + 0);
-            vh_12[0] = _v2_158.x;
-            vh_12[0 + 1] = _v2_158.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[48] * inv0, vs_12[0], vh_12[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[49] * inv0, vs_12[1], vh_12[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[50] * inv1, vs_12[0], vh_12[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[51] * inv1, vs_12[1], vh_12[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_12[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_12[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 96))[0] = reinterpret_cast<unsigned*>(packed0_12)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_12[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_12[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 96))[0] = reinterpret_cast<unsigned*>(packed1_12)[0];
-        }
-        alignas(8) float vs_13[2];
-        {
-            float2 _v2_159 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 104) + 0);
-            vs_13[0] = _v2_159.x;
-            vs_13[0 + 1] = _v2_159.y;
-        }
-        alignas(8) float vh_13[2];
-        {
-            float2 _v2_160 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 104) + 0);
-            vh_13[0] = _v2_160.x;
-            vh_13[0 + 1] = _v2_160.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[52] * inv0, vs_13[0], vh_13[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[53] * inv0, vs_13[1], vh_13[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[54] * inv1, vs_13[0], vh_13[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[55] * inv1, vs_13[1], vh_13[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_13[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_13[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 104))[0] = reinterpret_cast<unsigned*>(packed0_13)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_13[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_13[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 104))[0] = reinterpret_cast<unsigned*>(packed1_13)[0];
-        }
-        alignas(8) float vs_14[2];
-        {
-            float2 _v2_161 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 112) + 0);
-            vs_14[0] = _v2_161.x;
-            vs_14[0 + 1] = _v2_161.y;
-        }
-        alignas(8) float vh_14[2];
-        {
-            float2 _v2_162 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 112) + 0);
-            vh_14[0] = _v2_162.x;
-            vh_14[0 + 1] = _v2_162.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[56] * inv0, vs_14[0], vh_14[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[57] * inv0, vs_14[1], vh_14[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[58] * inv1, vs_14[0], vh_14[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[59] * inv1, vs_14[1], vh_14[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_14[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_14[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 112))[0] = reinterpret_cast<unsigned*>(packed0_14)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_14[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_14[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 112))[0] = reinterpret_cast<unsigned*>(packed1_14)[0];
-        }
-        alignas(8) float vs_15[2];
-        {
-            float2 _v2_163 = *reinterpret_cast<const float2*>(v_scale + (vs_base + 120) + 0);
-            vs_15[0] = _v2_163.x;
-            vs_15[0 + 1] = _v2_163.y;
-        }
-        alignas(8) float vh_15[2];
-        {
-            float2 _v2_164 = *reinterpret_cast<const float2*>(v_mean_aux + (vs_base + 120) + 0);
-            vh_15[0] = _v2_164.x;
-            vh_15[0 + 1] = _v2_164.y;
-        }
-        o_tmp[0] = ((has_m0 == 1) ? __fmaf_rn(d_o[60] * inv0, vs_15[0], vh_15[0]) : 0.0f);
-        o_tmp[1] = ((has_m0 == 1) ? __fmaf_rn(d_o[61] * inv0, vs_15[1], vh_15[1]) : 0.0f);
-        o_tmp[2] = ((has_m1 == 1) ? __fmaf_rn(d_o[62] * inv1, vs_15[0], vh_15[0]) : 0.0f);
-        o_tmp[3] = ((has_m1 == 1) ? __fmaf_rn(d_o[63] * inv1, vs_15[1], vh_15[1]) : 0.0f);
-        if (row0 < s_q) {
-            alignas(8) unsigned int packed0_15[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 0], o_tmp[_lp*2+1 + 0]));
-                packed0_15[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row0 + 120))[0] = reinterpret_cast<unsigned*>(packed0_15)[0];
-        }
-        if (row1 < s_q) {
-            alignas(8) unsigned int packed1_15[1];
-            #pragma unroll
-            for (int _lp = 0; _lp < 1; _lp++) {
-                __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_tmp[_lp*2 + 2], o_tmp[_lp*2+1 + 2]));
-                packed1_15[_lp] = *(uint32_t*)&_bf2;
-            }
-            reinterpret_cast<unsigned*>(O + (o_row1 + 120))[0] = reinterpret_cast<unsigned*>(packed1_15)[0];
         }
     }
 

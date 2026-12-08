@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import TYPE_CHECKING, Literal, Optional
 
 import torch
@@ -46,83 +45,12 @@ _SM100_WORK_ROWS = 256
 _ALIGN = 128
 _SUPPORTED_HEAD_DIMS = (64, 128)
 _SUPPORTED_TARGETS = ("sm_90a", "sm_100a", "sm_103a", "sm_107a")
-
-
-@lru_cache(maxsize=1)
-def _program_tables() -> tuple[
-    dict[tuple[int, str, int], cake_program.CakeProgram],
-    dict[tuple[int, str, int], cake_program.CakeProgram],
-    dict[tuple[int, int], cake_program.CakeProgram],
-    dict[tuple[int, int], dict[str, cake_program.CakeProgram]],
-    dict[int, dict[str, cake_program.CakeProgram]],
-    dict[int, dict[str, cake_program.CakeProgram]],
-    dict[tuple[int, int], dict[str, cake_program.CakeProgram]],
-]:
-    from .jit import cake_deco_fp8_attention as _jit
-
-    sm90_quant: dict[tuple[int, str, int], cake_program.CakeProgram] = {
-        (16, "head", 128): _jit.SM90_QUANT_R16_HEAD_D128,
-        (32, "head", 128): _jit.SM90_QUANT_R32_HEAD_D128,
-        (0, "head", 128): _jit.SM90_QUANT_R0_HEAD_D128,
-        (16, "block", 128): _jit.SM90_QUANT_R16_BLOCK_D128,
-        (32, "block", 128): _jit.SM90_QUANT_R32_BLOCK_D128,
-        (16, "head", 64): _jit.SM90_QUANT_R16_HEAD_D64,
-        (32, "head", 64): _jit.SM90_QUANT_R32_HEAD_D64,
-        (0, "head", 64): _jit.SM90_QUANT_R0_HEAD_D64,
-        (16, "block", 64): _jit.SM90_QUANT_R16_BLOCK_D64,
-        (32, "block", 64): _jit.SM90_QUANT_R32_BLOCK_D64,
-    }
-    sm90_attn: dict[tuple[int, str, int], cake_program.CakeProgram] = {
-        (16, "head", 128): _jit.SM90_ATTN_R16_HEAD_D128,
-        (32, "head", 128): _jit.SM90_ATTN_R32_HEAD_D128,
-        (0, "head", 128): _jit.SM90_ATTN_R0_HEAD_D128,
-        (16, "block", 128): _jit.SM90_ATTN_R16_BLOCK_D128,
-        (32, "block", 128): _jit.SM90_ATTN_R32_BLOCK_D128,
-        (16, "head", 64): _jit.SM90_ATTN_R16_HEAD_D64,
-        (32, "head", 64): _jit.SM90_ATTN_R32_HEAD_D64,
-        (0, "head", 64): _jit.SM90_ATTN_R0_HEAD_D64,
-        (16, "block", 64): _jit.SM90_ATTN_R16_BLOCK_D64,
-        (32, "block", 64): _jit.SM90_ATTN_R32_BLOCK_D64,
-    }
-    sm100_quant: dict[tuple[int, int], cake_program.CakeProgram] = {
-        (16, 128): _jit.SM100_QUANT_R16_D128,
-        (32, 128): _jit.SM100_QUANT_R32_D128,
-        (0, 128): _jit.SM100_QUANT_R0_D128,
-        (16, 64): _jit.SM100_QUANT_R16_D64,
-        (32, 64): _jit.SM100_QUANT_R32_D64,
-        (0, 64): _jit.SM100_QUANT_R0_D64,
-    }
-    sm100_attn: dict[tuple[int, int], dict[str, cake_program.CakeProgram]] = {
-        (16, 128): _jit.SM100_ATTN_R16_D128,
-        (32, 128): _jit.SM100_ATTN_R32_D128,
-        (0, 128): _jit.SM100_ATTN_R0_D128,
-        (16, 64): _jit.SM100_ATTN_R16_D64,
-        (32, 64): _jit.SM100_ATTN_R32_D64,
-        (0, 64): _jit.SM100_ATTN_R0_D64,
-    }
-    stats_partials: dict[int, dict[str, cake_program.CakeProgram]] = {
-        128: _jit.STATS_PARTIALS_D128,
-        64: _jit.STATS_PARTIALS_D64,
-    }
-    stats_finalize: dict[int, dict[str, cake_program.CakeProgram]] = {
-        128: _jit.STATS_FINALIZE_D128,
-        64: _jit.STATS_FINALIZE_D64,
-    }
-    basis: dict[tuple[int, int], dict[str, cake_program.CakeProgram]] = {
-        (16, 128): _jit.BASIS_R16_D128,
-        (32, 128): _jit.BASIS_R32_D128,
-        (16, 64): _jit.BASIS_R16_D64,
-        (32, 64): _jit.BASIS_R32_D64,
-    }
-    return (
-        sm90_quant,
-        sm90_attn,
-        sm100_quant,
-        sm100_attn,
-        stats_partials,
-        stats_finalize,
-        basis,
-    )
+_DTYPE_BYTES = {
+    torch.float32: 4,
+    torch.int32: 4,
+    torch.uint8: 1,
+    torch.float8_e4m3fn: 1,
+}
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -131,6 +59,10 @@ def _cdiv(a: int, b: int) -> int:
 
 def _align_up(n: int, align: int = _ALIGN) -> int:
     return ((n + align - 1) // align) * align
+
+
+def _nbytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
+    return math.prod(shape) * _DTYPE_BYTES[dtype]
 
 
 def _resolve_target(device: torch.device) -> str:
@@ -184,17 +116,10 @@ def is_cake_deco_fp8_attention_available(
     """Return True when the device and variant are supported by Cake FP8 DeCo-Attention."""
     if not torch.cuda.is_available():
         return False
-    from .jit import cake_program
-
-    dev = torch.device("cuda" if device is None else device)
-    cap = torch.cuda.get_device_capability(dev)
-    target = cake_program.CAPABILITY_TARGET.get((int(cap[0]), int(cap[1])))
-    if target not in _SUPPORTED_TARGETS:
-        return False
     try:
-        r = _resolve_rank(target, rank)
-        _validate_variant(target, head_dim, r, v_smooth)
-    except ValueError:
+        target = _resolve_target(torch.device("cuda" if device is None else device))
+        _validate_variant(target, head_dim, _resolve_rank(target, rank), v_smooth)
+    except (RuntimeError, ValueError):
         return False
     return True
 
@@ -234,8 +159,7 @@ def _plan_geometry(
     rank: int,
     v_smooth: str,
 ) -> _PlanGeometry:
-    sq = max(1, max_seqlen_q)
-    skv = max(1, max_seqlen_kv)
+    sq, skv = max(1, max_seqlen_q), max(1, max_seqlen_kv)
     num_live = _cdiv(skv, _BLOCK)
     if target == "sm_90a":
         tps = (128 // (2 * rank)) if rank > 0 else 1
@@ -244,53 +168,50 @@ def _plan_geometry(
         num_q_blocks = _cdiv(sq, _BLOCK)
         num_kv_slabs = _cdiv(skv, _BLOCK * tps)
         num_kv_blocks = num_kv_slabs * tps
-        s_q_pad = num_q_blocks * _BLOCK
-        s_kv_pad = num_kv_blocks * _BLOCK
+        s_q_pad, s_kv_pad = num_q_blocks * _BLOCK, num_kv_blocks * _BLOCK
         q8_rows = (s_q_pad // 2) if head_dim == 64 else s_q_pad
         k8_rows = (s_kv_pad // 2) if head_dim == 64 else s_kv_pad
-        q8_cols = 128
-        qc_bytes = (2 * rank) if rank > 0 else 4
+        q8_cols, qc_bytes = 128, (2 * rank) if rank > 0 else 4
         num_work = _cdiv(sq, _SM90_ROWS_PER_CTA) * batch_size * num_q_heads
     else:
         s_q_pad = _cdiv(sq, _SM100_WORK_ROWS) * _SM100_WORK_ROWS
         s_kv_pad = _cdiv(skv, _SM100_WORK_ROWS) * _SM100_WORK_ROWS
-        num_q_blocks = s_q_pad // _BLOCK
-        num_kv_blocks = s_kv_pad // _BLOCK
-        num_kv_slabs = 1
-        q8_rows = s_q_pad
-        k8_rows = s_kv_pad
-        q8_cols = head_dim
+        num_q_blocks, num_kv_blocks, num_kv_slabs = (
+            s_q_pad // _BLOCK,
+            s_kv_pad // _BLOCK,
+            1,
+        )
+        q8_rows, k8_rows, q8_cols = s_q_pad, s_kv_pad, head_dim
         qc_bytes = (2 * rank) if rank > 0 else 32
         num_work = _cdiv(sq, _SM100_WORK_ROWS) * batch_size * num_q_heads
     return _PlanGeometry(
-        target=target,
-        batch_size=batch_size,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_kv=max_seqlen_kv,
-        num_q_heads=num_q_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        rank=rank,
-        v_smooth=v_smooth,
-        num_live_kv_blocks=num_live,
-        num_q_blocks=num_q_blocks,
-        num_kv_blocks=num_kv_blocks,
-        num_kv_slabs=num_kv_slabs,
-        s_q_pad=s_q_pad,
-        s_kv_pad=s_kv_pad,
-        q8_rows=q8_rows,
-        k8_rows=k8_rows,
-        q8_cols=q8_cols,
-        qc_bytes=qc_bytes,
-        num_work=num_work,
+        target,
+        batch_size,
+        max_seqlen_q,
+        max_seqlen_kv,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        rank,
+        v_smooth,
+        num_live,
+        num_q_blocks,
+        num_kv_blocks,
+        num_kv_slabs,
+        s_q_pad,
+        s_kv_pad,
+        q8_rows,
+        k8_rows,
+        q8_cols,
+        qc_bytes,
+        num_work,
     )
 
 
 def _workspace_specs(
     g: _PlanGeometry,
 ) -> tuple[dict[str, tuple[int, tuple[int, ...], torch.dtype]], int]:
-    bh_q = g.batch_size * g.num_q_heads
-    bh_kv = g.batch_size * g.num_kv_heads
+    bh_q, bh_kv = g.batch_size * g.num_q_heads, g.batch_size * g.num_kv_heads
     entries: list[tuple[str, tuple[int, ...], torch.dtype]] = [
         ("partials", (bh_kv, g.num_live_kv_blocks, 5, g.head_dim), torch.float32),
         ("v_mean_blk", (bh_kv, g.num_live_kv_blocks, g.head_dim), torch.float32),
@@ -328,12 +249,8 @@ def _workspace_specs(
     layout: dict[str, tuple[int, tuple[int, ...], torch.dtype]] = {}
     offset = 0
     for name, shape, dtype in entries:
-        n_elem = 1
-        for dim in shape:
-            n_elem *= dim
-        nbytes = n_elem * torch.empty((), dtype=dtype).element_size()
         layout[name] = (offset, shape, dtype)
-        offset = _align_up(offset + max(1, nbytes))
+        offset = _align_up(offset + max(1, _nbytes(shape, dtype)))
     return layout, offset
 
 
@@ -352,22 +269,22 @@ def deco_fp8_attention_workspace_bytes(
 ) -> int:
     """Return the exact uint8 workspace size in bytes required for a launch."""
     if target is None:
-        dev = torch.device("cuda" if device is None else device)
-        target = _resolve_target(dev)
+        target = _resolve_target(torch.device("cuda" if device is None else device))
     r = _resolve_rank(target, rank)
     _validate_variant(target, head_dim, r, v_smooth)
-    geom = _plan_geometry(
-        target,
-        batch_size,
-        max_seqlen_q,
-        max_seqlen_kv,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        r,
-        v_smooth,
+    _, total = _workspace_specs(
+        _plan_geometry(
+            target,
+            batch_size,
+            max_seqlen_q,
+            max_seqlen_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            r,
+            v_smooth,
+        )
     )
-    _, total = _workspace_specs(geom)
     return total
 
 
@@ -375,14 +292,10 @@ def _slice_workspace(
     workspace: torch.Tensor,
     specs: dict[str, tuple[int, tuple[int, ...], torch.dtype]],
 ) -> dict[str, torch.Tensor]:
-    views: dict[str, torch.Tensor] = {}
-    for name, (off, shape, dtype) in specs.items():
-        n_elem = 1
-        for dim in shape:
-            n_elem *= dim
-        nbytes = n_elem * torch.empty((), dtype=dtype).element_size()
-        views[name] = workspace[off : off + nbytes].view(dtype).view(shape)
-    return views
+    return {
+        name: workspace[off : off + _nbytes(shape, dtype)].view(dtype).view(shape)
+        for name, (off, shape, dtype) in specs.items()
+    }
 
 
 def _select_programs(
@@ -394,24 +307,29 @@ def _select_programs(
     cake_program.CakeProgram,
     cake_program.CakeProgram,
 ]:
-    (
-        sm90_quant,
-        sm90_attn,
-        sm100_quant,
-        sm100_attn,
-        stats_partials,
-        stats_finalize,
-        basis,
-    ) = _program_tables()
-    p_part = stats_partials[head_dim][target]
-    p_fin = stats_finalize[head_dim][target]
-    p_basis = None if rank == 0 else basis[(rank, head_dim)][target]
+    from .jit import cake_deco_fp8_attention as _jit
+
+    p_part: cake_program.CakeProgram = getattr(_jit, f"STATS_PARTIALS_D{head_dim}")[
+        target
+    ]
+    p_fin: cake_program.CakeProgram = getattr(_jit, f"STATS_FINALIZE_D{head_dim}")[
+        target
+    ]
+    p_basis: Optional[cake_program.CakeProgram] = (
+        None if rank == 0 else getattr(_jit, f"BASIS_R{rank}_D{head_dim}")[target]
+    )
     if target == "sm_90a":
-        p_quant = sm90_quant[(rank, v_smooth, head_dim)]
-        p_attn = sm90_attn[(rank, v_smooth, head_dim)]
+        vs = v_smooth.upper()
+        p_quant: cake_program.CakeProgram = getattr(
+            _jit, f"SM90_QUANT_R{rank}_{vs}_D{head_dim}"
+        )
+        p_attn: cake_program.CakeProgram = getattr(
+            _jit, f"SM90_ATTN_R{rank}_{vs}_D{head_dim}"
+        )
     else:
-        p_quant = sm100_quant[(rank, head_dim)]
-        p_attn = sm100_attn[(rank, head_dim)][target]
+        p_quant = getattr(_jit, f"SM100_QUANT_R{rank}_D{head_dim}")
+        raw_attn = getattr(_jit, f"SM100_ATTN_R{rank}_D{head_dim}")
+        p_attn = raw_attn[target] if isinstance(raw_attn, dict) else raw_attn
     return p_part, p_fin, p_basis, p_quant, p_attn
 
 
@@ -437,22 +355,19 @@ def _parse_inputs(
     tuple[int, int, int],
     tuple[int, int, int],
 ]:
-    if (
-        q.dtype != torch.bfloat16
-        or k.dtype != torch.bfloat16
-        or v.dtype != torch.bfloat16
-    ):
+    if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
         raise ValueError(
             f"Cake FP8 DeCo-Attention requires bfloat16 Q, K, V; got {q.dtype}, {k.dtype}, {v.dtype}"
         )
-    if not (q.is_cuda and k.is_cuda and v.is_cuda):
+    if not all(t.is_cuda for t in (q, k, v)):
         raise ValueError("Q, K, V must be CUDA tensors")
-    if q.device != k.device or q.device != v.device:
+    if k.device != q.device or v.device != q.device:
         raise ValueError("Q, K, V must live on the same CUDA device")
-    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous()):
+    if not all(t.is_contiguous() for t in (q, k, v)):
         raise ValueError(
             "Q, K, V must be contiguous in their declared layout (NHD, HND, or ragged THD)"
         )
+
     is_varlen = cu_seqlens_q is not None or cu_seqlens_kv is not None
     if is_varlen:
         if cu_seqlens_q is None or cu_seqlens_kv is None:
@@ -463,7 +378,7 @@ def _parse_inputs(
             raise ValueError(
                 "max_seqlen_q and max_seqlen_kv must be provided for varlen"
             )
-        if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        if any(t.ndim != 3 for t in (q, k, v)):
             raise ValueError(
                 f"varlen Q, K, V must be 3-D [total, H, D]; got {q.ndim}D, {k.ndim}D, {v.ndim}D"
             )
@@ -477,18 +392,12 @@ def _parse_inputs(
             raise ValueError(
                 "cu_seqlens_q and cu_seqlens_kv must be 1-D tensors of equal length [B + 1]"
             )
-        if not (
-            cu_seqlens_q.is_cuda
-            and cu_seqlens_kv.is_cuda
-            and cu_seqlens_q.is_contiguous()
-            and cu_seqlens_kv.is_contiguous()
+        if not all(
+            t.is_cuda and t.is_contiguous() and t.device == q.device
+            for t in (cu_seqlens_q, cu_seqlens_kv)
         ):
             raise ValueError(
-                "cu_seqlens_q and cu_seqlens_kv must be contiguous CUDA tensors"
-            )
-        if cu_seqlens_q.device != q.device or cu_seqlens_kv.device != q.device:
-            raise ValueError(
-                "cu_seqlens_q and cu_seqlens_kv must be on the same CUDA device as Q"
+                "cu_seqlens_q and cu_seqlens_kv must be contiguous CUDA tensors on Q's device"
             )
         batch_size = int(cu_seqlens_q.shape[0]) - 1
         if batch_size < 1:
@@ -502,32 +411,30 @@ def _parse_inputs(
                 f"K shape {tuple(k.shape)} and V shape {tuple(v.shape)} mismatch head_dim={head_dim}"
             )
         sq, skv = int(max_seqlen_q), int(max_seqlen_kv)
-        q_strides = (0, int(q.stride(0)), int(q.stride(1)))
-        k_strides = (0, int(k.stride(0)), int(k.stride(1)))
-        v_strides = (0, int(v.stride(0)), int(v.stride(1)))
+        q_st, k_st, v_st = ((0, int(t.stride(0)), int(t.stride(1))) for t in (q, k, v))
     else:
-        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        if any(t.ndim != 4 for t in (q, k, v)):
             raise ValueError(
                 f"dense Q, K, V must be 4-D ({kv_layout}); got {q.ndim}D, {k.ndim}D, {v.ndim}D"
             )
         if kv_layout == "NHD":
             batch_size, sq, num_q_heads, head_dim = map(int, q.shape)
             bk, skv, num_kv_heads, dk = map(int, k.shape)
-            q_strides = (int(q.stride(0)), int(q.stride(1)), int(q.stride(2)))
-            k_strides = (int(k.stride(0)), int(k.stride(1)), int(k.stride(2)))
-            v_strides = (int(v.stride(0)), int(v.stride(1)), int(v.stride(2)))
+            s_dim, h_dim = 1, 2
         elif kv_layout == "HND":
             batch_size, num_q_heads, sq, head_dim = map(int, q.shape)
             bk, num_kv_heads, skv, dk = map(int, k.shape)
-            q_strides = (int(q.stride(0)), int(q.stride(2)), int(q.stride(1)))
-            k_strides = (int(k.stride(0)), int(k.stride(2)), int(k.stride(1)))
-            v_strides = (int(v.stride(0)), int(v.stride(2)), int(v.stride(1)))
+            s_dim, h_dim = 2, 1
         else:
             raise ValueError(f"kv_layout must be 'NHD' or 'HND', got {kv_layout!r}")
         if bk != batch_size or dk != head_dim or k.shape != v.shape:
             raise ValueError(
                 f"K shape {tuple(k.shape)} and V shape {tuple(v.shape)} do not match Q shape {tuple(q.shape)}"
             )
+        q_st, k_st, v_st = (
+            (int(t.stride(0)), int(t.stride(s_dim)), int(t.stride(h_dim)))
+            for t in (q, k, v)
+        )
     if (
         num_kv_heads < 1
         or num_q_heads < num_kv_heads
@@ -544,9 +451,9 @@ def _parse_inputs(
         num_q_heads,
         num_kv_heads,
         head_dim,
-        q_strides,
-        k_strides,
-        v_strides,
+        q_st,
+        k_st,
+        v_st,
     )
 
 
@@ -651,18 +558,7 @@ class DecoFP8AttentionRunner:
         softmax_scale: Optional[float] = None,
     ) -> torch.Tensor:
         """Execute the prepared 5-stage pipeline without allocating workspace memory."""
-        (
-            is_varlen,
-            B,
-            sq,
-            skv,
-            H_q,
-            H_kv,
-            D,
-            q_st,
-            k_st,
-            v_st,
-        ) = _parse_inputs(
+        is_varlen, B, sq, skv, H_q, H_kv, D, q_st, k_st, v_st = _parse_inputs(
             q,
             k,
             v,
@@ -673,37 +569,35 @@ class DecoFP8AttentionRunner:
             kv_layout=self.kv_layout,
         )
         g = self.geom
-        if (
-            is_varlen != self.is_varlen
-            or g.batch_size != B
-            or sq != g.max_seqlen_q
-            or skv != g.max_seqlen_kv
-            or H_q != g.num_q_heads
-            or H_kv != g.num_kv_heads
-            or g.head_dim != D
+        if (is_varlen, B, sq, skv, H_q, H_kv, D) != (
+            self.is_varlen,
+            g.batch_size,
+            g.max_seqlen_q,
+            g.max_seqlen_kv,
+            g.num_q_heads,
+            g.num_kv_heads,
+            g.head_dim,
         ):
             raise ValueError(
                 "Input geometry does not match the prepared DecoFP8AttentionRunner"
             )
         if out is None:
             out = torch.empty_like(q)
-        else:
-            if (
-                out.shape != q.shape
-                or out.dtype != torch.bfloat16
-                or out.device != q.device
-                or not out.is_contiguous()
-            ):
-                raise ValueError(
-                    f"out must be a contiguous bfloat16 CUDA tensor matching Q shape {tuple(q.shape)}"
-                )
+        elif (
+            out.shape != q.shape
+            or out.dtype != torch.bfloat16
+            or out.device != q.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"out must be a contiguous bfloat16 CUDA tensor matching Q shape {tuple(q.shape)}"
+            )
         if q.numel() == 0 or sq == 0:
             return out
         if k.numel() == 0 or skv == 0:
             out.zero_()
             return out
 
-        o_st = q_st
         scale_log2 = (
             self.softmax_scale_log2
             if softmax_scale is None
@@ -712,10 +606,9 @@ class DecoFP8AttentionRunner:
         views = self._views
         cu_q = cu_seqlens_q if is_varlen else views["dummy_cu_q"]
         cu_kv = cu_seqlens_kv if is_varlen else views["dummy_cu_kv"]
-        bh_q = B * H_q
-        bh_kv = B * H_kv
-        is_vl = 1 if is_varlen else 0
-        is_c = 1 if self.causal else 0
+        bh_q, bh_kv = B * H_q, B * H_kv
+        is_vl, is_c = int(is_varlen), int(self.causal)
+        max_blocks = max(g.num_q_blocks, g.num_kv_blocks)
 
         with tvm_ffi.use_torch_stream():
             self._e_part(
@@ -728,12 +621,8 @@ class DecoFP8AttentionRunner:
                 H_kv,
                 g.num_live_kv_blocks,
                 is_vl,
-                k_st[0],
-                k_st[1],
-                k_st[2],
-                v_st[0],
-                v_st[1],
-                v_st[2],
+                *k_st,
+                *v_st,
                 bh_kv * g.num_live_kv_blocks,
                 1,
                 1,
@@ -766,28 +655,18 @@ class DecoFP8AttentionRunner:
                     H_q,
                     H_kv,
                     is_vl,
-                    q_st[0],
-                    q_st[1],
-                    q_st[2],
-                    k_st[0],
-                    k_st[1],
-                    k_st[2],
+                    *q_st,
+                    *k_st,
                     bh_kv,
                     1,
                     1,
                 )
-
-            max_blocks = max(g.num_q_blocks, g.num_kv_blocks)
             if self.target == "sm_90a":
                 block_vs = self.v_smooth == "block"
                 vs_in = views["v_scale_blk"] if block_vs else views["v_scale_head"]
                 vm_in = views["v_mean_blk"] if block_vs else views["v_mean_head"]
                 vm_aux = views["v_mean_scaled"] if block_vs else views["v_mean_head"]
-                q8_u32 = views["q8"].view(torch.uint8).view(torch.uint32)
                 qc8_u32 = views["qc8"].view(torch.uint32)
-                k8_u32 = views["k8"].view(torch.uint8).view(torch.uint32)
-                kc8_u32 = views["kc8"].view(torch.uint8).view(torch.uint32)
-                vt8_u32 = views["vt8"].view(torch.uint8).view(torch.uint32)
                 self._e_quant(
                     q,
                     k,
@@ -796,11 +675,11 @@ class DecoFP8AttentionRunner:
                     vs_in,
                     vm_in,
                     views["b_rot"],
-                    q8_u32,
+                    views["q8"].view(torch.uint8).view(torch.uint32),
                     qc8_u32,
-                    k8_u32,
-                    kc8_u32,
-                    vt8_u32,
+                    views["k8"].view(torch.uint8).view(torch.uint32),
+                    views["kc8"].view(torch.uint8).view(torch.uint32),
+                    views["vt8"].view(torch.uint8).view(torch.uint32),
                     views["q_scale"],
                     views["k_scale"],
                     views["v_mean_scaled"],
@@ -815,15 +694,9 @@ class DecoFP8AttentionRunner:
                     g.num_live_kv_blocks,
                     g.num_kv_slabs,
                     is_vl,
-                    q_st[0],
-                    q_st[1],
-                    q_st[2],
-                    k_st[0],
-                    k_st[1],
-                    k_st[2],
-                    v_st[0],
-                    v_st[1],
-                    v_st[2],
+                    *q_st,
+                    *k_st,
+                    *v_st,
                     bh_q * max_blocks,
                     1,
                     1,
@@ -849,9 +722,7 @@ class DecoFP8AttentionRunner:
                     g.num_kv_blocks,
                     is_c,
                     is_vl,
-                    o_st[0],
-                    o_st[1],
-                    o_st[2],
+                    *q_st,
                     scale_log2,
                     g.num_work,
                     1,
@@ -882,23 +753,18 @@ class DecoFP8AttentionRunner:
                     g.num_q_blocks,
                     g.num_kv_blocks,
                     is_vl,
-                    q_st[0],
-                    q_st[1],
-                    q_st[2],
-                    k_st[0],
-                    k_st[1],
-                    k_st[2],
-                    v_st[0],
-                    v_st[1],
-                    v_st[2],
+                    *q_st,
+                    *k_st,
+                    *v_st,
                     bh_q * max_blocks,
                     1,
                     1,
                 )
-                if is_varlen:
-                    o_tma = out.unsqueeze(0).permute(0, 2, 1, 3)
-                else:
-                    o_tma = out if self.kv_layout == "HND" else out.permute(0, 2, 1, 3)
+                o_tma = (
+                    out.unsqueeze(0).permute(0, 2, 1, 3)
+                    if is_varlen
+                    else (out if self.kv_layout == "HND" else out.permute(0, 2, 1, 3))
+                )
                 self._e_attn(
                     views["q8"],
                     views["qc8"],
@@ -922,9 +788,7 @@ class DecoFP8AttentionRunner:
                     g.num_work,
                     is_c,
                     is_vl,
-                    o_st[0],
-                    o_st[1],
-                    o_st[2],
+                    *q_st,
                     scale_log2,
                     2 * g.num_work,
                     1,
@@ -951,18 +815,7 @@ def deco_fp8_attention_launch(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """One-shot Cake FP8 DeCo-Attention forward launch."""
-    (
-        is_varlen,
-        B,
-        sq,
-        skv,
-        H_q,
-        H_kv,
-        D,
-        _,
-        _,
-        _,
-    ) = _parse_inputs(
+    is_varlen, B, sq, skv, H_q, H_kv, D, _, _, _ = _parse_inputs(
         q,
         k,
         v,
