@@ -340,19 +340,25 @@ def bsa_attn_sm100_blk64_fwd(
                 if q.device.index is not None
                 else torch.cuda.current_device()
             )
-            policy_blocks = uniform_block_sparse_num
-            if has_variable_block_nums:
-                policy_blocks = q2k_block_index.shape[-1]
-                if (
-                    batch_size * num_head * num_q_blocks < num_sms
-                    and not is_fake_mode()
-                ):
-                    with torch.cuda.device(q.device):
-                        if not torch.cuda.is_current_stream_capturing():
-                            policy_blocks = int(q2k_block_nums.max())
+            policy_blocks = (
+                q2k_block_index.shape[-1]
+                if has_variable_block_nums
+                else uniform_block_sparse_num
+            )
             kv_splits_i = sm100_blk64_auto_fp8_kv_splits(
                 policy_blocks, num_head, seqlen_q, batch=batch_size, num_sms=num_sms
             )
+            # Active counts cannot enable splitting when capacity already gives one split.
+            if q2k_block_nums is not None and kv_splits_i > 1 and not is_fake_mode():
+                with torch.cuda.device(q.device):
+                    if not torch.cuda.is_current_stream_capturing():
+                        kv_splits_i = sm100_blk64_auto_fp8_kv_splits(
+                            int(q2k_block_nums.max()),
+                            num_head,
+                            seqlen_q,
+                            batch=batch_size,
+                            num_sms=num_sms,
+                        )
         else:
             kv_splits_i = sm100_blk64_auto_kv_splits(
                 q_bhsd, q2k_block_index, uniform_block_sparse_num

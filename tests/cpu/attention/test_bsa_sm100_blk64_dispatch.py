@@ -1,3 +1,6 @@
+from contextlib import nullcontext
+from unittest.mock import Mock
+
 import pytest
 import torch
 from torch._functorch import config as functorch_config
@@ -6,6 +9,54 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 pytest.importorskip("cutlass")
 
 from flashinfer.cute_dsl.sparse import bsa_attn_sm100_blk64 as blk64
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "capacity,capturing,expected_splits,reads_counts",
+    [(16, False, 1, False), (128, False, 1, True), (128, True, 2, False)],
+)
+def test_blk64_fp8_auto_split_reads_counts_only_when_needed(
+    monkeypatch, capacity, capturing, expected_splits, reads_counts
+):
+    # Exercise eager/capture dispatch with fake CUDA tensors. Stop at the
+    # workspace boundary so neither a CUDA allocation nor JIT is required.
+    class WorkspaceReached(Exception):
+        pass
+
+    workspace = Mock(side_effect=WorkspaceReached)
+    monkeypatch.setattr(blk64, "resolve_sm100_blk64_split_workspace", workspace)
+    monkeypatch.setattr(blk64, "_get_device_arch", lambda _: 100)
+    monkeypatch.setattr(blk64, "get_sm100_device_num_sms", lambda _: 8)
+    monkeypatch.setattr(blk64, "is_fake_mode", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    with FakeTensorMode():
+        q = torch.empty((1, 64, 4, 128), dtype=torch.float8_e4m3fn, device="cuda:0")
+        kv = q.new_empty((1, capacity * 64, 4, 128))
+        index = torch.empty((1, 4, 1, capacity), dtype=torch.int32, device=q.device)
+        counts = torch.empty((1, 4, 1), dtype=torch.int32, device=q.device)
+        read_max = Mock(return_value=16)
+        monkeypatch.setattr(counts, "max", read_max)
+
+        with pytest.raises(WorkspaceReached):
+            blk64.bsa_attn_sm100_blk64_fwd(
+                q,
+                kv,
+                kv,
+                index,
+                capacity,
+                q2k_block_nums=counts,
+                kv_splits="auto",
+                q_scale=torch.ones((1, 4, q.shape[1]), device=q.device),
+                k_scale=torch.ones((1, 4, kv.shape[1] // 16), device=q.device),
+                v_scale=torch.ones((4, 128), device=q.device),
+                backend="cute",
+            )
+
+    assert workspace.call_args.args[2] == expected_splits
+    assert read_max.call_count == int(reads_counts)
 
 
 @pytest.mark.cpu_only
