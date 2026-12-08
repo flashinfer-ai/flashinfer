@@ -24,6 +24,7 @@ def test_tuned_knobs_create_fixed_layer(monkeypatch, tmp_path):
     import torch
     import torch.distributed as dist
 
+    from flashinfer import autotune_v2
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
@@ -65,7 +66,8 @@ def test_tuned_knobs_create_fixed_layer(monkeypatch, tmp_path):
     try:
         with pytest.raises(RuntimeError, match="no completed automatic tuning result"):
             auto.get_tuned_knobs()
-        assert auto.warmup(tensors) is None
+        with autotune_v2(persistent_cache=False):
+            assert auto.warmup(tensors) is None
         knobs = auto.get_tuned_knobs()
         assert knobs in candidates
         expected = auto.forward(tensors).clone()

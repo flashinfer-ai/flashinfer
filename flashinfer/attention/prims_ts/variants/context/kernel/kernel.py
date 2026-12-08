@@ -150,6 +150,7 @@ import cutlass.utils as utils
 from cuda.bindings import driver as cuda_drv
 from cutlass import Float32, Int32
 from ....device.tensor_map import create_tensor_map_ragged_from_tensor
+from ....device.quant_output import quant_output_format
 
 from cutlass.experimental.task_scheduling.memory import (
     SmemAllocation,
@@ -242,6 +243,10 @@ class FmhaTs:
         Input tensor dtype for V (default: Float16).
     out_dtype : type, optional
         Output tensor dtype for O (default: Float16).
+    out_sf_dtype : type, optional
+        Block-scale dtype of a quantized output (``device/quant_output.py``;
+        Float8E8M0FNU with Float8E4M3FN O is MXFP8), written to the ``o_sf``
+        launch operand. None (default) stores a plain O.
     mma_tiler_mn : Tuple[int, int], optional
         MMA tile shape (M, N) (default: (128, 128)).
     d : int, optional
@@ -293,6 +298,10 @@ class FmhaTs:
     use_blackwell_tma_oob_workaround : bool, optional
         Use conservative OOB address generation for ragged Q tensor maps.
         Enable only for a Blackwell execution device (default: False).
+    enable_pdl : bool, optional
+        Launch with programmatic dependent launch (PDL): every CTA waits for
+        the preceding grid before it reads global memory and releases the
+        dependent grid after its last global write (default: False).
     """
 
     def __init__(
@@ -315,8 +324,12 @@ class FmhaTs:
         enable_skip_correction: bool = True,
         uses_ldtm_stat: bool = False,
         fp8_psmem_early_token: bool = False,
+        d192_p_in_smem: bool = False,
         kv_ring_stages: int = 0,
         umma_fp8_k64: bool = False,
+        umma_fp8_k64_qk: bool = False,
+        ldtm_stat_scalar_chunks: bool = False,
+        p_smem_fp8_cadence: bool = False,
         two_cta_umma: bool = False,
         use_paged_kv: bool = False,
         num_tokens_per_page: int = 32,
@@ -327,6 +340,8 @@ class FmhaTs:
         vc_attention: str | None = None,
         use_blackwell_tma_oob_workaround: bool = False,
         sage_scale_layout: SageScaleLayout | None = None,
+        out_sf_dtype: type | None = None,
+        enable_pdl: bool = False,
     ) -> None:
         """Initialize mode-specific tiling, dtype, and schedule configuration."""
         head_paired = resolve_head_paired_mode(
@@ -380,6 +395,8 @@ class FmhaTs:
         v_dtype = in_pv_dtype or cutlass.Float16
 
         o_dtype = out_dtype or cutlass.Float16
+        # Reject unsupported (data, scale) pairs before choosing tiles.
+        quant_output_format(o_dtype, out_sf_dtype)
 
         # Validate the logical Q/K and V head dimensions before choosing tiles.
         d_v = d if d_v is None else d_v
@@ -394,6 +411,8 @@ class FmhaTs:
         padded_d = 1 << (max(d, 64) - 1).bit_length()
         cfg = FmhaConfig()
         cfg.logical_head_dim_qk = d
+        cfg.out_sf_dtype = out_sf_dtype
+        cfg.enable_pdl = enable_pdl
         if two_cta_umma and (
             is_persistent
             or is_causal
@@ -454,8 +473,12 @@ class FmhaTs:
             cfg.corr_skip_threshold_log2 = CORR_SKIP_THRESHOLD_LOG2
         cfg.uses_ldtm_stat = uses_ldtm_stat
         cfg.fp8_psmem_early_token = fp8_psmem_early_token
+        cfg.d192_p_in_smem = d192_p_in_smem
         cfg.kv_ring_stages = kv_ring_stages
         cfg.umma_fp8_k64 = umma_fp8_k64
+        cfg.umma_fp8_k64_qk = umma_fp8_k64_qk
+        cfg.ldtm_stat_scalar_chunks = ldtm_stat_scalar_chunks
+        cfg.p_smem_fp8_cadence = p_smem_fp8_cadence
         cfg.qk_acc_dtype = qk_acc_dtype or cutlass.Float32
         cfg.pv_acc_dtype = pv_acc_dtype or cutlass.Float32
 
@@ -634,8 +657,13 @@ class FmhaTs:
         sage_scales: cute.Tensor | None = None,
         lse_output: cute.Tensor | None = None,
         attention_sinks: cute.Tensor | None = None,
+        o_sf: cute.Tensor | None = None,
     ) -> None:
         """Set up TMA descriptors, compute grid, and launch the kernel.
+
+        ``o_sf`` is the flat uint8 block-scale buffer of a quantized-output
+        kernel, laid out as ``device/quant_output.py`` describes over the
+        ``[tokens, Hq * Dv]`` view of ``o_cute``; other kernels reject it.
 
         VC-Attention adds the tile means, the bf16 UMMA operands packed by the
         host with sixteen tiles per group, and the repair tile count, a
@@ -899,6 +927,8 @@ class FmhaTs:
             raise ValueError(
                 "q_scales and k_scales are required only by an MXFP8 Q/K kernel"
             )
+        if cutlass.const_expr((cfg.quant_output is not None) != (o_sf is not None)):
+            raise ValueError("o_sf is required only by a quantized-output kernel")
 
         # Compute tile scheduler and grid
         if cutlass.const_expr(cum_seqlen_q is None):
@@ -923,6 +953,12 @@ class FmhaTs:
         num_seq_tiles = cute.ceil_div(s_q, cfg.cta_tiler[0])
         num_kv_tiles = cute.ceil_div(s_k, cfg.kv_tile_n)
         num_head_tiles = h_q // cfg.work_tile_q_heads
+        # Output scale columns of one token row, in 4-column swizzle blocks.
+        o_sf_col_blocks = 0
+        if cutlass.const_expr(cfg.quant_output is not None):
+            o_sf_col_blocks = cute.ceil_div(
+                h_q * (cfg.epi_tile[1] // cfg.quant_output.sf_vec_size), 4
+            )
         q_offset = Int32(0) if cutlass.const_expr(cfg.head_paired) else 0
         if cutlass.const_expr(self.is_causal):
             q_offset = s_k - s_q
@@ -1029,6 +1065,9 @@ class FmhaTs:
                 self.is_clc_dynamic,
                 lse_output,
                 attention_sinks,
+                o_sf,
+                Int32(o_sf_col_blocks),
+                Int32(h_q),
                 dense_tail_capacity=capacity,
             ).launch(
                 grid=grid,
@@ -1036,6 +1075,7 @@ class FmhaTs:
                 cluster=cfg.cluster_shape_mn + (1,),
                 stream=stream,
                 min_blocks_per_mp=1,
+                use_pdl=cfg.enable_pdl,
             )
 
         if cutlass.const_expr(self.runtime_dense_tail):
@@ -1089,6 +1129,9 @@ class FmhaTs:
         is_clc_dynamic: cutlass.Constexpr[bool] = False,
         lse_output: cute.Tensor | None = None,
         attention_sinks: cute.Tensor | None = None,
+        o_sf: cute.Tensor | None = None,
+        o_sf_col_blocks: Int32 = 0,
+        num_qo_heads: Int32 = 0,
         dense_tail_capacity: cutlass.Constexpr[int] = 0,
     ) -> None:
         """Warp-specialised persistent FMHA TS kernel.
@@ -1106,8 +1149,10 @@ class FmhaTs:
         4. Derive infrastructure ptrs (tmem_ptr, dealloc mbar) from SMEM block
         5. Init tmem dealloc barrier + fence + cluster sync
         6. TMEM allocation + immediate permit relinquish (MMA warp) + named barrier sync
+           (with ``cfg.enable_pdl``, then the PDL wait for the preceding grid),
+           then the device global scale loads
         7. task_manager.run() — persistent execution
-        8. TMEM deallocation
+        8. TMEM deallocation (with ``cfg.enable_pdl``, then the dependent release)
         """
         cfg = self.cfg
         if cutlass.const_expr(dense_tail_capacity > 0):
@@ -1116,16 +1161,6 @@ class FmhaTs:
             cfg = copy(cfg)
             cfg.fixed_dense_k_tail = dense_tail_capacity
         cfg.num_seq_tiles = num_seq_tiles
-        # Host scalars arrive in log2 units; device scalar buffers retain the
-        # public natural-exponential units until this load.
-        if cutlass.const_expr(isinstance(softmax_scale_operand, cute.Tensor)):
-            scale_softmax_log2 = softmax_scale_operand[0] * Float32(1.4426950408889634)
-        else:
-            scale_softmax_log2 = softmax_scale_operand
-        if cutlass.const_expr(
-            isinstance(output_scale, cute.Tensor) and not cfg.vc_attention
-        ):
-            output_scale = output_scale[0]
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         # 1. Prefetch TMA descriptors on load warp
@@ -1170,12 +1205,26 @@ class FmhaTs:
             variable_window_token_ends=variable_window_token_ends,
             variable_window_cta_starts=variable_window_cta_starts,
             variable_window_q_stride=variable_window_q_stride,
-            scale_softmax_log2=scale_softmax_log2,
-            output_scale=output_scale,
+            # Host scalars arrive in log2 units. Device scales are loaded after
+            # the PDL wait below; until then the resources hold unit
+            # placeholders.
+            scale_softmax_log2=(
+                Float32(1.0)
+                if isinstance(softmax_scale_operand, cute.Tensor)
+                else softmax_scale_operand
+            ),
+            output_scale=(
+                Float32(1.0)
+                if isinstance(output_scale, cute.Tensor) and not cfg.vc_attention
+                else output_scale
+            ),
             sage_scales=sage_scales,
             num_kv_heads=num_kv_heads,
             lse_output=lse_output,
             attention_sinks=attention_sinks,
+            o_sf=o_sf,
+            o_sf_col_blocks=o_sf_col_blocks,
+            num_qo_heads=num_qo_heads,
             q_offset=q_offset,
             tma_mu_desc=tma_mu_desc.get_ptr() if cfg.vc_restores_means else None,
             vc_q_scale=vc_q_scale if cfg.vc_qk8 else None,
@@ -1269,6 +1318,31 @@ class FmhaTs:
         for r in tmem_resources:
             r.tmem_addr_cached = tmem_addr_cached
 
+        if cutlass.const_expr(cfg.enable_pdl):
+            # Everything above touches only SMEM, TMEM and the grid-constant
+            # TMA descriptors. Acquire the preceding grid here, before the
+            # request-activity test below and every task read the kernel
+            # inputs (Q/K/V, lengths, indptrs, page tables, scales).
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
+
+        # Load device global scales after the wait and bind them to the
+        # resources that consume them. Device softmax scales keep the public
+        # natural-exponential units until this load.
+        if cutlass.const_expr(isinstance(softmax_scale_operand, cute.Tensor)):
+            scale_softmax_log2 = softmax_scale_operand[0] * Float32(1.4426950408889634)
+            for r in tmem_resources:
+                if cutlass.const_expr(
+                    isinstance(r, (TmemSPResource, TmemStatsResource))
+                ):
+                    r.scale_softmax_log2 = scale_softmax_log2
+        if cutlass.const_expr(
+            isinstance(output_scale, cute.Tensor) and not cfg.vc_attention
+        ):
+            resolved_output_scale = output_scale[0]
+            for r in tmem_resources:
+                if cutlass.const_expr(isinstance(r, TmemStatsResource)):
+                    r.output_scale = resolved_output_scale
+
         # 7. Execute all tasks via the TS scheduler
         active_request = cutlass.Boolean(True)
         if cutlass.const_expr(not is_persistent and not writes_empty_dense_lse(cfg)):
@@ -1317,6 +1391,16 @@ class FmhaTs:
             tmem_ptr = prims.make_tmem_ptr(tmem_ptr_i32.load(), cutlass.Int8)
             prims.tcgen05_dealloc(tmem_ptr, tmem_alloc_cols, group=tmem_cta_group)
 
+        if cutlass.const_expr(cfg.enable_pdl):
+            # Every CTA, including one whose request is empty, releases the
+            # dependent grid once all of its warps have issued their last
+            # global write.
+            prims.barrier_cta_sync(
+                cfg.tmem_bar_id,
+                thread_count=cfg.block_warps * cute.arch.WARP_SIZE,
+            )
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+
 
 def build_context_task_manager(
     *,
@@ -1346,6 +1430,9 @@ def build_context_task_manager(
     output_scale: Float32 | cute.Tensor | None = None,
     lse_output: cute.Tensor | None = None,
     attention_sinks: cute.Tensor | None = None,
+    o_sf: cute.Tensor | None = None,
+    o_sf_col_blocks: int | Int32 = 0,
+    num_qo_heads: int | Int32 = 0,
     g_block_tables: cute.Pointer | None = None,
     block_table_row_stride: int | Int32 = 0,
     g_seq_lens_kv: cute.Pointer | None = None,
@@ -1957,6 +2044,9 @@ def build_context_task_manager(
         tmem_vec_resource=tmem_vec0,
         sage_scales=sage_scales,
         num_kv_heads=num_kv_heads,
+        o_sf=o_sf,
+        o_sf_col_blocks=o_sf_col_blocks,
+        num_qo_heads=num_qo_heads,
         name="smem_o_0",
     )
     gmem_o_0 = GmemOResource(
@@ -2057,6 +2147,9 @@ def build_context_task_manager(
             tmem_vec_resource=tmem_vec1,
             sage_scales=sage_scales,
             num_kv_heads=num_kv_heads,
+            o_sf=o_sf,
+            o_sf_col_blocks=o_sf_col_blocks,
+            num_qo_heads=num_qo_heads,
             name="smem_o_1",
         )
         gmem_o_1 = GmemOResource(
@@ -2513,6 +2606,7 @@ def build_context_task_manager(
         smem_allocator=smem_allocator,
         tmem_allocator=tmem_allocator,
         exhaustive_deadlock_race_check=exhaustive_deadlock_race_check,
+        assume_pdl_wait_completed=cfg.enable_pdl,
     )
 
     if single_qkv_instance:
@@ -2562,6 +2656,9 @@ def build_fmha_task_manager(
     output_scale: Float32 | cute.Tensor | None = None,
     lse_output: cute.Tensor | None = None,
     attention_sinks: cute.Tensor | None = None,
+    o_sf: cute.Tensor | None = None,
+    o_sf_col_blocks: int | Int32 = 0,
+    num_qo_heads: int | Int32 = 0,
     q_offset: int | Int32 = 0,
     g_block_tables: cute.Pointer | None = None,
     block_table_row_stride: int | Int32 = 0,
@@ -2671,6 +2768,9 @@ def build_fmha_task_manager(
         num_kv_heads=num_kv_heads,
         lse_output=lse_output,
         attention_sinks=attention_sinks,
+        o_sf=o_sf,
+        o_sf_col_blocks=o_sf_col_blocks,
+        num_qo_heads=num_qo_heads,
         g_block_tables=g_block_tables,
         block_table_row_stride=block_table_row_stride,
         g_seq_lens_kv=g_seq_lens_kv,
@@ -2775,8 +2875,9 @@ def configure_head_dim_staging(
     cfg.num_o_head_dim_stages = 1
     cfg.stage_kv_by_head_dim = False
     cfg.stage_o_by_head_dim = False
-    if cfg.p_in_smem:
+    if cfg.p_in_smem and cfg.logical_head_dim_qk != 192:
         # Stage O in 64-wide halves to free 32 KB of SMEM for the two P tiles.
+        # The 192/128 path keeps its K/V slices and 128-wide O below.
         cfg.head_dim_per_stage_o = 64
         cfg.num_o_head_dim_stages = cfg.epi_tile[1] // cfg.head_dim_per_stage_o
         cfg.stage_o_by_head_dim = True
@@ -3274,12 +3375,16 @@ def should_use_tmem_p_pipeline(cfg: FmhaConfig) -> bool:
 def uses_smem_p(cfg: FmhaConfig, *, has_variable_window: bool) -> bool:
     """Stage fp8 P in SMEM for the dense query-paired D128 schedule with a 16-bit
     output. It needs a 128-byte P row, one SW128 atom, and an O tile stored in
-    64-wide halves. The 192/128 path keeps 128-wide K/V staging instead, and an
+    64-wide halves. The 192/128 path joins only with ``d192_p_in_smem``, keeping
+    its 128-wide K/V staging and a 128-wide O tile beside the two P tiles. An
     8-bit output has no 64-wide TMA store granule. Under two-CTA UMMA the
     P-ready barrier is cluster-level like the P-prefix one."""
     return (
         not cfg.single_qkv_instance
-        and cfg.logical_head_dim_qk == 128
+        and (
+            cfg.logical_head_dim_qk == 128
+            or (cfg.logical_head_dim_qk == 192 and cfg.d192_p_in_smem)
+        )
         and cfg.v_dtype.width == 8
         and cfg.o_dtype.width == 16
         and cfg.qk_mma_tiler[1] * cfg.v_dtype.width // 8 == 128
@@ -3310,6 +3415,9 @@ def validate_mxfp8_qk(cfg: FmhaConfig) -> None:
         # S0, S1, O0 and O1 fill tensor memory, so the scales borrow the peer
         # S tail. With P in TMEM that tail holds the peer's P until its PV step.
         not cfg.p_in_smem
+        # One 512-byte scale atom per 128-token tile carries one E8M0 scale per
+        # 32 channels for 128 channels, so the QK head dimension must be 128.
+        or cfg.logical_head_dim_qk != 128
         # The pair-wide scale copy ties each QK step to the slower CTA's
         # softmax load. Measured slower than one CTA.
         or cfg.two_cta_umma

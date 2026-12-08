@@ -92,7 +92,9 @@ def warmup_jit():
         prefill = {
             loader.library_name(name, arch)
             for name, record in loader.MODULES.items()
-            if record["role"] == "prefill" and arch in record["arches"]
+            if record["role"] == "prefill"
+            and arch in record["arches"]
+            and not record["select_rule"].get(loader.PREFILL_LONG_FLAG)
         }
         prefixes = tuple(f"{library}_" for library in prefill)
         specs = [
