@@ -265,8 +265,9 @@ kernel_cake_deco_fp8_attention_112fd630dfb5c5f64169(__nv_bfloat16* __restrict__ 
         for (int ps_2 = 0; ps_2 < 4; ps_2++) {
             int vtok = tok_base + ps_2 * 32 + trow;
             int vvalid = ((vtok < s_kv) ? 1 : 0);
-            alignas(8) float vload[8];
+            alignas(8) unsigned int vw[2];
             if (vvalid == 1) {
+                alignas(8) float vload[8];
                 {
                     const uint4* _vptr_6 = reinterpret_cast<const uint4*>(V + (v_base + vtok * v_stride_s) + 0);
                     uint4 _vld_6[1];
@@ -281,21 +282,25 @@ kernel_cake_deco_fp8_attention_112fd630dfb5c5f64169(__nv_bfloat16* __restrict__ 
                         }
                     }
                 }
-            }
-            alignas(8) unsigned int vw[2];
-            #pragma unroll
-            for (int w_1 = 0; w_1 < 2; w_1++) {
-                float v0 = ((vvalid == 1) ? (vload[4 * w_1] - vm_reg[4 * w_1]) * vs_reg[4 * w_1] : 0.0f);
-                float v1 = ((vvalid == 1) ? (vload[4 * w_1 + 1] - vm_reg[4 * w_1 + 1]) * vs_reg[4 * w_1 + 1] : 0.0f);
-                float v2 = ((vvalid == 1) ? (vload[4 * w_1 + 2] - vm_reg[4 * w_1 + 2]) * vs_reg[4 * w_1 + 2] : 0.0f);
-                float v3 = ((vvalid == 1) ? (vload[4 * w_1 + 3] - vm_reg[4 * w_1 + 3]) * vs_reg[4 * w_1 + 3] : 0.0f);
-                uint16_t _cvt_satfinite_e4m3x2_f32_8;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_8) : "f"(v1), "f"(v0));
-                uint16_t _cvt_satfinite_e4m3x2_f32_9;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_9) : "f"(v3), "f"(v2));
-                uint32_t _mov_b32_pack_u16x2_7;
-                asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_7) : "h"(_cvt_satfinite_e4m3x2_f32_8), "h"(_cvt_satfinite_e4m3x2_f32_9));
-                vw[w_1] = _mov_b32_pack_u16x2_7;
+                #pragma unroll
+                for (int w_1 = 0; w_1 < 2; w_1++) {
+                    float v0 = (vload[4 * w_1] - vm_reg[4 * w_1]) * vs_reg[4 * w_1];
+                    float v1 = (vload[4 * w_1 + 1] - vm_reg[4 * w_1 + 1]) * vs_reg[4 * w_1 + 1];
+                    float v2 = (vload[4 * w_1 + 2] - vm_reg[4 * w_1 + 2]) * vs_reg[4 * w_1 + 2];
+                    float v3 = (vload[4 * w_1 + 3] - vm_reg[4 * w_1 + 3]) * vs_reg[4 * w_1 + 3];
+                    uint16_t _cvt_satfinite_e4m3x2_f32_8;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_8) : "f"(v1), "f"(v0));
+                    uint16_t _cvt_satfinite_e4m3x2_f32_9;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_9) : "f"(v3), "f"(v2));
+                    uint32_t _mov_b32_pack_u16x2_7;
+                    asm("mov.b32 %0, {%1, %2};" : "=r"(_mov_b32_pack_u16x2_7) : "h"(_cvt_satfinite_e4m3x2_f32_8), "h"(_cvt_satfinite_e4m3x2_f32_9));
+                    vw[w_1] = _mov_b32_pack_u16x2_7;
+                }
+            } else {
+                #pragma unroll
+                for (int w_2 = 0; w_2 < 2; w_2++) {
+                    vw[w_2] = 0;
+                }
             }
             reinterpret_cast<int2*>(v8 + ((bh_kv * s_kv_pad + vtok) * 64 + col_e >> 2))[0] = reinterpret_cast<int2*>(vw)[0];
         }
@@ -397,18 +402,18 @@ kernel_cake_deco_fp8_attention_112fd630dfb5c5f64169(__nv_bfloat16* __restrict__ 
             alignas(8) unsigned int qw[2];
             int smem_off_1 = row_l_1 * 36 + col_u32;
             #pragma unroll
-            for (int w_2 = 0; w_2 < 2; w_2++) {
-                float x0_1 = qvals[ps_4 * 8 + 4 * w_2] * qinv;
-                float x1_1 = qvals[ps_4 * 8 + 4 * w_2 + 1] * qinv;
-                float x2_1 = qvals[ps_4 * 8 + 4 * w_2 + 2] * qinv;
-                float x3_1 = qvals[ps_4 * 8 + 4 * w_2 + 3] * qinv;
+            for (int w_3 = 0; w_3 < 2; w_3++) {
+                float x0_1 = qvals[ps_4 * 8 + 4 * w_3] * qinv;
+                float x1_1 = qvals[ps_4 * 8 + 4 * w_3 + 1] * qinv;
+                float x2_1 = qvals[ps_4 * 8 + 4 * w_3 + 2] * qinv;
+                float x3_1 = qvals[ps_4 * 8 + 4 * w_3 + 3] * qinv;
                 uint16_t p_lo_1;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_lo_1) : "f"(x1_1), "f"(x0_1));
                 uint16_t p_hi_1;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p_hi_1) : "f"(x3_1), "f"(x2_1));
                 uint32_t word_1;
                 asm("mov.b32 %0, {%1, %2};" : "=r"(word_1) : "h"(p_lo_1), "h"(p_hi_1));
-                qw[w_2] = word_1;
+                qw[w_3] = word_1;
             }
             reinterpret_cast<int2*>(q8 + ((bh_q * s_q_pad + tok2_1) * 64 + col_e >> 2))[0] = reinterpret_cast<int2*>(qw)[0];
         }
