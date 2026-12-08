@@ -178,9 +178,9 @@ def main():
                     # default plan, so such a cell would time another kernel.
                     if tile[0] < 64 and m > tile[0]:
                         continue
+                    # K need not be a whole number of stages: the mainloop
+                    # predicates the partial last stage.
                     for tile_k in GRID_TILE_KS:
-                        if k % tile_k:
-                            continue
                         tactic = (tile, (1, 1), False, False, "sm120", None)
                         t = time_us(runners[tile_k], tactic, inputs, args.samples)
                         cells.append((t, f"{tile[0]}x{tile[1]}k{tile_k}"))
