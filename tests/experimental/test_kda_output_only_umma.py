@@ -10,6 +10,7 @@ UMMA-only tests (WY parity across T = 1..16 and every gate mode, determinism, th
 """
 
 import functools
+import warnings
 
 import pytest
 import torch
@@ -74,6 +75,7 @@ _NO_LAUNCH_EXPECTED = {
     "test_dropin_rejects_negative_null_min",
     "test_dropin_explicit_umma_raises_on_empty_batch_off_sm10x",
     "test_umma_persistent_policy_off_when_min_blocks_forced",
+    "test_umma_auto_skips_compile_target_without_tcgen05",
 }
 
 
@@ -481,6 +483,7 @@ def test_dropin_explicit_umma_raises_on_empty_batch_off_sm10x(monkeypatch):
     """An explicit ``backend="umma"`` raises on an unsupported device even when the
     packed batch is empty (the support check runs before the early return)."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (9, 0))
+    monkeypatch.setattr(_launch, "_DEVICES", {})  # device facts are cached
     with pytest.raises(ValueError, match="backend='umma' unavailable"):
         _WY_DROPIN(*_dropin_inputs(0), backend="umma")
 
@@ -489,8 +492,6 @@ def test_umma_experimental_warning_names_the_caller(monkeypatch):
     """The ExperimentalWarning points at the user's call site (this file) from every
     entry: dense, drop-in, and recurrent_kda(disable_state_update=True) through the
     automatic route."""
-    import warnings
-
     import flashinfer.api_logging as _api_logging
 
     def check(call):
@@ -526,4 +527,150 @@ def test_umma_experimental_warning_names_the_caller(monkeypatch):
             use_qk_l2norm_in_kernel=True,
             **kw,
         )
+    )
+
+
+def test_umma_warning_stack_walk_only_on_first_warning(monkeypatch):
+    """The caller-attribution stack walk runs only when the once-only warning is
+    emitted, not on every later UMMA call."""
+    import flashinfer.api_logging as _api_logging
+
+    calls = []
+    real = _oo._user_stacklevel
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(_oo, "_user_stacklevel", counting)
+    monkeypatch.setattr(_api_logging, "_WARNED_EXPERIMENTAL_BACKENDS", set())
+    args, kw = _inputs(8, 4, 4, 4, "lb", seed=12)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        for _ in range(3):
+            _WY_DENSE(*args, **kw, backend="umma")
+            _WY_DROPIN(*_dropin_inputs(6), backend="umma")
+    hits = [w for w in rec if issubclass(w.category, _api_logging.ExperimentalWarning)]
+    assert len(hits) == 2  # (attribution: test_umma_experimental_warning_names_...)
+    assert len(calls) == 2  # one per entry point (dense, drop-in)
+
+
+def test_umma_auto_skips_compile_target_without_tcgen05(monkeypatch):
+    """A compile target without the tcgen05 features (e.g. CUTE_DSL_ARCH=sm_100, no
+    ``a`` / ``f`` suffix) makes the backend unavailable: ``backend="auto"`` keeps the
+    WY kernel, an explicit ``backend="umma"`` raises."""
+    real = _launch.gdn_device_target
+
+    def plain_target(device):
+        return real(device)._replace(arch="sm_100")
+
+    monkeypatch.setattr(_launch, "gdn_device_target", plain_target)
+    monkeypatch.setattr(_launch, "_DEVICES", {})
+    why = kda_oo_umma_unavailable_reason(torch.device("cuda"), 4)
+    assert why is not None and "lacks tcgen05" in why
+    monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
+    args, kw = _inputs(64, 4, 4, 4, "lb", seed=13)
+    n0 = _launches()
+    _WY_DENSE(*args, **kw, backend="auto")
+    _WY_DROPIN(*_dropin_inputs(6))
+    assert _launches() == n0
+    with pytest.raises(ValueError, match="lacks tcgen05"):
+        _WY_DENSE(*args, **kw, backend="umma")
+    with pytest.raises(ValueError, match="lacks tcgen05"):
+        _WY_DROPIN(*_dropin_inputs(6), backend="umma")
+
+
+def _offset_view(t: torch.Tensor, off: int) -> torch.Tensor:
+    """Same values as ``t`` (compact), at a base ``off`` elements past a 16-B
+    boundary."""
+    buf = torch.empty(t.numel() + 8, dtype=t.dtype, device=t.device)
+    v = buf[off : off + t.numel()].view(t.shape)
+    v.copy_(t)
+    return v
+
+
+@pytest.mark.parametrize("off", [1, 2, 4])
+@pytest.mark.parametrize("T", [1, 5, 8])
+def test_umma_dropin_offset_gate_and_kg_views(off, T):
+    """A gate / kg cache view whose base is not 16-B aligned (storage offset) takes
+    the 2-byte gate load / kg store builds and is declared with its real alignment;
+    bitwise equal to aligned tensors with the same values."""
+    case = _dropin_case(40, T, 4, seed=40 + T)
+    (q, k, v, g, beta), rest, state, qsl, sidx, nblk = case
+    a = _run_dropin(case, T, 4)
+    g_off = _offset_view(g, off)
+    assert g_off.data_ptr() % 16 != 0
+    corr = torch.full((nblk, 4, T, 128), 7.0, device="cuda")
+    kg = _offset_view(
+        torch.full((nblk, 4, T, 256), 7.0, dtype=torch.bfloat16, device="cuda"), off
+    )
+    assert kg.data_ptr() % 16 != 0
+    out = _WY_DROPIN(
+        q, k, v, g_off, beta, *rest, state, corr, kg, qsl, sidx, T, backend="umma"
+    )  # fmt: skip
+    torch.cuda.synchronize()
+    for x, y in zip(a, (out, corr, kg), strict=True):
+        assert torch.equal(x, y)
+
+
+@pytest.mark.parametrize("T", [1, 4, 8, 16])
+def test_umma_dense_offset_gate_view(T):
+    """Dense mode: a gate whose base is not 16-B aligned takes the 2-byte gate load
+    build; bitwise equal to the aligned gate."""
+    args, kw = _inputs(37, T, 4, 4, "sp", seed=50 + T)
+    q, k, v, g, beta, pool, idx = args
+    ref = _WY_DENSE(*args, **kw, backend="umma")
+    out = _WY_DENSE(q, k, v, _offset_view(g, 3), beta, pool, idx, **kw, backend="umma")
+    torch.cuda.synchronize()
+    assert torch.equal(out, ref)
+
+
+def _decay_case(g_tok, T=8, H=4):
+    """Zero state, one-hot q = k, v = beta = scale = 1, gate ``g_tok`` per token on
+    the active channel: the exact output of every token is ~1."""
+    dev = "cuda"
+    q = torch.zeros(1, T, H, 128, device=dev)
+    q[..., 0] = 1
+    v = torch.ones(1, T, H, 128, device=dev)
+    g = torch.zeros(1, T, H, 128, device=dev)
+    g[..., 0] = g_tok
+    beta = torch.ones(1, T, H, device=dev)
+    pool = torch.zeros(1, H, 128, 128, dtype=torch.bfloat16, device=dev)
+    idx = torch.zeros(1, dtype=torch.int32, device=dev)
+    bf = [x.bfloat16() for x in (q, q.clone(), v, g, beta)]
+    return (*bf, pool, idx)
+
+
+def test_umma_decay_range_bound():
+    """The documented representable range (README): the cumulative per-channel log
+    gate must stay above about -87.3. Inside it every token is ~1 on both kernels;
+    at -88 (gate -11 per token, T = 8) exp(cum) flushes to zero on both kernels and
+    the last token loses its current-token term (0 instead of 1), while the grouped
+    recurrence has no such limit."""
+    res = {}
+    for g_tok in (-10.0, -10.9, -11.0):
+        args = _decay_case(g_tok)
+        for be in ("wy", "umma", "recurrent"):
+            res[(g_tok, be)] = _WY_DENSE(*args, scale=1.0, backend=be)[0, :, 0, 0]
+    torch.cuda.synchronize()
+    for g_tok in (-10.0, -10.9):  # cum_T = -80, -87.2: inside
+        for be in ("wy", "umma", "recurrent"):
+            torch.testing.assert_close(
+                res[(g_tok, be)].float(),
+                torch.ones(8, device="cuda"),
+                atol=1e-2,
+                rtol=0,
+            )
+    # cum_T = -88: outside (documented); both tensor-core kernels agree
+    for be in ("wy", "umma"):
+        o = res[(-11.0, be)].float()
+        torch.testing.assert_close(
+            o[:7], torch.ones(7, device="cuda"), atol=1e-2, rtol=0
+        )
+        assert o[7].item() == 0.0
+    torch.testing.assert_close(
+        res[(-11.0, "recurrent")].float(),
+        torch.ones(8, device="cuda"),
+        atol=1e-2,
+        rtol=0,
     )

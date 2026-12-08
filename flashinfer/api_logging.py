@@ -26,7 +26,7 @@ import sys
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Tuple, Optional, cast
+from typing import Any, Callable, Dict, List, Tuple, Optional, Union, cast
 import contextlib
 import importlib
 import torch
@@ -2698,7 +2698,11 @@ def require_experimental_auto_backends(feature: str) -> None:
 
 
 def warn_experimental_backend_once(
-    api_name: str, backend: str, *, automatic: bool = False, stacklevel: int = 3
+    api_name: str,
+    backend: str,
+    *,
+    automatic: bool = False,
+    stacklevel: Union[int, Callable[[], int]] = 3,
 ) -> None:
     """Emit :class:`ExperimentalWarning` once per ``(api_name, backend)`` pair.
 
@@ -2706,11 +2710,15 @@ def warn_experimental_backend_once(
     with ``@experimental_backend``, whether explicitly (``automatic=False``) or
     through ``backend="auto"`` with the opt-in set (``automatic=True``).
     ``stacklevel`` is passed to :func:`warnings.warn` (default: the caller's caller).
+    A callable is resolved only when the warning is emitted (the first call), from
+    inside this function, so repeated calls skip e.g. a stack walk.
     """
     key = (api_name, backend)
     if key in _WARNED_EXPERIMENTAL_BACKENDS:
         return
     _WARNED_EXPERIMENTAL_BACKENDS.add(key)
+    if callable(stacklevel):
+        stacklevel = stacklevel()
     how = "may be selected automatically for" if automatic else "selected for"
     warnings.warn(
         f"experimental backend '{backend}' {how} '{api_name}': it provides no "

@@ -82,6 +82,7 @@ Requires SM90+ (TMA + mbarrier), validated on SM100a (B200); K == V == 128; bf16
 
 import math
 import os as _os
+import sys as _sys
 from typing import Optional
 
 import torch
@@ -98,6 +99,12 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T as mlir_T
+
+from ..api_logging import (
+    experimental_auto_backends_allowed,
+    require_experimental_auto_backends,
+    warn_experimental_backend_once,
+)
 
 # Reuse the validated PTX / layout helpers from the GDN WY kernel — the tile
 # geometry (T=16, K=V=128, K_PADDED=136, BF_PAD=24, SW128 sH) is identical, so
@@ -2047,53 +2054,61 @@ def _compile_options(device: torch.device) -> tuple:
     return (cute.GPUArch(f"sm_{major}{minor}a"),) if major == 12 else ()
 
 
+_PKG_DIR = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) + _os.sep
+
+
 def _user_stacklevel() -> int:
     """``warnings.warn`` stacklevel, as seen from ``warn_experimental_backend_once``,
     that names the first frame outside the flashinfer package (the user's call site),
-    whichever public entry point (and wrapper chain) led here."""
-    import sys
-
-    pkg = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) + _os.sep
-    f = sys._getframe(1)  # the public entry point that emits the warning
+    whichever public entry point (and wrapper chain) led here. Passed uncalled as
+    that helper's ``stacklevel``: it runs (inside the helper) only when the warning is
+    emitted, so later calls skip the stack walk."""
+    f = _sys._getframe(1)  # warn_experimental_backend_once
     n = 0
-    while f is not None and _os.path.abspath(f.f_code.co_filename).startswith(pkg):
+    while f is not None and _os.path.abspath(f.f_code.co_filename).startswith(_PKG_DIR):
         f = f.f_back
         n += 1
-    # 1 = warn_experimental_backend_once, 2 = the entry point, 2 + n = the user
-    return n + 2
+    # 1 = warn_experimental_backend_once, ..., n = the entry point, n + 1 = the user
+    return n + 1
+
+
+_UMMA_MOD = None
+
+
+def _umma():
+    """``flashinfer.experimental.kda_output_only_umma``, imported on first use."""
+    global _UMMA_MOD
+    if _UMMA_MOD is None:
+        from ..experimental import kda_output_only_umma
+
+        _UMMA_MOD = kda_output_only_umma
+    return _UMMA_MOD
 
 
 def _select_umma(
-    backend: str, device: torch.device, T_in: int, api: str, auto_ok: bool = True
+    backend: str, device: torch.device, T_in: int, api: str
 ) -> Optional[bool]:
     """Whether to run the experimental tcgen05 / UMMA backend
     (``flashinfer.experimental.kda_output_only_umma``): ``None`` (no), ``False``
     (yes, named explicitly) or ``True`` (yes, picked automatically). The caller
     emits the ExperimentalWarning so that it points at the user's call site.
     ``backend="umma"`` is the explicit opt-in (raises when it cannot run);
-    ``"auto"`` picks it only with ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``,
-    ``auto_ok`` (the caller's own dispatch would use the WY kernel) and where the
-    backend's own policy (``kda_oo_umma_auto_ok``) accepts the configuration."""
-    from ..api_logging import (
-        experimental_auto_backends_allowed,
-        require_experimental_auto_backends,
-    )
-
+    ``"auto"`` picks it only with ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``
+    and where the backend's own policy (``kda_oo_umma_auto_ok``) accepts the
+    configuration (callers skip this where their own dispatch runs another kernel)."""
+    if backend == "auto":
+        # default route: no import, one env read
+        if not experimental_auto_backends_allowed():
+            return None
+        if _umma().kda_oo_umma_auto_ok(device, T_in):
+            require_experimental_auto_backends(f"{api} -> umma")
+            return True
+        return None
     if backend == "umma":
-        from ..experimental.kda_output_only_umma import (
-            kda_oo_umma_unavailable_reason,
-        )
-
-        why = kda_oo_umma_unavailable_reason(device, T_in)
+        why = _umma().kda_oo_umma_unavailable_reason(device, T_in)
         if why is not None:
             raise ValueError(f"{api}: backend='umma' unavailable: {why}")
         return False
-    if backend == "auto" and auto_ok and experimental_auto_backends_allowed():
-        from ..experimental.kda_output_only_umma import kda_oo_umma_auto_ok
-
-        if kda_oo_umma_auto_ok(device, T_in):
-            require_experimental_auto_backends(f"{api} -> umma")
-            return True
     return None
 
 
@@ -2284,7 +2299,6 @@ def kda_wy_output_only(
         corr_t = _dummy_bf16(device)
         kg_t = _dummy_bf16(device)
 
-    cc = torch.cuda.get_device_capability(device)
     stream = cuda.CUstream(torch.cuda.current_stream(device=device).cuda_stream)
     mk = from_dlpack
 
@@ -2314,18 +2328,16 @@ def kda_wy_output_only(
     else:
         _rec_max = 0
     use_rec = backend == "recurrent" or (backend == "auto" and _bh <= _rec_max)
-    umma_auto = _select_umma(
-        backend, device, T_in, "kda_wy_output_only", auto_ok=not use_rec
+    umma_auto = (
+        None if use_rec else _select_umma(backend, device, T_in, "kda_wy_output_only")
     )
     use_umma = umma_auto is not None
     if use_umma:
-        from ..api_logging import warn_experimental_backend_once
-
         warn_experimental_backend_once(
             "kda_wy_output_only",
             "umma",
             automatic=umma_auto,
-            stacklevel=_user_stacklevel(),
+            stacklevel=_user_stacklevel,
         )
     if use_rec:
         rec_args = [
@@ -2361,6 +2373,7 @@ def kda_wy_output_only(
             ks = int(_ks_env)
         if _vs_env:
             vsplit = int(_vs_env)
+        cc = torch.cuda.get_device_capability(device)
         rec_key = (
             "rec",
             str(device),
@@ -2396,32 +2409,6 @@ def kda_wy_output_only(
             return out_t, corr_t, kg_t
         return out_t
 
-    _num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    _total_ctas = HV * B
-    _needed = math.ceil(_total_ctas / _num_sms)
-    mbp = max(1, min(_needed + 1, 8))
-    if cc == (10, 7):
-        # mbp>1 makes the DSL auto-derive an SMEM carveout that faults (#4957).
-        mbp = 1
-    _mbp_env = _os.environ.get("FLASHINFER_KDA_OO_MBP")
-    if _mbp_env:
-        mbp = int(_mbp_env)
-    t_disc = 4 if T_in <= 4 else (8 if T_in <= 8 else 16)
-
-    cache_key = (
-        str(device),
-        cc,
-        mbp,
-        t_disc,
-        T_in,
-        gate_mode,
-        has_dt_bias,
-        bool(beta_is_logit),
-        bool(emit_corrections),
-        HV,
-        H,
-        V_dim,
-    )
     args = [
         mk_dyn(q),
         mk_dyn(k),
@@ -2457,9 +2444,7 @@ def kda_wy_output_only(
         stream,
     ]
     if use_umma:
-        from ..experimental.kda_output_only_umma import run_kda_oo_umma
-
-        run_kda_oo_umma(
+        _umma().run_kda_oo_umma(
             args,
             device=device,
             T=T_in,
@@ -2471,11 +2456,39 @@ def kda_wy_output_only(
             null_min=1,
             HV=HV,
             H=H,
+            gate=g,
         )
         if emit_corrections:
             return out_t, corr_t, kg_t
         return out_t
 
+    cc = torch.cuda.get_device_capability(device)
+    _num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    _total_ctas = HV * B
+    _needed = math.ceil(_total_ctas / _num_sms)
+    mbp = max(1, min(_needed + 1, 8))
+    if cc == (10, 7):
+        # mbp>1 makes the DSL auto-derive an SMEM carveout that faults (#4957).
+        mbp = 1
+    _mbp_env = _os.environ.get("FLASHINFER_KDA_OO_MBP")
+    if _mbp_env:
+        mbp = int(_mbp_env)
+    t_disc = 4 if T_in <= 4 else (8 if T_in <= 8 else 16)
+
+    cache_key = (
+        str(device),
+        cc,
+        mbp,
+        t_disc,
+        T_in,
+        gate_mode,
+        has_dt_bias,
+        bool(beta_is_logit),
+        bool(emit_corrections),
+        HV,
+        H,
+        V_dim,
+    )
     if cache_key not in _CACHE:
         kernel = KdaDecodeWyOutputOnlyKernel(
             min_blocks_per_mp=mbp,
@@ -2619,7 +2632,7 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM cache innermost dims must be contiguous")
     if any(s % 4 != 0 for s in correction_cache.stride()[:3]):
         raise ValueError("KDA RecoverSSM correction strides must be 16B-aligned")
-    if any(t.stride(1) % 8 != 0 for t in (q, k, v)):
+    if (q.stride(1) | k.stride(1) | v.stride(1)) % 8:
         # both kernels load q / k / v token rows with 16-byte vector or bulk copies
         raise ValueError("KDA RecoverSSM q, k and v token strides must be 16B-aligned")
     if A_log.shape != (num_heads,) or dt_bias.numel() != num_heads * key_dim:
@@ -2672,13 +2685,6 @@ def kda_recoverssm_verify(
     dt_bias_f = dt_bias.to(torch.float32).contiguous().view(-1)
 
     HV = H = num_heads
-    t_disc = 4 if spec_query_len <= 4 else (8 if spec_query_len <= 8 else 16)
-    _num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    cc = torch.cuda.get_device_capability(device)
-    mbp = max(1, min(math.ceil(HV * batch / _num_sms) + 1, 8))
-    if cc == (10, 7):
-        # mbp>1 makes the DSL auto-derive an SMEM carveout that faults (#4957).
-        mbp = 1
     # Gate modes mirror recurrent_kda: precomputed log-space gate, the
     # Kimi K3 lower-bound sigmoid gate, or the Kimi-Linear softplus gate.
     if use_gate_in_kernel:
@@ -2688,18 +2694,6 @@ def kda_recoverssm_verify(
     lb = float(lower_bound) if lower_bound is not None else 0.0
     q_scale = float(scale) if scale is not None else float(key_dim**-0.5)
 
-    cache_key = (
-        "dropin",
-        str(device),
-        cc,
-        mbp,
-        t_disc,
-        gate_mode,
-        bool(beta_is_logit),
-        int(null_min),
-        HV,
-        H,
-    )
     mk = from_dlpack
 
     def mk_any(t):
@@ -2754,16 +2748,14 @@ def kda_recoverssm_verify(
         else _select_umma(backend, device, spec_query_len, "kda_recoverssm_verify")
     )
     if umma_auto is not None:
-        from ..api_logging import warn_experimental_backend_once
-        from ..experimental.kda_output_only_umma import run_kda_oo_umma
-
         warn_experimental_backend_once(
             "kda_recoverssm_verify",
             "umma",
             automatic=umma_auto,
-            stacklevel=_user_stacklevel(),
+            stacklevel=_user_stacklevel,
         )
-        run_kda_oo_umma(
+        # the cache pitches / gate base decide the store / load widths there
+        _umma().run_kda_oo_umma(
             args,
             device=device,
             T=spec_query_len,
@@ -2775,10 +2767,29 @@ def kda_recoverssm_verify(
             null_min=null_min,
             HV=HV,
             H=H,
-            kg_v4=all(s_ % 8 == 0 for s_ in kg_cache.stride()[:3]),
-            g_v4=raw_g.stride(1) % 8 == 0,
+            gate=raw_g,
+            kg_cache=kg_cache,
         )
         return out
+    t_disc = 4 if spec_query_len <= 4 else (8 if spec_query_len <= 8 else 16)
+    _num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    cc = torch.cuda.get_device_capability(device)
+    mbp = max(1, min(math.ceil(HV * batch / _num_sms) + 1, 8))
+    if cc == (10, 7):
+        # mbp>1 makes the DSL auto-derive an SMEM carveout that faults (#4957).
+        mbp = 1
+    cache_key = (
+        "dropin",
+        str(device),
+        cc,
+        mbp,
+        t_disc,
+        gate_mode,
+        bool(beta_is_logit),
+        int(null_min),
+        HV,
+        H,
+    )
     if cache_key not in _CACHE:
         kernel = KdaDecodeWyOutputOnlyKernel(
             min_blocks_per_mp=mbp,
