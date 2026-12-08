@@ -734,6 +734,23 @@ def _skip_if_free_mem_below(gib):
         pytest.skip(f"needs >= {gib} GiB free GPU memory to cross 2^31 elements")
 
 
+@pytest.fixture
+def wide_addr_spy(monkeypatch):
+    """Record each 64-bit-address build decision (``wide_addr``) of the WY
+    kernel wrappers: True selects the Int64 build, False the 32-bit one."""
+    import flashinfer.kda_kernels.kda_decode_wy_output_only as oo_mod
+
+    calls = []
+    orig = oo_mod._needs_wide_addr
+
+    def spy(*tensors_units):
+        calls.append(orig(*tensors_units))
+        return calls[-1]
+
+    monkeypatch.setattr(oo_mod, "_needs_wide_addr", spy)
+    return calls
+
+
 def _dropin_inputs(lens, H, seed):
     """Packed varlen drop-in activations + gate params."""
     torch.manual_seed(seed)
@@ -753,7 +770,7 @@ def _dropin_inputs(lens, H, seed):
 
 
 @pytest.mark.parametrize("T", [4, 16])
-def test_recoverssm_dropin_cache_offsets_past_int32(T):
+def test_recoverssm_dropin_cache_offsets_past_int32(T, wide_addr_spy):
     """Slot offsets past 2^31 elements in the kg / correction caches.
 
     The caches are strided views whose block stride is 2^30 elements, so slot
@@ -798,10 +815,12 @@ def test_recoverssm_dropin_cache_offsets_past_int32(T):
     # slot 0 is the (untouched) null slot; a wrapped 32-bit offset lands there
     assert torch.equal(corr, corr_ref), "correction cache mismatch past 2^31"
     assert torch.equal(kg, kg_ref), "kg cache mismatch past 2^31"
+    # strided caches -> 64-bit build; compact reference -> 32-bit build
+    assert wide_addr_spy == [True, False]
 
 
 @pytest.mark.parametrize("backend", ["wy", "recurrent"])
-def test_output_only_state_pool_past_int32(backend):
+def test_output_only_state_pool_past_int32(backend, wide_addr_spy):
     """Dense output-only decode reading a state slot past 2^31 elements."""
     _skip_if_free_mem_below(6)
     dev = "cuda"
@@ -832,10 +851,12 @@ def test_output_only_state_pool_past_int32(backend):
     )
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
+    # the state pool is TMA-addressed (64-bit already): 32-bit build both times
+    assert wide_addr_spy == ([False, False] if backend == "wy" else [])
 
 
 @pytest.mark.parametrize("backend", ["wy", "recurrent"])
-def test_output_only_emit_tokens_past_int32(backend):
+def test_output_only_emit_tokens_past_int32(backend, wide_addr_spy):
     """Dense emit path whose kg cache spans more than 2^31 elements.
 
     B * T * HV * 2K > 2^31: the per-sequence token offset of the last
@@ -873,10 +894,12 @@ def test_output_only_emit_tokens_past_int32(backend):
     assert torch.equal(out[tail], out_r)
     assert torch.equal(corr[tail], corr_r)
     assert torch.equal(kg[tail], kg_r)
+    # full batch -> 64-bit build; 8-sequence tail -> 32-bit build
+    assert wide_addr_spy == ([True, False] if backend == "wy" else [])
 
 
 @pytest.mark.parametrize("name", ["q", "k", "v", "g", "out"])
-def test_recoverssm_dropin_token_stride_validation(name):
+def test_recoverssm_dropin_token_stride_validation(name, wide_addr_spy):
     """Token strides that break the 16 B row vectors raise ValueError; padded
     strides that keep them aligned give bitwise-identical results."""
     from flashinfer.kda_kernels.kda_decode_wy_output_only import (
@@ -928,3 +951,92 @@ def test_recoverssm_dropin_token_stride_validation(name):
     got = run(8)
     for a, b in zip(got, ref, strict=True):
         assert torch.equal(a, b)
+    # normal sizes compile the 32-bit build (the rejected calls never get here)
+    assert wide_addr_spy == [False, False]
+
+
+@pytest.mark.parametrize("name", ["q", "k", "v", "g", "beta", "out"])
+def test_recoverssm_dropin_token_offsets_past_int32(name, wide_addr_spy):
+    """Drop-in activation token offsets past the 32-bit limits.
+
+    One activation (or the output) is an ``as_strided`` view with a huge
+    token stride, and the last sequence's rows straddle the limit of the
+    32-bit build: 2^31 elements for beta (an int32 element index; on main it
+    faults with an illegal address) and 2^32 elements for q / k / v / g / out
+    (unsigned 32-bit offsets of the 16 B vector loads / stores; on main they
+    wrap and read or write the wrong rows). The strided run must select the
+    64-bit build and be bitwise equal to a run on compact copies.
+    """
+    from flashinfer.kda_kernels.kda_decode_wy_output_only import (
+        kda_recoverssm_verify,
+    )
+
+    dev = "cuda"
+    T, H, D = 4, 2, 128
+    if name == "beta":
+        stride, limit, row = 1 << 24, 1 << 31, H  # 2^24 x 130 rows: ~4 GiB
+    else:
+        stride, limit, row = (1 << 26) - 8, 1 << 32, H * D  # ~8.3 GiB
+    _skip_if_free_mem_below(12)
+    # Ragged sequences up to the row just below the limit, then one full
+    # sequence (rows n_lo .. n_lo + T - 1) that starts below and ends above.
+    n_lo = limit // stride - 1
+    lens = [T] * (n_lo // T) + ([n_lo % T] if n_lo % T else []) + [T]
+    tot = sum(lens)
+    assert (tot - T) * stride < limit < (tot - 1) * stride
+    q, k, v, g, beta, A_log, dt, qsl = _dropin_inputs(lens, H, seed=11)
+    B = len(lens)
+    state = torch.randn(B + 1, H, D, D, dtype=torch.bfloat16, device=dev) * 0.1
+    sidx = torch.arange(1, B + 1, dtype=torch.int32, device=dev)
+    acts = {"q": q, "k": k, "v": v, "g": g, "beta": beta}
+    acts["out"] = torch.zeros_like(v)
+
+    def caches():
+        return (
+            torch.zeros(B + 1, H, T, D, dtype=torch.float32, device=dev),
+            torch.zeros(B + 1, H, T, 2 * D, dtype=torch.bfloat16, device=dev),
+        )
+
+    def run(a):
+        corr, kg = caches()
+        o = kda_recoverssm_verify(
+            a["q"],
+            a["k"],
+            a["v"],
+            a["g"],
+            a["beta"],
+            A_log,
+            dt,
+            -5.0,
+            state,
+            corr,
+            kg,
+            qsl,
+            sidx,
+            T,
+            a["out"],
+        )
+        torch.cuda.synchronize()
+        return o, corr, kg
+
+    ref_out, ref_corr, ref_kg = run(acts)
+    ref_out = ref_out.clone()
+
+    compact = acts[name]
+    # sentinel fill: output rows the kernel fails to store stay visibly wrong
+    store = torch.full(
+        ((tot - 1) * stride + row,), 7.0, dtype=compact.dtype, device=dev
+    )
+    inner = compact.stride()[2:]
+    view = store.as_strided(compact.shape, (store.numel(), stride, *inner))
+    if name != "out":  # (acts["out"] already holds the reference output)
+        view.copy_(compact)
+    strided = dict(acts, **{name: view})
+    out, corr, kg = run(strided)
+    if name == "out":
+        assert out.data_ptr() == view.data_ptr()
+    assert torch.equal(out, ref_out), f"output mismatch with strided {name}"
+    assert torch.equal(corr, ref_corr), f"correction mismatch with strided {name}"
+    assert torch.equal(kg, ref_kg), f"kg mismatch with strided {name}"
+    # compact reference -> 32-bit build; strided view -> 64-bit build
+    assert wide_addr_spy == [False, True]
