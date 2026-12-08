@@ -28,6 +28,7 @@ def materialize_fused_moe_weights(
 
     from ......fused_moe.api import (
         CuteDslConfig,
+        FireflyNvfp4Config,
         MoEWeightPack as FusedMoEWeightPack,
         PrimsTsConfig,
         QuantFormat,
@@ -129,6 +130,24 @@ def materialize_fused_moe_weights(
                 device=weights.w13.device,
             )
             pack.prepare_for("cute_dsl", view)
+            continue
+
+        if quant.pair == (QuantFormat.NVFP4, QuantFormat.NVFP4) and isinstance(
+            backend_cfg, FireflyNvfp4Config
+        ):
+            if "firefly_nvfp4" in pack.native_views:
+                continue
+            view = FireflyNvfp4Config.prepare_weights(
+                weights.w13,
+                weights.w2,
+                quant=quant,
+                num_local_experts=num_local,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+                activation=moe_config.activation,
+                device=weights.w13.device,
+            )
+            pack.prepare_for("firefly_nvfp4", view)
             continue
 
         if quant.pair in prims_ts_pairs and isinstance(backend_cfg, PrimsTsConfig):
