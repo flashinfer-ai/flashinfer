@@ -1461,9 +1461,7 @@ _DIRECT_FACTOR_CASES = {
 
 
 @pytest.mark.parametrize("case", sorted(_DIRECT_FACTOR_CASES))
-def test_splitkv_direct_applies_the_sink_factor(
-    direct_device, splitkv_domains, case
-):
+def test_splitkv_direct_applies_the_sink_factor(direct_device, splitkv_domains, case):
     """Per (row, head) the output with sinks is the output with sinks -inf (the
     same program with no sink mass) times the FP64 sink factor
     ``1 / (1 + exp(sink - LSE))``, within two BF16 units; padded rows hold +0 in
@@ -1775,9 +1773,7 @@ def test_splitkv_direct_takes_no_scratch(direct_device, splitkv_domains, monkeyp
     sink = _direct_sinks(seq_lens, 1, 0)
 
     def decode(**kwargs):
-        return _cake(
-            query, kv_cache, block_tables, seq_lens, 1024, sink=sink, **kwargs
-        )
+        return _cake(query, kv_cache, block_tables, seq_lens, 1024, sink=sink, **kwargs)
 
     decode()
     decode(stateless=True)
@@ -1884,7 +1880,9 @@ def test_splitkv_direct_binding_declares_the_rendered_kernel():
             cake_module.MODULES[program]["device"]
         ).read_text()
         parameters = re.escape(f"kernel_{program}") + r"\(([^)]*)\)"
-        declared = re.findall(r'extern "C" __global__ void ' + parameters + ";", binding)
+        declared = re.findall(
+            r'extern "C" __global__ void ' + parameters + ";", binding
+        )
         defined = re.findall(r"\bvoid\s+" + parameters + r"\s*\{", unit)
         assert len(declared) == 1 and len(defined) == 1, program
         assert declared[0].split() == defined[0].split(), program
@@ -1933,7 +1931,9 @@ def test_splitkv_direct_binding_rejects_more_rows_and_a_misaligned_output(
         launch(_nan_out(query), cake_module._SPLITKV_DIRECT_MAX_ROWS + 1)
 
     numel = expected.numel()
-    buffer = torch.full((numel + 16,), float("nan"), dtype=torch.bfloat16, device="cuda")
+    buffer = torch.full(
+        (numel + 16,), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
     shifted = buffer[8 : 8 + numel].view(expected.shape)
     assert shifted.data_ptr() % 32 == 16
     with pytest.raises(ValueError, match="32-byte aligned"):

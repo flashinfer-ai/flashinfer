@@ -4112,7 +4112,9 @@ def test_trtllm_mla_blackwell_splitkv_direct_follows_the_pdl_contract(
     )
     consumer = load_inline(
         name="test_trtllm_mla_blackwell_pdl_consumer",
-        cpp_sources=["void copy_after_wait_launch(torch::Tensor dst, torch::Tensor src);"],
+        cpp_sources=[
+            "void copy_after_wait_launch(torch::Tensor dst, torch::Tensor src);"
+        ],
         cuda_sources=[_PDL_CONSUMER_SOURCE],
         functions=["copy_after_wait_launch"],
         verbose=False,
