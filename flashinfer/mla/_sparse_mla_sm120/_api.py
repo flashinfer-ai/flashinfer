@@ -920,8 +920,10 @@ class _SparseMLAPagedAttentionRunner:
         NVFP4 sparse-MLA kernels with their own planners: any positive main
         / extra page size (16-byte multiple page stride), 8, 16, 32, 48, 64,
         80, 96, 112 or 128 query heads, the ``run()`` contract below, and
-        wrapper-owned grow-only split scratch (warm every shape before CUDA
-        graph capture).  For every token count
+        wrapper-owned grow-only split scratch for eager calls. Warm every
+        shape before CUDA graph capture. Both Cake routes allocate omitted
+        scratch and LSE in the graph's private memory pool during capture.
+        For every token count
         ``flashinfer.mla.cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel``
         picks between the split decode and the single-launch prefill kernel
         (one CTA per token and 16 / 32 / 64-head block over all of its
@@ -1059,6 +1061,7 @@ class _SparseMLAPagedAttentionRunner:
         positions: torch.Tensor,
         cos_sin: torch.Tensor,
         output_scales: torch.Tensor,
+        impl: str = "auto",
         **kwargs,
     ) -> Optional[torch.Tensor]:
         """Experimental V4 sparse MLA with fused Q RoPE and FP8 output.
@@ -1074,9 +1077,26 @@ class _SparseMLAPagedAttentionRunner:
         Decode each scale as exp2(output_scales.float() - 127), repeat it
         over its 32 features, and multiply by output.float(). The context
         is rounded to BF16 before FP32 inverse RoPE and FP8 quantization.
-        The caller handles Q normalization and learned projections.
+        The attention-side fusion follows FlashMLA decode with
+        ``enable_q_norm=False``: Q RoPE -> BF16 -> sparse attention with sink
+        normalization -> BF16 context -> inverse RoPE -> FP8 cast. Q RMSNorm,
+        learned projections, KV cache construction and sparse-index selection
+        are caller operations. This API stores contiguous output and scale
+        tensors rather than FlashMLA's projection-grouped scale layout.
 
-        Requires backend="sparse" and an FP8 cache; full-BF16 attention plans are unsupported.
+        ``impl="decode-splitkv"`` divides selected KV across CTA clusters and
+        merges their partial contexts inside the attention launch. ``"decode"``
+        reuses the pipelined prefill backbone without splitting KV.
+        ``impl="auto"`` chooses by head-task parallelism and SM wave counts.
+        Very small footer workloads retain the legacy decode path.
+        Explicit ``"decode-splitkv"`` and ``"decode"`` support DSv4.1 footer
+        pages and flat inline FP8 KV, with FP8 compute, contiguous indices
+        and H=8/16/32/64.
+
+        NVFP4 caches use the same decode and prefill selection as ``run``.
+        Split decode fuses inverse RoPE and FP8 output into the final merge.
+
+        Requires backend="sparse"; full-BF16 attention plans are unsupported.
         Other keyword arguments follow ``run``, including sinks, sparse
         lengths, extra cache and LSE. Warm up before CUDA graph capture;
         replay reads the current positions and sparse inputs.
@@ -1084,8 +1104,6 @@ class _SparseMLAPagedAttentionRunner:
         """
         if self._backend != "sparse":
             raise ValueError("run_mega requires backend='sparse'")
-        if self._kv_cache_format != "fp8":
-            raise ValueError("run_mega requires an FP8 cache")
         if q.ndim != 3 or q.shape[-1] != 512 or self._d_v != 512:
             raise ValueError("run_mega requires q [T,H,512] and d_v=512")
         if output.dtype != torch.float8_e4m3fn:
@@ -1103,6 +1121,7 @@ class _SparseMLAPagedAttentionRunner:
             q,
             sm_scale,
             mega=(positions, cos_sin, output.view(torch.uint8), output_scales),
+            impl=impl,
             **kwargs,
         )
 
@@ -1124,6 +1143,7 @@ class _SparseMLAPagedAttentionRunner:
         mid_out: Optional[torch.Tensor] = None,
         mid_lse: Optional[torch.Tensor] = None,
         prefill_impl: Optional[str] = None,
+        impl: str = "auto",
         return_lse: bool = False,
         lse_scale: float = 1.0,
     ) -> Optional[torch.Tensor]:
@@ -1135,7 +1155,8 @@ class _SparseMLAPagedAttentionRunner:
 
         Mutates ``output`` and an LSE buffer in place. When ``out_lse`` is
         passed, that buffer is used; otherwise the wrapper uses an internal
-        lazily-sized buffer. When ``return_lse=True``, returns a view into the
+        lazily-sized buffer (graph-private for Cake capture). When
+        ``return_lse=True``, returns a view into the
         LSE buffer sized to the actual ``num_tokens``; otherwise returns
         ``None``.
 
@@ -1150,8 +1171,16 @@ class _SparseMLAPagedAttentionRunner:
         or as 4-D ``[num_tokens, 1, num_heads, head_dim]`` (some callers carry
         a singleton s_q dim); the 4-D form is squeezed in place. Calls that
         dispatch to a decode kernel consume split-K scratch: caller-supplied
-        via ``mid_out``/``mid_lse`` when given, otherwise buffers cached on
-        the runner.
+        via ``mid_out``/``mid_lse`` when given. Omitted scratch comes from the
+        runner cache or, during Cake capture, the graph's private memory pool.
+
+        ``impl`` accepts ``"auto"`` (default), ``"decode-splitkv"`` or
+        ``"decode"``. For DSv4.1 footer pages or flat inline FP8 KV with H=8/16/32/64,
+        auto selects by query/head-task parallelism relative to SM count and
+        the number of resident CTA waves. ``"decode"`` uses the pipelined
+        backbone; ``"decode-splitkv"`` uses local KV chunks and an in-kernel
+        cluster merge. Explicit choices require this format and cannot be combined with a
+        ``prefill_impl`` override. Other formats retain their existing auto policy.
 
         ``prefill_impl`` (``None``/``"auto"``/``"swapab"``/``"mg"``) overrides
         the prefill-kernel selection for calls that dispatch to prefill;
@@ -1165,6 +1194,10 @@ class _SparseMLAPagedAttentionRunner:
         ``[num_tokens, topk]`` or ``[num_tokens, 1, topk]``; the singleton
         query axis is normalized before planning and launch.
         """
+        if impl not in ("auto", "decode-splitkv", "decode"):
+            raise ValueError("impl must be auto, decode-splitkv, or decode")
+        if self._backend != "sparse" and impl != "auto":
+            raise ValueError("impl overrides require backend='sparse'")
         if self._backend == "cake" and self._kv_cache_format == "fp8":
             from .cake_dsv41_mixed import wrapper_run as cake_dsv41_wrapper_run
 
@@ -1228,6 +1261,7 @@ class _SparseMLAPagedAttentionRunner:
             mid_out=mid_out,
             mid_lse=mid_lse,
             prefill_impl=prefill_impl,
+            impl=impl,
             return_lse=return_lse,
             lse_scale=lse_scale,
         )

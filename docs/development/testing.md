@@ -19,12 +19,12 @@ must not require a GPU; GPU lanes exclude them. Docs-only PRs run no tests, and
 
 ## Sharded test runner
 
-Run `pytest --confcutdir=tests/test_sharding tests/test_sharding/` for the
+Run `pytest --confcutdir=tests/infra/test_sharding tests/infra/test_sharding/` for the
 CPU-only coordinator suite.
 
 The default is one worker per visible GPU. H100 PR CI uses
 `--workers-per-gpu 2` (eight workers on four GPUs); other lanes keep the default.
-Locally, use `scripts/task_run_unit_tests.sh --workers-per-gpu 2` for sharing or
+Locally, use `scripts/infra/task_run_unit_tests.sh --workers-per-gpu 2` for sharing or
 `--workers N` for a total count. Workers share the JIT compilation budget.
 The script prepares a CI container: it installs the Python requirements and the
 local package, and runs `apt-get` when `jq` is missing. Run it in a disposable
@@ -62,7 +62,7 @@ contention estimates as optimistic.
 Allocation telemetry defaults to a 5-second interval (`RESOURCE_MONITOR_INTERVAL`);
 per-batch sampling defaults to 2 seconds (`MEMORY_MONITOR_INTERVAL`).
 `resource_monitor.py` separates sampling, CSV persistence, and aggregation;
-allocation/batch monitors share `scripts/test_sharding/host_cpu.py` readers.
+allocation/batch monitors share `scripts/infra/test_sharding/host_cpu.py` readers.
 Unavailable per-process GPU memory stays unknown and marks source summaries
 partial; `memory_summary.csv` leaves maxima blank without valid observations.
 Host rows flush before GPU queries, whose costs appear in `sampler.csv`.
@@ -122,6 +122,13 @@ Common architecture checks for specific kernel paths:
 
 These checks do not replace an API's backend-support checks or its dtype and
 shape requirements.
+
+The H100 CI lane requires external FlashAttention-3. Its x86-64 CUDA 12.9 image
+builds the Hopper package from upstream commit `203b9b3` (FA3 PR #1851), which
+provides the public `return_attn_probs`/LSE API used by parallel attention.
+The v2.8.3 release tags lack that API. Image validation checks both entrypoints;
+GPU parallel-attention tests validate their output and LSE behavior. Missing FA3
+remains a test failure on supported hardware, including with older images.
 
 For example, guard a Hopper-specific test with:
 

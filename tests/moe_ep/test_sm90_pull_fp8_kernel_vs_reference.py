@@ -8,11 +8,8 @@ payloads, in both ``per_tensor`` and ``blockwise`` scale modes and both native
 and swap-AB geometries.  Tolerances follow the drop's ``mega_runner``
 validation (atol/rtol 1e-2 with inputs conditioned to O(1) outputs).
 
-Process isolation: the SM90 and SM100 kernel trees share top-level module
-names (``common``, ``src``, ``moe_nvfp4_swapab``) and are mutually exclusive
-per process.  This file therefore imports the SM90 tree only inside test
-bodies (guarded), is EXCLUDED from run_tests.sh's ``unit`` target, and runs in
-its own pytest process via the ``oracle_sm90`` target::
+This file is excluded from run_tests.sh's ``unit`` target. Run its single-rank
+checks separately with ``MEGA_NO_DIST=1`` through ``oracle_sm90``::
 
     bash tests/moe_ep/run_tests.sh oracle_sm90
 
@@ -33,12 +30,10 @@ FP8_BLOCK_K = 128  # Fp8BlockScaleK (re-asserted via the package boundary below)
 
 
 def _sm90_tree():
-    """Import the SM90 kernel package, skipping if the SM100 tree owns us."""
+    """Import the SM90 adapter, skipping if its runtime is unavailable."""
     try:
-        import flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel as pkg
+        import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe as pkg
     except RuntimeError as exc:
-        # shim/_paths sibling-tree exclusivity guard: another test already
-        # loaded the SM100 kernel modules into this process.
         pytest.skip(f"SM90 kernel tree unavailable in this process: {exc}")
     return pkg
 
@@ -167,6 +162,30 @@ def test_shim_config_validation():
     with pytest.raises(ValueError, match="blockwise"):
         pkg.MegaMoEHopperFp8Config(
             **{**base, "fp8_scale_mode": "blockwise", "hidden": 1088}
+        )
+    # Blockwise forms one 1x128 FC2-activation scale per task tile: N=256
+    # native / M=256 swap-AB tiles, no ping-pong.
+    bw = {**base, "fp8_scale_mode": "blockwise"}
+    pkg.MegaMoEHopperFp8Config(**{**bw, "mma_tiler_mnk": (64, 256, 128)})
+    pkg.MegaMoEHopperFp8Config(
+        **{**bw, "swap_ab": True, "mma_tiler_mnk": (256, 8, 128)}
+    )
+    for geometry in (
+        {"mma_tiler_mnk": (64, 128, 128)},
+        {"swap_ab": True, "mma_tiler_mnk": (128, 32, 128)},
+        {"swap_ab": True, "pingpong": True, "mma_tiler_mnk": (128, 32, 128)},
+    ):
+        with pytest.raises(ValueError, match="128 output channels"):
+            pkg.MegaMoEHopperFp8Config(**{**bw, **geometry})
+    # deterministic needs the separate TopkReduce and the single-node path.
+    assert pkg.MegaMoEHopperFp8Config(**{**base, "deterministic": True}).deterministic
+    with pytest.raises(ValueError, match="deterministic"):
+        pkg.MegaMoEHopperFp8Config(
+            **{**base, "deterministic": True, "in_kernel_fc2_reduce": True}
+        )
+    with pytest.raises(ValueError, match="deterministic"):
+        pkg.MegaMoEHopperFp8Config(
+            **{**base, "deterministic": True, "enable_nccl_gin": True}
         )
     # swap-AB default geometry is valid.
     swab = dataclasses.replace(cfg, swap_ab=True, mma_tiler_mnk=(256, 32, 128))
