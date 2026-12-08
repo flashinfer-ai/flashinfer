@@ -3,6 +3,7 @@
 import ast
 import configparser
 import fnmatch
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,12 +51,89 @@ def test_gpu_launching_files_declare_resources():
         )
         if (
             uses_cuda
-            and launchers & names
+            and (
+                launchers & names
+                or any(
+                    isinstance(node, ast.Constant) and node.value == "torchrun"
+                    for node in ast.walk(tree)
+                )
+            )
             and not {"gpu_resources", "gpu_cases"} & names
         ):
             missing.append(str(path.relative_to(ROOT)))
     assert not missing, "GPU-launching files lack resource declarations:\n" + "\n".join(
         missing
+    )
+
+
+def test_device_guards_and_external_rank_cases_declare_resources():
+    missing = []
+    for path in (ROOT / "tests").rglob("test_*.py"):
+        if {"cpu", "infra", "experimental", "test_helpers"} & set(
+            path.relative_to(ROOT / "tests").parts
+        ):
+            continue
+        source = path.read_text()
+        tree = ast.parse(source)
+        lines = source.splitlines()
+        module_marks = [
+            statement.value
+            for statement in tree.body
+            if isinstance(statement, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "pytestmark"
+                for target in statement.targets
+            )
+        ]
+        for function in tree.body:
+            if not isinstance(
+                function, ast.FunctionDef
+            ) or not function.name.startswith("test_"):
+                continue
+            text = "\n".join(lines[function.lineno - 1 : function.end_lineno])
+            decorators = " ".join(
+                ast.unparse(value) for value in function.decorator_list
+            )
+            guarded_devices = re.search(r"device_count\(\)\s*<\s*2", text + decorators)
+            secondary_device = any(
+                isinstance(node, ast.Constant)
+                and node.value == "cuda:1"
+                or isinstance(node, ast.Call)
+                and ast.unparse(node.func)
+                in {"torch.cuda.device", "torch.cuda.set_device"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == 1
+                for node in ast.walk(function)
+            )
+            external_ranks = any(
+                isinstance(value, ast.Name) and value.id == "requires_dist"
+                for value in function.decorator_list
+            )
+            self_launcher = re.search(r"device_count\(\)\s*<", text) and any(
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func).split(".")[-1]
+                in {
+                    "spawn",
+                    "start_processes",
+                    "run_processes",
+                    "multi_process_parallel",
+                }
+                for node in ast.walk(function)
+            )
+            if not (
+                guarded_devices and secondary_device or external_ranks or self_launcher
+            ):
+                continue
+            declarations = " ".join(
+                [decorators, *(ast.unparse(value) for value in module_marks)]
+            )
+            if not any(
+                value in declarations for value in ("gpu_resources", "gpu_cases")
+            ):
+                missing.append(f"{path.relative_to(ROOT)}::{function.name}")
+    assert not missing, (
+        "Multi-device/rank cases lack resource declarations:\n" + "\n".join(missing)
     )
 
 

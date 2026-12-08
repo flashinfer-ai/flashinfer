@@ -894,6 +894,7 @@ def _full_transformed_weights(total_experts: int, device: torch.device):
     return make_sm90_push_weights(w13, w2)
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("field", ["grouped_combine", "dedup_dispatch"])
 def test_ep2_layout_fingerprint_mismatch_fails_fast(field: str) -> None:
@@ -921,6 +922,7 @@ def test_ep2_layout_fingerprint_mismatch_fails_fast(field: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_protocol_optimizations_are_bitwise_transparent() -> None:
     import torch.distributed as dist
@@ -965,6 +967,7 @@ def test_ep2_protocol_optimizations_are_bitwise_transparent() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_deterministic_round_skew() -> None:
     import torch.distributed as dist
@@ -1000,6 +1003,7 @@ def test_ep2_deterministic_round_skew() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "all_remote", "uneven"])
 def test_ep2_forward_edge_routes(mode: str) -> None:
@@ -1055,6 +1059,7 @@ def test_ep2_forward_edge_routes(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_graph_replay() -> None:
     import torch.distributed as dist
@@ -1134,6 +1139,7 @@ def test_ep2_graph_replay() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_soak() -> None:
     import torch.distributed as dist

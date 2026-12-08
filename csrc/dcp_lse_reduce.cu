@@ -111,7 +111,8 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
                           const at::Tensor& workspace, int64_t cp_rank, int64_t cp_size,
                           bool is_lse_base_on_e, const std::string& group_name,
                           const std::optional<at::Tensor>& mask) {
-#ifdef NCCL_HAS_DEVCOMM
+// PyTorch 2.13 exposes device support without defining NCCL_HAS_DEVCOMM.
+#if defined(NCCL_HAS_SYMMEM_DEVICE_SUPPORT) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   TORCH_CHECK(partial_o.is_cuda(), "partial_o must be a CUDA tensor");
   TORCH_CHECK(partial_lse.is_cuda(), "partial_lse must be a CUDA tensor");
   TORCH_CHECK(workspace.is_cuda(), "workspace must be a CUDA tensor");

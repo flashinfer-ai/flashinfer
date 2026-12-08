@@ -1019,6 +1019,7 @@ def test_probe_cpu_device_records_error():
     assert "CUDA device" in t.probe_error
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_probe_default_device_uses_current():
     if torch.cuda.device_count() < 2:
         pytest.skip("needs >= 2 GPUs")
