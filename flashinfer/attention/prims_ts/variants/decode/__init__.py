@@ -60,7 +60,9 @@ from ...common.paged_kv import (
     NativePagedKVCache,
     PagedKVCache,
     PagedKVScaleFactors,
+    normalize_native_paged_kv_cache,
     normalize_paged_kv_cache_views,
+    normalize_paged_kv_scale_factors,
     validate_block_table_metadata,
 )
 from .validation import (
@@ -95,7 +97,7 @@ from .launch import (
     resolve_decode_workspace_layout,
     validate_decode_run_metadata_values,
 )
-from .plan import DecodePlanState, prepare_batch_decode_plan
+from .plan import DecodePlanState, detect_kv_cache_layout, prepare_batch_decode_plan
 
 if TYPE_CHECKING:
     pass
@@ -253,16 +255,17 @@ def get_prims_ts_batch_decode_workspace_size(
 class PrimsTSBatchDecodePlan:
     """Validated dense-page-table PrimTS state for framework hot paths.
 
-    The plan retains the K/V cache and scale tensors, dense block-table storage, compiled
-    callables, and typed workspace views validated at construction. Block-table
+    The plan retains dense block-table storage, compiled callables, and typed
+    workspace views validated at construction. K/V and their scale factors are
+    run arguments with the prepared dtype, layout and contiguity. Block-table
     and sequence-length values may change between completed launches, which is
     the contract needed by QToken-KvBlock-Sparse-Attention metadata builders. Query and output storage may
     also change, but must preserve the exact shape, dtype, device, and strides
     proven by the representative tensors passed to
     :func:`prepare_prims_ts_batch_decode_with_kv_cache`.
 
-    ``run`` deliberately omits repeated cache-stride validation, workspace
-    rebinding, and semantic-policy resolution. Storage overlap is not checked
+    ``run`` checks per-run K/V (``check_kv``) but omits workspace rebinding
+    and semantic-policy resolution; ``run_unchecked`` skips the K/V checks. Storage overlap is not checked
     during preparation or execution. The framework must keep retained tensors
     alive, keep output/workspace disjoint from the inputs and each other, and
     not mutate metadata concurrently with a launch or replay that reads it.
@@ -276,16 +279,25 @@ class PrimsTSBatchDecodePlan:
     q_dtype: torch.dtype
     out_dtype: torch.dtype
     head_dim: int
-    cache: NativePagedKVCache
-    k_sf_cache: torch.Tensor
-    v_sf_cache: torch.Tensor
-    k_sf_strides: tuple[int, int, int]
-    v_sf_strides: tuple[int, int, int]
+    kv_layout: Literal["HND", "NHD"]
+    kv_dtype: torch.dtype
+    v_dtype: torch.dtype
+    # HND (Hkv, storage_page_size, storage_head_dim) of the K/V views.
+    kv_shape: tuple[int, int, int]
+    nvfp4_interleaved_kv: bool
+    strided_scale_rows: bool
+    # Flat 2-D TensorMaps, compiled in at preparation, need contiguous caches.
+    flat_kv: bool
+    flat_kv_scales: bool
+    # Compact HND/NHD K/V storage the kernels were compiled for, when detected.
+    kv_cache_layout: Optional[str]
     seq_lens_kv: torch.Tensor
     qo_indptr: Optional[torch.Tensor]
     block_table: torch.Tensor
     q_token_kv_block_sparse_page_memberships: torch.Tensor
     workspace: DecodeWorkspaceViews
+    # Unread scale arguments for K/V without separate NVFP4 scale tensors.
+    scale_placeholder: torch.Tensor
     compiled_main: Callable[..., object]
     compiled_reducer: Optional[Callable[..., object]]
     softmax_scale: GlobalScale
@@ -306,8 +318,10 @@ class PrimsTSBatchDecodePlan:
     def run(
         self,
         query: torch.Tensor,
+        kv_cache: PagedKVCache,
         *,
         out: torch.Tensor,
+        kv_scale_factors: Optional[PagedKVScaleFactors] = None,
         softmax_scale: Optional[GlobalScale] = None,
         output_scale: Optional[GlobalScale] = None,
         lse: Optional[torch.Tensor] = None,
@@ -369,6 +383,7 @@ class PrimsTSBatchDecodePlan:
             enabled=self.use_attention_sinks,
             validate=validate,
         )
+        kv_tensors = self.check_kv(kv_cache, kv_scale_factors)
         result = self.run_unchecked(
             query,
             out,
@@ -376,8 +391,69 @@ class PrimsTSBatchDecodePlan:
             output_scale,
             lse=lse,
             attention_sinks=attention_sinks,
+            kv_tensors=kv_tensors,
         )
         return (result, lse) if return_lse else result
+
+    def check_kv(
+        self,
+        kv_cache: PagedKVCache,
+        kv_scale_factors: Optional[PagedKVScaleFactors] = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Check per-run K/V (and scales) against what the plan was prepared for.
+
+        Returns the launch tensors: (K, V) or (K, V, K_SF, V_SF).
+        """
+        separate_scales = self.kv_dtype == torch.uint8 and not self.nvfp4_interleaved_kv
+        if (kv_scale_factors is not None) != separate_scales:
+            raise ValueError(
+                "kv_scale_factors must be given exactly when the plan was "
+                "prepared with separate NVFP4 scale tensors"
+            )
+        cache = normalize_native_paged_kv_cache(
+            kv_cache, expected_device=self.device, kv_layout=self.kv_layout
+        )
+        k_cache, v_cache = cache.k_cache, cache.v_cache
+        if (
+            k_cache.dtype != self.kv_dtype
+            or v_cache.dtype != self.v_dtype
+            or tuple(k_cache.shape[1:]) != self.kv_shape
+        ):
+            raise ValueError("kv_cache must keep the prepared dtype and HND shape")
+        if self.flat_kv and not (
+            k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+            # Flat TensorMaps address token-head rows with Int32.
+            and k_cache.numel() // k_cache.shape[3] < (1 << 31)
+        ):
+            raise ValueError("this plan was prepared for flat (contiguous) K/V caches")
+        k_sf_cache, v_sf_cache, _, _ = normalize_paged_kv_scale_factors(
+            kv_scale_factors,
+            k_cache=k_cache,
+            logical_head_dim=self.head_dim,
+            interleaved=self.nvfp4_interleaved_kv,
+            strided_rows=self.strided_scale_rows,
+        )
+        if self.flat_kv_scales and not (
+            k_sf_cache.is_contiguous() and v_sf_cache.is_contiguous()
+        ):
+            raise ValueError("this plan was prepared for contiguous scale factors")
+        if self.kv_cache_layout is not None and self.kv_cache_layout != (
+            detect_kv_cache_layout(
+                k_cache,
+                v_cache,
+                k_sf_cache,
+                v_sf_cache,
+                num_kv_heads=k_cache.shape[1],
+                storage_page_size=k_cache.shape[2],
+                uses_scale_tensors=kv_scale_factors is not None,
+            )
+        ):
+            raise ValueError(f"this plan was prepared for {self.kv_cache_layout} K/V")
+        kv_tensors: tuple[torch.Tensor, ...] = (k_cache, v_cache)
+        if kv_scale_factors is not None:
+            kv_tensors += (k_sf_cache, v_sf_cache)
+        return kv_tensors
 
     def run_unchecked(
         self,
@@ -388,12 +464,26 @@ class PrimsTSBatchDecodePlan:
         direct_q1_inputs: Optional[tuple[Optional[torch.Tensor], ...]] = None,
         lse: Optional[torch.Tensor] = None,
         attention_sinks: Optional[torch.Tensor] = None,
+        *,
+        kv_tensors: tuple[torch.Tensor, ...],
     ) -> torch.Tensor:
-        """Launch state already proven by a framework-owned outer plan."""
+        """Launch state already proven by a framework-owned outer plan.
+
+        ``kv_tensors`` are HND (K, V) views, plus (K_SF, V_SF) for separate
+        NVFP4 scale factors.
+        """
 
         q_offsets = (
             self.workspace.cu_seqlens_q if self.qo_indptr is None else self.qo_indptr
         )
+        k_cache, v_cache = kv_tensors[:2]
+        if len(kv_tensors) == 4:
+            k_sf_cache, v_sf_cache = kv_tensors[2:]
+            k_sf_strides = k_sf_cache.stride()[:3]
+            v_sf_strides = v_sf_cache.stride()[:3]
+        else:
+            k_sf_cache = v_sf_cache = self.scale_placeholder
+            k_sf_strides = v_sf_strides = (0, 0, 0)
         direct_inputs = (
             self.direct_q1_inputs if direct_q1_inputs is None else direct_q1_inputs
         )
@@ -408,10 +498,10 @@ class PrimsTSBatchDecodePlan:
         out_view = out.view(-1, out.shape[-2], out.shape[-1])
         self.compiled_main(
             query_view,
-            self.cache.k_cache,
-            self.cache.v_cache,
-            self.k_sf_cache,
-            self.v_sf_cache,
+            k_cache,
+            v_cache,
+            k_sf_cache,
+            v_sf_cache,
             out_view,
             None,
             None if lse is None else lse.view(-1, lse.shape[-1]),
@@ -425,17 +515,13 @@ class PrimsTSBatchDecodePlan:
             self.workspace.attention_sinks
             if attention_sinks is None
             else attention_sinks,
-            self.cache.num_physical_pages,
-            self.cache.k_page_stride,
-            self.cache.k_head_stride,
-            self.cache.k_token_stride,
-            self.cache.v_page_stride,
-            self.cache.v_head_stride,
-            self.cache.v_token_stride,
-            self.k_sf_strides[0],
-            self.v_sf_strides[0],
-            *self.k_sf_strides[1:],
-            *self.v_sf_strides[1:],
+            k_cache.shape[0],
+            *k_cache.stride()[:3],
+            *v_cache.stride()[:3],
+            k_sf_strides[0],
+            v_sf_strides[0],
+            *k_sf_strides[1:],
+            *v_sf_strides[1:],
             softmax_scale,
             output_scale,
             self.requested_splits,
@@ -721,9 +807,10 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
 ) -> PrimsTSBatchDecodePlan:
     """Validate and prepare a reusable dense-block-table PrimTS launch.
 
-    This setup API is intended for frameworks that keep K/V, block-table
-    metadata, and workspace storage stable while changing their values between launches.
-    Call :meth:`PrimsTSBatchDecodePlan.run` on the hot path.  The returned plan
+    This setup API is intended for frameworks that keep block-table metadata
+    and workspace storage stable while changing their values between launches.
+    Call :meth:`PrimsTSBatchDecodePlan.run` with each layer's K/V on the hot
+    path.  The returned plan
     is CUDA-graph compatible as long as captured tensor storage remains alive.
 
     Output and workspace must be disjoint from each other and from all inputs.
@@ -735,7 +822,8 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         Fixed ``[B, Hq, D]`` or ``[B, SQ, Hq, D]`` query, or packed
         ``[total_q, Hq, D]`` query when ``qo_indptr`` is supplied.
     kv_cache : torch.Tensor or tuple[torch.Tensor, torch.Tensor]
-        Combined or separate HND paged K/V storage.
+        Combined or separate HND paged K/V storage. It sets the K/V dtype,
+        layout and contiguity; runs pass their own K/V with that layout.
     workspace_buffer : torch.Tensor
         Caller-owned byte workspace, zero-initialized before the first launch
         for this semantic configuration.

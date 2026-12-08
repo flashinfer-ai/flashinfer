@@ -74,9 +74,10 @@ class QTokenKvBlockSparsePagedTSWrapper:
 
     :meth:`plan` fixes query grouping, K/V capacity, dtypes, and the single
     caller-owned workspace. It must run outside CUDA Graph capture. The first
-    eager :meth:`run` binds the live tensor ABI, compiles the selected PrimTS
-    kernels, and initializes split-KV scratch. Later runs rebuild compact
-    routes from the current indexer output and are CUDA-graph capturable.
+    :meth:`run` binds the live tensor ABI and compiles the selected PrimTS
+    kernels; runs rebuild compact routes from the current indexer output and
+    are CUDA-graph capturable. K/V are launch arguments, so one wrapper serves
+    every layer.
 
     One wrapper revision owns mutable route and split-KV workspace. Runs must
     therefore be ordered on one stream or externally synchronized; unordered
@@ -386,9 +387,14 @@ class QTokenKvBlockSparsePagedTSWrapper:
         partial causal tail; score masking does not sanitize NaN/Inf padding
         in V. Attention does not clear cache padding itself.
 
-        Run once eagerly after :meth:`plan`; capture only subsequent calls with
-        stable tensor storage. A changed packed extent or retained K/V/offset
-        storage triggers a new preparation outside capture. ``sm_scale`` and
+        A run may be captured, a wrapper's first included, once the same
+        configuration has run eagerly on this workspace (for example a capture
+        warmup): that run compiled the kernels and zeroed the workspace state,
+        so preparation inside capture is host-only. K/V are launch arguments,
+        so one preparation serves every layer. A changed packed extent or
+        retained offset storage triggers a new preparation; K/V must keep the
+        prepared dtype, contiguity and HND/NHD storage (call ``plan()`` again to
+        change them). ``sm_scale`` and
         ``v_scale`` are live launch scalars, so frameworks may update Q/K and V
         dequantization scales without rebuilding the capacity plan. Each scale
         independently accepts a host float or a contiguous CUDA FP32 tensor
@@ -442,12 +448,15 @@ class QTokenKvBlockSparsePagedTSWrapper:
 
         validate : bool, optional
             Validate tensor metadata and prepare changed bindings (default True).
-            Set False only after a successful validated run with the same plan.
-            All tensors must preserve their validated shapes, strides, devices,
-            dtypes and alignment; K/V, kv_scale_factors and qo_indptr must also
-            retain their storage (unchecked runs reuse the validated bindings).
-            Contents may change, and Q, indexer, table, per-token metadata and out
-            may use replacement storage with the same ABI. Scale overrides are
+            False skips the checks on runs that reuse the prepared plan;
+            preparing a plan (e.g. the first run after plan()) always validates.
+            All tensors must keep the prepared run's shapes, strides, devices,
+            dtypes and alignment, except that K/V (and kv_scale_factors) may
+            change page count and strides but not contiguity, HND/NHD layout
+            or Int32 addressing; qo_indptr must also retain its storage
+            (unchecked runs reuse the validated binding). Contents may change,
+            and Q, K/V, kv_scale_factors, indexer, table, per-token metadata and
+            out may use replacement storage with the same ABI. Scale overrides are
             still checked. Revalidate after changing bindings or calling plan().
 
         Returns
@@ -459,11 +468,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         config = self.require_config()
         sm_scale = resolve_scale(sm_scale, config.sm_scale, "sm_scale", config.device)
         v_scale = resolve_scale(v_scale, config.v_scale, "v_scale", config.device)
-        if not validate:
-            if self.prepared_plan is None:
-                raise RuntimeError(
-                    "run with validate=True after plan() before validate=False"
-                )
+        if not validate and self.prepared_plan is not None:
             if out is None:
                 out = self.default_out
                 if out is None:
@@ -480,6 +485,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
                 out=out,
                 sm_scale=sm_scale,
                 v_scale=v_scale,
+                kv_tensors=(*paged_kv_cache, *(kv_scale_factors or ())),
             )
         if not isinstance(q, torch.Tensor):
             raise TypeError("q must be a torch.Tensor")
@@ -554,20 +560,6 @@ class QTokenKvBlockSparsePagedTSWrapper:
             )
 
         k_cache, v_cache = validate_paged_kv_cache(paged_kv_cache)
-        # Packed NVFP4 stores two E2M1 values per byte. Without separate scale
-        # tensors, each row also carries the token's D/16 E4M3 block scales.
-        cache_head_dim = config.head_dim
-        if config.kv_dtype == torch.uint8:
-            cache_head_dim = config.head_dim // 2 + (
-                config.head_dim // 16 if kv_scale_factors is None else 0
-            )
-        if (
-            k_cache.device != config.device
-            or k_cache.dtype != config.kv_dtype
-            or tuple(k_cache.shape[1:])
-            != (config.num_kv_heads, config.page_size, cache_head_dim)
-        ):
-            raise ValueError("paged_kv_cache does not match the planned HND cache ABI")
         required_columns = (
             config.max_seq_len_kv + config.page_size - 1
         ) // config.page_size
@@ -606,21 +598,29 @@ class QTokenKvBlockSparsePagedTSWrapper:
             tensor_abi_key(token_to_request),
             tensor_abi_key(query_positions),
             tensor_abi_key(out),
-            tensor_abi_key(k_cache, include_storage=True),
-            tensor_abi_key(v_cache, include_storage=True),
             tensor_abi_key(qo_indptr, include_storage=True),
-            *(
-                tensor_abi_key(scale, include_storage=True)
-                for scale in (kv_scale_factors or ())
-            ),
         )
         if self.prepared_plan is None or prepared_key != self.prepared_key:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "run once eagerly after changing the QToken tensor ABI"
-                )
             with self.plan_lock:
                 if self.prepared_plan is None or prepared_key != self.prepared_key:
+                    # Later runs check K/V against the prepared plan (check_kv).
+                    # Packed NVFP4 stores two E2M1 values per byte. Without
+                    # separate scale tensors, each row also carries the token's
+                    # D/16 E4M3 block scales.
+                    cache_head_dim = config.head_dim
+                    if config.kv_dtype == torch.uint8:
+                        cache_head_dim = config.head_dim // 2 + (
+                            config.head_dim // 16 if kv_scale_factors is None else 0
+                        )
+                    if (
+                        k_cache.device != config.device
+                        or k_cache.dtype != config.kv_dtype
+                        or tuple(k_cache.shape[1:])
+                        != (config.num_kv_heads, config.page_size, cache_head_dim)
+                    ):
+                        raise ValueError(
+                            "paged_kv_cache does not match the planned HND cache ABI"
+                        )
                     self.prepared_plan = prepare_q_token_kv_block_sparse_attention(
                         q,
                         paged_kv_cache,
@@ -655,6 +655,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
             out=out,
             sm_scale=sm_scale,
             v_scale=v_scale,
+            kv_tensors=(k_cache, v_cache, *(kv_scale_factors or ())),
         )
 
 
@@ -1046,13 +1047,12 @@ def prepare_q_token_kv_block_sparse_attention(
             if 2 * kv_bytes <= properties.L2_cache_size
             else 2 * properties.multi_processor_count
         )
-        # The counter is plan-owned so that no other plan sharing the workspace
-        # can disturb it; it is zero between launches (the last metadata CTA
-        # rearms it).
+        # The counter sits in the workspace's tail-anchored state, so plans
+        # sharing the buffer share it; the last metadata CTA rearms it to zero.
         metadata_plan = replace(
             metadata_plan,
             route_order=views.route_order,
-            route_order_counter=torch.zeros(1, dtype=torch.int32, device=query.device),
+            route_order_counter=attention_plan.workspace.route_order_counter,
             route_order_tail=route_order_tail,
         )
     return SparsePlan(
