@@ -175,6 +175,13 @@ def test_auto_routes_to_specialized_on_allowlist(stock_sentinel, m, n, k, seed):
     from flashinfer.gemm import specialized_fp8_blockwise_sm120 as specmod
 
     a, b, a_scale, b_scale = _gen_inputs(m, n, k, seed=seed * 1000 + m)
+    ctas = specmod._SINGLE_WAVE_CTAS.get((m, n, k))
+    if ctas is not None and specmod._sm_count(a.device) < ctas:
+        # fixed-grid launch that needs more SMs than this GPU has for one
+        # wave: auto declines it (cutlass serves the call)
+        with pytest.raises(stock_sentinel):
+            _call(a, b, a_scale, b_scale, backend="auto", out=_nan_out(m, n))
+        return
     ref = _reference(a, b, a_scale, b_scale)
     before = specmod.dispatch_stats.get("specialized", 0)
     out = _call(a, b, a_scale, b_scale, backend="auto", out=_nan_out(m, n))
