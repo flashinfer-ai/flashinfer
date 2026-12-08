@@ -63,6 +63,8 @@ def core_attention_nvfp4(
     bmm1_scale: float,
     bmm2_scale: float = 1.0,
     out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+    lengths: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     r"""SDSA core attention over an NVFP4 KV cache, computed in FP8.
 
@@ -113,6 +115,14 @@ def core_attention_nvfp4(
     out : Optional[torch.Tensor]
         BF16 ``[rows, num_heads, 256]``; allocated when ``None``.
 
+    lse : Optional[torch.Tensor]
+        float32 ``[rows, num_heads]``: when given, receives the base-2 log-sum-exp of each
+        row's scaled scores (``-inf`` for a row without keys, whose output is zero), as
+        decode context parallelism needs. Cake's ``mtp0`` kernel and trtllm-gen write it.
+    lengths : Optional[torch.Tensor]
+        int32 ``[rows]``, with ``lse``: each row's count of valid keys (the first entries
+        of ``positions``). Cake skips the tiles past it.
+
     Returns
     -------
     torch.Tensor
@@ -149,7 +159,24 @@ def core_attention_nvfp4(
         batch = block_table.shape[0]
         kernel = _cake.select_kernel(target, rows // batch, batch)
     # The kernels' module is loaded (built on first use) only for a call routed to one.
+    if lse is not None and kernel != _cake.MTP0:
+        kernel = _cake.TRTLLM_GEN  # only mtp0 writes the LSE
     if kernel != _cake.TRTLLM_GEN and _cake.module(target) is not None:
+        if lse is not None:
+            _cake.run_lse(
+                target,
+                query,
+                kv_cache,
+                positions,
+                block_table,
+                workspace_buffer[ZEROED_WORKSPACE_BYTES:],
+                bmm1_scale,
+                bmm2_scale,
+                out,
+                lse,
+                lengths,
+            )
+            return out
         _run_cake(
             target,
             kernel,
@@ -172,6 +199,7 @@ def core_attention_nvfp4(
         bmm1_scale,
         bmm2_scale,
         out,
+        lse,
     )
     return out
 
@@ -420,7 +448,15 @@ def _largest_fitting(limit: int, fits) -> int:
 
 
 def _run_trtllm_gen(
-    query, kv_cache, positions, block_table, workspace, bmm1_scale, bmm2_scale, out
+    query,
+    kv_cache,
+    positions,
+    block_table,
+    workspace,
+    bmm1_scale,
+    bmm2_scale,
+    out,
+    lse=None,
 ):
     from ..decode import trtllm_batch_decode_with_kv_cache
     from ..utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
@@ -547,6 +583,11 @@ def _run_trtllm_gen(
                 uses_shared_paged_kv_idx=False,
                 multi_ctas_kv_counter_buffer=counters,
                 sparse_top_k=top_k,
+                **(
+                    {}
+                    if lse is None
+                    else dict(return_lse=True, lse=lse[first : first + n])
+                ),
             )
 
 

@@ -568,3 +568,65 @@ def test_routed_kernels_fit_min_workspace():
             need = _kernel_workspace_bytes(target, kernel)
             assert need >= 0, kernel
             assert core.ZEROED_WORKSPACE_BYTES + need <= core.MIN_WORKSPACE_BYTES
+
+
+def _reference_lse(a, b):
+    """Base-2 LSE [rows, heads] of request ``b`` (-inf: no keys) over its selected keys."""
+    query, positions, table = a["query"], a["positions"], a["block_table"]
+    rows = query.shape[0] // table.shape[0]
+    selected = positions[b * rows : (b + 1) * rows].long()
+    if not (selected >= 0).any():
+        return torch.full((rows, query.shape[1]), float("-inf"), device="cuda")
+    length = int(selected.max()) + 1
+    pages = a["kv_cache"].view(-1, PAGE_BYTES)[table[b, : -(-length // PAGE)].long()]
+    keys = _dequantize(pages, 0, K_SCALES, False).reshape(-1, HEAD_DIM)
+    q = query[b * rows : (b + 1) * rows].float()
+    scores = torch.einsum("nhd,nkd->nhk", q, keys[selected.clamp(min=0)]) * BMM1
+    scores = scores.masked_fill((selected < 0)[:, None, :], float("-inf"))
+    return torch.logsumexp(scores, dim=-1) * 1.4426950408889634
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        decode(1, 2, 131072),  # key-split mtp0 (R = 2): combine writes the LSE
+        decode(48, 2, 40000),
+        decode(150, 2, 16384, omega=0.9),  # one CTA per row
+        decode(150, 2, 600, empty=3),  # padded rows: lse -inf, output 0
+    ],
+    ids=_case_id,
+)
+@pytest.mark.parametrize("with_lengths", [False, True])
+def test_lse(case, with_lengths):
+    """``lse=`` (Cake mtp0 on 32 heads) matches the FP32 LSE; ``lengths`` only skips masked tiles."""
+    target = _target_module()
+    if target != "sm103":
+        pytest.skip("the LSE variant is built for the sm103 mtp0 kernel")
+    a = make_inputs(case)
+    rows_total = a["query"].shape[0]
+    lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)
+    out = torch.full_like(a["query"], float("nan"), dtype=torch.bfloat16)
+    lse = torch.full((rows_total, HEADS), float("nan"), device="cuda")
+    core_attention_nvfp4(
+        a["query"],
+        a["kv_cache"],
+        a["positions"],
+        a["block_table"],
+        _workspace(torch.cuda.current_device()),
+        bmm1_scale=BMM1,
+        bmm2_scale=BMM2,
+        out=out,
+        lse=lse,
+        lengths=lengths if with_lengths else None,
+    )
+    _, batch, rows, _, _, empty = case
+    assert not torch.isnan(out).any() and not torch.isnan(lse).any()
+    live = batch - empty
+    assert (lse[live * rows :] == float("-inf")).all()
+    assert not out[live * rows :].float().any()
+    for b in sorted({0, live // 2, live - 1}):
+        want = _reference_lse(a, b)
+        got = lse[b * rows : (b + 1) * rows]
+        # FP8 rounding of K and P moves the LSE by a few hundredths of a bit
+        assert (got - want).abs().max() < 0.3, float((got - want).abs().max())
+    assert_close(case, a, out)
