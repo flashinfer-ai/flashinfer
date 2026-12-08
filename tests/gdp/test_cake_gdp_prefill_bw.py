@@ -26,6 +26,7 @@ independently.  State pools and BF16 / FP16 state: ``test_cake_gdp_prefill_state
 
 from __future__ import annotations
 
+import array
 import gc
 import itertools
 import json
@@ -910,6 +911,8 @@ E2_IDS = [
 
 
 def _e2_mode(monkeypatch, mode):
+    # the slow-gate layout itself: without the SEQUENCE SLOTS, which replace it on the batches they take
+    monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "off")
     monkeypatch.setattr(loader, "E2_MODE", mode)
     loader.clear_plan_caches()
     backend._ITEM_TABLES_EAGER.clear()
@@ -931,6 +934,87 @@ def _e2_band(lengths, H, monkeypatch):
     if not launch.candidate.endswith("/e2"):
         pytest.skip(f"{launch.candidate}: the batch is outside the slow-gate band here")
     return launch
+
+
+# The SLOW-GATE PROBE (cake_jit, E2_PROBE) as the alt program's grid decides it: its threshold is the inference split
+# builds' (log2 -14.43, fixed point 65536), scaled like the window scan of the program's rows.
+E2_PROBE_THR_Q = round(-14.43 * 65536)
+# the least distance of a head's window sum to the threshold for which a case's expected layout is exact here (the
+# device's log2 is the approximate one: a few units per token from torch's)
+E2_PROBE_MARGIN = 1024
+
+
+def _e2_probe_pick(gates, launch):
+    """The layout the slow-gate probe picks for the gates ``gates`` ([T, H]) on the dual table of ``launch``, and the
+    least distance of a head's window sum to the threshold: "unprobed" (each head its own rows) or "force" (every
+    head's slow-gate rows). The words after the table's wsw: K, the forced time, the window (the longest sequence's
+    first token and its tokens), the per-CTA base loads and K load entries per CTA (``cost << 8 | slow << 7 | head``).
+    A head is slow when the window's sum of min(0, rn(log2(g + 1e-10) 65536)), plus the window's scaling term, is
+    above the threshold. No head slow keeps the table; every head slow forces; some slow forces iff the busiest CTA of
+    the per-head layout (its base plus its entries of the heads' own modes) is modeled above the forced time."""
+    w = array.array("i", launch.words)
+    count, grid = launch.num_items, launch.grid
+    guard_at = 4 * count + grid + 1
+    at = guard_at + w[guard_at] + 2
+    wsw, k, forced, rs, win = w[at : at + 5]
+    # the table carries the probe (its words, the launch flag) iff every slow-gate row starts its sequence (a
+    # whole-sequence table), wsw is not 0 and the probe's load model can force: of E2_SHAPES the whole-sequence
+    # tables of H 80 (a slow-gate row's CTA also holds another head's plan rows), not that of H 24 (no slow-head set
+    # but every head makes its per-head layout slower than the forced one); any other table four zero words: no
+    # window, its own rows
+    whole = all(
+        w[4 * i + 2] == 0
+        for i in range(count)
+        if w[4 * i + 1] >> loader.E2_KIND_SHIFT == loader.E2_KIND_SLOW
+    )
+    probed = bool(launch.flags & loader.V6_FLAG_E2_PROBE)
+    assert probed == (whole and wsw != 0 and gates.shape[1] == 80), (
+        probed,
+        whole,
+        wsw,
+        gates.shape[1],
+    )
+    if not probed:
+        assert (k, forced, rs, win) == (0, 0, 0, 0), (k, forced, rs, win)
+        return "unprobed", None
+    H = gates.shape[1]
+    assert win > 0 and H <= 128 and grid <= 256, (win, H, grid)
+    window = gates[rs : rs + win].float()
+    sums = (
+        torch.round(torch.log2(window + 1e-10) * 65536.0)
+        .clamp(max=0)
+        .to(torch.int64)
+        .sum(0)
+        .tolist()
+    )
+    pacc = -(-E2_PROBE_THR_Q * (wsw - 12) // wsw) if wsw > 12 else 0
+    margins = [pacc + x - E2_PROBE_THR_Q for x in sums]
+    slow = [int(m > 0) for m in margins]
+    margin = min(abs(m) for m in margins)
+    if sum(slow) == 0:
+        return "unprobed", margin
+    if sum(slow) == H:
+        return "force", margin
+    base = w[at + 5 : at + 5 + grid]
+    ents = w[at + 5 + grid : at + 5 + grid + grid * k]
+    top = max(
+        base[b]
+        + sum(
+            e >> 8 for e in ents[b * k : (b + 1) * k] if ((e >> 7) & 1) == slow[e & 127]
+        )
+        for b in range(grid)
+    )
+    return ("force" if top > forced else "unprobed"), margin
+
+
+def _e2_halves(lengths, first, second):
+    """Gates of ``first`` on the first half of each sequence and of ``second`` on its second half."""
+    g = second["g"].clone()
+    start = 0
+    for length in lengths:
+        g[start : start + length // 2] = first["g"][start : start + length // 2]
+        start += length
+    return g
 
 
 @needs_cudnn
@@ -983,12 +1067,17 @@ def test_the_slow_gate_layout_alone_matches_cudnn(
 @needs_cudnn
 @pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
 def test_the_slow_gate_layout_is_chosen_per_head(H, lengths, with_state, monkeypatch):
-    """Fast gates on the even heads and slow gates on the odd ones: each head takes its own layout, so the even
-    heads equal the plan alone and the odd heads the slow-gate layout alone, bit for bit, and all match cuDNN."""
-    _e2_band(lengths, H, monkeypatch)
+    """Fast gates on the even heads and slow gates on the odd ones. Without the slow-gate probe each head takes its
+    own layout, so the even heads equal the plan alone and the odd heads the slow-gate layout alone, bit for bit;
+    with it (some head is slow throughout) the call runs exactly the layout of the probe's load model
+    (``_e2_probe_pick``; a table without the probe each head's own rows), bit for bit. All match cuDNN."""
+    launch = _e2_band(lengths, H, monkeypatch)
     inputs = _inputs(lengths, H, with_state, seed=37, gate_shift=2.0)
     slow = _inputs(lengths, H, with_state, seed=37, gate_shift=6.0)
     inputs["g"][:, 1::2] = slow["g"][:, 1::2]
+    _e2_mode(monkeypatch, "auto")
+    probed_out, probed_state = _call(inputs, "cake")
+    monkeypatch.setattr(loader, "E2_PROBE", False)
     _e2_mode(monkeypatch, "auto")
     out, state = _call(inputs, "cake")
     _e2_mode(monkeypatch, "off")
@@ -1001,9 +1090,72 @@ def test_the_slow_gate_layout_is_chosen_per_head(H, lengths, with_state, monkeyp
     assert torch.equal(out[:, 1::2], force_out[:, 1::2]) and torch.equal(
         state[:, 1::2], force_state[:, 1::2]
     )
+    pick, margin = _e2_probe_pick(inputs["g"], launch)
+    assert margin is None or margin > E2_PROBE_MARGIN, margin
+    want_out, want_state = (force_out, force_state) if pick == "force" else (out, state)
+    assert torch.equal(probed_out, want_out) and torch.equal(
+        probed_state, want_state
+    ), pick
     ref_out, ref_state = _call(inputs, "cudnn")
     _check_close("output", out, ref_out, lengths)
     _check_close("final state", state, ref_state, lengths)
+
+
+@needs_cudnn
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_probe_runs_the_layout_its_window_picks(
+    H, lengths, with_state, monkeypatch
+):
+    """The slow-gate probe reads the mode window of the longest sequence (its first tokens) and runs exactly the
+    layout its rule picks, bit for bit that layout alone: every head fast -> each head its own rows (unprobed: the
+    dual table without the probe); every head slow -> the slow-gate layout alone (E2 force); each head fast on the
+    first half of every sequence and slow on the second (time-varying gates: the window sees fast gates) -> unprobed;
+    slow then fast (the window sees slow gates) -> force; one head slow throughout, and slow gates with a fast first
+    half on the first heads and a fast second half on the others (the last heads slow in the window) -> the layout of
+    the probe's load model (``_e2_probe_pick``). A table without the probe (some slow-gate row cuts its sequence, or
+    its load model cannot force: the whole-sequence class of H 24) runs each head's own rows in every case. All match
+    cuDNN."""
+    launch = _e2_band(lengths, H, monkeypatch)
+    fast = _inputs(lengths, H, with_state, seed=43, gate_shift=2.0)
+    slow = _inputs(lengths, H, with_state, seed=43, gate_shift=6.0)
+    q = lengths.index(max(lengths))  # the probed sequence: the longest
+    s0, L = sum(lengths[:q]), lengths[q]
+    one = {**fast, "g": fast["g"].clone()}
+    one["g"][s0:, 0] = slow["g"][s0:, 0]
+    each = {**slow, "g": slow["g"].clone()}
+    each["g"][s0 : s0 + L // 2, : H // 2] = fast["g"][s0 : s0 + L // 2, : H // 2]
+    each["g"][s0 + L // 2 :, H // 2 :] = fast["g"][s0 + L // 2 :, H // 2 :]
+    cases = {
+        "fast": (fast, "unprobed"),
+        "every": (slow, "force"),
+        "late": ({**fast, "g": _e2_halves(lengths, fast, slow)}, "unprobed"),
+        "early": ({**fast, "g": _e2_halves(lengths, slow, fast)}, "force"),
+        "one": (one, None),
+        "each": (each, None),
+    }
+    for case, (inputs, pinned) in cases.items():
+        want, margin = _e2_probe_pick(inputs["g"], launch)
+        if margin is None:  # a table without the probe: every case runs its own rows
+            assert want == "unprobed", (case, want)
+        else:
+            assert margin > E2_PROBE_MARGIN, (case, margin)
+            assert pinned is None or want == pinned, (case, want)
+        _e2_mode(monkeypatch, "auto")
+        out, state = _call(inputs, "cake")
+        if want == "force":
+            _e2_mode(monkeypatch, "force")
+        else:
+            monkeypatch.setattr(loader, "E2_PROBE", False)
+            _e2_mode(monkeypatch, "auto")
+        same_out, same_state = _call(inputs, "cake")
+        monkeypatch.setattr(loader, "E2_PROBE", True)
+        assert torch.equal(out, same_out) and torch.equal(state, same_state), (
+            case,
+            want,
+        )
+        ref_out, ref_state = _call(inputs, "cudnn")
+        _check_close(f"output ({case}: {want})", out, ref_out, lengths)
+        _check_close(f"final state ({case}: {want})", state, ref_state, lengths)
 
 
 @pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
@@ -1031,6 +1183,68 @@ def test_a_slow_gate_graph_follows_the_gates_of_each_replay(
 # ``use_qk_l2norm_in_kernel=True``: one pre-pass launch normalizes the raw q / k rows (FP32 sum and product, one
 # rounding to BF16), then the prefill runs on the normalized operands.
 L2NORM_EPS = 1e-6
+
+
+# SEQUENCE SLOTS (cake_jit): batches of several cut sequences
+SEQ_SLOT_SHAPES = [
+    (10, [36864, 28672], [1, 0]),
+    (20, [36864, 28672], [1, 0]),
+    (96, [16384, 12288], [1, 0]),
+    (80, [36864, 28672], [1, 0]),
+]
+
+
+def _seq_slots_mode(monkeypatch, mode):
+    monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", mode)
+    loader.clear_plan_caches()
+    backend._ITEM_TABLES_EAGER.clear()
+
+
+@needs_cudnn
+@pytest.mark.parametrize(
+    "gates", ["fast", "slow", "mixh", "mixa", "one_slow"], ids=lambda x: x
+)
+@pytest.mark.parametrize(
+    "H,lengths,with_state",
+    SEQ_SLOT_SHAPES,
+    ids=[f"H{H}_T{sum(x)}" for H, x, _s in SEQ_SLOT_SHAPES],
+)
+def test_the_sequence_slots_match_cudnn(H, lengths, with_state, gates, monkeypatch):
+    """A batch of several cut sequences takes the sequence slots; under fast, slow and per-head mixed gates (the first
+    half of the heads fast, the rest slow; alternating heads; one slow head) it matches cuDNN within FlashInfer's
+    tolerance, per sequence too, and the pick's own plan (SEQ_SLOTS_MODE "off")."""
+    _seq_slots_mode(monkeypatch, "auto")
+    if not _e2_launch(lengths, H).candidate.endswith("/sq"):
+        pytest.skip("the batch does not take the sequence slots on this device")
+    inputs = _inputs(lengths, H, with_state, seed=41, gate_shift=2.0)
+    if gates != "fast":
+        slow = _inputs(lengths, H, with_state, seed=41, gate_shift=6.0)["g"]
+        heads = {
+            "slow": slice(None),
+            "mixh": slice(H // 2, None),
+            "mixa": slice(1, None, 2),
+            "one_slow": slice(0, 1),
+        }[gates]
+        inputs["g"][:, heads] = slow[:, heads]
+    out, state = _call(inputs, "cake")
+    _seq_slots_mode(monkeypatch, "off")
+    off_out, off_state = _call(inputs, "cake")
+    _seq_slots_mode(monkeypatch, "auto")
+    ref_out, ref_state = _call(inputs, "cudnn")
+    _check_close("output", out, ref_out, lengths)
+    _check_close("final state", state, ref_state, lengths)
+    _check_close("output vs the pick's plan", out, off_out, lengths)
+    _check_close("final state vs the pick's plan", state, off_state, lengths)
+    start = 0
+    for seq, length in enumerate(lengths):
+        _check_close(
+            f"output of sequence {seq}",
+            out[start : start + length],
+            ref_out[start : start + length],
+            lengths,
+        )
+        _check_close(f"state of sequence {seq}", state[seq], ref_state[seq], lengths)
+        start += length
 
 
 def _raw_qk(inputs, *, seed):

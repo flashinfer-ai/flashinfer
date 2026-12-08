@@ -2262,20 +2262,22 @@ def _split_workspace(
     echo_words: int,
     stream: torch.cuda.Stream,
     capturing: bool,
+    lead: int = 0,
 ) -> torch.Tensor:
     """The split workspace of a launch of ``flag_words`` (N x H) seed-done words, all zero, and ``echo_words`` echo
-    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer.  ``stream``
-    is the current stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
+    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer, with at least
+    ``lead`` more zero words before it (the alt program's probe words, SLOW-GATE PROBE).  ``stream`` is the current
+    stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
 
     def fits(entry):
         return (
             entry is not None
-            and entry[1] >= flag_words
+            and entry[1] >= flag_words + lead
             and entry[0].numel() >= 4 * (entry[1] + echo_words)
         )
 
     def fresh(old):
-        zero = max(flag_words, 2 * old[1] if old is not None else 0)
+        zero = max(flag_words + lead, 2 * old[1] if old is not None else 0)
         echo = max(
             echo_words, 2 * (old[0].numel() // 4 - old[1]) if old is not None else 0
         )
@@ -2688,19 +2690,29 @@ def _run_blackwell_v6(
         items = _item_table(
             None, device, key=launch.words, stream=stream, capturing=capturing
         )
+    alt = zx is None and name == _loader._E2_ALT_PROGRAMS.get(arch)
     if launch.split:
-        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream
+        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream; the alt
+        # program's slow-gate probe meets at E2_PROBE_WORDS zero words before them (SLOW-GATE PROBE)
         split_ws = _split_workspace(
-            device, N * H, 2 * launch.num_items, stream, capturing
+            device,
+            N * H,
+            2 * launch.num_items,
+            stream,
+            capturing,
+            _loader.E2_PROBE_WORDS if alt else 0,
         )
     else:
         split_ws = _split_placeholder(device)
-    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS)
+    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS; a dual table's probe:
+    # V6_FLAG_E2_PROBE, unless E2_PROBE is False)
     flags = (
         (_loader.V6_FLAG_INITIAL_STATE if initial_in is not None else 0)
         | (_loader.V6_FLAG_FINAL_STATE if output_in is not None else 0)
         | launch.flags
     )
+    if not _loader.E2_PROBE:
+        flags &= ~_loader.V6_FLAG_E2_PROBE
     placeholder = None
     if initial_in is None or output_in is None:
         # an absent state, which the flags keep the kernel from reading or writing: one element of the program's
@@ -2825,7 +2837,7 @@ def _run_blackwell_v6(
                         T,
                         (_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
                         _loader.ZX_PROBE_WINDOWS,
-                        _loader.ZX_PROBE_BOUND,
+                        zx.bound,
                         bufs.mode,
                         4 * launch.num_items,
                         launch.grid + 1,
@@ -2853,7 +2865,7 @@ def _run_blackwell_v6(
                 total=T,
                 window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
                 windows=_loader.ZX_PROBE_WINDOWS,
-                bound=_loader.ZX_PROBE_BOUND,
+                bound=zx.bound,
                 csr_at=4 * launch.num_items,
                 csr_words=launch.grid + 1,
                 arch=arch,

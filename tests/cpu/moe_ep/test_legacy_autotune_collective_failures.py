@@ -45,6 +45,7 @@ def _next_allocation_failure(rank, architecture):
     )
     nbytes = config.padded_tokens_per_rank * config.num_topk * config.hidden * 2
     kernel = SimpleNamespace(
+        separate_tmp_buffer=rubin,
         get_tmp_buffer_bytes=lambda: nbytes,
         _device_workspace=SimpleNamespace(
             total_bytes=lambda _region: nbytes,
@@ -90,7 +91,13 @@ def _next_allocation_failure(rank, architecture):
     with (
         patch.object(module.torch, "zeros", local_zeros),
         patch.object(module.torch, "empty", local_zeros),
-        patch.object(module.comm, "sym_zeros", symmetric_zeros),
+        patch.object(
+            module.comm,
+            "sym_empty_bytes" if rubin else "sym_zeros",
+            (lambda nbytes: symmetric_zeros((nbytes,), torch.uint8))
+            if rubin
+            else symmetric_zeros,
+        ),
         patch.object(
             module.comm,
             "compute_peer_offsets",
@@ -115,6 +122,36 @@ def _next_allocation_failure(rank, architecture):
         assert symmetric_calls == 1
         assert workspace.shared_workspace is not old_shared
     return dict(failure=f"{architecture}_local_allocation", error=error, retry=True)
+
+
+def _check_workspace_group_identity(rank):
+    from flashinfer.moe_ep.core.kernel.workspace_pool import (
+        acquire_workspace_group,
+        release_workspace,
+    )
+
+    def acquire(binding):
+        return acquire_workspace_group(
+            ("shared_scratch_test", rank, binding),
+            lambda: (object(), object()),
+            signature=("same plans",),
+            world_size=2,
+            process_group=None,
+        )
+
+    first, second = acquire("first"), acquire("second")
+    try:
+        assert first is not second
+        with pytest.raises(ValueError, match="allocation identity"):
+            acquire("first" if rank == 0 else "second")
+        again = acquire("first")
+        assert again is first
+        for _ in again:
+            assert not release_workspace(again)
+    finally:
+        for workspaces in (first, second):
+            assert not release_workspace(workspaces)
+            assert release_workspace(workspaces)
 
 
 def _rank_worker(rank, directory):
@@ -261,6 +298,7 @@ def _rank_worker(rank, directory):
             results.append(result)
         for architecture in ("sm100", "sm107"):
             results.append(_next_allocation_failure(rank, architecture))
+        _check_workspace_group_identity(rank)
         (directory / f"rank-{rank}.json").write_text(json.dumps(results, indent=2))
     finally:
         dist.destroy_process_group()

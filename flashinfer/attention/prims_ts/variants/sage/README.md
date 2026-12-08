@@ -138,12 +138,13 @@ sequenceDiagram
   participant SG as Sage scale gather
   participant RP as Route prepare
   participant A as Attention kernel
-  H->>SG: ordinary launch on the current stream
+  H->>SG: launch on the current stream (PDL under enable_pdl)
   opt block-sparse plan
-    H->>RP: programmatic dependent launch (PDL)
-    Note over SG,RP: RP starts while SG drains, writes its routes, then waits on SG before exiting
+    H->>RP: launch (PDL under enable_pdl)
+    Note over SG,RP: RP may start while SG drains and waits for it before its first global access
   end
-  H->>A: launch in stream order
+  H->>A: launch (PDL under enable_pdl)
+  Note over A: waits for the grid ahead before reading memory an earlier grid may write
   Note over A: reads the prepared scales (and routes), both complete
 ```
 

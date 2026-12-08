@@ -21,6 +21,10 @@ from dataclasses import dataclass
 
 TRANSPORTS = ("p2p", "auto", "nic")
 TOKENS_PER_ITEM = (8, 16, 24, 32, 64)
+# What the kernel multiplies the E2M1 weights with: MXFP8 (E4M3, UE8M0 per 32; the default), or
+# MXFP4 (E2M1, UE8M0 per 32; the mma runs k64 on packed nibbles), or NVFP4 (E2M1, UE4M3 per 16
+# and a per-tensor scale; the weights are NVFP4 too)
+ACTIVATIONS = ("mxfp8", "mxfp4", "nvfp4")
 # Up to 224 tokens per rank the kernel is measured no slower than cake (RTX 6000D, EP8 on one CX8
 # host and EP16 across two, DeepSeek-V4.1-Flash and GLM-5.3-Flash MoE shapes, balanced routing);
 # from 256 cake wins. Its pools hold max_tokens_per_rank rows per source rank and route slot.
@@ -59,11 +63,24 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
     GPUs store to two remote PCIe switches at once at ~1.5 GB/s (~50 GB/s to one), so there
     EP8 needs the second setting (DSV4-Flash, 128 tokens per rank: 11 ms all-P2P, 0.75 ms).
 
+    ``activation`` is the activation format both GEMMs run in: ``"mxfp8"`` (default: W4A8) or
+    ``"mxfp4"`` (W4A4: the staged inputs and the FC1 output are quantized to E2M1 with one UE8M0
+    scale per 32 channels, which halves the dispatched rows and the intermediate activations and
+    runs one k64 FP4 MMA where W4A8 runs two k32 ones). The weights are the same MXFP4 tensors.
+    ``"nvfp4"`` is the NVFP4 recipe for weights and activations (E2M1 values, one UE4M3 scale per
+    16 channels, a per-tensor scale): the weights are
+    :class:`~flashinfer.moe_ep.Nvfp4MoEWeights`
+    (UE4M3 block scales and a per-expert float32 multiplier per GEMM), ``input_scale`` and
+    ``inter_scale`` are the per-tensor quantization multipliers (``448 * 6 / amax``; 1.0 puts
+    amax / 6 straight into the UE4M3 block scales) of the layer's input and of the SwiGLU output.
+    Quantizing activations to 4 bits costs accuracy against W4A8.
+
     ``tokens_per_item`` is the number of tokens one work item multiplies per weight load (8,
     16, 24, 32 or 64). ``None`` picks by the routed rows per local expert
-    (``tokens * top_k / local_experts``): 16 below 16, else 32. It is an empirical default from
-    cold-L2 sweeps on RTX 6000D, not the optimum: set it explicitly after sweeping a deployment's
-    shapes.
+    (``tokens * top_k / local_experts``): 32 from 16, else 16; beyond 8 ranks with hidden
+    below 5120, 32 only above 32 (up to 16 ranks) or from 48 (W4A8) / 80 (W4A4) beyond 16
+    ranks. It is an empirical default from cold-L2 sweeps on RTX 6000D, not the optimum: set it
+    explicitly after sweeping a deployment's shapes.
     """
 
     intermediate_size: int
@@ -73,6 +90,9 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
     transport: str | tuple[int, ...] = "p2p"
     tokens_per_item: int | None = None
     fast_math: bool = True
+    activation: str = "mxfp8"
+    input_scale: float = 1.0
+    inter_scale: float = 1.0
 
     def __post_init__(self) -> None:
         if isinstance(self.transport, (tuple, list)):
@@ -98,6 +118,12 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
                 f"transport must be one of {TRANSPORTS} or a per-pair table, "
                 f"got {self.transport!r}"
             )
+        if self.activation not in ACTIVATIONS:
+            raise ValueError(
+                f"activation must be one of {ACTIVATIONS}, got {self.activation!r}"
+            )
+        if not (self.input_scale > 0 and self.inter_scale > 0):
+            raise ValueError("input_scale and inter_scale must be positive")
         if self.tokens_per_item is not None and (
             self.tokens_per_item not in TOKENS_PER_ITEM
         ):

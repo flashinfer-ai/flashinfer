@@ -67,9 +67,10 @@ per-expert ``w1_gs``, as FlashInfer's per-tensor backends fold it into their ``w
 Options matching FlashInfer's CuTe-DSL backend: ``activation=SiTU(...)``, ``enable_pdl=False`` (the same kernels
 launched without PDL).
 
-Locality domains (sm_107a, ``locality``): ``weights.localize_weights`` adds copies of the weights in the split layout
-(w1d / w2d: each expert's first N / 2 rows in die 0's memory, the second half in die 1's). Where ``die_schedule``
-holds, the grouped GEMMs read the copies and run each half's tiles on its die's SMs (``GroupedGemm(die, wsplit)``, from
+Locality domains (sm_107a, and SM100 / SM103 where the driver reports two; ``locality``): ``weights.localize_weights``
+adds copies of the weights in the split layout (w1d / w2d: each expert's first N / 2 rows in die 0's memory, the
+second half in die 1's). Where ``schedule_die.DieRules`` says so (sm_107a: ``die_schedule``; SM100 / SM103: the long
+batches only), the grouped GEMMs read the copies and run each half's tiles on its die's SMs (``GroupedGemm(die, wsplit)``, from
 the probed ``locality.sm_table``): the short batches' weight-major GEMMs, claiming per die, and the long batches'
 token-major and CTA-pair GEMMs, in static per-die lists (not the 1-CTA down after a CTA-pair gate/up, which skips
 the padding's empty row blocks); the direct path reads the ordinary weights. The plans are kept per split copies
@@ -116,7 +117,7 @@ from .schedule import (
     weight_evict,
 )
 from .weights import check_weights, view_weights
-from . import locality
+from . import locality, schedule_die
 from . import schedule_sm107 as rubin
 
 
@@ -635,9 +636,18 @@ class CuteMoE:
             props.shared_memory_per_multiprocessor,
         )
         self.cta_smem = props.shared_memory_per_block_optin
-        # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, by die), on top of SM100's
+        # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, ...), on top of SM100's; with two locality
+        # domains (always on sm_107a) the die rules of the architecture for weights split on the dies' memory
         self.sm107 = (props.major, props.minor) == (10, 7)
+        self.ld = self.sm107 or locality.supported(self.dev)
         self.rules = rubin.Rules() if self.sm107 else Rules()
+        self.die_rules = (
+            schedule_die.DieRules(self.sm107, self.cta_smem) if self.ld else None
+        )
+        # the tile counters (Rules / DieRules.claim_words; _claims) and the TMA descriptor copies (_tmaps; long_pdl:
+        # the PDL down GEMM's copies in a second half)
+        self.claim_words = (self.die_rules or self.rules).claim_words(self.sms)
+        self.tmap_bytes = (4 if self.rules.long_pdl(self.H) else 2) * self.sms * 512
         key = (
             num_experts,
             self.E,
@@ -651,6 +661,7 @@ class CuteMoE:
             self.cta_smem,
             self.gated,
             self.sm107,
+            self.ld,
         )
         if key not in _SIZES:
             sizes = {}
@@ -679,10 +690,22 @@ class CuteMoE:
     def _geometry(self, m, local=ORDINARY):
         """The schedule and the grouped paths' row geometry of a batch of ``m`` tokens, for weights of the split layout
         ``local`` (``WeightLayout``), with whether each GEMM's weights run by die where they are split on the dies'
-        memory (``die_w1`` / ``die_w2``: ``Rules.by_die``; the GEMMs also need the SM table, ``_die_table``). By die the
-        long batches' gate/up pairs follow ``schedule_sm107.two_cta_gate_up(die=)``; the workspace is sized by the
+        memory (``die_w1`` / ``die_w2``: ``DieRules.by_die``; the GEMMs also need the SM table, ``_die_table``). By die
+        the long batches' gate/up pairs follow ``schedule_sm107.two_cta_gate_up(die=)``; the workspace is sized by the
         geometry without them, which pads no less."""
-        E, N1, H, T, rules = self.E, self.N1, self.H, self.topk, self.rules
+        E, N1, H, T, rules, dr = (
+            self.E,
+            self.N1,
+            self.H,
+            self.topk,
+            self.rules,
+            self.die_rules,
+        )
+        direct_ok = rules.direct_ok()
+        # the split layout's direct limits come with the die rules; without them (no two locality domains) the split
+        # layout only remaps the tiles, under the ordinary limits
+        if local.w1_split and dr is not None:
+            direct_ok = dr.direct_ok(direct_ok)
         # (routes per expert: of all experts)
         s = select_schedule(
             m,
@@ -694,15 +717,22 @@ class CuteMoE:
             gated=self.gated,
             sms=self.sms,
             sm_smem=self.sm_bytes,
-            direct_ok=rules.direct_ok(local.w1_split),
+            direct_ok=direct_ok,
         )
         g = dict(s=s, routes=m * T)
         if s.direct:
             return g
         bm, long = s.block_m, not s.launch_pdl
         by_die = (m, T, E, self.E_total, N1, H, self.I, long, bm, self.fused_finalize)
-        die_w1 = local.w1_die and rules.by_die(*by_die, split=local.w1_split)
-        die_w2 = local.w2_die and rules.by_die(*by_die, split=local.w2_split)
+        die_w1 = (
+            local.w1_die
+            and dr is not None
+            and dr.by_die(*by_die, split=local.w1_split)
+            and dr.gate_up(m, T, self.E_total, self.gated)
+        )
+        die_w2 = (
+            local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
+        )
         # long batches: the token-major gate/up as CTA pairs where two_cta_gate_up, the experts padded to 256 rows;
         # non-gated with 256 not dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
         two = (
@@ -711,12 +741,12 @@ class CuteMoE:
             and (self.gated or self.I % 256 == 0)
         )
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
-        # where schedule_sm107.die_long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs
-        # where two_cta_down)
+        # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
+        # two_cta_down)
         dpair = (
             long
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
-            and not (die_w2 and not rules.die_long_down(H, two))
+            and not (die_w2 and not dr.long_down(H, two))
         )
         pad = 2 * bm if two else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
@@ -739,11 +769,11 @@ class CuteMoE:
         return g
 
     def _sizes(self, m):
-        """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): on sm_107a
-        for ordinary weights and the split layout's (``_geometry(local)``: the grouped path where the direct one would
-        read the split layout)."""
+        """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): for ordinary
+        weights, and where the die rules change the geometry (``DieRules.changes_geometry``) the split layout's too
+        (``_geometry(local)``: the grouped path where the direct one would read the split layout)."""
         sz = self._sizes_of(m, ORDINARY)
-        if self.sm107:
+        if self.die_rules is not None and self.die_rules.changes_geometry:
             for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
@@ -773,9 +803,8 @@ class CuteMoE:
             limits=tiles * 4,
             tbase=tiles * 4,
             inverse=routes * 4,
-            tmaps=2 * self.sms * 512,
-            # the tile counters (Rules.claim_words; _claims)
-            claims=4 * self.rules.claim_words(self.sms),
+            tmaps=self.tmap_bytes,
+            claims=4 * self.claim_words,
             partial=(g["chunks"] + 1) * E * 4 if long else 0,
             eroute=E * g["mb"] * 4 if not long and bm <= 32 else 0,
             ecount=0 if long else E * 4,
@@ -1161,7 +1190,7 @@ class CuteMoE:
             limits=ws.view("limits", (tiles,), i32),
             inverse=ws.view("inverse", (g["routes"],), i32),
             # the tile counters (gate/up, down), each left at zero by its launch
-            claims=ws.view("claims", (self.rules.claim_words(self.sms),), i32)
+            claims=ws.view("claims", (self.claim_words,), i32)
             if c.gu_claim or c.dn_claim or b.local.w1_die or b.local.w2_die
             else dummy,
             partial=ws.view("partial", ((g["chunks"] + 1) * E,), i32)
@@ -1335,13 +1364,13 @@ class CuteMoE:
         )
 
     def _claims(self, v, gemm, die, pairs):
-        """A grouped GEMM's tile counters (``claims``, Rules.claim_words Int32): ``gemm`` "gu" / "dn" at 0 / 1; by die
-        (GroupedGemm(die), sm_107a) the 1-CTA GEMMs' blocks of 6 at 8 / 16 and the CTA pairs' (``pairs``) blocks of
-        ``rubin.pair_claim_words`` (a rank slot per pair) from 32."""
+        """A grouped GEMM's tile counters (``claims``, ``claim_words`` Int32): ``gemm`` "gu" / "dn" at 0 / 1; by die
+        (GroupedGemm(die), ``DieRules.claim_words``) the 1-CTA GEMMs' blocks of 6 at 8 / 16 and the CTA pairs'
+        (``pairs``) blocks of ``schedule_die.pair_claim_words`` (a rank slot per pair) from 32."""
         if not die:
             return v.claims[0:1] if gemm == "gu" else v.claims[1:2]
         if pairs:
-            n = rubin.pair_claim_words(self.sms)
+            n = schedule_die.pair_claim_words(self.sms)
             return (
                 v.claims[32 : 32 + n] if gemm == "gu" else v.claims[32 + n : 32 + 2 * n]
             )
@@ -1352,9 +1381,10 @@ class CuteMoE:
         where it claims (gate_up_4th_stage); by die (``_die_table`` and the geometry's ``die_w1``) over the split
         layout, else ``wsplit`` over it (claiming from the first wave in short batches); on sm_107a's rules weight
         pairs (their K tile and the most stages that fit) or K 256 x 8 stages at block_m 16, and by die without weight
-        pairs the most stages of die_cta_smem."""
+        pairs the most stages of ``DieRules.cta_smem`` or K 256 in the device's shared memory (``DieRules.gate_up_k256``).
+        Long batches trigger the down GEMM's PDL launch at the start where ``_long_down_pdl``."""
         E, N1, H, T = self.E, self.N1, self.H, self.topk
-        m, g, rules = b.m, b.g, self.rules
+        m, g, rules, dr = b.m, b.g, self.rules, self.die_rules
         bm, long, two, mb = g["bm"], g["long"], g["two"], g["mb"]
         fused, pdl, ns, place, sf_gather = (
             self.fused_finalize,
@@ -1403,37 +1433,46 @@ class CuteMoE:
             # sm_107a: the 1-CTA token-major gate/up's weights with the 128 B L2 promotion (not by die, below)
             w_l2_256=rules.gate_up_w_l2_256(H, long, two),
             worker_regs=rules.gate_up_worker_regs(long, self.gated),
+            trigger_early=self._long_down_pdl(b),
         )
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
         # lists)
         die = self._die_table(b, 0) is not None and g["die_w1"]
+        skw, wname = self._split_kw(b, 0, die)
+        gkw.update(skw)
         if die:
             # (by die the weights' 256 B promotion stays: their memory is the SM's die's)
-            gkw.update(die=self._die_table(b, 0), wsplit=E, w_l2_256=True)
-        elif b.local.w1_split:
-            gkw.update(wsplit=E)  # "split": the split layout without the die schedule
-            if not long:
-                gkw.update(claim_tiles=1)
+            gkw.update(w_l2_256=True)
+        elif skw and not long:
+            gkw.update(
+                claim_tiles=1
+            )  # "split": the split layout without the die schedule
         if not long and rules.weight_pair_gate_up(
             m, N1, sf_gather, self.E, self.E_total, self.topk, self.sms, die
         ):
-            # weight pairs (not by die): the K tile of weight_pair_gate_up_k (256 at H >= 2048 and block_m <= 32), the
-            # most stages that fit
+            # weight pairs (never by die): the K tile of weight_pair_gate_up_k (256 at H >= 2048 and block_m <= 32),
+            # the most stages that fit the device's shared memory
             gkw["wpair"] = True
             gu = gu._replace(block_k=rules.weight_pair_gate_up_k(H, bm, gu.block_k))
-            cap = (
-                rules.die_cta_smem(H, self.cta_smem, False, fused)
-                if die
-                else self.cta_smem
+            gu = gu._replace(
+                stages=self._most_stages(N1, H, bm, gu, True, self.cta_smem, **gkw)
             )
-            gu = gu._replace(stages=self._most_stages(N1, H, bm, gu, True, cap, **gkw))
         elif not long and rules.gate_up_k256(bm, die, self.gated):
             gu = gu._replace(block_k=256, stages=8)
-        if not long and die and "wpair" not in gkw and rules.die_gate_up_stages(m, H):
-            # by die without weight pairs: the most stages that fit die_cta_smem
-            cap = rules.die_cta_smem(H, self.cta_smem, False, fused)
-            gu = gu._replace(stages=self._most_stages(N1, H, bm, gu, True, cap, **gkw))
-        return _GemmSpec(gu, gkw, die, "w1d" if die and not b.local.w1_split else "w1")
+        if not long and die and "wpair" not in gkw:
+            # by die without weight pairs: the most stages that fit DieRules.cta_smem (DieRules.gate_up_stages), or
+            # K 256 with the most stages of the device's shared memory (DieRules.gate_up_k256)
+            refit = dr.gate_up_stages(m, H)
+            cap = (
+                dr.cta_smem(H, self.cta_smem, False, fused) if refit else self.cta_smem
+            )
+            if gu.block_k == 512 and dr.gate_up_k256(bm, cap, self.cta_smem, H):
+                gu, cap, refit = gu._replace(block_k=256), self.cta_smem, True
+            if refit:
+                gu = gu._replace(
+                    stages=self._most_stages(N1, H, bm, gu, True, cap, **gkw)
+                )
+        return _GemmSpec(gu, gkw, die, wname)
 
     def _queue_gate_up(self, pl, b, c, v, spec):
         """The gate/up GEMM of ``spec`` (``_gate_up_spec``)."""
@@ -1481,12 +1520,13 @@ class CuteMoE:
     def _down_spec(self, b, c):
         """The down GEMM's launch decisions (``_GemmSpec``). Long batches, fused or as CTA pairs (``dpair``):
         token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at bn 256 with the
-        stages of die_long_down_smem, on sm_107a's rules the pairs over two N tiles (wide_down_pairs: K 256, the most
-        stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA pairs
-        where two_cta_down), by die or ``wsplit``; on sm_107a's rules weight pairs (weight_pair_down) and the shared
-        memory of short_down_smem / die_cta_smem / die_long_down_smem."""
+        stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles (wide_down_pairs: K 256, the
+        most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
+        pairs where two_cta_down), by die or ``wsplit``; on sm_107a's rules weight pairs (weight_pair_down) and the
+        shared memory of short_down_smem / ``DieRules.cta_smem`` / ``DieRules.long_down_smem``. Long batches' 1-CTA
+        down GEMMs with PDL (``_long_down_pdl``)."""
         E, H, T, k2 = self.E, self.H, self.topk, self.I
-        m, g, rules = b.m, b.g, self.rules
+        m, g, rules, dr = b.m, b.g, self.rules, self.die_rules
         bm, long, two = g["bm"], g["long"], g["two"]
         fused, pdl, ns = self.fused_finalize, c.pdl, c.ns
         # non-gated shapes with 256 not dividing I (e.g. Nemotron 3 Super): the down GEMM's K tiles of 512 / 256, the
@@ -1494,6 +1534,9 @@ class CuteMoE:
         ktk = {"k_tail": True} if not self.gated and k2 % 256 else {}
         # unfused long batches: the down GEMM as weight-major CTA pairs where its MMAs bound it (two_cta_down)
         wm2 = long and not fused and two_cta_down(m, T, H, k2, E)
+        # long batches: PDL after the gate/up where the down is 1-CTA (no L2 prefetch: down_l2_tiles is the short
+        # batches')
+        pdl = pdl or self._long_down_pdl(b)
         # weight-major (unfused) long batches with at least DOWN_MMA_RPE routes per expert: K tiles of 256 with a K
         # tail (less zero fill past I: Nemotron 3 Super from M=2979) or as CTA pairs with I >= 4096 a multiple of 256
         # (a gated I % 256 == 128 has no K tail: its K tiles stay 128)
@@ -1510,25 +1553,23 @@ class CuteMoE:
             # routed row with one bulk copy.
             dp = g["dpair"]
             pk = dict(two_cta=True, pair_table=True) if dp else dict(skip_empty=two)
-            # by die over the split copy (not skip_empty); 1-CTA by die: bn 256 and the stages of die_long_down_smem
+            # by die over the split copy (not skip_empty); 1-CTA by die: bn DieRules.long_down_bn (sm_107a 256, else
+            # the default) and the stages of DieRules.long_down_smem
             die = (dp or not two) and self._die_table(b, 1) is not None and g["die_w2"]
             die1 = bool(die) and not dp
             dbn, dk, dst, acc = GroupedGemm.pick_tiles_token_major(
                 H,
                 k2,
-                cta_smem=rules.die_long_down_smem() if die1 else self.cta_smem,
-                bn=256 if die1 else None,
+                cta_smem=dr.long_down_smem() if die1 else self.cta_smem,
+                bn=dr.long_down_bn if die1 else None,
                 **pk,
                 **ktk,
             )
-            pk = dict(pk, k128=rules.k128(long))
-            if die:
-                pk = dict(pk, die=self._die_table(b, 1), wsplit=E)
-            elif b.local.w2_split:
-                pk = dict(pk, wsplit=E)
+            skw, wname = self._split_kw(b, 1, die)
+            pk = dict(pk, k128=rules.k128(long), **skw)
             # sm_107a: two N tiles per pair tile, K 256 and the stages of 327 KB (wide_down_pairs)
             wide = dp and rules.wide_down_pairs(
-                H, k2, dbn, bool(ktk), split=bool(die or b.local.w2_split), fused=fused
+                H, k2, dbn, bool(ktk), split=bool(skw), fused=fused
             )
             tm = dict(token_major=True, fused_out=fused, unit_a_gs=not fused)
             if wide:
@@ -1547,12 +1588,14 @@ class CuteMoE:
                 )
             # (pairs: the evict-first policy follows row blocks, not pair tiles)
             ev = weight_evict("DN", m) and fused and not dp
-            kw = dict(evict_weights=ev, acc_stages=acc, **tm, **pk, **ktk)
+            kw = dict(
+                evict_weights=ev, acc_stages=acc, launch_pdl=pdl, **tm, **pk, **ktk
+            )
             return _GemmSpec(
                 Tiles(dbn, dk, dst),
                 kw,
                 die,
-                "w2d" if die and not b.local.w2_split else "w2",
+                wname,
                 acc,
                 token_major=True,
                 pairs=dp,
@@ -1569,23 +1612,21 @@ class CuteMoE:
         # the split copy on its dies' memory: by die (not skip_empty; claiming per die, except the CTA pairs: static
         # per-die lists)
         die = not two and self._die_table(b, 1) is not None and g["die_w2"]
+        skw, wname = self._split_kw(b, 1, die)
+        fkw = dict(fkw, **skw)
         claim = c.dn_claim
-        if die:
-            fkw = dict(fkw, die=self._die_table(b, 1), wsplit=E)
-        elif b.local.w2_split:
-            fkw = dict(fkw, wsplit=E)
-            # claiming from the first wave; not as CTA pairs, nor after the gate/up pairs (skip_empty: the static
-            # order skips the padding's empty row blocks)
-            if not wm2 and not two:
-                claim = 1
+        if skw and not die and not wm2 and not two:
+            # "split" without the die schedule: claiming from the first wave; not as CTA pairs, nor after the gate/up
+            # pairs (skip_empty: the static order skips the padding's empty row blocks)
+            claim = 1
         wpair = not long and rules.weight_pair_down(m, k2, die)
-        # the stages' shared memory: short batches short_down_smem, by die die_cta_smem; long batches by die 1-CTA
-        # die_long_down_smem, else the device's
+        # the stages' shared memory: short batches short_down_smem, by die DieRules.cta_smem; long batches by die 1-CTA
+        # DieRules.long_down_smem, else the device's
         if die:
             cap = (
-                (rules.die_long_down_smem() if not wm2 else self.cta_smem)
+                (dr.long_down_smem() if not wm2 else self.cta_smem)
                 if long
-                else rules.die_cta_smem(H, self.cta_smem, True, fused)
+                else dr.cta_smem(H, self.cta_smem, True, fused)
             )
         else:
             cap = (
@@ -1630,7 +1671,7 @@ class CuteMoE:
         eroute = ns and fused
         kw = dict(
             launch_pdl=pdl,
-            l2_tiles=down_l2_tiles(m, H, k2) if pdl and not wpair else 0,
+            l2_tiles=down_l2_tiles(m, H, k2) if pdl and not wpair and not long else 0,
             evict_weights=weight_evict("DN", m),
             claim_tiles=claim,
             skip_empty=two,
@@ -1643,7 +1684,7 @@ class CuteMoE:
             Tiles(128, dk, dst),
             kw,
             die,
-            "w2d" if die and not b.local.w2_split else "w2",
+            wname,
             acc,
             pairs=wm2,
             eroute=eroute,
@@ -1725,10 +1766,45 @@ class CuteMoE:
             stream,
         )
 
+    def _tmaps(self, op):
+        """A grouped GEMM's per-CTA TMA descriptor copies (``tmap_ptr``, up to 2 CTAs per SM): the long batches' PDL
+        down GEMM (token-major with ``launch_pdl``, ``_long_down_pdl``) writes its copies while the gate/up still uses
+        its own, so it takes a second half."""
+        n = 2 * self.sms * 512
+        t = self.ws.view("tmaps", (self.tmap_bytes,))
+        second = op.token_major and op.launch_pdl
+        return _ptr(t[n:] if second else t[:n], U8, 128)
+
+    def _long_down_pdl(self, b):
+        """Long batches: whether the down GEMM launches with PDL after the gate/up, which then triggers its dependents
+        at its start (``GroupedGemm(trigger_early)``; the long batches launch nothing else with PDL): where
+        ``rules.long_pdl`` and the down is 1-CTA, i.e. not as CTA pairs (``down_pairs``, unfused ``two_cta_down``) and
+        not after the gate/up's CTA pairs (it skips their padding's empty row blocks, ``skip_empty``). Before its wait
+        the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
+        gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
+        g = b.g
+        if not g["long"] or g["two"] or g["dpair"] or not self.rules.long_pdl(self.H):
+            return False
+        return self.fused_finalize or not two_cta_down(
+            b.m, self.topk, self.H, self.I, self.E
+        )
+
+    def _split_kw(self, b, which, die):
+        """A grouped GEMM's arguments over the split layout (``which``: 0 the gate/up's w1, 1 the down's w2): by die
+        (``die``) the SM table (``_die_table``) and ``wsplit``, else ``wsplit`` where the weights themselves are split
+        (none over the ordinary weights); with the weights' argument, by die over the split copies w1d / w2d."""
+        name = ("w1", "w2")[which]
+        split = (b.local.w1_split, b.local.w2_split)[which]
+        if die:
+            return dict(
+                die=self._die_table(b, which), wsplit=self.E
+            ), name if split else name + "d"
+        return (dict(wsplit=self.E) if split else {}), name
+
     def _die_table(self, b, which):
         """The SM table (``locality.sm_table``) where the batch's w1 (``which`` 0) / w2 (1) is in the split layout on
         its dies' memory (itself or a copy), else None."""
-        if not (b.local[which] and self.sm107):
+        if not (b.local[which] and self.ld):
             return None
         return locality.sm_table(self.dev)
 
@@ -1769,7 +1845,7 @@ class CuteMoE:
             _ptr(ws.view("limits", (1,), i32), I32),
             out,
             _ptr(d if osf is None else osf, U8),
-            _ptr(ws.view("tmaps", (2 * self.sms * 512,)), U8, 128),
+            self._tmaps(op),
             _ptr(claims, I32, 4),
             _ptr(d if tok is None else tok, I32, 4),
             _ptr(d if clr is None else clr, I32, 4),
@@ -1781,13 +1857,13 @@ class CuteMoE:
         ]
         op = self._add(pl, op, specs, stream)
         # the grid: CTAs resident at once, at most 2 per SM by shared memory (at least 1: sm_107a's CTAs by die can use
-        # more than the device attributes report, die_cta_smem)
+        # more than the device attributes report, DieRules.cta_smem)
         per_sm = max(1, self.sm_bytes // op.storage.size_in_bytes())
         grid = min(blocks, self.sms * min(per_sm, 2))
         assert not op.two_cta or grid % 2 == 0, "two_cta: whole CTA pairs"
         # CTA pairs by die: each pair's rank slot within its claims block (claims[8 + pair])
         assert not (op.two_cta and getattr(op, "die", False)) or (
-            8 + grid // 2 <= rubin.pair_claim_words(self.sms)
+            8 + grid // 2 <= schedule_die.pair_claim_words(self.sms)
         ), "the CTA pairs' rank slots"
         pl.launches[-1][1][-1] = I32(grid)
         return grid

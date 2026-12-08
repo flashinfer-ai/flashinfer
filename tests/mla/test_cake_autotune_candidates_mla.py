@@ -5662,3 +5662,134 @@ def test_memoized_fp8_head_call_matches_explicit_cake_bitwise(
     assert torch.equal(first, explicit)
     assert torch.equal(first, stateless)
     _assert_live_and_padded(first, case, f"{geometry} q_len{q_len} memoized")
+
+
+# --- Rows 513-1023 of one-token BF16 page-32 decode (the CLC program) ---
+
+# The CLC unit of batches 512-767 at max_seq_len bucket 1024 (BF16, page 32,
+# one query token, no sinks) that a device's offer table may list.
+_CLC_BATCHES_512_TO_767 = (cake_module.DOMAIN_BF16_CLC, 1024, 512, 767)
+
+
+def _clc_page32_offered(arch, num_sms, max_seq_len, batch_size):
+    return core._cake_mla_auto_offered(
+        arch,
+        num_sms,
+        torch.bfloat16,
+        32,
+        cake_module.DOMAIN_BF16_CLC,
+        1,
+        False,
+        max_seq_len,
+        batch_size,
+    )
+
+
+@pytest.mark.parametrize("arch,num_sms", [("sm_100a", 148), ("sm_103a", 152)])
+def test_committed_clc_unit_of_batches_512_to_767(
+    monkeypatch, cake_families, arch, num_sms
+):
+    """Where the committed table lists the CLC unit of batches 512-767 at
+    max_seq_len bucket 1024 (BF16, page 32, one query token, no sinks) for a
+    device, Cake is offered for the unit's first and last batch at both edges
+    of the bucket and the tuning bucket of batch 512 is served; batches 511 and
+    768 are not offered. A device without the unit offers none of these
+    batches. No GPU needed."""
+    monkeypatch.setattr(cake_module, "_device_facts", lambda index: (arch, num_sms))
+    bf16 = torch.bfloat16
+    key = (arch, num_sms, "bfloat16", 32, 1, False)
+    listed = _CLC_BATCHES_512_TO_767 in core._CAKE_MLA_AUTO_OFFERS.get(key, ())
+    for max_seq_len in (513, 1024):
+        for batch_size in (512, 767):
+            offered = _clc_page32_offered(arch, num_sms, max_seq_len, batch_size)
+            assert offered == listed, (max_seq_len, batch_size)
+        for batch_size in (511, 768):
+            offered = _clc_page32_offered(arch, num_sms, max_seq_len, batch_size)
+            assert not offered, (max_seq_len, batch_size)
+        page32 = _cpu_runner(bf16, 32, max_seq_len)
+        served = _serves(page32, _cpu_inputs(bf16, 512), _bucket(512, 768))
+        assert served == listed, max_seq_len
+
+
+def _clc_long_case(batch_size, seed):
+    """One-token BF16 page-32 decode at max_seq_len 1024 with ``batch_size``
+    requests of 512 to 1024 KV tokens, built on the GPU."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    page_size, max_seq_len = 32, 1024
+    pages = max_seq_len // page_size
+    query = torch.randn(
+        batch_size, 1, NUM_HEADS, QK_DIM, device="cuda", generator=generator
+    )
+    kv_cache = torch.randn(
+        batch_size * pages, page_size, QK_DIM, device="cuda", generator=generator
+    )
+    block_tables = torch.randperm(
+        batch_size * pages, device="cuda", generator=generator
+    )
+    seq_lens = torch.randint(
+        max_seq_len // 2,
+        max_seq_len + 1,
+        (batch_size,),
+        device="cuda",
+        generator=generator,
+    )
+    return dict(
+        query=(query * 0.5).to(torch.bfloat16),
+        kv_cache=(kv_cache * 0.5).to(torch.bfloat16),
+        workspace_buffer=_workspace(),
+        qk_nope_head_dim=128,
+        kv_lora_rank=LATENT,
+        qk_rope_head_dim=QK_DIM - LATENT,
+        block_tables=block_tables.view(batch_size, pages).to(torch.int32),
+        seq_lens=seq_lens.to(torch.int32),
+        max_seq_len=max_seq_len,
+        bmm1_scale=1.0 / (192**0.5),
+        bmm2_scale=1.0,
+        backend="cake",
+    )
+
+
+def _clc_reference_fp64(case, chunk=32):
+    """FP64 attention of every one-token request of ``_clc_long_case``."""
+    page_size = case["kv_cache"].shape[-2]
+    kv_flat = case["kv_cache"].reshape(-1, QK_DIM)
+    tokens = torch.arange(page_size, device="cuda")
+    batch_size, width = case["block_tables"].shape
+    positions = torch.arange(width * page_size, device="cuda")
+    out = torch.empty(batch_size, NUM_HEADS, LATENT, dtype=torch.float64, device="cuda")
+    for start in range(0, batch_size, chunk):
+        rows = slice(start, start + chunk)
+        pages = case["block_tables"][rows].long()
+        keys = kv_flat[(pages[:, :, None] * page_size + tokens).flatten(1)].double()
+        query = case["query"][rows, 0].double()
+        logits = torch.einsum("bhd,bld->bhl", query, keys) * case["bmm1_scale"]
+        beyond = positions[None, :] >= case["seq_lens"][rows, None]
+        logits = logits.masked_fill(beyond[:, None, :], float("-inf"))
+        probabilities = torch.softmax(logits, dim=-1)
+        out[rows] = torch.einsum("bhl,bld->bhd", probabilities, keys[..., :LATENT])
+    return out * case["bmm2_scale"]
+
+
+@pytest.mark.parametrize("batch_size", [513, 767, 1023])
+def test_explicit_cake_clc_rows_513_to_1023_match_fp64(batch_size):
+    """Explicit ``backend="cake"`` at 513, 767 and 1023 one-token rows (BF16,
+    page 32, max_seq_len 1024: the ordered CLC program) is within TRTLLM-GEN's
+    maximum absolute error against an FP64 reference plus one BF16 unit of the
+    largest reference value, and within the suite's tolerance."""
+    _require_cake_arch()
+    case = _clc_long_case(batch_size, seed=batch_size)
+    cake = _decode(dict(case, out=_nan_out(case)))
+    trtllm_gen = _decode(dict(case, backend="trtllm-gen", out=_nan_out(case)))
+    torch.cuda.synchronize()
+    reference = _clc_reference_fp64(case)
+    cake_error = float((cake[:, 0].double() - reference).abs().max())
+    trtllm_gen_error = float((trtllm_gen[:, 0].double() - reference).abs().max())
+    largest = float(reference.abs().max())
+    ulp = 2.0 ** (math.floor(math.log2(largest)) - 7)
+    assert cake_error <= trtllm_gen_error + ulp, (cake_error, trtllm_gen_error, ulp)
+    torch.testing.assert_close(
+        cake[:, 0].float(),
+        reference.float(),
+        rtol=TOLERANCE[torch.bfloat16],
+        atol=TOLERANCE[torch.bfloat16],
+    )
