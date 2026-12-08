@@ -1563,6 +1563,8 @@ class BlockScaledSymmBuffer:
                 ],
             ]
         ] = None
+        self._direct_output_key: Optional[tuple] = None
+        self._direct_output_cute: Any = None
         self._staged_tokens: Optional[int] = None
         # The next call's largest token count over the EP ranks where the
         # caller names one apart from its tensors (``compile_tokens_per_rank``).
@@ -2249,6 +2251,35 @@ class BlockScaledSymmBuffer:
             }
         return tactic.workspace_kwargs
 
+    def can_write_output_directly(
+        self, y: Optional[torch.Tensor], num_tokens: int
+    ) -> bool:
+        """Whether ``CombineTopkReduce`` can write straight into caller tensor ``y``.
+
+        Under GenPhase with separate top-k reduce (``reduce_topk_in_kernel=False``),
+        only ``CombineTopkReduce`` touches ``output_activation`` and only rows
+        ``[0, num_tokens)`` are written, so a contiguous 16-byte-aligned BF16
+        caller buffer avoids the post-launch DtoD copy completely.
+        """
+        if y is None or num_tokens <= 0:
+            return False
+        tactic = self._selected
+        if (
+            tactic.config.kernel_variant != "genphase"
+            or tactic.config.reduce_topk_in_kernel
+            or tactic.config.combine_dtype != "bf16"
+        ):
+            return False
+        return (
+            y.ndim == 2
+            and y.shape[0] >= num_tokens
+            and y.shape[1] == self.config.hidden
+            and y.dtype == torch.bfloat16
+            and y.device == self.device
+            and y.stride() == (self.config.hidden, 1)
+            and y.data_ptr() % 16 == 0
+        )
+
     def launch(
         self,
         transformed_l1: TransformedBlockScaledWeights,
@@ -2257,6 +2288,7 @@ class BlockScaledSymmBuffer:
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None,
         num_tokens: Optional[int] = None,
+        output: Optional[torch.Tensor] = None,
     ) -> None:
         """Compile every tactic on first use, then launch the selected tactic's fused mega kernel.
 
@@ -2352,9 +2384,16 @@ class BlockScaledSymmBuffer:
                 self._pre_reduced_activation_sf.masked_fill_(
                     invalid.unsqueeze(-1), sf_byte
                 )
+        ws_kwargs = self._workspace_kwargs(tactic)
+        if output is not None:
+            out_key = (output.data_ptr(), output.shape[0], output.stride())
+            if self._direct_output_key != out_key:
+                self._direct_output_cute = _to_cute(output)
+                self._direct_output_key = out_key
+            ws_kwargs = {**ws_kwargs, "output_activation": self._direct_output_cute}
         tactic.compiled(
             **self._launch_kwargs,
-            **self._workspace_kwargs(tactic),
+            **ws_kwargs,
             num_tokens=num_tokens,
             max_num_tokens=max_num_tokens,
         )
@@ -2393,6 +2432,8 @@ class BlockScaledSymmBuffer:
             region.shared_workspace = None
             region.local_workspace = None
         self._launch_key = None
+        self._direct_output_key = None
+        self._direct_output_cute = None
 
 
 def _expected_weight_shapes(
@@ -2612,13 +2653,21 @@ def block_scaled_mega_moe(
     )
     _validate_shared_weight_legs(shared_weights, cfg, symm_buffer.device)
 
-    symm_buffer.launch(transformed_l1, transformed_l2, shared_weights, num_tokens)
-    out = symm_buffer.output_activation[:num_tokens]
+    direct_output = symm_buffer.can_write_output_directly(y, num_tokens)
+    symm_buffer.launch(
+        transformed_l1,
+        transformed_l2,
+        shared_weights,
+        num_tokens,
+        output=y if direct_output else None,
+    )
     if y is None:
+        out = symm_buffer.output_activation[:num_tokens]
         if sync:
             torch.cuda.synchronize()
         return out
-    y[:num_tokens].copy_(out)
+    if not direct_output and num_tokens > 0:
+        y[:num_tokens].copy_(symm_buffer.output_activation[:num_tokens])
     if sync:
         torch.cuda.synchronize()
     return None

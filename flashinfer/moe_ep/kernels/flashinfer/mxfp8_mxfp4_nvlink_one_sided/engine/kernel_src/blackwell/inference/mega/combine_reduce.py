@@ -544,6 +544,7 @@ class CombineTopkReduce:
                     combine_base,
                     reduced_output,
                     topk_indices,
+                    num_tokens,
                     topk_scores,
                 )
                 item += Int32(self.poller_ctas * self.threads)
@@ -725,6 +726,7 @@ class CombineTopkReduce:
         combine_base: Int64,
         reduced_output: cute.Tensor,
         topk_indices: cute.Tensor,
+        num_tokens: Int32,
         topk_scores: Optional[cute.Tensor] = None,
     ) -> None:
         token = worker // Int32(self.hidden_tiles)
@@ -832,25 +834,31 @@ class CombineTopkReduce:
                                 accumulator[element] + values[element]
                             )
 
-            out = cute.make_rmem_tensor(
-                (self.hidden_per_thread,), reduced_output.element_type
-            )
-            out.store(accumulator.load().to(reduced_output.element_type))
-            destination = cute.zipped_divide(
-                reduced_output[token, None], (self.hidden_per_thread,)
-            )[(None,), (tile,)]
-            cute.copy(
-                cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(),
-                    reduced_output.element_type,
-                    num_bits_per_copy=128,
-                ),
-                out,
-                mark_alignment(
-                    destination,
-                    self.hidden_per_thread * reduced_output.element_type.width // 8,
-                ),
-            )
+            write_output = cutlass.Boolean(True)
+            if cutlass.const_expr(self.shared_slot):
+                # With a shared expert, rows past num_tokens still poll and
+                # reset the shared slot, but never write past caller output[:num_tokens].
+                write_output = token < num_tokens
+            if write_output:
+                out = cute.make_rmem_tensor(
+                    (self.hidden_per_thread,), reduced_output.element_type
+                )
+                out.store(accumulator.load().to(reduced_output.element_type))
+                destination = cute.zipped_divide(
+                    reduced_output[token, None], (self.hidden_per_thread,)
+                )[(None,), (tile,)]
+                cute.copy(
+                    cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(),
+                        reduced_output.element_type,
+                        num_bits_per_copy=128,
+                    ),
+                    out,
+                    mark_alignment(
+                        destination,
+                        self.hidden_per_thread * reduced_output.element_type.width // 8,
+                    ),
+                )
             if cutlass.const_expr(self.discard_slots):
                 # A warp holds 32 consecutive 16-byte tiles of one token, since a row is
                 # a multiple of 32 tiles and the stride a multiple of the warp: once every
