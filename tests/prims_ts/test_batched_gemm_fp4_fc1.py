@@ -965,14 +965,10 @@ class TestFp4Fc1HT:
             bias_type=int(BiasType.NONE),
             has_gemm1_clamp_limit=1,
             epilogue_regs=96,
-            mma_regs=80,
-            load_regs=80,
-            load_sf_regs=80,
+            # Keep the default control budgets to match Rubin's SF relay
+            # and leave room for all 28 CTA warps.
             load_a_regs=64,
             load_sfa_regs=80,
-            copy_sf_regs=80,
-            workid_regs=80,
-            padding_regs=80,
         )
         assert result, f"batch-M tileN-256 {dtype_c.name} FC1 TMA output failed"
 

@@ -27,9 +27,11 @@ Construction uses one CUDA C++ CTA per route. Q1 maps selected and tail blocks
 directly. Q2--Q8 union at most ``G * (topk + 1)`` selected/tail IDs using a
 shared byte/bit map when its model-context footprint fits without adding CTA
 waves, or a bounded radix-sort fallback. No global-cache-sized scratch is
-required. On SM90 and newer, each metadata CTA releases the attention grid
-through programmatic dependent launch (PDL) after its last output store; the
-consumer wait covers metadata completion.
+required. With ``enable_pdl`` (by default on devices that support programmatic
+dependent launch, PDL), the metadata grid is PDL-launched: each CTA waits for
+the preceding grid before reading its inputs and releases the attention grid
+after its last output store; the attention's own wait covers metadata
+completion.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from typing import TYPE_CHECKING, Literal, Optional
 
 import torch
 from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.utils import resolve_enable_pdl
 
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
 from .metadata import (
@@ -117,6 +120,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         out_dtype: Optional[torch.dtype] = None,
         sm_scale: Optional[GlobalScale] = None,
         v_scale: GlobalScale = 1.0,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         """Publish a capacity-only QToken-KvBlock-Sparse-Attention plan.
 
@@ -167,6 +171,14 @@ class QTokenKvBlockSparsePagedTSWrapper:
         FP32 tensors of shape () or (1,). They establish the compiled argument kinds
         and default run values. Softmax scales are in natural units. Device
         values must remain finite and positive and may change during replay.
+
+        ``enable_pdl`` launches the metadata kernel, attention and its reducer
+        with programmatic dependent launch (PDL); each kernel waits in-kernel
+        for the preceding grid before it reads its inputs. ``None`` (default)
+        enables it on devices that support PDL. ``True`` or ``None`` is
+        honoured where the selected attention launch supports PDL; split
+        launches with fused or cluster reduction use plain stream ordering.
+        It does not change the workspace size.
         """
 
         from ...common.tensors import resolve_cuda_device, validate_runtime_device
@@ -202,6 +214,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
             out_dtype = q_dtype
         planned_device, device_index = resolve_cuda_device(device)
         validate_runtime_device(planned_device)
+        enable_pdl = resolve_enable_pdl(enable_pdl, planned_device)
         sm_scale = normalize_scale(
             head_dim**-0.5 if sm_scale is None else sm_scale,
             "sm_scale",
@@ -266,6 +279,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
             out_dtype=out_dtype,
             sm_scale=sm_scale,
             v_scale=v_scale,
+            enable_pdl=enable_pdl,
         )
         with self.plan_lock:
             self.config = candidate
@@ -628,6 +642,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
                         fixed_query_len=fixed_query_len,
                         kv_scale_factors=kv_scale_factors,
                         balanced_scheduler=config.balanced_scheduler,
+                        enable_pdl=config.enable_pdl,
                     )
                     self.prepared_key = prepared_key
         assert self.prepared_plan is not None
@@ -768,6 +783,7 @@ def prepare_q_token_kv_block_sparse_attention(
     fixed_query_len: int = 0,
     kv_scale_factors: Optional[PagedKVScaleFactors] = None,
     balanced_scheduler: Optional[bool] = None,
+    enable_pdl: Optional[bool] = None,
 ) -> SparsePlan:
     """Prepare one graph-stable metadata-plus-attention QToken-KvBlock-Sparse-Attention launch.
 
@@ -844,6 +860,10 @@ def prepare_q_token_kv_block_sparse_attention(
         True (default) uses one pattern per query, shared by KV heads.
         False uses independent per-KV-head patterns. Match this setting in
         workspace sizing and planning; it does not change the attention grid.
+    enable_pdl : Optional[bool]
+        Launch with programmatic dependent launch (PDL); see
+        :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`. ``None`` (default)
+        enables it on devices that support PDL.
 
     Returns
     -------
@@ -856,6 +876,7 @@ def prepare_q_token_kv_block_sparse_attention(
     k_cache, v_cache = validate_paged_kv_cache(paged_kv_cache)
     if not isinstance(query, torch.Tensor):
         raise TypeError("query must be a torch.Tensor")
+    enable_pdl = resolve_enable_pdl(enable_pdl, query.device)
     if not isinstance(out, torch.Tensor):
         raise TypeError("out must be a caller-owned torch.Tensor")
 
@@ -961,7 +982,7 @@ def prepare_q_token_kv_block_sparse_attention(
         direct_q1_sparse_block_size=sparse_block_size,
         query_major_memberships=layout.query_major_memberships,
         use_q_token_kv_block_sparse_route=True,
-        use_pdl=True,
+        use_pdl=enable_pdl,
         split_kv=split_kv,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
@@ -999,6 +1020,7 @@ def prepare_q_token_kv_block_sparse_attention(
         locator_head_multiplier=attention_plan.flat_locator_heads,
         count_current_block_in_topk=count_current_block_in_topk,
         fixed_query_len=fixed_query_len,
+        enable_pdl=enable_pdl,
     )
     if attention_plan.uses_route_order:
         if views.route_order is None:
@@ -1074,6 +1096,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     count_current_block_in_topk: bool = True,
     seq_lens: Optional[torch.Tensor] = None,
     kv_scale_factors: Optional[PagedKVScaleFactors] = None,
+    enable_pdl: Optional[bool] = None,
 ) -> torch.Tensor:
     """Plan and run one QToken-KvBlock-Sparse-Attention launch.
 
@@ -1163,6 +1186,10 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
         interleaved scales, as in paged decode; see
         :meth:`QTokenKvBlockSparsePagedTSWrapper.run` for both packed NVFP4
         layouts and the MMA precision each Q dtype selects.
+    enable_pdl : Optional[bool]
+        Launch with programmatic dependent launch (PDL). ``None`` (default)
+        enables it on devices that support PDL; see
+        :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
 
     Returns
     -------
@@ -1223,6 +1250,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
         out_dtype=out_dtype,
         sm_scale=sm_scale,
         v_scale=1.0 if v_scale is None else v_scale,
+        enable_pdl=enable_pdl,
     )
     return wrapper.run(
         q,

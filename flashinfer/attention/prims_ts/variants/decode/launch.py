@@ -49,6 +49,7 @@ from ...common.workspace import (
 from ...compile_cache import build_and_load_attention_kernel
 from .validation import (
     decode_output_shape,
+    out_scale_dtype_key,
     read_packed_q_plan_metadata,
     validate_decode_policy_kv_tile_size,
     validate_decode_query_head_extent,
@@ -459,13 +460,14 @@ def get_compiled_decode(
     k_storage_dtype = cutlass.Uint8 if k_dtype == cutlass.Float4E2M1FN else k_dtype
     v_storage_dtype = cutlass.Uint8 if v_dtype == cutlass.Float4E2M1FN else v_dtype
     storage_page_size = int(cfg.effective_storage_tokens_per_page)
-    partial_dtype = out_dtype
-    if cfg.use_separate_reduction_kernel and out_dtype in (
-        cutlass.BFloat16,
-        cutlass.Float8E4M3FN,
-    ):
+    # A quantized output adds a flat swizzled scale buffer; partials follow
+    # its 16-bit carrier, the config's out_dtype.
+    quant_output = cfg.quant_output
+    carrier_dtype = cfg.out_dtype
+    partial_dtype = carrier_dtype
+    if cfg.use_separate_reduction_kernel and cfg.use_bf16_separate_partial_o:
         partial_dtype = cutlass.BFloat16
-    elif out_dtype == cutlass.Float8E4M3FN or not cfg.use_split_kv:
+    elif carrier_dtype == cutlass.Float8E4M3FN or not cfg.use_split_kv:
         partial_dtype = cutlass.Float16
 
     Int32 = cutlass.Int32
@@ -480,6 +482,7 @@ def get_compiled_decode(
         k_sf_cache: cute.Tensor,
         v_sf_cache: cute.Tensor,
         out: cute.Tensor,
+        out_scale: cute.Tensor | None,
         lse: cute.Tensor | None,
         seq_lens_kv: cute.Tensor,
         cu_seqlens_q: cute.Tensor,
@@ -649,6 +652,7 @@ def get_compiled_decode(
             static_full_split_prefix,
             static_native_uniform_kv,
             lse_ptr=lse.iterator if lse is not None else None,
+            o_sf_ptr=out_scale.iterator if out_scale is not None else None,
             requested_splits=requested_splits if static_cfg.runtime_split_kv else None,
             max_q_len=max_q_len,
             runtime_q_capacity_rows=(
@@ -665,6 +669,7 @@ def get_compiled_decode(
         @cute.jit
         def reduction_tensor_adapter(
             out: cute.Tensor,
+            out_scale: cute.Tensor | None,
             lse: cute.Tensor | None,
             seq_lens_kv: cute.Tensor,
             cu_seqlens_q: cute.Tensor,
@@ -728,6 +733,7 @@ def get_compiled_decode(
                 static_cfg,
                 static_full_split_prefix,
                 lse_ptr=lse.iterator if lse is not None else None,
+                o_sf_ptr=out_scale.iterator if out_scale is not None else None,
                 requested_splits=requested_splits
                 if static_cfg.runtime_split_kv
                 else None,
@@ -806,6 +812,13 @@ def get_compiled_decode(
         out_shape,
         stride_order=tuple(reversed(range(len(out_shape)))),
         assumed_align=16,
+    )
+    out_scale_fake = (
+        cute.runtime.make_fake_compact_tensor(
+            cutlass.Uint8, (cute.sym_int(),), stride_order=(0,), assumed_align=16
+        )
+        if quant_output is not None
+        else None
     )
 
     # Describe row-major symbolic storage; assumed_align is in bytes.
@@ -928,6 +941,7 @@ def get_compiled_decode(
                 k_sf_fake,
                 v_sf_fake,
                 out_fake,
+                out_scale_fake,
                 lse_fake,
                 seq_lens_kv_fake,
                 cu_seqlens_q_fake,
@@ -970,6 +984,7 @@ def get_compiled_decode(
                 lambda: cute.compile(
                     reduction_tensor_adapter,
                     out_fake,
+                    out_scale_fake,
                     lse_fake,
                     seq_lens_kv_fake,
                     cu_seqlens_q_fake,
@@ -1007,8 +1022,12 @@ def launch_decode(
     requested_splits: int = 1,
     max_kv_len: int,
     max_q_len: int,
+    out_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Launch the compiled main kernel and its optional standalone reducer."""
+    """Launch the compiled main kernel and its optional standalone reducer.
+
+    ``out_scale`` is the flat uint8 scale view of a quantized-output plan.
+    """
 
     sinks = workspace.attention_sinks if attention_sinks is None else attention_sinks
     q_offsets = workspace.cu_seqlens_q if qo_indptr is None else qo_indptr
@@ -1019,6 +1038,7 @@ def launch_decode(
         runtime.k_sf_cache,
         runtime.v_sf_cache,
         runtime.out.view(-1, runtime.out.shape[-2], runtime.out.shape[-1]),
+        out_scale,
         None if lse is None else lse.view(-1, lse.shape[-1]),
         seq_lens_kv,
         q_offsets,
@@ -1051,6 +1071,7 @@ def launch_decode(
     if compiled_reducer is not None:
         compiled_reducer(
             runtime.out.view(-1, runtime.out.shape[-2], runtime.out.shape[-1]),
+            out_scale,
             None if lse is None else lse.view(-1, lse.shape[-1]),
             seq_lens_kv,
             q_offsets,
@@ -1187,17 +1208,19 @@ def make_decode_workspace_layout(
     use_separate_reduction_kernel: bool,
     use_split_kv: bool = False,
     scratch_reserve: int = 0,
+    bf16_separate_partials: bool = False,
 ) -> DecodeWorkspaceLayout:
     """Lay out partials first, then zero-at-rest state.
 
     The state (Q offsets, sinks, ``scratch_reserve`` split counters) comes
     last; binding anchors it to the buffer end (see ``_bind_decode_workspace``).
+    ``bf16_separate_partials`` is the config's ``use_bf16_separate_partial_o``
+    for outputs whose dtype alone does not imply it (quantized outputs).
     """
     partial_o_shape, partial_stats_shape, counter_shape = scratch_shapes
     partial_o_dtype = out_dtype
-    if use_separate_reduction_kernel and out_dtype in (
-        torch.bfloat16,
-        torch.float8_e4m3fn,
+    if use_separate_reduction_kernel and (
+        bf16_separate_partials or out_dtype in (torch.bfloat16, torch.float8_e4m3fn)
     ):
         partial_o_dtype = torch.bfloat16
     elif out_dtype == torch.float8_e4m3fn or partial_o_shape == (1, 1, 1, 1, 1):
@@ -1480,8 +1503,13 @@ def resolve_decode_launch_spec(
     split_kv: bool = True,
     share_pattern_across_kv_heads: bool = True,
     use_attention_sinks: bool = False,
+    out_scale_dtype_key: Optional[str] = None,
 ) -> DecodeLaunchSpec:
-    """Resolve automatic policy and workspace geometry without compiling."""
+    """Resolve automatic policy and workspace geometry without compiling.
+
+    ``out_scale_dtype_key`` selects a quantized ``out_dtype_key`` output;
+    ``make_decode_config`` plans it on its 16-bit carrier.
+    """
 
     seq_len_q = validate_seq_len_q(seq_len_q)
     validate_head_geometry(num_qo_heads, num_kv_heads)
@@ -1510,6 +1538,9 @@ def resolve_decode_launch_spec(
     k_dtype = cutlass_dtype(k_dtype_key)
     v_dtype = cutlass_dtype(v_dtype_key)
     out_dtype = cutlass_dtype(out_dtype_key)
+    out_sf_dtype = (
+        None if out_scale_dtype_key is None else cutlass_dtype(out_scale_dtype_key)
+    )
     arch_args = arch_config_args(torch.cuda.get_device_capability(device_index))
 
     # Resolve a candidate against this request geometry and device policy.
@@ -1533,6 +1564,7 @@ def resolve_decode_launch_spec(
             k_dtype=k_dtype,
             v_dtype=v_dtype,
             o_dtype=out_dtype,
+            out_sf_dtype=out_sf_dtype,
             qkv_layout="pagedKv",
             num_tokens_per_page=page_size,
             storage_tokens_per_page=storage_page_size,
@@ -1789,6 +1821,7 @@ def resolve_decode_workspace_layout(
     split_kv: bool = True,
     share_pattern_across_kv_heads: bool = True,
     use_attention_sinks: bool = False,
+    out_scale_dtype: Optional[torch.dtype] = None,
     validate: bool = True,
 ) -> DecodeWorkspaceLayout:
     """Resolve the byte layout for one already-validated semantic key."""
@@ -1819,13 +1852,19 @@ def resolve_decode_workspace_layout(
         split_kv,
         share_pattern_across_kv_heads,
         use_attention_sinks,
+        out_scale_dtype_key(out_dtype, out_scale_dtype),
     )
+    import cutlass.torch as cutlass_torch
+
+    # Partials follow the config's out_dtype (a quantized output's carrier)
+    # and its separate-partial dtype.
     return make_decode_workspace_layout(
         spec.scratch_shapes,
-        out_dtype,
+        cutlass_torch.dtype(spec.config.out_dtype),
         use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
         use_split_kv=spec.config.use_split_kv,
         scratch_reserve=spec.scratch_reserve,
+        bf16_separate_partials=spec.config.use_bf16_separate_partial_o,
     )
 
 

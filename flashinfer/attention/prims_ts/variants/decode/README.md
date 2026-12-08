@@ -62,7 +62,7 @@ graph.replay()
 | Head dim | 64, 128, 192, 256; 512 only for dense paged FP8-E4M3 Q with NVFP4 K/V |
 | Q layout | SQ=1 `[B, Hq, D]`; fixed `[B, SQ, Hq, D]`; packed `[total_q, Hq, D]` with Int32 `qo_indptr[B + 1]` |
 | Heads | MHA/GQA, `Hq % Hkv == 0`, `1 <= Hq/Hkv <= 128` |
-| Q, K/V -> O dtypes | FP16 -> FP16; BF16 -> BF16 with BF16, FP8-E4M3 or NVFP4 (`torch.uint8`) K/V, or BF16 K with FP8 V; FP8-E4M3 with FP8 or NVFP4 K/V -> FP16, BF16 or FP8 |
+| Q, K/V -> O dtypes | FP16 -> FP16; BF16 -> BF16 with BF16, FP8-E4M3 or NVFP4 (`torch.uint8`) K/V, or BF16 K with FP8 V; FP8-E4M3 with FP8 or NVFP4 K/V -> FP16, BF16 or FP8. With `out_scale_dtype`, MXFP8 output (E4M3 O with swizzled UE8M0 scales, see [quantized output](../../docs/runtime_contract.md#quantized-output)) for every combination with a 16-bit output, through the wrapper and one-shot APIs |
 | K/V cache | HND or NHD; combined `[P, 2, Hkv, page, D]` (NHD `[P, 2, page, Hkv, D]`) or separate `(K, V)`; mixed K/V dtypes need separate tensors |
 | Page table | Dense Int32 `block_tables[B, C]`, rows contiguous, padded row stride allowed |
 | Page size | 4, 8, 16, 32, 64, 128 |
@@ -135,6 +135,46 @@ flowchart LR
 
 `page_offsets` stages 32-page page-table windows for the load warp;
 `transform_kv` runs only for converted K/V and `scheduler` only for CLC launches.
+
+### Programmatic dependent launch
+
+`enable_pdl` (default `None`: on for devices that support it) launches the
+decode grids with programmatic dependent launch (PDL): the
+QToken-KvBlock-Sparse-Attention metadata kernel, the block-sparse route
+prepare, attention and the standalone split reducer. For attention and the
+standalone reducer one compile-time flag, `FmhaDecodeConfig.use_pdl`, decides
+the grid's PDL launch attribute, every `griddepcontrol.wait` and every
+`griddepcontrol.launch_dependents`. Launch selection runs with PDL off, so PDL
+never changes the selected launch; a requested PDL launch then keeps PDL only
+when the selected launch supports it. Split launches keep it with nonpersistent
+attention and a standalone GMEM reducer; split launches with fused or cluster
+reduction run with plain stream ordering. The metadata kernel takes the plan's
+resolved `enable_pdl` as a launch argument and the route prepare compiles it
+in; each decides its own launch attribute, wait and release with it.
+
+Each PDL grid waits for the preceding grid before its first access to global
+memory that grid may write, and releases the following grid after that wait:
+
+- QToken-KvBlock-Sparse-Attention metadata waits at entry and releases after
+  its per-route output stores. With a longest-first route order, the last CTA
+  writes that order after the release; the attention wait still covers
+  completion of every metadata CTA, including that write.
+- The block-sparse route prepare waits at entry, before its first global
+  access, and releases after its last route store.
+- Attention waits at kernel entry when its tile predicate reads packed query
+  offsets or runtime K/V lengths, including QToken-KvBlock-Sparse-Attention
+  route lengths. A nonpersistent block-sparse CTA waits before it reads its
+  prepared row header, which precedes its resource setup. Otherwise attention
+  allocates and initializes its task barriers, SMEM and TMEM first and waits
+  immediately before TaskManager can read any input. Device global scales are
+  loaded after that wait on every path.
+- Split CTAs outside the useful runtime prefix and padded Q tiles hold no task
+  resources; they wait and release before they retire. Active CTAs release
+  from the deallocating warp right after TMEM teardown, with no CTA-wide
+  barrier: the dependent's wait already covers this grid's completion.
+- The standalone reducer waits before its first global read (query offsets,
+  lengths, partial outputs and statistics) and releases after its output
+  stores.
 
 ## Limitations
 
