@@ -277,12 +277,15 @@ assert current < 2 * 1024**2, current
 assert receipts[1] == 'megamoe-bf16-e438134b1e5b5353', receipts
 print(json.dumps(dict(peak=peak, retained=current, receipts=receipts)))
 """
+    # The assertions check memory bounds, not speed. This test takes 27-34 s on
+    # the internal CPU lane, and a busy runner can stretch that past 60 s, so
+    # keep generous headroom while still failing if the child hangs.
     result = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
