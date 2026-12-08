@@ -10,8 +10,8 @@ the same rule in a gloo tuning group.
 """
 
 import errno
-import importlib.util
 import json
+import os
 import threading
 import time
 
@@ -102,8 +102,49 @@ class _PausingRetirement:
         return self.arrived[i].is_set()
 
 
-@pytest.mark.skipif(importlib.util.find_spec("fcntl") is None, reason="needs fcntl")
-def test_two_retirements_keep_the_last_published_winner(stores):
+@pytest.fixture
+def flock_supported(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    with (tmp_path / "probe.lock").open("w") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
+                pytest.skip(f"fixture filesystem lacks flock: {exc}")
+            raise
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_fork_does_not_close_reused_fd(stores, flock_supported):
+    cache, _, _ = stores
+    with cache._writer_lock(KEY):
+        (lock_fd,) = autotune_cache_module._held_lock_fds
+        pid = os.fork()
+        if pid == 0:
+            try:
+                # The fork hook already closed the inherited lock descriptor.
+                try:
+                    os.fstat(lock_fd)
+                except OSError as exc:
+                    assert exc.errno == errno.EBADF
+                else:
+                    raise AssertionError("child kept the lock descriptor")
+                replacement = os.open(os.devnull, os.O_RDONLY)
+                if replacement != lock_fd:
+                    os.dup2(replacement, lock_fd)
+                # Exercise the inherited context manager's finally below.
+            except BaseException:
+                os._exit(1)
+    if pid == 0:
+        try:
+            os.fstat(lock_fd)
+        except OSError:
+            os._exit(1)
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+def test_two_retirements_keep_the_last_published_winner(stores, flock_supported):
     """The order from review on #10016. Retirements A and B protect tactics 1
     and 3, and writer W publishes 1, 2 and 3 in between. Before writers took
     turns, A put 1 back over the newer 3 and B then dropped 3."""
