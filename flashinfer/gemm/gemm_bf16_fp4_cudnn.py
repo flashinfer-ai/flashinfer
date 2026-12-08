@@ -32,13 +32,11 @@ from .gemm_base import (
     UIDs,
     _gemm_workspace_at_least,
     _check_cudnn_fp4_availability,
-    _check_cudnn_plan_build_not_capturing,
     _get_cudnn_handle,
     _get_cudnn_override_shape_workspace_size,
     _get_cudnn_plan_index_for_tactic,
     _get_cudnn_workspace_size,
     _cudnn_graph_engine_knob_tactics,
-    _is_cudnn_engine_knob_tactic,
     _retain_cudnn_graph_if_capturing,
     _finalize_cudnn_graph_for_tactic,
     _get_cudnn_override_graph,
@@ -137,27 +135,6 @@ def _sm120_plans_to_deselect(graph) -> List[str]:
     ):
         return []
     return to_deselect
-
-
-def _finalize_bf16_fp4_cudnn_graph(graph, tactic, device, m: int, n: int) -> None:
-    heur_modes = [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
-    if (
-        _is_cudnn_engine_knob_tactic(tactic)
-        or tactic >= 0
-        or not _should_prefer_sm120_bf16_fp4_plan(device, m, n)
-    ):
-        _finalize_cudnn_graph_for_tactic(graph, tactic, heur_modes)
-        return
-
-    _check_cudnn_plan_build_not_capturing("GEMM")
-    graph.validate()
-    graph.build_operation_graph()
-    graph.create_execution_plans(heur_modes)
-    graph.check_support()
-    to_deselect = _sm120_plans_to_deselect(graph)
-    if to_deselect:
-        graph.deselect_engines(to_deselect)
-    graph.build_plans(cudnn.build_plan_policy.HEURISTICS_CHOICE)
 
 
 def _bf16_fp4_b_descale_layout(batch, n, k, block_size):
@@ -275,7 +252,16 @@ def build_cudnn_bf16_fp4_graph(
             alpha_is_not_none,
         )
 
-        _finalize_bf16_fp4_cudnn_graph(graph, tactic, device, m, n)
+        _finalize_cudnn_graph_for_tactic(
+            graph,
+            tactic,
+            [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK],
+            plans_to_deselect=(
+                _sm120_plans_to_deselect
+                if _should_prefer_sm120_bf16_fp4_plan(device, m, n)
+                else None
+            ),
+        )
         return graph
 
 
@@ -342,7 +328,18 @@ def build_cudnn_bf16_fp4_graph_override_shape(
         alpha_is_not_none,
     )
 
-    _finalize_bf16_fp4_cudnn_graph(graph, tactic, device, cache_m, n)
+    # Gate on the bucketed cache_m that cuDNN heuristics rank plans for
+    # (e.g. M = 65..127 share the cache_m = 128 bucket).
+    _finalize_cudnn_graph_for_tactic(
+        graph,
+        tactic,
+        [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK],
+        plans_to_deselect=(
+            _sm120_plans_to_deselect
+            if _should_prefer_sm120_bf16_fp4_plan(device, cache_m, n)
+            else None
+        ),
+    )
     return graph
 
 
