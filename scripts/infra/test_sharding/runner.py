@@ -66,7 +66,12 @@ from .workers import BatchExecutionRequest, execute_batch, write_console
 
 
 _COLLECTION_HEARTBEAT_SECONDS = 30.0
-MAX_TEST_PATHS = 16
+# Bounds generated per-file scopes, not only hand-typed `/bot run` paths: CI
+# splits the multi-GPU suite into parts by file and passes each part's files as
+# TEST_PATH (about 40 per part). The cap still rejects a runaway TEST_PATH.
+# `/bot run` comments keep their own, lower cap in
+# scripts/infra/pr_checks/experimental_test_scope.py.
+MAX_TEST_PATHS = 256
 _LEASE_HEARTBEAT_SECONDS = 10.0
 _LEASE_CLOSE_SECONDS = 2.0
 _CONTROLLER_PROGRESS_SECONDS = 60.0

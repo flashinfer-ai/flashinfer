@@ -2041,6 +2041,22 @@ def test_collapse_drops_nested_file(tmp_path: Path) -> None:
     assert runner.collapse_test_paths([child, parent]) == (parent.resolve(),)
 
 
+def test_collapse_accepts_per_file_partition(tmp_path: Path) -> None:
+    # CI multi-GPU partitions pass about 40 files each as TEST_PATH.
+    files = [tmp_path / f"test_{i}.py" for i in range(40)]
+
+    assert len(runner.collapse_test_paths(files)) == 40
+
+
+def test_collapse_rejects_more_than_max_paths(tmp_path: Path) -> None:
+    files = [tmp_path / f"test_{i}.py" for i in range(runner.MAX_TEST_PATHS + 1)]
+
+    with pytest.raises(runner.RunnerStateError, match="too many test paths"):
+        runner.collapse_test_paths(files)
+    # Duplicates do not count toward the cap.
+    assert len(runner.collapse_test_paths(files[:2] * runner.MAX_TEST_PATHS)) == 2
+
+
 def test_missing_test_path_fails_closed(tmp_path: Path) -> None:
     present = tmp_path / "suite"
     present.mkdir()

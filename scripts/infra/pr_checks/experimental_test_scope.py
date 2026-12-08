@@ -52,10 +52,13 @@ FENCE_RE = re.compile(
 )
 ROOT = "tests/experimental/"
 
-# Mirrors MAX_TEST_PATHS in scripts/infra/test_sharding/runner.py. The runner raises
-# RunnerStateError deep inside sharding once the scope exceeds this, which surfaces
-# as three red GPU lanes and an error from an internal, long after the comment that
-# caused it. Rejecting here turns that into an actionable answer on the comment.
+# Must not exceed MAX_TEST_PATHS in scripts/infra/test_sharding/runner.py. The runner
+# raises RunnerStateError deep inside sharding once the scope exceeds its cap, which
+# surfaces as three red GPU lanes and an error from an internal, long after the
+# comment that caused it. Rejecting here turns that into an actionable answer on the
+# comment. This cap is lower than the runner's: a comment's scope is published as
+# 140-character commit statuses (see chunk()), and the runner's higher cap is for
+# generated per-file scopes such as the CI multi-GPU partitions.
 MAX_TARGETS = 16
 
 # A target is a path, optionally with a ``::selector`` suffix. Anything outside this
@@ -129,11 +132,7 @@ def validate(targets: list[str], root: str = ROOT) -> list[str]:
     # Counted after de-duplication, matching how the runner counts.
     unique = len(set(targets))
     if unique > MAX_TARGETS:
-        raise ValueError(
-            f"too many targets ({unique}); maximum is {MAX_TARGETS} "
-            f"(scripts/infra/test_sharding/runner.py enforces the same cap, but only "
-            f"after the lanes have started)"
-        )
+        raise ValueError(f"too many targets ({unique}); maximum is {MAX_TARGETS}")
     return targets
 
 
@@ -258,11 +257,11 @@ def _selftest() -> int:
         except ValueError:
             pass
 
-    # The cap's whole point is that it EQUALS the runner's, so assert the coupling
-    # against the runner's source. Bounds cases written in terms of MAX_TARGETS are
-    # self-referential -- they pass at any value, including a drifted one -- so they
-    # cannot catch the only failure that matters here. Read the literal rather than
-    # importing, which would drag in the runner's dependencies.
+    # The cap's whole point is that it never EXCEEDS the runner's, so assert the
+    # coupling against the runner's source. Bounds cases written in terms of
+    # MAX_TARGETS are self-referential -- they pass at any value, including a drifted
+    # one -- so they cannot catch the only failure that matters here. Read the
+    # literal rather than importing, which would drag in the runner's dependencies.
     runner_src = (
         pathlib.Path(__file__).resolve().parents[1] / "test_sharding" / "runner.py"
     )
@@ -278,7 +277,7 @@ def _selftest() -> int:
         if m is None:
             print("FAIL (MAX_TEST_PATHS not found in runner.py)", file=sys.stderr)
             failures += 1
-        elif int(m.group(1)) != MAX_TARGETS:
+        elif int(m.group(1)) < MAX_TARGETS:
             print(
                 f"FAIL (cap drifted: MAX_TARGETS={MAX_TARGETS} but the runner enforces "
                 f"{m.group(1)}; a scope this accepts would die inside sharding)",
@@ -295,7 +294,7 @@ def _selftest() -> int:
     except ValueError:
         pass
 
-    # Bounds behaviour, relative to whatever the (now-pinned) constant is.
+    # Bounds behaviour, relative to whatever the (now-bounded) constant is.
     try:
         validate([f"{ROOT}test_{i}.py" for i in range(MAX_TARGETS)], ROOT)
     except ValueError as e:
