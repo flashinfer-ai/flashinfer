@@ -895,9 +895,12 @@ def _run_frozen_recurrent_kda(
       problem size; with ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` also
       the experimental UMMA kernel on SM10x at T <= 8);
     - any call requesting ``correction_cache``/``kg_cache``, and packed
-      ``cu_seqlens`` calls, -> the packed frozen-verify kernel (WY, ragged
-      lengths and null slots supported), which writes the slot-indexed fp32
-      correction and bf16 kg caches.
+      ``cu_seqlens`` calls, -> the packed frozen-verify kernel (ragged lengths
+      and null slots supported), which writes the slot-indexed fp32 correction
+      and bf16 kg caches. It runs the WY kernel by default; with
+      ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` it may select the
+      experimental UMMA kernel on SM10x when the window (``spec_query_len``,
+      i.e. T or ``num_spec_tokens + 1``) is <= 8.
 
     Never writes any state pool; returns ``(output, None)``.
     """

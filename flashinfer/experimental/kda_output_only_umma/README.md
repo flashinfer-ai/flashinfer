@@ -35,10 +35,17 @@ T <= 4) is tuned on B200; SM107 runs one work item per CTA (its launch forces
 Shared with the WY kernel (not checked; same behaviour on both backends unless
 noted):
 
-- Per-channel decay: |cumulative log-gate| over the window must stay below ~88
-  (`exp(-cum)` overflows fp32 beyond it and the output becomes NaN). The Kimi K3
-  lower-bound gate with |lower_bound| * T <= 80 is always inside; the precomputed
-  and softplus gates are not bounded.
+- Per-channel decay: the cumulative log-gate `cum` of every channel over the window
+  must stay above about -87.3 (ln of the smallest normal fp32). Both kernels fold
+  the decay into the operands as `exp(cum)` (q / k rows) and `exp(-cum)` (the Gram
+  key tile) with `ex2.approx.ftz`. Between about -87.3 and -88.7 `exp(cum)` flushes
+  to zero and that token loses its own (current-token) term: with a zero state,
+  one-hot q = k, v = beta = scale = 1 and a gate of -11 per token, token 8 of T = 8
+  (`cum` = -88) outputs 0 instead of 1. Below about -88.7 `exp(-cum)` overflows
+  and the output is NaN. The Kimi K3 lower-bound gate with |lower_bound| * T <= 80
+  is always inside; the precomputed and softplus gates are not bounded (the grouped
+  recurrence, `backend="recurrent"`, has no such limit).
+  `test_umma_decay_range_bound` pins this behaviour.
 - q / k elements above ~1.8e19 overflow the fp32 L2-norm sum of squares.
 - Drop-in: every sequence length must be <= `spec_query_len` (the WY kernel writes
   past the sequence's cache rows; this kernel processes the first
