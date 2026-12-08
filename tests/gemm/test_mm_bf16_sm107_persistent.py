@@ -18,10 +18,12 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer import autotune, mm_bf16
+from flashinfer.autotuner import AutoTuner
 from flashinfer.utils import get_compute_capability
 
 _TOL_NO_SPLIT = 4e-3
 _TOL_SPLIT_K = 8e-3
+_REPRODUCIBILITY_RUNS = 20
 
 
 def _skip_unless_sm107_cute_dsl():
@@ -107,11 +109,11 @@ def test_sm107_persistent_split_k_graph_replay():
 @pytest.mark.parametrize(
     "m,n,k",
     [
-        (128, 6144, 16384),  # split-K 4, 1-CTA 128x128
+        (128, 6144, 16384),  # split-K 2, 1-CTA 128x128
         (168, 6144, 16384),  # 2-CTA 256x128 with a token tail
         (256, 6016, 7168),
-        (36, 1024, 6144),  # 128x64; many splits fit: capped at 8
-        (64, 1024, 1536),  # K per slice limits the split to 2
+        (36, 1024, 6144),  # 128x64; many splits fit: capped at 2
+        (64, 1024, 1024),  # K per slice too short to split
         (300, 7168, 1536),  # no split fits in one wave
         (33, 2624, 6144),
     ],
@@ -123,6 +125,25 @@ def test_mm_bf16_cute_dsl_sm107_untuned(m, n, k):
     out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
     mm_bf16(x, w.T, out=out, backend="cute-dsl")
     assert _rel_err(out, reference) < _TOL_SPLIT_K
+
+
+@pytest.mark.parametrize("m,n,k", [(36, 1024, 6144), (128, 6144, 16384)])
+def test_mm_bf16_cute_dsl_sm107_untuned_reproducible(monkeypatch, m, n, k):
+    """Untuned calls return the same bits every run. Both shapes fit four or
+    more K slices in one wave, where the order in which the partials arrive
+    would change the rounding; the default stops at two slices."""
+    _skip_unless_sm107_cute_dsl()
+    from flashinfer.gemm.kernels.dense_bf16_gemm_sm107 import default_tactic
+
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())  # nothing tuned
+    x, w, _ = _make_problem(m, n, k)
+    # The reduce-add path runs, so the comparison below means something.
+    assert default_tactic(m, n, k, x.device).split_k > 1
+    first = mm_bf16(x, w.T, backend="cute-dsl")
+    for _ in range(_REPRODUCIBILITY_RUNS):
+        out = torch.full_like(first, float("nan"))
+        mm_bf16(x, w.T, out=out, backend="cute-dsl")
+        assert torch.equal(out, first)
 
 
 def test_mm_bf16_cute_dsl_sm107_autotune():
@@ -184,3 +205,70 @@ def test_split_k_rejects_output_types_without_reduce_add():
     assert can_implement(cutlass.BFloat16, 2)
     assert can_implement(cutlass.Float8E4M3FN, 1)
     assert not can_implement(cutlass.Float8E4M3FN, 2)
+
+
+def _raised_split_k_epilogue_guard(error):
+    # The DSL may wrap the ValueError raised while tracing the kernel.
+    while error is not None:
+        if isinstance(error, ValueError) and "identity epilogue_op" in str(error):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+@pytest.mark.parametrize(
+    "split_k,epilogue,rejected",
+    [
+        (2, None, False),
+        (1, "x + x", False),
+        # Stays BF16, so only the split-K guard stands in the way.
+        (2, "x + x", True),
+        (2, "x + 1", True),
+    ],
+)
+def test_split_k_rejects_non_identity_epilogue(split_k, epilogue, rejected):
+    """Split-K reduce-adds the partials, so an epilogue would run on each
+    partial instead of on their sum. Compiling it must fail up front; the
+    identity epilogue with split-K and any epilogue without split-K compile."""
+    _skip_unless_sm107_cute_dsl()
+    import cutlass
+    import cutlass.cute as cute
+
+    from flashinfer.gemm.kernels.bmm_fp8_wrapper import _create_fake_tensors
+    from flashinfer.gemm.kernels.dense_bf16_gemm_sm107 import (
+        Sm107PersistentDenseBf16GemmKernel,
+    )
+
+    epilogue_op = {None: None, "x + x": lambda x: x + x, "x + 1": lambda x: x + 1}[
+        epilogue
+    ]
+
+    @cute.jit
+    def gemm(
+        gemm_op: cutlass.Constexpr,
+        a: cute.Tensor,
+        b: cute.Tensor,
+        c: cute.Tensor,
+        max_active_clusters: cutlass.Constexpr,
+        stream,
+        epilogue_op: cutlass.Constexpr,
+    ):
+        a = cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0]))
+        b = cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0]))
+        c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+        if cutlass.const_expr(epilogue_op is None):
+            gemm_op(a, b, c, max_active_clusters, stream, None, None)
+        else:
+            gemm_op(a, b, c, max_active_clusters, stream, None, None, epilogue_op)
+
+    a, b, c, _, _, stream = _create_fake_tensors(
+        cutlass.BFloat16, cutlass.BFloat16, "k", "k", "n"
+    )
+    kernel = Sm107PersistentDenseBf16GemmKernel(False, (128, 128), (1, 1), split_k)
+    args = (gemm, kernel, a, b, c, 1, stream, epilogue_op)
+    if not rejected:
+        cute.compile(*args)
+        return
+    with pytest.raises(Exception) as info:
+        cute.compile(*args)
+    assert _raised_split_k_epilogue_guard(info.value), info.value

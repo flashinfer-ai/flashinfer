@@ -1083,7 +1083,9 @@ def mm_bf16(
         on SM107, with a persistent kernel (normal or swap-AB orientation,
         optional direct split-K, no bias); elsewhere use ``"auto"`` or
         ``"cublaslt"`` for larger M. Split-K sums its K slices in a
-        non-deterministic order. Without autotuning, the
+        non-deterministic order; the SM107 kernel's untuned default uses at
+        most two slices, which give the same result every run, and only
+        autotuning picks more. Without autotuning, the
         direct kernel runs where its shape heuristic applies, otherwise the
         warp Split-K kernel whenever it is eligible (N % 16 == 0, K % 128 == 0
         with at most 64 K tiles; requires CuTe DSL >= 4.7), and

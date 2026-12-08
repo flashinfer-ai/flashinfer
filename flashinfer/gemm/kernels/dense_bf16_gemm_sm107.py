@@ -15,8 +15,11 @@ options the autotuner picks per shape:
 * split-K: each output tile is computed by ``split_k`` CTAs over disjoint K
   ranges, and each reduce-adds its BF16 partial into ``out`` with a TMA
   reduction store. ``out`` is zeroed right before the launch on the same
-  stream, so CUDA-graph capture and replay stay correct. The summation order
-  across splits is not deterministic.
+  stream, so CUDA-graph capture and replay stay correct. With two splits the
+  result is the same every run: the first add onto zero is exact and the
+  second is commutative. With four or eight, the order in which the partials
+  arrive changes the rounding, so results can differ between runs; only
+  autotuning picks those.
 """
 
 from __future__ import annotations
@@ -54,6 +57,11 @@ class Sm107PersistentDenseBf16GemmKernel(PersistentDenseGemmKernel):
     The tcgen05 BF16 MMA is shared by SM100 and SM107, so only the target
     architecture changes: ``_setup_attributes`` sizes the A/B/C stages from
     SM107's shared memory. Always uses the TMA store epilogue (split-K needs it).
+
+    ``bmm_fp8`` on SM107 runs ``SM107PersistentDenseGemmKernel``
+    (bmm_fp8_rubin.py) instead, which is not reused here: it accepts only FP8
+    operands, and its own kernel body (FP8 B-keep/B-reuse MMA, K tiles of 32
+    or 64) does not have the split-K path of the Blackwell kernel.
     """
 
     def __init__(
@@ -178,6 +186,11 @@ def autotune_tactics(m: int, n: int, k: int) -> list[Sm107Bf16Tactic]:
 #: filling the pipeline and reduce-adding than they save.
 _MIN_K_PER_SPLIT = 768
 
+#: Largest split-K the untuned default takes: up to two slices the result is
+#: the same every run (see the module docstring), so calls without autotuning
+#: stay reproducible.
+_MAX_DEFAULT_SPLIT_K = 2
+
 
 @functools.cache
 def _num_sms(device_index: int) -> int:
@@ -189,9 +202,10 @@ def default_tactic(m: int, n: int, k: int, device: torch.device) -> Sm107Bf16Tac
 
     Swap-AB puts the tokens on kernel-N: a 64-token tile up to 64 tokens, a
     128-token tile up to 128, and a 2-CTA 256x128 tile above. Split-K then
-    takes the largest factor whose CTAs still fit in one wave, keeping at least
-    ``_MIN_K_PER_SPLIT`` of K per slice. Falls back to fewer splits, then to
-    the plain 128x128 tile, when a tactic cannot implement the shape.
+    takes the largest factor up to ``_MAX_DEFAULT_SPLIT_K`` whose CTAs still
+    fit in one wave, keeping at least ``_MIN_K_PER_SPLIT`` of K per slice.
+    Falls back to fewer splits, then to the plain 128x128 tile, when a tactic
+    cannot implement the shape.
     """
     sms = _num_sms(
         device.index if device.index is not None else torch.cuda.current_device()
@@ -206,6 +220,8 @@ def default_tactic(m: int, n: int, k: int, device: torch.device) -> Sm107Bf16Tac
         # One CTA covers 128 weight rows (half of a 2-CTA 256-row MMA tile).
         ctas = -(-n // 128) * -(-m // mma_n)
         for split_k in sorted(_SUPPORTED_SPLIT_K, reverse=True):
+            if split_k > _MAX_DEFAULT_SPLIT_K:
+                continue
             if split_k > 1 and (
                 ctas * split_k > sms or k // split_k < _MIN_K_PER_SPLIT
             ):
