@@ -7,9 +7,9 @@ with deeper K stages), and with --grid every (tile, tile_k) candidate.
 
 A decode step reads each weight once, so the weights are cold. To reproduce
 that, one sample replays a CUDA graph of R GEMMs over R distinct weight copies,
-with R chosen so that the copies together exceed --flush-mib (default 512 MiB,
-several times the L2 cache). The reported time is the replay time divided by R:
-median of --samples samples.
+with R chosen so that the copies together (packed weights plus block scales)
+reach --flush-mib (default 512 MiB, several times the L2 cache). The reported
+time is the replay time divided by R: median of --samples samples.
 
 The operands are random FP4 bytes and random block scales; only time is
 measured here. Correctness is covered by tests/gemm/test_mm_fp4.py.
@@ -47,10 +47,11 @@ def parse_args():
 
 
 def make_runner(use_nvfp4, enable_pdl, tile_k):
-    """Runner whose K depth is the default rule ("default") or forced."""
+    """Runner whose K depth is the default rule ("default"), the kernel's
+    format default ("format": sf_vec_size * 8) or a forced integer."""
     original = b12x_dense._select_default_fp4_tile_k
     if tile_k != "default":
-        forced = None if tile_k == 128 else tile_k
+        forced = None if tile_k == "format" else tile_k
         b12x_dense._select_default_fp4_tile_k = lambda *args, **kwargs: forced
     try:
         major, minor = get_compute_capability(torch.device("cuda"))
@@ -61,9 +62,12 @@ def make_runner(use_nvfp4, enable_pdl, tile_k):
         b12x_dense._select_default_fp4_tile_k = original
 
 
+def scales_shape(rows, k, block):
+    return ((rows + 127) // 128 * 128, (k // block + 3) // 4 * 4)
+
+
 def random_scales(rows, k, use_nvfp4, generator):
-    block = 16 if use_nvfp4 else 32
-    shape = ((rows + 127) // 128 * 128, (k // block + 3) // 4 * 4)
+    shape = scales_shape(rows, k, 16 if use_nvfp4 else 32)
     if use_nvfp4:
         sf = torch.randint(0x30, 0x48, shape, generator=generator, dtype=torch.uint8)
         return sf.cuda().view(torch.float8_e4m3fn)
@@ -102,7 +106,7 @@ def main():
     device = torch.device("cuda")
     sm_count = get_device_sm_count(device)
     generator = torch.Generator(device="cpu").manual_seed(0)
-    tile_ks = ("default",) + (GRID_TILE_KS if args.grid else (128,))
+    tile_ks = ("default", "format") + (GRID_TILE_KS if args.grid else ())
     runners = {tk: make_runner(use_nvfp4, not args.no_pdl, tk) for tk in tile_ks}
     alpha = torch.tensor(1.0, device=device) if use_nvfp4 else None
     block = 16 if use_nvfp4 else 32
@@ -113,7 +117,9 @@ def main():
     )
     for shape in args.shapes.split(","):
         n, k = (int(v) for v in shape.lower().split("x"))
-        copies = max(2, min(48, -(-(args.flush_mib << 20) // (n * k // 2))))
+        sf_rows, sf_cols = scales_shape(n, k, block)
+        copy_bytes = n * (k // 2) + sf_rows * sf_cols
+        copies = max(2, -(-(args.flush_mib << 20) // copy_bytes))
         weights = [
             torch.randint(
                 0, 256, (n, k // 2), generator=generator, dtype=torch.uint8
@@ -123,7 +129,10 @@ def main():
         weight_scales = [
             random_scales(n, k, use_nvfp4, generator) for _ in range(copies)
         ]
-        print(f"\nN={n} K={k} ({copies} weight copies)")
+        print(
+            f"\nN={n} K={k} ({copies} weight copies, "
+            f"{copies * copy_bytes / 2**20:.0f} MiB with scales)"
+        )
         for m in (int(v) for v in args.ms.split(",")):
             a = torch.randint(
                 0, 256, (m, k // 2), generator=generator, dtype=torch.uint8
@@ -155,17 +164,19 @@ def main():
                 new.mma_tiler_mn, k, sf_vec_size=block, swap_ab=new.swap_ab
             )
             old_tactic = (old.mma_tiler_mn, (1, 1), old.swap_ab, False, "sm120", None)
-            t_old = time_us(runners[128], old_tactic, inputs, args.samples)
+            t_old = time_us(runners["format"], old_tactic, inputs, args.samples)
             t_new = time_us(runners["default"], None, inputs, args.samples)
             line = (
                 f"  M={m:>4}  64-row plan {old.mma_tiler_mn} {t_old:8.2f}"
-                f"  small-M plan {new.mma_tiler_mn} k{new_tile_k or 128} {t_new:8.2f}"
+                f"  small-M plan {new.mma_tiler_mn} k{new_tile_k or block * 8} {t_new:8.2f}"
                 f"  speedup {t_old / t_new:5.2f}x"
             )
             if args.grid:
                 cells = []
                 for tile in GRID_TILES:
-                    if (tile[0] == 16 and m > 32) or (tile[0] == 32 and m > 64):
+                    # The runner swaps a small tile that cannot hold M for the
+                    # default plan, so such a cell would time another kernel.
+                    if tile[0] < 64 and m > tile[0]:
                         continue
                     for tile_k in GRID_TILE_KS:
                         if k % tile_k:
