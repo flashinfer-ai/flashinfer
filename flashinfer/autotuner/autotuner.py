@@ -970,6 +970,17 @@ class TunableRunner(ABC):
         """
         return None
 
+    def release_profile_workspace(self) -> None:
+        """Release temporary workspace allocated during profiling preparation.
+
+        Called by ``AutoTuner`` in a ``finally`` block once profiling for a
+        configuration finishes (after near-tie re-timing, and on OOM or other
+        exceptions). Runners that retain GPU buffers allocated during
+        ``forward(..., do_preparation=True)`` should override this method to
+        free them without changing the runner's identity/hash.
+        """
+        return None
+
     def __call__(self, inputs, **kwargs):
         return self.forward(inputs, **kwargs)
 
@@ -3552,6 +3563,7 @@ class AutoTuner:
             for _step, p in enumerate(profiles):
                 tensors = None
                 prepared_input_batches = None
+                prepared_runners: list[TunableRunner] = []
                 try:
                     # Check the cache before synthesizing profile inputs.
                     # `_prepare_input_tensors` launches a GPU kernel per
@@ -3743,6 +3755,7 @@ class AutoTuner:
                                     "do_preparation" in runner_parameters[r_id]
                                     and valid_tactics
                                 ):
+                                    prepared_runners.append(r)
                                     handled = r.precompile_tactics(
                                         tensors, valid_tactics, p, **kwargs
                                     )
@@ -3947,6 +3960,9 @@ class AutoTuner:
                         "[Autotuner]: OOM detected, falling back to default tactic"
                     )
                     return runners[0], -1
+                finally:
+                    if prepared_runners:
+                        self._release_runner_profile_workspaces(prepared_runners)
 
                 if pbar is not None:
                     pbar.update(1)
@@ -4461,94 +4477,114 @@ class AutoTuner:
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
 
+            runner_prepared = False
             try:
-                if valid_tactics and "do_preparation" in runner_arg_names:
-                    runner(tensors, tactic=-1, do_preparation=True, **kwargs)
-            except (torch.cuda.OutOfMemoryError, MemoryError):
-                if _tune_process_group is None:
-                    raise
-                runner_preparation_oom = True
-                tensors = None
-            except (_TuningGroupError, _StickyCudaError):
-                raise
-            except Exception as exc:
-                if _tune_process_group is None:
-                    raise
-                runner_error = f"{type(exc).__name__}: {exc}"
-                tensors = None
-
-            if _sync_oom_across_tune_group(
-                runner_preparation_oom,
-                phase=("ranking_prepared", custom_op),
-                error=runner_error,
-            ):
-                tensors = None
-                raise MemoryError("OOM during tactic-ranking runner preparation")
-
-            if not valid_tactics:
-                return [-1]
-
-            scored: list[tuple[float, Any]] = []
-            for tac in valid_tactics:
                 try:
-                    time_measured = self._profile_single_kernel(
-                        runner, tensors, tac, tuning_config, **kwargs
-                    )
-                except Exception as e:
-                    logger.debug(
-                        f"[Autotuner]: Skipping tactic {runner} {tac} while "
-                        f"ranking {custom_op}: {e}"
-                    )
-                    self._stop_on_lost_cuda_context(e, custom_op, runner, tac, tensors)
-                    time_measured = float("inf")
-                scored.append((time_measured, tac))
+                    if valid_tactics and "do_preparation" in runner_arg_names:
+                        runner_prepared = True
+                        runner(tensors, tactic=-1, do_preparation=True, **kwargs)
+                except (torch.cuda.OutOfMemoryError, MemoryError):
+                    if _tune_process_group is None:
+                        raise
+                    runner_preparation_oom = True
+                    tensors = None
+                except (_TuningGroupError, _StickyCudaError):
+                    raise
+                except Exception as exc:
+                    if _tune_process_group is None:
+                        raise
+                    runner_error = f"{type(exc).__name__}: {exc}"
+                    tensors = None
 
-            scored.sort(key=lambda item: item[0])
-            ranked = [
-                tac for time_measured, tac in scored if time_measured < float("inf")
-            ]
-            if not ranked:
-                return [-1]
+                if _sync_oom_across_tune_group(
+                    runner_preparation_oom,
+                    phase=("ranking_prepared", custom_op),
+                    error=runner_error,
+                ):
+                    tensors = None
+                    raise MemoryError("OOM during tactic-ranking runner preparation")
 
-            cache_key = self._get_cache_key(
-                custom_op,
-                runner,
-                profile.get_opt_shapes(),
-                tuning_config,
-                runner.get_cache_key_extras(tensors),
-            )
-            if _tune_process_group is None:
-                self._discard_profile_cache(
+                if not valid_tactics:
+                    return [-1]
+
+                scored: list[tuple[float, Any]] = []
+                for tac in valid_tactics:
+                    try:
+                        time_measured = self._profile_single_kernel(
+                            runner, tensors, tac, tuning_config, **kwargs
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            f"[Autotuner]: Skipping tactic {runner} {tac} while "
+                            f"ranking {custom_op}: {e}"
+                        )
+                        self._stop_on_lost_cuda_context(
+                            e, custom_op, runner, tac, tensors
+                        )
+                        time_measured = float("inf")
+                    scored.append((time_measured, tac))
+
+                scored.sort(key=lambda item: item[0])
+                ranked = [
+                    tac for time_measured, tac in scored if time_measured < float("inf")
+                ]
+                if not ranked:
+                    return [-1]
+
+                cache_key = self._get_cache_key(
                     custom_op,
-                    runners,
+                    runner,
                     profile.get_opt_shapes(),
                     tuning_config,
-                    inputs,
-                    profile_inputs=tensors,
-                    republish_key=cache_key.file_key,
+                    runner.get_cache_key_extras(tensors),
                 )
-            # Publish coverage using the prepared runner's hash, the
-            # tactic-pool signature read before enumeration (matching
-            # choose_one), and whether default tactic -1 participated so
-            # v1->v1 warm reuse stays intact while autotune_v2() consumers
-            # still compare -1 when it was not ranked.
-            profiling_candidates = _ProfilingCandidates.from_runners(
-                runners,
-                inputs,
-                [tactic_key],
-                race_default=-1 in valid_tactics,
-            )
-            self._cache_profile_result(
-                cache_key,
-                profile,
-                tuning_config,
-                ranked[0],
-                self._selection_record([t for t, _ in scored], 0),
-                profiling_candidates=profiling_candidates,
-            )
-            ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
+                if _tune_process_group is None:
+                    self._discard_profile_cache(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                        republish_key=cache_key.file_key,
+                    )
+                # Publish coverage using the prepared runner's hash, the
+                # tactic-pool signature read before enumeration (matching
+                # choose_one), and whether default tactic -1 participated so
+                # v1->v1 warm reuse stays intact while autotune_v2() consumers
+                # still compare -1 when it was not ranked.
+                profiling_candidates = _ProfilingCandidates.from_runners(
+                    runners,
+                    inputs,
+                    [tactic_key],
+                    race_default=-1 in valid_tactics,
+                )
+                self._cache_profile_result(
+                    cache_key,
+                    profile,
+                    tuning_config,
+                    ranked[0],
+                    self._selection_record([t for t, _ in scored], 0),
+                    profiling_candidates=profiling_candidates,
+                )
+                ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
-            return ranked[:k]
+                return ranked[:k]
+            finally:
+                if runner_prepared:
+                    self._release_runner_profile_workspaces([runner])
+
+    @staticmethod
+    def _release_runner_profile_workspaces(runners: Sequence[TunableRunner]) -> None:
+        for r in runners:
+            try:
+                r.release_profile_workspace()
+            except Exception as exc:
+                logger.debug(
+                    "[Autotuner]: release_profile_workspace failed for %s: %s",
+                    type(r).__name__,
+                    exc,
+                )
 
     def _stop_on_lost_cuda_context(
         self,
