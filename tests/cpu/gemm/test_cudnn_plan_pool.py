@@ -10,6 +10,7 @@ import pytest
 
 import flashinfer
 import flashinfer.gemm._cudnn_plan_pool as pool_mod
+from flashinfer.autotuner._resources import tuning_resources_scope
 from flashinfer.gemm._cudnn_plan_build import Bf16OverrideGraphSpec
 
 BUILD_MODULE = (
@@ -108,6 +109,22 @@ def fake_cmd(tmp_path, monkeypatch):
     return lambda mode: [sys.executable, "-I", str(script), mode]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_module_state(monkeypatch):
+    monkeypatch.setattr(pool_mod, "_disabled", False)
+    monkeypatch.setattr(pool_mod, "_warned_env_values", set())
+
+
+def _scoped_pool(monkeypatch, fake_cmd, mode, workers="2"):
+    """The tuning scope's pool, driven by fake workers; call inside a scope."""
+    monkeypatch.setenv(pool_mod.ENV_VAR, workers)
+    monkeypatch.setattr(pool_mod.os, "cpu_count", lambda: 8)
+    pool = pool_mod.get_cudnn_plan_build_pool()
+    assert pool is not None
+    pool._worker_cmd = fake_cmd(mode)
+    return pool
+
+
 def _pool(fake_cmd, mode, workers=2, timeout_s=10.0):
     pool = pool_mod.CudnnPlanBuildPool(
         workers, timeout_s=timeout_s, worker_cmd=fake_cmd(mode)
@@ -191,18 +208,12 @@ def test_shutdown_terminates_workers(fake_cmd):
 )
 def test_env_parsing(monkeypatch, caplog, value, workers, warns):
     monkeypatch.setenv("FLASHINFER_CUDNN_PLAN_BUILD_WORKERS", value)
-    monkeypatch.setattr(pool_mod, "_pool", None)
-    monkeypatch.setattr(pool_mod, "_pool_resolved", False)
     # The CPU cap has its own test; keep it out of parsing on small runners.
     monkeypatch.setattr(pool_mod.os, "cpu_count", lambda: 8)
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("WARNING"), tuning_resources_scope():
         pool = pool_mod.get_cudnn_plan_build_pool()
-    try:
         assert (pool.num_workers if pool else None) == workers
-        assert ("FLASHINFER_CUDNN_PLAN_BUILD_WORKERS" in caplog.text) == warns
-    finally:
-        if pool:
-            pool.shutdown()
+    assert ("FLASHINFER_CUDNN_PLAN_BUILD_WORKERS" in caplog.text) == warns
 
 
 @pytest.mark.parametrize("mode", ["garbage", "badindex", "none", "badinproc"])
@@ -228,36 +239,13 @@ def test_disable_turns_the_pool_off(fake_cmd):
         pool.shutdown()
 
 
-def test_idle_workers_exit_and_respawn(fake_cmd):
-    pool = pool_mod.CudnnPlanBuildPool(
-        2, timeout_s=10.0, worker_cmd=fake_cmd("ok"), idle_s=0.3
-    )
-    try:
-        assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
-        first = pool._all_processes()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(p.poll() is None for p in first):
-            time.sleep(0.05)
-        assert all(p.poll() is not None for p in first)
-        assert not pool.broken
-        assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
-        assert {p.pid for p in pool._all_processes()}.isdisjoint(p.pid for p in first)
-    finally:
-        pool.shutdown()
-
-
 def test_worker_count_is_capped_at_cpu_count(monkeypatch, caplog):
     monkeypatch.setenv("FLASHINFER_CUDNN_PLAN_BUILD_WORKERS", "100000")
-    monkeypatch.setattr(pool_mod, "_pool", None)
-    monkeypatch.setattr(pool_mod, "_pool_resolved", False)
     monkeypatch.setattr(pool_mod.os, "cpu_count", lambda: 6)
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("WARNING"), tuning_resources_scope():
         pool = pool_mod.get_cudnn_plan_build_pool()
-    try:
         assert pool.num_workers == 6
-        assert "FLASHINFER_CUDNN_PLAN_BUILD_WORKERS" in caplog.text
-    finally:
-        pool.shutdown()
+    assert "FLASHINFER_CUDNN_PLAN_BUILD_WORKERS" in caplog.text
 
 
 @pytest.mark.parametrize("where", ["write_frame", "_read_frame"])
@@ -320,23 +308,16 @@ def test_worker_stderr_tail_is_logged(fake_cmd, caplog):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-def test_forked_child_gets_a_fresh_pool_and_leaves_parent_workers(
-    fake_cmd, monkeypatch
-):
-    # A child forked while the pool is alive inherits its pipes; it must not
-    # talk to, or (through the inherited atexit hook) stop, the parent's workers.
-    pool = pool_mod.CudnnPlanBuildPool(
-        2, timeout_s=10.0, worker_cmd=fake_cmd("ok"), idle_s=600
-    )
-    monkeypatch.setattr(pool_mod, "_pool", pool)
-    monkeypatch.setattr(pool_mod, "_pool_resolved", True)
+def test_forked_child_leaves_parent_workers(fake_cmd):
+    # A child forked during tuning inherits the pool; it must not talk to, or
+    # (through its copy of the tuning scope) stop, the parent's workers.
+    pool = pool_mod.CudnnPlanBuildPool(2, timeout_s=10.0, worker_cmd=fake_cmd("ok"))
     try:
         assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
         procs = pool._all_processes()
         pid = os.fork()
         if pid == 0:
-            ok = pool_mod._pool is None and pool_mod._pool_resolved is False
-            # What a stale reference or the inherited atexit hook would do.
+            ok = pool.build(SPEC, device_index=0, heur_modes=[0]) is None
             pool.disable("child")
             pool.shutdown()
             os._exit(0 if ok else 1)
@@ -361,14 +342,10 @@ def _wait_child(pid, timeout_s):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-def test_child_forked_during_a_build_exits_without_hanging(fake_cmd, monkeypatch):
+def test_child_forked_during_a_build_exits_without_hanging(fake_cmd):
     # Forked while another thread holds the pool lock: the child's copy of the
-    # lock stays held, so the inherited exit hook must not wait for it.
-    pool = pool_mod.CudnnPlanBuildPool(
-        2, timeout_s=10.0, worker_cmd=fake_cmd("ok"), idle_s=600
-    )
-    monkeypatch.setattr(pool_mod, "_pool", pool)
-    monkeypatch.setattr(pool_mod, "_pool_resolved", True)
+    # lock stays held, so its inherited scope exit must not wait for it.
+    pool = pool_mod.CudnnPlanBuildPool(2, timeout_s=10.0, worker_cmd=fake_cmd("ok"))
     try:
         assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
         with pool._lock:
@@ -376,36 +353,10 @@ def test_child_forked_during_a_build_exits_without_hanging(fake_cmd, monkeypatch
             if pid == 0:
                 pool.disable("child")
                 pool.shutdown()
-                pool_mod._shutdown_pool()
                 os._exit(0)
         assert _wait_child(pid, 5) == 0
     finally:
         pool.shutdown()
-
-
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-def test_live_forked_child_does_not_stall_shutdown(fake_cmd, monkeypatch):
-    # The child inherits the workers' stdin pipes; unless it drops them the
-    # workers never see EOF and each graceful stop waits out its timeout.
-    pool = pool_mod.CudnnPlanBuildPool(
-        3, timeout_s=10.0, worker_cmd=fake_cmd("ok"), idle_s=600
-    )
-    monkeypatch.setattr(pool_mod, "_pool", pool)
-    monkeypatch.setattr(pool_mod, "_pool_resolved", True)
-    pid = None
-    try:
-        assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
-        pid = os.fork()
-        if pid == 0:
-            time.sleep(4)
-            os._exit(0)
-        start = time.monotonic()
-        pool.shutdown()
-        assert time.monotonic() - start < 2
-    finally:
-        pool.shutdown()
-        if pid:
-            _wait_child(pid, 10)
 
 
 def test_failed_spawn_stops_the_workers_already_started(fake_cmd, monkeypatch):
@@ -439,3 +390,58 @@ def test_plans_built_but_not_exported_are_returned_to_build_here(fake_cmd):
     assert candidates == CANDIDATES
     assert [tactic for tactic, _ in built] == CANDIDATES[1:]
     assert build_here == [CANDIDATES[0]]
+
+
+def test_pool_is_none_outside_a_tuning_scope(monkeypatch):
+    monkeypatch.setenv(pool_mod.ENV_VAR, "2")
+    assert pool_mod.get_cudnn_plan_build_pool() is None
+
+
+def test_scope_exit_stops_workers(fake_cmd, monkeypatch):
+    with tuning_resources_scope():
+        pool = _scoped_pool(monkeypatch, fake_cmd, "ok")
+        assert pool_mod.get_cudnn_plan_build_pool() is pool
+        assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
+        procs = pool._all_processes()
+        assert procs and all(p.poll() is None for p in procs)
+    assert all(p.poll() is not None for p in procs)
+    assert pool_mod.get_cudnn_plan_build_pool() is None
+
+
+def test_nested_scope_shares_one_pool(fake_cmd, monkeypatch):
+    with tuning_resources_scope():
+        pool = _scoped_pool(monkeypatch, fake_cmd, "ok")
+        with tuning_resources_scope():
+            assert pool_mod.get_cudnn_plan_build_pool() is pool
+            assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
+            procs = pool._all_processes()
+        assert all(p.poll() is None for p in procs)
+    assert all(p.poll() is not None for p in procs)
+
+
+def test_scope_exit_on_error_stops_workers(fake_cmd, monkeypatch):
+    procs = []
+    with pytest.raises(RuntimeError), tuning_resources_scope():
+        pool = _scoped_pool(monkeypatch, fake_cmd, "ok")
+        assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
+        procs = pool._all_processes()
+        raise RuntimeError("tuning failed")
+    assert procs and all(p.poll() is not None for p in procs)
+
+
+def test_failure_keeps_pool_off_in_next_scope(fake_cmd, monkeypatch, caplog):
+    with tuning_resources_scope():
+        pool = _scoped_pool(monkeypatch, fake_cmd, "exit")
+        assert pool.build(SPEC, device_index=0, heur_modes=[0]) is None
+    caplog.clear()
+    with caplog.at_level("WARNING"), tuning_resources_scope():
+        assert pool_mod.get_cudnn_plan_build_pool() is None
+    assert not caplog.text
+
+
+def test_bad_env_value_warns_once(monkeypatch, caplog):
+    monkeypatch.setenv(pool_mod.ENV_VAR, "two")
+    with caplog.at_level("WARNING"), tuning_resources_scope():
+        assert pool_mod.get_cudnn_plan_build_pool() is None
+        assert pool_mod.get_cudnn_plan_build_pool() is None
+    assert caplog.text.count(pool_mod.ENV_VAR) == 1

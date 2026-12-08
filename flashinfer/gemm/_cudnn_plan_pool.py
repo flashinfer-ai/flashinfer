@@ -13,9 +13,12 @@ profiling. Any failure (spawn, crash, timeout, error, no plan built at all, or
 workers disagreeing on the candidate list) returns ``None`` so the caller
 builds in-process as before, and turns the pool off for the rest of the
 process.
+
+Plans are only built while autotuning, so the pool belongs to the outermost
+``autotune()`` context (``get_tuning_resource``): workers start on its first
+build and stop when that context exits. Outside tuning there is no pool.
 """
 
-import atexit
 import contextlib
 import logging
 import os
@@ -114,14 +117,14 @@ def _read_frame(proc: subprocess.Popen, deadline: float):
 
 
 class CudnnPlanBuildPool:
-    """A fixed number of plan-build workers per CUDA device, started lazily."""
+    """A fixed number of plan-build workers per CUDA device, started lazily and
+    stopped when the autotune context that owns the pool exits."""
 
     def __init__(
         self,
         num_workers: int,
         timeout_s: float = 120.0,
         worker_cmd=None,
-        idle_s: float = 30.0,
     ):
         self.num_workers = num_workers
         self.timeout_s = timeout_s
@@ -133,17 +136,18 @@ class CudnnPlanBuildPool:
         self._lock = threading.Lock()
         self._broken = False
         self.last_responses: list = []
-        # Each worker holds ~800 MB and a CUDA context; tuning comes in bursts,
-        # so release them once idle and respawn on the next build.
-        self.idle_s = idle_s
-        self._idle_timer: threading.Timer | None = None
-        self._last_use = 0.0
         # Echoed by workers; a reply for another request means the pipes are
         # out of step, so its plans must not be used.
         self._next_request_id = 0
         # A forked child inherits this object (possibly with the lock held by
         # another thread of the parent); only the creating process uses it.
         self._owner_pid = os.getpid()
+
+    def __enter__(self) -> "CudnnPlanBuildPool":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.shutdown()
 
     @property
     def broken(self) -> bool:
@@ -216,8 +220,6 @@ class CudnnPlanBuildPool:
                 if not isinstance(exc, Exception):
                     raise
                 return None
-            self._last_use = time.monotonic()
-            self._schedule_idle_stop()
             return result
 
     def disable(self, reason) -> None:
@@ -227,20 +229,6 @@ class CudnnPlanBuildPool:
         with self._lock:
             if not self._broken:
                 self._fail(reason)
-
-    def _schedule_idle_stop(self) -> None:
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
-        self._idle_timer = threading.Timer(self.idle_s, self._idle_stop)
-        self._idle_timer.daemon = True
-        self._idle_timer.start()
-
-    def _idle_stop(self) -> None:
-        with self._lock:
-            if self._broken or time.monotonic() - self._last_use < self.idle_s:
-                return
-            self._stop(kill=False)
-            self._workers.clear()
 
     def _build(self, spec, device_index, heur_modes):
         procs = self._workers.get(device_index)
@@ -295,9 +283,9 @@ class CudnnPlanBuildPool:
         )
 
     def _fail(self, exc) -> None:
+        global _disabled
         self._broken = True
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
+        _disabled = True
         logger.warning(
             "[cuDNN plan workers]: %s; building cuDNN plans in-process for the "
             "rest of this process",
@@ -336,62 +324,31 @@ class CudnnPlanBuildPool:
         if os.getpid() != self._owner_pid:
             return
         with self._lock:
-            if self._idle_timer is not None:
-                self._idle_timer.cancel()
             self._stop(kill=False)
             self._workers.clear()
 
 
-_pool = None
-_pool_resolved = False
+# Set by a pool failure: later tuning contexts build in-process without
+# retrying the workers.
+_disabled = False
+# Raw environment values already warned about; the variable is read per build.
+_warned_env_values: set = set()
 
 
-def _release_inherited_pipes(pool) -> None:
-    # The child's copies of the workers' stdin pipes would keep them from
-    # seeing EOF when the parent stops them. Point the descriptors at
-    # /dev/null instead of closing them: the inherited file objects close
-    # them again later, which must not hit a reused descriptor number.
-    devnull = os.open(os.devnull, os.O_RDWR)
-    try:
-        for proc in pool._all_processes():
-            for stream in (proc.stdin, proc.stdout):
-                with contextlib.suppress(OSError, ValueError, AttributeError):
-                    os.dup2(devnull, stream.fileno())
-    finally:
-        os.close(devnull)
-
-
-def _reset_after_fork() -> None:
-    # The workers and pipes belong to the parent; a forked child starts over
-    # (and re-reads the environment variable) on its first tuning call.
-    global _pool, _pool_resolved
-    if _pool is not None:
-        with contextlib.suppress(OSError):
-            _release_inherited_pipes(_pool)
-    _pool = None
-    _pool_resolved = False
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_after_fork)
-
-
-def _shutdown_pool() -> None:
-    # Looks the pool up at exit, so a forked child (whose pool is reset) does
-    # not touch the parent's.
-    if _pool is not None:
-        _pool.shutdown()
-
-
-atexit.register(_shutdown_pool)
+def _warn_once(key: str, msg: str, *args) -> None:
+    if key not in _warned_env_values:
+        _warned_env_values.add(key)
+        logger.warning(msg, *args)
 
 
 def get_cudnn_plan_build_pool():
-    """The process-wide pool, or ``None`` when ``FLASHINFER_CUDNN_PLAN_BUILD_WORKERS`` is 0/unset."""
-    global _pool, _pool_resolved
-    if _pool_resolved:
-        return _pool
-    _pool_resolved = True
+    """The current autotune context's pool, or ``None``.
+
+    ``None`` outside an autotune context, when ``FLASHINFER_CUDNN_PLAN_BUILD_WORKERS``
+    is 0/unset/invalid, or after a pool failed in this process.
+    """
+    if _disabled:
+        return None
     raw = os.environ.get(ENV_VAR, "").strip()
     if not raw:
         return None
@@ -400,7 +357,9 @@ def get_cudnn_plan_build_pool():
     except ValueError:
         workers = -1
     if workers < 0:
-        logger.warning("Ignoring %s=%r: expected a non-negative integer", ENV_VAR, raw)
+        _warn_once(
+            raw, "Ignoring %s=%r: expected a non-negative integer", ENV_VAR, raw
+        )
         return None
     if workers == 0:
         return None
@@ -408,7 +367,12 @@ def get_cudnn_plan_build_pool():
     if cpus and workers > cpus:
         # Workers are per tuned device and ~800 MB each; more than the CPUs
         # cannot build faster.
-        logger.warning("Capping %s=%d at %d (CPU count)", ENV_VAR, workers, cpus)
+        _warn_once(
+            f"cap:{raw}", "Capping %s=%d at %d (CPU count)", ENV_VAR, workers, cpus
+        )
         workers = cpus
-    _pool = CudnnPlanBuildPool(workers)
-    return _pool
+    from ..autotuner._resources import get_tuning_resource
+
+    return get_tuning_resource(
+        ("cudnn_plan_build_pool",), lambda: CudnnPlanBuildPool(workers)
+    )
