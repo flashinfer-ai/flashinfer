@@ -392,3 +392,44 @@ def test_tuple_buckets_under_v2_keep_upstream_behavior(profiled):
     ):
         mapper = tuner.get_effective_map_to_tuning_buckets(CONFIG)
         assert [mapper(m) for m in (10, 20, 24)] == [16, 32, 32]
+
+
+def test_new_buckets_are_saved_when_every_lookup_hits(profiled, tmp_path, monkeypatch):
+    """A legacy schedule (winners, no bucket record) tuned again with buckets
+    it already covers: every lookup hits and nothing is profiled, yet the
+    buckets are saved; loading the file again rewrites nothing."""
+    monkeypatch.setattr(autotuner_module, "_collect_metadata", lambda: {"gpu": "test"})
+    path = tmp_path / "schedule.json"
+    tuner = reset_autotuner()
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": BUCKETS})
+    tuner.save_configs(str(path))
+    data = json.loads(path.read_text())
+    del data["_records"]
+    path.write_text(json.dumps(data))
+
+    fresh = _fresh_tuner(monkeypatch)
+    calls = len(profiled["bf16_gemm"])
+    with autotune(
+        True, cache=str(path), tuning_buckets={"bf16_gemm": BUCKETS}, round_up=True
+    ):
+        for m in BUCKETS:
+            assert _choose(fresh, "bf16_gemm", m) == BEST[m]
+    assert len(profiled["bf16_gemm"]) == calls  # all cache hits
+    records = json.loads(path.read_text())["_records"]
+    assert records["autotuner.tuning_buckets"] == {
+        "bf16_gemm": {"buckets": list(BUCKETS), "round_up": True}
+    }
+
+    saved = path.read_text()
+    loaded = _fresh_tuner(monkeypatch)
+    with autotune(True, cache=str(path)):
+        pass
+    with autotune(
+        True, cache=str(path), tuning_buckets={"bf16_gemm": BUCKETS}, round_up=True
+    ):
+        assert _choose(loaded, "bf16_gemm", 24) == 3
+    assert not loaded._dirty
+    assert path.read_text() == saved  # loading and unchanged buckets: no rewrite
+    for m, tactic in ((20, 3), (9, 2), (40, -1)):  # saved rounding, no context
+        assert _choose(loaded, "bf16_gemm", m) == tactic, m
+    assert len(profiled["bf16_gemm"]) == calls

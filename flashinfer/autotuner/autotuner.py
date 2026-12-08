@@ -3371,9 +3371,9 @@ class AutoTuner:
 
     def _register_op_tuning_buckets(
         self, custom_op: str, buckets: Sequence[int], round_up: bool
-    ) -> None:
+    ) -> bool:
         """Remember the buckets ``custom_op`` (and its PDL variant) is tuned
-        with.
+        with; return whether the remembered buckets changed.
 
         Sequential passes may use other lists: a list within the registered
         one changes nothing, and one that only adds buckets beyond the
@@ -3388,7 +3388,7 @@ class AutoTuner:
             old = self._op_tuning_buckets.get(op)
             if old is None:
                 self._op_tuning_buckets[op] = (tuple(sorted(new)), bool(round_up))
-                return
+                return True
             old_buckets, old_round_up = old
             added = new.difference(old_buckets)
             if round_up:
@@ -3408,6 +3408,7 @@ class AutoTuner:
                     tuple(sorted(new.union(old_buckets))),
                     old_round_up,
                 )
+            return bool(added)
 
     def _effective_tuning_config(
         self, custom_op: str, tuning_config: TuningConfig, register: bool = False
@@ -3437,8 +3438,12 @@ class AutoTuner:
             tuned_with = entry
             if tuned_with is None and top is not None and top[0] is not None:
                 tuned_with = (top[0], top[1])
-            if tuned_with is not None:
-                self._register_op_tuning_buckets(custom_op, *tuned_with)
+            if tuned_with is not None and self._register_op_tuning_buckets(
+                custom_op, *tuned_with
+            ):
+                # New buckets to save, even if every winner was a cache hit.
+                self._dirty = True
+                self._dirty_seq += 1
         in_range = False
         if (
             entry is None
