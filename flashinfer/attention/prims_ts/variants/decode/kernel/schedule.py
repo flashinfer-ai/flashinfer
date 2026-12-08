@@ -163,6 +163,7 @@ def build_decode_gen_schedule(
     sparse_route_count: Int32 | None = None,
     sage_scales_ptr: cute.Pointer | None = None,
     lse_ptr: cute.Pointer | None = None,
+    o_sf_ptr: cute.Pointer | None = None,
     requested_splits=None,
 ) -> tuple[
     list[Task],
@@ -1394,6 +1395,7 @@ def build_decode_gen_schedule(
         split_kv_counter_ptr=split_kv_counter_ptr,
         attention_sinks_ptr=attention_sinks_ptr,
         lse_ptr=lse_ptr,
+        o_sf_ptr=o_sf_ptr,
         seqlens_kv=kv_seqlens,
         max_seq_len_kv=corr_max_seq_len_kv,
         max_q_len=max_q_len,
@@ -1426,6 +1428,7 @@ def build_decode_gen_schedule(
             split_kv_counter_ptr=split_kv_counter_ptr,
             attention_sinks_ptr=attention_sinks_ptr,
             lse_ptr=lse_ptr,
+            o_sf_ptr=o_sf_ptr,
             seqlens_kv=kv_seqlens,
             max_seq_len_kv=corr_max_seq_len_kv,
             max_q_len=max_q_len,
