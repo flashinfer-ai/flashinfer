@@ -243,15 +243,12 @@ _PDL_APIS = [
 # Not strict: whether a run hits the race depends on the GPU and the launch mode,
 # so an entry is removed by hand once its kernel is fixed.
 _KNOWN_RACES = {
-    ("mm_bf16", "tinygemm", "bias"): "tinygemm2 compute warps skip the wait",
-    ("tinygemm_bf16", None, "bias"): "tinygemm2 compute warps skip the wait",
-    ("mm_bf16", "cute-dsl", "bias"): "fixed by #7591",
     ("mm_fp4", "cutlass", "alpha"): "NVIDIA/cutlass#3786",
-    ("mm_bf16_fp4_cute_dsl_sm100", None, "alpha"): "fixed by #7288",
 }
-# Does not reproduce on SM120 with these shapes.
-_KNOWN_RACES_SM10X = {
-    ("mm_fp4", "cute-dsl", "alpha"): "fixed by #7288",
+
+# Calls whose CUDA graph capture fails on one GPU: (SM, api, backend) -> why.
+_CAPTURE_FAILURES = {
+    (107, "mm_bf16", "tinygemm"): "capture invalidated on the SM107 CI lane, #10527",
 }
 
 # Calls that fail when the optional operands are left out: (api, backend) -> why.
@@ -354,14 +351,23 @@ def _call_or_skip(case):
 
 
 def _expect_known_race(request, case, operand):
-    races = _KNOWN_RACES
-    if torch.cuda.get_device_capability()[0] == 10:
-        races = races | _KNOWN_RACES_SM10X
-    reason = races.get((case.spec.name, case.backend, operand))
+    reason = _KNOWN_RACES.get((case.spec.name, case.backend, operand))
     if reason is not None:
         request.applymarker(
             pytest.mark.xfail(reason=reason, strict=False, raises=AssertionError)
         )
+
+
+def _capture(case, mode, fn):
+    try:
+        return pdl_launcher(mode, fn)
+    except RuntimeError as exc:
+        major, minor = torch.cuda.get_device_capability()
+        key = (major * 10 + minor, case.spec.name, case.backend)
+        reason = _CAPTURE_FAILURES.get(key)
+        if reason is None or "during capture" not in str(exc):
+            raise
+        pytest.xfail(reason)
 
 
 def _read_cases():
@@ -420,7 +426,7 @@ def test_pdl_contract_waits_before_reading(request, case, operand, mode):
         module.pdl_trigger_spin_copy([dst], [src], PDL_SPIN_CYCLES)
         call()
 
-    run = pdl_launcher(mode, fn)
+    run = _capture(case, mode, fn)
     _expect_known_race(request, case, operand)
     for rep in range(PDL_REPEATS):
         call.reset()
@@ -451,7 +457,7 @@ def test_pdl_contract_waits_before_writing(case, mode):
         module.pdl_trigger_spin_copy(snapshots, buffers, PDL_SPIN_CYCLES)
         call()
 
-    run = pdl_launcher(mode, fn)
+    run = _capture(case, mode, fn)
     for rep in range(PDL_REPEATS):
         call.reset()
         before = [b.clone() for b in buffers]

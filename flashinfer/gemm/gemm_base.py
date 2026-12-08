@@ -1010,9 +1010,7 @@ def mm_bf16(
         entries for ``pdl=True`` use the op name ``"bf16_gemm_pdl"``, while
         ``skip_ops={"bf16_gemm"}`` still skips such calls. PDL kernels may read
         ``b`` before waiting for the preceding kernel, so pass ``pdl=False`` if
-        a kernel that may still be running writes it. The TinyGEMM backend and
-        the CuTeDSL warp split-K kernel currently read ``bias`` before the wait
-        too, so the same applies to ``bias`` there. Defaults to ``False``.
+        a kernel that may still be running writes it. Defaults to ``False``.
         ``None`` is accepted as ``False`` for backward compatibility with
         0.7.4rc1.
 
