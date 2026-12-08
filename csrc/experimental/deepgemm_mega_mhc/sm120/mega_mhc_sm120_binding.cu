@@ -15,12 +15,14 @@
  */
 
 // TVM-FFI launcher for the SM120a Mega mHC kernel. Compiled once per
-// (MEGA_MHC_HIDDEN, MEGA_MHC_SHIFTED, MEGA_MHC_PRODUCER, MEGA_MHC_RES_BOUND).
+// (MEGA_MHC_HIDDEN, MEGA_MHC_SHIFTED, MEGA_MHC_PRODUCER, MEGA_MHC_RES_BOUND, MEGA_MHC_USE_TMA).
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 
 #include "mega_mhc_sm120.cuh"
 #include "tvm_ffi_utils.h"
@@ -37,6 +39,9 @@
 #ifndef MEGA_MHC_RES_BOUND
 #error "MEGA_MHC_RES_BOUND must be defined"
 #endif
+#ifndef MEGA_MHC_USE_TMA
+#define MEGA_MHC_USE_TMA 0
+#endif
 
 namespace flashinfer::mega_mhc_sm120_binding {
 
@@ -46,6 +51,9 @@ constexpr int kHidden = MEGA_MHC_HIDDEN;
 constexpr bool kShifted = (MEGA_MHC_SHIFTED != 0);
 constexpr int kProducer = MEGA_MHC_PRODUCER;
 constexpr int kResBound = MEGA_MHC_RES_BOUND;
+constexpr bool kUseTma = (MEGA_MHC_USE_TMA != 0);
+
+static_assert(sizeof(CUtensorMap) == sizeof(mhc::TensorMap), "TensorMap size mismatch");
 
 void ensure_smem_configured(int device_id) {
   static std::atomic<uint64_t> configured_mask{0};
@@ -53,16 +61,41 @@ void ensure_smem_configured(int device_id) {
   if (bit != 0 && (configured_mask.load(std::memory_order_acquire) & bit) != 0) {
     return;
   }
-  cudaError_t err = cudaFuncSetAttribute(
-      mega_mhc_sm120<kHidden, kShifted, kProducer, kResBound>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      mhc::SMEM_BYTES);
+  cudaError_t err;
+  if constexpr (kUseTma) {
+    err = cudaFuncSetAttribute(mega_mhc_sm120_tma<kHidden, kShifted, kProducer, kResBound>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, mhc::SMEM_BYTES);
+  } else {
+    err = cudaFuncSetAttribute(mega_mhc_sm120<kHidden, kShifted, kProducer, kResBound>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, mhc::SMEM_BYTES);
+  }
   TVM_FFI_ICHECK(err == cudaSuccess)
       << "cudaFuncSetAttribute(MaxDynamicSharedMemorySize=" << mhc::SMEM_BYTES
       << ") failed: " << cudaGetErrorString(err);
   if (bit != 0) {
     configured_mask.fetch_or(bit, std::memory_order_release);
   }
+}
+
+mhc::TensorMap encode_fn_tma(const void* fn_ptr) {
+  CUtensorMap tm{};
+  uint64_t global_dim[3] = {static_cast<uint64_t>(kHidden), static_cast<uint64_t>(mhc::NOUT),
+                            static_cast<uint64_t>(mhc::HC)};
+  uint64_t global_strides[2] = {static_cast<uint64_t>(mhc::HC) * kHidden * sizeof(float),
+                                static_cast<uint64_t>(kHidden) * sizeof(float)};
+  uint32_t box_dim[3] = {static_cast<uint32_t>(mhc::CHUNK), static_cast<uint32_t>(mhc::NOUT),
+                         static_cast<uint32_t>(mhc::HC)};
+  uint32_t elem_strides[3] = {1u, 1u, 1u};
+  CUresult r = cuTensorMapEncodeTiled(
+      &tm, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 3, const_cast<void*>(fn_ptr), global_dim,
+      global_strides, box_dim, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
+      CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TVM_FFI_ICHECK(r == CUDA_SUCCESS)
+      << "cuTensorMapEncodeTiled(3D fn) failed: CUresult=" << static_cast<int>(r);
+  mhc::TensorMap out{};
+  std::memcpy(out.bytes, &tm, sizeof(tm));
+  return out;
 }
 
 }  // namespace
@@ -115,8 +148,15 @@ void run(TensorView x, TensorView residual, TensorView post_mix, TensorView comb
   args.rmsnorm_scale = static_cast<float>(rmsnorm_scale);
 
   cudaStream_t stream = get_stream(x.device());
-  mega_mhc_sm120<kHidden, kShifted, kProducer, kResBound>
-      <<<static_cast<unsigned int>(grid_x), mhc::NUM_THREADS, mhc::SMEM_BYTES, stream>>>(args);
+  if constexpr (kUseTma) {
+    const mhc::TensorMap fn_map = encode_fn_tma(fn.data_ptr());
+    mega_mhc_sm120_tma<kHidden, kShifted, kProducer, kResBound>
+        <<<static_cast<unsigned int>(grid_x), mhc::NUM_THREADS, mhc::SMEM_BYTES, stream>>>(
+            args, fn_map);
+  } else {
+    mega_mhc_sm120<kHidden, kShifted, kProducer, kResBound>
+        <<<static_cast<unsigned int>(grid_x), mhc::NUM_THREADS, mhc::SMEM_BYTES, stream>>>(args);
+  }
 
   cudaError_t status = cudaPeekAtLastError();
   TVM_FFI_ICHECK(status == cudaSuccess)

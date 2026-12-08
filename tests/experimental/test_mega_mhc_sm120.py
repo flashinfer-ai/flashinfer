@@ -213,6 +213,12 @@ def test_sm120_heuristics_cpu():
         assert (splits, prod) == (16, "chunk")
 
     assert _sm120.sm120_scratch_floats(65, 16) == 2 * 16 * 1664
+    assert not _sm120.sm120_use_tma("warp_k", "NVIDIA Graphics Device")
+    assert _sm120.sm120_use_tma("wg_k", "NVIDIA Graphics Device")
+    assert _sm120.sm120_use_tma("chunk", "NVIDIA Graphics Device")
+    assert _sm120.sm120_use_tma(
+        "warp_k", "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    )
 
 
 # ------------------------------------------------------------------ SM120a GPU tests

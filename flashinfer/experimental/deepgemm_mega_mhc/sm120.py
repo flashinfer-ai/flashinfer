@@ -216,20 +216,38 @@ def sm120_launch_config(
     return num_splits, producer, num_norm_parts, res_bound
 
 
+def sm120_use_tma(producer: str, device_name: str = "") -> bool:
+    """Whether to load ``fn`` via 3-D TMA (vs ``cp.async``) for this producer and GPU.
+
+    TMA wins on ``wg_k`` and ``chunk`` across both SM120 SKUs (eliminating per-thread
+    ``LDGSTS`` issue and reducing shifted spills to 0) and on ``warp_k`` on the RTX PRO
+    6000 Server Edition (-3.5%); on the RTX PRO 5000 (``default``), ``cp.async`` stays
+    faster for ``warp_k`` (T <= 16).
+    """
+    if producer != "warp_k":
+        return True
+    return "RTX PRO 6000 Blackwell Server Edition" in device_name
+
+
 def sm120_supported(hidden: int, sf_layout: str) -> bool:
     """Whether SM120a serves ``(hidden, sf_layout)``."""
     return sf_layout == "bf16" and hidden in SM120_HIDDEN_SIZES
 
 
 @functools.cache
-def load_sm120_program(hidden: int, shifted: bool, producer: str, res_bound: int):
+def load_sm120_program(
+    hidden: int, shifted: bool, producer: str, res_bound: int, use_tma: bool = False
+):
     """JIT-compile and load one SM120a specialization via ``gen_jit_spec``."""
     from flashinfer.jit import env
     from flashinfer.jit.core import gen_jit_spec, sm120a_nvcc_flags
 
     mode_tag = "shifted" if shifted else "normal"
     rb_tag = "all" if res_bound < 0 else str(res_bound)
-    name = f"deepgemm_mega_mhc_sm120a_h{hidden}_{mode_tag}_{producer}_rb{rb_tag}"
+    tma_tag = "_tma" if use_tma else ""
+    name = (
+        f"deepgemm_mega_mhc_sm120a_h{hidden}_{mode_tag}_{producer}_rb{rb_tag}{tma_tag}"
+    )
     sm120_dir = env.FLASHINFER_CSRC_DIR / "experimental/deepgemm_mega_mhc/sm120"
     spec = gen_jit_spec(
         name=name,
@@ -242,7 +260,9 @@ def load_sm120_program(hidden: int, shifted: bool, producer: str, res_bound: int
             f"-DMEGA_MHC_SHIFTED={1 if shifted else 0}",
             f"-DMEGA_MHC_PRODUCER={PRODUCERS[producer]}",
             f"-DMEGA_MHC_RES_BOUND={res_bound}",
+            f"-DMEGA_MHC_USE_TMA={1 if use_tma else 0}",
         ],
+        extra_ldflags=["-lcuda"] if use_tma else None,
         extra_include_paths=[
             sm120_dir,
             env.FLASHINFER_CSRC_DIR,
@@ -305,11 +325,13 @@ def init_sm120_plan(
     splits, producer, num_norm_parts, res_bound = sm120_launch_config(
         tokens, hidden, shifted, sms, device_name, deterministic=bool(deterministic)
     )
+    use_tma = sm120_use_tma(producer, device_name)
     launch_sms = sms
     scratch_shape = (sm120_scratch_floats(tokens, splits),)
 
     program = (
         f"mega_mhc_sm120_h{hidden}_{'shifted' if shifted else 'normal'}_{producer}"
+        + ("_tma" if use_tma else "")
     )
     plan.config = dict(
         num_splits=splits,
@@ -317,6 +339,7 @@ def init_sm120_plan(
         num_launch_sms=launch_sms,
         program=program,
         regime=producer,
+        use_tma=use_tma,
     )
     plan.program = program
     plan.defines = dict(
@@ -324,6 +347,7 @@ def init_sm120_plan(
         MEGA_MHC_SHIFTED=int(shifted),
         MEGA_MHC_PRODUCER=PRODUCERS[producer],
         MEGA_MHC_RES_BOUND=res_bound,
+        MEGA_MHC_USE_TMA=int(use_tma),
     )
     plan.sf_layout = sf_layout
 
@@ -380,7 +404,9 @@ def init_sm120_plan(
 
     prev = shifted_prev_mix if shifted else post_mix
     new_prev = out["new_prev_mix"] if shifted else out["new_post_mix"]
-    module, plan.library_path = load_sm120_program(hidden, shifted, producer, res_bound)
+    module, plan.library_path = load_sm120_program(
+        hidden, shifted, producer, res_bound, use_tma=use_tma
+    )
     plan.bindings = dict(
         x=x,
         residual=residual,

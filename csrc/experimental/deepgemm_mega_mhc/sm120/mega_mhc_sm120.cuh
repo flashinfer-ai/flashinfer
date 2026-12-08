@@ -63,6 +63,10 @@ constexpr int SMEM_BYTES = NUM_PRODUCER_WGS * FN_STAGES * FN_STAGE_FLOATS * 4 + 
 
 enum Producer { CHUNK_SERIAL = 0, WG_K = 1, WARP_K = 2 };
 
+struct alignas(64) TensorMap {
+    unsigned char bytes[128];
+};
+
 struct Args {
     const u16* x;
     const u16* residual;
@@ -227,6 +231,39 @@ __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.wait_group 0;" ::: "memory");
 }
 
+__device__ __forceinline__ void mbar_init(u64* mbar, u32 count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(smem_addr(mbar)), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ void fence_proxy_async_shared() {
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
+__device__ __forceinline__ void mbar_arrive_expect_tx(u64* mbar, u32 bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(smem_addr(mbar)), "r"(bytes) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait(u64* mbar, u32 phase) {
+    const u32 addr = smem_addr(mbar);
+    asm volatile(
+        "{\n"
+        ".reg .pred P1;\n"
+        "LAB_WAIT:\n"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1, 0x989680;\n"
+        "@P1 bra.uni DONE;\n"
+        "bra.uni LAB_WAIT;\n"
+        "DONE:\n"
+        "}\n" :: "r"(addr), "r"(phase) : "memory");
+}
+
+__device__ __forceinline__ void tma_load_fn_3d(void* smem, u64* mbar, const TensorMap* map, int h) {
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%3, 0, 0}], [%2];"
+        :: "r"(smem_addr(smem)), "l"(map), "r"(smem_addr(mbar)), "r"(h) : "memory");
+}
+
 __device__ __forceinline__ void bar_sync(int id, int num_threads) {
     asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(num_threads) : "memory");
 }
@@ -304,10 +341,12 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 // ------------------------------------------------------------------------------------------------ the kernel
 
-template <int H, bool SHIFTED, int PRODUCER, int RES_EVICT_LAST_MAX_TOKENS>
+template <int H, bool SHIFTED, int PRODUCER, int RES_EVICT_LAST_MAX_TOKENS, bool USE_TMA = false>
 struct MegaMhc {
     static constexpr int NUM_K_BLOCKS = H / BLOCK_K;
     static constexpr int NORM_PACKS = H / NORM_PACK;
+    static constexpr int STAGE_FLOATS = USE_TMA ? (HC * NOUT * CHUNK) : FN_STAGE_FLOATS;
+    static constexpr int STAGE_BYTES = STAGE_FLOATS * 4;
     // normal_pre_warps: 3 Pre warps while each holds at most NORMAL_MIX_WARP_MAX_PACKS packs (H <= 4608), else 4
     static constexpr int PRE_WARPS = ((NORM_PACKS + 2) / 3 <= NORMAL_MIX_WARP_MAX_PACKS) ? 3 : 4;
     static constexpr int PRE_BASE = NORM_PACKS / PRE_WARPS;
@@ -315,12 +354,15 @@ struct MegaMhc {
     static constexpr int PRE_PACKS = PRE_BASE + (PRE_REM ? 1 : 0);
 
     const Args& a;
+    const TensorMap* fn_map;
     int tidx, bidx, num_sms, lane, wg, warp_in_wg, num_m_blocks;
     float* fn_smem;
     u32* scratch;
+    u64* mbar;
     u64 epoch;
 
-    __device__ __forceinline__ MegaMhc(const Args& args, float* smem) : a(args) {
+    __device__ __forceinline__ MegaMhc(const Args& args, float* smem, const TensorMap* fn_tma = nullptr)
+        : a(args), fn_map(fn_tma) {
         tidx = threadIdx.x;
         bidx = blockIdx.x;
         num_sms = gridDim.x;
@@ -329,7 +371,8 @@ struct MegaMhc {
         wg = warp / 4;
         warp_in_wg = warp % 4;
         fn_smem = smem;
-        scratch = reinterpret_cast<u32*>(smem + NUM_PRODUCER_WGS * FN_STAGES * FN_STAGE_FLOATS);
+        scratch = reinterpret_cast<u32*>(smem + NUM_PRODUCER_WGS * FN_STAGES * STAGE_FLOATS);
+        mbar = reinterpret_cast<u64*>(scratch + SCRATCH_WORDS);
         num_m_blocks = (a.num_tokens + BLOCK_M - 1) / BLOCK_M;
     }
 
@@ -521,10 +564,18 @@ struct MegaMhc {
         for (int r = 0; r < HC; ++r) {
 #pragma unroll
             for (int jn = 0; jn < 3; ++jn) {
-                const float* p = stage + (r * NOUT + jn * 8 + g) * FN_ROW + 8 * t;
                 float f[8];
-                lds_v4_f32(p, *reinterpret_cast<float (*)[4]>(f));
-                lds_v4_f32(p + 4, *reinterpret_cast<float (*)[4]>(f + 4));
+                if constexpr (USE_TMA) {
+                    const int row = r * NOUT + jn * 8 + g;
+                    const int sw = row & 7;
+                    const float* rp = stage + row * CHUNK;
+                    lds_v4_f32(rp + (((2 * t) ^ sw) << 2), *reinterpret_cast<float (*)[4]>(f));
+                    lds_v4_f32(rp + (((2 * t + 1) ^ sw) << 2), *reinterpret_cast<float (*)[4]>(f + 4));
+                } else {
+                    const float* p = stage + (r * NOUT + jn * 8 + g) * FN_ROW + 8 * t;
+                    lds_v4_f32(p, *reinterpret_cast<float (*)[4]>(f));
+                    lds_v4_f32(p + 4, *reinterpret_cast<float (*)[4]>(f + 4));
+                }
                 u32 b[8];
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
@@ -601,7 +652,9 @@ struct MegaMhc {
         const int num_tasks = num_m_blocks * a.num_splits;
         const int split_base = NUM_K_BLOCKS / a.num_splits;
         const int split_rem = NUM_K_BLOCKS % a.num_splits;
-        float* stage_base = fn_smem + wg * (FN_STAGES * FN_STAGE_FLOATS);
+        float* stage_base = fn_smem + wg * (FN_STAGES * STAGE_FLOATS);
+        u64* mbar_base = mbar + wg * FN_STAGES;
+        u32 phase0 = 0, phase1 = 0;
         const u64 res_pol = res_policy();
         const u64 x1_pol = policy_evict_last();
 
@@ -635,26 +688,56 @@ struct MegaMhc {
                 h_begin = h_begin + wg * half * CHUNK;
                 num_chunks = wg == 0 ? half : num_chunks - half;
             }
-            issue_fn_chunk(stage_base, h_begin, tid_wg);
+            if constexpr (USE_TMA) {
+                if (tid_wg == 0) {
+                    mbar_arrive_expect_tx(mbar_base, STAGE_BYTES);
+                    tma_load_fn_3d(stage_base, mbar_base, fn_map, h_begin);
+                }
+            } else {
+                issue_fn_chunk(stage_base, h_begin, tid_wg);
+            }
             load_chunk(buf, load_rows, h_begin + 8 * t);
             for (int ci = 0; ci < num_chunks; ++ci) {
                 const int h = h_begin + ci * CHUNK + 8 * t;
                 post_chunk(buf, coef, prev, stats);
                 store_chunk(buf, rows, h, res_pol, x1_pol);
-                // fn chunk ci is in shared memory for every thread, and every warp is done with chunk ci - 1.
-                cp_async_wait_all();
-                bar_sync(bar_id, 128);
-                if (ci + 1 < num_chunks)
-                    issue_fn_chunk(stage_base + ((ci + 1) % FN_STAGES) * FN_STAGE_FLOATS, h_begin + (ci + 1) * CHUNK, tid_wg);
-                mma_chunk(buf, acc, stage_base + (ci % FN_STAGES) * FN_STAGE_FLOATS, g, t);
+                if constexpr (USE_TMA) {
+                    const int s = ci & 1;
+                    mbar_wait(mbar_base + s, s ? phase1 : phase0);
+                    if (s)
+                        phase1 ^= 1;
+                    else
+                        phase0 ^= 1;
+                    if (ci + 1 < num_chunks) {
+                        if (ci > 0)
+                            bar_sync(bar_id, 128);
+                        if (tid_wg == 0) {
+                            const int ns = (ci + 1) & 1;
+                            mbar_arrive_expect_tx(mbar_base + ns, STAGE_BYTES);
+                            tma_load_fn_3d(stage_base + ns * STAGE_FLOATS, mbar_base + ns, fn_map,
+                                           h_begin + (ci + 1) * CHUNK);
+                        }
+                    }
+                    mma_chunk(buf, acc, stage_base + s * STAGE_FLOATS, g, t);
+                } else {
+                    // fn chunk ci is in shared memory for every thread, and every warp is done with chunk ci - 1.
+                    cp_async_wait_all();
+                    bar_sync(bar_id, 128);
+                    if (ci + 1 < num_chunks)
+                        issue_fn_chunk(stage_base + ((ci + 1) % FN_STAGES) * STAGE_FLOATS,
+                                       h_begin + (ci + 1) * CHUNK, tid_wg);
+                    mma_chunk(buf, acc, stage_base + (ci % FN_STAGES) * STAGE_FLOATS, g, t);
+                }
                 if (ci + 1 < num_chunks)
                     load_chunk(buf, load_rows, h + CHUNK);
             }
 
             if constexpr (wg_k) {
                 // WG1 hands its sums to WG0 through its free stage. Word k of thread i sits at k * 128 + i.
-                float* xchg = fn_smem + FN_STAGES * FN_STAGE_FLOATS + (num_chunks % FN_STAGES) * FN_STAGE_FLOATS;
+                float* xchg = fn_smem + FN_STAGES * STAGE_FLOATS + (num_chunks % FN_STAGES) * STAGE_FLOATS;
                 if (wg == 1) {
+                    if constexpr (USE_TMA)
+                        bar_sync(bar_id, 128);
 #pragma unroll
                     for (int k = 0; k < 4; ++k)
                         sts_v4_f32(xchg + (k * 128 + tid_wg) * 4, exchange_word(acc, stats, 4 * k),
@@ -689,7 +772,8 @@ struct MegaMhc {
         const int num_tasks = num_m_blocks * a.num_splits;
         const int split_base = NUM_K_BLOCKS / a.num_splits;
         const int split_rem = NUM_K_BLOCKS % a.num_splits;
-        float* stage = fn_smem + w * FN_STAGE_FLOATS;   // WG1 isn't a producer: its two stages go to warps 2, 3
+        float* stage = fn_smem + w * STAGE_FLOATS;   // WG1 isn't a producer: its two stages go to warps 2, 3
+        u32 phase = 0;
         const u64 res_pol = res_policy();
         const u64 x1_pol = policy_evict_last();
 
@@ -717,19 +801,40 @@ struct MegaMhc {
             if (w < num_chunks) {
                 load_chunk(buf, load_rows, h_begin + w * CHUNK + 8 * t);
                 __syncwarp();
-                issue_fn_chunk_warp(stage, h_begin + w * CHUNK);
+                if constexpr (USE_TMA) {
+                    if (lane == 0) {
+                        u64* wm = mbar + w;
+                        mbar_arrive_expect_tx(wm, STAGE_BYTES);
+                        tma_load_fn_3d(stage, wm, fn_map, h_begin + w * CHUNK);
+                    }
+                } else {
+                    issue_fn_chunk_warp(stage, h_begin + w * CHUNK);
+                }
             }
             for (int ci = w; ci < num_chunks; ci += 4) {
                 const int h = h_begin + ci * CHUNK + 8 * t;
                 post_chunk(buf, coef, prev, stats);
                 store_chunk(buf, rows, h, res_pol, x1_pol);
-                cp_async_wait_all();
-                __syncwarp();                  // the warp's fn chunk is in shared memory
+                if constexpr (USE_TMA) {
+                    mbar_wait(mbar + w, phase);
+                    phase ^= 1;
+                } else {
+                    cp_async_wait_all();
+                    __syncwarp();                  // the warp's fn chunk is in shared memory
+                }
                 mma_chunk(buf, acc, stage, g, t);
                 __syncwarp();                  // every lane is done with the stage before it is reused
                 if (ci + 4 < num_chunks) {
-                    issue_fn_chunk_warp(stage, h_begin + (ci + 4) * CHUNK);
-                    __syncwarp();
+                    if constexpr (USE_TMA) {
+                        if (lane == 0) {
+                            u64* wm = mbar + w;
+                            mbar_arrive_expect_tx(wm, STAGE_BYTES);
+                            tma_load_fn_3d(stage, wm, fn_map, h_begin + (ci + 4) * CHUNK);
+                        }
+                    } else {
+                        issue_fn_chunk_warp(stage, h_begin + (ci + 4) * CHUNK);
+                        __syncwarp();
+                    }
                     load_chunk(buf, load_rows, h + 4 * CHUNK);
                 }
             }
@@ -747,7 +852,7 @@ struct MegaMhc {
 #pragma unroll
                 for (int src = 1; src < 4; ++src) {
                     if (src < num_chunks) {
-                        const float* src_stage = fn_smem + src * FN_STAGE_FLOATS;
+                        const float* src_stage = fn_smem + src * STAGE_FLOATS;
 #pragma unroll
                         for (int k = 0; k < 4; ++k) {
                             float v[4];
@@ -1120,6 +1225,11 @@ struct MegaMhc {
         }
         if (tidx < 2)
             scratch[tidx] = 0;   // the consumer queues' tickets
+        if constexpr (USE_TMA) {
+            if (tidx < NUM_PRODUCER_WGS * FN_STAGES)
+                mbar_init(mbar + tidx, 1);
+            fence_proxy_async_shared();
+        }
         __syncthreads();
 
         griddepcontrol_wait();
@@ -1153,5 +1263,13 @@ template <int H, bool SHIFTED, int PRODUCER, int RES_EVICT_LAST_MAX_TOKENS>
 __global__ void __launch_bounds__(mhc::NUM_THREADS, 1) mega_mhc_sm120(const __grid_constant__ mhc::Args args) {
     extern __shared__ __align__(1024) float smem[];
     mhc::MegaMhc<H, SHIFTED, PRODUCER, RES_EVICT_LAST_MAX_TOKENS> k(args, smem);
+    k.run();
+}
+
+template <int H, bool SHIFTED, int PRODUCER, int RES_EVICT_LAST_MAX_TOKENS>
+__global__ void __launch_bounds__(mhc::NUM_THREADS, 1)
+mega_mhc_sm120_tma(const __grid_constant__ mhc::Args args, const __grid_constant__ mhc::TensorMap fn_map) {
+    extern __shared__ __align__(1024) float smem[];
+    mhc::MegaMhc<H, SHIFTED, PRODUCER, RES_EVICT_LAST_MAX_TOKENS, true> k(args, smem, &fn_map);
     k.run();
 }
