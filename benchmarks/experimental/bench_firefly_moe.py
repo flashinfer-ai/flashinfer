@@ -7,14 +7,20 @@ pre-routed sigmoid top-k routing. The FlashInfer backends are autotuned for each
 Times are the median GPU time of ``bench_gpu_time`` (CUPTI, CUDA graph, cold L2).
 
 The pre-routed ids and weights reach each backend in its cheapest supported mode: ``UnpackedPrecomputed``
-with BF16 weights where the runner accepts it (firefly, prims_ts, trtllm), else ``PackedPrecomputed`` with
-FP32 weights (cute_dsl). Packing them for ``PackedPrecomputed`` would add a few PyTorch kernels to the
-trtllm and prims_ts calls (about 7-11 us on B200), timed with them.
+with BF16 weights (``--route-weights fp32``: FP32) where the runner accepts it (firefly, prims_ts, trtllm),
+else ``PackedPrecomputed`` with FP32 weights (cute_dsl). Packing them for ``PackedPrecomputed`` would add a
+few PyTorch kernels to the trtllm and prims_ts calls (about 7-11 us on B200), timed with them.
+
+``firefly:split`` / ``firefly:copy`` run firefly over weights localized on the GPU's two locality domains
+(``FireflyNvfp4Config.prepare_weights(localize=)``; the ordinary weights where the GPU has no two domains),
+next to ``firefly`` over the ordinary ones.
 
     python benchmarks/experimental/bench_firefly_moe.py --num-tokens 1,16,256,4096
     python benchmarks/experimental/bench_firefly_moe.py --hidden-size 7168 \\
         --intermediate-size 2048 --num-experts 256 --top-k 8 --backends firefly,prims_ts
     python benchmarks/experimental/bench_firefly_moe.py --per-tensor
+    python benchmarks/experimental/bench_firefly_moe.py --hidden-size 7168 \\
+        --intermediate-size 2048 --num-experts 256 --top-k 8 --backends firefly,firefly:split,firefly:copy
 """
 
 import argparse
@@ -71,7 +77,17 @@ def main():
         action="store_true",
         help="per-tensor activations (QuantConfig(per_token_scale=False))",
     )
-    p.add_argument("--backends", default="firefly,prims_ts,cute_dsl,trtllm")
+    p.add_argument(
+        "--backends",
+        default="firefly,prims_ts,cute_dsl,trtllm",
+        help="comma list; firefly:split / firefly:copy: firefly over localized weights",
+    )
+    p.add_argument(
+        "--route-weights",
+        choices=("bf16", "fp32"),
+        default="bf16",
+        help="the routing weights' type where the backend takes UnpackedPrecomputed",
+    )
     args = p.parse_args()
 
     num_experts, top_k = args.num_experts, args.top_k
@@ -92,13 +108,17 @@ def main():
     layers = {}
     unpacked = set()  # backends taking UnpackedPrecomputed routing
     for name in args.backends.split(","):
-        cfg, key = BACKENDS[name]
+        base, _, localize = name.partition(":")
+        cfg, key = BACKENDS[base]
         kw = dict(
             num_local_experts=num_experts,
             hidden_size=hidden,
             intermediate_size=inter,
             activation=act,
         )
+        if localize:
+            assert base == "firefly" and localize in ("split", "copy"), name
+            kw["localize"] = localize
         if "quant" in inspect.signature(cfg.prepare_weights).parameters:
             kw["quant"] = QuantConfig(
                 weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4
@@ -122,10 +142,16 @@ def main():
             layers[name] = (MoELayer(config, device=device), pack)
 
     gsi = torch.tensor([1.0 / 2688.0], device=device)
+    by_dtype: dict[str, list[str]] = {}
+    for name in layers:
+        dtype = args.route_weights.upper() if name in unpacked else "FP32"
+        by_dtype.setdefault(dtype, []).append(name)
     print(
         f"E={num_experts} top_k={top_k} H={hidden} I={inter} {args.activation}"
         f"{' fused finalize' if args.fused_finalize else ''}"
-        f"{' per-tensor' if args.per_tensor else ' per-token'}; median us (CUPTI, cold L2)"
+        f"{' per-tensor' if args.per_tensor else ' per-token'}; routing weights "
+        + ", ".join(f"{d} ({', '.join(n)})" for d, n in by_dtype.items())
+        + "; median us (CUPTI, cold L2)"
     )
     print(f"{'M':>6} " + " ".join(f"{n:>12}" for n in layers))
     for m in ms:
@@ -150,7 +176,7 @@ def main():
             hidden_states_q=q,
             hidden_states_scale=sf,
             topk_ids=ids,
-            topk_weights=wts.bfloat16(),
+            topk_weights=wts.bfloat16() if args.route_weights == "bf16" else wts,
             per_token_scale=gs,
             routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
         )

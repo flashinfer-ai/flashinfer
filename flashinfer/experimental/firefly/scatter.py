@@ -7,7 +7,7 @@ its block-scale words (4 scales each, words tp, tp + 64, ..) and its row scale b
 them to the token's ``topk`` routed rows: FP4 rows [rows, H / 2] (``st.global.v4``), block scales packed per
 ``block_m``-row tile in the 128x4 layout (one word per 4 blocks), row scales [rows].
 
-Short batches place the routes themselves (``rank_place``): ``SelectExperts`` leaves each route's rank
+Short batches place the routes themselves (``_rank_rows``): ``SelectExperts`` leaves each route's rank
 within its expert in ``inverse`` and the experts' route counts in ``ecount``. After
 the wait, warp 0 of the CTA scans the counts rounded up to tiles (experts in index order) into shared
 ``base[E]`` (CTA 0's warp 0 also writes each tile's expert and limit and the row count), and each route's
@@ -445,7 +445,7 @@ class Scatter:
         limits_ptr,
         count_ptr,
     ):
-        """Rows of the token's routes from their ranks (``rank_place``); see the module docstring. Warp 0 of
+        """Rows of the token's routes from their ranks; see the module docstring. Warp 0 of
         the CTA: lane l scans experts EPL l .. EPL l + EPL - 1 (warp scan of the lane sums), one scan per CTA."""
         T, E, BM = self.topk, self.E, self.bm
         EPL = (E + 31) // 32
