@@ -493,7 +493,8 @@ class FP8PrefillMQALogitsKernel:
 
         num_q_blocks = (num_q_tokens + self.block_q - 1) // self.block_q
         if cutlass.const_expr(self.paged_kv):
-            num_q_blocks = num_q_tokens // self.next_n
+            # One block per request; an empty launch still runs one cluster.
+            num_q_blocks = max(1, (num_q_tokens + self.next_n - 1) // self.next_n)
         launch_sms = self.num_sms if cutlass.const_expr(launch_ctas is None) else launch_ctas
         num_ctas = min(num_q_blocks, max(1, launch_sms // self.splits)) * self.splits
         if cutlass.const_expr(
@@ -629,14 +630,16 @@ class FP8PrefillMQALogitsKernel:
         holding = smem.allocate_tensor(
             cutlass.Int32, cute.make_layout(1), byte_alignment=16
         )
+        if cutlass.const_expr(self.paged_kv and len(decode_metadata) == 4):
+            # Cleanup counts every cluster whose launch slot is queued, including
+            # one whose request a cluster with an earlier slot already claimed.
+            ingress_slot = slot
         if cutlass.const_expr(self.paged_kv):
             # An immutable row-slot claim makes every partition choose the same
             # request owner without publishing or waiting on another work queue.
             slot = self._claim_row_slot(
                 recovery_queue, decode_metadata[2], last, slot, queue_count,
             )
-        if cutlass.const_expr(self.paged_kv and len(decode_metadata) == 4):
-            ingress_slot = slot
         if slot < queue_count:
             task_allocator = indexer_memory.TmemAllocator(
                 holding.iterator,

@@ -154,6 +154,8 @@ def _compile_gemm(
     operands = (*tensors, cutlass.Int32(1), cutlass.Int32(1))
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     if runtime_grid:
+        if not hasattr(kernel, "runtime"):
+            raise ValueError("runtime_grid requires the FP8 queue recovery kernel")
         return cute.compile(
             kernel.runtime, operands, cutlass.Int32(1), stream, options="--enable-tvm-ffi"
         )
