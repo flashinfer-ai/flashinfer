@@ -357,9 +357,7 @@ def get_cudnn_plan_build_pool():
     except ValueError:
         workers = -1
     if workers < 0:
-        _warn_once(
-            raw, "Ignoring %s=%r: expected a non-negative integer", ENV_VAR, raw
-        )
+        _warn_once(raw, "Ignoring %s=%r: expected a non-negative integer", ENV_VAR, raw)
         return None
     if workers == 0:
         return None
