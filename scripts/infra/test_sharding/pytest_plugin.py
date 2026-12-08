@@ -227,16 +227,6 @@ def pytest_runtest_logfinish(
 def pytest_runtest_setup(item: pytest.Item) -> None:
     state = item.config._flashinfer_sharding  # type: ignore[attr-defined]
     resources = _gpu_resources(item)
-    capacity = os.environ.get("FLASHINFER_GPU_CAPACITY")
-    if (
-        resources is not None
-        and capacity is not None
-        and resources.count > int(capacity)
-    ):
-        pytest.skip(
-            RESOURCE_SKIP_PREFIX
-            + f"requires {resources.count} GPUs, allocation has {capacity}"
-        )
     if resources is not None and resources.architecture is not None:
         import torch
 

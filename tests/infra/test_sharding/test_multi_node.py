@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
         "gloo",
         "default-id",
         "ci-id",
+        "startup-skew",
         "mismatch",
         "skip",
         "crash",
@@ -123,6 +124,7 @@ def test_ordinary_must_not_run():
         SLURM_NTASKS_PER_NODE="1",
         FLASHINFER_DISTRIBUTED_RUN_ID=uuid.uuid4().hex,
         UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS="3",
+        UNIT_TEST_DISTRIBUTED_STARTUP_TIMEOUT_SECONDS="3",
         UNIT_TEST_TIMEOUT_SECONDS="15",
         TEST_PATH=str(suite),
         FAULT=fault,
@@ -135,6 +137,11 @@ def test_ordinary_must_not_run():
         env.pop("FLASHINFER_DISTRIBUTED_RUN_ID")
         env.pop("SLURM_JOB_ID", None)
         env.update(CI_JOB_ID="456")
+    if fault == "startup-skew":
+        env.update(
+            UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS="1",
+            UNIT_TEST_DISTRIBUTED_STARTUP_TIMEOUT_SECONDS="6",
+        )
     if fault == "nan":
         env.update(
             UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS="nan", UNIT_TEST_TIMEOUT_SECONDS="nan"
@@ -143,6 +150,8 @@ def test_ordinary_must_not_run():
     started = time.monotonic()
     try:
         for rank in range(1 if fault == "missing" else 2):
+            if fault == "startup-skew" and rank == 1:
+                time.sleep(2)
             report = tmp_path / "junit" / f"rank-{rank}"
             if fault == "collect-crash":
                 report.mkdir(parents=True)
@@ -172,7 +181,7 @@ def test_ordinary_must_not_run():
         for log in logs:
             log.seek(0)
             output += log.read()
-        if fault not in ("", "gloo", "default-id", "ci-id"):
+        if fault not in ("", "gloo", "default-id", "ci-id", "startup-skew"):
             assert all(status != 0 for status in statuses), output
             assert time.monotonic() - started < 20
             if fault in ("mismatch", "skip", "mpi", "missing", "nan"):

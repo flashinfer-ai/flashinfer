@@ -31,12 +31,22 @@ from .processes import start_process_group, terminate_process_group
 
 
 class RankGroup:
-    def __init__(self, directory: Path, rank: int, world: int, timeout: float):
+    def __init__(
+        self,
+        directory: Path,
+        rank: int,
+        world: int,
+        timeout: float,
+        startup_timeout: float | None = None,
+    ):
+        startup_timeout = timeout if startup_timeout is None else startup_timeout
         if (
             world < 2
             or not 0 <= rank < world
             or not math.isfinite(timeout)
             or timeout <= 0
+            or not math.isfinite(startup_timeout)
+            or startup_timeout <= 0
         ):
             raise ValueError(
                 "multi-node execution requires valid ranks and a positive timeout"
@@ -47,6 +57,7 @@ class RankGroup:
             world,
             timeout,
         )
+        self.startup_timeout = startup_timeout
         directory.mkdir(parents=True, exist_ok=True)
 
     def abort(self, reason: str) -> None:
@@ -70,7 +81,10 @@ class RankGroup:
         directory = self.directory / phase
         atomic_write_json(directory / f"{self.rank}.json", value)
         paths = [directory / f"{rank}.json" for rank in range(self.world)]
-        deadline = time.monotonic() + self.timeout
+        timeout = (
+            self.startup_timeout if phase in {"collection", "empty"} else self.timeout
+        )
+        deadline = time.monotonic() + timeout
         while not all(path.exists() for path in paths):
             self.check_peers()
             if time.monotonic() >= deadline:
@@ -309,7 +323,14 @@ def main() -> int:
         report.parent / f"distributed-{run_id}",
         rank,
         world,
-        _positive_timeout("UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS", "600"),
+        min(
+            run_timeout,
+            _positive_timeout("UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS", "600"),
+        ),
+        min(
+            run_timeout,
+            _positive_timeout("UNIT_TEST_DISTRIBUTED_STARTUP_TIMEOUT_SECONDS", "1800"),
+        ),
     )
     if args.worker:
         if not files:

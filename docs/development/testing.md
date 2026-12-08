@@ -154,7 +154,9 @@ collected node IDs/resource declarations and synchronize setup and verdicts.
 Different collection or skip decisions fail the group before peers can proceed.
 An abort or missing rank cannot produce complete coverage. Supervisors terminate
 and reap pytest process groups on peer failure, cancellation or deadline.
-`UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS` bounds peer waits (default 600 seconds);
+`UNIT_TEST_DISTRIBUTED_STARTUP_TIMEOUT_SECONDS` bounds the initial collection
+exchange, including installation skew between ranks (default 1800 seconds).
+`UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS` bounds subsequent peer waits (default 600 seconds);
 `UNIT_TEST_TIMEOUT_SECONDS` bounds each rank's complete run. Both local and
 cross-node reports retain the actual selected cases and outcomes.
 
