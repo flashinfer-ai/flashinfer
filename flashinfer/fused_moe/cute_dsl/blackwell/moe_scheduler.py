@@ -34,6 +34,10 @@ SCHED_BROADCAST_BANK_SIZE = 8
 SCHED_BROADCAST_BANKS = 2
 SCHED_BROADCAST_SLOTS = SCHED_BROADCAST_BANK_SIZE * SCHED_BROADCAST_BANKS
 SCHED_BROADCAST_MBARS = SCHED_BROADCAST_SLOTS + SCHED_BROADCAST_BANKS
+assert (SCHED_BROADCAST_BANK_SIZE & (SCHED_BROADCAST_BANK_SIZE - 1)) == 0
+assert (SCHED_BROADCAST_SLOTS & (SCHED_BROADCAST_SLOTS - 1)) == 0
+_SCHED_BROADCAST_BANK_SHIFT = SCHED_BROADCAST_BANK_SIZE.bit_length() - 1
+_SCHED_BROADCAST_SLOTS_SHIFT = SCHED_BROADCAST_SLOTS.bit_length() - 1
 
 
 @dsl_user_op
@@ -112,7 +116,9 @@ def claim_next_dynamic_work(
         return num_active_clusters + next_off, sched_claim_idx
 
     slot = sched_claim_idx & cutlass.Int32(SCHED_BROADCAST_SLOTS - 1)
-    bank = (sched_claim_idx >> cutlass.Int32(3)) & cutlass.Int32(1)
+    bank = (
+        sched_claim_idx >> cutlass.Int32(_SCHED_BROADCAST_BANK_SHIFT)
+    ) & cutlass.Int32(1)
     in_bank = sched_claim_idx & cutlass.Int32(SCHED_BROADCAST_BANK_SIZE - 1)
     full_mbar = full_mbar_base + slot
     next_off = cutlass.Int32(0)
@@ -121,7 +127,8 @@ def claim_next_dynamic_work(
             SCHED_BROADCAST_SLOTS
         ) and in_bank == cutlass.Int32(0):
             empty_phase = (
-                (sched_claim_idx >> cutlass.Int32(4)) ^ cutlass.Int32(1)
+                (sched_claim_idx >> cutlass.Int32(_SCHED_BROADCAST_SLOTS_SHIFT))
+                ^ cutlass.Int32(1)
             ) & cutlass.Int32(1)
             mbarrier_wait_acquire_cluster(empty_mbar_base + bank, empty_phase)
         if lane_idx == 0:
@@ -147,7 +154,9 @@ def claim_next_dynamic_work(
                 scope=_nvvm.MemScopeKind.CLUSTER,
             )
     else:
-        full_phase = (sched_claim_idx >> cutlass.Int32(4)) & cutlass.Int32(1)
+        full_phase = (
+            sched_claim_idx >> cutlass.Int32(_SCHED_BROADCAST_SLOTS_SHIFT)
+        ) & cutlass.Int32(1)
         mbarrier_wait_acquire_cluster(full_mbar, full_phase)
         if lane_idx == 0:
             next_off = sched_broadcast_view[slot]
@@ -190,7 +199,7 @@ def finish_dynamic_scheduler(
                     empty_mbar_base,
                     (
                         (sched_claim_idx - cutlass.Int32(SCHED_BROADCAST_BANK_SIZE))
-                        >> cutlass.Int32(4)
+                        >> cutlass.Int32(_SCHED_BROADCAST_SLOTS_SHIFT)
                     )
                     & cutlass.Int32(1),
                 )
@@ -202,7 +211,7 @@ def finish_dynamic_scheduler(
                     empty_mbar_base + 1,
                     (
                         (sched_claim_idx - cutlass.Int32(SCHED_BROADCAST_SLOTS))
-                        >> cutlass.Int32(4)
+                        >> cutlass.Int32(_SCHED_BROADCAST_SLOTS_SHIFT)
                     )
                     & cutlass.Int32(1),
                 )
@@ -233,8 +242,8 @@ def finish_dynamic_scheduler(
 # Host self-resetting counter pool (eager streams, PTDS, and CUDA Graph capture)
 # =============================================================================
 
-_SCHED_CAPTURE_POOL_CHUNK = 256
-_SCHED_CAPTURE_POOL_REFILL = 64
+_SCHED_CAPTURE_POOL_CHUNK = 1024
+_SCHED_CAPTURE_POOL_REFILL = 256
 _sched_counter_lock = threading.RLock()
 _sched_counters_by_stream: Dict[Tuple[int, int, int], torch.Tensor] = {}
 _sched_per_thread = threading.local()
@@ -250,6 +259,7 @@ class _CaptureCounterPool:
         "ready_chunks",
         "pending_chunks",
         "retired_chunks",
+        "capture_fallbacks",
         "remaining",
         "pending_slots",
         "init_stream",
@@ -265,6 +275,10 @@ class _CaptureCounterPool:
         # Keep exhausted backing chunks alive for live captured graphs without
         # ever scanning them on future eager or capture acquisitions.
         self.retired_chunks: List[torch.Tensor] = []
+        # Keep fallback capture allocations alive through graph capture so
+        # PyTorch's caching allocator cannot recycle their addresses across
+        # overlapping PDL kernels inside the same graph; released on eager calls.
+        self.capture_fallbacks: List[torch.Tensor] = []
         self.remaining: int = 0
         self.pending_slots: int = 0
         self.init_stream: Optional[torch.cuda.ExternalStream] = None
@@ -324,15 +338,6 @@ def _is_stream_capturing(device: torch.device) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
-def _get_or_create_capture_pool(dev_idx: int) -> _CaptureCounterPool:
-    with _sched_counter_lock:
-        pool = _sched_capture_pools.get(dev_idx)
-        if pool is None:
-            pool = _CaptureCounterPool()
-            _sched_capture_pools[dev_idx] = pool
-        return pool
-
-
 def _promote_pending_chunks_locked(pool: _CaptureCounterPool) -> None:
     """Publish asynchronously zeroed chunks once their refill event completes."""
     if not pool.pending_chunks:
@@ -354,8 +359,13 @@ def _promote_pending_chunks_locked(pool: _CaptureCounterPool) -> None:
 
 def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
     """Keep pre-zeroed exclusive counter slots ready outside graph capture."""
-    pool = _get_or_create_capture_pool(dev_idx)
     with _sched_counter_lock:
+        pool = _sched_capture_pools.get(dev_idx)
+        if pool is None:
+            pool = _CaptureCounterPool()
+            _sched_capture_pools[dev_idx] = pool
+        if pool.capture_fallbacks:
+            pool.capture_fallbacks.clear()
         _promote_pending_chunks_locked(pool)
         if pool.remaining + pool.pending_slots >= _SCHED_CAPTURE_POOL_REFILL:
             return
@@ -388,13 +398,28 @@ def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
                 ready_event = torch.cuda.Event()
                 ready_event.record(pool.init_stream)
         with _sched_counter_lock:
-            pool.pending_chunks.append((chunk, ready_event))
-            pool.pending_slots += chunk.size(0)
-            _promote_pending_chunks_locked(pool)
+            need_sync = pool.remaining == 0
+        if need_sync:
+            # Synchronize only the private init stream on initial fill (one 8KB
+            # memset, ~5us) so an immediate first graph capture has pre-zeroed
+            # slots ready without polling CUDA events during stream capture.
+            ready_event.synchronize()
+        with _sched_counter_lock:
+            if need_sync:
+                pool.ready_chunks.append(chunk)
+                pool.remaining += chunk.size(0)
+            else:
+                pool.pending_chunks.append((chunk, ready_event))
+                pool.pending_slots += chunk.size(0)
+                _promote_pending_chunks_locked(pool)
 
 
 def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
-    """Claim one exclusive pre-zeroed counter slot for a captured graph launch."""
+    """Claim one exclusive pre-zeroed counter slot for a captured graph launch.
+
+    Never queries CUDA events here: ``cudaEventQuery`` is forbidden during
+    thread-local CUDA stream capture and invalidates the active capture.
+    """
     with _sched_counter_lock:
         pool = _sched_capture_pools.get(dev_idx)
         if pool is not None and pool.remaining > 0:
@@ -407,8 +432,17 @@ def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
             pool.next_idx += 1
             pool.remaining -= 1
             return slot
-    # Fallback when capture occurs before any pre-zeroed refill has completed.
-    return torch.zeros((2,), dtype=torch.int32, device=device)
+    # Fallback when capture occurs before any pre-zeroed refill has completed
+    # or exhausts pre-zeroed slots. Retain the tensor until capture ends so
+    # PyTorch's caching allocator cannot reuse its address within the graph.
+    fallback = torch.zeros((2,), dtype=torch.int32, device=device)
+    with _sched_counter_lock:
+        pool = _sched_capture_pools.get(dev_idx)
+        if pool is None:
+            pool = _CaptureCounterPool()
+            _sched_capture_pools[dev_idx] = pool
+        pool.capture_fallbacks.append(fallback)
+    return fallback
 
 
 def acquire_sched_counter(

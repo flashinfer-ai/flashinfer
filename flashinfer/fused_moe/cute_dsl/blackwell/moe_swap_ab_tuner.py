@@ -59,6 +59,8 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
 
     Accepts the 4-field ``(tile_size, gemm1, gemm2, k_steps_pair)`` tuple and
     also tolerates legacy 5-field tuples carrying a trailing scheduler boolean.
+    Always returns the 5-tuple ``(tile_size, gemm1, gemm2, k_steps_pair,
+    use_dynamic)``.
     """
     if not isinstance(tactic, (tuple, list)) or len(tactic) not in (4, 5):
         raise ValueError(
@@ -125,7 +127,7 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
     )
 
     def tactic_ok(tactic):
-        tile_size, gemm1, gemm2, k_steps = tactic[:4]
+        tile_size, gemm1, gemm2, k_steps = tactic
         if tile_size > max_route_tile:
             return False
         route_slots = get_max_num_permuted_tokens(

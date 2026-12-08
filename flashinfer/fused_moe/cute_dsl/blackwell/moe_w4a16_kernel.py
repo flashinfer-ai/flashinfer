@@ -60,7 +60,8 @@ from flashinfer.tllm_enums import (
 
 from ..moe_utils import validate_cute_dsl_moe_situ_config
 from .moe_scheduler import (
-    SCHED_BROADCAST_BANKS as _SCHED_BROADCAST_BANKS,
+    SCHED_BROADCAST_BANK_SIZE as _SCHED_BROADCAST_BANK_SIZE,
+    SCHED_BROADCAST_MBARS as _SCHED_BROADCAST_MBARS,
     SCHED_BROADCAST_SLOTS as _SCHED_BROADCAST_SLOTS,
     claim_next_dynamic_work,
     finish_dynamic_scheduler,
@@ -317,7 +318,6 @@ class Sm100W4A16GroupedGemmKernel:
                 f"unsupported W4A16 epilogue activation: {activation_type}"
             )
         self.fuse_activation = activation_type is not None
-        self.is_low_latency_tile = mma_tiler_mnk[1] < 64
         self.use_dynamic_scheduler = use_dynamic_scheduler
         self.raster_along_m = raster_along_m
         self.transform_fragment_size = transform_fragment_size
@@ -1538,9 +1538,7 @@ class Sm100W4A16GroupedGemmKernel:
             ]
             sched_mbar_ptr: cute.struct.MemRange[
                 cutlass.Int64,
-                (_SCHED_BROADCAST_SLOTS + _SCHED_BROADCAST_BANKS)
-                if use_cluster_sched_broadcast
-                else 0,
+                _SCHED_BROADCAST_MBARS if use_cluster_sched_broadcast else 0,
             ]
             sched_broadcast: cute.struct.Align[
                 cute.struct.MemRange[
@@ -2133,18 +2131,15 @@ class Sm100W4A16GroupedGemmKernel:
                                 _iket.range_pop()
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
-                        tile_info_pipeline.producer_acquire(tile_info_producer_state)
-                        tile_info_producer_state = self._commit_linear_unit(
+                        tile_info_producer_state = self._publish_tile_info(
                             tile_info_pipeline,
                             tile_info_producer_state,
                             sTile_info,
                             tile_idx_to_expert_idx,
                             tile_idx_to_mn_limit,
-                            total_units,
-                            total_units,
-                            num_m_clusters_const,
-                            num_n_clusters,
-                            cta_m_offset,
+                            cutlass.Int32(0),
+                            cutlass.Int32(0),
+                            cutlass.Boolean(0),
                             group_count,
                         )
                         if cutlass.const_expr(self.enable_iket):
@@ -3513,6 +3508,11 @@ class Sm100W4A16GroupedGemmKernel:
                 num_tile_info_stage = 2 if self.is_low_latency_tile else 3
         else:
             num_tile_info_stage = max(3, min(accumulator_stage_count, 6))
+        if use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1:
+            assert num_tile_info_stage <= _SCHED_BROADCAST_BANK_SIZE, (
+                f"num_tile_info_stage ({num_tile_info_stage}) exceeds "
+                f"SCHED_BROADCAST_BANK_SIZE ({_SCHED_BROADCAST_BANK_SIZE})"
+            )
         tile_info_bytes = (
             cute.size_in_bytes(cute.Int32, cute.make_layout((4, num_tile_info_stage)))
             + bytes_per_pipeline_stage * num_tile_info_stage
@@ -3547,8 +3547,7 @@ class Sm100W4A16GroupedGemmKernel:
             smem_buffer_align_bytes,
         )
         sched_broadcast_bytes = (
-            (_SCHED_BROADCAST_SLOTS + _SCHED_BROADCAST_BANKS) * 8
-            + _SCHED_BROADCAST_SLOTS * 4
+            _SCHED_BROADCAST_MBARS * 8 + _SCHED_BROADCAST_SLOTS * 4
             if use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
             else 0
         )

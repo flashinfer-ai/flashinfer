@@ -1216,8 +1216,8 @@ class CuteDslFusedMoERunner(TunableRunner):
 
 _W4A16_ROUTE_TILES = (8, 16, 32, 64, 128, 192)
 _W4A16_K_TILE = 256
-# W4A16 maps output channels to M and routed rows to N. Preserve the current
-# M-major static scheduler order; CLC scheduling owns its traversal order.
+# W4A16 maps output channels to M and routed rows to N, using M-major
+# traversal order for both static and dynamic schedulers.
 _W4A16_RASTER_ALONG_M = True
 # Grouped expert scheduling requires cluster N=1 when multiple routed rows
 # target the same expert.
@@ -1439,7 +1439,8 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             )
 
         # Each token selects distinct experts, so no expert can receive more
-        # than num_tokens tokens. Larger routing tiles only add zero-padding.
+        # than num_tokens tokens. Larger routing tiles only add zero-padding;
+        # keep a floor of 16 so 2-CTA (mma_m=256) tactics stay eligible at <= 8.
         max_route_tile = (
             max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
         )

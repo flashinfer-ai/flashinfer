@@ -111,6 +111,8 @@ class _MoeFinalizeKernel:
         slot_batch: int = 1,
         vector_bits: int = 128,
     ):
+        if vector_bits not in (128, 256):
+            raise ValueError(f"Unsupported finalize vector_bits: {vector_bits}")
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.threads = threads
@@ -119,6 +121,11 @@ class _MoeFinalizeKernel:
         self.vector_bits = vector_bits
         self.words_per_vector = vector_bits // 32
         self.elems_per_vector = vector_bits // 16
+        if hidden_size % self.elems_per_vector != 0:
+            raise ValueError(
+                f"hidden_size ({hidden_size}) must be divisible by "
+                f"{self.elems_per_vector} for {vector_bits}-bit finalize"
+            )
         tile_width = threads * self.elems_per_vector * vectors_per_thread
         self.hidden_tiles = (hidden_size + tile_width - 1) // tile_width
         self.check_column_bounds = (hidden_size % tile_width) != 0
@@ -308,8 +315,9 @@ def _select_finalize_config(
         elif num_tokens < 128:
             threads = 64
         else:
-            # Widen the CTA tile at 128..512 tokens to halve grid size and
-            # avoid PDL metadata contention with the still-running FC2 grid.
+            # Widen the CTA tile at 128..512 tokens to halve grid size (and
+            # reduce PDL metadata contention with FC2 while PDL is active at
+            # < 512 tokens).
             threads = 128 if hidden_size % 1024 == 0 else 64
         slot_batch = min(top_k, 8) if top_k <= 32 else 1
         return threads, 1, slot_batch, 128

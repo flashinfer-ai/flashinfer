@@ -81,6 +81,7 @@ from ..common.kernel_utils import (
 )
 from .custom_pipeline import PipelineUmmaAsync
 from .moe_scheduler import (
+    SCHED_BROADCAST_BANK_SIZE,
     SCHED_BROADCAST_MBARS,
     SCHED_BROADCAST_SLOTS,
     claim_next_dynamic_work,
@@ -1485,9 +1486,6 @@ class Sm100BlockScaledMoeEpilogue:
         valid_tokens,
         tidx,
         smem_scratch,
-        acc_pipeline=None,
-        acc_state=None,
-        tma_output=None,
     ):
         lane = tidx % 32
         if cutlass.const_expr(self.scatter_output):
@@ -1655,7 +1653,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.operand_alignment = 1024 if native_mma_k == 96 else 128
         if mma_tiler_mnk[2] != self.gather_k:
             raise ValueError("Unsupported public blockscaled K tile")
-        self.bulk_output_bytes = self.bulk_output_element_bytes(
+        bulk_output_bytes = self.bulk_output_element_bytes(
             mma_tiler_mnk[1],
             output_dtype,
             scatter_output,
@@ -1663,13 +1661,13 @@ class Sm100BlockScaledGroupedGemmKernel:
             generate_sfc,
             activation_type,
         )
-        self.bulk_channels = (
+        bulk_channels = (
             64
             if activation_type
             in (ActivationType.Swiglu.value, ActivationType.GegluTanh.value)
             else 128
         )
-        self.bulk_row_bytes = self.bulk_channels * self.bulk_output_bytes
+        self.bulk_row_bytes = bulk_channels * bulk_output_bytes
         max_release_cols = (
             cute.arch.get_max_tmem_alloc_cols("sm_100") // 2
             if overlap_activation_accumulators is not False
@@ -1703,6 +1701,15 @@ class Sm100BlockScaledGroupedGemmKernel:
         if mma_tiler_mnk[1] not in (16, 32, 64, 128, 256):
             raise ValueError("Unsupported routed-token tile")
         self.cta_group_size = self.mma_m // 128
+        if (
+            self.use_dynamic_scheduler
+            and self.cta_group_size > 1
+            and self.num_tile_info_stages > SCHED_BROADCAST_BANK_SIZE
+        ):
+            raise ValueError(
+                "num_tile_info_stages must not exceed SCHED_BROADCAST_BANK_SIZE "
+                "for 2-CTA dynamic scheduling"
+            )
         self.cta_group = (
             tcgen05.CtaGroup.ONE if self.cta_group_size == 1 else tcgen05.CtaGroup.TWO
         )
@@ -1742,7 +1749,6 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.allocated_n = max(32, self.route_tile)
         self.physical_tiler = (self.mma_m, self.route_tile, self.tile_k)
         self.b_rows = self.route_tile // self.cta_group_size
-        self.b_copy_rows = self.route_tile // self.cta_group_size
         self.sf_block_k = 4 * sf_vec_size
         self.sf_stage_bytes = 128 * self.tile_k // sf_vec_size
         # Group-2 S2T reads each CTA's local scales: SFB remains full-N even
@@ -1827,8 +1833,9 @@ class Sm100BlockScaledGroupedGemmKernel:
         stages = min(8, (capacity - scale_cols) // acc_cols)
         if stages < 1:
             raise ValueError("Not enough SM100 tensor memory for one accumulator tile")
-        # Activation slabs can release the whole window; bulk releases 64 columns.
-        # This ownership constraint is separate from the hardware capacity.
+        # Activation slabs can release the whole window; bulk releases up to
+        # 128 columns. This ownership constraint is separate from the hardware
+        # capacity.
         can_overlap = 2 * acc_cols == capacity and scale_cols <= max_release_cols
         return stages, can_overlap
 
@@ -2468,11 +2475,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             internal_type=cutlass.Int16,
         )
         # Copy the logical route extent while retaining the MMA allocation's
-        # K-slab and stage strides, including any epilogue row padding.
+        # K-slab and stage strides.
         b_copy_layout = cute.composition(
             self.b_layout,
             cute.make_layout(
-                (self.b_copy_rows, self.tile_k, self.num_stages),
+                (self.b_rows, self.tile_k, self.num_stages),
                 stride=(1, self.b_rows, self.b_rows * self.tile_k),
             ),
         )
@@ -2506,7 +2513,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
                 activations,
                 cute.slice_(b_copy_layout, (None, None, 0)),
-                (self.b_copy_rows, self.tile_k),
+                (self.b_rows, self.tile_k),
             )
 
             # The canonical SF layout consists of contiguous 512-byte blocks.
@@ -2741,6 +2748,36 @@ class Sm100BlockScaledGroupedGemmKernel:
         return info_producer
 
     @cute.jit
+    def _acquire_and_commit_tile_info(
+        self,
+        info_pipe,
+        info_producer,
+        sInfo,
+        tile,
+        total_m_tiles,
+        expert_idx,
+        mn_limit,
+        total_tiles,
+    ):
+        """Acquire one tile_info slot and commit ``tile`` (or exit sentinel)."""
+        if cutlass.const_expr(self.enable_iket):
+            _iket.range_push("scheduler_item")
+        info_pipe.producer_acquire(info_producer)
+        info_producer = self._commit_tile_info(
+            info_pipe,
+            info_producer,
+            sInfo,
+            tile,
+            total_m_tiles,
+            expert_idx,
+            mn_limit,
+            total_tiles,
+        )
+        if cutlass.const_expr(self.enable_iket):
+            _iket.range_pop()
+        return info_producer
+
+    @cute.jit
     def next_work(self, info_pipe, state, info, static_tile, total_tiles):
         tile = cutlass.Int32(static_tile)
         expert = cutlass.Int32(0)
@@ -2799,10 +2836,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 + (
                     0
                     if self.gather_input
-                    else self.b_copy_rows
-                    * self.tile_k
-                    * self.activation_dtype.width
-                    // 8
+                    else self.b_rows * self.tile_k * self.activation_dtype.width // 8
                 )
                 + (0 if self.gather_input else self.sfb_stage_bytes)
             ),
@@ -3028,7 +3062,6 @@ class Sm100BlockScaledGroupedGemmKernel:
             sInfo = storage.tile_info.get_tensor(
                 cute.make_layout((4, self.num_tile_info_stages), stride=(1, 4))
             )
-        sched_waited_pdl = cutlass.Boolean(False)
         # Keep each warpgroup's register budget scoped to its role until the join.
         if warp < 4:
             if cutlass.const_expr(self.gather_input):
@@ -3061,10 +3094,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     )
                     cur_tile = cutlass.Int32(block)
                     if cur_tile < total_tiles:
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_push("scheduler_item")
-                        info_pipe.producer_acquire(info_producer)
-                        info_producer = self._commit_tile_info(
+                        info_producer = self._acquire_and_commit_tile_info(
                             info_pipe,
                             info_producer,
                             sInfo,
@@ -3074,8 +3104,6 @@ class Sm100BlockScaledGroupedGemmKernel:
                             mn_limit,
                             total_tiles,
                         )
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
                     if is_multi_wave:
                         if cutlass.const_expr(
                             self.enable_pdl and self.prefetch_weights_before_wait
@@ -3084,7 +3112,6 @@ class Sm100BlockScaledGroupedGemmKernel:
                             # wait once before touching the self-resetting
                             # dynamic counter.
                             griddepcontrol_wait()
-                            sched_waited_pdl = cutlass.Boolean(True)
                         # Acquire an info slot before claiming from the global
                         # atomic counter so fast clusters never hoard an extra
                         # tile in registers ahead of the info pipeline.
@@ -3129,10 +3156,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         if cutlass.const_expr(self.is_low_latency_tile):
                             wave1_tile = cur_tile + grid
                             if wave1_tile < total_tiles:
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_push("scheduler_item")
-                                info_pipe.producer_acquire(info_producer)
-                                info_producer = self._commit_tile_info(
+                                info_producer = self._acquire_and_commit_tile_info(
                                     info_pipe,
                                     info_producer,
                                     sInfo,
@@ -3142,12 +3166,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                     mn_limit,
                                     total_tiles,
                                 )
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_pop()
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_push("scheduler_item")
-                        info_pipe.producer_acquire(info_producer)
-                        info_producer = self._commit_tile_info(
+                        info_producer = self._acquire_and_commit_tile_info(
                             info_pipe,
                             info_producer,
                             sInfo,
@@ -3157,14 +3176,15 @@ class Sm100BlockScaledGroupedGemmKernel:
                             mn_limit,
                             total_tiles,
                         )
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
+                        if cutlass.const_expr(
+                            self.enable_pdl and self.prefetch_weights_before_wait
+                        ):
+                            griddepcontrol_wait()
                     info_pipe.producer_tail(info_producer)
-                if cutlass.const_expr(
+                elif cutlass.const_expr(
                     self.enable_pdl and self.prefetch_weights_before_wait
                 ):
-                    if not sched_waited_pdl:
-                        griddepcontrol_wait()
+                    griddepcontrol_wait()
             elif warp == self.weight_warp:
                 gA = cute.local_tile(
                     weights, (self.mma_m, self.tile_k), (None, None, None)
@@ -3233,28 +3253,25 @@ class Sm100BlockScaledGroupedGemmKernel:
                     self.enable_pdl and self.prefetch_weights_before_wait
                 ):
                     griddepcontrol_wait()
+                # Prefill unfused FC2 defers its PDL signal until after
+                # operand_pipe.producer_tail so standalone finalize CTAs do not
+                # co-schedule onto active FC2 SMs while MMA is still running.
+                unfused_fc2 = self.scatter_output and not self.use_fused_finalize
+                defer_pdl_signal = not self.is_low_latency_tile and unfused_fc2
                 if cutlass.const_expr(
                     self.enable_pdl
                     and self.pdl_signal_at == "producer_exit"
-                    and (
-                        self.is_low_latency_tile
-                        or not (self.scatter_output and not self.use_fused_finalize)
-                    )
+                    and not defer_pdl_signal
                 ):
-                    if cutlass.const_expr(
-                        self.scatter_output and not self.use_fused_finalize
-                    ):
-                        if publishes_ancestors:
-                            release_gpu()
+                    if cutlass.const_expr(unfused_fc2) and publishes_ancestors:
+                        release_gpu()
                     griddepcontrol_launch_dependents()
                 # A single tail protects storage shared by both independent producers.
                 operand_pipe.producer_tail(producer.clone())
                 if cutlass.const_expr(
                     self.enable_pdl
                     and self.pdl_signal_at == "producer_exit"
-                    and not self.is_low_latency_tile
-                    and self.scatter_output
-                    and not self.use_fused_finalize
+                    and defer_pdl_signal
                 ):
                     if publishes_ancestors:
                         release_gpu()
@@ -3290,7 +3307,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 ),
                                 tma_activations,
                             ),
-                            (self.b_copy_rows, self.tile_k),
+                            (self.b_rows, self.tile_k),
                             (0, None),
                         )
                         tBsB, tBgB = cpasync.tma_partition(
@@ -3737,11 +3754,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         epi_accumulator = cute.make_tensor(
                             tmem_ptr
                             + cute.assume(
-                                (
-                                    consumer.phase * self.acc_window_stride
-                                    if self.overlap_acc
-                                    else consumer.index * self.acc_cols
-                                )
+                                consumer.index * self.acc_cols
                                 + channel_tile * self.allocated_n,
                                 divby=32,
                             ),
@@ -3762,9 +3775,6 @@ class Sm100BlockScaledGroupedGemmKernel:
                             valid,
                             tidx - 128,
                             storage.epilogue_scratch.data_ptr(),
-                            acc_pipe,
-                            consumer,
-                            tma_output,
                         )
                 if cutlass.const_expr(
                     self.epilogue.bulk_tokens == 0 and not self.overlap_acc
@@ -3777,6 +3787,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                 tile, scheduled_expert, scheduled_valid, info_state = self.next_work(
                     info_pipe, info_state, sInfo, tile + grid, total_tiles
                 )
+            if cutlass.const_expr(self.overlap_acc):
+                # Trailing slabs after early acc_pipe release issue tcgen05.ld
+                # without a per-tile wait; drain once before tmem.free().
+                cute.arch.fence_view_async_tmem_load()
             if cutlass.const_expr(self.epilogue.bulk_tokens > 0):
                 epi_warp = warp - 4
                 epi_lane = tidx & 31
@@ -3811,7 +3825,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         # Keep all four coordinates warp-uniform, including OOB rows.
                         # Dynamic MMA N splits payload ownership between the two CTAs.
                         groups_per_warp = cute.ceil_div(
-                            self.b_copy_rows, 4 * self.active_gather_warps
+                            self.b_rows, 4 * self.active_gather_warps
                         )
                         groups_per_load = min(
                             8, 1 << (groups_per_warp - 1).bit_length()
@@ -3827,7 +3841,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                             )
                             row_base = (
                                 (gather_warp + group * self.active_gather_warps)
-                                % (self.b_copy_rows // 4)
+                                % (self.b_rows // 4)
                             ) * 4
                             source_row = (
                                 row_base
@@ -3939,7 +3953,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                     + producer.index
                                 )
                             # Distribute row/K chunks across active gather warps.
-                            row_groups = self.b_copy_rows // 4
+                            row_groups = self.b_rows // 4
                             tasks = row_groups * (self.k_steps // 4)
                             for task_group in cutlass.range_constexpr(
                                 cute.ceil_div(tasks, self.active_gather_warps)

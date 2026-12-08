@@ -1781,8 +1781,8 @@ def _nvfp4_4over6_fp16_errors_interleaved(
     err4 = Float32(0.0)
     err6 = Float32(0.0)
     # Compute -orig once per pair via packed f32x2 (PTX 8.6+, sm_100+) so
-    # d = c + (-orig) uses add.rn.f32x2, and evaluate candidate 4 before
-    # candidate 6 to halve live decoded FP32 registers (16 vs 32).
+    # d = c + (-orig) uses add.rn.f32x2, and evaluate one candidate half at a
+    # time to keep 8 decoded FP32 values live instead of 32.
     neg_gs = -global_scale
     neg_gs2 = (neg_gs, neg_gs)
     neg_orig = []
@@ -1870,11 +1870,14 @@ def _nvfp4_4over6_quant_from_values(
             scale4 = cvt_e4m3_to_f32_via_f16(scale4_u32)
             scale6 = cvt_e4m3_to_f32_via_f16(scale6_u32)
 
+        if cutlass.const_expr(global_decode_scale is not None):
+            output_global_decode_scale = global_decode_scale
+        elif cutlass.const_expr(disable_fp4_quant_fast_math):
+            output_global_decode_scale = fdiv_rn(Float32(1.0), global_scale)
+        else:
+            output_global_decode_scale = rcp_approx_ftz(global_scale)
+
         if cutlass.const_expr(disable_fp4_quant_fast_math):
-            if cutlass.const_expr(global_decode_scale is not None):
-                output_global_decode_scale = global_decode_scale
-            else:
-                output_global_decode_scale = fdiv_rn(Float32(1.0), global_scale)
             output_scale4 = fmin_f32(
                 fdiv_rn(Float32(1.0), fmul_rn(scale4, output_global_decode_scale)),
                 Float32(FLOAT32_MAX),
@@ -1884,10 +1887,6 @@ def _nvfp4_4over6_quant_from_values(
                 Float32(FLOAT32_MAX),
             )
         else:
-            if cutlass.const_expr(global_decode_scale is not None):
-                output_global_decode_scale = global_decode_scale
-            else:
-                output_global_decode_scale = rcp_approx_ftz(global_scale)
             output_scale4 = rcp_approx_ftz(scale4 * output_global_decode_scale)
             output_scale6 = rcp_approx_ftz(scale6 * output_global_decode_scale)
 

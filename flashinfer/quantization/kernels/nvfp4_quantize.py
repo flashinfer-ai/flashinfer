@@ -896,11 +896,6 @@ def _per_token_cta_config(
     return _per_token_cta_config_default(k, m, strict_4over6)
 
 
-def _per_token_cta_threads(k: int, m: int) -> int:
-    """CTA width of the per-token kernel for a row of ``k`` elements at ``m`` rows."""
-    return _per_token_cta_config(k, m)[0]
-
-
 @functools.lru_cache(maxsize=None)
 def _per_token_cta_config_default(
     k: int, m: int, strict_4over6: bool = False
@@ -917,7 +912,6 @@ def _per_token_cta_config_default(
         threads = min(_PER_TOKEN_THREADS, row_warp_threads)
         while threads < max_mid and threads < num_blocks:
             threads *= 2
-        threads = min(threads, max_mid)
         return threads, threads
     # Throughput-bound: choose the narrowest power-of-two threads_per_row
     # (starting at 8) whose register-resident block count fits within the
@@ -935,8 +929,8 @@ def _per_token_cta_config_default(
     while tpr < _PER_TOKEN_MAX_THREADS and (num_blocks + tpr - 1) // tpr > max_blocks:
         tpr *= 2
     if m < _PER_TOKEN_SUBWARP_WIDE_MIN_M and tpr == 8 and num_blocks > 16:
-        # At ~1K-4K rows, 16 rows/CTA under-saturates SM count; 4 rows/CTA
-        # keeps all SMs busy while avoiding multi-warp barriers.
+        # At ~1K-4K rows, 8 rows/CTA (64 threads / 8) under-saturates SM count;
+        # 4 rows/CTA (64 / 16) keeps all SMs busy without multi-warp barriers.
         tpr = 16
     if tpr <= WARP_SIZE:
         threads = 128 if m >= _PER_TOKEN_SUBWARP_WIDE_MIN_M else 64
@@ -949,8 +943,6 @@ def _subwarp_max_reduce(
     val: Float32, width: cutlass.Constexpr[int], lane_id: Int32
 ) -> Float32:
     """Butterfly max-reduction scoped to one ``width``-lane sub-warp."""
-    if cutlass.const_expr(width == WARP_SIZE):
-        return warp_reduce(val, fmax_f32)
     subwarp_base = (lane_id // Int32(width)) * Int32(width)
     mask = Uint32((1 << width) - 1) << Uint32(subwarp_base)
     offset = width // 2
@@ -962,14 +954,15 @@ def _subwarp_max_reduce(
 
 class NVFP4QuantizePerTokenKernel:
     """
-    Each CTA quantizes independent token rows in a bounded grid-stride loop.
-    Every thread owns a fixed set of 16-element blocks
-    (``blocks_per_thread`` of them, chosen from K at trace time) and keeps
-    their 8 packed 32-bit words in registers: the row is read from global
-    memory once, the amax reduction and the quantisation pass both work on
-    the register copy. The CTA width grows with K (32..512 threads) so a
-    single row is streamed by as many loads in flight as the row allows.
-    Rows whose K needs more than ``_PER_TOKEN_MAX_REG_BLOCKS`` blocks per
+    Each CTA quantizes one or more independent token rows (``rows_per_cta =
+    threads // threads_per_row``) in a bounded grid-stride loop. Every thread
+    owns a fixed set of 16-element blocks (``blocks_per_thread`` of them,
+    chosen from ``K`` and ``threads_per_row`` at trace time) and keeps their 8
+    packed 32-bit words in registers: the row is read from global memory once,
+    and both the amax reduction and quantization pass work on the register
+    copy. Narrow throughput rows pack multiple rows per warp/CTA with sub-warp
+    reductions and no SMEM barriers; wider latency rows use up to 512 threads
+    per row. Rows needing more than ``_PER_TOKEN_MAX_REG_BLOCKS`` blocks per
     thread fall back to the two-pass variant that re-reads the row.
     """
 
@@ -998,6 +991,12 @@ class NVFP4QuantizePerTokenKernel:
         self.sf_layout = sf_layout
         self.rows_per_group = rows_per_group
         self.sf_rows_per_group = sf_rows_per_group
+        assert sf_zero_alignment == 0 or (
+            rows_per_group > 0
+            and sf_zero_alignment > 0
+            and (sf_zero_alignment & (sf_zero_alignment - 1)) == 0
+            and rows_per_group % sf_zero_alignment == 0
+        ), (rows_per_group, sf_zero_alignment)
         self.sf_zero_alignment = sf_zero_alignment
         self.sf_is_128x4 = sf_layout == SF_LAYOUT_128x4
         self.sf_is_8x4 = sf_layout == SF_LAYOUT_8x4
@@ -1025,16 +1024,10 @@ class NVFP4QuantizePerTokenKernel:
             self.padded_sf_cols = self.num_sf_blocks_per_row
         else:
             self.padded_sf_cols = ((self.num_sf_blocks_per_row + 3) // 4) * 4
-        # CTA width (32..512) and threads_per_row (8..512): chosen by the host
+        # CTA width (32..512) and threads_per_row (4..512): chosen by the host
         # from K and M, see _per_token_cta_config.
         if threads is None:
-            strict_4over6 = (
-                nvfp4_4over6_config is not None
-                and not nvfp4_4over6_config.err_use_fast_math
-            )
-            threads, default_tpr = _per_token_cta_config(
-                K, 1, strict_4over6=strict_4over6
-            )
+            threads, default_tpr = _per_token_cta_config(K, 1)
             if threads_per_row is None:
                 threads_per_row = default_tpr
         elif threads_per_row is None:
@@ -1051,7 +1044,6 @@ class NVFP4QuantizePerTokenKernel:
         self.threads_per_row = threads_per_row
         self.rows_per_cta = threads // threads_per_row
         self.warps_per_row = max(1, threads_per_row // WARP_SIZE)
-        self.warps = threads // WARP_SIZE
         self.blocks_per_thread = (
             self.num_sf_blocks_per_row + threads_per_row - 1
         ) // threads_per_row
@@ -1114,6 +1106,19 @@ class NVFP4QuantizePerTokenKernel:
         return global_encode_scale, per_token_scale
 
     @cute.jit
+    def _reduce_row_max(
+        self, local_amax: Float32, reduction_buffer: cute.Tensor
+    ) -> Float32:
+        if cutlass.const_expr(self.threads_per_row < WARP_SIZE):
+            return _subwarp_max_reduce(
+                local_amax, self.threads_per_row, cute.arch.lane_idx()
+            )
+        row_amax = warp_reduce(local_amax, fmax_f32)
+        if cutlass.const_expr(self.warps_per_row > 1):
+            row_amax = block_reduce(row_amax, fmax_f32, reduction_buffer, Float32(0.0))
+        return row_amax
+
+    @cute.jit
     def __call__(
         self,
         mInput: cute.Tensor,
@@ -1130,7 +1135,7 @@ class NVFP4QuantizePerTokenKernel:
         mRowLimits: Optional[cute.Tensor] = None,
     ):
         if cutlass.const_expr(num_blocks is None):
-            num_blocks = padded_M
+            num_blocks = cute.ceil_div(padded_M, Int32(self.rows_per_cta))
         self.kernel(
             mInput,
             mOutput,
@@ -1189,7 +1194,7 @@ class NVFP4QuantizePerTokenKernel:
             # wait. Visit every complete SF layout tile and requested zero
             # alignment containing live rows, capped to the allocated extent.
             max_padded_M = padded_M
-            M = mValidRows[0]
+            M = cutlass.max(Int32(0), cutlass.min(M, mValidRows[0]))
             if cutlass.const_expr(self.sf_loop_align > 1):
                 padded_M = cutlass.min(
                     max_padded_M,
@@ -1210,7 +1215,7 @@ class NVFP4QuantizePerTokenKernel:
         start_row = bidx * Int32(self.rows_per_cta) + row_in_cta
         row_step = grid_stride * Int32(self.rows_per_cta)
         for row_idx in cutlass.range(start_row, padded_M, row_step):
-            row_is_valid = row_idx < M
+            row_is_valid = cutlass.Boolean(False)
             needs_sf_zero = cutlass.Boolean(True)
             if cutlass.const_expr(mRowLimits is not None):
                 group_idx = row_idx // self.rows_per_group
@@ -1230,9 +1235,10 @@ class NVFP4QuantizePerTokenKernel:
                         )
                         needs_sf_zero = row_idx < zero_limit
                 else:
-                    row_is_valid = cutlass.Boolean(False)
                     if cutlass.const_expr(self.sf_zero_alignment > 0):
                         needs_sf_zero = cutlass.Boolean(False)
+            else:
+                row_is_valid = row_idx < M
             if not row_is_valid:
                 # Inactive rows can be inside the live prefix. Define their
                 # SF slots in every layout; rounded MMA lanes may read them.
@@ -1325,16 +1331,7 @@ class NVFP4QuantizePerTokenKernel:
                     local_amax = fmax_f32(local_amax, block_max)
                     sf_col_idx = sf_col_idx + threads_per_row
 
-                if cutlass.const_expr(self.threads_per_row < WARP_SIZE):
-                    row_amax = _subwarp_max_reduce(
-                        local_amax, self.threads_per_row, cute.arch.lane_idx()
-                    )
-                else:
-                    row_amax = warp_reduce(local_amax, fmax_f32)
-                    if cutlass.const_expr(self.warps_per_row > 1):
-                        row_amax = block_reduce(
-                            row_amax, fmax_f32, reduction_buffer, Float32(0.0)
-                        )
+                row_amax = self._reduce_row_max(local_amax, reduction_buffer)
                 global_scale_inv = Float32(mGlobalScaleInv[Int32(0)])
                 global_encode_scale, per_token_scale = self._row_scales(
                     row_amax, global_scale_inv
@@ -1400,7 +1397,7 @@ class NVFP4QuantizePerTokenKernel:
         mOutScale: cute.Tensor,
         reduction_buffer: cute.Tensor,
         row_idx: Int32,
-        tidx: Int32,
+        lane_in_row: Int32,
     ):
         """Single gmem read of the row: blocks stay in registers between the
         amax pass and the quantisation pass."""
@@ -1441,7 +1438,7 @@ class NVFP4QuantizePerTokenKernel:
         block_maxes = []
         local_amax = Float32(0.0)
         for j in cutlass.range_constexpr(self.blocks_per_thread):
-            sf_col_idx = tidx + Int32(j * self.threads_per_row)
+            sf_col_idx = lane_in_row + Int32(j * self.threads_per_row)
             if cutlass.const_expr(
                 (j + 1) * self.threads_per_row <= self.num_sf_blocks_per_row
             ):
@@ -1463,16 +1460,7 @@ class NVFP4QuantizePerTokenKernel:
             block_maxes.append(block_max)
             local_amax = fmax_f32(local_amax, block_max)
 
-        if cutlass.const_expr(self.threads_per_row < WARP_SIZE):
-            row_amax = _subwarp_max_reduce(
-                local_amax, self.threads_per_row, cute.arch.lane_idx()
-            )
-        else:
-            row_amax = warp_reduce(local_amax, fmax_f32)
-            if cutlass.const_expr(self.warps_per_row > 1):
-                row_amax = block_reduce(
-                    row_amax, fmax_f32, reduction_buffer, Float32(0.0)
-                )
+        row_amax = self._reduce_row_max(local_amax, reduction_buffer)
         global_scale_inv = Float32(mGlobalScaleInv[Int32(0)])
         global_encode_scale, raw_per_token_scale = self._row_scales(
             row_amax, global_scale_inv
@@ -1486,12 +1474,12 @@ class NVFP4QuantizePerTokenKernel:
         per_token_scale = raw_per_token_scale
         if cutlass.const_expr(self.fold_out_scale):
             per_token_scale = per_token_scale * Float32(mOutScale[Int32(0)])
-        if tidx == Int32(0):
+        if lane_in_row == Int32(0):
             mPerTokenScale[row_idx] = per_token_scale
 
         # Pass 2: quantise the register copy.
         for j in cutlass.range_constexpr(self.blocks_per_thread):
-            sf_col_idx = tidx + Int32(j * self.threads_per_row)
+            sf_col_idx = lane_in_row + Int32(j * self.threads_per_row)
             if (
                 cutlass.const_expr(
                     (j + 1) * self.threads_per_row <= self.num_sf_blocks_per_row
@@ -1540,7 +1528,7 @@ class NVFP4QuantizePerTokenKernel:
                 st_global_u64(out_ptr, packed64)
 
         if cutlass.const_expr(self.sf_layout != SF_LAYOUT_LINEAR):
-            sf_col_idx = num_sf_blocks_per_row + tidx
+            sf_col_idx = num_sf_blocks_per_row + lane_in_row
             while sf_col_idx < padded_sf_cols:
                 sf_offset = self._compute_sf_offset(row_idx, sf_col_idx, padded_sf_cols)
                 mScales[sf_offset] = Uint8(0)
@@ -2107,10 +2095,10 @@ def _nvfp4_kernel_name(
     pair_fp8_blocks: bool = False,
     fold_out_scale: bool = False,
     threads: int | None = None,
-    threads_per_row: int | None = None,
     has_valid_rows: bool = False,
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
+    threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
 ) -> str:
     """Specialization name within the nvfp4_quantize module, encoding every
@@ -2578,10 +2566,10 @@ def _get_compiled_kernel_nvfp4_per_token(
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     fold_out_scale: bool = False,
     threads: int | None = None,
-    threads_per_row: int | None = None,
     has_valid_rows: bool = False,
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
+    threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
 ) -> Callable:
     _dtype_map = {
@@ -2651,11 +2639,11 @@ def _get_compiled_kernel_nvfp4_per_token(
             silu_and_mul=False,
             nvfp4_4over6_config=nvfp4_4over6_config,
             fold_out_scale=fold_out_scale,
-            threads=threads,
-            threads_per_row=threads_per_row,
+            threads=kernel_obj.threads,
             has_valid_rows=has_valid_rows,
             rows_per_group=rows_per_group,
             sf_rows_per_group=sf_rows_per_group,
+            threads_per_row=kernel_obj.threads_per_row,
             sf_zero_alignment=sf_zero_alignment,
         ),
         lambda: cute.compile(
@@ -3505,6 +3493,10 @@ def nvfp4_quantize_per_token_cute_dsl(
         group's live row count rounded up to ``sf_zero_alignment`` (matching
         dynamic-N MMA consumption); trailing inactive rows in the group are
         skipped. Omit to zero all inactive rows.
+    expected_rows : int, optional
+        Positive hint for the expected number of active rows when ``input`` is
+        over-allocated (e.g. routed MoE workspaces with ``valid_rows``). Used
+        only for host CTA width selection; omit to size from ``input.shape[0]``.
 
     Returns
     -------
@@ -3605,18 +3597,22 @@ def nvfp4_quantize_per_token_cute_dsl(
     }
     dtype_key = _torch_to_dtype_key[input.dtype]
 
-    if isinstance(global_scale_inv, torch.Tensor):
+    def _as_contiguous_f32_scalar(
+        t: torch.Tensor, device: torch.device
+    ) -> torch.Tensor:
         if (
-            global_scale_inv.dtype == torch.float32
-            and global_scale_inv.shape == (1,)
-            and global_scale_inv.is_contiguous()
-            and global_scale_inv.device == input.device
+            t.dtype == torch.float32
+            and t.shape == (1,)
+            and t.is_contiguous()
+            and t.device == device
         ):
-            global_scale_inv_tensor = global_scale_inv
-        else:
-            global_scale_inv_tensor = (
-                global_scale_inv.float().reshape(1).contiguous().to(input.device)
-            )
+            return t
+        return t.float().reshape(1).contiguous().to(device)
+
+    if isinstance(global_scale_inv, torch.Tensor):
+        global_scale_inv_tensor = _as_contiguous_f32_scalar(
+            global_scale_inv, input.device
+        )
     else:
         global_scale_inv_tensor = torch.tensor(
             [float(global_scale_inv)], dtype=torch.float32, device=input.device
@@ -3646,14 +3642,12 @@ def nvfp4_quantize_per_token_cute_dsl(
     if fold_out_scale:
         # Same contract as global_scale_inv: the compiled entry takes a
         # contiguous float32 (1,) tensor on the input's device.
-        if not (
-            out_scale.dtype == torch.float32
-            and out_scale.shape == (1,)
-            and out_scale.is_contiguous()
-            and out_scale.device == input.device
-        ):
-            out_scale = out_scale.float().reshape(1).contiguous().to(input.device)
-    rows_for_cta = m if expected_rows is None else max(1, min(m, int(expected_rows)))
+        out_scale = _as_contiguous_f32_scalar(out_scale, input.device)
+    if expected_rows is not None and (
+        type(expected_rows) is not int or expected_rows <= 0
+    ):
+        raise ValueError("expected_rows must be a positive integer")
+    rows_for_cta = m if expected_rows is None else min(m, expected_rows)
     strict_4over6 = (
         nvfp4_4over6_config is not None and not nvfp4_4over6_config.err_use_fast_math
     )
@@ -3678,12 +3672,12 @@ def nvfp4_quantize_per_token_cute_dsl(
         disable_fp4_quant_fast_math,
         nvfp4_4over6_config,
         fold_out_scale,
-        threads,
-        threads_per_row,
-        valid_rows is not None,
-        group_rows,
-        scale_group_rows,
-        zero_alignment,
+        threads=threads,
+        has_valid_rows=valid_rows is not None,
+        rows_per_group=group_rows,
+        sf_rows_per_group=scale_group_rows,
+        threads_per_row=threads_per_row,
+        sf_zero_alignment=zero_alignment,
     )
 
     fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)

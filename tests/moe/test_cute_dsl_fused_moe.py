@@ -2402,6 +2402,7 @@ class TestCuteDslMoeW4A16:
         # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
         # which must fit in a single wave so graph replay tests both branches.
         gemm1_m_clusters = intermediate_size // gemm_tactic[0][0]
+        gemm2_m_clusters = hidden_size // gemm_tactic[0][0]
         assert gemm1_m_clusters <= max_active_clusters
 
         def make_batch(seed: int, *, sparse: bool = False):
@@ -2445,6 +2446,7 @@ class TestCuteDslMoeW4A16:
                 )
                 active_route_tiles = int(((local_counts + 31) // 32).sum().item())
                 assert gemm1_m_clusters * active_route_tiles > max_active_clusters
+                assert gemm2_m_clusters * active_route_tiles > max_active_clusters
             scales = torch.rand(
                 (num_tokens, top_k),
                 dtype=torch.float32,
@@ -2699,6 +2701,101 @@ class TestCuteDslMoeW4A16:
             torch.cuda.synchronize()
             gc.collect()
             moe_w4a16._acquire_sched_counter(device)
+
+    def test_dynamic_counter_capture_pool_ready_and_fallback(self):
+        """First eager acquisition populates ready slots for immediate capture,
+        in-flight pending refills never query CUDA events during capture, and
+        fallback allocations stay distinct within one graph and release afterward."""
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_scheduler
+
+        device = torch.device("cuda")
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        # Ensure pool exists and reset to verify cold initial fill makes slots
+        # immediately ready on the very first eager call without user sync.
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            pool = moe_scheduler._sched_capture_pools[dev_idx]
+            saved_state = (
+                pool.active_chunk,
+                pool.next_idx,
+                list(pool.ready_chunks),
+                list(pool.pending_chunks),
+                pool.remaining,
+                pool.pending_slots,
+            )
+            pool.active_chunk = None
+            pool.next_idx = 0
+            pool.ready_chunks.clear()
+            pool.pending_chunks.clear()
+            pool.remaining = 0
+            pool.pending_slots = 0
+
+        capture_stream = torch.cuda.Stream(device=device)
+        try:
+            # 1) Single eager call synchronously readies the first chunk.
+            moe_scheduler.acquire_sched_counter(device)
+            with moe_scheduler._sched_counter_lock:
+                assert pool.remaining >= moe_scheduler._SCHED_CAPTURE_POOL_CHUNK
+
+            g = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g, stream=capture_stream):
+                    c0, e0 = moe_scheduler.acquire_sched_counter(device)
+                assert e0 is None
+                with moe_scheduler._sched_counter_lock:
+                    assert len(pool.capture_fallbacks) == 0
+                    assert pool.active_chunk is not None
+                    base = pool.active_chunk.data_ptr()
+                    end = (
+                        base
+                        + pool.active_chunk.numel() * pool.active_chunk.element_size()
+                    )
+                    assert base <= c0.data_ptr() < end
+            finally:
+                g.reset()
+
+            # 2) Empty ready pool with a pending refill event must NOT call
+            # event.query() during capture (which would invalidate the stream)
+            # and must keep fallback addresses distinct within one graph.
+            pending_chunk = torch.zeros((4, 2), dtype=torch.int32, device=device)
+            pending_ev = torch.cuda.Event()
+            pending_ev.record(torch.cuda.current_stream(device))
+            with moe_scheduler._sched_counter_lock:
+                pool.active_chunk = None
+                pool.next_idx = 0
+                pool.ready_chunks.clear()
+                pool.pending_chunks = [(pending_chunk, pending_ev)]
+                pool.remaining = 0
+                pool.pending_slots = pending_chunk.size(0)
+
+            g_fb = torch.cuda.CUDAGraph()
+            ptrs = []
+            try:
+                with torch.cuda.graph(g_fb, stream=capture_stream):
+                    for _ in range(4):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs.append(c.data_ptr())
+                assert len(set(ptrs)) == 4
+                with moe_scheduler._sched_counter_lock:
+                    assert len(pool.capture_fallbacks) == 4
+            finally:
+                g_fb.reset()
+        finally:
+            with moe_scheduler._sched_counter_lock:
+                (
+                    pool.active_chunk,
+                    pool.next_idx,
+                    pool.ready_chunks,
+                    pool.pending_chunks,
+                    pool.remaining,
+                    pool.pending_slots,
+                ) = saved_state
+
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            assert len(pool.capture_fallbacks) == 0
 
 
 # =============================================================================
