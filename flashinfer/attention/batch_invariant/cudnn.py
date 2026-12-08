@@ -1,12 +1,12 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """The cuDNN batch-invariant attention class behind ``backend="auto", batch_invariant=True`` on the paged decode, paged
-prefill and ragged prefill wrappers where FlashInfer's own class has no kernel (SM90). The SM100 / SM103 / SM107 members below
+prefill and ragged prefill wrappers where FlashInfer's own class has no kernel (SM90, SM120, SM121). The SM100 / SM103 / SM107 members below
 are served once ``auto`` routes those architectures here (``wrappers.routes_to_cudnn``).
 
 cuDNN-FE runs the class through its graph API with the ``BATCH_INVARIANT`` numerical note (``pygraph.sdpa``; FROST engines
 ``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103, ``sdpa_fwd_sm107_bi`` on
-SM107). The guarantee is the mode's:
+SM107, ``sdpa_fwd_sm120_bi`` on SM120 / SM121). The guarantee is the mode's:
 a token's output and LSE bits depend on its own Q, K, V, position, head, window and sink alone -- not on the batch around it,
 its padding, the SM count, the plan or the graph capacities -- and every wrapper computes the same bits for the same token,
 so prefill, chunked prefill, ragged prefill, decode and multi-token decode agree. It is cuDNN's class, not FlashInfer's: its
@@ -16,8 +16,8 @@ since a fallback would mix two classes in one model.
 
 Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
 left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
-cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103 (prefill from cuDNN-FE 1.35); SM107 serves fp16 / bf16 at 64
-and 128 without custom masks. On SM100 / SM103 at head dims 64 and 128, also low-bit KV
+cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103 (prefill from cuDNN-FE 1.35); SM107, SM120 and SM121 serve
+fp16 / bf16 at 64 and 128 without custom masks. On SM100 / SM103 at head dims 64 and 128, also low-bit KV
 caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
 (``kv_data_type=torch.uint8``, paged wrappers) with the per-tensor scales and the ``kv_cache_sf`` e4m3 block scales, V scales
 linear or ``plan(v_sf_swizzled=True)``; fp8 with ``plan(use_token_head_sf=True)`` and ``kv_cache_sf`` float32 per-(token, KV
@@ -39,14 +39,19 @@ from ...batch_invariant.support import compute_capability, unsupported
 from . import engine, neutral
 
 CLASS = "attention.cudnn"
-ARCHS = ((9, 0), (10, 0), (10, 3), (10, 7))
-# cuDNN-FE's batch-invariant row per SM10x architecture; SM107's serves fp16 / bf16 at D64 / D128 only
+ARCHS = ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1))
+# cuDNN-FE's batch-invariant row per architecture that needs a recent cuDNN-FE (SM90's ships in every supported one)
 _BI_ROWS = {
     (10, 0): "sdpa_fwd_sm100_bi",
     (10, 3): "sdpa_fwd_sm100_bi",
     (10, 7): "sdpa_fwd_sm107_bi",
+    (12, 0): "sdpa_fwd_sm120_bi",
+    (12, 1): "sdpa_fwd_sm120_bi",
 }
 _LOW_BIT_ARCHS = ((10, 0), (10, 3))
+# rows serving fp16 / bf16 at D64 / D128 only
+_HALF_ONLY_ARCHS = ((10, 7), (12, 0), (12, 1))
+_ARCH_NAMES = "SM90, SM100, SM103, SM107, SM120 or SM121"
 _LOG2E = 1.4426950408889634
 # the class's head dims; per-architecture limits (e.g. D256 prefill on SM100) are the graph's to decline
 _HEAD_DIMS = (64, 128, 256)
@@ -333,12 +338,12 @@ def fingerprint(
         device = torch.device("cuda", torch.cuda.current_device())
     major, minor = compute_capability(torch.device(device))
     if (major, minor) not in ARCHS:
+        raise unsupported(CLASS, f"compute capability {major}.{minor}", _ARCH_NAMES)
+    if (major, minor) in _HALF_ONLY_ARCHS and D not in (64, 128):
         raise unsupported(
-            CLASS, f"compute capability {major}.{minor}", "SM90, SM100, SM103 or SM107"
-        )
-    if (major, minor) == (10, 7) and D not in (64, 128):
-        raise unsupported(
-            CLASS, f"head_dim {D} on SM107", "head dims 64 or 128 on SM107"
+            CLASS,
+            f"head_dim {D} on SM{major}{minor}",
+            f"head dims 64 or 128 on SM{major}{minor}",
         )
     if custom_mask and (
         D not in (64, 128) or (major, minor) not in _LOW_BIT_ARCHS or kv_dt != dt
@@ -456,13 +461,13 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS,
                 f"compute capability {cc[0]}.{cc[1]}",
-                "SM90, SM100, SM103 or SM107",
+                _ARCH_NAMES,
             )
         if cc in _BI_ROWS and _bi_capabilities(cc) is None:
             raise unsupported(
                 CLASS,
                 f"SM{cc[0]}{cc[1]} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
-                "nvidia-cudnn-frontend whose batch-invariant SDPA serves this architecture (SM107: cuDNN-FE #3030)",
+                "nvidia-cudnn-frontend whose batch-invariant SDPA serves this architecture (SM107: cuDNN-FE #3030; SM120 / SM121: #3337)",
             )
         self.cc = cc
         self.kind = kind
@@ -689,9 +694,10 @@ class CudnnBatchInvariantAttention:
             )
         if D not in _HEAD_DIMS:
             raise unsupported(CLASS, f"head_dim {D}", "head dims 64, 128 or 256")
-        if D == 256 and self.cc == (10, 7):
+        if D == 256 and self.cc in _HALF_ONLY_ARCHS:
+            sm = f"SM{self.cc[0]}{self.cc[1]}"
             raise unsupported(
-                CLASS, "head_dim 256 on SM107", "head dims 64 or 128 on SM107"
+                CLASS, f"head_dim 256 on {sm}", f"head dims 64 or 128 on {sm}"
             )
         if (
             D == 256
@@ -1014,12 +1020,12 @@ class CudnnBatchInvariantAttention:
         else:
             Bc, Sq = _pow2(max(B, 1)), _pow2(max(int(q_lens.max()) if B else 1, 1))
         # with cuDNN-FE binding a smaller batch, one graph serves a decode bucket (its full batch too) with no staging;
-        # the SM90 member keeps a fixed graph geometry and declines shape overrides
+        # the SM90 and SM12x members keep a fixed graph geometry and decline shape overrides
         override = (
             dense
             and self.kind == "decode"
             and _PAD_DENSE_BATCH
-            and compute_capability(self.device)[0] >= 10
+            and compute_capability(self.device)[0] == 10
             and split_runtime_batch()
             and kv_fmt
             not in _SCALED_FMTS  # cuDNN-FE binds scale tensors at the declared geometry only

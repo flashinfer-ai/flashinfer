@@ -19,15 +19,18 @@ from flashinfer.attention.batch_invariant import cudnn as cudnn_class
 from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
 H_Q, H_KV = 8, 2
-# low-bit KV caches, custom masks and D256 are SM100 / SM103 members (SM107's row serves fp16 / bf16 at D64 / D128)
+# low-bit KV caches, custom masks and D256 are SM100 / SM103 members (SM107's and SM12x's rows serve fp16 / bf16 at D64 / D128)
 _SM100_SM103 = ((10, 0), (10, 3))
+_HALF_ONLY = ((10, 7), (12, 0), (12, 1))
+# where ``backend="auto"`` runs cuDNN's class: FlashInfer's has no kernel there
+_CUDNN_ROUTED = ((9, 0), (12, 0), (12, 1))
 LENGTHS = (1100, 517, 64, 3)
 
 
 def _skip_unless_available():
     if not torch.cuda.is_available() or not cudnn_class.available(torch.device("cuda")):
         pytest.skip(
-            "needs cuDNN-FE with the batch-invariant SDPA class on SM90 / SM100 / SM103"
+            "needs cuDNN-FE with the batch-invariant SDPA class on this architecture"
         )
 
 
@@ -1403,12 +1406,15 @@ def test_fingerprint_names_the_class_the_wrappers_run():
     assert not fingerprint(op, head_dim=128).startswith("attn-cudnn-")
 
 
-def test_sm107_members(monkeypatch):
-    """SM107 runs cuDNN's class at fp16 / bf16 D64 / D128 under its own receipt, and refuses what its row lacks (D256, a
-    low-bit KV cache, a custom mask) and an FE without the row; checked on any device by naming SM107's architecture."""
-    monkeypatch.setattr(cudnn_class, "compute_capability", lambda device: (10, 7))
+@pytest.mark.parametrize("cc", _HALF_ONLY)
+def test_half_only_members(cc, monkeypatch):
+    """SM107 (cuDNN-FE #3030) and SM120 / SM121 (cuDNN-FE #3337) run cuDNN's class at fp16 / bf16 D64 / D128 under their
+    own receipts, and refuse what their rows lack (D256, a low-bit KV cache, a custom mask) and an FE without the row;
+    checked on any device by naming the architecture. The member's own plans run only with an FE carrying the row."""
+    sm = f"SM{cc[0]}{cc[1]}"
+    monkeypatch.setattr(cudnn_class, "compute_capability", lambda device: cc)
     fp = cudnn_class.fingerprint(128, device=torch.device("cuda"))
-    assert "-sm107-" in fp and fp != cudnn_class.fingerprint(
+    assert f"-{sm.lower()}-" in fp and fp != cudnn_class.fingerprint(
         64, device=torch.device("cuda")
     )
     for kw in (
@@ -1419,9 +1425,9 @@ def test_sm107_members(monkeypatch):
     ):
         with pytest.raises(BatchInvariantUnsupportedError):
             cudnn_class.fingerprint(device=torch.device("cuda"), **kw)
-    row = cudnn_class._bi_capabilities((10, 7))
+    row = cudnn_class._bi_capabilities(cc)
     if row is None:
-        with pytest.raises(BatchInvariantUnsupportedError, match="SM107"):
+        with pytest.raises(BatchInvariantUnsupportedError, match=sm):
             cudnn_class.CudnnBatchInvariantAttention(
                 _ws(), "NHD", "decode", "auto", None
             )
@@ -1458,14 +1464,14 @@ def test_sm107_members(monkeypatch):
         with pytest.raises(BatchInvariantUnsupportedError):
             w.plan(**base, **kw)
     monkeypatch.setattr(cudnn_class, "_bi_capabilities", lambda cc=(10, 0): None)
-    with pytest.raises(BatchInvariantUnsupportedError, match="SM107"):
+    with pytest.raises(BatchInvariantUnsupportedError, match=sm):
         cudnn_class.CudnnBatchInvariantAttention(_ws(), "NHD", "decode", "auto", None)
     assert not cudnn_class.available(torch.device("cuda"))
 
 
 def test_auto_routes_by_architecture(real_routing):
-    """``backend="auto"`` runs cuDNN's class where FlashInfer's has no kernel (SM90) and FlashInfer's on SM100 / SM103 /
-    SM107; the mode takes no other backend, so ``backend="cudnn"`` is refused."""
+    """``backend="auto"`` runs cuDNN's class where FlashInfer's has no kernel (SM90, SM120, SM121) and FlashInfer's on SM100
+    / SM103 / SM107; the mode takes no other backend, so ``backend="cudnn"`` is refused."""
     from flashinfer.batch_invariant import fingerprint
 
     major, minor = torch.cuda.get_device_capability()
@@ -1478,13 +1484,13 @@ def test_auto_routes_by_architecture(real_routing):
         is_cudnn = isinstance(
             w._batch_invariant, cudnn_class.CudnnBatchInvariantAttention
         )
-        assert is_cudnn == ((major, minor) == (9, 0))
+        assert is_cudnn == ((major, minor) in _CUDNN_ROUTED)
         with pytest.raises(BatchInvariantUnsupportedError, match="backend"):
             make(_ws(), "NHD", backend="cudnn", batch_invariant=True)
     here = fingerprint(
         "BatchDecodeWithPagedKVCacheWrapper", head_dim=128, device=torch.device("cuda")
     )
-    assert here.startswith("attn-cudnn-") == ((major, minor) == (9, 0))
+    assert here.startswith("attn-cudnn-") == ((major, minor) in _CUDNN_ROUTED)
 
 
 def _fe_forward(req, d, dtype):
@@ -1716,8 +1722,8 @@ def test_decode_request_without_pages():
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 def test_head_dim_256(phase):
     d, dtype = 256, torch.bfloat16
-    if torch.cuda.get_device_capability() == (10, 7):
-        pytest.skip("SM107's row serves head dims 64 and 128")
+    if torch.cuda.get_device_capability() in _HALF_ONLY:
+        pytest.skip("SM107's and SM12x's rows serve head dims 64 and 128")
     reqs = _problem(d, dtype, lengths=(1100, 64))
     if phase == "decode":
         if (
