@@ -177,3 +177,6 @@ class Sm90MegaMoESwapABInt4Fp8Kernel(
     Sm90MegaMoESwapABMxfp4Fp8Kernel, Sm90SwapABSwigluInt4Fp8Fc12Kernel
 ):
     """Fused MegaMoE with signed INT4 weights and K128 register tables."""
+
+    # Dispatch-only rank dedup keeps source-major rows and the serial scatter.
+    _SPLIT_RANK_DEDUP = False

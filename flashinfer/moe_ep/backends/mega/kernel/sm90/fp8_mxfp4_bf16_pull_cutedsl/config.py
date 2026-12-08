@@ -56,6 +56,9 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
     activation_clamp: float | None = None
     fast_math: bool = True
     enable_in_kernel_fc2_reduce: Literal[False] = False
+    # Build megakernel + a separate reduce tail that can add the caller's
+    # ``forward(output_addend=...)`` tensor (MXFP4).
+    enable_output_addend: bool = field(default=False, kw_only=True)
     token_back_mode: (
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] | None
     ) = None
@@ -78,6 +81,13 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
     )
+    # FC1-output channels per FC2-activation scale: 128 forms one scale per
+    # M256 task tile and promotes FC2 once per K128, so only M256 cooperative
+    # tactics apply (knobs="auto" tunes those, under their own cache
+    # identity); 64 admits every tactic.  None picks 128 for 384 experts /
+    # top-6 and 64 otherwise (default_fp4_fc2_act_scale_k).  Not a tactic
+    # field.
+    fc2_act_scale_k: int | None = field(default=None, kw_only=True)
 
     _weight_format: ClassVar[str] = "MXFP4"
     _kind_contract: ClassVar[str] = "MXFP4 x FP8 Humming"
@@ -134,6 +144,10 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             )
         if not isinstance(self.enable_in_kernel_fc2_reduce, bool):
             raise ValueError("enable_in_kernel_fc2_reduce must be a bool")
+        if not isinstance(self.enable_output_addend, bool):
+            raise ValueError("enable_output_addend must be a bool")
+        if self.enable_output_addend and self._weight_format != "MXFP4":
+            raise ValueError("enable_output_addend is supported for MXFP4 only")
         if self.enable_in_kernel_fc2_reduce:
             raise ValueError(
                 f"SM90 {self._weight_format} x FP8 currently requires standalone top-k reduce"
@@ -204,6 +218,13 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             raise ValueError(
                 "knobs= is mutually exclusive with explicit fused geometry or "
                 "execution axes"
+            )
+        if self.fc2_act_scale_k is not None and (
+            type(self.fc2_act_scale_k) is not int
+            or self.fc2_act_scale_k not in (64, 128)
+        ):
+            raise ValueError(
+                f"fc2_act_scale_k must be 64 or 128; got {self.fc2_act_scale_k!r}"
             )
 
 
