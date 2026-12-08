@@ -439,11 +439,7 @@ def moe_unpermute(
     if num_tokens == 0:
         return
 
-    align_32 = (
-        hidden_size % 16 == 0
-        and permuted_input.data_ptr() % 32 == 0
-        and output.data_ptr() % 32 == 0
-    )
+    align_32 = permuted_input.data_ptr() % 32 == 0 and output.data_ptr() % 32 == 0
     threads, vectors_per_thread, slot_batch, vector_bits = _select_finalize_config(
         num_tokens, hidden_size, top_k, expected_active_slots, align_32=align_32
     )

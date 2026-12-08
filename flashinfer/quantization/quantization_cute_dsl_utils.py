@@ -1406,62 +1406,14 @@ def _bfloat2x8_to_f32x16(
 
 
 @cute.jit
-def _scale_f32x16(
-    values: tuple,
-    scale: Float32,
-    disable_fp4_quant_fast_math: bool,
-    use_f32x2: bool = False,
-) -> tuple:
-    from ..cute_dsl.fp4_common import fmul_rn
-
-    if cutlass.const_expr(use_f32x2):
-        s2 = (scale, scale)
-        out = []
-        for i in cutlass.range_constexpr(0, 16, 2):
-            p0, p1 = cute.arch.mul_packed_f32x2(
-                (values[i], values[i + 1]), s2, rnd="rn"
-            )
-            out.append(p0)
-            out.append(p1)
-        return tuple(out)
-    if cutlass.const_expr(disable_fp4_quant_fast_math):
-        return (
-            fmul_rn(values[0], scale),
-            fmul_rn(values[1], scale),
-            fmul_rn(values[2], scale),
-            fmul_rn(values[3], scale),
-            fmul_rn(values[4], scale),
-            fmul_rn(values[5], scale),
-            fmul_rn(values[6], scale),
-            fmul_rn(values[7], scale),
-            fmul_rn(values[8], scale),
-            fmul_rn(values[9], scale),
-            fmul_rn(values[10], scale),
-            fmul_rn(values[11], scale),
-            fmul_rn(values[12], scale),
-            fmul_rn(values[13], scale),
-            fmul_rn(values[14], scale),
-            fmul_rn(values[15], scale),
-        )
-    else:
-        return (
-            values[0] * scale,
-            values[1] * scale,
-            values[2] * scale,
-            values[3] * scale,
-            values[4] * scale,
-            values[5] * scale,
-            values[6] * scale,
-            values[7] * scale,
-            values[8] * scale,
-            values[9] * scale,
-            values[10] * scale,
-            values[11] * scale,
-            values[12] * scale,
-            values[13] * scale,
-            values[14] * scale,
-            values[15] * scale,
-        )
+def _scale_f32x16(values: tuple, scale: Float32) -> tuple:
+    s2 = (scale, scale)
+    out = []
+    for i in cutlass.range_constexpr(0, 16, 2):
+        p0, p1 = cute.arch.mul_packed_f32x2((values[i], values[i + 1]), s2, rnd="rn")
+        out.append(p0)
+        out.append(p1)
+    return tuple(out)
 
 
 @cute.jit
@@ -1664,8 +1616,6 @@ def _nvfp4_4over6_error_strict_from_packed(
     from ..cute_dsl.fp4_common import (
         fadd_rn,
         fabs_f32,
-        fmul_rn,
-        fsub_rn,
     )
 
     err = Float32(0.0)
@@ -1673,17 +1623,25 @@ def _nvfp4_4over6_error_strict_from_packed(
     dequant_abs = _nvfp4_4over6_dequant_abs_values(
         scale, row_amax, denom, global_decode_scale
     )
-    for i in cutlass.range_constexpr(16):
-        code = _e2m1_code_at(packed_lo, packed_hi, i)
-        dequant = _nvfp4_4over6_dequant_from_code(code, dequant_abs)
-        diff = fsub_rn(dequant, original[i])
+    for i in cutlass.range_constexpr(0, 16, 2):
+        dq0 = _nvfp4_4over6_dequant_from_code(
+            _e2m1_code_at(packed_lo, packed_hi, i), dequant_abs
+        )
+        dq1 = _nvfp4_4over6_dequant_from_code(
+            _e2m1_code_at(packed_lo, packed_hi, i + 1), dequant_abs
+        )
+        d0, d1 = cute.arch.sub_packed_f32x2(
+            (dq0, dq1), (original[i], original[i + 1]), rnd="rn"
+        )
         if cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE):
-            term = fmul_rn(diff, diff)
+            t0, t1 = cute.arch.mul_packed_f32x2((d0, d1), (d0, d1), rnd="rn")
         elif cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE):
-            term = fabs_f32(diff)
+            t0 = fabs_f32(d0)
+            t1 = fabs_f32(d1)
         else:
             raise ValueError("Unsupported NVFP4 4over6 error mode.")
-        err = fadd_rn(err, term)
+        err = fadd_rn(err, t0)
+        err = fadd_rn(err, t1)
     return err
 
 
@@ -1813,99 +1771,58 @@ def _nvfp4_4over6_fp16_errors_interleaved(
     packed6_hi: Uint32,
     scale6_h2: Uint32,
     nvfp4_4over6_config: NVFP44Over6Config,
-    use_f32x2: bool = False,
 ) -> tuple:
     """Compute 4over6 candidate errors in exact IEEE-754 order with low register pressure."""
     from ..cute_dsl.fp4_common import (
         fadd_rn,
         fabs_f32,
-        fmul_rn,
-        fsub_rn,
     )
 
     err4 = Float32(0.0)
     err6 = Float32(0.0)
-    if cutlass.const_expr(use_f32x2):
-        # Compute -orig once per pair via SM100 packed f32x2 so d = c + (-orig)
-        # uses add.rn.f32x2, and evaluate candidate 4 before candidate 6 to
-        # halve live decoded FP32 registers (16 vs 32).
-        neg_gs = -global_scale
-        neg_gs2 = (neg_gs, neg_gs)
-        neg_orig = []
-        for i in cutlass.range_constexpr(0, 16, 2):
-            n0, n1 = cute.arch.mul_packed_f32x2(
-                (values[i], values[i + 1]), neg_gs2, rnd="rn"
-            )
-            neg_orig.append(n0)
-            neg_orig.append(n1)
-        for cand in cutlass.range_constexpr(2):
-            p_lo = packed4_lo if cand == 0 else packed6_lo
-            p_hi = packed4_hi if cand == 0 else packed6_hi
-            s_h2 = scale4_h2 if cand == 0 else scale6_h2
-            err = Float32(0.0)
-            for half in cutlass.range_constexpr(2):
-                c = _decode_e2m1x8_with_scale_h2_to_f32x8(
-                    p_lo if half == 0 else p_hi, s_h2
+    # Compute -orig once per pair via packed f32x2 (PTX 8.6+, sm_100+) so
+    # d = c + (-orig) uses add.rn.f32x2, and evaluate candidate 4 before
+    # candidate 6 to halve live decoded FP32 registers (16 vs 32).
+    neg_gs = -global_scale
+    neg_gs2 = (neg_gs, neg_gs)
+    neg_orig = []
+    for i in cutlass.range_constexpr(0, 16, 2):
+        n0, n1 = cute.arch.mul_packed_f32x2(
+            (values[i], values[i + 1]), neg_gs2, rnd="rn"
+        )
+        neg_orig.append(n0)
+        neg_orig.append(n1)
+    for cand in cutlass.range_constexpr(2):
+        p_lo = packed4_lo if cand == 0 else packed6_lo
+        p_hi = packed4_hi if cand == 0 else packed6_hi
+        s_h2 = scale4_h2 if cand == 0 else scale6_h2
+        err = Float32(0.0)
+        for half in cutlass.range_constexpr(2):
+            c = _decode_e2m1x8_with_scale_h2_to_f32x8(p_lo if half == 0 else p_hi, s_h2)
+            base = half * 8
+            for i in cutlass.range_constexpr(0, 8, 2):
+                d0, d1 = cute.arch.add_packed_f32x2(
+                    (c[i], c[i + 1]),
+                    (neg_orig[base + i], neg_orig[base + i + 1]),
+                    rnd="rn",
                 )
-                base = half * 8
-                for i in cutlass.range_constexpr(0, 8, 2):
-                    d0, d1 = cute.arch.add_packed_f32x2(
-                        (c[i], c[i + 1]),
-                        (neg_orig[base + i], neg_orig[base + i + 1]),
-                        rnd="rn",
-                    )
-                    if cutlass.const_expr(
-                        nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE
-                    ):
-                        t0, t1 = cute.arch.mul_packed_f32x2(
-                            (d0, d1), (d0, d1), rnd="rn"
-                        )
-                    elif cutlass.const_expr(
-                        nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE
-                    ):
-                        t0 = fabs_f32(d0)
-                        t1 = fabs_f32(d1)
-                    else:
-                        raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
-                    err = fadd_rn(err, t0)
-                    err = fadd_rn(err, t1)
-            if cutlass.const_expr(cand == 0):
-                err4 = err
-            else:
-                err6 = err
-        return err4, err6
-    c4_lo = _decode_e2m1x8_with_scale_h2_to_f32x8(packed4_lo, scale4_h2)
-    c6_lo = _decode_e2m1x8_with_scale_h2_to_f32x8(packed6_lo, scale6_h2)
-    for i in cutlass.range_constexpr(8):
-        orig = fmul_rn(values[i], global_scale)
-        d4 = fsub_rn(c4_lo[i], orig)
-        d6 = fsub_rn(c6_lo[i], orig)
-        if cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE):
-            t4 = fmul_rn(d4, d4)
-            t6 = fmul_rn(d6, d6)
-        elif cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE):
-            t4 = fabs_f32(d4)
-            t6 = fabs_f32(d6)
+                if cutlass.const_expr(
+                    nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE
+                ):
+                    t0, t1 = cute.arch.mul_packed_f32x2((d0, d1), (d0, d1), rnd="rn")
+                elif cutlass.const_expr(
+                    nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE
+                ):
+                    t0 = fabs_f32(d0)
+                    t1 = fabs_f32(d1)
+                else:
+                    raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
+                err = fadd_rn(err, t0)
+                err = fadd_rn(err, t1)
+        if cutlass.const_expr(cand == 0):
+            err4 = err
         else:
-            raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
-        err4 = fadd_rn(err4, t4)
-        err6 = fadd_rn(err6, t6)
-    c4_hi = _decode_e2m1x8_with_scale_h2_to_f32x8(packed4_hi, scale4_h2)
-    c6_hi = _decode_e2m1x8_with_scale_h2_to_f32x8(packed6_hi, scale6_h2)
-    for i in cutlass.range_constexpr(8):
-        orig = fmul_rn(values[8 + i], global_scale)
-        d4 = fsub_rn(c4_hi[i], orig)
-        d6 = fsub_rn(c6_hi[i], orig)
-        if cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MSE):
-            t4 = fmul_rn(d4, d4)
-            t6 = fmul_rn(d6, d6)
-        elif cutlass.const_expr(nvfp4_4over6_config.err_mode == NVFP44Over6ErrMode.MAE):
-            t4 = fabs_f32(d4)
-            t6 = fabs_f32(d6)
-        else:
-            raise ValueError("Unsupported NVFP4 4over6 fp16 error mode.")
-        err4 = fadd_rn(err4, t4)
-        err6 = fadd_rn(err6, t6)
+            err6 = err
     return err4, err6
 
 
@@ -1918,11 +1835,11 @@ def _nvfp4_4over6_quant_from_values(
     disable_fp4_quant_fast_math: bool,
     nvfp4_4over6_config: NVFP44Over6Config,
     global_decode_scale: Float32 | None = None,
-    use_f32x2: bool = False,
 ) -> tuple:
     from cutlass import Uint8
 
     from ..cute_dsl.fp4_common import (
+        cvt_e4m3_to_f32_via_f16,
         cvt_f32_to_e4m3,
         fdiv_rn,
         fmin_f32,
@@ -1944,8 +1861,14 @@ def _nvfp4_4over6_quant_from_values(
 
         scale4_u32 = cvt_f32_to_e4m3(sf4_high_precision)
         scale6_u32 = cvt_f32_to_e4m3(sf6_high_precision)
-        scale4, scale4_h2 = _e4m3_to_f32_and_scale_h2(scale4_u32)
-        scale6, scale6_h2 = _e4m3_to_f32_and_scale_h2(scale6_u32)
+        scale4_h2 = Uint32(0)
+        scale6_h2 = Uint32(0)
+        if cutlass.const_expr(nvfp4_4over6_config.err_use_fast_math):
+            scale4, scale4_h2 = _e4m3_to_f32_and_scale_h2(scale4_u32)
+            scale6, scale6_h2 = _e4m3_to_f32_and_scale_h2(scale6_u32)
+        else:
+            scale4 = cvt_e4m3_to_f32_via_f16(scale4_u32)
+            scale6 = cvt_e4m3_to_f32_via_f16(scale6_u32)
 
         if cutlass.const_expr(disable_fp4_quant_fast_math):
             if cutlass.const_expr(global_decode_scale is not None):
@@ -1968,13 +1891,9 @@ def _nvfp4_4over6_quant_from_values(
             output_scale4 = rcp_approx_ftz(scale4 * output_global_decode_scale)
             output_scale6 = rcp_approx_ftz(scale6 * output_global_decode_scale)
 
-        scaled4 = _scale_f32x16(
-            values, output_scale4, disable_fp4_quant_fast_math, use_f32x2=use_f32x2
-        )
+        scaled4 = _scale_f32x16(values, output_scale4)
         packed4_lo, packed4_hi, packed4 = _pack_f32x16_to_e2m1(scaled4)
-        scaled6 = _scale_f32x16(
-            values, output_scale6, disable_fp4_quant_fast_math, use_f32x2=use_f32x2
-        )
+        scaled6 = _scale_f32x16(values, output_scale6)
         packed6_lo, packed6_hi, packed6 = _pack_f32x16_to_e2m1(scaled6)
 
         if cutlass.const_expr(nvfp4_4over6_config.err_use_fast_math):
@@ -1988,7 +1907,6 @@ def _nvfp4_4over6_quant_from_values(
                 packed6_hi,
                 scale6_h2,
                 nvfp4_4over6_config,
-                use_f32x2=use_f32x2,
             )
         else:
             err4 = _nvfp4_4over6_error_strict_from_packed(
@@ -2068,7 +1986,6 @@ def _quantize_nvfp4_from_h2x8_half(
     row_amax: Float32 | None = None,
     global_decode_scale: Float32 | None = None,
     block_max_in: Float32 | None = None,
-    use_f32x2: bool = False,
 ) -> tuple:
     """Quantize 16 FP16 values to an E4M3 scale and packed E2M1 output."""
     if cutlass.const_expr(block_max_in is not None):
@@ -2087,7 +2004,6 @@ def _quantize_nvfp4_from_h2x8_half(
             disable_fp4_quant_fast_math,
             nvfp4_4over6_config,
             global_decode_scale=global_decode_scale,
-            use_f32x2=use_f32x2,
         )
 
     scale_fp8, output_scale = _nvfp4_standard_quant_from_amax(
@@ -2114,7 +2030,6 @@ def _quantize_nvfp4_from_h2x8_bfloat(
     row_amax: Float32 | None = None,
     global_decode_scale: Float32 | None = None,
     block_max_in: Float32 | None = None,
-    use_f32x2: bool = False,
 ) -> tuple:
     """Quantize 16 BF16 values to an E4M3 scale and packed E2M1 output."""
     if cutlass.const_expr(block_max_in is not None):
@@ -2133,7 +2048,6 @@ def _quantize_nvfp4_from_h2x8_bfloat(
             disable_fp4_quant_fast_math,
             nvfp4_4over6_config,
             global_decode_scale=global_decode_scale,
-            use_f32x2=use_f32x2,
         )
 
     scale_fp8, output_scale = _nvfp4_standard_quant_from_amax(
