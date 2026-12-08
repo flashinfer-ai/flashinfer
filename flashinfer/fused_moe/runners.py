@@ -3854,32 +3854,57 @@ class CuTileDeepSeekFp8Runner(CuTileBf16Runner):
     ) -> List[torch.Tensor]:
         x, tokens, hidden = self._validate_inputs(act)
         view = weights.get_view(self.backend_key)
-        w1 = view["w1"] if self._activation_fp8 else view.get("w1_bf16", view["w1"])
-        w2 = view["w2"] if self._activation_fp8 else view.get("w2_bf16", view["w2"])
+        missing = [
+            key for key in ("w1", "w1_scale", "w2", "w2_scale") if key not in view
+        ]
+        if missing:
+            raise KeyError(
+                f"{self.backend_key} prepared weights are missing {missing}."
+            )
         inter = self.config.experts.intermediate_size
         experts = self.config.routing.num_experts
         n1 = inter * (2 if self.config.activation.is_gated else 1)
         if hidden % 128 or inter % 128:
             raise ValueError("DeepSeek FP8 dimensions must be multiples of 128.")
+        tensors = []
         for name, n, k in (("w1", n1, hidden), ("w2", hidden, inter)):
-            if view[name].shape != (experts, n, k) or view[f"{name}_scale"].shape != (
-                experts,
-                n // 128,
-                k // 128,
-            ):
+            # A16 reads the optional unscaled BF16 cache when it was prepared;
+            # otherwise both paths read the checkpoint E4M3 data.
+            if not self._activation_fp8 and f"{name}_bf16" in view:
+                w, dtype = view[f"{name}_bf16"], torch.bfloat16
+            else:
+                w, dtype = view[name], torch.float8_e4m3fn
+            s = view[f"{name}_scale"]
+            if w.shape != (experts, n, k) or s.shape != (experts, n // 128, k // 128):
                 raise ValueError(
                     "DeepSeek FP8 prepared weight geometry differs from the layer."
                 )
+            if w.dtype != dtype:
+                raise TypeError(f"{name} must use {dtype}.")
+            if s.dtype != torch.float32:
+                raise TypeError(f"{name}_scale must use {torch.float32}.")
+            tensors += [w, s]
+        if any(t.device != self.device or not t.is_contiguous() for t in tensors):
+            raise ValueError(
+                "cuTile DeepSeek FP8 prepared weights/scales must be contiguous "
+                "on the runner device."
+            )
+        capacity = map_to_hybrid_bucket(
+            tokens, self.config.execution.tune_max_num_tokens
+        )
+        assignments = capacity * self.config.routing.top_k
+        _validate_cutile_int32_routing(
+            type(self).__name__,
+            assignments,
+            assignments + experts * (max(self._block_sizes) - 1),
+        )
         self._configure_tuning(tokens, hidden)
         return [
             x.new_empty((tokens, hidden)),
             x,
             act.topk_ids,
             act.topk_weights,
-            w1,
-            view["w1_scale"],
-            w2,
-            view["w2_scale"],
+            *tensors,
         ]
 
     def forward(
