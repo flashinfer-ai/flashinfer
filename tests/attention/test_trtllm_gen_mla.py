@@ -2042,9 +2042,9 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
             "mla_fp8_tail",
         ),
         ({"page_size": 64, "wants_lse": True}, "mla_bf16_tail"),
-        # The split-KV domain serves the devices _SPLITKV_RANGE lists (GB300: from
-        # max_seq_len 2049, the first max_seq_len of tuning bucket 4096, up to 18
-        # query rows), sinks, page 64, bmm2_scale != 1 and q_len > 1 included.
+        # The split-KV domain serves the devices _SPLITKV_RANGE lists:
+        # GB300 (sm_103a, 152 SMs): 1-18 rows from 2049, 19-24 from 8192,
+        # 25-38 from 16384; sinks, page 64, bmm2_scale != 1 and q_len > 1 included.
         (
             {
                 "arch": "sm_103a",
@@ -2083,9 +2083,88 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "batch_size": 19,
                 "q_len": 1,
                 "total_q": 19,
-                "max_seq_len": 4096,
+                "max_seq_len": 8191,
             },
             "mla_bf16_vquarter",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 19,
+                "q_len": 1,
+                "total_q": 19,
+                "max_seq_len": 8192,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 24,
+                "q_len": 1,
+                "total_q": 24,
+                "max_seq_len": 8192,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 25,
+                "q_len": 1,
+                "total_q": 25,
+                "max_seq_len": 16383,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 25,
+                "q_len": 1,
+                "total_q": 25,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 38,
+                "q_len": 1,
+                "total_q": 38,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 39,
+                "q_len": 1,
+                "total_q": 39,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_clc",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 39,
+                "q_len": 1,
+                "total_q": 39,
+                "enable_sink": True,
+                "page_size": 64,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_vhalf",
         ),
         (
             {
@@ -2144,8 +2223,8 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
             },
             "mla_bf16_native_split8_pdl",
         ),
-        # B200: from max_seq_len 2049, the first max_seq_len of tuning bucket
-        # 4096, up to 18 query rows.
+        # B200 (sm_100a, 148 SMs): 1-18 rows from 2049, 19-24 from 8192,
+        # 25-37 from 16384; sink fallback beyond resident // 4 takes vhalf.
         (
             {
                 "arch": "sm_100a",
@@ -2177,7 +2256,104 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "batch_size": 19,
                 "q_len": 1,
                 "total_q": 19,
+                "max_seq_len": 8191,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 19,
+                "q_len": 1,
+                "total_q": 19,
+                "max_seq_len": 8192,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 37,
+                "q_len": 1,
+                "total_q": 37,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 38,
+                "q_len": 1,
+                "total_q": 38,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_clc",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 19,
+                "q_len": 1,
+                "total_q": 19,
+                "enable_sink": True,
+                "max_seq_len": 2048,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "page_size": 64,
                 "max_seq_len": 4096,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "ragged_query": True,
+                "max_seq_len": 1024,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "skip_softmax": True,
+                "max_seq_len": 1024,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "bmm2_scale": 0.5,
+                "max_seq_len": 1024,
             },
             "mla_bf16_vhalf",
         ),
@@ -2919,6 +3095,27 @@ _PADDED_ROW_CASES = {
         "mla_bf16_vquarter",
     ),
     "vhalf": (torch.bfloat16, 8, 4, 32, False, False, 1024, "mla_bf16_vhalf"),
+    "vhalf_sink": (torch.bfloat16, 8, 4, 32, True, False, 1024, "mla_bf16_vhalf"),
+    "vhalf_page64_sink": (
+        torch.bfloat16,
+        8,
+        4,
+        64,
+        True,
+        False,
+        1024,
+        "mla_bf16_vhalf",
+    ),
+    "vhalf_multiwave_page64_sink": (
+        torch.bfloat16,
+        48,
+        1,
+        64,
+        True,
+        False,
+        1024,
+        "mla_bf16_vhalf",
+    ),
     "clc_one_wave": (torch.bfloat16, 16, 4, 32, False, False, 1024, "mla_bf16_clc"),
     "clc_ordered": (torch.bfloat16, 64, 4, 32, False, False, 1024, "mla_bf16_clc"),
     "clc_unordered": (torch.bfloat16, 300, 4, 32, False, False, 256, "mla_bf16_clc"),

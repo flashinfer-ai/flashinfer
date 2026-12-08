@@ -3792,7 +3792,7 @@ def _skip_unserved_geometry(geometry, variant, arch, num_sms) -> None:
     if "splitkv" in geometry:
         _, _, rows, max_seq_len = _PARITY_GEOMETRIES[geometry]
         limits = cake_module._SPLITKV_RANGE.get((arch, num_sms))
-        if limits is None or max_seq_len < limits[0] or rows > limits[1]:
+        if limits is None or rows > cake_module._splitkv_max_rows(limits, max_seq_len):
             pytest.skip(
                 f"no split-KV domain for {geometry} on {arch} with {num_sms} SMs"
             )
@@ -5053,7 +5053,9 @@ def _check_splitkv_launches(launches, max_seq_lens):
     arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
     limits = cake_module._SPLITKV_RANGE.get((arch, num_sms))
     for value, launch in zip(max_seq_lens, launches, strict=True):
-        splitkv = limits is not None and value >= limits[0] and limits[1] >= 4
+        splitkv = (
+            limits is not None and cake_module._splitkv_max_rows(limits, value) >= 4
+        )
         assert (launch.kind == cake_module._LAUNCH_SPLITKV) == splitkv, value
         if splitkv:
             split = cake_module.plan_kv_split(4, value, num_sms)
@@ -5104,7 +5106,7 @@ def test_auto_decision_follows_the_splitkv_range_across_max_seq_len(
     limits = cake_module._SPLITKV_RANGE.get(facts)
     if limits is None:
         pytest.skip(f"no split-KV range on {facts}")
-    start = limits[0]
+    start = limits[0] if isinstance(limits[0], int) else limits[0][0]
     max_seq_lens = [start - 129, start - 1, start, start + 1, start + 127]
     max_seq_lens += [start - 1, start, start + 128, start - 128, start + 1]
     case = _make_case(
