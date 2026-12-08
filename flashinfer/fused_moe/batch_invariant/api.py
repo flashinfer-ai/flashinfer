@@ -471,15 +471,15 @@ def _check_weight_tensor(
 ) -> Tuple[int, int, int]:
     """The grouped entries' rules on one weight of a view, ``w [E, N, K / w_pack]`` (:func:`_check_grouped_operands`'s
     without the rows; returns ``(E, N, K)``): the class's stored ``dtype``, K-contiguous rows, the expert stride a multiple
-    of ``w_align`` stored elements, K and N multiples of ``k_align`` / ``n_align``, at most ``MAX_E`` experts."""
+    of ``w_align`` stored elements, K and N multiples of ``k_align`` / ``n_align``, 1 to ``MAX_E`` experts."""
     if w.dtype != dtype or w.dim() != 3:
         raise TypeError(
             f"{name}: the weight view's {what} must be a {kind} [E, N, K], got {tuple(w.shape)} of {w.dtype}"
         )
     E, N, Kw = w.shape
     K = Kw * w_pack
-    if E > MAX_E:
-        raise ValueError(f"{name}: {E} experts; the group tables hold at most {MAX_E}")
+    if not 1 <= E <= MAX_E:
+        raise ValueError(f"{name}: {E} experts; the group tables hold 1 to {MAX_E}")
     st = w.stride()
     if st[2] != 1 or st[1] != Kw or st[0] % w_align or K % k_align or N % n_align:
         raise ValueError(

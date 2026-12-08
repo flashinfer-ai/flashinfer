@@ -4426,3 +4426,26 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
             lambda *a, **kw: pytest.fail("the layer's plan is its own"),
         )
     assert torch.equal(bits(layer(pack, W)), ref)
+
+
+def test_a_weights_object_without_experts_is_refused():
+    """A hand-made weights object of no expert is refused where the weights enter a call (the group tables hold 1 to
+    ``MAX_E`` experts), before a plan is asked of it: an empty batch with explicit records is refused too."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    H, I, k = 256, 128, 4
+    w = api.MoEWeights(
+        torch.zeros(0, 2 * I, H, dtype=torch.bfloat16),
+        torch.zeros(0, H, I, dtype=torch.bfloat16),
+    )
+    with pytest.raises(ValueError, match="0 experts"):
+        api.check_weights(w)
+    with pytest.raises(ValueError, match="0 experts"):
+        api._check_weight_tensor("op", "w", w.w2, torch.bfloat16, "bf16", 8, 8, 8)
+    x = torch.zeros(0, H, dtype=torch.bfloat16)
+    ids = torch.zeros(0, k, dtype=torch.int32)
+    wts = torch.zeros(0, k, dtype=torch.float32)
+    record = Knobs((64, 64), (1, 1), False, True, "m", 1)
+    with pytest.raises(ValueError, match="0 experts"):
+        api.fused_moe(x, ids, wts, w, config1=record, config2=record)
