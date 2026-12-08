@@ -83,6 +83,7 @@ exclude = [
 
 [tool.setuptools.package-data]
 "flashinfer.fused_moe.specialized" = ["*.json"]
+"flashinfer.mamba.specialized" = ["*.json"]
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
 "flashinfer.gemm" = ["specialized_fp8_blockwise_sm120_allowlist.json"]
