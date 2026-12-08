@@ -199,9 +199,70 @@ def _assert_consumer_stage_releases(
         "elect.sync" in line for line in instructions[first_load : releases[-1][0]]
     ), "Unexpected lane election in the consumer stage-release code"
 
+    # An election before the first load can still gate a later release. Compare
+    # the release sites reached by both forward paths, allowing producer-only
+    # elections whose paths rejoin before the consumer releases.
+    labels = {line[:-1]: i for i, line in enumerate(instructions) if line.endswith(":")}
+    elected = set(re.findall(r"elect\.sync\s+\S+\|(%\w+)", ptx))
+    release_bits = {index: 1 << bit for bit, (index, _) in enumerate(releases)}
+    reachable = [0] * (len(instructions) + 1)
+    for index in range(len(instructions) - 1, -1, -1):
+        line = instructions[index]
+        branch = re.fullmatch(r"(?:@!?(%\w+)\s+)?bra(?:\.uni)?\s+(\S+);", line)
+        paths = reachable[index + 1]
+        if branch:
+            target = labels[branch[2]]
+            # A back edge starts another iteration of the stage-release code.
+            taken = reachable[target] if target > index else 0
+            if branch[1] in elected:
+                assert taken == paths, "Lane election controls a consumer stage release"
+            paths = taken | paths if branch[1] else taken
+        elif line in ("ret;", "exit;"):
+            paths = 0
+        reachable[index] = release_bits.get(index, 0) | paths
+
 
 def test_consumer_stage_releases(ptx):
     _assert_consumer_stage_releases(ptx)
+
+
+@pytest.mark.parametrize("branch_before_load", [False, True])
+def test_consumer_stage_release_checker_rejects_incoming_election(branch_before_load):
+    load = "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r1,%r2,%r3,%r4}, [%r5];"
+    branch = "@!%p1 bra $L_done;"
+    prefix = f"{branch}\n{load}" if branch_before_load else f"{load}\n{branch}"
+    broken = f"""
+    $L_entry:
+        elect.sync %r0|%p1, -1;
+        {prefix}
+    $L_release:
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd1, [%r6];
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r7];
+    $L_done:
+    """
+    with pytest.raises(AssertionError, match="Lane election"):
+        _assert_consumer_stage_releases(broken)
+
+
+@pytest.mark.parametrize("producer_election", [False, True])
+def test_consumer_stage_release_checker_accepts_rejoined_control(producer_election):
+    predicate = (
+        "elect.sync %r0|%p1, -1;" if producer_election else "setp.ne.b32 %p1, %r0, 0;"
+    )
+    _assert_consumer_stage_releases(f"""
+    $L_entry:
+        {predicate}
+        @!%p1 bra $L_compute;
+        add.s32 %r0, %r0, 1;
+    $L_compute:
+        ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r1,%r2,%r3,%r4}}, [%r5];
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd1, [%r6];
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r7];
+    """)
 
 
 def test_cuda_lt_13_4_fallback_emits_cta_async_proxy_fence(monkeypatch, tmp_path):
