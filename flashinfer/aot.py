@@ -193,6 +193,9 @@ from .jit.mla import (
     gen_sparse_mla_sm90_module,
     gen_sparse_mla_sm120_module,
 )
+from .jit.tiered_sparse_mla import (
+    gen_tiered_sparse_mla_module,
+)
 from .jit.cake_sparse_mla_sm120_dsv4_nvfp4 import (
     gen_cake_sparse_mla_sm120_dsv4_nvfp4_module,
 )
@@ -1465,6 +1468,7 @@ def gen_all_modules(
     # Sparse-MLA paged attention for SM120 family (DSv4 + DSv3.2 / GLM5.1).
     if has_sm120 or has_sm121:
         jit_specs.append(gen_sparse_mla_sm120_module())
+        jit_specs.append(gen_tiered_sparse_mla_module())
         # Cake DSv4 NVFP4 sparse-MLA decode + prefill (backend="cake" on SM120/SM121).
         jit_specs.append(gen_cake_sparse_mla_sm120_dsv4_nvfp4_module())
         # Cake DSv4 NVFP4 cache writers (fused GPT-J RoPE + quantize + paged insert

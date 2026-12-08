@@ -291,6 +291,7 @@ PageAttention for MLA
     supported_sparse_mla_sm120_configs
     SparseMLASm120DecodeConfig
     SparseMLASm120Wrapper
+    TieredSparseMLASm120Wrapper
     cake_sparse_mla_sm120_dsv4_nvfp4_decode
     cake_sparse_mla_sm120_dsv4_nvfp4_prefill
     cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel

@@ -40,6 +40,12 @@ _SPARSE_MLA_DECODE_FRONT_LAZY_EXPORTS = frozenset(
     }
 )
 
+_TIERED_SPARSE_MLA_SM120_LAZY_EXPORTS = frozenset(
+    {
+        "TieredSparseMLASm120Wrapper",
+    }
+)
+
 _SPARSE_MLA_SM120_LAZY_EXPORTS = frozenset(
     {
         "SparseMLASm120CalibrationReport",
@@ -154,6 +160,12 @@ def __getattr__(name: str):
         value = getattr(_sparse_decode, name)
         globals()[name] = value
         return value
+    if name in _TIERED_SPARSE_MLA_SM120_LAZY_EXPORTS:
+        from . import tiered_sparse_mla
+
+        value = getattr(tiered_sparse_mla, name)
+        globals()[name] = value
+        return value
     if name in _SPARSE_MLA_SM120_LAZY_EXPORTS:
         from . import _sparse_mla_sm120
 
@@ -213,6 +225,7 @@ def __dir__():
         | _PRIMS_TS_LAZY_EXPORTS
         | _SPARSE_MLA_SM90_LAZY_EXPORTS
         | _SPARSE_MLA_DECODE_FRONT_LAZY_EXPORTS
+        | _TIERED_SPARSE_MLA_SM120_LAZY_EXPORTS
         | _SPARSE_MLA_SM120_LAZY_EXPORTS
         | _SPARSE_MLA_NVFP4_SM120_LAZY_EXPORTS
         | _CAKE_SPARSE_MLA_SM120_NVFP4_LAZY_EXPORTS
