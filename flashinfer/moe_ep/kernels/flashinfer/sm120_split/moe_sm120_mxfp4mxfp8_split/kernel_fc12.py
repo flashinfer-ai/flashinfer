@@ -3298,12 +3298,23 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
             trace_role = ROLE_K2
         if cutlass.const_expr(self.green_trace_role is not None):
             trace_role = self.green_trace_role
+        import os as _os_pdl
+        _pdl_k1_launch = (
+            _os_pdl.environ.get("MEGAMOE_PDL_K1_DRAIN", "auto").strip().lower()
+            not in ("0", "false", "off")
+            or _os_pdl.environ.get("MEGAMOE_PDL_K1_FWD", "auto").strip().lower()
+            not in ("0", "false", "off")
+        )
         if cutlass.const_expr(_ps.ENABLED and self.scheduler_phase_mode != "fc2"):
             if warp_idx == cutlass.Int32(0):
                 if cute.arch.lane_idx() == cutlass.Int32(0):
                     _ps_now = read_globaltimer()
                     _ps.stamp("k1_entry", _ps_now)
                     _ps.stamp("k1_entry_last", _ps_now)
+        if cutlass.const_expr(self.scheduler_phase_mode == "fc1" and _pdl_k1_launch):
+            # Signal PDL dependents (K2_drain and/or cross-NUMA forwarder) at K1 entry
+            # so freed K1 SMs are reclaimed continuously without waiting for straggler CTAs.
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(green_trace is not None):
             if warp_idx == cutlass.Int32(0):
                 if cute.arch.lane_idx() == cutlass.Int32(0):

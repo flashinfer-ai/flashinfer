@@ -282,6 +282,84 @@ class NativeGreenContextResources:
         self._closed = True
 
 
+def pdl_toggle(env_name: str, default: bool) -> bool:
+    """Parse a boolean PDL env override (auto/empty -> default, 0/false/off -> False, 1/true/on -> True)."""
+    raw = os.environ.get(env_name, "").strip().lower()
+    if not raw or raw == "auto":
+        return default
+    if raw in ("0", "false", "off"):
+        return False
+    if raw in ("1", "true", "on"):
+        return True
+    raise ValueError(f"{env_name}={raw!r}: expected auto, 0/1, false/true, or off/on")
+
+
+def has_pdl_graph_api() -> bool:
+    from cuda.bindings import driver as cuda
+
+    return (
+        hasattr(cuda, "CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC")
+        and hasattr(cuda.CUgraphDependencyType, "CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC")
+    )
+
+
+def upgrade_graph_edges_to_pdl(
+    graph: Any,
+    nodes: Any,
+    node_funcs: dict[int, int],
+    src_funcs: set[int],
+    dst_funcs: Optional[set[int]],
+    tag: str,
+    upgraded_pairs: Optional[set[tuple[int, int]]] = None,
+) -> int:
+    """Upgrade direct KernelNode -> KernelNode graph edges matching src_funcs -> dst_funcs to PDL."""
+    if not src_funcs or not has_pdl_graph_api():
+        return 0
+    from cuda.bindings import driver as cuda
+
+    if upgraded_pairs is None:
+        upgraded_pairs = set()
+    edge = cuda.CUgraphEdgeData()
+    edge.type = cuda.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    edge.from_port = cuda.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+    edge.to_port = 0
+    upgraded = 0
+    for dst_node in nodes:
+        df = node_funcs.get(int(dst_node))
+        if df is None:
+            continue
+        if dst_funcs is not None and df not in dst_funcs:
+            continue
+        _, _, dn = _check_cuda(
+            cuda.cuGraphNodeGetDependencies(dst_node, 0),
+            f"pdl dep count ({tag})",
+        )
+        if dn == 0:
+            continue
+        parents, _, _ = _check_cuda(
+            cuda.cuGraphNodeGetDependencies(dst_node, dn),
+            f"pdl deps ({tag})",
+        )
+        for parent in parents:
+            pf = node_funcs.get(int(parent))
+            if pf is None or pf not in src_funcs:
+                continue
+            pair = (int(parent), int(dst_node))
+            if pair in upgraded_pairs:
+                continue
+            _check_cuda(
+                cuda.cuGraphRemoveDependencies(graph, [parent], [dst_node], None, 1),
+                f"pdl remove ({tag})",
+            )
+            _check_cuda(
+                cuda.cuGraphAddDependencies(graph, [parent], [dst_node], [edge], 1),
+                f"pdl add ({tag})",
+            )
+            upgraded_pairs.add(pair)
+            upgraded += 1
+    return upgraded
+
+
 @dataclass
 class NativeGreenContextGraph:
     """A native CUDA Graph with K1/K2 nodes bound to disjoint contexts."""
@@ -588,9 +666,40 @@ class NativeGreenContextGraph:
                     )
                     execution_contexts.append(execution_context)
 
+            r0_owners = compiled_role_owners.get(0, ())
+            k1_comp = r0_owners[0] if len(r0_owners) > 0 else None
+            k2_drain_comp = r0_owners[1] if len(r0_owners) > 1 else None
+            pdl_api = has_pdl_graph_api()
+            pdl_k1_drain = (
+                pdl_api
+                and k1_comp is not None
+                and k2_drain_comp is not None
+                and pdl_toggle("MEGAMOE_PDL_K1_DRAIN", default=True)
+            )
+            _xnuma_tokens = (
+                int(xnuma.layout.tokens_per_rank)
+                if xnuma is not None and hasattr(xnuma, "layout")
+                else 0
+            )
+            _pdl_k1_fwd_default = bool(
+                k1_comp is not None
+                and k2_drain_comp is not None
+                and xnuma is not None
+                and not early_forwarder
+                and _xnuma_tokens >= 128
+            )
+            pdl_k1_fwd = (
+                pdl_api
+                and k1_comp is not None
+                and xnuma is not None
+                and not early_forwarder
+                and pdl_toggle("MEGAMOE_PDL_K1_FWD", default=_pdl_k1_fwd_default)
+            )
+            any_pdl = pdl_k1_drain or pdl_k1_fwd
+
             nodes = ()
             num_nodes = 0
-            if not skip_green_binding:
+            if (not skip_green_binding) or any_pdl:
                 nodes, num_nodes = _check_cuda(
                     cuda.cuGraphGetNodes(graph, 0),
                     "cuGraphGetNodes(count)",
@@ -599,8 +708,20 @@ class NativeGreenContextGraph:
                     cuda.cuGraphGetNodes(graph, num_nodes),
                     "cuGraphGetNodes",
                 )
+            orig_node_funcs: dict[int, int] = {}
+            if any_pdl:
+                for node in nodes:
+                    (nt,) = _check_cuda(
+                        cuda.cuGraphNodeGetType(node), "cuGraphNodeGetType"
+                    )
+                    if nt == cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+                        (kp,) = _check_cuda(
+                            cuda.cuGraphKernelNodeGetParams(node),
+                            "cuGraphKernelNodeGetParams",
+                        )
+                        orig_node_funcs[int(node)] = int(kp.func)
             rebound = [0, 0]
-            for node in nodes:
+            for node in (() if skip_green_binding else nodes):
                 (node_type,) = _check_cuda(
                     cuda.cuGraphNodeGetType(node),
                     "cuGraphNodeGetType",
@@ -661,6 +782,41 @@ class NativeGreenContextGraph:
                     "Failed to identify both CuTeDSL K1/K2 graph nodes: "
                     f"rebound={tuple(rebound)}."
                 )
+
+            if any_pdl:
+                k1_funcs = set(cls._library_kernels((k1_comp,)).keys())
+                upgraded_pairs: set[tuple[int, int]] = set()
+                pdl_counts: dict[str, int] = {}
+                if pdl_k1_drain:
+                    drain_funcs = set(cls._library_kernels((k2_drain_comp,)).keys())
+                    pdl_counts["k1->k2_drain"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        k1_funcs,
+                        drain_funcs,
+                        "k1->k2_drain",
+                        upgraded_pairs,
+                    )
+                if pdl_k1_fwd:
+                    fwd_funcs = set(cls._library_kernels((xnuma._forwarder,)).keys())
+                    pdl_counts["k1->fwd"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        k1_funcs,
+                        fwd_funcs,
+                        "k1->fwd",
+                        upgraded_pairs,
+                    )
+                if os.environ.get("MEGAMOE_PDL_VERBOSE", "0") == "1":
+                    import torch.distributed as _dist
+
+                    if (not _dist.is_initialized()) or _dist.get_rank() == 0:
+                        print(
+                            f"[PDL green_context] upgraded edges: {pdl_counts}",
+                            flush=True,
+                        )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
             (graph_exec,) = _check_cuda(

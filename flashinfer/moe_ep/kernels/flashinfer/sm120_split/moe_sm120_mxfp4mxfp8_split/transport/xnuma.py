@@ -481,6 +481,11 @@ class XnumaTransport:
         SMEM_RECORD = WARP_SPEC_SENDER
         FWD_FUSED_COMMIT = os.environ.get("MEGAMOE_XNUMA_FWD_FUSED_COMMIT", "1") != "0"
         FWD_SKIP_EMPTY = os.environ.get("MEGAMOE_XNUMA_FWD_SKIP_EMPTY", "1") != "0"
+        PDL_SCATTER_K3 = (
+            os.environ.get("MEGAMOE_PDL_SCATTER_K3", "auto").strip().lower()
+            not in ("0", "false", "off")
+        )
+        self._pdl_scatter_k3 = bool(PDL_SCATTER_K3)
         # Co-schedule t=0 FC1 weight prefetch.global.L2 with non-chunked decode
         # sender (L.chunks == 0 and 4 <= T <= 64) to warm L2 before K1 starts.
         # Disabled for T <= 2 (few active experts) and chunked/prefill sizes.
@@ -2078,6 +2083,10 @@ class XnumaTransport:
                 tid, _, _ = cute.arch.thread_idx()
                 j = Int32(b)
                 pstamp(tid, "scatter_in")
+                if cutlass.const_expr(PDL_SCATTER_K3):
+                    # Allow scatter_k3 to overlap same-NUMA combine_output reads
+                    # while scatter_index polls cross-NUMA NIC completions.
+                    cute.arch.griddepcontrol_launch_dependents()
                 DH = [Int32(0) for _ in range(FS)]
                 if cutlass.const_expr(OC):
                     s_owner = Int32(tbl(j, 0))
@@ -2211,12 +2220,224 @@ class XnumaTransport:
 
                         in_regs_c = cute.make_rmem_tensor((8,), cutlass.BFloat16)
                         in_regs_l = cute.make_rmem_tensor((8,), cutlass.BFloat16)
-                        for rk in cutlass.range_constexpr(WORLD):
-                            if owner_slot[rk] >= Int32(0):
+                        if cutlass.const_expr(PDL_SCATTER_K3):
+                            for rk in cutlass.range_constexpr(WORLD):
+                                if cutlass.const_expr(not ((cross_mask >> rk) & 1)):
+                                    if owner_slot[rk] >= Int32(0):
+                                        part = cute.make_rmem_tensor(
+                                            (8,), cutlass.Float32
+                                        )
+                                        for ii in cutlass.range_constexpr(8):
+                                            part[ii] = Float32(0.0)
+                                        for sl in cutlass.range_constexpr(TOPK):
+                                            if slot_owner[sl] == Int32(rk):
+                                                saddr = (
+                                                    Int64(CO)
+                                                    + Int64(
+                                                        token_idx * Int32(TOPK)
+                                                        + Int32(sl)
+                                                    )
+                                                    * Int64(ROW)
+                                                )
+                                                in_t_l = cute.make_tensor(
+                                                    ptr(
+                                                        cutlass.BFloat16,
+                                                        saddr
+                                                        + Int64(base_h) * Int64(2),
+                                                        16,
+                                                    ),
+                                                    cute.make_layout(8),
+                                                )
+                                                cute.copy(
+                                                    copy_atom_bf16, in_t_l, in_regs_l
+                                                )
+                                                for ii in cutlass.range_constexpr(8):
+                                                    part[ii] = part[ii] + Float32(
+                                                        in_regs_l[ii]
+                                                    )
+                                        for ii in cutlass.range_constexpr(8):
+                                            acc[ii] = acc[ii] + Float32(
+                                                part[ii].to(cutlass.BFloat16)
+                                            )
+                            cute.arch.griddepcontrol_wait()
+                            for rk in cutlass.range_constexpr(WORLD):
                                 if cutlass.const_expr((cross_mask >> rk) & 1):
-                                    raddr = ret_ptrs_r[
-                                        token_idx * Int32(TOPK) + owner_slot[rk]
-                                    ]
+                                    if owner_slot[rk] >= Int32(0):
+                                        raddr = ret_ptrs_r[
+                                            token_idx * Int32(TOPK) + owner_slot[rk]
+                                        ]
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, in_regs_c)
+                                        for ii in cutlass.range_constexpr(8):
+                                            acc[ii] = acc[ii] + Float32(in_regs_c[ii])
+                        else:
+                            for rk in cutlass.range_constexpr(WORLD):
+                                if owner_slot[rk] >= Int32(0):
+                                    if cutlass.const_expr((cross_mask >> rk) & 1):
+                                        raddr = ret_ptrs_r[
+                                            token_idx * Int32(TOPK) + owner_slot[rk]
+                                        ]
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, in_regs_c)
+                                        for ii in cutlass.range_constexpr(8):
+                                            acc[ii] = acc[ii] + Float32(in_regs_c[ii])
+                                    else:
+                                        part = cute.make_rmem_tensor(
+                                            (8,), cutlass.Float32
+                                        )
+                                        for ii in cutlass.range_constexpr(8):
+                                            part[ii] = Float32(0.0)
+                                        for sl in cutlass.range_constexpr(TOPK):
+                                            if slot_owner[sl] == Int32(rk):
+                                                saddr = (
+                                                    Int64(CO)
+                                                    + Int64(
+                                                        token_idx * Int32(TOPK)
+                                                        + Int32(sl)
+                                                    )
+                                                    * Int64(ROW)
+                                                )
+                                                in_t_l = cute.make_tensor(
+                                                    ptr(
+                                                        cutlass.BFloat16,
+                                                        saddr
+                                                        + Int64(base_h) * Int64(2),
+                                                        16,
+                                                    ),
+                                                    cute.make_layout(8),
+                                                )
+                                                cute.copy(
+                                                    copy_atom_bf16, in_t_l, in_regs_l
+                                                )
+                                                for ii in cutlass.range_constexpr(8):
+                                                    part[ii] = part[ii] + Float32(
+                                                        in_regs_l[ii]
+                                                    )
+                                        for ii in cutlass.range_constexpr(8):
+                                            acc[ii] = acc[ii] + Float32(
+                                                part[ii].to(cutlass.BFloat16)
+                                            )
+                    else:
+                        in_regs = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                        if cutlass.const_expr(PDL_SCATTER_K3):
+                            for k in cutlass.range_constexpr(TOPK):
+                                exp = Int32(topk_t[token_idx, Int32(k)])
+                                if exp >= Int32(0):
+                                    own = exp // Int32(E)
+                                    if (
+                                        (Int32(cross_mask) >> own) & Int32(1)
+                                    ) == Int32(0):
+                                        sidx = token_idx * Int32(TOPK) + Int32(k)
+                                        raddr = Int64(CO) + Int64(sidx) * Int64(ROW)
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, in_regs)
+                                        if cutlass.const_expr(HAS_SCORE):
+                                            sc_t = cute.make_tensor(
+                                                ptr(Float32, Int64(SCORE_ADDR), 4),
+                                                cute.make_layout(
+                                                    (T, TOPK), stride=(TOPK, 1)
+                                                ),
+                                            )
+                                            sv = sc_t[token_idx, Int32(k)]
+                                            sp = (sv, sv)
+                                            for pi in cutlass.range_constexpr(4):
+                                                vp = (
+                                                    Float32(in_regs[2 * pi]),
+                                                    Float32(in_regs[2 * pi + 1]),
+                                                )
+                                                op = (acc[2 * pi], acc[2 * pi + 1])
+                                                np = cute.arch.fma_packed_f32x2(vp, sp, op)
+                                                acc[2 * pi] = np[0]
+                                                acc[2 * pi + 1] = np[1]
+                                        else:
+                                            for pi in cutlass.range_constexpr(4):
+                                                vp = (
+                                                    Float32(in_regs[2 * pi]),
+                                                    Float32(in_regs[2 * pi + 1]),
+                                                )
+                                                op = (acc[2 * pi], acc[2 * pi + 1])
+                                                np = cute.arch.add_packed_f32x2(vp, op)
+                                                acc[2 * pi] = np[0]
+                                                acc[2 * pi + 1] = np[1]
+                            cute.arch.griddepcontrol_wait()
+                            for k in cutlass.range_constexpr(TOPK):
+                                exp = Int32(topk_t[token_idx, Int32(k)])
+                                if exp >= Int32(0):
+                                    own = exp // Int32(E)
+                                    if (
+                                        (Int32(cross_mask) >> own) & Int32(1)
+                                    ) != Int32(0):
+                                        sidx = token_idx * Int32(TOPK) + Int32(k)
+                                        raddr = ret_ptrs_r[sidx]
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, in_regs)
+                                        if cutlass.const_expr(HAS_SCORE):
+                                            sc_t = cute.make_tensor(
+                                                ptr(Float32, Int64(SCORE_ADDR), 4),
+                                                cute.make_layout(
+                                                    (T, TOPK), stride=(TOPK, 1)
+                                                ),
+                                            )
+                                            sv = sc_t[token_idx, Int32(k)]
+                                            sp = (sv, sv)
+                                            for pi in cutlass.range_constexpr(4):
+                                                vp = (
+                                                    Float32(in_regs[2 * pi]),
+                                                    Float32(in_regs[2 * pi + 1]),
+                                                )
+                                                op = (acc[2 * pi], acc[2 * pi + 1])
+                                                np = cute.arch.fma_packed_f32x2(vp, sp, op)
+                                                acc[2 * pi] = np[0]
+                                                acc[2 * pi + 1] = np[1]
+                                        else:
+                                            for pi in cutlass.range_constexpr(4):
+                                                vp = (
+                                                    Float32(in_regs[2 * pi]),
+                                                    Float32(in_regs[2 * pi + 1]),
+                                                )
+                                                op = (acc[2 * pi], acc[2 * pi + 1])
+                                                np = cute.arch.add_packed_f32x2(vp, op)
+                                                acc[2 * pi] = np[0]
+                                                acc[2 * pi + 1] = np[1]
+                        else:
+                            for k in cutlass.range_constexpr(TOPK):
+                                exp = Int32(topk_t[token_idx, Int32(k)])
+                                if exp >= Int32(0):
+                                    own = exp // Int32(E)
+                                    sidx = token_idx * Int32(TOPK) + Int32(k)
+                                    raddr = Int64(CO) + Int64(sidx) * Int64(ROW)
+                                    if (
+                                        (Int32(cross_mask) >> own) & Int32(1)
+                                    ) != Int32(0):
+                                        raddr = ret_ptrs_r[sidx]
                                     in_t = cute.make_tensor(
                                         ptr(
                                             cutlass.BFloat16,
@@ -2225,94 +2446,35 @@ class XnumaTransport:
                                         ),
                                         cute.make_layout(8),
                                     )
-                                    cute.copy(copy_atom_bf16, in_t, in_regs_c)
-                                    for ii in cutlass.range_constexpr(8):
-                                        acc[ii] = acc[ii] + Float32(in_regs_c[ii])
-                                else:
-                                    part = cute.make_rmem_tensor(
-                                        (8,), cutlass.Float32
-                                    )
-                                    for ii in cutlass.range_constexpr(8):
-                                        part[ii] = Float32(0.0)
-                                    for sl in cutlass.range_constexpr(TOPK):
-                                        if slot_owner[sl] == Int32(rk):
-                                            saddr = (
-                                                Int64(CO)
-                                                + Int64(
-                                                    token_idx * Int32(TOPK)
-                                                    + Int32(sl)
-                                                )
-                                                * Int64(ROW)
-                                            )
-                                            in_t_l = cute.make_tensor(
-                                                ptr(
-                                                    cutlass.BFloat16,
-                                                    saddr
-                                                    + Int64(base_h) * Int64(2),
-                                                    16,
-                                                ),
-                                                cute.make_layout(8),
-                                            )
-                                            cute.copy(
-                                                copy_atom_bf16, in_t_l, in_regs_l
-                                            )
-                                            for ii in cutlass.range_constexpr(8):
-                                                part[ii] = part[ii] + Float32(
-                                                    in_regs_l[ii]
-                                                )
-                                    for ii in cutlass.range_constexpr(8):
-                                        acc[ii] = acc[ii] + Float32(
-                                            part[ii].to(cutlass.BFloat16)
+                                    cute.copy(copy_atom_bf16, in_t, in_regs)
+                                    if cutlass.const_expr(HAS_SCORE):
+                                        sc_t = cute.make_tensor(
+                                            ptr(Float32, Int64(SCORE_ADDR), 4),
+                                            cute.make_layout(
+                                                (T, TOPK), stride=(TOPK, 1)
+                                            ),
                                         )
-                    else:
-                        in_regs = cute.make_rmem_tensor((8,), cutlass.BFloat16)
-                        for k in cutlass.range_constexpr(TOPK):
-                            exp = Int32(topk_t[token_idx, Int32(k)])
-                            if exp >= Int32(0):
-                                own = exp // Int32(E)
-                                sidx = token_idx * Int32(TOPK) + Int32(k)
-                                raddr = Int64(CO) + Int64(sidx) * Int64(ROW)
-                                if (
-                                    (Int32(cross_mask) >> own) & Int32(1)
-                                ) != Int32(0):
-                                    raddr = ret_ptrs_r[sidx]
-                                in_t = cute.make_tensor(
-                                    ptr(
-                                        cutlass.BFloat16,
-                                        raddr + Int64(base_h) * Int64(2),
-                                        16,
-                                    ),
-                                    cute.make_layout(8),
-                                )
-                                cute.copy(copy_atom_bf16, in_t, in_regs)
-                                if cutlass.const_expr(HAS_SCORE):
-                                    sc_t = cute.make_tensor(
-                                        ptr(Float32, Int64(SCORE_ADDR), 4),
-                                        cute.make_layout(
-                                            (T, TOPK), stride=(TOPK, 1)
-                                        ),
-                                    )
-                                    sv = sc_t[token_idx, Int32(k)]
-                                    sp = (sv, sv)
-                                    for pi in cutlass.range_constexpr(4):
-                                        vp = (
-                                            Float32(in_regs[2 * pi]),
-                                            Float32(in_regs[2 * pi + 1]),
-                                        )
-                                        op = (acc[2 * pi], acc[2 * pi + 1])
-                                        np = cute.arch.fma_packed_f32x2(vp, sp, op)
-                                        acc[2 * pi] = np[0]
-                                        acc[2 * pi + 1] = np[1]
-                                else:
-                                    for pi in cutlass.range_constexpr(4):
-                                        vp = (
-                                            Float32(in_regs[2 * pi]),
-                                            Float32(in_regs[2 * pi + 1]),
-                                        )
-                                        op = (acc[2 * pi], acc[2 * pi + 1])
-                                        np = cute.arch.add_packed_f32x2(vp, op)
-                                        acc[2 * pi] = np[0]
-                                        acc[2 * pi + 1] = np[1]
+                                        sv = sc_t[token_idx, Int32(k)]
+                                        sp = (sv, sv)
+                                        for pi in cutlass.range_constexpr(4):
+                                            vp = (
+                                                Float32(in_regs[2 * pi]),
+                                                Float32(in_regs[2 * pi + 1]),
+                                            )
+                                            op = (acc[2 * pi], acc[2 * pi + 1])
+                                            np = cute.arch.fma_packed_f32x2(vp, sp, op)
+                                            acc[2 * pi] = np[0]
+                                            acc[2 * pi + 1] = np[1]
+                                    else:
+                                        for pi in cutlass.range_constexpr(4):
+                                            vp = (
+                                                Float32(in_regs[2 * pi]),
+                                                Float32(in_regs[2 * pi + 1]),
+                                            )
+                                            op = (acc[2 * pi], acc[2 * pi + 1])
+                                            np = cute.arch.add_packed_f32x2(vp, op)
+                                            acc[2 * pi] = np[0]
+                                            acc[2 * pi + 1] = np[1]
 
                     out_regs = cute.make_rmem_tensor((8,), cutlass.BFloat16)
                     for ii in cutlass.range_constexpr(8):
@@ -2328,6 +2490,9 @@ class XnumaTransport:
                         cute.make_layout(8),
                     )
                     cute.copy(copy_atom_bf16, out_regs, out_t)
+                else:
+                    if cutlass.const_expr(PDL_SCATTER_K3):
+                        cute.arch.griddepcontrol_wait()
 
                 if cutlass.const_expr(FUSE_BUMP):
                     cute.arch.fence_acq_rel_gpu()
@@ -2536,6 +2701,30 @@ class XnumaTransport:
         ):
             raw = self._raw(stream)
             self._scatter_index(raw)
+            if self._pdl_scatter_k3 and hasattr(
+                cuda, "CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC"
+            ):
+                err_cap, cap_status = cuda.cuStreamIsCapturing(raw)
+                if (
+                    int(err_cap) == 0
+                    and cap_status
+                    == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+                ):
+                    err_ci, _, _, _, deps, _, n_deps = cuda.cuStreamGetCaptureInfo(raw)
+                    if int(err_ci) == 0 and n_deps > 0:
+                        edge = cuda.CUgraphEdgeData()
+                        edge.type = (
+                            cuda.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+                        )
+                        edge.from_port = cuda.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+                        edge.to_port = 0
+                        cuda.cuStreamUpdateCaptureDependencies(
+                            raw,
+                            deps,
+                            [edge] * int(n_deps),
+                            n_deps,
+                            cuda.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+                        )
             self._scatter_k3(raw, Int64(out_addr))
         else:
             self._scatter(self._raw(stream))

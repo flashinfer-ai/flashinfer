@@ -477,3 +477,9 @@ kernel source.
 - Pure-ratio L2 weight prefetch in `transport/xnuma.py` (scales with `L2_cache_size`, removes 48/96 MB hard caps).
 - Clean B3 (`fused_single_kernel`) integrated into `api.py`, `heuristic.py`, `tuned_table.py`, and `shims/sm120/split_cutedsl/runtime.py` (`p2p_split` auto-enables `fused` for `T <= 16` and `split` for `T >= 32` or `p2p_direct`; supports table + `MEGAMOE_FUSED_SINGLE_KERNEL` override).
 - Merged 156-SM (RTX PRO 6000D EP4/EP8/EP16 DSv4.1 + GLM-5.3) and 110-SM (RTX PRO 5000 EP8 GLM-5.3) tuned tables.
+
+### 2026-12-08 Sync (ABI 57)
+- Enable CUDA Programmatic Dependent Launch (PDL) on three verified SM120 graph boundaries:
+  1. `K1 -> K2_drain` inside `NativeGreenContextGraph` (default ON when `k2_tail_reclaim=True` and non-fused K1/K2; `MEGAMOE_PDL_K1_DRAIN=auto|0|1`).
+  2. `K1 -> forwarder` inside `NativeGreenContextGraph` (default ON when `k2_tail_reclaim=True`, `!early_forwarder`, `T >= 128`; `MEGAMOE_PDL_K1_FWD=auto|0|1`).
+  3. `scatter_index -> scatter_k3` during outer CUDA Graph capture via O(1) `cuStreamUpdateCaptureDependencies` in `XnumaTransport.before_k3` (default ON when `fused_k3_enabled`; `MEGAMOE_PDL_SCATTER_K3=auto|0|1`).

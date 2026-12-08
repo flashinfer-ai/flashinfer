@@ -584,7 +584,7 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
-    assert KERNEL_CACHE_ABI == 56
+    assert KERNEL_CACHE_ABI == 57
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
@@ -786,3 +786,24 @@ def test_p2p_split_fused_single_kernel_auto_switch(monkeypatch) -> None:
         ep_split_domain_size=4,
     )
     assert not spec_off.kernel.fused_single_kernel
+
+
+def test_sm120_w4a8_pdl_toggle_parsing(monkeypatch) -> None:
+    from moe_sm120_mxfp4mxfp8_split.runtime import green_context as green
+
+    monkeypatch.delenv("MEGAMOE_PDL_TEST_VAR", raising=False)
+    assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True) is True
+    assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", False) is False
+    for raw in ("", "auto", "AUTO"):
+        monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", raw)
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True) is True
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", False) is False
+    for raw in ("0", "false", "OFF"):
+        monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", raw)
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True) is False
+    for raw in ("1", "true", "ON"):
+        monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", raw)
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", False) is True
+    monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", "invalid")
+    with pytest.raises(ValueError, match="MEGAMOE_PDL_TEST_VAR"):
+        green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True)
