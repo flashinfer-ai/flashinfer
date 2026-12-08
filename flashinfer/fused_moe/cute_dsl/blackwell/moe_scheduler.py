@@ -12,6 +12,7 @@ CuTe DSL MoE kernels.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import sys
 import threading
 from typing import Dict, List, Optional, Tuple
@@ -244,6 +245,7 @@ def finish_dynamic_scheduler(
 
 _SCHED_CAPTURE_POOL_CHUNK = 1024
 _SCHED_CAPTURE_POOL_REFILL = 256
+_SCHED_CAPTURE_FALLBACK_MAX_THREADS = 64
 _sched_counter_lock = threading.RLock()
 _sched_counters_by_stream: Dict[Tuple[int, int, int], torch.Tensor] = {}
 _sched_per_thread = threading.local()
@@ -275,10 +277,15 @@ class _CaptureCounterPool:
         # Keep exhausted backing chunks alive for live captured graphs without
         # ever scanning them on future eager or capture acquisitions.
         self.retired_chunks: List[torch.Tensor] = []
-        # Keep fallback capture allocations alive through graph capture so
+        # Keep fallback capture allocations alive through the active capture so
         # PyTorch's caching allocator cannot recycle their addresses across
-        # overlapping PDL kernels inside the same graph; released on eager calls.
-        self.capture_fallbacks: List[torch.Tensor] = []
+        # overlapping PDL kernels inside the same graph. Keyed by calling thread
+        # ID -> (capture_id, tensors) so a new capture or an eager call on that
+        # thread immediately releases ended-capture references without touching
+        # concurrent captures on other threads.
+        self.capture_fallbacks: OrderedDict[int, Tuple[int, List[torch.Tensor]]] = (
+            OrderedDict()
+        )
         self.remaining: int = 0
         self.pending_slots: int = 0
         self.init_stream: Optional[torch.cuda.ExternalStream] = None
@@ -357,15 +364,29 @@ def _promote_pending_chunks_locked(pool: _CaptureCounterPool) -> None:
     pool.pending_chunks = still_pending
 
 
+def _current_capture_id(device: torch.device, dev_idx: int) -> Optional[int]:
+    """Return the active CUDA graph capture ID for ``device``'s current stream."""
+    with torch.cuda.device(dev_idx):
+        stream_id = torch.cuda.current_stream(device).cuda_stream
+        out = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream_id))
+    if (
+        out[0] == cuda.CUresult.CUDA_SUCCESS
+        and out[1] == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+        and len(out) >= 3
+    ):
+        return int(out[2])
+    return None
+
+
 def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
     """Keep pre-zeroed exclusive counter slots ready outside graph capture."""
+    tid = threading.get_ident()
     with _sched_counter_lock:
         pool = _sched_capture_pools.get(dev_idx)
         if pool is None:
             pool = _CaptureCounterPool()
             _sched_capture_pools[dev_idx] = pool
-        if pool.capture_fallbacks:
-            pool.capture_fallbacks.clear()
+        pool.capture_fallbacks.pop(tid, None)
         _promote_pending_chunks_locked(pool)
         if pool.remaining + pool.pending_slots >= _SCHED_CAPTURE_POOL_REFILL:
             return
@@ -433,15 +454,27 @@ def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
             pool.remaining -= 1
             return slot
     # Fallback when capture occurs before any pre-zeroed refill has completed
-    # or exhausts pre-zeroed slots. Retain the tensor until capture ends so
-    # PyTorch's caching allocator cannot reuse its address within the graph.
+    # or exhausts pre-zeroed slots. Retain allocations for the active capture
+    # so PyTorch's caching allocator cannot reuse their addresses within the
+    # same graph; a new capture or an eager call on this thread releases them.
     fallback = torch.zeros((2,), dtype=torch.int32, device=device)
-    with _sched_counter_lock:
-        pool = _sched_capture_pools.get(dev_idx)
-        if pool is None:
-            pool = _CaptureCounterPool()
-            _sched_capture_pools[dev_idx] = pool
-        pool.capture_fallbacks.append(fallback)
+    capture_id = _current_capture_id(device, dev_idx)
+    if capture_id is not None:
+        tid = threading.get_ident()
+        with _sched_counter_lock:
+            pool = _sched_capture_pools.get(dev_idx)
+            if pool is None:
+                pool = _CaptureCounterPool()
+                _sched_capture_pools[dev_idx] = pool
+            entry = pool.capture_fallbacks.get(tid)
+            if entry is not None and entry[0] == capture_id:
+                entry[1].append(fallback)
+                pool.capture_fallbacks.move_to_end(tid)
+            else:
+                pool.capture_fallbacks[tid] = (capture_id, [fallback])
+                pool.capture_fallbacks.move_to_end(tid)
+                while len(pool.capture_fallbacks) > _SCHED_CAPTURE_FALLBACK_MAX_THREADS:
+                    pool.capture_fallbacks.popitem(last=False)
     return fallback
 
 

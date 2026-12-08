@@ -3407,8 +3407,11 @@ def nvfp4_quantize_per_token_cute_dsl(
     - E2M1 output format (4-bit, 2 values per byte)
     - Supports 128x4, 8x4, and linear scale-factor layouts
 
-    The kernel is compiled once per ``(K, dtype, sf_layout, pdl)`` tuple and
-    handles varying ``M`` (number of tokens) at runtime without recompilation.
+    The kernel is compiled per specialization ``(K, dtype, sf_layout, pdl,
+    4over6/fast-math, out_scale, grouping, threads, threads_per_row)`` and
+    reuses the compiled kernel across varying ``M`` values that select the same
+    CTA geometry ``(threads, threads_per_row)``; crossing into a different CTA
+    geometry bucket selects or compiles another specialization.
 
     Parameters
     ----------
@@ -3466,9 +3469,13 @@ def nvfp4_quantize_per_token_cute_dsl(
         rows and physical scale rows beyond each logical group are unspecified.
         Omit to retain the contiguous SF row layout.
     expected_rows : int, optional
-        Positive hint for the expected number of active rows when ``input`` is
-        over-allocated (e.g. routed MoE workspaces with ``valid_rows``). Used
-        only for host CTA width selection; omit to size from ``input.shape[0]``.
+        Positive launch-geometry hint for the expected number of active rows
+        when ``input`` is over-allocated (e.g. routed MoE workspaces with
+        ``valid_rows``). Does not limit which rows are processed (use
+        ``valid_rows`` / ``row_limits`` for masking), but changing it to a
+        value that selects a different ``(threads, threads_per_row)`` CTA
+        geometry can select or trigger compilation of another kernel
+        specialization. Omit to size CTA geometry from ``input.shape[0]``.
 
     Returns
     -------

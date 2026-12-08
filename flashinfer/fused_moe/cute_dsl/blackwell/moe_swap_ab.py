@@ -146,7 +146,8 @@ def _run_blockscaled_gemm(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
     max_active_clusters = min(
-        get_max_active_clusters(cta_group_size), num_sms // cta_group_size
+        get_max_active_clusters(cta_group_size, activation.device),
+        num_sms // cta_group_size,
     )
     work_clusters = ((channels + mma_m - 1) // mma_m) * (routes // route_tile)
     tile_k, native_mma_k = (

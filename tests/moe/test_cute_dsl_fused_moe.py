@@ -2445,8 +2445,19 @@ class TestCuteDslMoeW4A16:
                     ids[local_mask] - local_expert_offset, minlength=num_local_experts
                 )
                 active_route_tiles = int(((local_counts + 31) // 32).sum().item())
-                assert gemm1_m_clusters * active_route_tiles > max_active_clusters
-                assert gemm2_m_clusters * active_route_tiles > max_active_clusters
+                # Both GEMM1 (k_tiles=8) and GEMM2 (k_tiles=20) use 2 tile-info
+                # stages on this low-latency tile (route_tile=32), so the kernel
+                # enters dynamic atomic claiming strictly above
+                # (num_tile_info_stage + 1) == 3 waves.
+                min_dynamic_waves = 3
+                assert (
+                    gemm1_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
+                assert (
+                    gemm2_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
             scales = torch.rand(
                 (num_tokens, top_k),
                 dtype=torch.float32,
@@ -2770,18 +2781,42 @@ class TestCuteDslMoeW4A16:
                 pool.remaining = 0
                 pool.pending_slots = pending_chunk.size(0)
 
-            g_fb = torch.cuda.CUDAGraph()
-            ptrs = []
+            g_fb1 = torch.cuda.CUDAGraph()
+            g_fb2 = torch.cuda.CUDAGraph()
+            ptrs1 = []
+            ptrs2 = []
             try:
-                with torch.cuda.graph(g_fb, stream=capture_stream):
+                with torch.cuda.graph(g_fb1, stream=capture_stream):
                     for _ in range(4):
                         c, _ = moe_scheduler.acquire_sched_counter(device)
-                        ptrs.append(c.data_ptr())
-                assert len(set(ptrs)) == 4
+                        ptrs1.append(c.data_ptr())
+                assert len(set(ptrs1)) == 4
                 with moe_scheduler._sched_counter_lock:
-                    assert len(pool.capture_fallbacks) == 4
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 4
+
+                # Capturing a second graph without any eager call must replace
+                # the previous capture's fallback entries rather than growing
+                # unboundedly, while leaving both captured graphs replayable.
+                with torch.cuda.graph(g_fb2, stream=capture_stream):
+                    for _ in range(2):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs2.append(c.data_ptr())
+                assert len(set(ptrs2)) == 2
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 2
+
+                g_fb1.replay()
+                g_fb2.replay()
+                torch.cuda.synchronize()
             finally:
-                g_fb.reset()
+                g_fb1.reset()
+                g_fb2.reset()
         finally:
             with moe_scheduler._sched_counter_lock:
                 (

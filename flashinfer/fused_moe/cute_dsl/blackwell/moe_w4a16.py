@@ -257,7 +257,7 @@ def _prepare_sched_counter(
 ) -> Tuple[bool, int, Optional[torch.Tensor], Optional[torch.cuda.Event]]:
     cluster_shape_mn = tactic[1]
     max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+        cluster_shape_mn[0] * cluster_shape_mn[1], device
     )
     use_dynamic = _uses_dynamic_scheduler(
         m=m,
@@ -310,7 +310,7 @@ def _run_grouped_gemm(
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
     if max_active_clusters is None:
         max_active_clusters = get_max_active_clusters(
-            cluster_shape_mn[0] * cluster_shape_mn[1]
+            cluster_shape_mn[0] * cluster_shape_mn[1], weight.device
         )
     if use_dynamic_scheduler is None:
         use_dynamic_scheduler = _uses_dynamic_scheduler(
