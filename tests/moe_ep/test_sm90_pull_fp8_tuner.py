@@ -995,12 +995,12 @@ class TestHopperPushDispatchPolicy:
             is None
         )
 
-        # Wide EP8 (H=7168) per_tensor decode: T=1 -> Push N8; T>=2 -> Pull (keeps M128 N8 cga=(1,2)).
-        p_pt1 = select_hopper_fp8_push_policy(
+        # Wide EP8 (H=7168, I=3072, H*I=22M) per_tensor decode: T=1 -> Push N8; T>=2 -> Pull (keeps M128 N8 cga=(1,2)).
+        p_pt = select_hopper_fp8_push_policy(
             HopperMoeWorkload(1, 6, 8, 384, 7168, 3072), scale_mode="per_tensor"
         )
-        assert p_pt1 is not None and p_pt1.mma_tiler_mnk == (256, 8, 128)
-        assert p_pt1.sf_pushers == 0
+        assert p_pt is not None and p_pt.mma_tiler_mnk == (256, 8, 128)
+        assert p_pt.sf_pushers == 0
         for t in (2, 4, 8, 16, 32):
             assert (
                 select_hopper_fp8_push_policy(
@@ -1009,12 +1009,76 @@ class TestHopperPushDispatchPolicy:
                 is None
             )
 
+        # Smaller wide EP8 (H=7168, I=2048, H*I=14.7M) per_tensor decode: T=1..8 -> Push; T=16 (mu=4) -> Pull.
+        for t in (1, 2, 4, 8):
+            assert (
+                select_hopper_fp8_push_policy(
+                    HopperMoeWorkload(t, 8, 8, 256, 7168, 2048), scale_mode="per_tensor"
+                )
+                is not None
+            )
+        assert (
+            select_hopper_fp8_push_policy(
+                HopperMoeWorkload(16, 8, 8, 256, 7168, 2048), scale_mode="per_tensor"
+            )
+            is None
+        )
+
         # Narrow EP8 (H=2560) per_tensor decode: T=1..32 -> Push.
         for t in (1, 2, 4, 8, 16, 32):
             p_qpt = select_hopper_fp8_push_policy(
                 HopperMoeWorkload(t, 10, 8, 512, 2560, 640), scale_mode="per_tensor"
             )
             assert p_qpt is not None and p_qpt.sf_pushers == 0
+
+        # Shared H100/H200 board classifier and balanced-route comm policy selectors.
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            classify_hopper_board,
+            select_fp8_forward_geometry,
+        )
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            select_hopper_fp8_comm_policy,
+        )
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+            select_hopper_bf16_comm_policy,
+        )
+
+        assert classify_hopper_board("NVIDIA H100 80GB HBM3") == "h100"
+        assert classify_hopper_board("NVIDIA H200") == "h200"
+        assert classify_hopper_board("") == "other"
+        # Dynamic max_active_clusters scales wave-aligned group_hint for non-132-SM GPUs.
+        g_114 = select_fp8_forward_geometry(
+            HopperMoeWorkload(64, 10, 8, 512, 2560, 640),
+            generate_c=False,
+            deterministic=False,
+            scale_mode="blockwise",
+            max_active_clusters=57,
+        )
+        assert g_114.group_hint is not None and g_114.group_hint <= 57
+        # H200 dense balanced inference selects rank_dedup="both" + reuse_dispatch_warps.
+        cp_h200 = select_hopper_fp8_comm_policy(
+            HopperMoeWorkload(16384, 6, 8, 384, 7168, 3072),
+            scale_mode="blockwise",
+            device_name="NVIDIA H200",
+            gate_up_clamp=10.0,
+        )
+        assert cp_h200.rank_dedup == "both"
+        assert cp_h200.token_back_mode == "reuse_dispatch_warps"
+        # H100 per_tensor dispatch window selects rank_dedup="dispatch".
+        cp_h100 = select_hopper_fp8_comm_policy(
+            HopperMoeWorkload(16384, 10, 8, 512, 2560, 640),
+            scale_mode="per_tensor",
+            device_name="NVIDIA H100 80GB HBM3",
+        )
+        assert cp_h100.rank_dedup == "dispatch"
+        # BF16 H100 stripe rule selects dispatch + stripe=1.
+        bf_h100 = select_hopper_bf16_comm_policy(
+            HopperMoeWorkload(8192, 10, 8, 512, 2560, 1024),
+            device_name="NVIDIA H100 80GB HBM3",
+            inference_dispatch_stripe_rows=1,
+        )
+        assert bf_h100.rank_dedup == "dispatch"
+        assert bf_h100.rank_source_stripe_rows == 1
 
         # Training / deterministic / single-rank stay Pull.
         w_small = HopperMoeWorkload(8, 6, 8, 384, 7168, 3072)

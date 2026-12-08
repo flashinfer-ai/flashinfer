@@ -1166,7 +1166,36 @@ class MegaMoEHopperFp8Frontend:
             kernel.set_fc1_weight_layout(c.fc1_weight_layout)
             return kernel, eff_clusters
 
-        group_hint = c.group_hint if c.group_hint is not None else max_active_clusters
+        eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+        internode = c.enable_nccl_gin or (
+            c.ranks_per_node is not None and c.ranks_per_node < c.world_size
+        )
+        group_hint = c.group_hint
+        if (
+            group_hint is None
+            and c.swap_ab
+            and not internode
+            and not c.generate_c
+            and not c.deterministic
+            and c.fp8_scale_mode in ("blockwise", "per_tensor")
+        ):
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                wave_aligned_swapab_group_hint,
+            )
+
+            routed_per_rank = c.num_tokens_per_rank * c.num_topk
+            group_hint = wave_aligned_swapab_group_hint(
+                max_active_clusters=eff_clusters,
+                intermediate_gateup=c.fc1_out,
+                tile_m=c.mma_tiler_mnk[0],
+                token_tile=c.mma_tiler_mnk[1],
+                cluster_m=c.cluster_shape_mnk[0],
+                experts_per_rank=c.num_experts_per_rank,
+                mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                routed_tokens_per_rank=routed_per_rank,
+            )
+        elif group_hint is None:
+            group_hint = max_active_clusters
 
         kernel_cls = Sm90MegaMoESwapABFp8Kernel if c.swap_ab else Sm90MegaMoEFp8Kernel
         kernel = kernel_cls(
@@ -2096,9 +2125,68 @@ def resolve_hopper_fp8_mega_moe_config(
     internode = enable_nccl_gin or (
         ranks_per_node is not None and ranks_per_node < world_size
     )
+    if rank_dedup == "auto":
+        rank_dedup = "off"
+        if (
+            not internode
+            and balanced_rank_routes
+            and kind == "fp8_e4m3"
+            and fp8_scale_mode in ("blockwise", "per_tensor")
+            and not manual_geometry
+            and not isinstance(knobs, dict)
+            and knobs != "auto"
+            and not dedup_dispatch
+            and not grouped_token_back
+            and combine_format == "bf16"
+            and not in_kernel_fc2_reduce
+            and not token_back_by_dispatch
+            and token_back_mode is None
+            and knob_overrides.get("token_back_mode", "epi_warps") == "epi_warps"
+            and group_hint is None
+            and fold_producer_warps
+            and active_dispatch_warps == 1
+            and dispatch_pull_batch is None
+            and generate_c == deterministic
+        ):
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                workload_from_forward_context,
+            )
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+                select_hopper_fp8_comm_policy,
+            )
+
+            comm_wl = workload_from_forward_context(
+                num_max_tokens,
+                num_topk=num_topk,
+                world_size=world_size,
+                num_total_experts=num_total_experts,
+                hidden=hidden,
+                intermediate_gateup=2 * intermediate,
+            )
+            dev_name = (
+                torch.cuda.get_device_name(torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else ""
+            )
+            comm_policy = select_hopper_fp8_comm_policy(
+                comm_wl,
+                scale_mode=fp8_scale_mode,
+                device_name=dev_name,
+                automatic_rank_dedup=True,
+                rank_return_dtype=rank_return_dtype,
+                generate_c=generate_c,
+                deterministic=deterministic,
+                gate_up_clamp=clamp,
+            )
+            if comm_policy.rank_dedup != "off":
+                rank_dedup = comm_policy.rank_dedup
+            if comm_policy.token_back_mode is not None:
+                token_back_mode = comm_policy.token_back_mode
+                knob_overrides.pop("token_back_mode", None)
+
     resolved_dispatch_mode: Literal["pull", "push"] = "pull"
     push_compact_activation = False
-    push_data_pushers = 2
+    push_data_pushers = 1 if num_max_tokens <= 4 else (2 if num_max_tokens <= 16 else 4)
     push_sf_pushers = 1 if fp8_scale_mode == "blockwise" else 0
     push_sm_reserve: Literal["all", "resident", "none"] = (
         "all" if num_max_tokens <= 2 else "resident"

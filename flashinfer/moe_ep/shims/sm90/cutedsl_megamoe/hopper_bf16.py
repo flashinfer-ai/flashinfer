@@ -709,9 +709,31 @@ class MegaMoEHopperBf16Frontend:
             kernel.set_fc1_weight_layout(c.fc1_weight_layout)
             launch_clusters = eff_clusters
         else:
-            group_hint = (
-                c.group_hint if c.group_hint is not None else max_active_clusters
-            )
+            eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+            group_hint = c.group_hint
+            if (
+                group_hint is None
+                and c.swap_ab
+                and not c.generate_c
+                and not c.deterministic
+            ):
+                from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                    wave_aligned_swapab_group_hint,
+                )
+
+                routed_per_rank = c.num_tokens_per_rank * c.num_topk
+                group_hint = wave_aligned_swapab_group_hint(
+                    max_active_clusters=eff_clusters,
+                    intermediate_gateup=c.fc1_out,
+                    tile_m=c.mma_tiler_mnk[0],
+                    token_tile=c.mma_tiler_mnk[1],
+                    cluster_m=c.cluster_shape_mnk[0],
+                    experts_per_rank=c.num_experts_per_rank,
+                    mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                    routed_tokens_per_rank=routed_per_rank,
+                )
+            elif group_hint is None:
+                group_hint = max_active_clusters
             kernel_cls = (
                 Sm90MegaMoESwapABBf16Kernel if c.swap_ab else Sm90MegaMoEBf16Kernel
             )
@@ -1332,6 +1354,64 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
         raise ValueError(
             f"dispatch_mode must be 'auto', 'pull', or 'push', got {requested_dispatch_mode!r}"
         )
+
+    if rank_dedup == "auto":
+        rank_dedup = "off"
+        if (
+            not manual_geometry
+            and not isinstance(knobs, dict)
+            and knobs != "auto"
+            and not in_kernel_fc2_reduce
+            and not token_back_by_dispatch
+            and token_back_mode is None
+            and knob_overrides.get("token_back_mode", "epi_warps") == "epi_warps"
+            and group_hint is None
+            and fold_producer_warps
+            and active_dispatch_warps == 1
+        ):
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                workload_from_forward_context,
+            )
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+                select_heuristic_config as _select_bf16_heuristic,
+                select_hopper_bf16_comm_policy,
+            )
+
+            bf16_wl = workload_from_forward_context(
+                num_max_tokens,
+                num_topk=num_topk,
+                world_size=world_size,
+                num_total_experts=num_total_experts,
+                hidden=hidden,
+                intermediate_gateup=2 * intermediate,
+            )
+            bf16_sel = _select_bf16_heuristic(
+                num_max_tokens,
+                hidden=hidden,
+                intermediate=2 * intermediate,
+                world_size=world_size,
+                num_total_experts=num_total_experts,
+                num_topk=num_topk,
+                generate_c=generate_c,
+                deterministic=deterministic,
+            )
+            dev_name = (
+                torch.cuda.get_device_name(torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else ""
+            )
+            comm_policy = select_hopper_bf16_comm_policy(
+                bf16_wl,
+                device_name=dev_name,
+                inference_dispatch_stripe_rows=bf16_sel.config.inference_dispatch_stripe_rows,
+                generate_c=generate_c,
+                deterministic=deterministic,
+                rank_return_dtype=rank_return_dtype,
+            )
+            if comm_policy.rank_dedup != "off":
+                rank_dedup = comm_policy.rank_dedup
+                if rank_source_stripe_rows == 0:
+                    rank_source_stripe_rows = comm_policy.rank_source_stripe_rows
 
     resolved_dispatch_mode: Literal["pull", "push"] = "pull"
     push_compact_activation = False
