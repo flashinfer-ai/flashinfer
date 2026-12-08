@@ -4536,11 +4536,19 @@ def test_a_ranking_computed_across_a_clear_of_the_rankings_is_not_kept(monkeypat
     )  # nothing derived from the cleared rankings is kept
     assert r._ranked(T, H) == first and len(calls) == 2 * n and r._picks
     assert r._ranked(T, H) == first and len(calls) == 2 * n
-    # the decode rule and the pick derived from the kept ranking are kept with it
-    assert r._plan_in_kernel(T, H) in (True, False) and r._pick(T) == (
-        first[0][0],
-        first[1][0],
+    # the decode rule and the pick derived from the kept ranking are kept with it: each is derived once
+    rules = []
+    rule_of = M._names.decode_form_default
+    monkeypatch.setattr(
+        M._names,
+        "decode_form_default",
+        lambda *a, **kw: (rules.append(1), rule_of(*a, **kw))[1],
     )
+    rule = r._plan_in_kernel(T, H)
+    assert r._plan_in_kernel(T, H) == rule and len(rules) == 1
+    pick = r._pick(T)
+    assert pick == (first[0][0], first[1][0]) and r._pick(T) is pick
+    assert ("plan_in_kernel", T, H) in r._picks and (T, H) in r._picks
     assert len(calls) == 2 * n
 
 
