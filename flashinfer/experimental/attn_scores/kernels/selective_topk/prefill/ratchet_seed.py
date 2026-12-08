@@ -166,9 +166,10 @@ class RatchetSeedSelector:
     sets `next_counts[row] = K`, and scatters the K winners in-place into slots
     `[0 .. K/num_banks - 1]` of every bank in `next_candidates[row]`.
 
-    When `has_prior_bounds=True` (waves w >= 1), skips the full-candidate min/max
-    pass by reusing `thresholds[row]` as exact lower bound and `samples[row, -32]`
-    as histogram upper bound (any new higher scores clamp safely to bucket 0).
+    When `has_prior_bounds=True` (waves w >= 1):
+    - Exits immediately in O(1) when `n == required` (zero new survivors in this wave).
+    - Skips the full-candidate min/max pass by reusing `thresholds[row]` as exact lower
+      bound and `samples[row, -32]` as histogram upper bound.
     """
 
     def __init__(
@@ -193,9 +194,10 @@ class RatchetSeedSelector:
         self.bins = 1024
         self.barrier_id = 13
         self.bank_threads = self.threads // num_banks  # 64 (8 banks) or 128 (4 banks)
-        # 12 items/thread (6,144 entries = 48 KiB SMEM) for K >= 1024 cuts GMEM spill by 50%;
+        # 16 items/thread (8,192 entries = 64 KiB SMEM) for K >= 1024 fits W0=32 tiles
+        # 100% in SMEM (~86.5 KiB/CTA -> 2 CTAs/SM = 173 KiB << 228 KiB on B200).
         # 8 items/thread (4,096 entries = 32 KiB SMEM) for K=512 keeps 4 CTAs/SM occupancy.
-        self.cache_items = 12 if k >= 1024 else 8
+        self.cache_items = 16 if k >= 1024 else 8
         self.bank_cache = self.bank_threads * self.cache_items
         self.min_blocks = 2 if k >= 1024 else 4
 
@@ -287,6 +289,11 @@ class RatchetSeedSelector:
         vis_len = ends[row] - starts[row]
         required = min(cutlass.Int32(self.k), vis_len)
         n = counts[row]
+        unchanged = (
+            (n == required)
+            if cutlass.const_expr(self.has_prior_bounds)
+            else cutlass.Boolean(False)
+        )
 
         # Mutually-exclusive control flow (CuTeDSL disallows early returns in runtime branches).
         if block_failed != 0:
@@ -301,6 +308,10 @@ class RatchetSeedSelector:
             if tid == 0:
                 next_counts[row] = cutlass.Int32(-16777216)
                 thresholds[row] = cutlass.Float32(float("inf"))
+        elif unchanged:
+            # Zero new survivors in wave w >= 1: prior K seeds & thresholds are already exact.
+            if tid == 0:
+                next_counts[row] = required
         else:
             bank_count = cutlass.Int32(candidates[row, bank])
             span = (candidates.shape[1] - 8) // self.num_banks
@@ -409,11 +420,25 @@ class RatchetSeedSelector:
             )
 
             if use_linear:
-                inv_span = cutlass.Float32(self.bins - 1) / span_f
-                # Register-cache buckets for SMEM-cached entries so emit skips rejected items without SMEM reads.
-                b_cache = cute.make_rmem_tensor((self.cache_items,), cutlass.Int32)
+                inv_span = cutlass.Float32(0.0)
+                if (span_f >= cutlass.Float32(1.2037062152420224e-35)) & (
+                    span_f <= cutlass.Float32(8.307674973655724e34)
+                ):
+                    inv_span = cutlass.Float32(self.bins - 1) * cute.arch.rcp_approx(
+                        span_f
+                    )
+                else:
+                    inv_span = cutlass.Float32(self.bins - 1) / span_f
 
-                # 1-pass linear histogram
+                # Pack two 16-bit bucket IDs per Uint32 register for K >= 1024 (8 regs);
+                # keep unpacked Int32[8] for K=512 to avoid shift/mask overhead.
+                pack_b = self.cache_items > 8
+                b_cache = cute.make_rmem_tensor(
+                    (self.cache_items // 2 if pack_b else self.cache_items,),
+                    cutlass.Uint32 if pack_b else cutlass.Int32,
+                )
+
+                # 1-pass linear histogram (direct pipelined SMEM atomics, zero warp-sync stalls).
                 for j in cutlass.range_constexpr(self.cache_items):
                     offset = j * self.bank_threads + local
                     b = cutlass.Int32(self.bins)
@@ -430,22 +455,58 @@ class RatchetSeedSelector:
                             sem="relaxed",
                             scope="cta",
                         )
-                    b_cache[j] = b
-                for offset in cutlass.range(
-                    self.bank_cache + local, bank_count, self.bank_threads
-                ):
-                    sc = candidate_score(
-                        candidates[row, 8 + bank * span + offset],
-                        cutlass.Float32,
-                        False,
-                    )
-                    b = _numeric_bucket(sc, lo_val, inv_span, self.bins)
-                    cute.arch.atomic_add(
-                        (hist.iterator + b).llvm_ptr,
-                        cutlass.Int32(1),
-                        sem="relaxed",
-                        scope="cta",
-                    )
+                    if cutlass.const_expr(pack_b):
+                        if cutlass.const_expr(j % 2 == 0):
+                            b_cache[j // 2] = cutlass.Uint32(b)
+                        else:
+                            b_cache[j // 2] = b_cache[j // 2] | (
+                                cutlass.Uint32(b) << 16
+                            )
+                    else:
+                        b_cache[j] = b
+
+                if cutlass.const_expr(self.k >= 1024):
+                    # 4x-unrolled GMEM tail for 4x memory-level parallelism under 64-reg budget.
+                    entry_buf = cute.make_rmem_tensor((4,), cutlass.Int64)
+                    for base in cutlass.range(
+                        self.bank_cache, bank_count, self.bank_threads * 4
+                    ):
+                        for j in cutlass.range_constexpr(4):
+                            offset = base + j * self.bank_threads + local
+                            entry_buf[j] = cutlass.Int64(0)
+                            if offset < bank_count:
+                                entry_buf[j] = candidates[
+                                    row, 8 + bank * span + offset
+                                ]
+                        for j in cutlass.range_constexpr(4):
+                            offset = base + j * self.bank_threads + local
+                            if offset < bank_count:
+                                sc = candidate_score(
+                                    entry_buf[j], cutlass.Float32, False
+                                )
+                                b = _numeric_bucket(sc, lo_val, inv_span, self.bins)
+                                cute.arch.atomic_add(
+                                    (hist.iterator + b).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
+                else:
+                    for offset in cutlass.range(
+                        self.bank_cache + local, bank_count, self.bank_threads
+                    ):
+                        sc = candidate_score(
+                            candidates[row, 8 + bank * span + offset],
+                            cutlass.Float32,
+                            False,
+                        )
+                        b = _numeric_bucket(sc, lo_val, inv_span, self.bins)
+                        cute.arch.atomic_add(
+                            (hist.iterator + b).llvm_ptr,
+                            cutlass.Int32(1),
+                            sem="relaxed",
+                            scope="cta",
+                        )
                 cute.arch.barrier(
                     barrier_id=self.barrier_id, number_of_threads=self.threads
                 )
@@ -502,7 +563,14 @@ class RatchetSeedSelector:
                     for j in cutlass.range_constexpr(self.cache_items):
                         offset = j * self.bank_threads + local
                         if offset < bank_count:
-                            b = b_cache[j]
+                            b = (
+                                cutlass.Int32(
+                                    (b_cache[j // 2] >> ((j % 2) * 16))
+                                    & cutlass.Uint32(0xFFFF)
+                                )
+                                if cutlass.const_expr(pack_b)
+                                else b_cache[j]
+                            )
                             if (b < crossing) | (whole & (b == crossing)):
                                 entry = cached[bank * self.bank_cache + offset]
                                 pos = cute.arch.atomic_add(
@@ -523,29 +591,66 @@ class RatchetSeedSelector:
                                 )
                                 ck[pos] = cutlass.Int32(score_key(sc))
                                 ci[pos] = entry
-                    for offset in cutlass.range(
-                        self.bank_cache + local, bank_count, self.bank_threads
-                    ):
-                        entry = candidates[row, 8 + bank * span + offset]
-                        sc = candidate_score(entry, cutlass.Float32, False)
-                        b = _numeric_bucket(sc, lo_val, inv_span, self.bins)
-                        if (b < crossing) | (whole & (b == crossing)):
-                            pos = cute.arch.atomic_add(
-                                (hist.iterator + b).llvm_ptr,
-                                cutlass.Int32(1),
-                                sem="relaxed",
-                                scope="cta",
-                            )
-                            staged[pos] = entry
-                        elif b == crossing:
-                            pos = cute.arch.atomic_add(
-                                (state.iterator + 3).llvm_ptr,
-                                cutlass.Int32(1),
-                                sem="relaxed",
-                                scope="cta",
-                            )
-                            ck[pos] = cutlass.Int32(score_key(sc))
-                            ci[pos] = entry
+
+                    if cutlass.const_expr(self.k >= 1024):
+                        entry_buf = cute.make_rmem_tensor((4,), cutlass.Int64)
+                        for base in cutlass.range(
+                            self.bank_cache, bank_count, self.bank_threads * 4
+                        ):
+                            for j in cutlass.range_constexpr(4):
+                                offset = base + j * self.bank_threads + local
+                                entry_buf[j] = cutlass.Int64(0)
+                                if offset < bank_count:
+                                    entry_buf[j] = candidates[
+                                        row, 8 + bank * span + offset
+                                    ]
+                            for j in cutlass.range_constexpr(4):
+                                offset = base + j * self.bank_threads + local
+                                if offset < bank_count:
+                                    entry = entry_buf[j]
+                                    sc = candidate_score(entry, cutlass.Float32, False)
+                                    b = _numeric_bucket(sc, lo_val, inv_span, self.bins)
+                                    if (b < crossing) | (whole & (b == crossing)):
+                                        pos = cute.arch.atomic_add(
+                                            (hist.iterator + b).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                        staged[pos] = entry
+                                    elif b == crossing:
+                                        pos = cute.arch.atomic_add(
+                                            (state.iterator + 3).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                        ck[pos] = cutlass.Int32(score_key(sc))
+                                        ci[pos] = entry
+                    else:
+                        for offset in cutlass.range(
+                            self.bank_cache + local, bank_count, self.bank_threads
+                        ):
+                            entry = candidates[row, 8 + bank * span + offset]
+                            sc = candidate_score(entry, cutlass.Float32, False)
+                            b = _numeric_bucket(sc, lo_val, inv_span, self.bins)
+                            if (b < crossing) | (whole & (b == crossing)):
+                                pos = cute.arch.atomic_add(
+                                    (hist.iterator + b).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
+                                staged[pos] = entry
+                            elif b == crossing:
+                                pos = cute.arch.atomic_add(
+                                    (state.iterator + 3).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
+                                ck[pos] = cutlass.Int32(score_key(sc))
+                                ci[pos] = entry
                     cute.arch.barrier(
                         barrier_id=self.barrier_id, number_of_threads=self.threads
                     )

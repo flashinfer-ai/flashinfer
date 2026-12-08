@@ -63,7 +63,8 @@ def _geometric_wave_ranges(nt: int, top_k: int, schedule: str = "fast"):
             if nt <= 320:
                 cuts = [16, 64]
             elif nt <= 768:
-                cuts = [24, 120]
+                # w0=16 fits 100% in K=512 4,096-entry SMEM cache (no GMEM spill)
+                cuts = [16, 96]
             elif nt <= 1536:
                 cuts = [16, 64, 256]
             elif nt <= 2560:
@@ -80,10 +81,11 @@ def _geometric_wave_ranges(nt: int, top_k: int, schedule: str = "fast"):
             else:
                 cuts = [24, 112, 448, 1536]
         else:
+            # w0=32 (8,192 keys) fits 100% in K>=1024 8,192-entry SMEM cache across all lengths
             if nt <= 1280:
-                cuts = [64, 256]
+                cuts = [32, 160]
             elif nt <= 2400:
-                cuts = [64, 256, 768]
+                cuts = [32, 144, 608]
             else:
                 cuts = [32, 160, 768]
     bounds = [0] + [min(nt, c) for c in cuts if c < nt] + [nt]
@@ -195,10 +197,11 @@ def _compile_fp8_ratchet_k2(
     pair_queries: bool = False,
     flash_epi: bool = False,
     splits: int = 1,
+    offsets32: bool = False,
 ):
     attrs = dict(
         pdl=pdl,
-        offsets32=False,
+        offsets32=offsets32,
         qsa_weights=0,
         qsa_unit_scale=False,
         num_heads=heads,
@@ -236,6 +239,8 @@ def _compile_fp8_ratchet_k2(
         if pair_queries:
             attrs.update(glm_pair_queries=True, q_stage_override=1)
     else:
+        # With static_main_loop=True (compile-time _FixedStage barriers), dsv4_alias_kv +
+        # dsv4_direct_sync saved ~2.5ms on H64 1M B200 (62.23ms -> 59.65ms).
         attrs.update(
             dsv4_aligned_k=True,
             dsv4_alias_kv=True,
@@ -396,6 +401,8 @@ class RatchetTopK:
                 bank_span = 2304 if top_k == 2048 else (1152 if top_k == 1024 else 1024)
             else:
                 bank_span = 4608 if top_k == 2048 else (2304 if top_k == 1024 else 2048)
+        else:
+            bank_span = ((bank_span + 1) // 2) * 2
         self.bank_span = bank_span
         self.num_banks = num_banks
         self.fp8_splits = fp8_splits
@@ -606,17 +613,21 @@ class RatchetTopK:
         )
 
         init_c = top_k // num_banks
-        pair_queries = (heads == 32 and top_k == 2048 and m >= 8192 and n > 4 * top_k)
+        pair_queries = (heads == 32 and top_k == 2048 and m % 8 == 0 and n > 4 * top_k)
         flash_epi = (heads == 32 and top_k == 512 and m >= 8192 and n >= 64 * top_k)
+        use_offsets32_w0 = heads == 32 and m * cols0 < 2**31
+        use_offsets32_filt = heads == 32 and m * cols_filt < 2**31
         k2_w0_args = (*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf_0, self.waves[0], m, n)
         k2_w0_fn = _compile_fp8_ratchet_k2(
             heads, top_k, 0, False, max_smem_tiles, cols0, sms, _sig(k2_w0_args[:-2]),
-            use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries, flash_epi=flash_epi, splits=splits,
+            use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
+            flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_w0,
         )
         k2_filt_fn = _compile_fp8_ratchet_k2(
             heads, top_k, init_c, True, max_smem_tiles, cols_filt, sms,
             _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
-            use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries, flash_epi=flash_epi, splits=splits,
+            use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
+            flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
         )
 
         k3_w0_fn = compile_ratchet_seed_selector(

@@ -3610,7 +3610,10 @@ class FP4PrefillMQALogitsKernel:
                                 for _kv_unroll in cutlass.range_constexpr(
                                     self.filter_unroll
                                 ):
-                                    kv_pos = ((sTiles[kv_idx >> 1] * 2 + math_group) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else ((kv_idx + math_group) * 128 + m_coord)
+                                    if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles == 0
+                                    ):
+                                        kv_pos = (kv_idx + math_group) * 128 + m_coord
                                     self.wait_barrier(
                                         math_barriers + umma_cons_state_0.index,
                                         umma_cons_state_0.phase,
@@ -3994,6 +3997,12 @@ class FP4PrefillMQALogitsKernel:
                                         )
                                         umma_cons_state_0.advance()
                                     if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles > 0
+                                    ):
+                                        kv_pos = (
+                                            sTiles[kv_idx >> 1] * 2 + math_group
+                                        ) * 128 + m_coord
+                                    if cutlass.const_expr(
                                         self.num_heads == 32
                                         and self.output_dtype
                                         in (
@@ -4277,7 +4286,8 @@ class FP4PrefillMQALogitsKernel:
                                                     )
                                     kv_idx = kv_idx + self.num_groups
                         while kv_idx < num_kv:
-                            kv_pos = ((sTiles[kv_idx >> 1] * 2 + math_group) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else ((kv_idx + math_group) * 128 + m_coord)
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles == 0):
+                                kv_pos = (kv_idx + math_group) * 128 + m_coord
                             self.wait_barrier(
                                 math_barriers + umma_cons_state_0.index,
                                 umma_cons_state_0.phase,
@@ -4607,6 +4617,10 @@ class FP4PrefillMQALogitsKernel:
                                     + umma_cons_state_0.index
                                 )
                                 umma_cons_state_0.advance()
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0):
+                                kv_pos = (
+                                    sTiles[kv_idx >> 1] * 2 + math_group
+                                ) * 128 + m_coord
                             if cutlass.const_expr(
                                 self.num_heads == 32
                                 and self.output_dtype
@@ -5024,7 +5038,8 @@ class FP4PrefillMQALogitsKernel:
                             )
                             umma_cons_state_0.advance()
                         while kv_idx < num_kv:
-                            kv_pos = ((sTiles[kv_idx >> 1] * 2 + math_group) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else ((kv_idx + math_group) * 128 + m_coord)
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles == 0):
+                                kv_pos = (kv_idx + math_group) * 128 + m_coord
                             self.wait_barrier(
                                 math_barriers + umma_cons_state_0.index,
                                 umma_cons_state_0.phase,
@@ -5165,6 +5180,10 @@ class FP4PrefillMQALogitsKernel:
                                     + umma_cons_state_0.index
                                 )
                                 umma_cons_state_0.advance()
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0):
+                                kv_pos = (
+                                    sTiles[kv_idx >> 1] * 2 + math_group
+                                ) * 128 + m_coord
                             if cutlass.const_expr(
                                 self.num_heads == 32
                                 and not self.branchless_publish
