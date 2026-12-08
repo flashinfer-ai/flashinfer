@@ -25453,8 +25453,20 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
         ]
     else:
         long = [whole]
-    if not long:
+    force = E2_MODE == "force"
+
+    def plain_alt():
+        if not force and max(bt.chunks, default=0) >= E2_PLAIN_ALT_MIN_CHUNKS:
+            return (
+                grid,
+                count,
+                words + array.array("i", [0] * (1 + E2_PROBE_HEAD)).tobytes(),
+                kflags,
+            )
         return None
+
+    if not long:
+        return plain_alt()
     w = array.array("i", words)
     rows = [tuple(w[4 * i : 4 * i + 4]) for i in range(count)]
     offsets = list(w[4 * count : 4 * count + grid + 1])
@@ -25470,7 +25482,6 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
                 load0[b] += _v6_split_row_cost(
                     row, bt.chunks[row[0]], bt.lens[row[0]], n, c
                 )
-    force = E2_MODE == "force"
     if whole is not None:
         # the whole-sequence layout: one row per head, no search, no band
         S = bt.chunks[whole]
@@ -25495,7 +25506,7 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
         )
     layouts = _e2_layouts(bt, long)
     if not layouts:
-        return None
+        return plain_alt()
     cands = []
     for S, lead in layouts:
         alt = _e2_alt_rows(bt, long, S, lead)
@@ -25525,7 +25536,7 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
             return _e2_alt_time(bt, load0, alt, at, W) * (100 + percent) <= 100 * t_plan
 
         if not faster(E2_W_SLOW, E2_BAND_PERCENT):
-            return None
+            return plain_alt()
         # the least need from which the slow-gate layout is modeled faster (the models' gap only grows with the need:
         # the plan pays each warm-up past its few chunks at the cuts of a CTA's every row, the slow-gate layout once)
         lo, hi = 0, E2_SW_NEEDS.index(E2_W_SLOW)
@@ -25561,7 +25572,11 @@ def _e2_emit(
     tag = E2_KIND_SLOW << E2_KIND_SHIFT | (lead if lead != S else 0) << E2_LEAD_SHIFT
     for row, b in zip(alt, at, strict=True):
         lists[b].append((row[0], row[1] | tag, row[2], row[3]))
-    probe = not force and wsw != 0 and all(row[2] == 0 for row in alt)
+    probe = (
+        not force
+        and wsw != 0
+        and (all(row[2] == 0 for row in alt) or len(alt) >= E2_SPLIT_PROBE_MIN_ROWS)
+    )
     out_rows = [r for x in lists for r in x]
     out_offsets = [0, *itertools.accumulate(len(x) for x in lists)]
     tail = (
@@ -25586,6 +25601,8 @@ def _e2_emit(
 # evenly with the fast heads' rows, e.g. every other head slow, runs the per-head layout 2-4 % faster than the forced
 # one; a call whose slow heads crowd some CTAs runs it 12-30 % slower). The native plan's kE2ForcePercent.
 E2_FORCE_PERCENT = 5
+E2_SPLIT_PROBE_MIN_ROWS = 24
+E2_PLAIN_ALT_MIN_CHUNKS = 1024
 
 
 def _e2_loads(bt, rows, offsets, window) -> list[int]:
@@ -25790,6 +25807,7 @@ def prefill_v6_launch(
         and state_dtype == "f32"
         and not pool
         and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
+        and _zx_may_match(data, width, H, arch, total)
     ):
         route, joint_fn = _zx_native_route(native)
         if joint_fn is not None:
@@ -26800,6 +26818,21 @@ def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
         if c[1] <= length <= c[2]:
             return q, c
     return None
+
+
+def _zx_may_match(data: bytes, width: int, H: int, arch: str, total: int) -> bool:
+    """Whether some ZX_CLASSES class of ``arch`` may hold the call (False: ``_zx_match`` and the native route find
+    none, so the call skips them).  A class holds one sequence of more than one token beside ``N - 1`` 1-token ones;
+    every sequence then has a length of at least 1, so the clamped offsets rise at each sequence and the long one's
+    length is the clamped span of the offsets less ``N - 1``."""
+    ones = len(data) // width - 2
+    cls = _ZX_BY_KEY.get(arch, {}).get((H, ones))
+    if not cls:
+        return False
+    lo = min(max(int.from_bytes(data[:width], "little", signed=True), 0), total)
+    hi = min(max(int.from_bytes(data[-width:], "little", signed=True), 0), total)
+    length = hi - lo - ones
+    return any(c[1] <= length <= c[2] for c in cls)
 
 
 def _zx_layout(blocks: int, P: int, cls, arch: str):

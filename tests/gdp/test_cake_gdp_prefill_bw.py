@@ -341,7 +341,9 @@ def test_the_cuts_of_record_and_the_near_start_rule_agree(gate_shift, monkeypatc
     launch = loader.prefill_v6_launch(
         cu, num_heads=H, num_householder=N_HH, sm_count=sm, arch=arch
     )
-    assert launch.split and launch.flags == loader.V6_FLAG_RECORD_CUTS
+    assert launch.split and launch.flags == (
+        loader.V6_FLAG_RECORD_CUTS | loader.V6_FLAG_E2_PROBE
+    )
     inputs = _inputs(lengths, H, [1] * 4 + [0], seed=17, gate_shift=gate_shift)
     out, state = _call(inputs, "cake")
     ref_out, ref_state = _call(inputs, "cudnn")
@@ -690,6 +692,52 @@ def test_the_split_workspace_is_resident_and_left_zero():
         held = _resident(stream)[0].data_ptr()
 
 
+def test_the_tensormap_workspace_is_resident():
+    """Eager launches of batches of growing and shrinking grids on one stream take the stream's resident tensormap
+    workspace (the same buffer once it fits every grid, the same view for the same grid) and give bit for bit the
+    output and state of the same call on a fresh workspace."""
+    stream = torch.cuda.current_stream(_device())
+    key = (_device().index or 0, stream.cuda_stream)
+    batches = [
+        (10, [8192]),
+        (20, [1] * 15 + [4085]),
+        (40, [8192]),
+        (24, [4096]),
+        (80, [4096]),
+    ]
+    runs = [
+        _inputs(lengths, H, [1] * len(lengths), seed=90 + i, gate_shift=4.0)
+        for i, (H, lengths) in enumerate(batches)
+    ]
+    fresh = []
+    for inputs in runs:
+        backend._TMAP_WS_EAGER.clear()
+        fresh.append(_call(inputs, "cake"))
+        torch.cuda.synchronize()
+    backend._TMAP_WS_EAGER.clear()
+    held, views = None, {}
+    for sweep in range(2):
+        for i, inputs in enumerate(runs):
+            got = _call(inputs, "cake")
+            torch.cuda.synchronize()
+            assert torch.equal(got[0], fresh[i][0]), f"batch {i}: output"
+            assert torch.equal(got[1], fresh[i][1]), f"batch {i}: state"
+            if key not in backend._TMAP_WS_EAGER:
+                continue  # a routed call (ZX ROUTE) takes the route's buffers
+            buf, kept = backend._TMAP_WS_EAGER[key]
+            if sweep == 1:
+                # the first sweep took the buffer and a view for every grid: the second takes the same ones
+                assert buf.data_ptr() == held, f"batch {i}: the workspace was replaced"
+                assert all(views[n] is v for n, v in kept.items()), (
+                    f"batch {i}: a new view"
+                )
+        assert key in backend._TMAP_WS_EAGER, (
+            "no eager launch took the resident workspace"
+        )
+        held = backend._TMAP_WS_EAGER[key][0].data_ptr()
+        views = dict(backend._TMAP_WS_EAGER[key][1])
+
+
 def test_split_workspaces_of_streams_and_graphs_are_their_own():
     """Two streams run split batches concurrently (no synchronization between them) while a graph captured on a third
     stream replays: each stream has its own resident workspace, the capture took its stream's warmed one (an eager
@@ -957,20 +1005,12 @@ def _e2_probe_pick(gates, launch):
     guard_at = 4 * count + grid + 1
     at = guard_at + w[guard_at] + 2
     wsw, k, forced, rs, win = w[at : at + 5]
-    # the table carries the probe (its words, the launch flag) iff every slow-gate row starts its sequence (a
-    # whole-sequence table), wsw is not 0 and the probe's load model can force: of E2_SHAPES the whole-sequence
-    # tables of H 80 (a slow-gate row's CTA also holds another head's plan rows), not that of H 24 (no slow-head set
-    # but every head makes its per-head layout slower than the forced one); any other table four zero words: no
-    # window, its own rows
-    whole = all(
-        w[4 * i + 2] == 0
-        for i in range(count)
-        if w[4 * i + 1] >> loader.E2_KIND_SHIFT == loader.E2_KIND_SLOW
-    )
+    # the table carries the probe (its words, the launch flag) iff wsw is not 0 and the probe's load model can force:
+    # of E2_SHAPES every dual table except H 24 (where no slow-head set but every head makes its per-head layout
+    # slower than the forced one); any other table four zero words: no window, its own rows
     probed = bool(launch.flags & loader.V6_FLAG_E2_PROBE)
-    assert probed == (whole and wsw != 0 and gates.shape[1] == 80), (
+    assert probed == (wsw != 0 and gates.shape[1] != 24), (
         probed,
-        whole,
         wsw,
         gates.shape[1],
     )
@@ -1112,9 +1152,8 @@ def test_the_slow_gate_probe_runs_the_layout_its_window_picks(
     first half of every sequence and slow on the second (time-varying gates: the window sees fast gates) -> unprobed;
     slow then fast (the window sees slow gates) -> force; one head slow throughout, and slow gates with a fast first
     half on the first heads and a fast second half on the others (the last heads slow in the window) -> the layout of
-    the probe's load model (``_e2_probe_pick``). A table without the probe (some slow-gate row cuts its sequence, or
-    its load model cannot force: the whole-sequence class of H 24) runs each head's own rows in every case. All match
-    cuDNN."""
+    the probe's load model (``_e2_probe_pick``). A table whose load model cannot force (the whole-sequence class of
+    H 24) carries no probe and runs each head's own rows in every case. All match cuDNN."""
     launch = _e2_band(lengths, H, monkeypatch)
     fast = _inputs(lengths, H, with_state, seed=43, gate_shift=2.0)
     slow = _inputs(lengths, H, with_state, seed=43, gate_shift=6.0)
