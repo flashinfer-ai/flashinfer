@@ -217,6 +217,11 @@ def _routing(args, m, experts, topk, generator):
     if args.routing == "hot":
         idx[:] = torch.arange(topk, device="cuda")
         idx[::3, -1] = -1
+    elif args.routing == "round_robin":
+        # Stripe slots across destination ranks, cycling through each one's experts.
+        slots = torch.arange(m * topk, device=idx.device).reshape(m, topk)
+        local_experts = experts // args.ep
+        idx = (slots % args.ep) * local_experts + (slots // args.ep) % local_experts
     elif args.routing == "empty":
         idx.fill_(-1)
     elif args.routing == "invalid":
@@ -716,7 +721,11 @@ def test_sm120_nosync_chunked_rows(transport, activation):
             intermediate=2304,
             experts=384,
             topk=6,
+            # Rank 0 sends exactly 48 or 168 routes to each remote rank at
+            # M=64 or 224. Scaled by EP8, 384 and 1344 straddle both the
+            # MXFP8 (512) and MXFP4 row thresholds for hidden=5120.
             tokens=[1, 64, 96, 160, 224],
+            routing="round_robin",
             transport=transport,
             uneven=True,
             activation=activation,
