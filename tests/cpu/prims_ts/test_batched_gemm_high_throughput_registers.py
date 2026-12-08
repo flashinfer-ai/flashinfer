@@ -47,6 +47,14 @@ pytestmark = pytest.mark.cpu_only
     ]
     + [
         (
+            "fp4_fc1",
+            "TestFp4Fc1HT",
+            "test_ht_tile256_k256_epilogue_quant_gpu",
+            {},
+        )
+    ]
+    + [
+        (
             "mx",
             "TestMxFc1HighThroughput",
             name,
