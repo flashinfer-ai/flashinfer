@@ -27,7 +27,10 @@ plus a ``topology`` digest of the gathered LSA-reachability matrix and GIN
 availability, so they never match another backend's key and never leak to a host
 whose peer topology differs.  ``max_tokens`` is the workspace row capacity; lookup
 picks the exact bucket, else the smallest recorded bucket above it, else the largest
-below it.  Every other key field must match exactly.
+below it.  Every other key field must match exactly.  A non-default ``act_codec`` or ``return_codec``
+is part of ``variant`` (e.g. ``"noshared+int8"``, ``"noshared+nvfp4"``,
+``"noshared+mxfp4+int8"``), so W4A8 / bf16 entries stay valid and never
+serve an int8 or FP4-activation build.
 """
 
 from __future__ import annotations
@@ -41,6 +44,8 @@ import tempfile
 import warnings
 from typing import Any, Optional
 
+from .cake_geometry import ACT_CODEC_NAMES
+
 DTYPE = "sm120_mxfp4_mxfp8_cake"
 _KEY_FIELDS = (
     "device",
@@ -53,6 +58,19 @@ _KEY_FIELDS = (
     "topk",
     "topology",
 )
+
+
+def variant_key(variant: str, return_codec: str = "bf16", act_codec: int = 0) -> str:
+    """The ``variant`` key field: shared-expert variant, plus non-default activation and return codecs."""
+
+    key = variant
+    if act_codec:
+        if act_codec not in ACT_CODEC_NAMES:
+            raise ValueError(f"unsupported act_codec: {act_codec!r}")
+        key = f"{key}+{ACT_CODEC_NAMES[act_codec]}"
+    if return_codec != "bf16":
+        key = f"{key}+{return_codec}"
+    return key
 
 
 def knob_cache_path() -> Optional[str]:
