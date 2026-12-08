@@ -3407,11 +3407,13 @@ def nvfp4_quantize_per_token_cute_dsl(
     - E2M1 output format (4-bit, 2 values per byte)
     - Supports 128x4, 8x4, and linear scale-factor layouts
 
-    The kernel is compiled per specialization ``(K, dtype, sf_layout, pdl,
-    4over6/fast-math, out_scale, grouping, threads, threads_per_row)`` and
-    reuses the compiled kernel across varying ``M`` values that select the same
-    CTA geometry ``(threads, threads_per_row)``; crossing into a different CTA
-    geometry bucket selects or compiles another specialization.
+    The kernel is compiled per specialization ``(K, dtype, sf_layout,
+    enable_pdl, nvfp4_4over6, fast_math, out_scale is not None,
+    valid_rows is not None, rows_per_group, sf_rows_per_group, threads,
+    threads_per_row)`` and reuses the compiled kernel across varying ``M``
+    values that select the same CTA geometry ``(threads, threads_per_row)``;
+    crossing into a different CTA geometry bucket selects or compiles another
+    specialization.
 
     Parameters
     ----------
