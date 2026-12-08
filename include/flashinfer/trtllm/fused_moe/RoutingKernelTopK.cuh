@@ -83,7 +83,7 @@ struct TopKRedType {
     // lexicographic 64-bit max -- bit-identical to cg::reduce, used as the fallback
     // when fast redux is unavailable.
 #ifdef __CUDA_ARCH__
-    static constexpr bool hasFastRedux = (__CUDA_ARCH__ / 100) >= 10;
+    static constexpr bool hasFastRedux = (__CUDA_ARCH__ / 100) >= 9;
 #else
     static constexpr bool hasFastRedux = false;
 #endif
@@ -263,6 +263,199 @@ struct Sort<4, RedType> {
     TOPK_SWAP(0, 1);
     TOPK_SWAP(2, 3);
     TOPK_SWAP(1, 2);
+  }
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void topkSort3DpxU32(uint32_t& a, uint32_t& b, uint32_t& c) {
+  uint32_t const x = a;
+  uint32_t const y = b;
+  uint32_t const z = c;
+  uint32_t const hi = __vimax3_u32(x, y, z);
+  uint32_t const lo = __vimin3_u32(x, y, z);
+  uint32_t t, mid;
+  asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(t) : "r"(x), "r"(y), "r"(z));
+  asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(mid) : "r"(t), "r"(hi), "r"(lo));
+  a = hi;
+  b = mid;
+  c = lo;
+}
+#endif
+
+template <typename RedType>
+struct Sort<8, RedType> {
+  static __device__ void run(RedType* topK) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (sizeof(typename RedType::TypeCmp) == 4) {
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
+      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
+      TOPK_SWAP(6, 7);
+      TOPK_SWAP(0, 3);
+      topkSort3DpxU32(topK[1].compVal, topK[4].compVal, topK[6].compVal);
+      topkSort3DpxU32(topK[2].compVal, topK[5].compVal, topK[7].compVal);
+      topkSort3DpxU32(topK[2].compVal, topK[3].compVal, topK[4].compVal);
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
+      topkSort3DpxU32(topK[4].compVal, topK[5].compVal, topK[6].compVal);
+      return;
+    }
+#endif
+    // Optimal 19-comparator sorting network (vs 24-comparator bitonic).
+    TOPK_SWAP(0, 2);
+    TOPK_SWAP(1, 3);
+    TOPK_SWAP(4, 6);
+    TOPK_SWAP(5, 7);
+    TOPK_SWAP(0, 4);
+    TOPK_SWAP(1, 5);
+    TOPK_SWAP(2, 6);
+    TOPK_SWAP(3, 7);
+    TOPK_SWAP(0, 1);
+    TOPK_SWAP(2, 3);
+    TOPK_SWAP(4, 5);
+    TOPK_SWAP(6, 7);
+    TOPK_SWAP(2, 4);
+    TOPK_SWAP(3, 5);
+    TOPK_SWAP(1, 4);
+    TOPK_SWAP(3, 6);
+    TOPK_SWAP(1, 2);
+    TOPK_SWAP(3, 4);
+    TOPK_SWAP(5, 6);
+  }
+};
+
+template <typename RedType>
+struct Sort<12, RedType> {
+  static __device__ void run(RedType* topK) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (sizeof(typename RedType::TypeCmp) == 4) {
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
+      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
+      topkSort3DpxU32(topK[6].compVal, topK[7].compVal, topK[8].compVal);
+      topkSort3DpxU32(topK[9].compVal, topK[10].compVal, topK[11].compVal);
+      topkSort3DpxU32(topK[0].compVal, topK[5].compVal, topK[10].compVal);
+      topkSort3DpxU32(topK[1].compVal, topK[6].compVal, topK[11].compVal);
+      topkSort3DpxU32(topK[2].compVal, topK[4].compVal, topK[8].compVal);
+      topkSort3DpxU32(topK[3].compVal, topK[7].compVal, topK[9].compVal);
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[3].compVal);
+      topkSort3DpxU32(topK[2].compVal, topK[6].compVal, topK[7].compVal);
+      topkSort3DpxU32(topK[4].compVal, topK[5].compVal, topK[9].compVal);
+      topkSort3DpxU32(topK[8].compVal, topK[10].compVal, topK[11].compVal);
+      TOPK_SWAP(1, 2);
+      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[6].compVal);
+      topkSort3DpxU32(topK[5].compVal, topK[7].compVal, topK[8].compVal);
+      TOPK_SWAP(9, 10);
+      topkSort3DpxU32(topK[2].compVal, topK[3].compVal, topK[4].compVal);
+      TOPK_SWAP(5, 6);
+      topkSort3DpxU32(topK[7].compVal, topK[8].compVal, topK[9].compVal);
+      return;
+    }
+#endif
+    topkSortBatcher<0, 16, 12, RedType>(topK);
+  }
+};
+
+template <typename RedType>
+struct Sort<16, RedType> {
+  static __device__ void run(RedType* topK) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (sizeof(typename RedType::TypeCmp) == 4) {
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
+      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
+      TOPK_SWAP(6, 7);
+      topkSort3DpxU32(topK[8].compVal, topK[9].compVal, topK[10].compVal);
+      topkSort3DpxU32(topK[11].compVal, topK[12].compVal, topK[13].compVal);
+      TOPK_SWAP(14, 15);
+      TOPK_SWAP(0, 3);
+      topkSort3DpxU32(topK[1].compVal, topK[4].compVal, topK[6].compVal);
+      topkSort3DpxU32(topK[2].compVal, topK[5].compVal, topK[7].compVal);
+      TOPK_SWAP(8, 11);
+      topkSort3DpxU32(topK[9].compVal, topK[12].compVal, topK[14].compVal);
+      topkSort3DpxU32(topK[10].compVal, topK[13].compVal, topK[15].compVal);
+      topkSort3DpxU32(topK[2].compVal, topK[3].compVal, topK[4].compVal);
+      topkSort3DpxU32(topK[10].compVal, topK[11].compVal, topK[12].compVal);
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
+      topkSort3DpxU32(topK[4].compVal, topK[5].compVal, topK[6].compVal);
+      topkSort3DpxU32(topK[8].compVal, topK[9].compVal, topK[10].compVal);
+      topkSort3DpxU32(topK[12].compVal, topK[13].compVal, topK[14].compVal);
+      TOPK_SWAP(0, 10);
+      TOPK_SWAP(1, 9);
+      TOPK_SWAP(2, 8);
+      TOPK_SWAP(4, 15);
+      TOPK_SWAP(5, 14);
+      TOPK_SWAP(6, 13);
+      TOPK_SWAP(7, 12);
+      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
+      topkSort3DpxU32(topK[3].compVal, topK[6].compVal, topK[10].compVal);
+      topkSort3DpxU32(topK[4].compVal, topK[7].compVal, topK[9].compVal);
+      topkSort3DpxU32(topK[5].compVal, topK[8].compVal, topK[11].compVal);
+      TOPK_SWAP(12, 15);
+      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
+      topkSort3DpxU32(topK[6].compVal, topK[7].compVal, topK[8].compVal);
+      topkSort3DpxU32(topK[9].compVal, topK[10].compVal, topK[11].compVal);
+      topkSort3DpxU32(topK[12].compVal, topK[13].compVal, topK[14].compVal);
+      return;
+    }
+#endif
+    // Optimal 60-comparator Green sorting network (vs 80-comparator bitonic).
+    TOPK_SWAP(0, 1);
+    TOPK_SWAP(2, 3);
+    TOPK_SWAP(4, 5);
+    TOPK_SWAP(6, 7);
+    TOPK_SWAP(8, 9);
+    TOPK_SWAP(10, 11);
+    TOPK_SWAP(12, 13);
+    TOPK_SWAP(14, 15);
+    TOPK_SWAP(0, 2);
+    TOPK_SWAP(1, 3);
+    TOPK_SWAP(4, 6);
+    TOPK_SWAP(5, 7);
+    TOPK_SWAP(8, 10);
+    TOPK_SWAP(9, 11);
+    TOPK_SWAP(12, 14);
+    TOPK_SWAP(13, 15);
+    TOPK_SWAP(0, 4);
+    TOPK_SWAP(1, 5);
+    TOPK_SWAP(2, 6);
+    TOPK_SWAP(3, 7);
+    TOPK_SWAP(8, 12);
+    TOPK_SWAP(9, 13);
+    TOPK_SWAP(10, 14);
+    TOPK_SWAP(11, 15);
+    TOPK_SWAP(0, 8);
+    TOPK_SWAP(1, 9);
+    TOPK_SWAP(2, 10);
+    TOPK_SWAP(3, 11);
+    TOPK_SWAP(4, 12);
+    TOPK_SWAP(5, 13);
+    TOPK_SWAP(6, 14);
+    TOPK_SWAP(7, 15);
+    TOPK_SWAP(5, 10);
+    TOPK_SWAP(6, 9);
+    TOPK_SWAP(3, 12);
+    TOPK_SWAP(13, 14);
+    TOPK_SWAP(7, 11);
+    TOPK_SWAP(1, 2);
+    TOPK_SWAP(4, 8);
+    TOPK_SWAP(1, 4);
+    TOPK_SWAP(7, 13);
+    TOPK_SWAP(2, 8);
+    TOPK_SWAP(11, 14);
+    TOPK_SWAP(2, 4);
+    TOPK_SWAP(5, 6);
+    TOPK_SWAP(9, 10);
+    TOPK_SWAP(11, 13);
+    TOPK_SWAP(3, 8);
+    TOPK_SWAP(7, 12);
+    TOPK_SWAP(6, 8);
+    TOPK_SWAP(10, 12);
+    TOPK_SWAP(3, 5);
+    TOPK_SWAP(7, 9);
+    TOPK_SWAP(3, 4);
+    TOPK_SWAP(5, 6);
+    TOPK_SWAP(7, 8);
+    TOPK_SWAP(9, 10);
+    TOPK_SWAP(11, 12);
+    TOPK_SWAP(6, 7);
+    TOPK_SWAP(8, 9);
   }
 };
 

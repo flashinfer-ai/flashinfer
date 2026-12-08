@@ -472,6 +472,59 @@ def test_logit_bias_ties_select_lower_index(num_tokens, num_experts, top_k):
     )
 
 
+@pytest.mark.parametrize(
+    "routing_method,num_experts,top_k,logits_dtype",
+    [
+        (RoutingMethodType.Renormalize, 256, 8, torch.float32),
+        (RoutingMethodType.Renormalize, 256, 8, torch.bfloat16),
+        (RoutingMethodType.LogitBiasSigmoidRenorm, 384, 8, torch.float32),
+        (RoutingMethodType.Renormalize, 512, 16, torch.float32),
+        (RoutingMethodType.Renormalize, 512, 16, torch.bfloat16),
+    ],
+)
+def test_hot_lane_zero_one_routing(routing_method, num_experts, top_k, logits_dtype):
+    """Exhaustive 0-1 verification of lane Sort<N> (N = num_experts // 32) and
+    warp redux across all 2^N binary masks with lower-index tie-breaking."""
+    n_chunks = num_experts // 32
+    num_masks = 1 << n_chunks
+    chunk_size = 16384
+    bias = (
+        torch.zeros(num_experts, dtype=logits_dtype, device="cuda")
+        if routing_method == RoutingMethodType.LogitBiasSigmoidRenorm
+        else None
+    )
+    bit_shifts = torch.arange(n_chunks, device="cuda")
+    cand_ids = torch.cat(
+        [
+            torch.arange(0, num_experts, 32, device="cuda"),
+            torch.arange(1, top_k + 1, device="cuda"),
+        ]
+    )
+    id_order = torch.argsort(cand_ids)
+    sorted_cand_ids = cand_ids[id_order]
+
+    for start in range(0, num_masks, chunk_size):
+        end = min(start + chunk_size, num_masks)
+        count = end - start
+        batch = max(count, 1536)
+        masks = torch.arange(start, end, device="cuda")
+        bits = ((masks[:, None] >> bit_shifts) & 1).to(torch.float32)
+
+        logits = torch.ones((batch, num_experts), dtype=logits_dtype, device="cuda")
+        logits[:count, ::32] = (bits * 2.0).to(logits_dtype)
+        result = trtllm_gen_routing(logits, bias, routing_method, top_k)
+
+        cand_vals = torch.cat(
+            [bits * 2.0, torch.ones((count, top_k), device="cuda")], dim=1
+        )
+        val_order = torch.argsort(
+            cand_vals[:, id_order], dim=1, descending=True, stable=True
+        )[:, :top_k]
+        want = torch.sort(sorted_cand_ids[val_order], dim=1).values
+        got = torch.sort(result.topk_ids[:count].long(), dim=1).values
+        assert torch.equal(got, want)
+
+
 @pytest.mark.parametrize("num_tokens", [8, 150, 768, 4096])
 @pytest.mark.parametrize("num_experts,top_k", [(128, 8), (512, 22)])
 def test_logit_bias_masked_experts(num_tokens, num_experts, top_k):
