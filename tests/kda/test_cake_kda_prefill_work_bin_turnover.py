@@ -112,6 +112,7 @@ def _stub_registry(monkeypatch, arch, *, work_bins=None, fold=None, turn=None):
         jit, "FACTORIES", {arch: {NAME: {jit._key((32,), {"a": 1}): "row_module"}}}
     )
     monkeypatch.setattr(jit, "_RENDERED_HEAD_ROUTES", {arch: {}})
+    monkeypatch.setattr(jit, "_RENDERED_SCAN_BODY_ROUTES", {arch: {}})
     monkeypatch.setattr(jit, "_RENDERED_WORK_BIN_ROUTES", {arch: work_bins or {}})
     monkeypatch.setattr(jit, "_RENDERED_FOLD_ROUTES", {arch: fold or {}})
     monkeypatch.setattr(jit, "_RENDERED_WORK_BIN_TURN_ROUTES", {arch: turn or {}})
@@ -284,6 +285,7 @@ def _stub_routes(monkeypatch, arch, **tables):
     for table in (
         "_RENDERED_ROUTES",
         "_RENDERED_HEAD_ROUTES",
+        "_RENDERED_SCAN_BODY_ROUTES",
         "_RENDERED_MERGE_ROUTES",
         "_RENDERED_WORK_BIN_ROUTES",
         "_RENDERED_OWNER_HELPER_ROUTES",
@@ -338,11 +340,12 @@ def test_turnover_build_only_where_the_factory_takes_the_work_binned_program(
     monkeypatch, arch
 ):
     """The turnover build replaces exactly the program ``_factory`` would take
-    with work bins: never an owner/helper (pooled) or head-routed program, nor
-    a module without a work-binned build."""
+    with work bins: never an owner/helper (pooled), scan-body or head-routed
+    program, nor a module without a work-binned build."""
     full = dict(
         _RENDERED_ROUTES={"row_module": "routed"},
         _RENDERED_HEAD_ROUTES={"row_module": {12: ["banded", 8]}},
+        _RENDERED_SCAN_BODY_ROUTES={"row_module": {"split_k": ["split", 32]}},
         _RENDERED_WORK_BIN_ROUTES={"row_module": "bins"},
         _RENDERED_OWNER_HELPER_ROUTES={"row_module": "owner_helper"},
         _RENDERED_OWNER_HELPER_POOL_ROUTES={"row_module": "pool"},
@@ -354,20 +357,23 @@ def test_turnover_build_only_where_the_factory_takes_the_work_binned_program(
         for owner_helper in (False, True):
             for pool in (False, True):
                 for heads in (None, 12):
-                    call = dict(
-                        route_work_bins=work_bins,
-                        owner_helper=owner_helper,
-                        owner_helper_pool=pool,
-                        route_heads=heads,
-                    )
-                    turn = runtime._work_bin_turnover_program(NAME, 32, a=1, **call)
-                    taken = jit._factory(NAME, 32, a=1, **call).name
-                    if turn is not None:
-                        named += 1
-                        assert (turn, taken) == ("turn", "bins"), call
-                    if taken != "bins":
-                        assert turn is None, call
-    assert named == 1  # work bins, no owner/helper, no pool, no head route
+                    for body in (None, "split_k"):
+                        call = dict(
+                            route_work_bins=work_bins,
+                            owner_helper=owner_helper,
+                            owner_helper_pool=pool,
+                            route_heads=heads,
+                            scan_body=body,
+                        )
+                        turn = runtime._work_bin_turnover_program(NAME, 32, a=1, **call)
+                        taken = jit._factory(NAME, 32, a=1, **call).name
+                        if turn is not None:
+                            named += 1
+                            assert (turn, taken) == ("turn", "bins"), call
+                        if taken != "bins":
+                            assert turn is None, call
+    # work bins, no owner/helper, no pool, no head route, no scan body
+    assert named == 1
     plain = dict(route_work_bins=True)
     assert runtime._work_bin_turnover_program(NAME, 32, a=1, **plain) == "turn"
     # A turnover build without the module's work-binned build is never taken.
@@ -476,6 +482,11 @@ def test_turnover_programs_of_the_loader(monkeypatch, arch):
         for by_heads in jit._RENDERED_HEAD_ROUTES[arch].values()
         for program, _ in by_heads.values()
     }
+    bodies = {
+        program
+        for by_body in jit._RENDERED_SCAN_BODY_ROUTES[arch].values()
+        for program, _ in by_body.values()
+    }
     monkeypatch.setattr(runtime, "detect_gpu_arch", lambda *args, **kwargs: arch)
     rows = jit.FACTORIES[arch][NAME]
     for module, program in turn.items():
@@ -483,6 +494,7 @@ def test_turnover_programs_of_the_loader(monkeypatch, arch):
         assert program != others["_RENDERED_WORK_BIN_ROUTES"][module]
         assert arch in jit._RENDERED_MODULES[program]["arches"]
         assert program not in heads
+        assert program not in bodies
         for table, by_module in others.items():
             assert program not in by_module.values(), (table, program)
             if table in (

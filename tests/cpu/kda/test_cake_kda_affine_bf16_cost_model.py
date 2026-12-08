@@ -32,10 +32,11 @@ PARTS = [
     pytest.param("sm_103a", 152, id="sm_103a-152"),
 ]
 
-# (sequences, heads, scan route): the body the scan takes at a load. None is
-# the row-per-warp body (32 CTAs of 4 state rows per sequence-head); 12 and 16
-# route the banded bodies (11 CTAs of 12 rows, 8 CTAs of 16 rows). Measured
-# scan kernel us of the forced composite, row-per-warp / route 12 / route 16:
+# (sequences, heads, scan body): the body the scan takes at a load. ``rpw`` is
+# the row-per-warp body (32 CTAs of 4 state rows per sequence-head); ``band12``
+# and ``band16`` are the banded bodies of head-count routes 12 and 16 (11 CTAs
+# of 12 rows, 8 CTAs of 16 rows). Measured scan kernel us of the forced
+# composite, row-per-warp / route 12 / route 16:
 #
 #   shape        B200                  GB300
 #   1x8192 H4    41.2 / 49.7 / 56.4    38.0 / 47.1 / 53.1
@@ -44,12 +45,20 @@ PARTS = [
 #   1x8192 H24   33.2 / 14.2 / 16.9    30.4 / 13.4 / 15.8
 #   1x8192 H32   27.6 / 11.6 / 10.4    24.6 / 11.0 / 9.9
 BODIES = [
-    pytest.param(1, 4, None, id="1x-h4"),
-    pytest.param(1, 8, 12, id="1x-h8"),
-    pytest.param(2, 8, 16, id="2x-h8"),
-    pytest.param(1, 24, 12, id="1x-h24"),
-    pytest.param(1, 32, 16, id="1x-h32"),
+    pytest.param(1, 4, "rpw", id="1x-h4"),
+    pytest.param(1, 8, "band12", id="1x-h8"),
+    pytest.param(2, 8, "band16", id="2x-h8"),
+    pytest.param(1, 24, "band12", id="1x-h24"),
+    pytest.param(1, 32, "band16", id="1x-h32"),
 ]
+
+
+def _body_name(route_heads, scan_body):
+    """The ``AFFINE_SCAN_MODEL_US`` key of the routes ``_affine_scan_body`` returns."""
+    if scan_body is not None:
+        return scan_body
+    return "rpw" if route_heads is None else f"band{route_heads}"
+
 
 # (lengths, heads, composite is faster). Measured composite / sequential, us:
 #
@@ -99,32 +108,80 @@ def test_model_kind_follows_the_gate_state_and_rows() -> None:
 
 
 def test_scan_model_prices_the_routed_bodies() -> None:
-    # The row-per-warp body and every banded body of the head-count routes.
+    # The row-per-warp body and every banded body of the head-count routes;
+    # every other term prices a body of the scan-body routes (a scan body
+    # without terms is never taken).
+    registry = runtime._kda_registry
     for arch, (_, windows) in runtime.AFFINE_SCAN_MODEL_US.items():
-        routed = {
-            ctas
-            for by_heads in runtime._kda_registry._RENDERED_HEAD_ROUTES[arch].values()
-            for _, ctas in by_heads.values()
+        banded = {
+            f"band{heads}"
+            for by_heads in registry._RENDERED_HEAD_ROUTES[arch].values()
+            for heads in by_heads
         }
-        assert set(windows) == routed | {32}, arch
+        scan_bodies = {
+            body
+            for by_body in registry._RENDERED_SCAN_BODY_ROUTES[arch].values()
+            for body in by_body
+        }
+        assert not scan_bodies & (banded | {"rpw"}), arch
+        assert banded | {"rpw"} <= set(windows), arch
+        assert set(windows) <= banded | {"rpw"} | scan_bodies, arch
 
 
 @pytest.mark.parametrize(("arch", "sm_count"), PARTS)
-@pytest.mark.parametrize(("sequences", "heads", "route_heads"), BODIES)
+@pytest.mark.parametrize(("sequences", "heads", "body"), BODIES)
 def test_scan_takes_the_measured_fastest_body(
-    arch, sm_count, sequences, heads, route_heads
+    arch, sm_count, sequences, heads, body
 ) -> None:
-    body, window_us = runtime._affine_scan_body(
+    route_heads, scan_body, window_us = runtime._affine_scan_body(
         arch, num_sequences=sequences, num_heads=heads, sm_count=sm_count
     )
-    assert body == route_heads
+    assert _body_name(route_heads, scan_body) == body
     assert window_us is not None and window_us > 0
 
 
 def test_scan_without_a_model_keeps_the_head_count() -> None:
     body = runtime._affine_scan_body
-    assert body(None, num_sequences=2, num_heads=8, sm_count=148) == (8, None)
-    assert body("sm_90a", num_sequences=1, num_heads=16, sm_count=132) == (16, None)
+    assert body(None, num_sequences=2, num_heads=8, sm_count=148) == (8, None, None)
+    assert body("sm_90a", num_sequences=1, num_heads=16, sm_count=132) == (
+        16,
+        None,
+        None,
+    )
+
+
+@pytest.mark.parametrize(("arch", "sm_count"), PARTS)
+def test_scan_takes_a_priced_scan_body_when_it_is_cheapest(
+    monkeypatch, arch, sm_count
+) -> None:
+    # One sequence at 4 heads puts one CTA of every body on an SM, so a body's
+    # window is its first term: the row-per-warp body is the cheapest routed
+    # one. A scan body of the plain scan module is priced by its name.
+    monkeypatch.setattr(
+        runtime._kda_registry,
+        "_RENDERED_SCAN_BODY_ROUTES",
+        {arch: {"cake_kda_bf16_b38d251875e94cb4aaa6": {"split_k": ["program", 32]}}},
+    )
+    fixed, windows = runtime.AFFINE_SCAN_MODEL_US[arch]
+    first, further = windows["rpw"]
+    load = dict(num_sequences=1, num_heads=4, sm_count=sm_count)
+
+    # Without terms the scan body is never taken.
+    assert runtime._affine_scan_body(arch, **load) == (None, None, first)
+    # Cheaper than every other body: taken through its scan-body route.
+    priced = {**windows, "split_k": (first - 0.25, further)}
+    monkeypatch.setitem(runtime.AFFINE_SCAN_MODEL_US, arch, (fixed, priced))
+    route_heads, scan_body, window_us = runtime._affine_scan_body(arch, **load)
+    assert (route_heads, scan_body) == (None, "split_k")
+    assert window_us == pytest.approx(first - 0.25)
+    # A tie keeps the row-per-warp body, the first one.
+    tied = {**windows, "split_k": (first, further)}
+    monkeypatch.setitem(runtime.AFFINE_SCAN_MODEL_US, arch, (fixed, tied))
+    assert runtime._affine_scan_body(arch, **load) == (None, None, first)
+    # At a load where a banded body is cheaper, the banded body stays.
+    load = dict(num_sequences=1, num_heads=32, sm_count=sm_count)
+    monkeypatch.setitem(runtime.AFFINE_SCAN_MODEL_US, arch, (fixed, priced))
+    assert runtime._affine_scan_body(arch, **load)[:2] == (16, None)
 
 
 @pytest.mark.parametrize(("arch", "sm_count"), PARTS)

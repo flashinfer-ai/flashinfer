@@ -8,7 +8,8 @@ binding of every shipped module is rendered from ``cake_kda_prefill_binding``
 into the generated-source directory when its JIT spec is created; a generated
 program (``_RENDERED_MODULES``) ships its own binding, and ``_RENDERED_ROUTES``
 points the factory rows of the modules it replaces at it (``_RENDERED_HEAD_ROUTES``
-per head count where a program's build depends on it, ``_RENDERED_WORK_BIN_ROUTES``
+per head count where a program's build depends on it, ``_RENDERED_SCAN_BODY_ROUTES``
+for another body of a split scan that a call names, ``_RENDERED_WORK_BIN_ROUTES``
 for launches that ask for a program built with work bins,
 ``_RENDERED_OWNER_HELPER_ROUTES`` for the owner/helper build a call selects when the
 device holds its grid, ``_RENDERED_OWNER_HELPER_POOL_ROUTES`` for its pooled build,
@@ -5707,7 +5708,7 @@ _RENDERED_ROUTES = {
 # banded split scans, one CTA per band of state rows). ``_factory`` prefers this
 # table when the call names its head count; another head count keeps the
 # ``_RENDERED_ROUTES`` program.
-_RENDERED_HEAD_ROUTES = {
+_RENDERED_HEAD_ROUTES: dict[str, dict[str, dict[int, list[str | int]]]] = {
     "sm_100a": {
         "cake_kda_bf16_4e7e4609dadc8f6bcdfe": {
             12: ["cake_kda_prefill_d5ad43b36f4231ea0531", 11],
@@ -5728,6 +5729,15 @@ _RENDERED_HEAD_ROUTES = {
             16: ["cake_kda_prefill_1e06c9977a863d78a20d", 8],
         },
     },
+}
+
+# architecture -> shipped module -> scan body -> [generated program, CTAs per
+# sequence-head]: another body of a split scan, which writes other bits than the
+# module's other programs. ``_factory`` takes it when the call names that body
+# (``scan_body``); a module without that body keeps its other routes.
+_RENDERED_SCAN_BODY_ROUTES: dict[str, dict[str, dict[str, list[str | int]]]] = {
+    "sm_100a": {},
+    "sm_103a": {},
 }
 
 # architecture -> shipped module -> the generated build of a chain-route
@@ -7054,8 +7064,12 @@ class PreparedKernel:
     """
 
     #: CTAs per (sequence, head) of a program routed by head count
-    #: (``_RENDERED_HEAD_ROUTES``); ``None`` for every other module.
+    #: (``_RENDERED_HEAD_ROUTES``) or by scan body (``_RENDERED_SCAN_BODY_ROUTES``);
+    #: ``None`` for every other module.
     ctas_per_head = None
+    #: The scan body of a program routed by scan body
+    #: (``_RENDERED_SCAN_BODY_ROUTES``); ``None`` for every other module.
+    scan_body = None
     #: Whether the program is an owner/helper build
     #: (``_RENDERED_OWNER_HELPER_ROUTES``): its grid is ``tasks * (1 + helpers)``
     #: CTAs, all resident at once, and it takes a zeroed packet ring.
@@ -7239,6 +7253,7 @@ def _factory(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -7248,7 +7263,11 @@ def _factory(
 
     ``route_heads`` is the head count of the call: a module the head-count
     routes name at that count resolves to that program, whose launch grid is
-    ``ctas_per_head`` CTAs per (sequence, head). ``route_work_bins`` asks for
+    ``ctas_per_head`` CTAs per (sequence, head). ``scan_body`` names a body of
+    a split scan: a module the scan-body routes name with that body resolves
+    to that program, whose launch grid is ``ctas_per_head`` CTAs per
+    (sequence, head) (the returned kernel's ``scan_body`` names it); a module
+    without that body keeps its other routes. ``route_work_bins`` asks for
     the module's program built with work bins, where the work-bin routes name
     one (its record sets ``work_bins``). ``owner_helper`` asks for the
     owner/helper program of the module; a module without one keeps its route
@@ -7278,6 +7297,13 @@ def _factory(
             kernel = PreparedKernel(program, arch)
             kernel.owner_helper = True
             return kernel
+    by_body = _RENDERED_SCAN_BODY_ROUTES.get(arch, {}).get(module, {})
+    if scan_body in by_body:
+        program, ctas_per_head = by_body[scan_body]
+        kernel = PreparedKernel(program, arch)
+        kernel.ctas_per_head = int(ctas_per_head)
+        kernel.scan_body = scan_body
+        return kernel
     by_heads = _RENDERED_HEAD_ROUTES.get(arch, {}).get(module, {})
     if route_heads in by_heads:
         program, ctas_per_head = by_heads[route_heads]
