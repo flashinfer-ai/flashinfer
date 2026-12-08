@@ -62,6 +62,11 @@ def qsa_forward(
     block_size : int
         Must be 4. Block numbering restarts at each packed sequence boundary.
 
+    backend : str
+        Backend to use: ``"cudnn"`` (default) or the explicitly selected
+        experimental ``"qsa_ptx"`` backend, qualified only on B300 SM103
+        with 148 SMs. Other values raise ``ValueError``.
+
     Returns
     -------
     out : torch.Tensor
@@ -155,6 +160,11 @@ def qsa_indexed_forward(
         device-value rules are a caller contract, not host-side checks.
     scale : float
         Finite attention score scale, default ``1 / sqrt(256)``.
+
+    backend : str
+        Backend to use: ``"cudnn"`` (default) or the explicitly selected
+        experimental ``"qsa_ptx"`` backend, qualified only on B300 SM103
+        with 148 SMs. Other values raise ``ValueError``.
 
     Returns
     -------
