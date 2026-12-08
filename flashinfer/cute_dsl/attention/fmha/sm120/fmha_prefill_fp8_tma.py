@@ -65,6 +65,9 @@ from cutlass.experimental import primitives as prims
 # disclosure or distribution of this material and related documentation
 # without an express license agreement from NVIDIA CORPORATION or
 # its affiliates is strictly prohibited.
+#
+# License review: confirm the proposed Apache-2.0 scope for the helper block
+# and retain applicable BSD-3-Clause and MIT notices.
 
 SUPPORTED_PAGE_SIZES = (16, 32, 64, 128)
 

@@ -10,6 +10,9 @@
  * its affiliates is strictly prohibited.
  */
 
+// License review: confirm Apache-2.0 coverage for the TMA wrappers and cuDNN
+// descriptor types before replacing the existing notice.
+
 #pragma once
 
 namespace flashinfer {
