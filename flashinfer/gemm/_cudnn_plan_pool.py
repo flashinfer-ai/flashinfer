@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 
 from ._cudnn_plan_build import (
     _FRAME_HEADER,
@@ -142,6 +143,7 @@ class CudnnPlanBuildPool:
         # A forked child inherits this object (possibly with the lock held by
         # another thread of the parent); only the creating process uses it.
         self._owner_pid = os.getpid()
+        _live_pools.add(self)
 
     def __enter__(self) -> "CudnnPlanBuildPool":
         return self
@@ -326,6 +328,39 @@ class CudnnPlanBuildPool:
         with self._lock:
             self._stop(kill=False)
             self._workers.clear()
+
+
+# Pools with workers that a forked child may inherit. Weak: the autotune scope
+# owns each pool, this only lets the fork hook find them.
+_live_pools: "weakref.WeakSet[CudnnPlanBuildPool]" = weakref.WeakSet()
+
+
+def _release_inherited_pipes(pool) -> None:
+    # The child's copies of the workers' stdin pipes would keep them from
+    # seeing EOF when the parent stops them. Point the descriptors at
+    # /dev/null instead of closing them: the inherited file objects close
+    # them again later, which must not hit a reused descriptor number.
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        for proc in pool._all_processes():
+            for stream in (proc.stdin, proc.stdout):
+                with contextlib.suppress(OSError, ValueError, AttributeError):
+                    os.dup2(devnull, stream.fileno())
+    finally:
+        os.close(devnull)
+
+
+def _release_pipes_after_fork() -> None:
+    # A child forked during tuning (fork without exec) keeps the parent's pool
+    # through its copy of the autotune scope; _owner_pid stops it from using
+    # the workers, and this lets the parent's workers still see EOF.
+    for pool in list(_live_pools):
+        with contextlib.suppress(OSError):
+            _release_inherited_pipes(pool)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_release_pipes_after_fork)
 
 
 # Set by a pool failure: later tuning contexts build in-process without

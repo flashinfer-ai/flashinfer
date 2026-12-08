@@ -445,3 +445,40 @@ def test_bad_env_value_warns_once(monkeypatch, caplog):
         assert pool_mod.get_cudnn_plan_build_pool() is None
         assert pool_mod.get_cudnn_plan_build_pool() is None
     assert caplog.text.count(pool_mod.ENV_VAR) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_live_forked_child_does_not_block_scope_exit(fake_cmd, monkeypatch):
+    # A child forked during tuning inherits the workers' stdin pipes. Unless it
+    # drops them, the workers never see EOF when the scope exits, and the stop
+    # deadline kills them (return code -9) instead of letting them exit.
+    release_r, release_w = os.pipe()
+    pid = None
+    try:
+        with tuning_resources_scope():
+            pool = _scoped_pool(monkeypatch, fake_cmd, "ok", workers="3")
+            assert pool.build(SPEC, device_index=0, heur_modes=[0]) is not None
+            procs = pool._all_processes()
+            pid = os.fork()
+            if pid == 0:
+                os.close(release_w)
+                os.read(release_r, 1)  # alive until the parent has shut down
+                os._exit(0)
+        assert [p.returncode for p in procs] == [0] * len(procs)
+    finally:
+        os.close(release_r)
+        os.close(release_w)
+        if pid:
+            assert _wait_child(pid, 10) == 0
+
+
+def test_live_pool_registry_does_not_keep_pools_alive(fake_cmd):
+    import gc
+    import weakref
+
+    pool = _pool(fake_cmd, "ok")
+    assert pool in pool_mod._live_pools
+    ref = weakref.ref(pool)
+    del pool
+    gc.collect()
+    assert ref() is None
