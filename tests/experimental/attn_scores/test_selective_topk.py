@@ -7,8 +7,10 @@
 
 import importlib.util
 import math
+import os
 import subprocess
 import sys
+import textwrap
 from itertools import product
 
 import pytest
@@ -210,6 +212,100 @@ def test_selective_aligned_extent_invalid_prefix_fails_closed_on_replay():
     assert op.error.item() & 4
     assert op.repair_error.item() == 0
     assert torch.all(result == -1)
+
+
+_CACHED_RUN = """
+    import sys
+
+    import cutlass.cute as cute
+    import torch
+
+    rows, keys, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+    compile_kernel, compiles = cute.compile, []
+
+
+    def counted(*args, **kwargs):
+        compiles.append(1)
+        return compile_kernel(*args, **kwargs)
+
+
+    cute.compile = counted
+    from flashinfer.attn_scores import FP8MQATopKWrapper
+
+    heads, generator = 64, torch.Generator().manual_seed(rows + keys)
+    q = torch.randn((rows, heads, 128), generator=generator).to(torch.float8_e4m3fn)
+    k = torch.randn((keys, 128), generator=generator).to(torch.float8_e4m3fn)
+    weights = torch.rand((rows, heads), generator=generator)
+    scales = torch.rand(keys, generator=generator) + 0.5
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=heads,
+        top_k=512,
+        max_context_length=12288,
+        max_chunk_size=256,
+        max_batch_size=1,
+        num_keys=keys,
+        device="cuda",
+    )
+    op.plan(
+        torch.tensor([0, rows], dtype=torch.int32, device="cuda"),
+        torch.tensor([0, keys], dtype=torch.int32, device="cuda"),
+        num_query_rows=rows,
+    )
+    selected = op.run(q.cuda(), weights.cuda(), k.cuda(), k_scale=scales.cuda())
+    torch.cuda.synchronize()
+    assert op.error.item() == op.repair_error.item() == 0
+    torch.save(
+        dict(q=q, k=k, weights=weights, scales=scales, selected=selected.cpu(),
+             compiles=len(compiles)),
+        path,
+    )
+"""
+
+
+@_requires_selective_sm100
+def test_wrapper_kernels_load_from_disk_in_new_processes(tmp_path):
+    """A fresh process loads every kernel from disk, also for new Q and K extents.
+
+    Q and K rows are dynamic kernel dimensions. The selection policy and the
+    candidate arena width still follow the K extent in steps; the extents below
+    stay in one step, so they must reuse the cold process's kernels.
+    """
+    env = dict(os.environ, FLASHINFER_WORKSPACE_BASE=str(tmp_path / "workspace"))
+    for name in ("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "FLASHINFER_DISABLE_JIT"):
+        env.pop(name, None)
+
+    def run(label, rows, keys):
+        path = tmp_path / f"{label}.pt"
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent(_CACHED_RUN),
+                str(rows),
+                str(keys),
+                str(path),
+            ],
+            env=env,
+            check=True,
+            timeout=1800,
+        )
+        result = torch.load(path)
+        expected = _rows(
+            result["q"].cuda(),
+            result["weights"].cuda(),
+            result["k"].cuda(),
+            result["scales"].cuda(),
+            [rows],
+            [keys],
+            1,
+        )
+        _check_selection(result["selected"].cuda(), expected, 512)
+        return result["compiles"]
+
+    assert run("cold", 256, 8192) > 0
+    assert run("hit", 256, 8192) == 0
+    assert run("new_extents", 192, 10240) == 0
 
 
 @pytest.mark.parametrize("encoding", ["fp8", "mxfp4"])
