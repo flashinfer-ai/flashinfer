@@ -3656,8 +3656,9 @@ def test_raster_placements_share_one_compiled_object_and_the_bits():
         a_m = api.grouped_gemm(x_perm, w.w1i, counts, base, w.chain1)
         a_n = api.grouped_gemm(x_perm, w.w1i, counts, twin, w.chain1)
         assert torch.equal(bits(a_m), bits(a_n))
+        # two objects (GEMM1's chain, GEMM2's), each asked of the loader once: a twin never asks again
         grouped = [n for n in names if n.startswith("grouped_bf16_")]
-        assert len(set(grouped)) == 2 and all(
+        assert len(grouped) == len(set(grouped)) == 2 and all(
             re.search(r"_r[mn](_|$)", n) is None for n in grouped
         ), names
     finally:
