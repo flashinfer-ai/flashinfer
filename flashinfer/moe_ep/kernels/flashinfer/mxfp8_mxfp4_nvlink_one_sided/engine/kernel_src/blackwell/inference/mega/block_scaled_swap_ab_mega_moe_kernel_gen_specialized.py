@@ -765,7 +765,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "idle_pull_lead_tiles": (
                     ceil_div(
                         self.launch_cluster_count,
-                        max(1, ceil_div(self.intermediate_gateup_size, self.mma_tiler_mnk[0])),
+                        max(
+                            1,
+                            ceil_div(
+                                self.intermediate_gateup_size, self.mma_tiler_mnk[0]
+                            ),
+                        ),
                     )
                     if isinstance(self.intermediate_gateup_size, int)
                     else 3
@@ -854,7 +859,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "num_scheduler_consumer_threads": self.scheduler_consumer_thread_count,
                 "gather_b_warps": self.active_gather_b_warp_count,
                 "fc1_token_pool_bounded": self.token_pool_capacity > 0,
-                "idle_warp_pull_mailbox": self.idle_warp_pull and self.token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0,
+                "idle_warp_pull_mailbox": self.idle_warp_pull
+                and self.token_pool_capacity > 0
+                and self.fc1_pool_ring_slots == 0,
                 "fc1_pool_ring_slots": self.fc1_pool_ring_slots,
                 "fc1_pool_ring_slot_rows": self.fc1_pool_ring_slot_rows,
                 # The walk writes each route's index lists as it fetches the route
@@ -1595,7 +1602,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             # Right after it, for the same reason: one word for the capacity and one
             # per local expert, two to each eight-byte slot.
             smem_workspace.register_mbarrier(
-                self.token_pool_plan_region, ceil_div(1 + self.local_expert_count + 6, 2)
+                self.token_pool_plan_region,
+                ceil_div(1 + self.local_expert_count + 6, 2),
             )
         self.scheduler.register_smem_regions(smem_workspace)
         epilogue.register_smem_regions(smem_workspace)

@@ -643,7 +643,9 @@ class GenphaseTokenComm(KernelComponent):
     # Pull dispatch with walking CTAs only: per local expert, where its routes sit
     # in the received lists (``_publish_route_table``).
     route_table_region: ClassVar[str] = "genphase.token_comm.route_table"
-    idle_chunk_table_dev_region: ClassVar[str] = "genphase.token_comm.idle_chunk_table_dev"
+    idle_chunk_table_dev_region: ClassVar[str] = (
+        "genphase.token_comm.idle_chunk_table_dev"
+    )
     # Pull dispatch with ``fc1_token_pool`` only: each route's data row at its
     # data row of the pool, or with ``fc1_token_pool_capacity`` at its route's
     # row in processing order (see "Pull dispatch"), FC1's token operand.
@@ -1160,7 +1162,9 @@ class GenphaseTokenComm(KernelComponent):
             raise ValueError(
                 "fc1_token_pool needs the pull dispatch with walking CTAs (no pull_warps) and no pull_walk_dedup."
             )
-        if self.dispatch_protocol == "pull" and (not self.pull_walks or self.idle_warp_pull):
+        if self.dispatch_protocol == "pull" and (
+            not self.pull_walks or self.idle_warp_pull
+        ):
             if self.pusher_cta_count < 0:
                 raise ValueError(
                     f"pusher_cta_count must be nonnegative, got {self.pusher_cta_count}."
@@ -2805,12 +2809,15 @@ class GenphaseTokenComm(KernelComponent):
         if cutlass.const_expr(self.pull_walks):
             if cutlass.const_expr(self.idle_warp_pull):
                 do_helper_pull = cutlass.Boolean(False)
-                if cutlass.const_expr(self.fc1_token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0):
+                if cutlass.const_expr(
+                    self.fc1_token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0
+                ):
                     if linear_cta_idx != Int32(self.helper_cta_index):
                         if thread_idx == Int32(0):
                             spin_wait(
                                 device_workspace.ptr(self.metadata_ready_region),
-                                lambda value: value == Int32(self.metadata_ready_target),
+                                lambda value: value
+                                == Int32(self.metadata_ready_target),
                                 scope="gpu",
                             )
                         cute.arch.sync_threads()
@@ -7379,7 +7386,9 @@ class GenphaseTokenComm(KernelComponent):
             )
         cute.arch.sync_warp()
         overflow = cutlass.Boolean(False)
-        if cutlass.const_expr(self.fc1_token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0):
+        if cutlass.const_expr(
+            self.fc1_token_pool_capacity > 0 and self.fc1_pool_ring_slots == 0
+        ):
             chunk_dev = device_workspace.tensor(self.idle_chunk_table_dev_region)
             route_total = chunk_dev[Int32(5), self.local_expert_bucket_count]
             overflow = route_total > Int32(self.fc1_token_pool_capacity)
@@ -7459,11 +7468,9 @@ class GenphaseTokenComm(KernelComponent):
         sf_row = expert_sf_base[expert] + pool_row
         store_row_base = index_row
         if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
-            store_row_base = (
-                (ready_slot & Int32(self.fc1_pool_ring_slots - 1))
-                * Int32(self.token_slot_rows)
-                + first_in_tile
-            )
+            store_row_base = (ready_slot & Int32(self.fc1_pool_ring_slots - 1)) * Int32(
+                self.token_slot_rows
+            ) + first_in_tile
         elif cutlass.const_expr(self.fc1_token_pool_capacity > 0):
             store_row_base = (
                 chunk_dev[Int32(5), expert] + tile * tile_rows + first_in_tile
@@ -7490,7 +7497,9 @@ class GenphaseTokenComm(KernelComponent):
         for segment_round in cutlass.range_constexpr(rounds):
             first_segment = first_segment + Int32(
                 cute.arch.popc(
-                    cute.arch.vote_ballot_sync(cached_ranks[segment_round] <= first_rank)
+                    cute.arch.vote_ballot_sync(
+                        cached_ranks[segment_round] <= first_rank
+                    )
                 )
             )
             last_segment = last_segment + Int32(
@@ -7627,7 +7636,7 @@ class GenphaseTokenComm(KernelComponent):
         activation_sf: cute.Tensor,
         staging_peer_rank_ptr_mapper: SymmetricBufferDevice,
         fc1_done_counter_ptr: Optional[cute.Pointer] = None,
-        fc1_done_threshold: Int32 = Int32(0),
+        fc1_done_threshold: Int32 = 0,
     ) -> None:
         """Zero-spill 1-row/RTT pull executed by the idle Gather-B warpgroup into fc1_token_pool."""
         tokens = Int32(self.max_tokens_per_rank)
@@ -7797,7 +7806,9 @@ class GenphaseTokenComm(KernelComponent):
                         )
 
                 if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
-                    if (r0 == Int32(0)) & (ready_slot >= Int32(self.fc1_pool_ring_slots)):
+                    if (r0 == Int32(0)) & (
+                        ready_slot >= Int32(self.fc1_pool_ring_slots)
+                    ):
                         if lane == Int32(0):
                             spin_wait(
                                 fc1_done_counter_ptr

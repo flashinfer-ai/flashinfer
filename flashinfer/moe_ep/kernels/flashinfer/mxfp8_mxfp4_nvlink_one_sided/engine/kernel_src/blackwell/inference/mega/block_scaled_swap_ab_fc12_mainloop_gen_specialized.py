@@ -400,7 +400,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self.fc1_token_pool_bounded = self.fc1_token_pool and impl_desc.get(
             "fc1_token_pool_bounded", False
         )
-        self.idle_warp_pull_mailbox = bool(impl_desc.get("idle_warp_pull_mailbox", False))
+        self.idle_warp_pull_mailbox = bool(
+            impl_desc.get("idle_warp_pull_mailbox", False)
+        )
         self.fc1_pool_ring_slots = impl_desc.get("fc1_pool_ring_slots", 0)
         self.fc1_pool_ring_slot_rows = impl_desc.get("fc1_pool_ring_slot_rows", 0)
         # Whether a tile's gather indices are written behind its readiness gate
@@ -2493,13 +2495,14 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             in_pool = cutlass.Boolean(True)
                             gathers = cutlass.Boolean(False)
                             tb_in = (
-                                work_tile.cumulative_token_block_count + work_tile.tile_n_idx
+                                work_tile.cumulative_token_block_count
+                                + work_tile.tile_n_idx
                             )
                             fc1_tile_row = (
-                                (tb_in & Int32(self.fc1_pool_ring_slots - 1))
-                                * Int32(self.fc1_pool_ring_slot_rows)
-                                + Int32(self.mma_cta_index) * fc1_cta_rows
-                            )
+                                tb_in & Int32(self.fc1_pool_ring_slots - 1)
+                            ) * Int32(self.fc1_pool_ring_slot_rows) + Int32(
+                                self.mma_cta_index
+                            ) * fc1_cta_rows
                             gather_expected_tx = fc1_expected_tx
                         elif cutlass.const_expr(self.fc1_token_pool_bounded):
                             # Under a capacity the tile's rows start at its first route in
@@ -3117,14 +3120,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
                 in_pool = cutlass.Boolean(True)
                 gathers = cutlass.Boolean(False)
-                tb_in = (
-                    work_tile.cumulative_token_block_count + work_tile.tile_n_idx
-                )
-                fc1_tile_row = (
-                    (tb_in & Int32(self.fc1_pool_ring_slots - 1))
-                    * Int32(self.fc1_pool_ring_slot_rows)
-                    + Int32(self.mma_cta_index) * fc1_cta_rows
-                )
+                tb_in = work_tile.cumulative_token_block_count + work_tile.tile_n_idx
+                fc1_tile_row = (tb_in & Int32(self.fc1_pool_ring_slots - 1)) * Int32(
+                    self.fc1_pool_ring_slot_rows
+                ) + Int32(self.mma_cta_index) * fc1_cta_rows
                 gather_expected_tx = fc1_expected_tx
             elif cutlass.const_expr(self.fc1_token_pool_bounded):
                 # Under a capacity the tile's rows start at its first route in

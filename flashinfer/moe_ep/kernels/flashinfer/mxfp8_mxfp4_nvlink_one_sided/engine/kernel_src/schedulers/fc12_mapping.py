@@ -1365,9 +1365,7 @@ def _count_total_token_blocks(mapping_state: Fc12TaskMappingState) -> Int32:
             Int32(mapping_state.expert_count),
             lane_idx,
         )
-        total_tb = total_tb + Int32(
-            cute.arch.warp_redux_sync(lane_token_blocks, "add")
-        )
+        total_tb = total_tb + Int32(cute.arch.warp_redux_sync(lane_token_blocks, "add"))
         batch_base = batch_base + Int32(32)
     return total_tb
 
