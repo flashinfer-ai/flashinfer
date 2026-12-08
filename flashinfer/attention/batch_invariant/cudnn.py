@@ -13,13 +13,15 @@ bits differ from ``attention.bf16`` and match a cuDNN-FE training forward with t
 its class (``cudnnGraphNotSupportedError``); that surfaces as :class:`BatchInvariantUnsupportedError` and nothing falls back,
 since a fallback would mix two classes in one model.
 
-Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype, or an fp8 (e4m3 / e5m2) cache with
-per-tensor ``k_scale`` / ``v_scale`` at head dims 64 and 128 on SM100 / SM103 (``k_scale`` joins the score scale; the output
-is multiplied by ``v_scale`` after the graph, an elementwise step that keeps the bits invariant); causal (bottom-right) with an optional left window, or
-non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are cuDNN's: 64 and
-128 everywhere, 256 on SM90 and for SM100 decode. Not supported: NVFP4 and per-(token, head)-scaled KV caches, custom masks, ranges, soft cap,
-``use_cuda_graph=True`` wrappers. Eager ``run()`` after ``plan()`` may be captured into a CUDA graph once the same batch
-geometry has run eagerly (the first run of a geometry builds the cuDNN graph)."""
+Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
+left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
+cuDNN's: 64 and 128 everywhere, 256 on SM90 and for SM100 decode. On SM100 / SM103 at head dims 64 and 128, also low-bit KV
+caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
+(``kv_data_type=torch.uint8``, paged wrappers) with the per-tensor scales and the ``kv_cache_sf`` e4m3 block scales, V scales
+linear or ``plan(v_sf_swizzled=True)``; fp8 with ``plan(use_token_head_sf=True)`` and ``kv_cache_sf`` float32 per-(token, KV
+head) scales (paged wrappers). ``k_scale`` multiplies the score scale and ``v_scale`` the output before its one rounding, both
+inside the kernel. Not supported: a custom mask over a low-bit cache, ranges, soft cap. Eager ``run()`` after ``plan()`` may be
+captured into a CUDA graph once the same batch geometry has run eagerly (the first run of a geometry builds the cuDNN graph)."""
 
 from __future__ import annotations
 
@@ -49,10 +51,14 @@ def _f32(x: float) -> float:
 
 _GRAPHS_KEPT = 32
 _DTYPES = (torch.float16, torch.bfloat16)
-# fp8 KV caches with per-tensor k_scale / v_scale: cuDNN's class widens the fp8 values exactly into its half KV ring;
-# k_scale joins sm_scale in attn_scale and v_scale multiplies the output after the graph (one more rounding, elementwise).
+# low-bit KV caches: cuDNN's class widens the stored values exactly into its half KV ring
 _FP8_KV = (torch.float8_e4m3fn, torch.float8_e5m2)
+_NVFP4_KV = (torch.uint8,) + (
+    (torch.float4_e2m1fn_x2,) if hasattr(torch, "float4_e2m1fn_x2") else ()
+)
 _FP8_HEAD_DIMS = (64, 128)
+# kv_fmt of a plan: "half" (the dtype of Q), "fp8", "nvfp4" or "th" (fp8 with per-(token, KV head) scales)
+_SCALED_FMTS = ("nvfp4", "th")  # formats with kv_cache_sf tensors
 
 
 def _cudnn():
@@ -177,36 +183,51 @@ def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
 
 
 @functools.lru_cache(maxsize=1)
-def sm100_fp8_kv() -> bool:
-    """Whether the installed cuDNN-FE serves an fp8 KV cache under the note on SM100 / SM103: its batch-invariant row
-    admits fp8 K/V. A feature probe, not a version floor, so it holds whichever release first carries the member."""
+def _sm100_bi_capabilities():
+    """The ``Capabilities`` of cuDNN-FE's SM100 / SM103 batch-invariant row, or None. The probes below read features from
+    it rather than from a version, so they hold whichever release first carries each one."""
     if _cudnn() is None:
-        return False
+        return None
     try:
         from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
-    except Exception:  # noqa: BLE001 -- an FE without the module has no fp8-KV member
-        return False
-    return any(
-        e.name == "sdpa_fwd_sm100_bi"
-        and getattr(e.capabilities, "mixed_fp8_kv_d_shapes", None)
-        for e in ENGINE_SPECS
+    except Exception:  # noqa: BLE001 -- an FE without the module has no such row
+        return None
+    return next(
+        (e.capabilities for e in ENGINE_SPECS if e.name == "sdpa_fwd_sm100_bi"), None
     )
 
 
-@functools.lru_cache(maxsize=1)
+def sm100_fp8_kv() -> bool:
+    """Whether the SM100 / SM103 batch-invariant row serves an fp8 KV cache with in-kernel per-tensor ``descale_k`` /
+    ``descale_v`` (cuDNN-FE #3209 and #3251)."""
+    caps = _sm100_bi_capabilities()
+    return bool(
+        caps is not None
+        and getattr(caps, "mixed_fp8_kv_d_shapes", None)
+        and "tensor" in getattr(caps, "kv_descales", ())
+    )
+
+
+def sm100_nvfp4_kv() -> bool:
+    """Whether the SM100 / SM103 batch-invariant row serves an NVFP4 KV cache (cuDNN-FE #3251)."""
+    caps = _sm100_bi_capabilities()
+    return bool(
+        sm100_fp8_kv() and caps is not None and getattr(caps, "nvfp4_kv_d_shapes", None)
+    )
+
+
+def sm100_token_head_kv() -> bool:
+    """Whether the SM100 / SM103 batch-invariant row serves an fp8 KV cache with per-(token, KV head) scales (cuDNN-FE
+    #3252)."""
+    caps = _sm100_bi_capabilities()
+    return bool(sm100_fp8_kv() and "token_head" in getattr(caps, "kv_descales", ()))
+
+
 def sm100_key_mask() -> bool:
     """Whether the installed cuDNN-FE's SM100 batch-invariant row takes the per-row ``key_mask`` input (cuDNN-FE #3212).
     A feature probe: an older cuDNN-FE accepts the ``key_mask`` keyword and ignores it, so no call-time error guards it."""
-    if _cudnn() is None:
-        return False
-    try:
-        from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
-    except Exception:  # noqa: BLE001 -- an FE without the module has no key_mask
-        return False
-    return any(
-        e.name == "sdpa_fwd_sm100_bi" and getattr(e.capabilities, "key_mask", False)
-        for e in ENGINE_SPECS
-    )
+    caps = _sm100_bi_capabilities()
+    return bool(getattr(caps, "key_mask", False))
 
 
 def fingerprint(
@@ -220,13 +241,15 @@ def fingerprint(
     dtype=None,
     device=None,
 ) -> str:
-    """The receipt of cuDNN's class: ``attn-cudnn-<dtype>-d<D>[-kv-<fp8>][-nc | -mask][-sink][-lse-<base>]-sm<cc>-<digest>``. The digest covers
+    """The receipt of cuDNN's class: ``attn-cudnn-<dtype>-d<D>[-kv-<fmt>][-nc | -mask][-sink][-lse-<base>]-sm<cc>-<digest>``. The digest covers
     the class, its numerical note and engine family, the architecture, the head dim, the dtype, the mask mode, the members
     and the cuDNN-FE version; the batch, the lengths, the page size, the KV layout and the plan cuDNN picks do not enter it
     (they do not change the bits). ``causal=None`` is the causal class. ``dtype``: the Q / K / V / O dtype (bf16 by
-    default). ``kv_dtype``: an fp8 (e4m3 / e5m2) KV cache names the fp8-KV member (D64 / D128 on SM100 / SM103); the
-    per-tensor scale values are inputs and do not enter it. ``device``: the device whose architecture is named (the
-    current CUDA device by default)."""
+    default). ``kv_dtype``: a low-bit KV cache names its member (D64 / D128 on SM100 / SM103): fp8 (e4m3 / e5m2, ``-kv-e4m3``
+    / ``-kv-e5m2``), or NVFP4 (``torch.uint8`` or ``"nvfp4"``, ``-kv-nvfp4``); ``use_token_head_sf=True`` with an fp8
+    ``kv_dtype`` names the per-(token, KV head) scale member (``-kv-e4m3th`` / ``-kv-e5m2th``). Scale values and the V
+    block-scale layout are inputs and do not enter it. ``device``: the device whose architecture is named (the current CUDA
+    device by default)."""
     import hashlib
 
     from ...utils import canonicalize_torch_dtype
@@ -238,26 +261,31 @@ def fingerprint(
             "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
             "nvidia-cudnn-frontend >= 1.35",
         )
-    if use_token_head_sf:
-        raise unsupported(
-            CLASS, "use_token_head_sf", "the class of an unscaled KV cache"
-        )
     dt = torch.bfloat16 if dtype is None else canonicalize_torch_dtype(dtype)
     if dt not in _DTYPES:
         raise unsupported(CLASS, f"dtype {dt}", "fp16 or bf16")
     kv_dt = dt
+    if isinstance(kv_dtype, str) and kv_dtype in ("e4m3th", "e5m2th"):
+        kv_dtype, use_token_head_sf = kv_dtype[:4], True
     if kv_dtype is not None:
         kv_dt = {
             "e4m3": torch.float8_e4m3fn,
             "e5m2": torch.float8_e5m2,
+            "nvfp4": torch.uint8,
             "bf16": torch.bfloat16,
             "fp16": torch.float16,
         }.get(kv_dtype) or canonicalize_torch_dtype(kv_dtype)
-    if kv_dt != dt and kv_dt not in _FP8_KV:
+    if kv_dt != dt and kv_dt not in _FP8_KV + _NVFP4_KV:
         raise unsupported(
             CLASS,
             f"kv_dtype {kv_dtype} with dtype {dt}",
-            "K / V of the fp16 or bf16 dtype of Q and O, or an fp8 (e4m3 / e5m2) KV cache",
+            "K / V of the fp16 or bf16 dtype of Q and O, or an fp8 (e4m3 / e5m2) or NVFP4 KV cache",
+        )
+    if use_token_head_sf and kv_dt not in _FP8_KV:
+        raise unsupported(
+            CLASS,
+            f"use_token_head_sf with kv_dtype {kv_dt}",
+            "per-(token, KV head) scales over an fp8 (e4m3 / e5m2) KV cache",
         )
     if lse_base not in (None, "log2", "ln"):
         raise ValueError(f"lse_base {lse_base!r}: 'log2' or 'ln'")
@@ -281,20 +309,22 @@ def fingerprint(
             f"a custom mask at head_dim {D} on SM{major}{minor} with kv_dtype {kv_dt}",
             "a custom mask (cuDNN-FE's key_mask) at head dims 64 or 128 on SM100 / SM103 over an fp16 / bf16 KV cache",
         )
-    if kv_dt in _FP8_KV and (D not in _FP8_HEAD_DIMS or major != 10):
+    if kv_dt != dt and (D not in _FP8_HEAD_DIMS or major != 10):
         raise unsupported(
             CLASS,
-            f"an fp8 KV cache at head_dim {D} on SM{major}{minor}",
-            "an fp8 KV cache at head dims 64 or 128 on SM100 / SM103",
+            f"a low-bit KV cache at head_dim {D} on SM{major}{minor}",
+            "a low-bit KV cache at head dims 64 or 128 on SM100 / SM103",
         )
     name = "bf16" if dt == torch.bfloat16 else "fp16"
+    kv_tag = {
+        torch.float8_e4m3fn: "-kv-e4m3",
+        torch.float8_e5m2: "-kv-e5m2",
+        **dict.fromkeys(_NVFP4_KV, "-kv-nvfp4"),
+    }.get(kv_dt, "")
     tag = (
         f"d{D}"
-        + (
-            {torch.float8_e4m3fn: "-kv-e4m3", torch.float8_e5m2: "-kv-e5m2"}.get(
-                kv_dt, ""
-            )
-        )
+        + kv_tag
+        + ("th" if use_token_head_sf else "")
         + ("-mask" if custom_mask else "" if causal is None or causal else "-nc")
         + ("-sink" if sinks else "")
     )
@@ -508,6 +538,54 @@ class CudnnBatchInvariantAttention:
             raise unsupported(CLASS, f"{name} {x!r}", "a torch dtype") from None
 
     # ------------------------------------------------------------------ plan
+    def _check_low_bit(self, kv_fmt, D, masked, v_sf_swizzled, page_size) -> None:
+        """Plan-time declines of a low-bit KV cache: SM100 / SM103 at D64 / D128, a cuDNN-FE whose batch-invariant row
+        carries the format, no custom mask, and paged K / V for the formats with scale tensors."""
+        name = {
+            "fp8": "an fp8 KV cache",
+            "nvfp4": "an NVFP4 KV cache",
+            "th": "an fp8 KV cache with per-(token, KV head) scales",
+        }[kv_fmt]
+        if compute_capability(self.device)[0] != 10:
+            raise unsupported(CLASS, f"{name} on this architecture", "SM100 / SM103")
+        if D not in _FP8_HEAD_DIMS:
+            raise unsupported(CLASS, f"head_dim {D} with {name}", "head dims 64 or 128")
+        probe, pr = {
+            "fp8": (sm100_fp8_kv, "#3209 and #3251"),
+            "nvfp4": (sm100_nvfp4_kv, "#3251"),
+            "th": (sm100_token_head_kv, "#3252"),
+        }[kv_fmt]
+        if not probe():
+            raise unsupported(
+                CLASS,
+                f"{name} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                f"nvidia-cudnn-frontend whose batch-invariant SDPA serves it (cuDNN-FE {pr})",
+            )
+        if masked:
+            raise unsupported(
+                CLASS,
+                f"a custom mask over {name}",
+                "a custom mask over an fp16 / bf16 KV cache (cuDNN-FE's key_mask)",
+            )
+        if kv_fmt in _SCALED_FMTS and self.kind == "ragged":
+            raise unsupported(
+                CLASS,
+                f"{name} on the ragged wrapper",
+                "the paged wrappers (cuDNN-FE addresses the scale tensors through the page table)",
+            )
+        if v_sf_swizzled and kv_fmt != "nvfp4":
+            raise unsupported(
+                CLASS,
+                f"v_sf_swizzled=True with {name}",
+                "the V block-scale layout of an NVFP4 cache",
+            )
+        if v_sf_swizzled and int(page_size) % 4:
+            raise unsupported(
+                CLASS,
+                f"v_sf_swizzled=True with page_size {page_size}",
+                "a page size that is a multiple of 4 (the swizzle permutes groups of 4 tokens)",
+            )
+
     def plan(
         self,
         *,
@@ -541,12 +619,17 @@ class CudnnBatchInvariantAttention:
         seq_lens_q=None,
         block_tables=None,
         v_sf_swizzled=False,
+        keep_format=False,
         has_sinks=None,
         sizing=False,
         kv_indptr_host=None,
         **_ignored,
     ) -> None:
-        """``sizing``: validate the batch as ``plan()`` would, without page indices, and keep the current plan."""
+        """``sizing``: validate the batch as ``plan()`` would, without page indices, and keep the current plan.
+        ``keep_format``: the fast replan's, which keeps ``use_token_head_sf`` / ``v_sf_swizzled`` of the last plan."""
+        if keep_format and self._planned is not None:
+            use_token_head_sf = self._planned["kv_fmt"] == "th"
+            v_sf_swizzled = self._planned["v_sf_swizzled"]
         D = int(head_dim_qk)
         if head_dim_vo is not None and int(head_dim_vo) != D:
             raise unsupported(
@@ -579,13 +662,13 @@ class CudnnBatchInvariantAttention:
             dt if kv_data_type is None else self._dtype(kv_data_type, "kv_data_type")
         )
         for name, x in (("kv_data_type", kv_dt), ("o_data_type", o_data_type)):
-            if x is None or (name == "kv_data_type" and x in _FP8_KV):
+            if x is None or (name == "kv_data_type" and x in _FP8_KV + _NVFP4_KV):
                 continue
             if self._dtype(x, name) != dt:
                 raise unsupported(
                     CLASS,
                     f"{name} {self._dtype(x, name)} with q_data_type {dt}",
-                    "fp16 or bf16 Q and O of one dtype, over a KV cache of that dtype or fp8 (e4m3 / e5m2)",
+                    "fp16 or bf16 Q and O of one dtype, over a KV cache of that dtype, fp8 (e4m3 / e5m2) or NVFP4 (uint8)",
                 )
         if dt not in _DTYPES:
             raise unsupported(
@@ -593,23 +676,30 @@ class CudnnBatchInvariantAttention:
                 f"q_data_type {dt}",
                 "fp16 or bf16 queries (an fp8 query is not in the class)",
             )
-        if kv_dt in _FP8_KV and D not in _FP8_HEAD_DIMS:
+        if use_token_head_sf and kv_dt not in _FP8_KV:
             raise unsupported(
                 CLASS,
-                f"head_dim {D} with an fp8 KV cache",
-                "head dims 64 or 128 with an fp8 KV cache",
+                f"use_token_head_sf with kv_data_type {kv_dt}",
+                "per-(token, KV head) scales over an fp8 (e4m3 / e5m2) KV cache",
             )
-        if (
-            kv_dt in _FP8_KV
-            and compute_capability(self.device)[0] == 10
-            and not sm100_fp8_kv()
-        ):
-            raise unsupported(
-                CLASS,
-                f"an fp8 KV cache with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
-                "nvidia-cudnn-frontend with fp8-KV batch-invariant SDPA (cuDNN-FE #3209)",
-            )
+        kv_fmt = (
+            "half"
+            if kv_dt == dt
+            else "nvfp4"
+            if kv_dt in _NVFP4_KV
+            else "th"
+            if use_token_head_sf
+            else "fp8"
+        )
         masked = custom_mask is not None or packed_custom_mask is not None
+        if kv_fmt != "half":
+            self._check_low_bit(kv_fmt, D, masked, bool(v_sf_swizzled), page_size)
+        elif v_sf_swizzled:
+            raise unsupported(
+                CLASS,
+                "v_sf_swizzled=True without an NVFP4 KV cache",
+                "the V block-scale layout of an NVFP4 cache (kv_data_type uint8)",
+            )
         if masked and compute_capability(self.device)[0] != 10:
             raise unsupported(
                 CLASS,
@@ -641,12 +731,6 @@ class CudnnBatchInvariantAttention:
                 CLASS,
                 f"window_left {window_left} with a custom mask",
                 "a custom mask without a window (the mask names every visible key)",
-            )
-        if use_token_head_sf or v_sf_swizzled:
-            raise unsupported(
-                CLASS,
-                "per-(token, head) or block KV scales",
-                "an unscaled fp16 / bf16 KV cache",
             )
         if logits_soft_cap is not None and logits_soft_cap > 0:
             raise unsupported(
@@ -815,6 +899,8 @@ class CudnnBatchInvariantAttention:
                 dict(
                     dt=dt,
                     kv_dt=kv_dt,
+                    kv_fmt=kv_fmt,
+                    v_sf_swizzled=bool(v_sf_swizzled),
                     D=D,
                     Hq=Hq,
                     Hkv=Hkv,
@@ -870,6 +956,8 @@ class CudnnBatchInvariantAttention:
             and _PAD_DENSE_BATCH
             and compute_capability(self.device)[0] >= 10
             and split_runtime_batch()
+            and kv_fmt
+            not in _SCALED_FMTS  # cuDNN-FE binds scale tensors at the declared geometry only
         )
         seq_q = torch.zeros(Bc, dtype=torch.int32)
         seq_kv = torch.zeros(Bc, dtype=torch.int32)
@@ -925,6 +1013,8 @@ class CudnnBatchInvariantAttention:
         self._planned = {
             "dt": dt,
             "kv_dt": kv_dt,
+            "kv_fmt": kv_fmt,
+            "v_sf_swizzled": bool(v_sf_swizzled),
             "D": D,
             "Hq": Hq,
             "Hkv": Hkv,
@@ -1181,17 +1271,27 @@ class CudnnBatchInvariantAttention:
                 "a reduced-precision or skipped softmax",
                 "the fp32 softmax of the class",
             )
-        if kv_cache_sf is not None:
+        fmt = p["kv_fmt"]
+        if fmt in _SCALED_FMTS:
+            if not isinstance(kv_cache_sf, (tuple, list)) or len(kv_cache_sf) != 2:
+                raise unsupported(
+                    CLASS,
+                    "a plan for "
+                    + ("an NVFP4 cache" if fmt == "nvfp4" else "use_token_head_sf")
+                    + " without kv_cache_sf=(k_sf, v_sf)",
+                    "the cache's scale tensors at every run()",
+                )
+        elif kv_cache_sf is not None:
             raise unsupported(
                 CLASS,
-                "kv_cache_sf",
-                "an fp16 / bf16 KV cache, or an fp8 one with per-tensor k_scale / v_scale",
+                "kv_cache_sf on a plan without scale tensors",
+                "use_token_head_sf=True, or an NVFP4 cache (kv_data_type uint8)",
             )
-        fp8 = p["kv_dt"] in _FP8_KV
+        per_tensor = fmt in ("fp8", "nvfp4")
         neutral.check_unit_scales(
-            CLASS, scales, free=("k_scale", "v_scale") if fp8 else ()
+            CLASS, scales, free=("k_scale", "v_scale") if per_tensor else ()
         )
-        k_scale, v_scale = self._kv_scales(scales) if fp8 else (1.0, 1.0)
+        k_scale, v_scale = self._kv_scales(scales) if per_tensor else (1.0, 1.0)
         if window_left is not None and int(window_left) != p["window"]:
             raise unsupported(
                 CLASS,
@@ -1236,6 +1336,15 @@ class CudnnBatchInvariantAttention:
                     f"a contiguous fp32 ({Hq},) tensor on {q.device}",
                 )
         self._check_kv(p, k, v)
+        sf = tuple(kv_cache_sf) if fmt in _SCALED_FMTS else ()
+        if fmt == "nvfp4":
+            err = engine.check_block_scales(*sf, k, v, D)
+            if err is not None:
+                raise unsupported(
+                    CLASS,
+                    f"NVFP4 block scales {err}",
+                    "e4m3 block scales of the cache's geometry, D / 16 per row",
+                )
         if out is None:
             out = torch.empty(T, Hq, D, dtype=dt, device=q.device)
         elif (
@@ -1250,13 +1359,22 @@ class CudnnBatchInvariantAttention:
                 f"a contiguous {dt} ({T}, {Hq}, {D}) output on {q.device}",
             )
         elif engine._output_overlaps_kv(out, k, v) or engine._overlaps_any(
-            out, (q, q_source, self.workspace, *p["dev"].values())
+            out, (q, q_source, self.workspace, *sf, *p["dev"].values())
         ):
             raise unsupported(
                 CLASS,
-                "an output that shares bytes with Q, the KV cache, the workspace or the page table",
+                "an output that shares bytes with Q, the KV cache, its scales, the workspace or the page table",
                 "an output byte span disjoint from them (CTAs store rows while others still read them)",
             )
+        if fmt == "th":
+            try:
+                engine.check_token_head_scales(*sf, k, v, out)
+            except ValueError as e:
+                raise unsupported(
+                    CLASS,
+                    f"per-(token, KV head) scales: {e}",
+                    "float32 scales of the cache's shape minus the head dim",
+                ) from None
         if return_lse and lse is not None:
             shape = (T, Hq) if lse_layout == "NH" else (Hq, T)
             err = engine.check_lse_buffer(
@@ -1267,7 +1385,7 @@ class CudnnBatchInvariantAttention:
                 v,
                 shape,
                 q_source=q_source,
-                storage=(self.workspace,),
+                storage=(self.workspace, *sf),
                 tables=tuple(p["dev"].values()),
             )
             if err is not None:
@@ -1294,9 +1412,7 @@ class CudnnBatchInvariantAttention:
         if thd_graph and stats is not None:
             stats.zero_()  # rows past the plan's stay zero in the transposed (HN) copy
         if T:
-            self._execute(p, q, k, v, out3, stats, sinks, k_scale)
-            if v_scale != 1.0:
-                out3.mul_(v_scale)
+            self._execute(p, q, k, v, out3, stats, sinks, (k_scale, v_scale), sf)
         mask = p.get("null_mask")
         if mask is not None:
             # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
@@ -1334,8 +1450,8 @@ class CudnnBatchInvariantAttention:
 
     @staticmethod
     def _kv_scales(scales) -> tuple:
-        """The per-tensor ``(k_scale, v_scale)`` of an fp8 cache as host numbers (1.0 when None). ``k_scale`` joins the
-        score scale, so it must be positive and finite; each distinct value builds its own cuDNN graph."""
+        """The per-tensor ``(k_scale, v_scale)`` of an fp8 or NVFP4 cache as host numbers (1.0 when None): cuDNN-FE's
+        pass-by-value ``descale_k`` / ``descale_v``, read at every execute (no graph per value), positive and finite."""
         names = neutral.SCALE_NAMES
         got = [
             neutral.resolve_scale(
@@ -1349,13 +1465,14 @@ class CudnnBatchInvariantAttention:
         k_scale, v_scale = (1.0 if x is None else float(x) for x in got)
         if not (k_scale > 0 and math.isfinite(k_scale)):
             raise unsupported(CLASS, f"k_scale {k_scale}", "a positive finite k_scale")
-        if not math.isfinite(v_scale):
-            raise unsupported(CLASS, f"v_scale {v_scale}", "a finite v_scale")
+        if not (v_scale > 0 and math.isfinite(v_scale)):
+            raise unsupported(CLASS, f"v_scale {v_scale}", "a positive finite v_scale")
         return k_scale, v_scale
 
     def _check_kv(self, p, k: torch.Tensor, v: torch.Tensor) -> None:
         """The caches' shapes against the plan; page indices past the pool are refused (the pool size is a run input)."""
         Hkv, D = p["Hkv"], p["D"]
+        W = engine.cache_width(D, p["kv_fmt"])
         for x in (k, v):
             if self.kind == "ragged":
                 ok = (
@@ -1370,48 +1487,62 @@ class CudnnBatchInvariantAttention:
                     x.dim() == 4
                     and x.shape[heads] == Hkv
                     and x.shape[page] == p["page"]
-                    and x.shape[3] == D
+                    and x.shape[3] == W
+                    and (p["kv_fmt"] != "nvfp4" or x.stride(3) == 1)
                     and x.shape[0] > p["max_page"]
                 )
-                want = f"a {self.kv_layout} page pool of page size {p['page']}, {Hkv} heads, D {D} and more than {p['max_page']} pages"
+                want = f"a {self.kv_layout} page pool of page size {p['page']}, {Hkv} heads, rows of {W} and more than {p['max_page']} pages"
             if not ok or x.device != self.device:
                 raise unsupported(
                     CLASS, f"a K / V cache {tuple(x.shape)} on {x.device}", want
                 )
 
     # ------------------------------------------------------------------ the cuDNN graph
-    def _kv_view(self, x: torch.Tensor):
-        """``(dim, stride)`` of the K / V operand: ``[pages, Hkv, page, D]`` (paged) or ``[tokens, Hkv, D]`` (ragged)."""
-        if self.kind == "ragged":
-            return tuple(x.shape), x.stride()
-        if self.kv_layout == "NHD":  # [pages, page, H, D] -> [pages, H, page, D]
-            return (x.shape[0], x.shape[2], x.shape[1], x.shape[3]), (
-                x.stride(0),
-                x.stride(2),
-                x.stride(1),
-                x.stride(3),
-            )
-        return tuple(x.shape), x.stride()
+    def _kv_view(self, x: torch.Tensor, fp4: bool = False, unit: bool = False):
+        """``(dim, stride)`` of a K / V operand: ``[pages, Hkv, page, D]`` (paged) or ``[tokens, Hkv, D]`` (ragged).
+        ``fp4``: packed e2m1 bytes, declared in elements. ``unit``: per-(token, KV head) scales (the cache's shape minus
+        the head dim), declared with a head dim of 1."""
+        dims, strides = list(x.shape), list(x.stride())
+        if unit:
+            dims, strides = dims + [1], strides + [1]
+        if fp4:
+            dims[-1] *= 2
+            strides = [2 * s for s in strides[:-1]] + [1]
+        if (
+            self.kind != "ragged" and self.kv_layout == "NHD"
+        ):  # [pages, page, H, D] -> [pages, H, page, D]
+            dims[1], dims[2] = dims[2], dims[1]
+            strides[1], strides[2] = strides[2], strides[1]
+        return tuple(dims), tuple(strides)
 
-    def _execute(self, p, q, k, v, out, stats, sinks, k_scale=1.0) -> None:
+    def _execute(
+        self, p, q, k, v, out, stats, sinks, descales=(1.0, 1.0), sf=()
+    ) -> None:
         from ...cudnn.utils import get_cudnn_attention_handle
 
-        args = (q, k, v, out, stats, sinks, k_scale)
+        args = (q, k, v, out, stats, sinks, descales, sf)
         cudnn = _cudnn()
         handle = get_cudnn_attention_handle(cudnn, device=q.device)
-        kd, ks = self._kv_view(k)
-        vd, vs = self._kv_view(v)
-        scale = p["scale"] if k_scale == 1.0 else _f32(p["scale"]) * k_scale
-        if not (_f32(scale) > 0 and math.isfinite(_f32(_f32(scale) * _LOG2E))):
+        fmt = p["kv_fmt"]
+        kd, ks = self._kv_view(k, fp4=fmt == "nvfp4")
+        vd, vs = self._kv_view(v, fp4=fmt == "nvfp4")
+        sf_views = tuple(self._kv_view(x, unit=fmt == "th") for x in sf)
+        scale = p["scale"]
+        if not (
+            _f32(_f32(scale) * descales[0]) > 0
+            and math.isfinite(_f32(_f32(scale) * descales[0] * _LOG2E))
+        ):
             raise unsupported(
                 CLASS,
-                f"sm_scale {p['scale']} with k_scale {k_scale}",
+                f"sm_scale {p['scale']} with k_scale {descales[0]}",
                 "a positive finite sm_scale * k_scale in binary32",
             )
         base = (
             p["dt"],
             p["kv_dt"],
-            scale,
+            fmt,
+            p["v_sf_swizzled"],
+            sf_views,
             p["D"],
             p["Hq"],
             p["Hkv"],
@@ -1446,7 +1577,7 @@ class CudnnBatchInvariantAttention:
             entry = self._build(
                 cudnn,
                 handle,
-                {**p, "scale": scale, "override": override},
+                {**p, "override": override},
                 q,
                 out,
                 kd,
@@ -1455,6 +1586,7 @@ class CudnnBatchInvariantAttention:
                 vs,
                 stats is not None,
                 sinks is not None,
+                sf_views,
             )
             self._graphs[key] = entry
             if len(self._graphs) > _GRAPHS_KEPT:
@@ -1515,6 +1647,17 @@ class CudnnBatchInvariantAttention:
             vp[nodes["stats"]] = stats
         if sinks is not None:
             vp[nodes["sink"]] = sinks.view(1, -1, 1, 1)
+        if fmt in ("fp8", "nvfp4"):
+            for name, value in zip(("descale_k", "descale_v"), descales, strict=True):
+                vp[nodes[name]] = torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+        for name, x in zip(("sf_k", "sf_v"), sf, strict=False):
+            if fmt == "th":
+                x = x.unsqueeze(-1)
+            elif x.dtype == torch.uint8:
+                x = x.view(torch.float8_e4m3fn)
+            if self.kv_layout == "NHD":
+                x = x.transpose(1, 2)
+            vp[nodes[name]] = x
         try:
             g.execute(vp, self._workspace(ws_bytes), handle=handle, **(overrides or {}))
         except (ValueError, RuntimeError) as e:
@@ -1557,12 +1700,15 @@ class CudnnBatchInvariantAttention:
             self._own_ws = torch.empty(nbytes, dtype=torch.uint8, device=self.device)
         return self._own_ws
 
-    def _build(self, cudnn, handle, p, q, out, kd, ks, vd, vs, with_stats, with_sinks):
+    def _build(
+        self, cudnn, handle, p, q, out, kd, ks, vd, vs, with_stats, with_sinks, sf_views
+    ):
         types = {
             torch.bfloat16: cudnn.data_type.BFLOAT16,
             torch.float16: cudnn.data_type.HALF,
             torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3,
             torch.float8_e5m2: cudnn.data_type.FP8_E5M2,
+            **dict.fromkeys(_NVFP4_KV, cudnn.data_type.FP4_E2M1),
         }
         io, kv_io = types[p["dt"]], types[p["kv_dt"]]
         g = cudnn.pygraph(
@@ -1617,6 +1763,30 @@ class CudnnBatchInvariantAttention:
         if p.get("masked", False):
             nodes["key_mask"] = g.tensor_like(dev["key_mask"])
             paging["key_mask"] = nodes["key_mask"]
+        fmt = p["kv_fmt"]
+        if fmt in ("fp8", "nvfp4"):
+            # per-tensor k_scale / v_scale, read at every execute
+            for name in ("descale_k", "descale_v"):
+                nodes[name] = paging[name] = g.tensor(
+                    dim=[1, 1, 1, 1],
+                    stride=[1, 1, 1, 1],
+                    data_type=cudnn.data_type.FLOAT,
+                    is_pass_by_value=True,
+                )
+        sf_type = cudnn.data_type.FP8_E4M3 if fmt == "nvfp4" else cudnn.data_type.FLOAT
+        sf_args = (
+            ("block_descale_k", "block_descale_v")
+            if fmt == "nvfp4"
+            else ("descale_k", "descale_v")
+        )
+        for name, arg, (dims, strides) in zip(
+            ("sf_k", "sf_v"), sf_args, sf_views, strict=False
+        ):
+            nodes[name] = paging[arg] = g.tensor(
+                dim=list(dims), stride=list(strides), data_type=sf_type
+            )
+        if fmt == "nvfp4" and p["v_sf_swizzled"]:
+            paging["block_descale_v_layout"] = "token_swizzle_4"
         o, st = g.sdpa(
             q=nodes["q"],
             k=nodes["k"],

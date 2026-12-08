@@ -51,17 +51,23 @@ def _ws():
     return torch.empty(128 << 20, dtype=torch.uint8, device="cuda")
 
 
-def _paged(reqs, segments, page, layout, d, dtype):
-    """A shared pool with every segment's pages in a random order; spare pages and rows past a length hold NaN."""
+def _paged(reqs, segments, page, layout, d, dtype, fields=(1, 2)):
+    """A shared pool per field of ``reqs`` (``[n, H_KV, ...]`` per request) with every segment's pages in a random order;
+    spare pages and rows past a length hold NaN (float fields) or random bytes (uint8 fields)."""
     gen = torch.Generator().manual_seed(7)
     counts = [-(-kv // page) for _, _, kv in segments]
     total = sum(counts) + 3
     order = torch.randperm(total, generator=gen).tolist()
-    shape = (total, page, H_KV, d) if layout == "NHD" else (total, H_KV, page, d)
-    k_pool, v_pool = (
-        torch.full(shape, float("nan"), dtype=reqs[0][1].dtype, device="cuda")
-        for _ in range(2)
-    )
+    pools = []
+    for f in fields:
+        x = reqs[0][f]
+        shape = (total, page, H_KV) if layout == "NHD" else (total, H_KV, page)
+        shape += tuple(x.shape[2:])
+        if x.dtype == torch.uint8:
+            pool = torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8)
+            pools.append(pool.cuda())
+        else:
+            pools.append(torch.full(shape, float("nan"), dtype=x.dtype, device="cuda"))
     indptr, indices, last = [0], [], []
     used = 0
     for (r, _, kv), n in zip(segments, counts, strict=False):
@@ -70,7 +76,8 @@ def _paged(reqs, segments, page, layout, d, dtype):
             used += 1
             indices.append(phys)
             lo, hi = p * page, min(kv, (p + 1) * page)
-            for pool, src in ((k_pool, reqs[r][1]), (v_pool, reqs[r][2])):
+            for pool, f in zip(pools, fields, strict=True):
+                src = reqs[r][f]
                 if layout == "NHD":
                     pool[phys, : hi - lo] = src[lo:hi]
                 else:
@@ -79,7 +86,7 @@ def _paged(reqs, segments, page, layout, d, dtype):
         last.append(kv - (n - 1) * page if n else 0)
     i32 = dict(dtype=torch.int32, device="cuda")
     return (
-        (k_pool, v_pool),
+        tuple(pools),
         torch.tensor(indptr, **i32),
         torch.tensor(indices, **i32),
         torch.tensor(last, **i32),
@@ -110,11 +117,18 @@ def _run(
     lse_base="log2",
     k_scale=None,
     v_scale=None,
+    swizzle=False,
 ):
     """One wrapper over ``segments``; returns ``{(request, token): (out [H_q, d], lse [H_q])}``. The KV dtype is the
-    stored K's (``_problem(kv_dtype=)``); ``k_scale`` / ``v_scale`` are the per-tensor scales of an fp8 cache."""
+    stored K's (``_problem(kv_dtype=)``); ``k_scale`` / ``v_scale`` are the per-tensor scales of an fp8 or NVFP4 cache.
+    Requests of five fields carry ``kv_cache_sf`` (``_nvfp4_problem`` / ``_th_problem``); ``swizzle`` stores the NVFP4 V
+    block scales in the 4-token swizzle."""
     kv_dtype = reqs[0][1].dtype
     scales = dict(k_scale=k_scale, v_scale=v_scale)
+    scaled = len(reqs[0]) == 5
+    fmt = dict(v_sf_swizzled=True) if swizzle else {}
+    if scaled and kv_dtype != torch.uint8:
+        fmt["use_token_head_sf"] = True
     q = torch.cat([reqs[r][0][lo:kv] for r, lo, kv in segments])
     q_lens = [kv - lo for _, lo, kv in segments]
     qo_indptr = torch.tensor(
@@ -146,7 +160,15 @@ def _run(
             w._sinks = sinks
         out, lse = w.run(q, k, v, return_lse=True, lse_base=lse_base, **scales)
         return _rows(segments, out, lse)
-    cache, indptr, indices, last = _paged(reqs, segments, page, layout, d, dtype)
+    pools, indptr, indices, last = _paged(
+        reqs, segments, page, layout, d, dtype, (1, 2, 3, 4) if scaled else (1, 2)
+    )
+    cache = pools[:2]
+    if scaled:
+        k_sf, v_sf = pools[2:]
+        if swizzle and page % 4 == 0:  # other page sizes are refused at plan()
+            v_sf = _swizzle_v_sf(v_sf, layout)
+        scales["kv_cache_sf"] = (k_sf, v_sf)
     if kind == "decode":
         q_len = q_lens[0]
         assert all(n == q_len for n in q_lens)
@@ -166,6 +188,7 @@ def _run(
             window_left=window,
             q_len_per_req=q_len,
             is_causal=causal,
+            **fmt,
         )
         out, lse = w.run(q, cache, return_lse=True, sinks=sinks, **scales)
     else:
@@ -182,6 +205,7 @@ def _run(
             causal=causal,
             kv_data_type=kv_dtype,
             **common,
+            **fmt,
         )
         out, lse = w.run(
             q, cache, return_lse=True, sinks=sinks, lse_base=lse_base, **scales
@@ -356,6 +380,273 @@ def test_fp8_kv_phases_agree_and_match_reference(d, kv_dtype, dtype):
         torch.testing.assert_close(
             lse, lse_ref * (1 / math.log(2)), atol=1e-3, rtol=1e-3
         )
+
+
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _skip_unless_low_bit(probe, what):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip(f"cuDNN's class takes {what} on SM100 / SM103")
+    if not probe():
+        pytest.skip(f"this cuDNN-FE's batch-invariant SDPA does not serve {what}")
+
+
+def _nvfp4_problem(d, dtype, lengths=LENGTHS, seed=0):
+    """Per request ``(q, k_packed, v_packed, k_sf, v_sf)``: e2m1 nibbles (``[n, H_KV, d / 2]`` uint8, the low nibble the
+    even element) and e4m3 block scales (``[n, H_KV, d / 16]`` uint8 bytes), and the fp32 dequantized ``(q, k, v)``."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    lut = torch.tensor(_E2M1, device="cuda")
+    reqs, deq = [], []
+    for n in lengths:
+        q = (torch.randn(n, H_Q, d, generator=gen, device="cuda") * 0.5).to(dtype)
+        kv = []
+        for _ in range(2):
+            packed = torch.randint(
+                0,
+                256,
+                (n, H_KV, d // 2),
+                generator=gen,
+                device="cuda",
+                dtype=torch.uint8,
+            )
+            sf = torch.rand(n, H_KV, d // 16, generator=gen, device="cuda") * 0.9 + 0.1
+            sf = sf.to(torch.float8_e4m3fn)
+            nib = torch.stack([packed & 0xF, packed >> 4], dim=-1).flatten(-2).long()
+            sign = torch.where(nib >= 8, -1.0, 1.0)
+            kv.append(
+                (
+                    packed,
+                    sf.view(torch.uint8),
+                    lut[nib & 7] * sign * sf.float().repeat_interleave(16, -1),
+                )
+            )
+        reqs.append((q, kv[0][0], kv[1][0], kv[0][1], kv[1][1]))
+        deq.append((q, kv[0][2], kv[1][2]))
+    return reqs, deq
+
+
+def _th_problem(d, dtype, kv_dtype, lengths=LENGTHS, seed=0, unit=False):
+    """Per request ``(q, k, v, k_sf, v_sf)``: an fp8 cache with float32 scales per (token, KV head) ``[n, H_KV]``, spread
+    over 2^-2 .. 2^2 (1 with ``unit``), and the fp32 scaled ``(q, k, v)``."""
+    gen = torch.Generator(device="cuda").manual_seed(seed + 1)
+    reqs, deq = [], []
+    for q, k, v in _problem(d, dtype, lengths, seed, kv_dtype=kv_dtype):
+        n = q.shape[0]
+        ks, vs = (
+            torch.ones(n, H_KV, device="cuda")
+            if unit
+            else torch.exp2(torch.rand(n, H_KV, generator=gen, device="cuda") * 4 - 2)
+            * 1.0123
+            for _ in range(2)
+        )
+        reqs.append((q, k, v, ks, vs))
+        deq.append((q, k.float() * ks[..., None], v.float() * vs[..., None]))
+    return reqs, deq
+
+
+def _swizzle_v_sf(sf, layout):
+    """FlashInfer's 4-token swizzle of a paged cache's V block scales: the scale of block ``s`` (of ``S``) of the token at
+    page offset ``t`` is stored at token ``(t // 4) * 4 + s // (S / 4)``, block ``(s % (S / 4)) * 4 + t % 4``."""
+    x = sf if layout == "HND" else sf.transpose(1, 2)
+    _, _, N, S = x.shape
+    per = S // 4
+    t = torch.arange(N, device=x.device)[:, None]
+    s = torch.arange(S, device=x.device)[None, :]
+    out = torch.empty_like(x)
+    out[:, :, (t // 4) * 4 + s // per, (s % per) * 4 + t % 4] = x
+    return (out if layout == "HND" else out.transpose(1, 2)).contiguous()
+
+
+def _low_bit_phases(reqs, d, dtype, **kw):
+    """The wrappers and batches every low-bit class serves, against the paged prefill of ``kw``."""
+    tail = lambda k: [(r, n - k, n) for r, n in enumerate(LENGTHS)]  # noqa: E731
+    return {
+        "paged prefill HND page 64": _run(
+            "prefill", reqs, _full(LENGTHS), d, dtype, page=64, layout="HND", **kw
+        ),
+        "chunked prefill": _run(
+            "prefill",
+            reqs,
+            [(r, n // 2, n) for r, n in enumerate(LENGTHS)],
+            d,
+            dtype,
+            **kw,
+        ),
+        "decode page 16": _run("decode", reqs, tail(1), d, dtype, **kw),
+        "decode batch reversed page 8": _run(
+            "decode", reqs, tail(1)[::-1], d, dtype, page=8, **kw
+        ),
+        "decode alone HND page 32": _run(
+            "decode", reqs, tail(1)[:1], d, dtype, page=32, layout="HND", **kw
+        ),
+        "multi-token decode": _run("decode", reqs, tail(3), d, dtype, page=32, **kw),
+    }
+
+
+def _assert_close_to_reference(deq, rows, d, k_scale=1.0, v_scale=1.0):
+    for r, t in [(0, 0), (0, 511), (0, 512), (0, 1099), (1, 516), (2, 63), (3, 2)]:
+        o_ref, lse_ref = _reference(deq, d, r, t, k_scale=k_scale, v_scale=v_scale)
+        o, lse = rows[(r, t)]
+        torch.testing.assert_close(o.float(), o_ref, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(
+            lse, lse_ref * (1 / math.log(2)), atol=1e-3, rtol=1e-3
+        )
+
+
+@pytest.mark.parametrize("swizzle", [False, True])
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_nvfp4_kv_phases_agree_and_match_reference(d, dtype, swizzle):
+    """An NVFP4 cache (``kv_data_type=torch.uint8``, ``kv_cache_sf`` e4m3 block scales) with per-tensor scales: one class
+    over every wrapper, page size and batch, the same bits with linear and swizzled V scales, close to the reference on the
+    dequantized cache."""
+    _skip_unless_low_bit(cudnn_class.sm100_nvfp4_kv, "an NVFP4 KV cache")
+    reqs, deq = _nvfp4_problem(d, dtype)
+    sc = dict(k_scale=0.75, v_scale=1.25)
+    reference = _run("prefill", reqs, _full(LENGTHS), d, dtype, **sc)
+    _assert_close_to_reference(deq, reference, d, **sc)
+    for label, rows in _low_bit_phases(reqs, d, dtype, swizzle=swizzle, **sc).items():
+        _assert_same(reference, rows, label)
+    if swizzle:
+        rows = _run("prefill", reqs, _full(LENGTHS), d, dtype, swizzle=True, **sc)
+        _assert_same(reference, rows, "paged prefill, swizzled V scales")
+
+
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_token_head_scales_phases_agree_and_match_reference(d, kv_dtype):
+    """An fp8 cache with per-(token, KV head) scales (``use_token_head_sf=True``, ``kv_cache_sf`` float32): one class over
+    every wrapper, page size and batch, close to the reference on the scaled cache; with every scale 1, the bits of the
+    fp8 class without scales."""
+    _skip_unless_low_bit(cudnn_class.sm100_token_head_kv, "per-(token, KV head) scales")
+    dtype = torch.bfloat16
+    reqs, deq = _th_problem(d, dtype, kv_dtype)
+    reference = _run("prefill", reqs, _full(LENGTHS), d, dtype)
+    _assert_close_to_reference(deq, reference, d)
+    for label, rows in _low_bit_phases(reqs, d, dtype).items():
+        _assert_same(reference, rows, label)
+    unit, _ = _th_problem(d, dtype, kv_dtype, unit=True)
+    plain = [r[:3] for r in unit]
+    for kind, segments in (
+        ("prefill", _full(LENGTHS)),
+        ("decode", [(r, n - 1, n) for r, n in enumerate(LENGTHS)]),
+    ):
+        _assert_same(
+            _run(kind, plain, segments, d, dtype),
+            _run(kind, unit, segments, d, dtype),
+            f"{kind}: unit per-key scales against the fp8 class",
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nvfp4_custom_mask",
+        "th_custom_mask",
+        "th_ragged",
+        "fp8_swizzle",
+        "swizzle_page_6",
+        "th_k_scale",
+        "nvfp4_without_sf",
+        "nvfp4_older_frontend",
+        "th_older_frontend",
+    ],
+)
+def test_low_bit_outside_the_class_raises(case, monkeypatch):
+    """Low-bit caches outside cuDNN's class are refused with the typed error, at plan() or at run()."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("cuDNN's class takes low-bit KV caches on SM100 / SM103")
+    if not (cudnn_class.sm100_nvfp4_kv() and cudnn_class.sm100_token_head_kv()):
+        pytest.skip(
+            "this cuDNN-FE's batch-invariant SDPA does not serve NVFP4 / per-key scales"
+        )
+    d, dtype = 128, torch.bfloat16
+    if case.endswith("older_frontend"):
+        name = "sm100_nvfp4_kv" if case.startswith("nvfp4") else "sm100_token_head_kv"
+        monkeypatch.setattr(cudnn_class, name, lambda: False)
+    nv = case.startswith("nvfp4") or "swizzle" in case
+    if nv:
+        reqs, _ = _nvfp4_problem(d, dtype, lengths=(40, 24))
+    else:
+        reqs, _ = _th_problem(d, dtype, torch.float8_e4m3fn, lengths=(40, 24))
+    if case == "fp8_swizzle":
+        reqs = _problem(d, dtype, lengths=(40, 24), kv_dtype=torch.float8_e4m3fn)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    with pytest.raises(BatchInvariantUnsupportedError):
+        if case == "th_ragged":
+            w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+                _ws(), "NHD", backend="cudnn", batch_invariant=True
+            )
+            w.plan(
+                torch.tensor([0, 40, 64], **i32),
+                torch.tensor([0, 40, 64], **i32),
+                num_qo_heads=H_Q,
+                num_kv_heads=H_KV,
+                head_dim_qk=d,
+                causal=True,
+                q_data_type=dtype,
+                kv_data_type=torch.float8_e4m3fn,
+                use_token_head_sf=True,
+            )
+            return
+        if case.endswith("custom_mask"):
+            w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                _ws(), "NHD", backend="cudnn", batch_invariant=True
+            )
+            w.plan(
+                torch.tensor([0, 4], **i32),
+                torch.tensor([0, 1], **i32),
+                torch.tensor([0], **i32),
+                torch.tensor([4], **i32),
+                num_qo_heads=H_Q,
+                num_kv_heads=H_KV,
+                head_dim_qk=d,
+                page_size=16,
+                q_data_type=dtype,
+                kv_data_type=torch.uint8 if nv else torch.float8_e4m3fn,
+                use_token_head_sf=not nv,
+                custom_mask=torch.ones(16, dtype=torch.bool, device="cuda"),
+            )
+            return
+        segments = [(0, 39, 40), (1, 23, 24)]
+        kw = {}
+        if case == "fp8_swizzle":
+            kw = dict(swizzle=True)
+        elif case == "swizzle_page_6":
+            kw = dict(swizzle=True, page=6)
+        elif case == "th_k_scale":
+            kw = dict(k_scale=0.5)
+        elif case == "nvfp4_without_sf":
+            reqs = [r[:3] for r in reqs]
+        _run("decode", reqs, segments, d, dtype, **kw)
+
+
+def test_low_bit_fingerprints():
+    """Each low-bit member has its own receipt; the scale values and the V block-scale layout do not enter it."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("cuDNN's class takes low-bit KV caches on SM100 / SM103")
+    tags = {
+        cudnn_class.fingerprint(128, kv_dtype=kv, use_token_head_sf=th)
+        for kv, th in (
+            (None, False),
+            (torch.float8_e4m3fn, False),
+            (torch.float8_e4m3fn, True),
+            ("e5m2th", False),
+            (torch.uint8, False),
+        )
+    }
+    assert len(tags) == 5, tags
+    assert any("-kv-nvfp4-" in t for t in tags) and any(
+        "-kv-e4m3th-" in t for t in tags
+    )
+    assert cudnn_class.fingerprint(128, kv_dtype="nvfp4") == cudnn_class.fingerprint(
+        128, kv_dtype=torch.uint8
+    )
+    with pytest.raises(BatchInvariantUnsupportedError):
+        cudnn_class.fingerprint(128, kv_dtype=torch.uint8, use_token_head_sf=True)
+    with pytest.raises(BatchInvariantUnsupportedError):
+        cudnn_class.fingerprint(256, kv_dtype=torch.uint8)
 
 
 def test_batch_composition():
@@ -556,6 +847,105 @@ def test_cuda_graph_decode_wrapper_follows_replans(q_len):
             if n == 0:
                 rows = slice(r * q_len, (r + 1) * q_len)
                 assert not out[rows].any() and bool(torch.isneginf(lse[rows]).all())
+
+
+@pytest.mark.parametrize("kind", ["fp8", "nvfp4", "th"])
+def test_cuda_graph_low_bit_decode_follows_replans(kind):
+    """use_cuda_graph=True decode over a low-bit cache: one capture, then plan(), fast_decode_plan and its begin_forward
+    partial before every replay. The fast replans keep the planned format (``v_sf_swizzled`` / ``use_token_head_sf``) and
+    each replay has the bits of an eager wrapper on that batch."""
+    probe, what = {
+        "fp8": (cudnn_class.sm100_fp8_kv, "an fp8 KV cache"),
+        "nvfp4": (cudnn_class.sm100_nvfp4_kv, "an NVFP4 KV cache"),
+        "th": (cudnn_class.sm100_token_head_kv, "per-(token, KV head) scales"),
+    }[kind]
+    _skip_unless_low_bit(probe, what)
+    d, dtype, B = 128, torch.bfloat16, 3
+    g = torch.Generator(device="cpu").manual_seed(29)
+    pool = (_GRAPH_POOL, _GRAPH_PAGE, H_KV)
+    plan_kw, run_kw = {}, dict(k_scale=0.75, v_scale=1.25)
+    if kind == "nvfp4":
+        kv_dtype = torch.uint8
+        cache = torch.randint(
+            0, 256, (_GRAPH_POOL, 2, *pool[1:], d // 2), generator=g, dtype=torch.uint8
+        ).cuda()
+        sf = tuple(
+            (torch.rand(*pool, d // 16, generator=g) * 0.9 + 0.1)
+            .to(torch.float8_e4m3fn)
+            .cuda()
+            for _ in range(2)
+        )
+        plan_kw, run_kw["kv_cache_sf"] = dict(v_sf_swizzled=True), sf
+    else:
+        kv_dtype = torch.float8_e4m3fn
+        cache = (
+            torch.randn(_GRAPH_POOL, 2, *pool[1:], d, generator=g).to(kv_dtype).cuda()
+        )
+        if kind == "th":
+            sf = tuple(
+                torch.exp2(torch.rand(*pool, generator=g) * 4 - 2).cuda()
+                for _ in range(2)
+            )
+            plan_kw, run_kw = dict(use_token_head_sf=True), dict(kv_cache_sf=sf)
+    perm = torch.randperm(_GRAPH_POOL, generator=g).to(torch.int32).cuda()
+    q = torch.randn(B, H_Q, d, generator=g).to(dtype).cuda()
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="cudnn",
+        batch_invariant=True,
+    )
+    opts = dict(data_type=kv_dtype, q_data_type=dtype)
+    out = torch.empty_like(q)
+    lse = torch.empty(B, H_Q, dtype=torch.float32, device="cuda")
+    graph = None
+    serving_begin_forward = functools.partial(flashinfer.decode.fast_decode_plan, w)
+    for kv_lens, how in (
+        ([300, 40, 129], "plan"),
+        ([3000, 1500, 700], "fast"),
+        ([513, 0, 64], "partial"),
+        ([8, 4, 77], "plan"),
+    ):
+        args = (*_graph_tables(kv_lens, perm), H_Q, H_KV, d, _GRAPH_PAGE)
+        if how == "plan":
+            w.plan(*args, **opts, **plan_kw)
+        elif how == "partial":
+            serving_begin_forward(*args, non_blocking=True, **opts)
+        else:
+            flashinfer.decode.fast_decode_plan(
+                w,
+                *args,
+                fixed_split_size=-1,
+                disable_split_kv=False,
+                global_override_indptr_cpu=args[0].cpu(),
+                **opts,
+            )
+        if graph is None:
+            graph = _capture(
+                lambda: w.run(q, cache, out=out, lse=lse, return_lse=True, **run_kw)
+            )
+        out.fill_(3.0)
+        lse.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="cudnn", batch_invariant=True
+        )
+        eager.plan(*args, **opts, **plan_kw)
+        ref_out, ref_lse = eager.run(q, cache, return_lse=True, **run_kw)
+        assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16)), (
+            kv_lens,
+            how,
+        )
+        assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32)), (
+            kv_lens,
+            how,
+        )
 
 
 def test_cuda_graph_prefill_wrapper_follows_replans():
@@ -971,7 +1361,7 @@ def test_auto_routes_by_architecture():
     "case",
     [
         "custom_mask",
-        "nvfp4_kv",
+        "nvfp4_kv_d256",
         "fp8_kv_d256",
         "fp8_q",
         "soft_cap",
@@ -998,7 +1388,7 @@ def test_outside_the_class_raises(case):
             _ws(), "NHD", backend="cudnn", batch_invariant=True
         )
         kw = dict(
-            head_dim_qk=256 if case == "fp8_kv_d256" else d,
+            head_dim_qk=256 if case.endswith("d256") else d,
             page_size=16,
             num_qo_heads=H_Q,
             num_kv_heads=H_KV,
@@ -1013,7 +1403,7 @@ def test_outside_the_class_raises(case):
             qo, kv = torch.tensor([0, 4, 6], **i32), torch.tensor([0, 1, 3], **i32)
             w.plan(qo, kv, torch.arange(3, **i32), torch.tensor([4, 4], **i32), **kw)
             return
-        elif case == "nvfp4_kv":
+        elif case == "nvfp4_kv_d256":
             kw["kv_data_type"] = torch.uint8
         elif case == "fp8_kv_d256":
             kw["kv_data_type"] = torch.float8_e4m3fn
