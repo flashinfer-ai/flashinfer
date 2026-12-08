@@ -190,6 +190,27 @@ def test_auto_routes_to_specialized_on_allowlist(stock_sentinel, m, n, k, seed):
     assert _rel(out, ref) < REL_TOL
 
 
+@pytest.mark.parametrize("m", (16, 32))
+def test_auto_without_scale_major_mode_is_served(monkeypatch, stock_sentinel, m):
+    """The public API with ``scale_major_mode`` omitted: cutlass requires an
+    explicit layout, so auto serves the call with the specialized kernel on
+    every device, including the fixed-grid (32, 2048, 4096) launch that a
+    "K" call on a small GPU hands to cutlass. The SM count is pinned to a
+    36-SM device so the single-wave guard is exercised on any GPU."""
+    from flashinfer.gemm import gemm_fp8_nt_groupwise
+    from flashinfer.gemm import specialized_fp8_blockwise_sm120 as specmod
+
+    monkeypatch.setattr(specmod, "_sm_count", lambda _device: 36)
+    a, b, a_scale, b_scale = _gen_inputs(m, 2048, 4096, seed=77 + m)
+    ref = _reference(a, b, a_scale, b_scale)
+    before = specmod.dispatch_stats.get("specialized", 0)
+    out = gemm_fp8_nt_groupwise(a, b, a_scale, b_scale, backend="auto")
+    torch.cuda.synchronize()
+    assert specmod.dispatch_stats.get("specialized", 0) == before + 1
+    assert out.shape == (m, 2048) and out.dtype == torch.bfloat16
+    assert _rel(out, ref) < REL_TOL
+
+
 @pytest.mark.parametrize("provide_out", (False, True))
 def test_auto_checks_each_call_once(monkeypatch, stock_sentinel, provide_out):
     import flashinfer.gemm.gemm_base as gemm_base

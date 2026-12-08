@@ -197,10 +197,33 @@ def test_auto_declines_single_wave_launch_on_small_gpus(
     monkeypatch.setattr(spec, "_sm_count", lambda _device: sm_count)
     spec.fallback_reasons.clear()
     args = _valid_cpu_contract(m=32, n=2048, k=4096)
-    assert spec.check_specialized_requirement(*args, backend="auto") is admitted
+    assert (
+        spec.check_specialized_requirement(*args, scale_major_mode="K", backend="auto")
+        is admitted
+    )
     if not admitted:
         assert _last_reason() == "device:sm_count_below_128"
-    assert spec.check_specialized_requirement(*args, backend="specialized") is True
+    assert (
+        spec.check_specialized_requirement(
+            *args, scale_major_mode="K", backend="specialized"
+        )
+        is True
+    )
+
+
+@pytest.mark.cpu_only
+def test_single_wave_guard_keeps_calls_without_layout(monkeypatch):
+    """cutlass rejects an omitted scale_major_mode, so declining such a call
+    would leave auto with no backend: it keeps the specialized route."""
+    monkeypatch.setattr(spec, "is_specialized_supported", lambda *args: True)
+    monkeypatch.setattr(
+        spec, "get_specialized_gemm_fp8_blockwise_sm120_module", lambda: None
+    )
+    monkeypatch.setattr(spec, "_sm_count", lambda _device: 36)
+    spec.fallback_reasons.clear()
+    args = _valid_cpu_contract(m=32, n=2048, k=4096)
+    assert spec.check_specialized_requirement(*args, backend="auto") is True
+    assert not spec.fallback_reasons
 
 
 @pytest.mark.cpu_only
@@ -216,5 +239,5 @@ def test_sm_count_guard_is_exact_shape_only(monkeypatch, m, n, k):
     )
     monkeypatch.setattr(spec, "_sm_count", lambda _device: 36)
     assert spec.check_specialized_requirement(
-        *_valid_cpu_contract(m=m, n=n, k=k), backend="auto"
+        *_valid_cpu_contract(m=m, n=n, k=k), scale_major_mode="K", backend="auto"
     )

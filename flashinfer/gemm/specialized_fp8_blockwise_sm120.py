@@ -27,7 +27,9 @@ a correctness fix.
 ``backend="auto"`` additionally declines a shape whose kernel is a fixed
 grid sized for one wave on the 188-SM card when the device has too few SMs
 to run that grid in one wave (``_SINGLE_WAVE_CTAS``): (M, N, K) = (32, 2048,
-4096) needs 128 SMs and otherwise resolves to cutlass. An explicit
+4096) needs 128 SMs and otherwise resolves to cutlass. This applies only to
+calls with ``scale_major_mode="K"``: cutlass requires an explicit layout, so
+a call that omits it stays on specialized. An explicit
 ``backend="specialized"`` still runs the kernel.
 
 CUDA-graph rules: the host entry takes the ambient stream per call
@@ -118,7 +120,8 @@ def get_specialized_gemm_fp8_blockwise_sm120_module():
 # RTX 5060 Ti the grid takes 4 waves and the call is 1.38-1.40x slower than
 # the stock cutlass swap-AB kernel, while M <= 24 of the same class is not
 # affected. The 188-SM card the allowlist was measured on fits the grid in
-# one wave; auto keeps the route there.
+# one wave; auto keeps the route there. Entries must be shapes the stock
+# kernel can take over (SM120 cutlass needs N % 128 == 0).
 _SINGLE_WAVE_CTAS = {(32, 2048, 4096): 128}
 
 
@@ -356,9 +359,11 @@ def check_specialized_requirement(
         return False
     # A fixed-grid launch on a device that cannot run it in one wave loses to
     # the stock kernel: leave auto to cutlass (explicit requests are not
-    # affected; they return above).
+    # affected; they return above). Only a call with an explicit "K" layout
+    # is handed over: cutlass rejects an omitted scale_major_mode, so such a
+    # call keeps specialized as its auto backend.
     ctas = _SINGLE_WAVE_CTAS.get((a.shape[0], b.shape[0], a.shape[1]))
-    if ctas is not None and _sm_count(a.device) < ctas:
+    if ctas is not None and scale_major_mode == "K" and _sm_count(a.device) < ctas:
         fallback_reasons.append(("specialized", f"device:sm_count_below_{ctas}"))
         return False
     # Auto admission additionally requires the module to actually build and
