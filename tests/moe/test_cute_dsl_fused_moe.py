@@ -1265,6 +1265,63 @@ def test_w4a4_default_path_rejects_strided_inputs(name):
         )
 
 
+@cute_dsl_available
+@pytest.mark.parametrize("use_fused_finalize", [True, False])
+@pytest.mark.parametrize("name", ["x", "token_final_scales"])
+def test_w4a16_rejects_strided_inputs(name, use_fused_finalize):
+    """A w4a16 call refuses a row window of x or token_final_scales instead of
+    reading it as a compact matrix."""
+    if not is_sm100_family():
+        pytest.skip("Requires the SM100 family")
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = 128, 256, 512, 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+        device="cuda",
+        seed=0,
+        gated=True,
+        use_per_token_activation=False,
+    )
+    inputs = {
+        "x": tensors["x_bf16"],
+        "token_final_scales": tensors["token_final_scales"],
+    }
+    compact = inputs[name]
+    wide = torch.zeros(
+        (compact.shape[0], compact.shape[1] + 64),
+        dtype=compact.dtype,
+        device=compact.device,
+    )
+    wide[:, : compact.shape[1]] = compact
+    inputs[name] = wide[:, : compact.shape[1]]
+    with pytest.raises(ValueError, match="must be contiguous"):
+        cute_dsl_fused_moe(
+            inputs["x"],
+            None,
+            tensors["token_selected_experts"],
+            inputs["token_final_scales"],
+            tensors["w1_weight"],
+            tensors["w1_weight_sf"],
+            tensors["w1_alpha"],
+            None,
+            tensors["w2_weight"],
+            tensors["w2_weight_sf"],
+            tensors["w2_alpha"],
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_experts,
+            use_fused_finalize=use_fused_finalize,
+            activation_type=ActivationType.Swiglu,
+            quant_mode="w4a16",
+        )
+
+
 # =============================================================================
 # Test Class: Tactic-enumeration structural invariants (no GPU required)
 # =============================================================================
