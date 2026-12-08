@@ -130,6 +130,7 @@ mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
 mono_moe_topk8_h2048_i512.json
+multi_head_latent_moe_sm90_h8_e32_d256_k4_i128.json
 moe_fp4_block_scale_default_routing_topk8_e32_h7168_i2048.json
 moe_fp4_block_scale_ds_routing_topk8_e32_h7168_i2048_ng8_kg4.json
 moe_fp4_block_scale_ds_shared_experts_s1_e33_topk8_h256_i128_act3_ng8_kg4.json
@@ -1784,6 +1785,25 @@ with contextlib.suppress(Exception):
         num_experts=_s9_E,
         top_k=_s9_K,
     )
+
+# ── BF16 multi-head latent MoE ────────────────────────────────────────────
+if torch.cuda.get_device_capability(device) == (9, 0):
+    from flashinfer.fused_moe.multi_head_latent_moe import (
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
+
+    _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
+    _mh_g = _mh_h * _mh_e
+    _mh_weight = prepare_multi_head_latent_moe_weights(
+        torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_g, _mh_i, _mh_d, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_h, _mh_e, _mh_d, device=device),
+    )
+    _mh_x = torch.randn(_mh_t, _mh_h, _mh_d, device=device, dtype=torch.bfloat16)
+    _mh_bias = torch.zeros(_mh_h, _mh_e, device=device)
+    multi_head_latent_moe(_mh_x, _mh_weight, _mh_bias, top_k=4)
 
 # ── MoE FP8 (256 experts, 32 local, h=7168, i=2048) ─────────────────────────
 # routing_method_type: 0=Default, 1=Renormalize, 2=DeepSeekV3,
