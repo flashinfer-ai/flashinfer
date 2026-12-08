@@ -148,6 +148,12 @@ def download_file(
                     if os.path.exists(temp_path):
                         os.remove(temp_path)
 
+            if os.getenv("FLASHINFER_NO_DOWNLOAD"):
+                logger.info(
+                    f"FLASHINFER_NO_DOWNLOAD is set — skipping download of {source}"
+                )
+                return False
+
             # Handle URL downloads with exponential backoff
             for attempt in range(retries):
                 try:

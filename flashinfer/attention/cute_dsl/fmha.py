@@ -29,7 +29,7 @@ import functools
 import logging
 import math
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import cutlass
 import cutlass.cute as cute
@@ -90,10 +90,24 @@ def _get_checksums(gpu_arch: str) -> dict[str, str]:
     local_path = FLASHINFER_CUBIN_DIR / checksums_rel
 
     if not local_path.exists():
+        if os.getenv("FLASHINFER_NO_DOWNLOAD"):
+            logger.info(
+                f"FLASHINFER_NO_DOWNLOAD is set — skipping checksum fetch for {gpu_arch}"
+            )
+            _checksums_cache[gpu_arch] = {}
+            return {}
         os.makedirs(local_path.parent, exist_ok=True)
         uri = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, checksums_rel)
         logger.info(f"Fetching checksums for {gpu_arch} from {uri}")
         download_file(uri, str(local_path))
+
+    if not local_path.exists():
+        logger.warning(
+            f"Checksums unavailable for {gpu_arch} at {local_path}; "
+            f"caching empty manifest to use JIT fallback."
+        )
+        _checksums_cache[gpu_arch] = {}
+        return {}
 
     checksums = {}
     with open(local_path) as f:
@@ -323,6 +337,81 @@ def get_cute_dsl_fmha_kernel(
 # =============================================================================
 
 
+@functools.cache
+def _resolve_cute_dsl_fmha_ragged_kernel(
+    gpu_arch: str,
+    q_dtype: torch.dtype,
+    v_dtype: torch.dtype,
+    o_dtype: torch.dtype,
+    H_q: int,
+    H_k: int,
+    D: int,
+    D_v: int,
+    is_causal: bool,
+    with_lse: bool,
+    has_sink: bool,
+    use_skip_softmax: bool,
+    enable_pdl: bool,
+    device: torch.device,
+    has_window_left: bool,
+    has_window_right: bool,
+    has_window: bool,
+    enable_tvm_ffi: bool,
+) -> tuple[Any, bool]:
+    try:
+        if has_window:
+            # The exported artifact matrix has no window axis: every
+            # prebuilt variant is traced with window_size_left=None (and
+            # window_size_right present only for causal), so a windowed
+            # call into one fails the FFI signature check.  The causal
+            # artifact lookup would falsely succeed here — force JIT.
+            raise RuntimeError("windowed DSL FMHA variants are not exported")
+        kernel_fn = get_cute_dsl_fmha_kernel(
+            gpu_arch,
+            q_dtype,
+            v_dtype,
+            o_dtype,
+            D,
+            is_causal,
+            is_persistent=False,  # varlen always uses non-persistent
+            varlen=True,
+            enable_tvm_ffi=enable_tvm_ffi,
+            with_lse=with_lse,
+            enable_skip_softmax=use_skip_softmax,
+            enable_sink=has_sink,
+            use_pdl=enable_pdl,
+        )
+        return kernel_fn, enable_tvm_ffi
+    except (RuntimeError, FileNotFoundError) as e:
+        # Cubin variant not available / repo unreachable.
+        # JIT-compile the trtllm kernel instead.
+        logger.info(f"DSL FMHA cubin unavailable ({e}); JIT-compiling the kernel.")
+        from flashinfer.cute_dsl.attention.fmha.compile import (
+            compile_cute_dsl_fmha_kernel,
+        )
+
+        kernel_fn = compile_cute_dsl_fmha_kernel(
+            q_dtype,
+            v_dtype,
+            o_dtype,
+            H_q,
+            H_k,
+            D,
+            D_v,
+            is_causal,
+            with_lse,
+            has_sink,
+            use_skip_softmax,
+            enable_pdl,
+            device,
+            has_window_left=has_window_left,
+            has_window_right=has_window_right,
+        )
+        # JIT kernels are compiled with --enable-tvm-ffi; the CuTe-native branch
+        # would not accept them.
+        return kernel_fn, True
+
+
 def cute_dsl_fmha_ragged_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -476,57 +565,26 @@ def cute_dsl_fmha_ragged_prefill(
             raise ValueError(
                 f"cute-dsl FMHA requires q.dtype == k.dtype, got {q.dtype} and {k.dtype}"
             )
-        try:
-            if window_left != -1 or window_right != -1:
-                # The exported artifact matrix has no window axis: every
-                # prebuilt variant is traced with window_size_left=None (and
-                # window_size_right present only for causal), so a windowed
-                # call into one fails the FFI signature check.  The causal
-                # artifact lookup would falsely succeed here — force JIT.
-                raise RuntimeError("windowed DSL FMHA variants are not exported")
-            kernel_fn = get_cute_dsl_fmha_kernel(
-                gpu_arch,
-                q.dtype,
-                v.dtype,
-                o.dtype,
-                D,
-                is_causal,
-                is_persistent=False,  # varlen always uses non-persistent
-                varlen=True,
-                enable_tvm_ffi=enable_tvm_ffi,
-                with_lse=lse is not None,
-                enable_skip_softmax=use_skip_softmax,
-                enable_sink=attention_sinks is not None,
-                use_pdl=enable_pdl,
-            )
-        except (RuntimeError, FileNotFoundError) as e:
-            # Cubin variant not available / repo unreachable.
-            # JIT-compile the trtllm kernel instead.
-            logger.info(f"DSL FMHA cubin unavailable ({e}); JIT-compiling the kernel.")
-            from flashinfer.cute_dsl.attention.fmha.compile import (
-                compile_cute_dsl_fmha_kernel,
-            )
-
-            kernel_fn = compile_cute_dsl_fmha_kernel(
-                q.dtype,
-                v.dtype,
-                o.dtype,
-                H_q,
-                H_k,
-                D,
-                D_v,
-                is_causal,
-                lse is not None,
-                attention_sinks is not None,
-                use_skip_softmax,
-                enable_pdl,
-                q.device,
-                has_window_left=window_left != -1,
-                has_window_right=is_causal or window_right != -1,
-            )
-            # JIT kernels are compiled with --enable-tvm-ffi; the CuTe-native branch
-            # would not accept them.
-            enable_tvm_ffi = True
+        kernel_fn, enable_tvm_ffi = _resolve_cute_dsl_fmha_ragged_kernel(
+            gpu_arch,
+            q.dtype,
+            v.dtype,
+            o.dtype,
+            H_q,
+            H_k,
+            D,
+            D_v,
+            is_causal,
+            lse is not None,
+            attention_sinks is not None,
+            use_skip_softmax,
+            enable_pdl,
+            q.device,
+            window_left != -1,
+            is_causal or window_right != -1,
+            window_left != -1 or window_right != -1,
+            enable_tvm_ffi,
+        )
 
     # Compute scale factors
     if backend != "cute-dsl-rubin":
