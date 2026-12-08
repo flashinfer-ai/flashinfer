@@ -1023,6 +1023,27 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Sharing scratch between MegaMoE workspaces
+
+Create a group to share scratch between fixed CuTe DSL plans on one layer.
+Each entry takes the same arguments as `create_workspace()`. Blackwell unified
+inference and GenPhase require an EP group within one NVLink domain and the
+default separate output reduction. Rubin also supports inference and GenPhase.
+
+```python
+small, full = layer.create_workspace_group([
+    dict(max_tokens_per_rank=256, kernel_variant="genphase", knobs=small_knobs),
+    dict(max_tokens_per_rank=max_capacity, kernel_variant="inference", knobs=full_knobs),
+])
+layer.warmup(tensors, workspace=small)
+output = layer.forward(tensors, workspace=small)
+```
+
+Use the same profile order on every EP rank. The handles keep separate output,
+communication and persistent buffers. Run forwards and graph replays in order
+on one stream and retire graphs before destroying the handles they use.
+Use individual `create_workspace()` calls for independent allocations.
+
 ## Logical routes for block-scaled MegaMoE
 
 On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
