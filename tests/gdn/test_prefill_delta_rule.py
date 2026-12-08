@@ -596,6 +596,7 @@ def test_prefill_kernel_zero_length_sequence(
 @pytest.mark.parametrize("seq_lens", [[1, 0], [0, 1], [3, 0, 2], [64, 0]])
 def test_prefill_allocated_state_defines_empty_rows(
     qkv_factory,
+    monkeypatch,
     seq_lens: list[int],
     with_initial_state: bool,
     scale: float = 0.1,
@@ -640,32 +641,40 @@ def test_prefill_allocated_state_defines_empty_rows(
 
     def run(cu_seqlens, h0):
         o = torch.empty([total, num_heads, head_size], dtype=dtype, device=device)
-        # Hand the state allocation a block that held NaN, so an unwritten row
-        # cannot pass by reading fresh zeroed memory.
-        num_states = cu_seqlens.numel() - 1
-        poison = torch.full(
-            (num_states, num_heads, head_size, head_size),
-            float("nan"),
-            dtype=torch.float32,
-            device=device,
-        )
-        del poison
-        _, state = chunk_gated_delta_rule(
-            q,
-            k,
-            v,
-            alpha,
-            beta,
-            scale,
-            h0,
-            True,
-            cu_seqlens,
-            use_qk_l2norm_in_kernel=False,
-            output=o,
-            use_cp=False,
-            backend="flashinfer",
-            max_seqlen=max(seq_lens),
-        )
+        # Fill the state the call allocates with NaN, so an unwritten row cannot
+        # pass by reading zeroed memory. SM8x allocates a zeroed state when
+        # there is no initial state; every other allocation must be poisoned.
+        state_shape = (cu_seqlens.numel() - 1, num_heads, head_size, head_size)
+        poisoned = []
+        real_empty = torch.empty
+
+        def poisoned_empty(*args, **kwargs):
+            out = real_empty(*args, **kwargs)
+            if out.dtype == torch.float32 and tuple(out.shape) == state_shape:
+                out.fill_(float("nan"))
+                poisoned.append(out.data_ptr())
+            return out
+
+        with monkeypatch.context() as m:
+            m.setattr(torch, "empty", poisoned_empty)
+            _, state = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                alpha,
+                beta,
+                scale,
+                h0,
+                True,
+                cu_seqlens,
+                use_qk_l2norm_in_kernel=False,
+                output=o,
+                use_cp=False,
+                backend="flashinfer",
+                max_seqlen=max(seq_lens),
+            )
+        sm8x_zeroed = get_compute_capability(device)[0] == 8 and h0 is None
+        assert sm8x_zeroed or state.data_ptr() in poisoned
         return o, state
 
     our_o, our_state = run(offsets(seq_lens), initial_state)
