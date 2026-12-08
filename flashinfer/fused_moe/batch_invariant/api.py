@@ -1414,11 +1414,22 @@ def fused_moe(
         raise ValueError("fused_moe: the gather form belongs to the swapped records")
     if plan is not None:
         plan = check_plan("fused_moe", plan, T, k, E)
+    if T == 0:
+        # an empty call still asks for the two bodies (the public entry's contract, as the grouped entries'): a record
+        # outside the space is refused by its compile; nothing is launched
+        gather1 = _gather_default(config1) if gather is None else gather
+        (_gather_kernel if gather1 else _body_kernel)(config1, w.chain1)
+        _body_kernel(config2, GEMM2_CHAIN_BF16)
     return _fused_moe_run(
         x, experts, scales, w, out, config1, config2, T, H, k, E, I,
         plan=plan, finalize=finalize, return_intermediates=return_intermediates,
         gather=gather, grid_clip=grid_clip, w_round=w_round,
     )  # fmt: skip
+
+
+def _gather_default(config1: Knobs) -> bool:
+    """GEMM1's default form: the gather form for a swapped record of a narrow token tile, the box form otherwise."""
+    return bool(config1.swap_ab) and config1.tile_n <= GATHER_TOKEN_TILE_MAX
 
 
 def _weight_operands(w: MoEWeights) -> tuple:
@@ -1459,7 +1470,7 @@ def _fused_moe_run(
     g1 = None if grid_clip else persistent_clusters(dev, config1)
     g2 = None if grid_clip else persistent_clusters(dev, config2)
     if gather is None:
-        gather = bool(config1.swap_ab) and config1.tile_n <= GATHER_TOKEN_TILE_MAX
+        gather = _gather_default(config1)
     a = a_buf[:Tk]
     n1 = w.w1i.shape[1]
     w1_3, w2_3, chain1 = launch_operands(w, _weight_operands)

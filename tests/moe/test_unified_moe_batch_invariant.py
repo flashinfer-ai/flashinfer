@@ -4455,3 +4455,37 @@ def test_a_weights_object_without_experts_is_refused():
     record = Knobs((64, 64), (1, 1), False, True, "m", 1)
     with pytest.raises(ValueError, match="0 experts"):
         api.fused_moe(x, ids, wts, w, config1=record, config2=record)
+
+
+@needs_device
+def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
+    monkeypatch,
+):
+    """The public op asks for both GEMMs' bodies on an empty batch too (the grouped entries' contract: an empty call
+    still compiles its object), so a record outside the space is refused by its compile as it is with rows; an empty
+    batch with records of the space returns the empty output without a launch."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    T, k, H, I, E = 6, 4, 256, 128, 8
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=5)
+    ids, wts = api.route(logits, k)
+    w = api.MoEWeights.prepare(w1, w2)
+    good = Knobs((64, 64), (1, 1), False, True, "m", 1)
+    outside = (
+        Knobs((128, 16), (2, 1), False, True, "m", 1, swap_ab=True),  # two CTAs
+        Knobs((96, 128), (1, 1), False, True, "m", 1),  # a 96-row tile
+    )
+    for rows in (slice(None), slice(0)):
+        for record in outside:
+            for c1, c2 in ((record, good), (good, record)):
+                with pytest.raises(AssertionError):
+                    api.fused_moe(
+                        x[rows], ids[rows], wts[rows], w, config1=c1, config2=c2
+                    )
+    monkeypatch.setattr(
+        api, "launch_handle", lambda *a, **kw: pytest.fail("an empty batch launches")
+    )
+    for c1, c2 in ((good, good), (None, None)):
+        out = api.fused_moe(x[:0], ids[:0], wts[:0], w, config1=c1, config2=c2)
+        assert out.shape == (0, H)
