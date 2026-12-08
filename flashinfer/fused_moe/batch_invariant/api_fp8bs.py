@@ -937,7 +937,7 @@ def fused_moe_fp8bs(
     if T == 0:
         return out  # the empty output: no record is consulted
     if given is not None:
-        check_plan("fused_moe_fp8bs", given, T, k, E)
+        plan = check_plan("fused_moe_fp8bs", given, T, k, E)
     if fuse_quant is None:
         fuse_quant = (
             _k.fused_quant_default(T, k, E, gated=w.gated) and block == QBLOCK

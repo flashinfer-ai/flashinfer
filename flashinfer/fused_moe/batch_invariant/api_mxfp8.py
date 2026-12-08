@@ -1197,8 +1197,8 @@ def fused_moe_mxfp8(
     if plan is not None:
         # the padded form's rows are its ``src``'s: whole atoms covering the padded positions of any routing of these slots
         n_src = None if path == "dense" else padded_rows_bound(T, k, E)
-        check_plan(name, plan, T, k, E, dual=path == "dense", n_src=n_src)
-        if path != "dense" and (plan[2].dim() != 1 or plan[2].shape[0] % GROUP_ALIGN):
+        plan = check_plan(name, plan, T, k, E, dual=path == "dense", n_src=n_src)
+        if path != "dense" and plan[2].shape[0] % GROUP_ALIGN:
             raise ValueError(
                 f"{name}: the padded plan's src is its rows, whole {GROUP_ALIGN}-row scale-factor atoms"
             )

@@ -1231,6 +1231,8 @@ def padded_rows_bound(T: int, k: int, E: int, align: int = 128) -> int:
 
 _PLAN = ("counts", "dest", "src")
 _PLAN_DUAL = _PLAN + ("dest_pad", "pos_pad")
+#: the plan's maps indexed by (token, slot): read as ``[T, k]`` (the others are flat)
+_PLAN_SLOT_MAPS = ("dest", "dest_pad")
 
 
 def check_plan(
@@ -1241,16 +1243,19 @@ def check_plan(
     E: int,
     dual: bool = False,
     n_src: Optional[int] = None,
-) -> None:
+) -> tuple:
     """A caller's plan as host errors before a launch reads it: ``counts`` a contiguous int32 ``[E]``, every map a contiguous
     int32 covering the entries the launches read through it (``T k``; ``n_src`` for ``src`` where the form's row count is
-    another). ``dual``: the dual form's five tensors. The entries are the caller's: a map's values are not read on the host."""
+    another). ``dual``: the dual form's five tensors. The entries are the caller's: a map's values are not read on the host.
+    Returns the plan in the shapes the launches read: the slots' row maps (``dest``, ``dest_pad``) as ``[T, k]``, the
+    other maps flat -- a map given in the other shape is the same entries."""
     names = _PLAN_DUAL if dual else _PLAN
     if len(plan) != len(names):
         raise ValueError(
             f"{name}: the plan is ({', '.join(names)}), got {len(plan)} entries"
         )
     n = T * k
+    shaped = []
     for label, t in zip(names, plan, strict=True):
         need = n_src if label == "src" and n_src is not None else n
         if (
@@ -1264,6 +1269,12 @@ def check_plan(
                 f"{name}: the plan's {label} must be a contiguous int32 {rule} "
                 f"(the plan of these {T} x {k} slots over these experts)"
             )
+        if label in _PLAN_SLOT_MAPS:
+            t = t.reshape(T, k) if t.numel() == n else t
+        elif label != "counts":
+            t = t.reshape(-1)
+        shaped.append(t)
+    return tuple(shaped)
 
 
 def permute_plan(
@@ -1402,7 +1413,7 @@ def fused_moe(
     if gather and not config1.swap_ab:
         raise ValueError("fused_moe: the gather form belongs to the swapped records")
     if plan is not None:
-        check_plan("fused_moe", plan, T, k, E)
+        plan = check_plan("fused_moe", plan, T, k, E)
     return _fused_moe_run(
         x, experts, scales, w, out, config1, config2, T, H, k, E, I,
         plan=plan, finalize=finalize, return_intermediates=return_intermediates,

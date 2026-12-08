@@ -566,7 +566,7 @@ def fused_moe_fp8(
         config1, config2 = config1 or c1, config2 or c2
     check_records(config1, config2, w, H, I, E)
     if plan is not None:
-        check_plan("fused_moe_fp8", plan, T, k, E)
+        plan = check_plan("fused_moe_fp8", plan, T, k, E)
     return _fused_moe_fp8_run(
         xq, experts, scales, w, out, config1, config2, T, H, k, E, I,
         plan=plan, return_intermediates=return_intermediates, w_round=w_round,

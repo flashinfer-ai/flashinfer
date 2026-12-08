@@ -3019,7 +3019,7 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
     """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
     ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the
     plan of no slot over one expert and a plan of another length are refused) -- and a well-formed one gives the op's own
-    plan's bits; the layer's plan is the op's own and is not checked again."""
+    plan's bits (a map given flat or by slots is the same entries); the layer's plan is the op's own and is not checked again."""
     from flashinfer.fused_moe.batch_invariant import api_mxfp4w8a as F
     from flashinfer.fused_moe.batch_invariant import api_mxfp8 as P
     from flashinfer.fused_moe.batch_invariant.api import route
@@ -3045,6 +3045,12 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
     for form, plan, none in cases:
         ref = bits(call(None, **form))
         assert torch.equal(bits(call(plan, **form)), ref), form
+        for at in range(1, len(plan)):
+            # a flat map given by slots, a slots' map given flat: the same entries, read in the launch's shape
+            t = plan[at]
+            other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
+            shaped = plan[:at] + (other,) + plan[at + 1 :]
+            assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
         for at, t in enumerate(plan):
             flat = t.reshape(-1)
             strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
