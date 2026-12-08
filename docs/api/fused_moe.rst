@@ -146,6 +146,10 @@ cuTile Fused MoE
 
     CuTileBf16Config
     CuTileBf16Runner
+    CuTileDeepSeekFp8Bf16Config
+    CuTileDeepSeekFp8Bf16Runner
+    CuTileDeepSeekFp8Config
+    CuTileDeepSeekFp8Runner
     CuTileFp8PerTensorBf16Config
     CuTileFp8PerTensorBf16Runner
     CuTileFp8PerTensorConfig
