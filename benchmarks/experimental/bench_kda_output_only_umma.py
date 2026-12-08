@@ -10,7 +10,9 @@ Modes:
           cache, full-length sequences)
 
 Kernel time: ``bench_gpu_time`` CUPTI median with a cold L2 (flushed per
-iteration). Every point refchecks UMMA against WY before timing.
+iteration), over ``--rounds`` rounds that alternate the backend order (raw samples
+and the per-round order go to ``--json``). Every point refchecks UMMA against WY
+before timing, each into its own NaN-filled output buffers.
 
   python benchmarks/experimental/bench_kda_output_only_umma.py --mode dense \
       --tokens 1 4 8 16 --batches 1 8 64 256 1024 2048 --json out.json
@@ -33,10 +35,10 @@ from flashinfer.testing import bench_gpu_time
 K = V = 128
 
 
-def t_us(fn, iters):
-    """CUPTI median and min kernel time (us), cold L2."""
+def t_samples(fn, iters):
+    """CUPTI kernel times (us), cold L2."""
     ms = bench_gpu_time(fn, enable_cupti=True, dry_run_iters=10, repeat_iters=iters)
-    return float(np.median(ms)) * 1e3, float(np.min(ms)) * 1e3
+    return [float(x) * 1e3 for x in ms]
 
 
 def dense_case(B, T, H, emit, dev="cuda", seed=0):
@@ -49,9 +51,16 @@ def dense_case(B, T, H, emit, dev="cuda", seed=0):
     pool = (torch.randn(B, H, V, K, generator=g_, device=dev) * 0.1).bfloat16()
     idx = torch.randperm(B, generator=g_, device=dev).int()
 
-    def run(be):
+    def run(be, check=False):
+        kw = {}
+        if check:  # fresh NaN-filled buffers: an unwritten element cannot pass
+            nan = dict(dtype=torch.bfloat16, device=dev)
+            kw["output"] = torch.full((B, T, H, V), float("nan"), **nan)
+            if emit:
+                kw["corrections_out"] = torch.full((B, T, H, V), float("nan"), **nan)
+                kw["kg_cache_out"] = torch.full((B, T, H, 2 * K), float("nan"), **nan)
         return kda_wy_output_only(
-            q, k, v, g, beta, pool, idx, emit_corrections=emit, backend=be
+            q, k, v, g, beta, pool, idx, emit_corrections=emit, backend=be, **kw
         )
 
     return run
@@ -76,6 +85,11 @@ def dropin_case(B, T, H, dev="cuda", seed=0):
     out = torch.empty_like(v)
 
     def run(be, check=False):
+        o, c, kgc = out, corr, kg
+        if check:  # fresh NaN-filled buffers: an unwritten element cannot pass
+            o = torch.full_like(out, float("nan"))
+            c = torch.full_like(corr, float("nan"))
+            kgc = torch.full_like(kg, float("nan"))
         kda_recoverssm_verify(
             q,
             k,
@@ -86,15 +100,15 @@ def dropin_case(B, T, H, dev="cuda", seed=0):
             dt,
             -5.0,
             state,
-            corr,
-            kg,
+            c,
+            kgc,
             qsl,
             sidx,
             T,
-            out=out,
+            out=o,
             backend=be,
         )
-        return (out.clone(), corr.clone()) if check else None
+        return (o, c, kgc) if check else None
 
     return run
 
@@ -106,7 +120,13 @@ def main():
     p.add_argument("--tokens", type=int, nargs="+", default=[1, 4, 8, 16])
     p.add_argument("--batches", type=int, nargs="+", default=[1, 8, 64, 256, 1024])
     p.add_argument("--emit", action="store_true", help="dense: emit corrections + kg")
-    p.add_argument("--iters", type=int, default=200)
+    p.add_argument("--iters", type=int, default=200, help="samples per backend")
+    p.add_argument(
+        "--rounds",
+        type=int,
+        default=4,
+        help="timing rounds per point; the backend order alternates between rounds",
+    )
     p.add_argument("--json", default=None)
     a = p.parse_args()
     arms = ["wy", "recurrent", "auto", "umma"] if a.mode == "dense" else ["wy", "umma"]
@@ -120,18 +140,31 @@ def main():
                 if a.mode == "dense"
                 else dropin_case(B, T, a.heads)
             )
-            ref = run("wy", True) if a.mode == "dropin" else run("wy")
-            got = run("umma", True) if a.mode == "dropin" else run("umma")
+            ref = run("wy", True)
+            got = run("umma", True)
             ref = ref if isinstance(ref, tuple) else (ref,)
             got = got if isinstance(got, tuple) else (got,)
             for r, x in zip(ref, got, strict=True):
-                err = (r.float() - x.float()).abs().max().item()
+                # untouched (NaN) elements must match; the rest within tolerance
+                assert torch.equal(r.isnan(), x.isnan()), (T, B, "unwritten")
+                live = ~r.isnan()
+                if a.mode == "dense":
+                    assert bool(live.all()), (T, B, "unwritten")
+                err = (r.float() - x.float())[live].abs().max().item()
                 tol = 3e-2 if r.dtype == torch.float32 or len(ref) > 1 else 4e-3
-                assert err <= max(tol, 2e-2 * r.float().abs().max().item()), (T, B, err)
+                ref_max = r.float()[live].abs().max().item()
+                assert err <= max(tol, 2e-2 * ref_max), (T, B, err)
+            raw = {be: [] for be in arms}
+            orders = []
+            per_round = max(1, a.iters // a.rounds)
+            for rnd in range(a.rounds):
+                order = arms if rnd % 2 == 0 else arms[::-1]
+                orders.append(list(order))
+                for be in order:
+                    raw[be] += t_samples(lambda be=be: run(be), per_round)
             row = {}
             for be in arms:
-                med, mn = t_us(lambda be=be: run(be), a.iters)
-                row[be] = med
+                row[be] = float(np.median(raw[be]))
                 points.append(
                     dict(
                         mode=a.mode,
@@ -140,8 +173,10 @@ def main():
                         T=T,
                         B=B,
                         backend=be,
-                        cold_us=med,
-                        cold_min_us=mn,
+                        cold_us=row[be],
+                        cold_min_us=float(np.min(raw[be])),
+                        orders=orders,
+                        samples_us=raw[be],
                     )
                 )
             print(
@@ -158,7 +193,9 @@ def main():
             gpu=torch.cuda.get_device_name(),
             git_sha=sha,
             iters=a.iters,
-            timing="bench_gpu_time CUPTI, cold L2, median of iters",
+            rounds=a.rounds,
+            timing="bench_gpu_time CUPTI, cold L2, median of all samples over "
+            "rounds with alternating backend order",
         )
         with open(a.json, "w") as f:
             json.dump(dict(meta=meta, points=points), f, indent=1)
