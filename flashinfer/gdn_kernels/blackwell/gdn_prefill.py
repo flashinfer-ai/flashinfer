@@ -105,6 +105,7 @@ def _prefill_kernel_name(
     output_state_inner_strides,
     state_stride_divisibility: int,
     slot_key: tuple | None = None,
+    *,
     zero_empty_final_state: bool = False,
 ) -> str:
     """Specialization name within the gdn_blackwell_prefill module.
@@ -160,6 +161,7 @@ def _get_compiled_cache(
     output_state_inner_strides: tuple[int, ...] | None,
     state_stride_divisibility: int,
     slot_key: tuple | None = None,
+    *,
     zero_empty_final_state: bool = False,
 ):
     """Return a mutable dict that lazily stores the compiled kernel.
