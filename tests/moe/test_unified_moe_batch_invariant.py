@@ -3614,10 +3614,12 @@ def test_grouped_raster_argument_is_validated_and_names_one_object():
 
 
 @needs_device
-def test_raster_placements_share_one_compiled_object_and_the_bits():
+def test_raster_placements_share_one_compiled_object_and_the_bits(monkeypatch):
     """The two raster placements of a grouped record launch ONE compiled object (one ``jit.build_and_load`` name without the
     raster token) with bit-identical outputs, through the grouped GEMM entry and through the fused op with the twins as
-    GEMM1's and GEMM2's records; a swapped record's object is its own."""
+    GEMM1's and GEMM2's records; a swapped record's object is its own. The order reaches the kernel as its last launch
+    argument, each twin's own value, also at a shape of several M blocks and N tiles per expert, where the two orders
+    visit the tiles differently and both give another record's bits."""
     import dataclasses
     import re
 
@@ -3661,6 +3663,30 @@ def test_raster_placements_share_one_compiled_object_and_the_bits():
         assert len(grouped) == len(set(grouped)) == 2 and all(
             re.search(r"_r[mn](_|$)", n) is None for n in grouped
         ), names
+        # the raster argument at the kernel's boundary, at a shape with 3 / 0 / 2 / 1 M blocks and 3 N tiles
+        handle_of, rasters = api.launch_handle, []
+
+        def recording(*args, **kw):
+            h = handle_of(*args, **kw)
+
+            def kernel(*operands):
+                rasters.append(operands[-1])
+                return h.kernel(*operands)
+
+            return h._replace(kernel=kernel)
+
+        monkeypatch.setattr(api, "launch_handle", recording)
+        g = torch.Generator().manual_seed(93)
+        E2, N2, K2 = 4, 768, 256
+        cnt = torch.tensor([300, 0, 150, 40], dtype=torch.int32, device="cuda")
+        rows = torch.randn(490, K2, generator=g).to(torch.bfloat16).cuda()
+        wide = torch.randn(E2, N2, K2, generator=g).to(torch.bfloat16).cuda()
+        small = Knobs((64, 64), (1, 1), False, True, "m", 1)
+        want = bits(api.grouped_gemm(rows, wide, cnt, small, "plain"))
+        for record, arg in ((base, 1), (twin, 0)):
+            got = api.grouped_gemm(rows, wide, cnt, record, "plain")
+            assert torch.equal(bits(got), want), record.describe()
+            assert rasters[-1] == arg == C.raster_arg(record)
     finally:
         J.build_and_load = orig
 
