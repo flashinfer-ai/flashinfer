@@ -188,7 +188,9 @@ def main():
                     f"{name}={t:.2f}" for t, name in sorted(cells)[:3]
                 )
             print(line, flush=True)
-        del weights, weight_scales
+        # inputs holds views of every weight copy; drop them too, or the
+        # copies stay allocated while the next shape is built.
+        del inputs, a, a_scale, out, weights, weight_scales
         torch.cuda.empty_cache()
 
 
