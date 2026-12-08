@@ -4746,6 +4746,9 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
     )
     with pytest.raises(ValueError, match="the padded plan's src"):
         call(padded[:2] + (torch.cat((padded[2], padded[2][:1])),), path="padded")
+    # one whole atom short: whole atoms still, fewer rows than a routing of these slots may pad to
+    with pytest.raises(ValueError, match="the plan's src must be"):
+        call(padded[:2] + (padded[2][:-128],), path="padded")
     for form, plan, none in cases:
         ref = bits(call(None, **form))
         assert torch.equal(bits(call(plan, **form)), ref), form
