@@ -1087,7 +1087,7 @@ def test_decode_batch_sizes_share_a_graph_per_power_of_two():
     # where cuDNN-FE binds a smaller batch, the caller's buffers are bound directly
     binds = (
         cudnn_class.split_runtime_batch()
-        and torch.cuda.get_device_capability()[0] >= 10
+        and torch.cuda.get_device_capability()[0] == 10
         and not cudnn_class._SPLIT_REFUSED
     )
     assert (not w._batch_invariant._staging) == binds
@@ -1096,8 +1096,8 @@ def test_decode_batch_sizes_share_a_graph_per_power_of_two():
 def test_decode_bucket_binds_the_callers_buffers(monkeypatch):
     """With a cuDNN-FE that runs a split launch below its declared batch, a padded decode bucket binds the caller's Q / O /
     LSE through shape overrides, with the bits each request has alone and no staging."""
-    if torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("SM90's member keeps a fixed graph geometry")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM90's and SM12x's members keep a fixed graph geometry")
     monkeypatch.setattr(cudnn_class, "_SPLIT_REFUSED", set())
     monkeypatch.setattr(cudnn_class, "split_runtime_batch", lambda: True)
     d, dtype = 128, torch.bfloat16
