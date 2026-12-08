@@ -151,7 +151,6 @@ def test_nvfp4_kernel_name_signature_covers_codegen_params(getter):
         pytest.param("rows_per_group", 64, id="rows_per_group"),
         pytest.param("sf_rows_per_group", 128, id="sf_rows_per_group"),
         pytest.param("threads_per_row", 16, id="threads_per_row"),
-        pytest.param("sf_zero_alignment", 16, id="sf_zero_alignment"),
     ],
 )
 def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
@@ -169,9 +168,9 @@ def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
 
 
 @pytest.mark.cpu_only
-def test_nvfp4_per_token_signature_and_sf_zero_alignment_validation():
+def test_nvfp4_per_token_signature_and_sf_zero_alignment():
     """Verify positional compatibility of _get_compiled_kernel_nvfp4_per_token
-    and __init__ invariant enforcement for sf_zero_alignment."""
+    and implicit 16-row SF zero alignment for routed-MoE sf_rows_per_group."""
     import cutlass
 
     from flashinfer.quantization.kernels.nvfp4_quantize import (
@@ -183,28 +182,14 @@ def test_nvfp4_per_token_signature_and_sf_zero_alignment_validation():
     assert params.index("has_valid_rows") < params.index("rows_per_group")
     assert params.index("rows_per_group") < params.index("sf_rows_per_group")
     assert params.index("sf_rows_per_group") < params.index("threads_per_row")
-    assert params.index("threads_per_row") < params.index("sf_zero_alignment")
 
-    # Valid sf_zero_alignment succeeds.
-    k = NVFP4QuantizePerTokenKernel(
-        cutlass.BFloat16,
-        K=256,
-        rows_per_group=64,
-        sf_rows_per_group=128,
-        sf_zero_alignment=16,
+    routed = NVFP4QuantizePerTokenKernel(
+        cutlass.BFloat16, K=256, rows_per_group=64, sf_rows_per_group=128
     )
-    assert k.sf_zero_alignment == 16
-    assert k.sf_loop_align == 64
+    assert routed.sf_zero_alignment == 16
 
-    # Invalid sf_zero_alignment values fail fast.
-    for bad_kwargs in (
-        {"rows_per_group": 0, "sf_zero_alignment": 16},
-        {"rows_per_group": 64, "sf_zero_alignment": 12},
-        {"rows_per_group": 64, "sf_zero_alignment": 128},
-        {"rows_per_group": 64, "sf_zero_alignment": -16},
-    ):
-        with pytest.raises(AssertionError):
-            NVFP4QuantizePerTokenKernel(cutlass.BFloat16, K=256, **bad_kwargs)
+    plain = NVFP4QuantizePerTokenKernel(cutlass.BFloat16, K=256, rows_per_group=64)
+    assert plain.sf_zero_alignment == 0
 
 
 @pytest.mark.cpu_only
