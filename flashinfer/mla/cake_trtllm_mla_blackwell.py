@@ -197,8 +197,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
-    "cake_trtllm_mla_blackwell_PENDING_D1_PROGRAM_ID": {
-        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_PENDING_D1_PROGRAM_ID_kernel.cu",
+    "cake_trtllm_mla_blackwell_fc05888047d534767968": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_fc05888047d534767968_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
@@ -361,9 +361,9 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "binding_flags": [
             "-DCAKE_FAMILY_NAME=cake_trtllm_mla_blackwell_family_9257b2d1dd527699d8a4",
             "-DCAKE_PROGRAM_SHIM=cake_host_shim_6e2c12106416ab6e",
-            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_PENDING_D1_PROGRAM_ID_sm_103a_32a1975e851a",
+            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_fc05888047d534767968_sm_103a_32a1975e851a",
         ],
-        "dependencies": ["cake_trtllm_mla_blackwell_PENDING_D1_PROGRAM_ID"],
+        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_splitkv_direct",
     },
@@ -429,7 +429,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
     "cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1": {
         "arch": "sm_100a",
         "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1_binding.cu",
-        "dependencies": ["cake_trtllm_mla_blackwell_PENDING_D1_PROGRAM_ID"],
+        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_splitkv_direct",
     },
