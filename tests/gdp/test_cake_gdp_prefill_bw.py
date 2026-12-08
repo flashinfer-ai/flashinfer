@@ -341,7 +341,9 @@ def test_the_cuts_of_record_and_the_near_start_rule_agree(gate_shift, monkeypatc
     launch = loader.prefill_v6_launch(
         cu, num_heads=H, num_householder=N_HH, sm_count=sm, arch=arch
     )
-    assert launch.split and launch.flags == loader.V6_FLAG_RECORD_CUTS
+    assert launch.split and launch.flags == (
+        loader.V6_FLAG_RECORD_CUTS | loader.V6_FLAG_E2_PROBE
+    )
     inputs = _inputs(lengths, H, [1] * 4 + [0], seed=17, gate_shift=gate_shift)
     out, state = _call(inputs, "cake")
     ref_out, ref_state = _call(inputs, "cudnn")
@@ -1003,20 +1005,12 @@ def _e2_probe_pick(gates, launch):
     guard_at = 4 * count + grid + 1
     at = guard_at + w[guard_at] + 2
     wsw, k, forced, rs, win = w[at : at + 5]
-    # the table carries the probe (its words, the launch flag) iff every slow-gate row starts its sequence (a
-    # whole-sequence table), wsw is not 0 and the probe's load model can force: of E2_SHAPES the whole-sequence
-    # tables of H 80 (a slow-gate row's CTA also holds another head's plan rows), not that of H 24 (no slow-head set
-    # but every head makes its per-head layout slower than the forced one); any other table four zero words: no
-    # window, its own rows
-    whole = all(
-        w[4 * i + 2] == 0
-        for i in range(count)
-        if w[4 * i + 1] >> loader.E2_KIND_SHIFT == loader.E2_KIND_SLOW
-    )
+    # the table carries the probe (its words, the launch flag) iff wsw is not 0 and the probe's load model can force:
+    # of E2_SHAPES every dual table except H 24 (where no slow-head set but every head makes its per-head layout
+    # slower than the forced one); any other table four zero words: no window, its own rows
     probed = bool(launch.flags & loader.V6_FLAG_E2_PROBE)
-    assert probed == (whole and wsw != 0 and gates.shape[1] == 80), (
+    assert probed == (wsw != 0 and gates.shape[1] != 24), (
         probed,
-        whole,
         wsw,
         gates.shape[1],
     )
@@ -1158,9 +1152,8 @@ def test_the_slow_gate_probe_runs_the_layout_its_window_picks(
     first half of every sequence and slow on the second (time-varying gates: the window sees fast gates) -> unprobed;
     slow then fast (the window sees slow gates) -> force; one head slow throughout, and slow gates with a fast first
     half on the first heads and a fast second half on the others (the last heads slow in the window) -> the layout of
-    the probe's load model (``_e2_probe_pick``). A table without the probe (some slow-gate row cuts its sequence, or
-    its load model cannot force: the whole-sequence class of H 24) runs each head's own rows in every case. All match
-    cuDNN."""
+    the probe's load model (``_e2_probe_pick``). A table whose load model cannot force (the whole-sequence class of
+    H 24) carries no probe and runs each head's own rows in every case. All match cuDNN."""
     launch = _e2_band(lengths, H, monkeypatch)
     fast = _inputs(lengths, H, with_state, seed=43, gate_shift=2.0)
     slow = _inputs(lengths, H, with_state, seed=43, gate_shift=6.0)

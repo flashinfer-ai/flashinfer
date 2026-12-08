@@ -1643,20 +1643,32 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
         plain, w_off = _e2_lists(off)
         dual, w = _e2_lists(auto)
         at = _e2_wsw_at(w, auto.num_items, auto.grid)
-        assert w[at] >= loader.E2_WSW_MIN and auto.grid >= off.grid, name
-        # THE TABLE'S TAIL after the switch need: a table whose slow-gate rows all start their sequence and whose
-        # load model can force (``_e2_forces_of``) carries the probe's words (K, the forced time, the mode window of
-        # the longest sequence, the rows' load words: the table's last words) and its launch the probe flag; any
-        # other table four zero words (no window), no flag
         cu = _cu(lengths)
         bt = loader._V6Batch(
             tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
         )
-        whole_rows = all(
-            r[2] == 0 for x in dual for r in x if r[1] >> shift == loader.E2_KIND_SLOW
+        if w[at] == 0:
+            # Plain-alt fast-scan route for long non-E2 split launches (max_chunks >= E2_PLAIN_ALT_MIN_CHUNKS):
+            # same rows and grid as off, wsw = 0, four zero tail words, no probe flag
+            assert max(bt.chunks) >= loader.E2_PLAIN_ALT_MIN_CHUNKS, name
+            assert auto.grid == off.grid and dual == plain, name
+            assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD, name
+            assert not auto.flags & loader.V6_FLAG_E2_PROBE, name
+            assert list(
+                w[at - (len(w_off) - 4 * off.num_items - off.grid - 1) : at]
+            ) == list(w_off[4 * off.num_items + off.grid + 1 :]), name
+            continue
+        assert w[at] >= loader.E2_WSW_MIN and auto.grid >= off.grid, name
+        # THE TABLE'S TAIL after the switch need: a whole-sequence dual table, or a split dual table with at least
+        # E2_SPLIT_PROBE_MIN_ROWS slow-gate rows, whose load model can force (``_e2_forces_of``) carries the probe's
+        # words (K, the forced time, the mode window of the longest sequence, the rows' load words: the table's last
+        # words) and its launch the probe flag; any other table four zero words (no window), no flag
+        slow_rows = [r for x in dual for r in x if r[1] >> shift == loader.E2_KIND_SLOW]
+        can_probe = all(r[2] == 0 for r in slow_rows) or (
+            len(slow_rows) >= loader.E2_SPLIT_PROBE_MIN_ROWS
         )
         loads = _e2_loads_of(w, auto.num_items, auto.grid, bt)
-        if whole_rows and _e2_forces_of(loads, auto.grid):
+        if can_probe and _e2_forces_of(loads, auto.grid):
             probed += 1
             loads[2:4] = _e2_window_of(cu, w[at])
             assert list(w[at + 1 :]) == loads, name
@@ -1712,9 +1724,7 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
             ), name
             assert cuts[-1][0] + cuts[-1][1] >= bt.chunks[q], name
     assert seen, "no workload in the slow-gate band"
-    # the request's batches hold no table whose slow rows all start their sequence (the whole-sequence classes'
-    # tables carry the probe: test_the_whole_sequence_layout_of_its_classes)
-    assert unprobed, (probed, unprobed)
+    assert probed, (probed, unprobed)
 
 
 @pytest.mark.cpu_only
