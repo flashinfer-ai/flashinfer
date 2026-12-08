@@ -83,6 +83,8 @@ class MlaDecodeConfig(Nvfp4KVConfig):
     iterations_qk_rope: int = 1  # rope_dim / mma_qk_tiler_k = 64/64
     iterations_qk: int = 9  # latent + rope
     iterations_pv_k: int = 4  # mma_qk_tiler[1] / mma_pv_tiler[2] = 128/32
+    # Two D256 output panels per row, one 2CTA cluster each (grid Z = panel,
+    # one O stage, panel 0 writes the LSE); the profile's head_dim_ctas == 2.
     split_dv: bool = False
     iterations_pv_n: int = 2  # latent_dim / mma_pv_tiler[1] = 512/256
     # BF16 keeps the hardware-legal K64/PV-K32 transactions, but publishes two
@@ -538,6 +540,20 @@ def make_mla_decode_config(
         and sparse_gather_warps == 1
         and not has_nvfp4_kv
     )
+    if split_dv and not (
+        native_fp8_split
+        and not rope_dim
+        and not is_persistent
+        and not fuse_output_quant
+        and mma_pv_tiler_mn[1] == 256
+    ):
+        # Only the native FP8 D512 loaders and the BF16 output stores add the
+        # panel column, and grid Z = 2 assumes N256 PV tiles; the quantized
+        # epilogue, split partials and persistent work tiles address whole rows.
+        raise ValueError(
+            "split_dv requires a nonpersistent native FP8 D512 sparse plan with "
+            "N256 PV tiles and without a fused output quant"
+        )
     if quantized_output_from_registers and not (fuse_output_quant and native_fp8_split):
         raise ValueError(
             "quantized_output_from_registers requires a fused output quant on the "

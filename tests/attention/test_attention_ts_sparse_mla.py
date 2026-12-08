@@ -292,6 +292,9 @@ def _dequant_output(output, scales, block_size):
         (2, 2, 24, 513, 32, "ue8m0", True),
         (1, 3, 64, 129, 128, "ue8m0", False),
         (1, 1, 128, 2049, 128, "fp32", False),
+        # Capacity 1152 at one and eight rows (the M64 split grid).
+        (1, 1, 128, 1024, 128, "fp32", False),
+        (8, 1, 128, 1024, 32, "ue8m0", False),
         # T == G and T != G, T > 1: token-major and group-major differ here.
         (16, 1, 128, 513, 128, "ue8m0", False),
         (5, 1, 128, 513, 32, "fp32", False),
@@ -514,7 +517,7 @@ def test_rope_quant_fold_matches_unfolded(
     epilogue on every SM10x device. UE8M0 scales are powers of two, so the
     folded data is bitwise equal; FP32 scales may move a byte by one code.
     """
-    tune = mla_sparse.tune_dsv4_pro_2cta_schedule
+    tune = mla_sparse.tune_native_fp8_2cta_schedule
     torch.manual_seed(511)
     heads, extra_topk = 128, 128
     rows = batch * queries
@@ -554,7 +557,7 @@ def test_rope_quant_fold_matches_unfolded(
                 forced_plans.append(fold)
             return tuned
 
-        monkeypatch.setattr(mla_sparse, "tune_dsv4_pro_2cta_schedule", forced)
+        monkeypatch.setattr(mla_sparse, "tune_native_fp8_2cta_schedule", forced)
         wrapper = BatchSparseMLADecodePagedTSWrapper()
         wrapper.plan(
             "cuda",
@@ -892,10 +895,20 @@ def test_rope_quant_plan_options():
     ],
 )
 def test_native_graph(
-    dtype, batch, queries, heads, topk, extra, packed, prefix, late_max=False
+    dtype,
+    batch,
+    queries,
+    heads,
+    topk,
+    extra,
+    packed,
+    prefix,
+    late_max=False,
+    check_kernel=None,
 ):
     # Scale throughput cases with hardware, without asserting exact
-    # tiles, split counts, register budgets or private policy identities.
+    # tiles, split counts, register budgets or private policy identities;
+    # callers that cover one dispatch pin it through ``check_kernel``.
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     batch = batch or sms
     queries = queries or (sms + 1)
@@ -922,9 +935,11 @@ def test_native_graph(
     )
     al = torch.full((rows,), ka, device="cuda", dtype=torch.int32)
     bl = torch.full((rows,), kb, device="cuda", dtype=torch.int32) if extra else None
-    al[0] = 0
-    if extra:
-        bl[0] = 0
+    if rows > 1:
+        # An empty first row; a single-row plan keeps its lists.
+        al[0] = 0
+        if extra:
+            bl[0] = 0
     attention_sinks = torch.randn(heads, device="cuda")
     attention_sinks[0], attention_sinks[1] = torch.inf, -torch.inf
     kv_scale = 0.75 if dtype == torch.float8_e4m3fn else 1.0
@@ -952,6 +967,8 @@ def test_native_graph(
         return_lse=True,
         assume_valid_prefix=prefix,
     )
+    if check_kernel is not None:
+        check_kernel(w.state["compile_spec"].kernel)
     attention_scale = 512**-0.5
     output_multiplier = 0.75
     scales = dict(
@@ -1028,11 +1045,13 @@ def test_native_graph(
     # empty row, and empty the last row. Preparation refreshes stable buffers.
     ai.copy_(ai.flip(-1))
     ai[:, 5::17] = -1
-    al[0], al[-1] = 1, 0
+    if rows > 1:
+        al[0], al[-1] = 1, 0
     if extra:
         bi.copy_(bi.flip(-1))
         bi[:, 3::11] = -1
-        bl[0], bl[-1] = 1, 0
+        if rows > 1:
+            bl[0], bl[-1] = 1, 0
     graph.replay()
     torch.cuda.synchronize()
     check()
@@ -1066,8 +1085,10 @@ def test_native_graph(
             validate=False,
             **invalid_scales,
         )
-    assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
-    assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
+    if rows > 1:
+        # The replay emptied the last row (a single row keeps its lists).
+        assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
+        assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
     if packed:
         if extra:
             for name in ("indices", "lengths", "extra_indices", "extra_lengths"):
@@ -1114,8 +1135,46 @@ def test_native_graph(
 
 @pytest.mark.parametrize("batch,topk", [(16, 1024), (24, 128)])
 def test_dv_panel_graph(batch, topk):
+    sm100 = torch.cuda.get_device_capability() == (10, 0)
+
+    def check(kernel):
+        # B200 plans these one-wave BF16-output rows as two D256 panels.
+        assert getattr(kernel, "sparse_split_dv", False) is sm100
+
     test_native_graph(
-        torch.float8_e4m3fn, batch, 1, 128, topk, True, False, False, late_max=True
+        torch.float8_e4m3fn,
+        batch,
+        1,
+        128,
+        topk,
+        True,
+        False,
+        False,
+        late_max=True,
+        check_kernel=check,
+    )
+
+
+@pytest.mark.parametrize("batch,prefix", [(1, True), (2, False), (4, True), (8, False)])
+def test_mid_list_low_rows_graph(batch, prefix):
+    """Capacity 1152 (SWA 128 + top-k 1024) at 1-8 rows: the M64 split grid
+    with V partitions or retained K, eight gather issuers on B200."""
+    sm100 = torch.cuda.get_device_capability() == (10, 0)
+
+    def check(kernel):
+        if sm100:
+            assert kernel.make_config().load_num_warps == 8
+
+    test_native_graph(
+        torch.float8_e4m3fn,
+        batch,
+        1,
+        128,
+        1024,
+        True,
+        False,
+        prefix,
+        check_kernel=check,
     )
 
 

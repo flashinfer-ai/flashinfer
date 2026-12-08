@@ -49,7 +49,7 @@ def test_split_kv_stages(kwargs, stages):
 
 def test_dv_panel_reuse_waits_for_correction():
     for split, panels in ((False, 2), (True, 1)):
-        cfg = make_config(split_dv=split)
+        cfg = make_config(split_dv=split, is_persistent=False)
         assert cfg.iterations_pv_n == cfg.mma_o_stage == panels
 
 
@@ -77,10 +77,27 @@ def test_split_kv_stages_rejected(kwargs, match):
         make_config(**kwargs)
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # Grid Z names the panel: persistent tiles, fused quantized output,
+        # BF16 Q and the D576 RoPE tail address whole rows.
+        dict(),
+        dict(is_persistent=False, fuse_output_quant=True),
+        dict(is_persistent=False, qkv_dtype="bf16"),
+        dict(is_persistent=False, rope_dim=64),
+        dict(is_persistent=False, mma_pv_tiler_mn=(128, 128)),
+    ],
+)
+def test_dv_panels_rejected(kwargs):
+    with pytest.raises(ValueError, match="split_dv requires"):
+        make_config(split_dv=True, **kwargs)
+
+
 def plan_rules(**kwargs):
     from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
-        tune_dsv4_pro_2cta_schedule,
+        tune_native_fp8_2cta_schedule,
     )
 
     # The planner hands the 2CTA profile over with K2V3 for decode and K2V2
@@ -106,7 +123,7 @@ def plan_rules(**kwargs):
         heads=128,
         sm_count=152,
     )
-    return tune_dsv4_pro_2cta_schedule(profile, **{**base, **kwargs})
+    return tune_native_fp8_2cta_schedule(profile, **{**base, **kwargs})
 
 
 # DSv4 Pro planner inputs: HCA prefill 8K (capacity 256) with the fused FP8
@@ -166,13 +183,21 @@ CSA_DECODE = dict(capacity=1152, max_q_len=1, rows=384)
         ({**HCA_PREFILL, "max_q_len": 6, "rows": 384}, False, (0, 0)),
         ({**CSA_DECODE, "capacity": 896}, False, (0, 5)),
         ({**CSA_DECODE, "capacity": 1024}, False, (3, 5)),
+        # K3V2 was measured on decode-sized plans; 1024+ rows (token-flattened
+        # prefill) keep K2V3.
+        ({**CSA_DECODE, "rows": 1023}, False, (3, 5)),
+        ({**CSA_DECODE, "rows": 1024}, False, (0, 5)),
+        ({**CSA_DECODE, "packed_query": True}, False, (0, 5)),
+        # Other head counts keep the generic schedule.
+        ({**CSA_DECODE, "heads": 64}, False, (0, 5)),
+        ({**HCA_PREFILL, "heads": 64}, False, (0, 0)),
         # D576, packed KV formats and BF16 Q keep their schedules.
         ({**CSA_DECODE, "rope_dim": 64}, False, (0, 5)),
         ({**CSA_DECODE, "native_kv": False}, False, (0, 5)),
         ({**HCA_PREFILL, "q_is_fp8": False}, False, (0, 0)),
     ],
 )
-def test_dsv4_pro_schedule_rules(kwargs, registers, stages):
+def test_native_fp8_2cta_schedule_rules(kwargs, registers, stages):
     profile = plan_rules(**kwargs)
     assert profile.quantized_output_from_registers is registers
     assert (profile.k_pipeline_stages, profile.kv_pipeline_stages) == stages
@@ -230,5 +255,5 @@ FUSED_DECODE = dict(fused_output_quant=True, capacity=256, max_q_len=1, rows=384
         ),
     ],
 )
-def test_dsv4_pro_fold_output_norm(kwargs, fold):
+def test_native_fp8_2cta_fold_output_norm(kwargs, fold):
     assert plan_rules(**kwargs).fold_output_norm is fold

@@ -1161,6 +1161,9 @@ class MlaDecodeTs(Nvfp4KVConfig):
 
     def make_config(self):
         """Share geometry and resource settings between launch and device code."""
+        if self.sparse_split_dv and (self.static_split_kv != 1 or self.is_var_split_kv):
+            # Grid Z names the Dv panel, so it cannot also index KV splits.
+            raise ValueError("split_dv requires static_split_kv == 1")
         cfg = make_mla_decode_config(
             mma_qk_tiler_mn=self.mma_qk_tiler_mn,
             mma_pv_tiler_mn=self.mma_pv_tiler_mn,
@@ -1196,7 +1199,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         # gather/MMA/softmax resources and overlaps output traffic with work.
         # Split reductions, other geometries and plans that store quantized
         # rows from registers (short lists, >= 1024 rows, see
-        # sparse_selection.tune_dsv4_pro_2cta_schedule) retain
+        # sparse_selection.tune_native_fp8_2cta_schedule) retain
         # direct vector stores.
         cfg.use_tma_output = bool(
             self.output_quant is not None

@@ -25,7 +25,7 @@ from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
     select_sparse_mla_profile,
-    tune_dsv4_pro_2cta_schedule,
+    tune_native_fp8_2cta_schedule,
 )
 from .launch import (
     MLADecodeCompileSpec,
@@ -439,6 +439,7 @@ def resolve_sparse_mla_plan(
         rope_dim=qk_rope_head_dim,
         kv_cache_format=kv_cache_format,
         compute_capability=compute_capability,
+        packed_query=packed_query,
     )
     if (
         output_quant is not None
@@ -447,7 +448,7 @@ def resolve_sparse_mla_plan(
     ):
         # The staged quantized-output tile takes the SMEM of a third V stage.
         profile = replace(profile, kv_pipeline_stages=0)
-    profile = tune_dsv4_pro_2cta_schedule(
+    profile = tune_native_fp8_2cta_schedule(
         profile,
         compute_capability=compute_capability,
         fused_output_quant=output_quant is not None,
@@ -505,6 +506,11 @@ def resolve_sparse_mla_plan(
     splits, head_dim_ctas = profile.split_kv, profile.head_dim_ctas
     dtype_name = "bf16" if q_dtype == torch.bfloat16 else "e4m3"
     if family == "2cta":
+        if head_dim_ctas not in (0, 1, 2):
+            # 2CTA Dv panels are D256 halves of the output row.
+            raise ValueError(
+                f"2CTA sparse MLA supports one or two D256 Dv panels, got {head_dim_ctas}"
+            )
         active_clusters = sm_count // 2
         kernel = MlaDecodeTs(
             page_size=1,

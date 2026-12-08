@@ -91,6 +91,8 @@ def test_short_list_full_wave_keeps_static_2cta(device):
         dict(query_length=16),
         dict(dtype="bf16"),
         dict(heads=64),
+        # Packed rows only bound the live tokens.
+        dict(packed_query=True),
     ],
 )
 def test_short_list_rule_scope(kwargs):
@@ -121,10 +123,20 @@ def test_mid_list_decode_pick(device, capacity, rows, family, head_dim_ctas):
 
 
 @pytest.mark.parametrize(
-    "kwargs", [dict(rope_dim=64), dict(kv_cache_format="fp8"), dict(heads=64)]
+    "kwargs",
+    [
+        dict(rope_dim=64),
+        dict(kv_cache_format="fp8"),
+        dict(heads=64),
+        dict(packed_query=True),
+    ],
 )
 def test_mid_list_rule_scope(kwargs):
     assert not is_one_wave_2cta(select(12, 1152, B200, **kwargs))
+
+
+def test_mid_list_packed_one_row_keeps_swap():
+    assert select(1, 1152, B200, packed_query=True).family == "swap"
 
 
 def test_b200_csa_q1_gather_issuers():
@@ -135,6 +147,7 @@ def test_b200_csa_q1_gather_issuers():
     assert select(2, 1152, B200, query_length=2).gather_issue_warps == 4
     assert select(2, 256, B200).gather_issue_warps == 4
     assert select(2, 1152, R100).gather_issue_warps == 4
+    assert select(2, 1152, B200, packed_query=True).gather_issue_warps == 4
 
 
 @pytest.mark.parametrize(
@@ -155,7 +168,7 @@ def test_b200_csa_q1_gather_issuers():
 )
 def test_b200_decode_dv_panels(rows, overrides, panels):
     from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
-        tune_dsv4_pro_2cta_schedule,
+        tune_native_fp8_2cta_schedule,
     )
 
     options = dict(
@@ -172,7 +185,7 @@ def test_b200_decode_dv_panels(rows, overrides, panels):
         heads=128,
     )
     options.update(overrides)
-    profile = tune_dsv4_pro_2cta_schedule(
+    profile = tune_native_fp8_2cta_schedule(
         select(rows, options["capacity"], B200), **options
     )
     assert profile.head_dim_ctas == panels
