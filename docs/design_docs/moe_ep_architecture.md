@@ -7,9 +7,9 @@ backends, and fused kernels.
 > [moe_ep runbook](./moe_ep_runbook.md).
 > For the CuTeDSL mega backends' tuning surface, measured performance, and
 > benchmark methodology, see
-> [kernel_src/sm100/cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/kernel_src/sm100/cutedsl_megamoe/TUNING.md)
+> [shims/sm100/cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
 > (SM100) and
-> [kernel_src/sm107/next_cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/TUNING.md)
+> [shims/sm107/cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/shims/sm107/cutedsl_megamoe/TUNING.md)
 > (SM107).
 
 Expert-Parallel MoE with two execution modes:
@@ -34,11 +34,12 @@ Selected via `MegaConfig(megakernel=<config>)`. One symmetric-memory kernel
 owns dispatch, expert compute, and combine; output is always BF16
 `[num_tokens, hidden]`.
 
-| Backend (alias) | Activation | Weight | Output | Arch | Tuning |
+| Backend | Activation | Weight | Output | Arch | Tuning |
 |---|---|---|---|---|---|
 | `sm100_bf16_nvfp4_bf16_cutedsl` | BF16 | NVFP4 (block-16) | BF16 | SM100/SM103 | same `knobs` surface as the NVFP4 backend |
-| `sm100_nvfp4_nvfp4_bf16_cutedsl` (`nvfp4_cutedsl`) | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | `knobs=None` → token-count heuristic; `knobs=dict` → pinned; `knobs="auto"` → collective compile+time sweep at first forward (never in serving); winners cacheable via `FLASHINFER_MOE_EP_KNOB_CACHE` |
-| `sm100_mxfp8_mxfp8_bf16_cutedsl` (`mxfp8_cutedsl`) | MXFP8 (block-32 UE8M0) | MXFP8 (block-32 UE8M0) | BF16 | SM100 family | same `knobs` surface as the NVFP4 backend |
+| `sm100_nvfp4_nvfp4_bf16_cutedsl` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | `sources/` standard or GenPhase; `knobs=None` uses the default, a dictionary pins controls, and `knobs="auto"` tunes inside `autotune_v2()` before capture |
+| `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | retained implementation; token-count heuristic, pinned knobs or collective tuning under `autotune_v2()`; managed results and MegaMoE file compatibility |
+| `sm100_mxfp8_mxfp8_bf16_cutedsl` | MXFP8 (block-32 UE8M0) | MXFP8 (block-32 UE8M0) | BF16 | SM100 family | same `knobs` surface as the NVFP4 backend |
 | `sm100_fp8_fp4_bf16_deepgemm` (`deep_gemm_mega`) | FP8 (E4M3, block-32 UE8M0) | FP4 (int8-packed, block-32) | BF16 | SM100 family | — (DeepGEMM selects its own JIT configs internally) |
 | `sm90_fp8_fp8_bf16_pull_cutedsl` (`sm90_pull_fp8`) | FP8 (E4M3/E5M2; per-tensor or DeepGEMM-style blockwise scales) | FP8 (same `fp8_scale_mode`) | BF16 | SM90 exactly | same `knobs` surface as the SM100 backends (heuristic table / knob cache / `knobs="auto"`) |
 | `sm90_bf16_bf16_bf16_pull_cutedsl` | BF16 | BF16 | BF16 | SM90 exactly | same `knobs` surface as the FP8 pull backend, shared knob cache |
@@ -53,8 +54,8 @@ the FC1-to-FC2 handoff. For more on this backend's design and performance, see
 [Faster-than-light NVFP4 decode—with precision](https://humansand.ai/blog/faster-than-light-nvfp4-decode)
 by Ziang Li at humans& ai.
 
-The SM90 pull-style CuTeDSL tree is process-exclusive with the SM100 CuTeDSL
-tree (module names collide). Weight inputs are canonical BF16 `MoEWeightPack`
+The exported SM90 and SM100 implementations use package-qualified imports
+and can coexist in one process. Weight inputs are canonical BF16 `MoEWeightPack`
 by default (the FP8 backend quantizes at `preprocess_weights`, the BF16 twin
 only re-lays them out); kernel-ready pre-quantized (FP8) or pre-laid-out
 (BF16) weights can be supplied instead.
@@ -109,7 +110,7 @@ Fleet transports:
 
 | Backend | Config | Transport | Modes | Constraints |
 |---|---|---|---|---|
-| `nccl_ep` | `NcclEpConfig` | NCCL (nccl-extensions wheel) | LL `EXPERT_MAJOR` / `RANK_MAJOR`, HT `FLAT` | LL device kernel whitelists per-token row widths and caps top-k at 8 — see the runbook's "NCCL-EP low-latency device-kernel limits" |
+| `nccl_ep` | `NcclEpConfig` | NCCL (nccl-extensions wheel) | LL `EXPERT_MAJOR` / `RANK_MAJOR`, HT `FLAT` | Versioned LL hidden-size admission; see the [NCCL EP 0.3 guide](moe_ep_nccl_ep_03.md) |
 | `nixl_ep` | `NvepConfig` | NIXL over UCX device API (GPU-initiated RDMA) | LL `EXPERT_MAJOR` only | needs `BUILD_NIXL_EP=1` (UCX v1.21+ device headers) and `BootstrapConfig.tcp_store`; `max_tokens_per_rank ≤ 1024`; hidden ∈ {2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192}; handles top-k > 8 |
 
 #### Kernel backends (post-dispatch inner compute)
@@ -144,31 +145,41 @@ Two independent tuning systems, matching the two execution modes:
   and every measurement is a **collective** — the fused kernel spans all EP
   ranks, so candidates must compile and launch in lockstep on every rank.
 
-### Knob resolution (mega CuTeDSL)
+### Retained NVFP4 knob resolution
 
-`Sm100_*_Cutedsl_MegaMoeConfig.knobs` accepts three values; resolution happens
-when the symmetric-memory session is created (and, for `"auto"`, at the first
-`compute()`):
+This section describes `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. Retained BF16,
+BF16/MXFP8 and BF16/NVFP4 use the same v2 controls with their own native grids
+and measurement. For sources-backed standard and GenPhase, see
+[their tuning notes](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
+and [the managed tuner](autotuner_v2.md).
+
+The retained implementation's `knobs` accepts four values; resolution happens
+when the symmetric-memory session is created. Automatic selection runs during
+warmup or a Python forward under the active v2 context:
 
 ```mermaid
 flowchart TD
     A["MegaConfig(megakernel=cfg)"] --> B{"cfg.knobs?"}
     B -- "dict" --> C["validate via tuner.is_valid<br/>→ pin exactly these knobs"]
-    B -- "None (default)" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
+    B -- "None (default)" --> N["use built-in defaults<br/>without cache lookup"]
+    B -- "cache" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
     D -- "hit" --> E["use recorded winner<br/>(pure dict lookup — no compiles,<br/>no collectives)"]
     D -- "miss" --> F["tuner.default_knobs(max_tokens)<br/>measured token-count profiles<br/>(NVFP4: 4 profiles, MXFP8: 2)"]
-    B -- "auto" --> G["defer to first compute()"]
-    G --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
+    B -- "auto" --> G["collectively check compatible v2/file records"]
+    G -- "hit" --> K
+    G -- "miss, tuning enabled" --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
+    G -- "miss, replay" --> N
     H --> I["per candidate, on every rank in lockstep:<br/>cute.compile → barrier →<br/>timed launches → barrier"]
     I --> J["all-reduce per-candidate time with MAX<br/>(slowest rank = real collective latency)<br/>→ argmin winner identical on all ranks"]
     J --> K["apply winner to the session"]
-    K --> L["rank 0 records winner into the knob cache<br/>→ later sessions with knobs=None hit E"]
+    K --> L["publish selected record through v2<br/>and export the MegaMoE compatibility file"]
     C --> M["cute.compile session<br/>(memoized per knobs+geometry)"]
     E --> M
     F --> M
+    N --> M
 ```
 
-The knobs split into two classes (`kernel_src/sm100/cutedsl_megamoe/shim/tuner.py`):
+The knobs split into two classes (`shims/sm100/cutedsl_megamoe/pre_unification/tuner.py`):
 
 - **correctness knobs** change a code path or the output and must be kept at
 the validated value: `mma_tiler_mnk`, `cluster_shape_mnk`,
@@ -184,9 +195,12 @@ A validity predicate (`tuner.is_valid`) mirrors the kernel team's
 `inference_solver.filter_invalid` rules, so sweeps only enumerate
 compilable combinations.
 
-### Detailed example: `sm100_nvfp4_nvfp4_bf16_cutedsl`
+### Detailed example: `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`
 
-**1. Default (**`knobs=None`**).** The session resolves the knob cache first;
+**1. Default (**`knobs=None`**).** Use built-in defaults without reading tuning
+caches or running a search.
+
+**2. Cached (**`knobs="cache"`**).** The session resolves the knob cache first;
 on a miss it falls back to four measured token-count profiles keyed on the
 compile-time buffer capacity (`max_tokens_per_rank * world`):
 
@@ -199,12 +213,13 @@ compile-time buffer capacity (`max_tokens_per_rank * world`):
 
 `in_kernel_fc2_reduce` defaults to the value of `enable_in_kernel_fc2_reduce`
 
-**2. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
+**3. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
 sweep:
 
 ```python
 Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
     intermediate_size=2048, top_k=8,
+    kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
     knobs={"mma_tiler_mnk": (256, 128, 256), "cluster_shape_mnk": (2, 1, 1),
            "token_back_mode": "reuse_dispatch_warps", "flag_batch": 8,
            "group_hint": 512, "epi_flag_batch": (2, 4),
@@ -213,21 +228,31 @@ Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
 )
 ```
 
-**3. Online (**`knobs="auto"`**).** At the first `compute()` every rank runs the
-same ~24-candidate sweep (`nvfp4_candidates()`: tile {256×128, 256×256} ×
-`flag_batch` {4, 8} × three `token_back_mode` values × ikr {off, on}, over a
-fixed base of `cluster (2,1,1)`, `group_hint 512`, `epi_flag_batch (2,4)`,
-`atomic_counter`). Each candidate costs one `cute.compile` (minutes), so the
-sweep is a multi-minute, collective, once-per-session event — **never run it
-inside a serving engine**. The winner is applied and rank 0 records it in the
-knob cache.
+**4. Automatic (`knobs="auto"`).** Warm up on every EP rank inside
+`autotune_v2()` to search. The retained NVFP4 grid has 12 deterministic choices,
+or 24 when in-kernel reduction is permitted. Compatible cached winners avoid a
+search. Replay misses use the existing capacity heuristic. Enabled tuning
+requires a matching capacity and live-token workload; replay retains compatible
+bucket fallback.
 
-**4. Offline CLI (the intended production flow).** Run the same sweep outside
+Default timing is unchanged: retained NVFP4, BF16 and BF16/MXFP8 use three
+warmups and ten synchronized host-time samples; BF16/NVFP4 uses its existing
+private CUDA-graph event sampler. Each score is the maximum of rank-local
+medians. Explicit v2 measurement policies select the requested eager or graph
+timing instead. `graph_timing` overrides and v2 input bucketing are rejected.
+
+Selection belongs to the workspace. Later tuning replaces a captured default
+workspace while retaining its old storage for existing graphs. Explicit handles
+keep their storage; create another handle before changing a captured one.
+Steady prepared forwards do not repeat cache lookup or selector collectives.
+
+**5. Offline CLI (the intended production flow).** Run the same sweep outside
 the engine, with the production EP world size, GPU model, and geometry:
 
 ```shell
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --dtype nvfp4 --hidden 7168 --intermediate 2048 \
+    --dtype nvfp4 --implementation legacy --kernel-variant inference \
+    --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 8 512 2048
 ```
 
@@ -237,57 +262,74 @@ Winners land in the JSON knob cache (default
 intermediate, num_experts, topk, combine_dtype) plus a `max_tokens` bucket
 (exact bucket when present, else the smallest recorded bucket ≥ the request,
 else the largest below). The engine then constructs the layer with the
-default `knobs=None` and gets the tuned winner as a pure lookup — no
+explicit `knobs="cache"` and gets the tuned winner as a pure lookup — no
 compiles, no collectives, no timing on the hot path. Nondeterministic ikr
 candidates are excluded from the CLI sweep unless
 `--allow-nondeterministic` is passed.
 
 Measured results, methodology, and the full knob reference live in
-[kernel_src/sm100/cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/kernel_src/sm100/cutedsl_megamoe/TUNING.md).
+[shims/sm100/cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md).
 
 ## Layout
 
 ```text
 moe_ep/
   config.py, tensors.py, weights.py, layer.py, algo_knobs.py, errors.py
-  core/comm, core/kernel, core/runtime, core/validation, core/bootstrap_utils.py
-  backends/split/comm/{nccl_ep,nixl_ep}
-  backends/split/kernel/{identity,fused_moe}
-  backends/mega/kernel/sm100/{bf16_bf16_bf16_cutedsl,bf16_mxfp8_bf16_cutedsl,nvfp4_nvfp4_bf16_cutedsl,mxfp8_mxfp8_bf16_cutedsl,fp8_fp4_bf16_deepgemm}
-  backends/mega/kernel/sm90/{fp8_fp8_bf16_pull_cutedsl,bf16_bf16_bf16_pull_cutedsl,fp8_fp8_bf16_push_cuda}
-  backends/mega/kernel/sm107/{mxfp8_mxfp8_bf16_cutedsl, mxfp8_mxfp4_bf16_cutedsl, nvfp4_nvfp4_bf16_cutedsl}
-  kernel_src/sm100/cutedsl_megamoe/  ← Blackwell CuTeDSL kernel src (kernel team) + FI shim
-    src/                       ← VERBATIM kernel team drop (common, moe_bf16_glu, moe_nvfp4_swapab, moe_mxfp8_glu, src)
-    __init__.py                ← public API consumed by the sm100 cutedsl backends
-    shim/                      ← thin adapters over src/ (_paths, comm, bf16, nvfp4, mxfp8, kernel_helpers, correctness, autotune, tuner)
-    SKILL.md                   ← how to resync src/ when kernel team drops a new version
-    TUNING.md                  ← tuning surface, measured perf, benchmark methodology
-    ACKNOWLEDGEMENT.md         ← kernel authors
-  kernel_src/sm90/pull_style_cutedsl_megakernel/  ← Hopper pull-style FP8 and BF16 kernel src + FI shim
-    src/                       ← VERBATIM drop, fork of the sm100 kernel repo (common, src, moe_nvfp4_swapab, moe_hopper_fp8, moe_hopper_bf16)
-    shim/, __init__.py, SKILL.md  ← same layering; process-exclusive with the sm100 tree (module names collide)
-  kernel_src/sm90/push_style_megamoe/  ← Hopper push-style FP8 (raw CUDA, JIT-compiled)
-    src/{a2a,fp8_gemm}/        ← VERBATIM drop from flashinfer PR #4069 (.cu/.cuh)
-    shim/, __init__.py, VENDOR.md  ← shim is part of the upstream PR here (vendored with it)
-  kernel_src/sm107/next_cutedsl_megamoe/  ← Rubin block-scaled inference
-    src/{common,sources}/      ← upstream exporter output; see VENDOR.md
-    shim/, __init__.py          ← FlashInfer adapters and public package API
-    VENDOR.md, SKILL.md, TUNING.md  ← provenance, update procedure, and measurements
+  core/{comm,kernel,runtime,validation}/
   modes/{split_layer,mega_layer,config}.py
+  backends/split/{comm,kernel}/
+  backends/mega/kernel/<sm>/<dtype_backend>/
+  shims/<sm>/<implementation>/
+  kernels/{cutedsl_megamoe,kimi_k3,cake,flashinfer}/
+  batch_invariant/
 ```
 
-Layout rule — taxonomy vs provenance:
+Backends retain SM and datatype dispatch. Shims own provider adaptation,
+workspace preparation, compilation and tuning. Kernels are grouped by their
+source/update owner. The CuTe DSL provider export mirrors `sources/` and
+`pre_unification/`, with one copy of their shared dependencies. Its combined
+vendoring record and manifest distinguish component pins from shared runtime
+provenance. Independently maintained SM120 drops keep their own records.
 
-- `backends/mega/kernel/` is organized by **taxonomy** (the user view):
-  `sm<arch>/<act_dtype>_<weight_dtype>_<out_dtype>_<kernel_style>/`. Backends are
-  thin adapters; several may wrap kernels from the same vendored repo.
-- `kernel_src/` is organized by **provenance** (the kernel-dev view): one
-  directory per upstream kernel repo snapshot, mirroring the vendor repo, with
-  `src/` verbatim, all adaptation in `shim/`, and a `VENDOR.md` recording the
-  upstream repo, pinned commit, sync date, and any pending local diffs. Never
-  hand-merge two upstream states into one directory. (`kernel_src/sm90/…` is a
-  separate snapshot of a fork and keeps its current path for now; fold it into
-  `cutedsl_megamoe/` if upstream merges the SM90 kernel.)
+See [the source layout](../../flashinfer/moe_ep/kernels/README.md) for the
+provider and native implementation directories.
+
+### Import path changes
+
+The old `kernel_src/` and `cute_dsl/megamoe/` packages have been removed.
+Update direct imports and `python -m` commands using the following mapping.
+Paths are relative to `flashinfer/moe_ep/`; each former provider package and
+its `shim/` subpackage map to the same adapter package.
+
+| Old package | New package |
+|---|---|
+| `kernel_src/sm100/cutedsl_megamoe/` | `shims/sm100/cutedsl_megamoe/pre_unification/` |
+| `kernel_src/sm100/next_cutedsl_megamoe/` | `shims/sm100/cutedsl_megamoe/sources/` |
+| `kernel_src/sm107/next_cutedsl_megamoe/` | `shims/sm107/cutedsl_megamoe/` |
+| `kernel_src/sm90/pull_style_cutedsl_megakernel/` | `shims/sm90/cutedsl_megamoe/` |
+| `kernel_src/sm120/split_cutedsl_megakernel/` | `shims/sm120/split_cutedsl/` |
+| `kernel_src/sm120/nvfp4_split_cutedsl_megakernel/` | `shims/sm120/nvfp4_split_cutedsl/` |
+| `kernel_src/sm120/swapab_cutedsl_megakernel/` | `shims/sm120/swapab_cutedsl/` |
+| `kernel_src/sm100/kimi-k3-megamoe/` | `shims/sm100/kimi_k3/` |
+| `kernel_src/sm100/_kimi_k3_megamoe.py` | `shims/sm100/kimi_k3/` |
+| `kernel_src/sm90/cake_bf16_megamoe/` | `shims/sm90/cake_bf16/` |
+| `kernel_src/sm120/cake_mxfp4_megamoe/` | `shims/sm120/cake_mxfp4/` |
+| `kernel_src/sm90/push_style_megamoe/` | `shims/sm90/push_style_megamoe/` |
+| `kernel_src/blackwell_bf16_rank_major/` | `kernels/flashinfer/bf16_rank_major/` |
+| `cute_dsl/megamoe/bf16_nvfp4/` | `kernels/flashinfer/bf16_nvfp4/` |
+
+For example, `kernel_src.sm100.cutedsl_megamoe.shim.nvfp4` becomes
+`shims.sm100.cutedsl_megamoe.pre_unification.nvfp4`, with the common
+`flashinfer.moe_ep.` prefix. Raw source imports use the corresponding
+`kernels/` tree.
+
+Public `flashinfer.moe_ep` imports remain available. Unsuffixed SM100 NVFP4
+and MXFP8 selectors now select `sources/`; retained NVFP4 has the `_legacy`
+suffix. The `_next` selectors and deprecated `nvfp4_cutedsl` / `mxfp8_cutedsl`
+aliases are removed. Former `_next` tuning records retain their compatible
+identities through the rename. Records for the removed legacy MXFP8
+implementation do not apply to its replacement. Layout changes alone do
+not invalidate the unchanged implementations' tuning records.
 
 Kernels register via `@register_split_kernel` / `@register_mega_kernel` when `backends` is imported; communication backends and comm fleets register when their `communication.py` / `fleet.py` is imported from `__init__.py`.
 
@@ -587,9 +629,9 @@ expert placement fixed when comparing the same token across batches.
 W8A8 supports both `kind="mxfp8_e4m3"` and `kind="mxfp8_e5m2"`, with
 block-32 UE8M0 scales and BF16 output. Set `batch_invariant=True` on
 `Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig` or
-`Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig`. Blackwell's default provider
-is legacy; select `kernel_name="sm100_mxfp8_mxfp8_bf16_cutedsl_next"` for
-standard, or `kernel_variant="genphase"` for GenPhase. Rubin uses inference
+`Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig`. Blackwell's unsuffixed selector
+uses standard inference; set `kernel_variant="genphase"` for GenPhase.
+The older MXFP8 implementation is no longer included. Rubin uses inference
 or GenPhase, with the existing explicit `(4, 1)` cluster and bulk FC2 settings
 for GenPhase.
 
@@ -599,30 +641,25 @@ separate receipts. It pins the following MMA geometry:
 
 | Architecture / provider | M / N / stage K | Native instruction K | Cluster |
 | --- | --- | --- | --- |
-| SM100/SM103 legacy | 256 / 256 / 128 | 32 | `(2, 1, 1)` |
 | SM100/SM103 standard / GenPhase | 256 / 128 / 128 (standard also 256) | 32 | `(2, 1)` / `(4, 1)` |
 | SM107 standard / GenPhase | 256 / 128 / 128 (standard also 256) | 64 | `(2, 1)` / `(4, 1)` |
 
-Legacy retains its early-routing-only interface. Next standard and GenPhase
-admit early and late routing. Legacy's FC1 activation association, operand
-orientation and block-32 quantization differ from next's paired-half recipe;
-they have separate receipts. Each receipt fixes MMA initialization, K order,
+Standard and GenPhase admit early and late routing. Their paired-half recipe
+differs from the retired MXFP8 implementation, so its receipts cannot be reused.
+Each receipt fixes MMA initialization, K order,
 full stage padding, activation/scale conversion and ascending top-k reduction.
 BF16 input staging always uses the specified fused normal-scale-floor recipe,
 including on Blackwell where ordinary W8A8 can use the full UE8M0 range.
 Prequantized inputs bypass this stager and retain the supplied bytes/scales.
 
-The admitted legacy plans vary static/atomic task assignment and epi/reuse
-carriers. Next standard admits grouped grid-stride, grouped atomic and
+Standard admits grouped grid-stride, grouped atomic and
 phase-interleaved atomic assignment with three carriers. GenPhase keeps its
 existing admitted scheduling interface. None of these changes the receipt.
 Standard inference additionally admits an equal-padding K256 stage and
-quantized combine. Blackwell legacy also supports `combine_dtype="mxfp8"`;
-its encoder consumes the FP32 FC2 accumulator directly and has a separate
-receipt from next's BF16-first encoder. BF16 deferred output is available on Blackwell legacy and
-standard. Other tile changes, mixed clusters, IKR, CAKE, global normalization/
+quantized combine, using a BF16-first encoder. BF16 deferred output is available
+on Blackwell standard. Other tile changes, mixed clusters, IKR, CAKE, global normalization/
 alpha tensors and non-default flag batching remain rejected. Blackwell
-legacy/standard retain their persistent live-count finalizer. Autotune, cache
+standard retains its persistent live-count finalizer. Autotune, cache
 hits and heuristic fallbacks pass the same admission checks.
 
 Query `fingerprint("megamoe_mxfp8", hidden=, intermediate=, top_k=,
@@ -649,7 +686,6 @@ fingerprints. The following options select additional ordered recipes:
 | SiTU | The same families, with required `situ_beta` and optional `situ_linear_beta` | Bounded and unbounded up branches are distinct |
 | Per-token FC1 scale | NVFP4 Blackwell legacy/standard | Presence is static; FP32 values are runtime per-token inputs |
 | `combine_dtype="nvfp4"` or `"mxfp8"` | Standard block-scaled inference; Blackwell legacy NVFP4 | Each wire has its own encoder, scale, decode and slot-fold terms |
-| `combine_dtype="mxfp8"` | Blackwell legacy MXFP8 | FP32 FC2 producer, legacy amax/scale recipe and E4M3 return data |
 | `FinalizeMode.NONE` | BF16, A16 and Blackwell legacy/standard block-scaled BF16 combine | Deferred numerical class; quantized-wire deferred output is rejected |
 | `FinalizeMode.CAKE` | Blackwell standard NVFP4, early routing, BF16 combine, H4096/top-k6, capacity 256/4096 | Same finalized arithmetic receipt as DEFAULT |
 
@@ -819,8 +855,8 @@ output = layer.forward(tensors, workspace=workspace)
 selected = layer.get_selected_plan(workspace=workspace)
 ```
 
-Set Rubin's `knobs="auto"` and `kernel_variant="auto"` to search its eligible
-variants and knobs. Explicit Mega variants or knob dictionaries retain their
+Set `knobs="auto"` and `kernel_variant="auto"` on a supported Blackwell or Rubin
+config to search its eligible variants and knobs. Explicit Mega variants or knob dictionaries retain their
 meaning. For each split configuration, the selector enumerates eligible
 compute backends and tactics without using MoELayer's compute-only winner.
 Every tactic is measured through input preparation, dispatch, compute, combine
@@ -878,18 +914,20 @@ with the same kernel configuration and capacity. The getter performs no tuning
 or file access and raises before a successful automatic search or after layer
 destruction. `warmup()` continues to return `None`.
 
-On Rubin, `kernel_variant="auto"` together with `knobs="auto"` selects between
-inference and GenPhase. An enabled `autotune_v2()` warmup selects each variant's
-knobs, then compares the winners. Candidate measurements
-include input staging, compute and output handling at both levels.
-The same numerical settings apply to both variants;
-GenPhase is excluded when its capacity or combine requirements are not met.
+On supported Blackwell and Rubin configs, `kernel_variant="auto"` and
+`knobs="auto"` select between inference and GenPhase. The default variant is
+`"inference"` on both architectures. An enabled `autotune_v2()` warmup selects
+knobs for each eligible variant, then compares the winners. Both searches
+measure staging, compute and output handling. GenPhase participates when it
+supports the requested workload and numerical settings.
 Explicit inference or GenPhase with `knobs="auto"` uses the same complete-forward
-boundary, restricted to that variant. The Rubin offline CLI also measures staging,
-compute and writing an owned output, matching the default layer forward with
-BF16 inputs. Pass `--kernel-variant auto` to search both eligible variants and
-save their winners and the overall selection; explicit variants restrict the
-search. Offline searches bypass cached winners and do not install the result.
+boundary for finalized output, restricted to that variant. The native offline
+CLI also measures staging, compute and writing an owned output, matching the
+default layer forward with BF16 inputs. Pass `--kernel-variant auto` to search
+both eligible variants and save their knobs and the overall selection. An
+explicit variant restricts the search. Offline searches measure fresh timings
+and leave installation to the caller. Schedule-only sweeps can use cached knobs
+to pin the geometry before measuring the requested schedules.
 Output copies are measured when the selected path requires them. Input generation, weight preparation, compilation and correctness
 checks are outside measurement. Match the deployment's input and output layouts
 when reusing automatic results; kernel-only records do not satisfy this objective.
@@ -898,28 +936,38 @@ Each variant's winning knobs are stored in its fixed-variant managed-cache
 records and the MegaMoE compatibility file when persistence is enabled. The
 overall selection has a separate managed entry containing the variant and knobs,
 matched to the workspace capacity, per-rank live-token counts, eligible variants
-and execution contract. Enabled tuning reuses fixed-variant records only when
-their capacity and EP-wide live-token count match the requested workload;
-otherwise it searches that variant's knob grid. Replay retains token-bucket and
-capacity fallbacks for fixed variants. On an overall miss, cached winners are
-checked and timed before comparing variants; a rejected cached choice triggers
-a fresh search within that variant. Reused records retain their search score.
-Overall selections from the previous fallback-only search are invalidated.
-An explicit fresh search bypasses both levels. Skipping fixed-variant tuning
-compares heuristic knobs
-without publishing fixed-variant managed records. A variant-selection replay
+and execution contract. Enabled tuning reuses fixed-variant records only
+when their capacity, EP-wide live-token count, and permission to search
+in-kernel reduction match. At the same capacity, fixed-variant replay on
+Blackwell and Rubin prefers an exact live count, then the smallest compatible
+upper count, then the largest lower count. Without a usable record at that
+capacity, replay can use a full-capacity record from the smallest compatible
+upper capacity or the largest lower capacity. Knobs must remain valid for the
+requested workspace; reused records retain their original workload. On an overall miss, cached winners are checked
+and timed before comparing variants. A rejected cached choice triggers a
+fresh search within that variant. Reused records retain their search score.
+Managed variant replay can restore the winner's missing compatibility file
+entry from its measured knob record.
+Older Rubin overall selections from the fallback-only search are invalidated.
+Blackwell fixed-variant replay can use a compatible kernel-only record if it
+matches a higher-priority live bucket. It prefers complete-forward records at the same
+live count. Kernel-only records are never used to time comparisons between
+variants.
+An explicit fresh search bypasses both levels. A candidate rejected by CUDA
+graph capture is dropped from the search. Skipping fixed-variant tuning
+compares heuristic knobs without publishing fixed-variant managed records. A variant-selection replay
 miss uses the inference heuristic and leaves selection pending. Low-level tuning
 of already-staged workspaces remains available for kernel measurements.
 
 Use `layer.get_tuned_config()` to reconstruct a fixed layer after variant
 selection. It returns the concrete kernel config with the selected variant and
 knobs. The knobs-only getter retains its meaning; those knobs alone do not
-identify the variant. Weight preprocessing is shared between Rubin variants.
+identify the variant. Both variants share weight preprocessing on each architecture.
 Automatic workspace handles own separate selection state. Later selection can
 replace a captured default workspace while its old storage remains available to
 existing graphs; captured explicit handles require a new handle.
 
-Rubin automatic workspaces reuse their agreed configuration during ordinary
+Automatic variant workspaces reuse their agreed configuration during ordinary
 eager execution, without selection collectives or cache lookups on each forward.
 Calling the layer inside an explicit tuning or replay context performs collective
 checks; the first bare forward afterward reconciles the ambient cache and controls.
@@ -1009,7 +1057,7 @@ classDiagram
     SplitKernelBackend <|-- IdentitySplitKernelBackend
     MegaKernelBackend <|-- DeepGemmMegaKernelBackend
     MegaKernelBackend <|-- Nvfp4CutedslMegaKernelBackend
-    MegaKernelBackend <|-- Mxfp8CutedslMegaKernelBackend
+    MegaKernelBackend <|-- StandardMxfp8Backend
 ```
 
 ## Built-in plugins
@@ -1055,7 +1103,9 @@ When `auto_bootstrap=False`: dist must be up at layer construction if `process_g
 
 Split comm backends ship native libs under `backends/split/comm/*/_libs/`. Probe with `have_nccl_ep()`, `have_nixl_ep()`, `available_backends()`. Missing libs raise `MoEEpNotBuiltError`.
 
-**Recommended build:** `docker/install/build_flashinfer_ep_pytorch.sh` builds the full NCCL-EP + Mega environment inside the NVIDIA PyTorch base image (`nvcr.io/nvidia/pytorch`): it pins the NCCL-EP runtime wheels (`nvidia-nccl-cu13`, `nccl-extensions`, `nccl4py`, `cuda-core`, `cuda-bindings`), installs the mega deps (DeepGEMM, NVSHMEM, CUTLASS DSL), then runs `BUILD_NIXL_EP=0 pip install --no-build-isolation -e .`. The EP backends are ON by default: NCCL-EP needs no build step (`nccl-extensions>=0.1.0` is a base dependency; `nccl.ep` moved there out of `nccl4py` in nccl4py 0.4.1), and the NIXL-EP meson build runs best-effort unless opted out with `BUILD_NIXL_EP=0` (set `BUILD_NIXL_EP=1` to make missing build deps a hard error; `BUILD_NVEP=0` turns both backends off).
+The [NCCL EP 0.3 guide](moe_ep_nccl_ep_03.md) covers release-specific controls, capture limits and provider coverage.
+
+**Recommended build:** `docker/install/build_flashinfer_ep_pytorch.sh` builds the full NCCL-EP + Mega environment inside the NVIDIA PyTorch base image (`nvcr.io/nvidia/pytorch`): it pins the NCCL-EP runtime wheels (`nvidia-nccl-cu13`, `nccl-extensions`, `nccl4py`, `cuda-core`, `cuda-bindings`), installs the mega deps (DeepGEMM, NVSHMEM, CUTLASS DSL), then runs `BUILD_NIXL_EP=0 pip install --no-build-isolation -e .`. The EP backends are ON by default: NCCL-EP needs no build step (`nccl-extensions>=0.2.0` is a base dependency; `nccl.ep` moved there out of `nccl4py` in nccl4py 0.4.1), and the NIXL-EP meson build runs best-effort unless opted out with `BUILD_NIXL_EP=0` (set `BUILD_NIXL_EP=1` to make missing build deps a hard error; `BUILD_NVEP=0` turns both backends off).
 
 ## Lifetimes
 
@@ -1119,7 +1169,7 @@ See the [runbook's build & test section](./moe_ep_runbook.md#build--test-environ
 - **multirank** — 4-GPU split path: `test_moe_ep_layer_multirank.py` + `test_split_kernels.py` over NCCL-EP (and NIXL-EP when built)
 - **split_path_correctness_{bf16,nvfp4,ht}** — 4-GPU split-path numerics (LL EXPERT_MAJOR + RANK_MAJOR / NVFP4 / HT FLAT) vs a single-process `MoELayer` reference (Blackwell)
 - **mega** — 4-GPU DeepGEMM + NVFP4 + MXFP8 mega parity **and multi-rank torch oracles**, plus single-rank preprocess/kernel-vs-reference checks (`MEGA_NO_DIST=1`) (Blackwell, sm_100+)
-- **mega_sm90** — 4-GPU (Hopper) sm90_fp8_fp8_bf16_pull_cutedsl (FP8) + sm90_bf16_bf16_bf16_pull_cutedsl (BF16) mega parity + multi-rank torch oracles; own torchrun process (the SM90/SM100 kernel trees share top-level module names and are mutually exclusive per process)
+- **mega_sm90** — 4-GPU (Hopper) sm90_fp8_fp8_bf16_pull_cutedsl (FP8) + sm90_bf16_bf16_bf16_pull_cutedsl (BF16) mega parity + multi-rank torch oracles; own torchrun process for its distributed tests
 - **mega_sm107** — Rubin MoEEpLayer vs multirank torch oracle for all three formats, with idle ranks and pooled-layer graph replay; `NPROC_MULTIRANK=2`, `4`, or `8` (default 4), own torchrun process
 - **mega_sm120_cake** — 4-GPU (SM120) sm120_mxfp4_mxfp8_bf16_cake backend vs a multirank torch oracle (V4-Flash, DeepSeek-V3, Qwen3 geometries, unclamped SwiGLU, odd local expert counts), EPLB physical experts == logical (bitwise), transport-table bit-identity; `NPROC_CAKE_SM120=8` (one host) or a two-node torchrun for 16 ranks; own torchrun processes
 - **sm90_push** — 2-GPU (Hopper) sm90_fp8_fp8_bf16_push_cuda kernel + backend; own torchrun process
@@ -1195,13 +1245,13 @@ unless noted):
 
 | Kernel path | Last passed | Where |
 |---|---|---|
-| split trtllm bf16 (LL + HT share the compute kernel) | 2026-07-31 | `run_tests.sh all`, 4x GB200 (oracle + EP-vs-non-EP) |
+| split trtllm bf16 (LL + HT share the compute kernel) | 2026-07-31 | `run_tests.sh all`, 4x SM100 (oracle + EP-vs-non-EP) |
 | split trtllm nvfp4 | 2026-07-31 | same run |
 | mega deep_gemm (fp8_fp4) | 2026-07-31 | same run + variant job (multirank oracle) |
-| mega sm100_nvfp4_nvfp4_bf16_cutedsl (default, ikr, nvfp4/mxfp8 combine wires) | 2026-07-31 | 4x GB200 variant job |
-| mega sm100_mxfp8_mxfp8_bf16_cutedsl (default, ikr) | 2026-07-31 | 4x GB200 variant job |
+| mega sm100_nvfp4_nvfp4_bf16_cutedsl (default, ikr, nvfp4/mxfp8 combine wires) | 2026-07-31 | 4x SM100 variant job |
+| mega sm100_mxfp8_mxfp8_bf16_cutedsl (default, ikr) | 2026-07-31 | 4x SM100 variant job |
 | mega sm90_fp8_fp8_bf16_pull_cutedsl (per_tensor/blockwise × swap_ab) | 2026-07-30 | Hopper; not runnable on SM100 |
-| mega sm90_bf16_bf16_bf16_pull_cutedsl | 2026-10-08 | Hopper 4x H200, this branch |
+| mega sm90_bf16_bf16_bf16_pull_cutedsl | 2026-10-08 | 4x SM90, this branch |
 
 ## Forward flow
 
@@ -1351,12 +1401,14 @@ benchmark workload (`live_tokens`) in each JSON entry. Different workloads at
 the same capacity coexist; retuning the same pair replaces its winner. No
 profile tag is required. This applies to SM90, SM100, and SM107 tuners.
 
-Lookup first matches capacity exactly, then selects the smallest recorded live
-bucket at least as large as the workload, or the largest bucket if none is
-large enough. Legacy entries without `live_tokens` count as full-capacity
-buckets. If the requested capacity has no buckets, lookup retains the
-capacity-based fallback. Default callers without a live count select for full
-capacity.
+Lookup first filters records for compatibility with the current configuration.
+At the requested capacity, it selects the smallest compatible live bucket at
+least as large as the workload, or the largest bucket if none is large enough.
+Legacy entries without `live_tokens` count as full-capacity buckets. With no
+usable record at the requested capacity, lookup retains capacity-based fallback.
+SM100 fixed-variant replay uses only compatible full-capacity records for this
+fallback, preferring the smallest upper capacity, then the largest lower one.
+Default callers without a live count select for full capacity.
 
 Before CUDA graph capture, enumerate `layer.live_token_buckets(capacity)`, create
 `layer.create_workspace(capacity, live_tokens=bucket)`, and warm each handle.
@@ -1364,7 +1416,10 @@ Use the same cache and allocation order on all EP ranks. Select the handle using
 the EP-wide maximum padded token count; the handle retains its tactic and
 addresses through capture and replay. Equal tactics at the same capacity share
 buffers; distinct tactics require additional memory. Restart to reload tuning.
-Explicit knob dictionaries override offline tuning; SM107 requires `knobs="cache"`.
+Explicit knob dictionaries override offline tuning. SM100 and SM107 CuTeDSL
+configs require `knobs="cache"` for this file lookup; `None` uses built-in
+defaults. Existing Blackwell callers that used `None` to load offline results
+must switch to `"cache"`.
 
 For decode capacity 512 and prefill capacity 16384, record workloads separately
 under each capacity, for example `--max-tokens 512 --live-tokens 128` and

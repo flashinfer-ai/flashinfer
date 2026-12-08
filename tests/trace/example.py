@@ -32,6 +32,7 @@ Results:
 qsa_forward_h12_kv1_d256.json
 qsa_indexed_forward_h12_kv1_d256.json
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json
+deco_attention_h16_d128.json
 alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
@@ -76,6 +77,7 @@ fused_kda_decode_h12_d128.json
 packed_fused_kda_decode_t3_h12_d128.json
 gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
+gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
@@ -176,6 +178,7 @@ rmsnorm_quant_h7168.json
 silu_and_mul_h16384.json
 silu_and_mul_mxfp8_experts_quantize_k8192.json
 silu_and_mul_nvfp4_quantize_k16384.json
+softcap_sampling_from_logits_v262144.json
 sdsa_thresholds_from_sample_counters2.json
 sdsa_token_sparse_kv_indices_top_k2048_lists2.json
 sdsa_top_k_from_candidates_pair2_range2.json
@@ -186,6 +189,7 @@ top_k_varlen_n4096_k512.json
 top_k_varlen_n8192_k1024.json
 top_p_sampling_v128256.json
 top_p_sampling_v151936.json
+trtllm_batch_decode_mla_sparse_h64_d_qk576_ckv512_kpe64_nope192_ps32_topk2048.json
 trtllm_bf16_moe_topk2_e8_h1024_i512.json
 trtllm_bf16_routed_moe_topk2_e8_h1024.json
 trtllm_fp4_block_scale_routed_moe_topk2_e8_h1024_act3.json
@@ -213,7 +217,9 @@ trtllm_batch_decode_block_sparse_h16_kv2_d128_ps16.json requires SM100/SM103 GPU
 trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM103 GPUs.
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
+deco_attention_h16_d128.json requires SM100/SM103/SM107/SM120 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
+softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
 
 import contextlib
@@ -243,7 +249,7 @@ import flashinfer.gemm
 import flashinfer.kda_decode
 import flashinfer.norm
 import flashinfer.sampling
-from flashinfer.attention.prims_ts.block_sparse import (
+from flashinfer.attention.prims_ts.variants.block_sparse import (
     BlockSparsePagedTSWrapper,
     BlockSparseTSWrapper,
     block_sparse_attention,
@@ -624,6 +630,26 @@ def example_qsa_sparse_paged_attention():
 example_qsa_sparse_paged_attention()
 
 
+def example_deco_attention():
+    if torch.cuda.get_device_capability(device) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        print("Skipping DeCo attention example: requires SM100/SM103/SM107/SM120")
+        return
+    q, k, v = (
+        torch.randn(2, 1024, 16, 128, dtype=torch.bfloat16, device=device)
+        for _ in range(3)
+    )
+    valid_seq_lens = torch.tensor([1024, 777], dtype=torch.int32, device=device)
+    flashinfer.deco_attention(q, k, v, valid_seq_lens=valid_seq_lens)
+
+
+example_deco_attention()
+
+
 def example_dsv41_fp4_cache():
     from flashinfer.mla import (
         dsv41_fp4_quantize_append_sparse_mla_cache,
@@ -817,6 +843,13 @@ for N, K in ((4096, 4096), (256, 7168)):
     ).T  # [K, N] column-major; b.T is contiguous
     with contextlib.suppress(Exception):
         flashinfer.mm_bf16(a, b, backend="auto")
+
+# ── GEMM tf32 ─────────────────────────────────────────────────────────────────
+# MoE router logits with fp32 weights (256 experts x 8192 hidden), M tokens.
+a = torch.randn(16, 8192, dtype=torch.float32, device=device)
+b = torch.randn(256, 8192, dtype=torch.float32, device=device).T  # [K, N] col-major
+with contextlib.suppress(Exception):
+    flashinfer.mm_tf32(a, b)
 
 # ── W8A16 FP8 GEMM (bf16 activation, e4m3 weight [N, K], per-tensor scale) ────
 # Trace is dumped before kernel launch; suppress Hopper/Blackwell-only failures.
@@ -2761,6 +2794,15 @@ with contextlib.suppress(Exception):
 with contextlib.suppress(Exception):
     flashinfer.top_k_top_p_sampling_from_logits(_sp_logits, 50, 0.9)
 
+# softcap_sampling_from_logits (Gemma vocab=262144), with an int seed and with a device seed.
+_sc_logits = (torch.randn(8, 262144, device=device) * 3.0).to(torch.bfloat16)
+_sc_temperature = torch.full((2,), 0.6, dtype=torch.float32, device=device)
+for _sc_seed in (1234, torch.tensor([1234], dtype=torch.int64, device=device)):
+    with contextlib.suppress(Exception):
+        flashinfer.softcap_sampling_from_logits(
+            _sc_logits, _sc_temperature, _sc_seed, 30.0
+        )
+
 # chain_speculative_sampling.
 with contextlib.suppress(Exception):
     _csd_B, _csd_S, _csd_V = 4, 3, 32000
@@ -2919,13 +2961,13 @@ with contextlib.suppress(Exception):
 # reusable-wrapper public surfaces (SM100/SM103 only).
 for _pts_semantic_PS in (32, 4):
     with contextlib.suppress(Exception):
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             BatchDecodePagedTSWrapper as _PrimTSDecodeWrapper,
         )
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             batch_decode_with_paged_kv_cache as _attention_ts_decode,
         )
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             get_prims_ts_batch_decode_workspace_size as _prims_ts_fmha_ws_size,
         )
 
@@ -3057,13 +3099,13 @@ for _pts_semantic_PS in (32, 4):
 # PrimTS MLA decode: the same causal SQ4 contract through all three public
 # surfaces (SM100/SM103 only).
 with contextlib.suppress(Exception):
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper as _PrimTSMLADecodeWrapper,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         batch_mla_decode_with_paged_kv_cache as _attention_ts_mla_decode,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         get_prims_ts_batch_mla_decode_workspace_size as _prims_ts_mla_ws_size,
     )
 
@@ -3977,3 +4019,38 @@ top_k_from_candidates.fi_trace(
     ranges=torch.empty(2, 256, dtype=torch.int32),
     top_keys=torch.empty(256, 2048, dtype=torch.int32),
 )
+
+
+# cuDNN token-sparse MLA: GLM geometry, physical token IDs, auto at 128 rows.
+def example_cudnn_sparse_mla():
+    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+    from flashinfer.mla._cudnn_sparse import _get_sparse_attention_forward
+    from flashinfer.trace.templates.attention import (
+        trtllm_batch_decode_mla_sparse_trace,
+    )
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        return
+    if _get_sparse_attention_forward() is None:
+        return
+    inputs = trtllm_batch_decode_mla_sparse_trace.init(
+        batch_size=128,
+        q_len_per_request=1,
+        num_query_rows=128,
+        num_heads=64,
+        qk_nope_head_dim=192,
+        num_pages=128,
+        page_size=32,
+        sparse_mla_top_k=2048,
+        workspace_size=32 << 20,
+    )
+    inputs["workspace_buffer"].zero_()
+    inputs["bmm1_scale"] = 1 / 16
+    topk_lengths = inputs.pop("sparse_mla_top_k_lens")
+    trtllm_batch_decode_with_kv_cache_mla(**inputs, backend="auto")
+    trtllm_batch_decode_with_kv_cache_mla.fi_trace(
+        save_dir=SAVE_DIR, **inputs, sparse_mla_top_k_lens=topk_lengths
+    )
+
+
+example_cudnn_sparse_mla()

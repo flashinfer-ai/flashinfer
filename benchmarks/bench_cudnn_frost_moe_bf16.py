@@ -115,6 +115,9 @@ def benchmark(args):
         cls: runner
         for cls, runner in _BACKEND_RUNNERS.items()
         if not runner.backend_key.startswith("cudnn_frost_")
+        # The batch-invariant backend is an opt-in class with its own arithmetic,
+        # not a member of this cross-validated pool.
+        and not runner.backend_key.startswith("batch_invariant_")
         and cls.supported(arch)
         and runner.supports_quant(QuantConfig())
         and isinstance(activation, runner.supported_activation_classes)
