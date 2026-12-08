@@ -559,6 +559,88 @@ def test_mm_fp4_cute_dsl_stale_split_k_tactic_falls_back(m, tile_n):
     )
 
 
+@pytest.mark.parametrize("backend", ["cute-dsl", "auto"])
+def test_mm_fp4_empty_batch_returns_empty_output(backend):
+    """m = 0 returns the empty (0, n) output; the CuTe-DSL kernel used to kill
+    the process with SIGFPE."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    n, k = 512, 256
+    _, _, _, _, b_fp4, b_s, alpha = _nvfp4_operands(1, n, k)
+    a_fp4 = torch.empty((0, k // 2), dtype=b_fp4.dtype, device="cuda")
+    a_s = torch.empty((0, k // 16), dtype=b_s.dtype, device="cuda")
+    res = mm_fp4(
+        a_fp4,
+        b_fp4.T,
+        a_s,
+        b_s.T,
+        alpha,
+        torch.bfloat16,
+        None,
+        block_size=16,
+        backend=backend,
+    )
+    torch.cuda.synchronize()
+    assert res.shape == (0, n) and res.dtype == torch.bfloat16
+
+
+def _row_window(x):
+    """x as the leading columns of a wider buffer (row stride x.shape[1] + 16)."""
+    buf = torch.zeros((x.shape[0], x.shape[1] + 16), dtype=torch.uint8, device=x.device)
+    buf[:, : x.shape[1]] = x.view(torch.uint8)
+    return buf[:, : x.shape[1]].view(x.dtype)
+
+
+@pytest.mark.parametrize("strided", ["a", "b"])
+def test_mm_fp4_cute_dsl_rejects_strided_inputs(strided):
+    """A row window of a, or b as the column-major view of a K-window, is
+    refused under backend="cute-dsl", whose kernels read both as compact
+    matrices from the base pointer; backend="auto" serves it with another
+    backend."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    m, n, k = 24, 512, 256
+    a, b, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if strided == "a":
+        a_fp4 = _row_window(a_fp4)
+    else:
+        b_fp4 = _row_window(b_fp4)
+    args = (a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, None)
+    with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
+        mm_fp4(*args, block_size=16, backend="cute-dsl")
+    res = mm_fp4(*args, block_size=16, backend="auto")
+    cos_sim = F.cosine_similarity(
+        torch.mm(a, b.T).reshape(-1).float(), res.reshape(-1).float(), dim=0
+    ).item()
+    assert cos_sim > 0.97
+
+
+@pytest.mark.parametrize("strided", ["a", "b"])
+def test_mm_fp4_auto_per_token_alpha_rejects_strided_inputs(strided):
+    """Only cute-dsl serves a per-token alpha, so backend="auto" has no
+    backend for a strided a or b and raises instead of misreading it."""
+    _skip_unless_per_token_alpha_gpu()
+    m, n, k = 24, 512, 256
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if strided == "a":
+        a_fp4 = _row_window(a_fp4)
+    else:
+        b_fp4 = _row_window(b_fp4)
+    per_token_alpha = alpha.float().reshape(1).repeat(m)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            per_token_alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            backend="auto",
+        )
+
+
 def _skip_unless_per_token_alpha_gpu():
     major, minor = get_compute_capability(torch.device("cuda"))
     if (major, minor) not in [(10, 0), (10, 3)]:

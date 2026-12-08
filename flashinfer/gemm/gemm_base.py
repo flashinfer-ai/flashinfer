@@ -10358,6 +10358,16 @@ def _cute_dsl_gemm_fp4_requirement(
         if backend != "cute-dsl":
             return False
         raise ValueError(f"CuTe-DSL FP4 GEMM requires N % 8 == 0, got n={b.shape[1]}")
+    # The kernels read a and b through their base pointers as a compact (m, k)
+    # matrix and a compact column-major (k, n) matrix, so a strided view would
+    # be read as the wrong elements.
+    if not a.is_contiguous() or b.stride() != (1, b.shape[0]):
+        if backend != "cute-dsl":
+            return False
+        raise ValueError(
+            "CuTe-DSL FP4 GEMM requires a contiguous (M, K) tensor and a "
+            "column-major (K, N) tensor."
+        )
     if _is_per_token_alpha(alpha):
         major, minor = get_compute_capability(a.device)
         if major * 10 + minor not in _CUTE_DSL_PER_TOKEN_ALPHA_CCS:
@@ -12179,6 +12189,10 @@ def mm_fp4(
             device=a.device,
             dtype=out_dtype,
         )
+    # An empty batch has nothing to compute, and the kernels cannot be
+    # launched on it (the CuTe-DSL one dies with SIGFPE).
+    if a.shape[0] == 0:
+        return out
 
     workspace_buffer = _get_stream_cache_buf(
         "mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device
