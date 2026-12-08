@@ -1836,6 +1836,7 @@ class BlockwiseContiguousGroupedGemmKernel:
                             tTR_tAcc[(None, None, None, subtile_idx)],
                             tTR_rAcc,
                         )
+                        cute.arch.fence_view_async_tmem_load()
                         acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load() * ab_scale
                         tRS_rC.store(epilogue_op(acc_vec.to(self.c_dtype)))
                         cute.copy(
@@ -2089,6 +2090,7 @@ class BlockwiseContiguousGroupedGemmKernel:
                                     ],
                                     tTR_rAcc,
                                 )
+                                cute.arch.fence_view_async_tmem_load()
                                 tTR_rAcc_subtile = tTR_rAcc_final[
                                     (None, None, None, subtile_idx)
                                 ]
@@ -2171,6 +2173,8 @@ class BlockwiseContiguousGroupedGemmKernel:
                                 (None, None, None, wg_sub_base + subtile_idx)
                             ]
                             cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+
+                            cute.arch.fence_view_async_tmem_load()
 
                             #
                             # Update accumulator by scale factor
@@ -2471,6 +2475,8 @@ class BlockwiseContiguousGroupedGemmKernel:
                     #
                     tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+
+                    cute.arch.fence_view_async_tmem_load()
 
                     #
                     # Convert to C type
