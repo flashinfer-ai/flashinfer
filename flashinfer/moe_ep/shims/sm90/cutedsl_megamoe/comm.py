@@ -239,14 +239,23 @@ def _zero_local_workspace_preserving_phase(mega: _CompiledMega) -> None:
 
     ``nvlink_barrier_counter`` (NVLink barrier phase) and, on the internode
     path, ``gin_epoch`` (compared against the never-reset payload flags of the
-    node peers) must survive a host reset.
+    node peers) must survive a host reset.  Push-dispatch kernels keep
+    ``tail_epoch`` and ``call_sync`` on ``kernel.push_comm``.
     """
     kernel = mega.kernel
     keep = []
-    for name in _PERSISTENT_LOCAL_REGIONS:
-        if name in kernel._local_offsets:
-            off = int(kernel._local_offsets[name])
-            keep.append((off, off + int(kernel._local_region_by_name[name].nbytes)))
+    if hasattr(kernel, "push_comm"):
+        for name in ("tail_epoch", "call_sync"):
+            try:
+                off, nbytes, _, _ = kernel.region_view(name, shared=False)
+                keep.append((int(off), int(off) + int(nbytes)))
+            except KeyError:
+                pass
+    else:
+        for name in _PERSISTENT_LOCAL_REGIONS:
+            if name in kernel._local_offsets:
+                off = int(kernel._local_offsets[name])
+                keep.append((off, off + int(kernel._local_region_by_name[name].nbytes)))
     if not keep:
         mega.local_workspace.zero_()
         return

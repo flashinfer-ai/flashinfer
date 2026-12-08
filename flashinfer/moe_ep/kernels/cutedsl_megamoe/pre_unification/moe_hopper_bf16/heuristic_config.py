@@ -13,7 +13,10 @@ from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 from ..hopper.workload import (
-    select_bf16_forward_geometry, workload_from_forward_context,
+    HopperPushDispatchPolicy,
+    select_bf16_forward_geometry,
+    select_hopper_bf16_push_policy,
+    workload_from_forward_context,
 )
 
 DEFAULT_MMA_TILER_MNK = (64, 128, 64)
@@ -310,10 +313,12 @@ __all__ = [
     "HEURISTIC_CONFIGS",
     "HopperBf16Config",
     "HopperBf16ConfigSelection",
+    "HopperPushDispatchPolicy",
     "TAIL_SPLIT_ENV",
     "TOKEN_BUCKETS",
     "resolve_hopper_bf16_config",
     "select_heuristic_config",
+    "select_hopper_bf16_push_policy",
     "tail_split_env_enabled",
     "token_bucket",
 ]

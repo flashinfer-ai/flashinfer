@@ -16,7 +16,11 @@ from typing import Optional, Tuple
 
 from ..hopper.workload import (
     compact_reducing_projection,
-    HopperMoeWorkload, select_fp8_forward_geometry, workload_from_forward_context,
+    HopperMoeWorkload,
+    HopperPushDispatchPolicy,
+    select_fp8_forward_geometry,
+    select_hopper_fp8_push_policy,
+    workload_from_forward_context,
 )
 from ..common.grouping_policy import WHOLE_GROUP_HINT
 
@@ -930,6 +934,7 @@ __all__ = [
     "HEURISTIC_CONFIGS",
     "HopperFp8Config",
     "HopperFp8ConfigSelection",
+    "HopperPushDispatchPolicy",
     "RankDedupPolicy",
     "TAIL_SPLIT_ENV",
     "TOKEN_BUCKETS",
@@ -938,6 +943,7 @@ __all__ = [
     "rank_source_stripe_rows",
     "resolve_hopper_fp8_config",
     "select_heuristic_config",
+    "select_hopper_fp8_push_policy",
     "tail_split_env_enabled",
     "token_bucket",
 ]

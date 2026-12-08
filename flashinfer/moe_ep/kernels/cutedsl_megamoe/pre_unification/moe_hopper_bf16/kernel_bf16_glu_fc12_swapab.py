@@ -264,6 +264,10 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
         # ``_setup_attributes()`` reads it inside ``__call__`` to expand the
         # warp topology to the MegaMoE layout.
         self.enable_token_comm: bool = False
+        self.has_in_kernel_dispatch_warps: bool = True
+        self.use_pdl: bool = False
+        self.use_fc1_b_row_gather: bool = False
+        self.reallocate_folded_registers: bool = False
         self.dispatch_warp_id: Optional[Tuple[int, int, int, int]] = None
         self.token_back_warp_id: Optional[Tuple[int, int, int, int]] = None
         self.token_back_standalone: bool = False
@@ -328,7 +332,7 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
 
         The fc12 path shares ``mma_tiler_mnk`` and SMEM layouts across phases.
         """
-        if self.enable_token_comm:
+        if self.enable_token_comm and self.has_in_kernel_dispatch_warps:
             self._apply_mega_warp_layout()
 
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
@@ -623,7 +627,7 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
         fc1_output_gemm = cute.make_tensor(
             fc1_output.iterator,
             cute.make_layout(
-                (tokens_sum, intermediate_downproj, 1),
+                (fc1_output.shape[0] if not self.has_in_kernel_dispatch_warps else tokens_sum, intermediate_downproj, 1),
                 stride=(fc1_output.stride[0], fc1_output.stride[1], 0),
             ),
         )
@@ -686,7 +690,7 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
             fc2_output_gemm = cute.make_tensor(
                 fc2_output.iterator,
                 cute.make_layout(
-                    (tokens_sum, fc2_hidden_out, c1),
+                    (fc2_output.shape[0] if not self.has_in_kernel_dispatch_warps else tokens_sum, fc2_hidden_out, c1),
                     stride=(fc2_output.stride[0], fc2_output.stride[1], c0),
                 ),
             )
@@ -737,13 +741,32 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
             else cpasync.CopyBulkTensorTileG2SOp()
         )
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
-        tma_atom_fc1_activation, tma_tensor_fc1_activation = cpasync.make_tiled_tma_atom(
-            b_op,
-            activation_gemm,
-            b_smem_layout,
-            cute.slice_(self.mma_tiler, (0, None, None)),
-            num_multicast=self.num_mcast_ctas_b,
-        )
+        if cutlass.const_expr(self.use_fc1_b_row_gather):
+            # Single-row (1, K=64) SW128 descriptor for row-wise TMA gather
+            # from the dense (2 * W * T_max, hidden) BF16 activation plane.
+            activation_2d = activation_gemm[(None, None, 0)]
+            gather_b_base = cute.make_layout(
+                (1, self.mma_tiler[2]), stride=(self.mma_tiler[2], 1)
+            )
+            gather_b_smem_layout = cute.make_composed_layout(
+                b_smem_layout.inner, 0, gather_b_base
+            )
+            tma_atom_fc1_activation, tma_tensor_fc1_activation = (
+                cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileG2SOp(),
+                    activation_2d,
+                    gather_b_smem_layout,
+                    (1, self.mma_tiler[2]),
+                )
+            )
+        else:
+            tma_atom_fc1_activation, tma_tensor_fc1_activation = cpasync.make_tiled_tma_atom(
+                b_op,
+                activation_gemm,
+                b_smem_layout,
+                cute.slice_(self.mma_tiler, (0, None, None)),
+                num_multicast=self.num_mcast_ctas_b,
+            )
 
         # TMA store for the FC1 BF16 output.
         # The shared epilogue helper issues each per-WG store; commit / drain
@@ -907,7 +930,9 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
+            min_blocks_per_mp=1 if self.reallocate_folded_registers else 0,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
 
@@ -1298,9 +1323,14 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
         else:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
-        if cutlass.const_expr(self.enable_token_comm):
+        if cutlass.const_expr(
+            self.enable_token_comm
+            and (self.has_in_kernel_dispatch_warps or self.reallocate_folded_registers)
+        ):
             if warp_idx < cutlass.Int32(len(self.epilogue_warp_id)):
                 cute.arch.setmaxregister_increase(self.epi_reg_cnt)
+            elif cutlass.const_expr(not self.has_in_kernel_dispatch_warps):
+                cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
             elif warp_idx == self.tma_a_warp_id:
                 cute.arch.setmaxregister_decrease(self.tma_a_reg_cnt)
             elif warp_idx == self.tma_b_warp_id:
@@ -1527,6 +1557,7 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
             if _iket_tma_b_active:
                 iket.range_pop()
 
+            push_data_ready_seen = cutlass.Boolean(False)
             while work_tile_info.is_valid_tile:
                 is_phase_linear1 = (
                     work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
@@ -1537,25 +1568,46 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
                     # lookup, and activation TMA issue.
                     if _iket_tma_b_active:
                         iket.range_push(self._iket_fc1_activation_load_range)
-                    self.token_comm_hook_fc1_tma_b_predispatch_spin(
-                        token_comm_args, work_tile_info,
-                    )
-                    real_b, desc_ptr_b = ext.get_gmem_tensor(
-                        "b", tma_tensor_fc1_activation, work_tile_info,
-                    )
-                    ab_producer = self._tma_load_b_task_tile(
-                        tma_atom_fc1_activation,
-                        real_b,
-                        desc_ptr_b,
-                        sB,
-                        ab_producer,
-                        work_tile_info.tile_n_idx,
-                        k_tile_cnt_fc1,
-                        b_cta_coord,
-                        b_cta_layout,
-                        b_mcast_mask,
-                        _iket_tma_b_active,
-                    )
+                    if cutlass.const_expr(
+                        hasattr(self, "token_comm_hook_fc1_tma_b_predispatch_spin_cached")
+                    ):
+                        push_data_ready_seen = (
+                            self.token_comm_hook_fc1_tma_b_predispatch_spin_cached(
+                                token_comm_args, work_tile_info, push_data_ready_seen
+                            )
+                        )
+                    else:
+                        self.token_comm_hook_fc1_tma_b_predispatch_spin(
+                            token_comm_args, work_tile_info,
+                        )
+                    if cutlass.const_expr(self.use_fc1_b_row_gather):
+                        ab_producer = self._tma_load_b_gather_task_tile(
+                            tma_atom_fc1_activation,
+                            sB,
+                            ab_producer,
+                            work_tile_info,
+                            k_tile_cnt_fc1,
+                            b_cta_coord,
+                            b_mcast_mask,
+                            token_comm_args,
+                        )
+                    else:
+                        real_b, desc_ptr_b = ext.get_gmem_tensor(
+                            "b", tma_tensor_fc1_activation, work_tile_info,
+                        )
+                        ab_producer = self._tma_load_b_task_tile(
+                            tma_atom_fc1_activation,
+                            real_b,
+                            desc_ptr_b,
+                            sB,
+                            ab_producer,
+                            work_tile_info.tile_n_idx,
+                            k_tile_cnt_fc1,
+                            b_cta_coord,
+                            b_cta_layout,
+                            b_mcast_mask,
+                            _iket_tma_b_active,
+                        )
                 else:
                     # Covers the FC1-done wait/fences, descriptor lookup, and
                     # FC2-activation TMA issue.
@@ -1734,43 +1786,44 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
         #
         # ``enable_token_comm=False`` removes this role at compile time.
         if cutlass.const_expr(self.enable_token_comm):
-            if warp_idx >= self.dispatch_warp_id[0]:
-                # Dispatch warps beyond token_comm.active_dispatch_warps fall
-                # through both branches: they stay fully idle (reserved for
-                # future work) and rejoin the CTA at the kernel-tail
-                # rendezvous below.
-                lane_idx_for_dispatch = cute.arch.lane_idx()
-                active_dispatch_end: cutlass.Constexpr[int] = (
-                    self.dispatch_warp_id[0]
-                    + self.token_comm.active_dispatch_warps
-                )
-                if cutlass.const_expr(self.token_back_standalone):
-                    if warp_idx < active_dispatch_end:
-                        self.token_comm_hook_dispatch_warp_body(
-                            token_comm_args,
-                            token_comm_storage,
-                            warp_idx=warp_idx,
-                            lane_idx=lane_idx_for_dispatch,
-                            tidx=tidx,
-                        )
-                    else:
-                        if warp_idx >= self.token_back_warp_id[0]:
-                            self.token_comm_hook_token_back_warp_body(
+            if cutlass.const_expr(self.has_in_kernel_dispatch_warps):
+                if warp_idx >= self.dispatch_warp_id[0]:
+                    # Dispatch warps beyond token_comm.active_dispatch_warps fall
+                    # through both branches: they stay fully idle (reserved for
+                    # future work) and rejoin the CTA at the kernel-tail
+                    # rendezvous below.
+                    lane_idx_for_dispatch = cute.arch.lane_idx()
+                    active_dispatch_end: cutlass.Constexpr[int] = (
+                        self.dispatch_warp_id[0]
+                        + self.token_comm.active_dispatch_warps
+                    )
+                    if cutlass.const_expr(self.token_back_standalone):
+                        if warp_idx < active_dispatch_end:
+                            self.token_comm_hook_dispatch_warp_body(
                                 token_comm_args,
                                 token_comm_storage,
                                 warp_idx=warp_idx,
                                 lane_idx=lane_idx_for_dispatch,
                                 tidx=tidx,
                             )
-                else:
-                    if warp_idx < active_dispatch_end:
-                        self.token_comm_hook_dispatch_warp_body(
-                            token_comm_args,
-                            token_comm_storage,
-                            warp_idx=warp_idx,
-                            lane_idx=lane_idx_for_dispatch,
-                            tidx=tidx,
-                        )
+                        else:
+                            if warp_idx >= self.token_back_warp_id[0]:
+                                self.token_comm_hook_token_back_warp_body(
+                                    token_comm_args,
+                                    token_comm_storage,
+                                    warp_idx=warp_idx,
+                                    lane_idx=lane_idx_for_dispatch,
+                                    tidx=tidx,
+                                )
+                    else:
+                        if warp_idx < active_dispatch_end:
+                            self.token_comm_hook_dispatch_warp_body(
+                                token_comm_args,
+                                token_comm_storage,
+                                warp_idx=warp_idx,
+                                lane_idx=lane_idx_for_dispatch,
+                                tidx=tidx,
+                            )
             # ════════════════════════════════════════════════════════════════════
             # Kernel tail hook (MegaMoE-only; lean base = no-op)
             # ════════════════════════════════════════════════════════════════════

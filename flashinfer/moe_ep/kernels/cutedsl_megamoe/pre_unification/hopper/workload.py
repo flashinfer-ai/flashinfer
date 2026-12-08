@@ -6,8 +6,12 @@ world_size is the expert-parallel communicator size. intermediate is the
 FFN width; forward runners expose twice that width for the gate/up matrix.
 """
 
+import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
+
+_HOPPER_REFERENCE_SMS = 132
+_WHOLE_GROUP_HINT = 1 << 20
 
 
 def routed_tokens_per_expert(
@@ -175,6 +179,169 @@ def _whole_fc1_group(workload: HopperMoeWorkload, token_tile: int = 8,
         (workload.routed_tokens_per_rank * workload.world_size + token_tile - 1)
         // token_tile
         + workload.experts_per_rank
+    )
+
+
+def wave_aligned_swapab_group_hint(
+    *,
+    max_active_clusters: int,
+    intermediate_gateup: int,
+    tile_m: int,
+    token_tile: int,
+    cluster_m: int,
+    experts_per_rank: int,
+    mean_tokens_per_expert: float,
+    routed_tokens_per_rank: int,
+) -> int:
+    """Choose a wave-aligned Swap-AB ``group_hint`` to avoid 2-wave FC1 overflow.
+
+    The fused FC1+FC2 scheduler greedily adds experts while
+    ``cumulative_fc1 < base_fc1 + group_hint``. An unaligned threshold (such as
+    ``132`` or ``264`` when each expert takes ``16`` or ``32`` FC1 tiles)
+    overshoots a single CTA wave and forces a subset of CTAs into a second FC1
+    wave while siblings spin on ``fc1_done``.
+
+    Two regimes:
+    1. Small total FC1 work (<= 1.5 waves): keep all experts in one group
+       (``1 << 20``) to avoid an unnecessary group-boundary barrier.
+    2. Multi-wave work (> 1.5 waves): cap each group at
+       ``(floor(G / fc1_m) - margin) * fc1_m`` where ``margin = 1`` once
+       Poisson routing variance routinely pushes experts to >= 2 token blocks
+       (``mu + 2.5 * sqrt(mu) > token_tile``) and ``0`` otherwise.
+    """
+    if max_active_clusters <= 0 or tile_m <= 0 or cluster_m <= 0 or token_tile <= 0:
+        return max(1, max_active_clusters)
+    fc1_m = (intermediate_gateup + tile_m * cluster_m - 1) // (tile_m * cluster_m)
+    if fc1_m <= 0:
+        return max_active_clusters
+    est_active_experts = min(experts_per_rank, max(1, routed_tokens_per_rank))
+    est_blocks_per_expert = max(1, math.ceil(mean_tokens_per_expert / token_tile))
+    est_total_fc1 = est_active_experts * est_blocks_per_expert * fc1_m
+    if est_total_fc1 * 2 <= 3 * max_active_clusters:
+        return _WHOLE_GROUP_HINT
+    full_slots = max_active_clusters // fc1_m
+    if full_slots <= 0:
+        return max_active_clusters
+    spills_to_two_blocks = (
+        mean_tokens_per_expert + 2.5 * math.sqrt(max(0.0, mean_tokens_per_expert))
+        > float(token_tile)
+    )
+    margin = 1 if (spills_to_two_blocks and full_slots >= 3) else 0
+    return (full_slots - margin) * fc1_m
+
+
+def validate_hopper_dispatch_mode(mode: str, *, generate_c: bool, deterministic: bool) -> None:
+    """Keep forced Push out of training as well as automatic selection."""
+    if mode not in ("pull", "push"):
+        raise ValueError("resolved dispatch_mode must be pull or push")
+    if mode == "push" and (generate_c or deterministic):
+        raise ValueError("push dispatch is inference-only and requires deterministic=False")
+
+
+@dataclass(frozen=True)
+class HopperPushDispatchPolicy:
+    """Host-side Push dispatch geometry and communication parameters for Hopper."""
+
+    mma_tiler_mnk: Tuple[int, int, int]
+    cluster_shape_mnk: Tuple[int, int, int] = (1, 1, 1)
+    sm_reserve: str = "resident"
+    data_pushers: int = 2
+    sf_pushers: int = 1
+
+
+def select_hopper_fp8_push_policy(
+    workload: Optional[HopperMoeWorkload],
+    *,
+    scale_mode: str = "blockwise",
+    generate_c: bool = False,
+    deterministic: bool = False,
+) -> Optional[HopperPushDispatchPolicy]:
+    """Return Push dispatch parameters for low-density Hopper FP8 inference.
+
+    Base Hopper policy, with wave-aligned group_hint on both Pull and Push:
+    - Multi-rank (``world_size > 1``) blockwise inference decode with low token
+      density (``mean_tokens_per_expert <= 8`` and ``tokens_per_rank <= 32``)
+      uses Plan-A Push + PDL (1-RTT + weight-streaming overlap, small
+      1-row TMA gather count of 8 or 16 rows).
+    - Per-tensor FP8 has no scale-factor pushers. Wide rows (hidden > 4096)
+      keep Pull's M=128 N=8 token-pair cluster from 2 tokens onward and use
+      Push only at 1 token (matching BF16 wide decode). Narrower rows and N16
+      batches retain the 32-token bound.
+    - Blockwise wide N8 rows use Pull at the high-density decode boundary.
+      Short expanding projections on EP4 also use Pull for middle-sized N8
+      batches; small batches and N16 retain Push.
+    - Larger batches (``mean_tokens_per_expert > 8`` or ``tokens_per_rank > 32``),
+      prefill, training, and single-rank workloads return
+      ``None`` so the caller keeps Fused Pull.
+    """
+    if workload is None:
+        return None
+    normalized_scale = scale_mode.replace("-", "_")
+    if normalized_scale not in ("blockwise", "per_tensor"):
+        return None
+    if generate_c or deterministic:
+        return None
+    if workload.world_size <= 1:
+        return None
+    if workload.hidden % 128 != 0 or (2 * workload.intermediate) % 256 != 0:
+        return None
+    mu = workload.mean_tokens_per_expert
+    t = workload.tokens_per_rank
+    if mu > 8.0 or t > 32:
+        return None
+    if normalized_scale == "per_tensor" and workload.hidden > 4096 and t >= 2:
+        return None
+    if normalized_scale == "blockwise":
+        if workload.hidden > 4096 and 2.0 < mu <= 4.0 and t >= 32:
+            return None
+        if (workload.world_size == 4 and short_expanding_projection(workload)
+                and t >= 8 and mu <= 4.0):
+            return None
+    token_tile = 8 if mu <= 4.0 else 16
+    sm_reserve = "all" if t <= 2 else "resident"
+    if t <= 4:
+        data_pushers = 1
+    elif t <= 16:
+        data_pushers = 2
+    else:
+        data_pushers = 4
+    return HopperPushDispatchPolicy(
+        mma_tiler_mnk=(256, token_tile, 128),
+        cluster_shape_mnk=(1, 1, 1),
+        sm_reserve=sm_reserve,
+        data_pushers=data_pushers,
+        sf_pushers=1 if normalized_scale == "blockwise" else 0,
+    )
+
+
+def select_hopper_bf16_push_policy(
+    workload: Optional[HopperMoeWorkload],
+    *,
+    generate_c: bool = False,
+    deterministic: bool = False,
+) -> Optional[HopperPushDispatchPolicy]:
+    """Return Push dispatch parameters when Hopper BF16 decode favors Push.
+
+    BF16 carries 2 bytes/element and twice as many K-tiles (K=64 vs FP8 K=128),
+    so weight HBM bandwidth and 1-row TMA issue overtake Push earlier than FP8.
+    Multi-rank BF16 inference with ``mean_tokens_per_expert <= 1.0`` and
+    ``tokens_per_rank <= 4`` uses M=256 N=8 K=64 Push + PDL. Wide rows
+    (hidden > 4096) keep Push only at one token; larger batches use Pull.
+    """
+    if workload is None or generate_c or deterministic or workload.world_size <= 1:
+        return None
+    if (workload.hidden * 2) % 128 != 0 or (2 * workload.intermediate) % 256 != 0:
+        return None
+    if workload.mean_tokens_per_expert > 1.0 or workload.tokens_per_rank > 4:
+        return None
+    if workload.hidden > 4096 and workload.tokens_per_rank >= 2:
+        return None
+    return HopperPushDispatchPolicy(
+        mma_tiler_mnk=(256, 8, 64),
+        cluster_shape_mnk=(1, 1, 1),
+        sm_reserve="all" if workload.tokens_per_rank <= 2 else "resident",
+        data_pushers=1,
+        sf_pushers=0,
     )
 
 
@@ -391,17 +558,36 @@ def select_fp8_forward_geometry(
                 return _forward_geometry(True, 256, 16 if mu <= 16 else 32, 128,
                                          (2, 1))
             return _forward_geometry(False, 64, 256, 128)
+    def _blockwise_inf_swapab(m: int, n: int, k: int, cga=(1, 1), *, group=264):
+        if (
+            scale_mode.replace('-', '_') == 'blockwise'
+            and not generate_c
+            and not deterministic
+            and group == 264
+        ):
+            group = wave_aligned_swapab_group_hint(
+                max_active_clusters=_HOPPER_REFERENCE_SMS // cga[0],
+                intermediate_gateup=2 * i,
+                tile_m=m,
+                token_tile=n,
+                cluster_m=cga[0],
+                experts_per_rank=workload.experts_per_rank,
+                mean_tokens_per_expert=mu,
+                routed_tokens_per_rank=routes,
+            )
+        return _forward_geometry(True, m, n, k, cga, group=group)
+
     if mu <= 4:
         if h > 2048:
             if (generate_c and deterministic
                     and mu <= (4 if h <= 4096 else 2) and routes * h >= 1 << 20):
                 return _forward_geometry(True, 256, 8, 128)
-            return _forward_geometry(True, 256, 16, 128, (2, 1))
+            return _blockwise_inf_swapab(256, 16, 128, (2, 1))
         fc1_tiles = ((2 * i + 255) // 256) * workload.experts_per_rank
         group = (_whole_fc1_group(workload, weight_tile=256)
                  if generate_c and deterministic
                  and h <= 1024 and mu <= 2 and 264 < fc1_tiles <= 528 else 264)
-        return _forward_geometry(True, 256, 8, 128, group=group)
+        return _blockwise_inf_swapab(256, 8, 128, group=group)
     if h <= 1024 and i <= 2048:
         multi_dispatch = (generate_c and deterministic and
                           (routes >= 8192 or (ep >= 2 and routes >= 512)))
@@ -430,8 +616,8 @@ def select_fp8_forward_geometry(
         return _forward_geometry(False, 64, 256, 128, (2, 1), tail=True,
                                  pull_depth=pull_depth)
     if workload.experts_per_rank <= 128:
-        return _forward_geometry(True, 256, 32, 128, (2, 1))
-    return _forward_geometry(True, 256, 16, 128)
+        return _blockwise_inf_swapab(256, 32, 128, (2, 1))
+    return _blockwise_inf_swapab(256, 16, 128)
 
 
 @dataclass(frozen=True)
