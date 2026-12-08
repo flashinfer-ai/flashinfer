@@ -372,9 +372,7 @@ def _split_candidate(quant_pair, prims_ts):
     return CuteDslConfig()
 
 
-def _fused_moe_split_config(
-    comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
-):
+def _split_moe_config(quant_pair, *, rank, world_size, num_experts, prims_ts=False):
     from flashinfer.fused_moe.api import (
         BackendOptions,
         ExecutionConfig,
@@ -384,12 +382,11 @@ def _fused_moe_split_config(
         QuantFormat,
         RoutingConfig,
     )
-    from flashinfer.moe_ep import FusedMoeKernelConfig, SplitConfig
 
     weight, activation = (QuantFormat[name] for name in quant_pair)
     local_num_experts = num_experts // world_size
     candidate = _split_candidate(quant_pair, prims_ts)
-    moe_config = MoEConfig(
+    return MoEConfig(
         routing=RoutingConfig(num_experts=num_experts, top_k=2),
         quant=QuantConfig(weight=weight, activation=activation),
         experts=ExpertConfig(
@@ -400,7 +397,59 @@ def _fused_moe_split_config(
         backend=BackendOptions(candidates=(candidate,)),
         execution=ExecutionConfig(tune_max_num_tokens=16 * world_size),
     )
+
+
+def _fused_moe_split_config(
+    comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
+):
+    from flashinfer.moe_ep import FusedMoeKernelConfig, SplitConfig
+
+    moe_config = _split_moe_config(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+        prims_ts=prims_ts,
+    )
     return SplitConfig(comm=comm, kernel=FusedMoeKernelConfig(moe_config=moe_config))
+
+
+def _skip_unless_runner_admits(
+    quant_pair, *, rank, world_size, num_experts, prims_ts=False
+):
+    """Skip on every rank when the candidate's runner declines the configuration.
+
+    A backend config admits an architecture as a whole, while its runner can
+    admit only some quantization pairs there. This asks the runner the question
+    ``MoELayer`` asks when it selects backends.
+    """
+    import torch
+    import torch.distributed as dist
+
+    from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
+
+    moe_config = _split_moe_config(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+        prims_ts=prims_ts,
+    )
+    (candidate,) = moe_config.backend
+    runner = _BACKEND_RUNNERS[type(candidate)](
+        moe_config, device=torch.device("cuda", torch.cuda.current_device())
+    )
+    rejection = None
+    try:
+        runner.check_support()
+    except NotImplementedError as exc:
+        rejection = str(exc)
+    # Every rank must skip together before constructing communication buffers.
+    rejections = [None] * world_size
+    dist.all_gather_object(rejections, rejection)
+    for rejection in rejections:
+        if rejection is not None:
+            pytest.skip(rejection)
 
 
 @pytest.mark.gpu_2
@@ -470,6 +519,13 @@ def test_split_layer_quantizes_tokens_before_dispatch(backend, quant_pair, prims
     _backend_config(backend)
     num_tokens, hidden, intermediate = 16, 1024, 512
     num_experts = 4 * world_size
+    _skip_unless_runner_admits(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+        prims_ts=prims_ts,
+    )
     generator = torch.Generator().manual_seed(23 + rank)
     x = torch.randn(num_tokens, hidden, generator=generator).to("cuda", torch.bfloat16)
     topk_ids, topk_weights = _random_routing(num_tokens, num_experts, 2, generator)
@@ -564,6 +620,13 @@ def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypa
     comm = _backend_config("nvlink_one_sided", sync_protocol=sync_protocol)
     num_tokens, hidden, intermediate = 16, 1024, 512
     num_experts = 4 * world_size
+    _skip_unless_runner_admits(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+        prims_ts=True,
+    )
     generator = torch.Generator().manual_seed(29 + rank)
     x = torch.randn(num_tokens, hidden, generator=generator).to("cuda", torch.bfloat16)
     topk_ids, topk_weights = _random_routing(num_tokens, num_experts, 2, generator)
