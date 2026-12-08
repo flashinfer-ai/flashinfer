@@ -6182,6 +6182,43 @@ def test_a_tactic_outside_the_record_space_is_refused_once(pair, monkeypatch):
 
 @needs_device
 @all_pairs
+def test_a_tactic_with_a_gather_record_for_gemm2_is_refused(pair):
+    """The gather form is GEMM1's: a hand-made tactic whose GEMM2 record carries the gather flag -- on a swapped record,
+    which the record space otherwise holds -- is a host error before anything is compiled or launched, as the op's public
+    entry refuses such a record."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
+    from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=139)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    runner = layer.runners[0]
+
+    ref = bits(layer(pack, W))
+    r1 = runner._ranked(T, H)[0]
+    good = None
+    for c2 in (c for c in swapped_knobs() if c.swap_ab):
+        try:  # the first swapped record the pair's space holds for GEMM2 at this shape
+            tactic = M._tactic_fp4(r1[0], c2)
+            out = runner.forward(runner.pack_inputs(pack, W), tactic=tactic)
+        except ValueError:
+            continue
+        assert torch.equal(bits(out), ref)
+        good = tactic
+        break
+    assert good is not None, "the space holds a swapped record for GEMM2 at this shape"
+    n = M.TACTIC_FIELDS
+    assert good[n + 6] == 1 and good[n + 7] == 0  # GEMM2: swapped, not a gather record
+    gathered = good[: n + 7] + (1,) + good[n + 8 :]
+    with pytest.raises(ValueError, match="GEMM1's"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=gathered)
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+@all_pairs
 def test_the_public_op_checks_a_callers_plan_on_the_host(pair, monkeypatch):
     """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
     ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the

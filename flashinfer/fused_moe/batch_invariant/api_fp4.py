@@ -957,8 +957,12 @@ def check_records(
 ) -> None:
     """The two GEMMs' records against the pair's record space at the shape and instruction classes (the grouped entry's
     rule): a record outside it -- a caller's, or a hand-made tactic's -- is a host error before anything is compiled or
-    launched."""
+    launched. The gather form is GEMM1's: a gather record for GEMM2 is outside the space."""
     pair = w.pair
+    if config2.gather_a:
+        raise ValueError(
+            f"{op}: the gather form is GEMM1's; GEMM2's record {config2.describe()} is a gather record"
+        )
     for cfg, N, K, chain, fmt in (
         (config1, w.w1.shape[1], H, w.chain1, in1),
         (config2, H, I, w.chain2, in2),

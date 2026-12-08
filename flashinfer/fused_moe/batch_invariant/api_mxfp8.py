@@ -1253,7 +1253,11 @@ def check_records(
 ) -> None:
     """The two GEMMs' records against the class's record space at the shape and instruction class (the grouped entry's
     rule): a record outside it -- a caller's, or a hand-made tactic's -- is a host error before anything is compiled or
-    launched."""
+    launched. The gather form is GEMM1's: a gather record for GEMM2 is outside the space."""
+    if config2.gather_a:
+        raise ValueError(
+            f"{name}: the gather form is GEMM1's; GEMM2's record {config2.describe()} is a gather record"
+        )
     c1_chain = MxChain.of(w.chain1_quant if requant == "fused" else w.chain1, in_fmt)
     for cfg, N, K, chain in (
         (config1, w.w1.shape[1], H, c1_chain),
