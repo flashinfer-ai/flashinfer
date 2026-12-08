@@ -690,8 +690,10 @@ _HANDLES: Dict[tuple, LaunchHandle] = {}
 
 def clear_kernel_cache() -> None:
     """Forget every cached launch handle of the MoE classes: the one supported way to drop them (tests; a device
-    re-registration, which also forgets the rankings)."""
-    _HANDLES.clear()
+    re-registration, which also forgets the rankings). A new table, not the old one emptied: a handle another thread
+    is still building is stored in the table its lookup read and is never handed out after the clear."""
+    global _HANDLES
+    _HANDLES = {}
 
 
 on_rank_cache_clear(clear_kernel_cache)
@@ -711,7 +713,8 @@ def launch_handle(
     handle is then built again on the next call, as ``persistent_clusters`` asks again)."""
     index = _device_key(device)
     k = (index, config, *key)
-    h = _HANDLES.get(k)
+    handles = _HANDLES  # the table this call reads and stores in (a clear in between replaces it)
+    h = handles.get(k)
     if h is None:
         from .blocks.compile import raster_arg
 
@@ -725,7 +728,7 @@ def launch_handle(
             or _CO_RESIDENT.get((index, config.cluster_m * config.cluster_n))
             == clusters
         ):
-            _HANDLES[k] = h
+            handles[k] = h
     return h
 
 

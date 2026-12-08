@@ -4151,6 +4151,40 @@ def test_a_launch_handle_is_kept_only_at_the_devices_recorded_cluster_count(
         api.clear_kernel_cache()
 
 
+def test_a_launch_handle_built_across_a_clear_is_not_kept(monkeypatch):
+    """A handle whose kernel was being built when another thread cleared the handles (``clear_kernel_cache()``) is
+    returned and not kept: it is stored in the table its lookup read, which the clear replaced, so no handle from before a
+    clear is handed out after it -- also for a record that fixes its grid, which is kept without asking the device."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    dev = torch.device("cuda", 0)
+    cfg = dataclasses.replace(
+        Knobs((128, 128), (1, 2), False, True, "m", 1), grid_clusters=7
+    )
+    built = []
+
+    def build_then_cleared():
+        built.append(1)
+        if len(built) == 1:
+            api.clear_kernel_cache()  # another thread, between the lookup and the store
+        return "kernel"
+
+    monkeypatch.setattr(api, "persistent_clusters", lambda d, c: c.grid_clusters)
+    api.clear_kernel_cache()
+    try:
+        h = api.launch_handle(dev, cfg, ("probe",), build_then_cleared)
+        assert h.clusters == 7 and not api._HANDLES
+        again = api.launch_handle(dev, cfg, ("probe",), build_then_cleared)
+        assert again is not h and len(built) == 2 and len(api._HANDLES) == 1
+        assert api.launch_handle(dev, cfg, ("probe",), build_then_cleared) is again
+        assert len(built) == 2
+    finally:
+        api.clear_kernel_cache()
+
+
 def test_the_memo_of_picks_is_bounded():
     """A runner's memo of picks does not grow with the token counts it has seen: it starts over at
     ``runner.PICKS_MAX`` entries, and a pick taken again afterwards is the same pick."""
