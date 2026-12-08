@@ -2164,7 +2164,7 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "page_size": 64,
                 "max_seq_len": 16384,
             },
-            "mla_bf16_vhalf",
+            "mla_bf16_splitkv_direct",
         ),
         (
             {
@@ -2316,7 +2316,7 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "page_size": 64,
                 "max_seq_len": 4096,
             },
-            "mla_bf16_vhalf",
+            "mla_bf16_splitkv_direct",
         ),
         (
             {
@@ -2355,7 +2355,7 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "bmm2_scale": 0.5,
                 "max_seq_len": 1024,
             },
-            "mla_bf16_vhalf",
+            "mla_bf16_splitkv_direct",
         ),
         # Devices not listed (B300 and other SM counts) and callers without arch
         # never select it.
@@ -2548,6 +2548,8 @@ def test_trtllm_mla_blackwell_splitkv_direct_domain_selection(
 
     inside = [
         values(),
+        values(max_seq_len=max(start, 128), **rows(1023)),
+        values(max_seq_len=max(start, 256), **rows(1023)),
         values(max_seq_len=max(start, 4096)),
         values(max_seq_len=65536, page_size=64),
         values(bmm2_scale=0.5),
@@ -2567,9 +2569,6 @@ def test_trtllm_mla_blackwell_splitkv_direct_domain_selection(
     outside = [
         values(**rows(min_rows - 1)),
         values(max_seq_len=start - 1),
-        # KV 128 and 256: below the max_seq_len start.
-        values(max_seq_len=256, **rows(1023)),
-        values(max_seq_len=128, **rows(1023)),
         values(**rows(top + 1)),
         values(enable_sink=False),
         values(enable_sink=False, **rows(1023)),
@@ -3299,7 +3298,7 @@ _PADDED_ROW_CASES = {
         1024,
         "mla_bf16_vhalf",
     ),
-    "vhalf_multiwave_page64_sink": (
+    "splitkv_direct_multiwave_page64_sink": (
         torch.bfloat16,
         48,
         1,
@@ -3307,7 +3306,7 @@ _PADDED_ROW_CASES = {
         True,
         False,
         1024,
-        "mla_bf16_vhalf",
+        "mla_bf16_splitkv_direct",
     ),
     "clc_one_wave": (torch.bfloat16, 16, 4, 32, False, False, 1024, "mla_bf16_clc"),
     "clc_ordered": (torch.bfloat16, 64, 4, 32, False, False, 1024, "mla_bf16_clc"),
