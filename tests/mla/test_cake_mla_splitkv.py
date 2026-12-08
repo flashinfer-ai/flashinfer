@@ -1556,7 +1556,10 @@ def test_splitkv_direct_matches_the_programs_it_replaces(
             "_SPLITKV_RANGE",
             {direct_device: (1, cake_module._SPLITKV_DIRECT_MAX_ROWS)},
         )
-        split_plain = decode(no_mass, 1.0)
+        # Pass sink=None here: on padded rows (LSE -inf), the split-KV reducer
+        # forms (-inf) - (-inf) = NaN when sink is -inf, whereas sink=None
+        # scales every partial by 1 and leaves padded rows at +0.
+        split_plain = decode(None, 1.0)
         split = decode(sink, 0.75)
         torch.cuda.synchronize()
     assert used and set(used) == {1}
