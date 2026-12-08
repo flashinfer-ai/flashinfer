@@ -241,3 +241,32 @@ def run_lse(
         lse,
         empty if lengths is None else lengths,
     )
+
+
+def run_prefill_lse(
+    target: str,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace: torch.Tensor,
+    bmm1_scale: float,
+    bmm2_scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+) -> bool:
+    """sm103 ``prefill`` with the base-2 LSE of every (row, head) written to ``lse``
+    (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero).
+    Returns ``False`` without running when the block table is wider than the workspace's
+    key capacity (the caller runs another route)."""
+    return module(target).run_prefill_lse(
+        query,
+        kv_cache,
+        positions,
+        block_table,
+        workspace,
+        float(bmm1_scale),
+        float(bmm2_scale),
+        out,
+        lse,
+    )

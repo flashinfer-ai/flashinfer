@@ -593,15 +593,16 @@ def _reference_lse(a, b):
         decode(48, 2, 40000),
         decode(150, 2, 16384, omega=0.9),  # one CTA per row
         decode(150, 2, 600, empty=3),  # padded rows: lse -inf, output 0
+        *PREFILL_CASES,  # sm103 prefill chunks (tcgen05 path): LSE of the group's union
     ],
     ids=_case_id,
 )
 @pytest.mark.parametrize("with_lengths", [False, True])
 def test_lse(case, with_lengths):
-    """``lse=`` (Cake mtp0 on 32 heads) matches the FP32 LSE; ``lengths`` only skips masked tiles."""
+    """``lse=`` (Cake mtp0 / sm103 prefill on 32 heads) matches the FP32 LSE; ``lengths`` only skips masked tiles."""
     target = _target_module()
     if target != "sm103":
-        pytest.skip("the LSE variant is built for the sm103 mtp0 kernel")
+        pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
     a = make_inputs(case)
     rows_total = a["query"].shape[0]
     lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)

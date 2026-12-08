@@ -532,7 +532,7 @@ __device__ __forceinline__ void pair_sync(int q) {
 __global__ void __launch_bounds__(ATTN_THREADS, 1)
     AttnKernel(const uint8_t* __restrict__ query, const uint8_t* __restrict__ ws, int g_begin,
                int g_end, int rows, int groups_per_req, float c2, float out_scale,
-               __nv_bfloat16* out) {
+               __nv_bfloat16* out, float* lse) {
   // Persistent: CTA c processes groups g_begin + c, + gridDim.x, ... up to g_end (groups without
   // keys only get zero outputs). Barrier phases use the CTA's running tile count jj (and group
   // ordinal for per-group barriers).
@@ -773,6 +773,8 @@ __global__ void __launch_bounds__(ATTN_THREADS, 1)
       const int nrows = min(GROUP_ROWS, rows - r0);
       __nv_bfloat16* orow = out + ((((size_t)b * rows + r0) + q) * HEADS + lane) * HDIM + hf * 128;
       if (T == 0) {
+        if (lse != nullptr && hf == 0 && q < nrows)
+          lse[(((size_t)b * rows + r0) + q) * HEADS + lane] = -INFINITY;
         if (q < nrows) {
           uint4* dst = reinterpret_cast<uint4*>(orow);
           for (int i = 0; i < 16; ++i) dst[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -907,6 +909,11 @@ __global__ void __launch_bounds__(ATTN_THREADS, 1)
       const float l_tot = l_run + lx[(hf ^ 1) * 128 + m_lane];
       pair_sync(q);
       const float inv = (l_tot > 0.f) ? out_scale / l_tot : 0.f;
+      // base-2 LSE of the scaled scores: m_run is the raw score max, l_tot sums 448 * 2^(s c2 - m
+      // c2)
+      if (lse != nullptr && hf == 0 && q < nrows)
+        lse[(((size_t)b * rows + r0) + q) * HEADS + lane] =
+            (l_tot > 0.f) ? m_run * c2 + __log2f(l_tot) - LOG2_448 : -INFINITY;
       uint32_t pkb[4][16];
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -971,7 +978,7 @@ inline bool Fits(int64_t table_width, int64_t key_capacity) {
 inline void Run(const uint8_t* query, const uint8_t* kv_cache, const int* positions,
                 const int* block_table, int64_t batch, int64_t rows, int64_t table_width,
                 float bmm1_scale_log2, float out_scale, __nv_bfloat16* out, char* workspace,
-                int64_t key_capacity, int sms, cudaStream_t stream) {
+                int64_t key_capacity, int sms, cudaStream_t stream, float* lse = nullptr) {
   const int keyspace = static_cast<int>(table_width * 64);
   const int groups_per_req = static_cast<int>((rows + GROUP_ROWS - 1) / GROUP_ROWS);
   const int64_t reqs_per_pass = key_capacity / keyspace;
@@ -992,7 +999,7 @@ inline void Run(const uint8_t* query, const uint8_t* kv_cache, const int* positi
                                                   static_cast<int>(b0), flags, nkeys, ws);
     AttnKernel<<<std::min(g_end - g_begin, sms), ATTN_THREADS, SMEM_ATTN, stream>>>(
         query, ws, g_begin, g_end, static_cast<int>(rows), groups_per_req, bmm1_scale_log2,
-        out_scale, out);
+        out_scale, out, lse);
   }
   CheckCuda(cudaGetLastError(), "prefill kernel launch");
 }

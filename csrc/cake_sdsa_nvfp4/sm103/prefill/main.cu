@@ -64,6 +64,28 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
                             B * groups_per_request, 1, 1);
 }
 
+// The tcgen05 path (workspace-resident FP8 keys) with the base-2 LSE [B * rows, 32] fp32 written
+// to lse (-inf and a zero output for a row without keys); false when the call does not fit it.
+bool prefill_run_lse(TensorView query, TensorView kv_cache, TensorView positions,
+                     TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
+                     char* workspace, int64_t workspace_bytes, float* lse) {
+  const int64_t B = block_table.size(0);
+  const int64_t table_width = block_table.size(1);
+  const int64_t key_capacity = prefill_tc05::KeyCapacity(workspace_bytes);
+  if (!prefill_tc05::Fits(table_width, key_capacity)) return false;
+  const float scale_log2 = static_cast<float>(bmm1_scale * 6.0 * 1.4426950408889634);
+  const int device = query.device().device_id;
+  SetMaxDynamicSmem(reinterpret_cast<const void*>(prefill_tc05::UnionKernel),
+                    prefill_tc05::SMEM_UNION, device);
+  SetMaxDynamicSmem(reinterpret_cast<const void*>(prefill_tc05::AttnKernel),
+                    prefill_tc05::SMEM_ATTN, device);
+  prefill_tc05::Run(Ptr<uint8_t>(query), Ptr<uint8_t>(kv_cache), Ptr<int>(positions),
+                    Ptr<int>(block_table), B, query.size(0) / B, table_width, scale_log2,
+                    static_cast<float>(bmm2_scale * 6.0), Ptr<__nv_bfloat16>(out), workspace,
+                    key_capacity, SmCount(device), Stream(device), lse);
+  return true;
+}
+
 void prefill_run(TensorView query, TensorView kv_cache, TensorView positions,
                  TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
                  char* workspace) {

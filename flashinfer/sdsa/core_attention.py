@@ -118,7 +118,7 @@ def core_attention_nvfp4(
     lse : Optional[torch.Tensor]
         float32 ``[rows, num_heads]``: when given, receives the base-2 log-sum-exp of each
         row's scaled scores (``-inf`` for a row without keys, whose output is zero), as
-        decode context parallelism needs. Cake's ``mtp0`` kernel and trtllm-gen write it.
+        decode context parallelism needs. Cake's ``mtp0`` kernel (decode rows), the sm103 ``prefill`` kernel (chunks) and trtllm-gen write it.
     lengths : Optional[torch.Tensor]
         int32 ``[rows]``, with ``lse``: each row's count of valid keys (the first entries
         of ``positions``). Cake skips the tiles past it.
@@ -159,8 +159,28 @@ def core_attention_nvfp4(
         batch = block_table.shape[0]
         kernel = _cake.select_kernel(target, rows // batch, batch)
     # The kernels' module is loaded (built on first use) only for a call routed to one.
-    if lse is not None and kernel != _cake.MTP0:
-        kernel = _cake.TRTLLM_GEN  # only mtp0 writes the LSE
+    if lse is not None and kernel not in (_cake.MTP0, _cake.PREFILL):
+        kernel = _cake.TRTLLM_GEN  # only mtp0 and sm103 prefill write the LSE
+    if (
+        lse is not None
+        and kernel == _cake.PREFILL
+        and _cake.module(target) is not None
+        and _cake.run_prefill_lse(
+            target,
+            query,
+            kv_cache,
+            positions,
+            block_table,
+            workspace_buffer[ZEROED_WORKSPACE_BYTES:],
+            bmm1_scale,
+            bmm2_scale,
+            out,
+            lse,
+        )
+    ):
+        return out
+    if lse is not None and kernel == _cake.PREFILL:
+        kernel = _cake.TRTLLM_GEN  # block table wider than the prefill workspace
     if kernel != _cake.TRTLLM_GEN and _cake.module(target) is not None:
         if lse is not None:
             _cake.run_lse(
