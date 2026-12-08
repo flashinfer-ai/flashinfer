@@ -9,7 +9,8 @@ A decode step reads each weight once, so the weights are cold. To reproduce
 that, one sample replays a CUDA graph of R GEMMs over R distinct weight copies,
 with R chosen so that the copies together (packed weights plus block scales)
 reach --flush-mib (default 512 MiB, several times the L2 cache). The reported
-time is the replay time divided by R: median of --samples samples.
+time is the replay time divided by R: median of --samples samples. The
+kernels compared on one line are sampled in turn, one sample each per round.
 
 The operands are random FP4 bytes and random block scales; only time is
 measured here. Correctness is covered by tests/gemm/test_mm_fp4.py.
@@ -76,28 +77,43 @@ def random_scales(rows, k, use_nvfp4, generator):
     ).cuda()
 
 
-def time_us(runner, tactic, inputs, samples):
+def build_graph(runner, tactic, inputs):
     runner.forward(inputs[0], tactic=tactic)  # compile outside the graph
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for item in inputs:
             runner.forward(item, tactic=tactic)
-
-    def sample(reps):
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        for _ in range(reps):
-            graph.replay()
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) * 1000.0 / (reps * len(inputs))
-
     for _ in range(3):
         graph.replay()
-    reps = max(1, min(200, int(60000.0 / (sample(2) * len(inputs)))))
-    return statistics.median(sample(reps) for _ in range(samples))
+    return graph
+
+
+def sample_us(graph, reps, gemms):
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(reps):
+        graph.replay()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) * 1000.0 / (reps * gemms)
+
+
+def time_us(graphs, gemms, samples):
+    """Median time per GEMM of each graph. A round takes one sample of every
+    graph and the order reverses from round to round, so a clock or
+    temperature drift during the measurement falls on all of them alike."""
+    reps = [
+        max(1, min(200, int(60000.0 / (sample_us(graph, 2, gemms) * gemms))))
+        for graph in graphs
+    ]
+    times = [[] for _ in graphs]
+    for round_index in range(samples):
+        order = range(len(graphs))
+        for i in reversed(order) if round_index % 2 else order:
+            times[i].append(sample_us(graphs[i], reps[i], gemms))
+    return [statistics.median(t) for t in times]
 
 
 def main():
@@ -164,15 +180,12 @@ def main():
                 new.mma_tiler_mn, k, sf_vec_size=block, swap_ab=new.swap_ab
             )
             old_tactic = (old.mma_tiler_mn, (1, 1), old.swap_ab, False, "sm120", None)
-            t_old = time_us(runners["format"], old_tactic, inputs, args.samples)
-            t_new = time_us(runners["default"], None, inputs, args.samples)
-            line = (
-                f"  M={m:>4}  64-row plan {old.mma_tiler_mn} {t_old:8.2f}"
-                f"  small-M plan {new.mma_tiler_mn} k{new_tile_k or block * 8} {t_new:8.2f}"
-                f"  speedup {t_old / t_new:5.2f}x"
-            )
+            names = []
+            graphs = [
+                build_graph(runners["format"], old_tactic, inputs),
+                build_graph(runners["default"], None, inputs),
+            ]
             if args.grid:
-                cells = []
                 for tile in GRID_TILES:
                     # The runner swaps a small tile that cannot hold M for the
                     # default plan, so such a cell would time another kernel.
@@ -182,15 +195,23 @@ def main():
                     # predicates the partial last stage.
                     for tile_k in GRID_TILE_KS:
                         tactic = (tile, (1, 1), False, False, "sm120", None)
-                        t = time_us(runners[tile_k], tactic, inputs, args.samples)
-                        cells.append((t, f"{tile[0]}x{tile[1]}k{tile_k}"))
+                        graphs.append(build_graph(runners[tile_k], tactic, inputs))
+                        names.append(f"{tile[0]}x{tile[1]}k{tile_k}")
+            t_old, t_new, *t_cells = time_us(graphs, len(inputs), args.samples)
+            line = (
+                f"  M={m:>4}  64-row plan {old.mma_tiler_mn} {t_old:8.2f}"
+                f"  small-M plan {new.mma_tiler_mn} k{new_tile_k or block * 8} {t_new:8.2f}"
+                f"  speedup {t_old / t_new:5.2f}x"
+            )
+            if args.grid:
+                cells = sorted(zip(t_cells, names, strict=True))
                 line += "  best: " + " ".join(
-                    f"{name}={t:.2f}" for t, name in sorted(cells)[:3]
+                    f"{name}={t:.2f}" for t, name in cells[:3]
                 )
             print(line, flush=True)
         # inputs holds views of every weight copy; drop them too, or the
         # copies stay allocated while the next shape is built.
-        del inputs, a, a_scale, out, weights, weight_scales
+        del graphs, inputs, a, a_scale, out, weights, weight_scales
         torch.cuda.empty_cache()
 
 
