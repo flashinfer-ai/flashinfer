@@ -6696,6 +6696,42 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
   int64_t const totalExpertsPerToken = top_k + nFusedShared;
   int64_t const totalLocalExperts = local_num_experts + nFusedShared;
 
+  // The activation scale vector size below is deduced by dividing by the scale count, which is 0
+  // for an empty batch. The Python API returns an empty result for 0 tokens before calling here.
+  TVM_FFI_ICHECK_GT(num_tokens, 0) << "FP4 block-scale MoE requires at least one token.";
+  // Both occupy the single GEMM1 bias slot, as in the FP8 block-scale launcher.
+  TVM_FFI_ICHECK(!(gemm1_lora_delta.has_value() && gemm1_bias.has_value()))
+      << "gemm1_lora_delta and per-expert gemm1_bias cannot both be provided.";
+  if (!query_workspace_size) {
+    // These reach the kernels as raw pointers and are read as compact row-major buffers, so a
+    // strided view would be read as if it were compact. The size query reads no tensor data.
+    auto check_contiguous = [](Optional<TensorView> const& tensor, char const* name) {
+      TVM_FFI_ICHECK(!tensor.has_value() || tensor.value().IsContiguous())
+          << name << " must be contiguous.";
+    };
+    auto const input_mode = static_cast<RoutingInputMode>(routing_input_mode);
+    check_contiguous(routing_logits, "routing_logits");
+    check_contiguous(routing_bias, "routing_bias");
+    if (input_mode != RoutingInputMode::FromLogits) {
+      check_contiguous(topk_ids, "topk_ids");
+    }
+    if (input_mode == RoutingInputMode::UnpackedPrecomputed) {
+      check_contiguous(topk_weights, "topk_weights");
+    }
+    check_contiguous(hidden_states, "hidden_states");
+    check_contiguous(hidden_states_scale, "hidden_states_scale");
+    check_contiguous(per_token_scales, "per_token_scale");
+    check_contiguous(gemm1_bias, "gemm1_bias");
+    check_contiguous(gemm1_lora_delta, "gemm1_lora_delta");
+    check_contiguous(gemm1_alpha, "gemm1_alpha");
+    check_contiguous(gemm1_beta, "gemm1_beta");
+    check_contiguous(gemm1_clamp_limit, "gemm1_clamp_limit");
+    check_contiguous(gemm2_bias, "gemm2_bias");
+    check_contiguous(output1_scales_scalar, "output1_scale_scalar");
+    check_contiguous(output1_scales_gate_scalar, "output1_scale_gate_scalar");
+    check_contiguous(output2_scales_scalar, "output2_scale_scalar");
+  }
+
   int64_t hidden_states_scale_vec_size = -1;
   if (hidden_states_scale.has_value()) {
     hidden_states_scale_vec_size =
@@ -6833,7 +6869,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
       args->fc2_input_token_scale_out = static_cast<float*>(fc2_input_out[2].data_ptr());
     }
 
-    // gemm1_bias and gemm1_lora_delta are mutually exclusive
+    // gemm1_bias and gemm1_lora_delta share one bias slot; the pair is refused above.
     auto const& gemm1_bias_effective = gemm1_lora_delta.has_value() ? gemm1_lora_delta : gemm1_bias;
 
     // Create and initialize launcher for this tile size
