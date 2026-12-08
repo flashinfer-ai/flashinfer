@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from types import SimpleNamespace
 from unittest import mock
@@ -535,6 +536,182 @@ def test_forward_uses_selected_workspace_and_capacity_profile():
 
     handle.destroy()
     layer.destroy()
+
+
+def _hinted(num_tokens: int, hint):
+    return dataclasses.replace(_inputs(num_tokens), runtime_max_tokens_per_rank=hint)
+
+
+@contextlib.contextmanager
+def _live_profile_layer(buckets, *, default_live_tokens=None):
+    layer, transformed, _ = _make_layer()
+    layer._kernel.supports_live_token_tuning = True
+    layer._fleet_params = dataclasses.replace(
+        layer._fleet_params, tuning_live_tokens=default_live_tokens
+    )
+    allocated = []
+
+    def prepare_workspace(bootstrap, fleet):
+        workspace = mock.MagicMock(name=f"workspace_{fleet.tuning_live_tokens}")
+        allocated.append((fleet, workspace))
+        return workspace
+
+    kernel = layer._kernel
+    with contextlib.ExitStack() as stack:
+        live = stack.enter_context(
+            mock.patch.object(kernel, "live_token_buckets", return_value=list(buckets))
+        )
+        for name in ("validate_init", "stage_inputs", "destroy"):
+            stack.enter_context(mock.patch.object(kernel, name))
+        stack.enter_context(
+            mock.patch.object(
+                kernel, "prepare_workspace", side_effect=prepare_workspace
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                kernel,
+                "compute",
+                side_effect=lambda workspace, weights, *, output: output,
+            )
+        )
+        yield layer, transformed, allocated, live
+
+
+def _staged_workspace(layer, tensors):
+    layer.forward(tensors)
+    return layer._kernel.stage_inputs.call_args.args[1]
+
+
+@pytest.mark.cpu_only
+def test_runtime_hint_selects_the_live_profile_of_calls_without_a_workspace():
+    with _live_profile_layer([8, 32, 64]) as (layer, transformed, allocated, buckets):
+        small = _staged_workspace(layer, _hinted(8, 8))
+        assert _staged_workspace(layer, _hinted(3, 5)) is small
+        middle = _staged_workspace(layer, _hinted(20, 20))
+        # Hints that select the capacity profile keep the default workspace.
+        default = _staged_workspace(layer, _hinted(40, 40))
+        assert _staged_workspace(layer, _inputs(8)) is default
+        assert _staged_workspace(layer, _hinted(64, 64)) is default
+        assert layer._kernel.compute.call_args.args[1] is transformed
+        assert [fleet.tuning_live_tokens for fleet, _ in allocated] == [
+            8,
+            32,
+            None,
+        ]
+        assert [workspace for _, workspace in allocated] == [
+            small,
+            middle,
+            default,
+        ]
+        assert {fleet.max_tokens_per_rank for fleet, _ in allocated} == {64}
+        assert buckets.call_count == 1
+        assert buckets.call_args.args[0].tuning_live_tokens is None
+        handles = list(layer._workspaces.values())
+        assert [(h.max_tokens_per_rank, h.live_tokens) for h in handles] == [
+            (64, 8),
+            (64, 32),
+        ]
+        layer.destroy()
+        assert all(handle.is_destroyed for handle in handles)
+        assert {call.args[0] for call in layer._kernel.destroy.call_args_list} == {
+            small,
+            middle,
+            default,
+        }
+
+
+@pytest.mark.cpu_only
+def test_runtime_hint_follows_the_default_profile_of_the_layer():
+    with _live_profile_layer([8, 32, 64], default_live_tokens=8) as (
+        layer,
+        _,
+        allocated,
+        _,
+    ):
+        default = _staged_workspace(layer, _hinted(5, 5))
+        assert _staged_workspace(layer, _inputs(5)) is default
+        full = _staged_workspace(layer, _hinted(50, 50))
+        assert [fleet.tuning_live_tokens for fleet, _ in allocated] == [8, 64]
+        assert full is not default
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
+def test_runtime_hint_reuses_an_explicit_handle_of_the_same_profile():
+    with _live_profile_layer([8, 64]) as (layer, _, allocated, _):
+        handle = layer.create_workspace(64, live_tokens=8)
+        assert _staged_workspace(layer, _hinted(4, 4)) is handle._backend_workspace
+        assert len(allocated) == 1
+        # A destroyed profile is allocated again by its next eager call.
+        handle.destroy()
+        replacement = _staged_workspace(layer, _hinted(4, 4))
+        assert replacement is not handle._backend_workspace
+        assert [fleet.tuning_live_tokens for fleet, _ in allocated] == [8, 8]
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
+def test_runtime_hint_without_live_profiles_keeps_the_default_workspace():
+    with _live_profile_layer([]) as (layer, _, allocated, buckets):
+        default = _staged_workspace(layer, _hinted(8, 8))
+        # Without profiles the hint is not read, as before.
+        assert _staged_workspace(layer, _hinted(8, 4096)) is default
+        assert [fleet.tuning_live_tokens for fleet, _ in allocated] == [None]
+        assert buckets.call_count == 1
+        assert not layer._workspaces
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("hint", [3, 65, True, 8.0, 0])
+def test_runtime_hint_must_cover_the_batch_within_capacity(hint):
+    from flashinfer.moe_ep import MoEEpConfigError
+
+    with _live_profile_layer([8, 64]) as (layer, _, allocated, _):
+        rows = 0 if hint == 0 else 4
+        with pytest.raises(MoEEpConfigError, match="runtime_max_tokens_per_rank"):
+            layer.forward(_hinted(rows, hint))
+        assert not allocated
+        layer._kernel.stage_inputs.assert_not_called()
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
+def test_runtime_hint_profile_must_exist_before_graph_capture():
+    from flashinfer.moe_ep import MoEEpConfigError
+
+    with _live_profile_layer([8, 64]) as (layer, _, allocated, _):
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            pytest.raises(MoEEpConfigError, match="before CUDA graph capture"),
+        ):
+            layer.forward(_hinted(4, 4))
+        assert not allocated
+        layer._kernel.stage_inputs.assert_not_called()
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
+def test_selection_plans_do_not_route_by_the_runtime_hint(monkeypatch):
+    from flashinfer.moe_ep import BootstrapConfig, FleetParams, MegaConfig
+    from flashinfer.moe_ep.modes import selection
+
+    prototype = SimpleNamespace(
+        _mega_config=MegaConfig(SimpleNamespace(knobs={"explicit": 1})),
+        _kernel=mock.Mock(),
+        _bootstrap=BootstrapConfig(1, 0),
+        get_transformed_weights=lambda: (),
+    )
+    with _live_profile_layer([8, 32, 64]) as (layer, _, allocated, buckets):
+        monkeypatch.setattr(selection, "MoEEpMegaLayer", lambda *args: layer)
+        plan = selection.MegaPlan(prototype, FleetParams(2, 4, 8), None, fallback=True)
+        default = _staged_workspace(plan.layer, _hinted(8, 8))
+        assert _staged_workspace(plan.layer, _hinted(20, 20)) is default
+        assert [fleet.tuning_live_tokens for fleet, _ in allocated] == [None]
+        assert buckets.call_count == 0
+        layer.destroy()
 
 
 @pytest.mark.cpu_only
