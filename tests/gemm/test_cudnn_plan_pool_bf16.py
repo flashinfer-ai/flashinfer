@@ -1,5 +1,6 @@
 """BF16 cuDNN tuning with plans built by FLASHINFER_CUDNN_PLAN_BUILD_WORKERS."""
 
+import contextlib
 import json
 import warnings
 
@@ -10,6 +11,7 @@ import flashinfer
 import flashinfer.gemm._cudnn_plan_pool as pool_mod
 import flashinfer.gemm.gemm_base as gb
 from flashinfer.autotuner import autotune
+from flashinfer.autotuner._resources import tuning_resources_scope
 from flashinfer.autotuner.autotuner import _profile_measurement_scope
 
 pytestmark = pytest.mark.skipif(
@@ -21,12 +23,8 @@ N, K = 512, 256
 
 
 def _set_workers(monkeypatch, workers):
-    current = pool_mod._pool
-    if current is not None:
-        current.shutdown()
     monkeypatch.setenv(pool_mod.ENV_VAR, str(workers))
-    monkeypatch.setattr(pool_mod, "_pool", None)
-    monkeypatch.setattr(pool_mod, "_pool_resolved", False)
+    monkeypatch.setattr(pool_mod, "_disabled", False)
     gb.clear_cudnn_graph_cache()
 
 
@@ -39,15 +37,18 @@ def pool_off(monkeypatch):
 
 @pytest.fixture
 def pool_on(monkeypatch):
+    # The pool lives in a tuning scope, which stays open until teardown.
+    stack = contextlib.ExitStack()
+
     def enable():
         _set_workers(monkeypatch, 2)
+        stack.enter_context(tuning_resources_scope())
         pool = pool_mod.get_cudnn_plan_build_pool()
         assert pool is not None
         return pool
 
     yield enable
-    if pool_mod._pool is not None:
-        pool_mod._pool.shutdown()
+    stack.close()
     gb.clear_cudnn_graph_cache()
 
 
@@ -205,15 +206,22 @@ def test_pool_plans_profile_without_mismatch(pool_on):
     assert not [w for w in caught if "did not match" in str(w.message)]
 
 
-def test_mm_bf16_autotune_with_pool_matches_reference(pool_on):
-    pool = pool_on()
+def test_mm_bf16_autotune_pool_stops_when_tuning_ends(monkeypatch):
+    _set_workers(monkeypatch, 2)
     a = torch.randn(48, K, dtype=torch.bfloat16, device="cuda")
     b = torch.randn(N, K, dtype=torch.bfloat16, device="cuda").T
-    with autotune(True):
-        out = flashinfer.mm_bf16(a, b, backend="cudnn")
-    assert pool.last_responses, "the pool was not used"
-    assert not pool.broken
-    torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+    try:
+        with autotune(True):
+            out = flashinfer.mm_bf16(a, b, backend="cudnn")
+            pool = pool_mod.get_cudnn_plan_build_pool()
+            assert pool is not None and pool.last_responses, "the pool was not used"
+            assert not pool.broken
+            procs = pool._all_processes()
+        assert procs and all(p.poll() is not None for p in procs)
+        assert pool_mod.get_cudnn_plan_build_pool() is None
+        torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+    finally:
+        gb.clear_cudnn_graph_cache()
 
 
 def _spec_and_handle(m):
