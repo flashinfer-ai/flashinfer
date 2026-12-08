@@ -1389,15 +1389,117 @@ def test_knob_cache_round_trip_and_bucket_choice(tmp_path, monkeypatch) -> None:
     assert K.lookup_knobs(max_tokens=8192, **key)["table_name"] == "lsa_pairs"
     other_topology = dict(key, topology=K.topology_digest(reach, False))
     assert K.lookup_knobs(max_tokens=512, **other_topology) is None
-    # bf16 entries never serve an int8 build (and keep their key).
+    # bf16 / W4A8 entries never serve an int8 or FP4-activation build (and keep their key).
     assert K.variant_key("fp8shared") == "fp8shared"
+    assert K.variant_key("fp8shared", "bf16", 0) == "fp8shared"
     int8 = dict(key, variant=K.variant_key("fp8shared", "int8"))
     assert int8["variant"] == "fp8shared+int8"
     assert K.lookup_knobs(max_tokens=512, **int8) is None
+    nvfp4 = dict(key, variant=K.variant_key("fp8shared", "bf16", 1))
+    assert nvfp4["variant"] == "fp8shared+nvfp4"
+    assert K.variant_key("fp8shared", "int8", 1) == "fp8shared+nvfp4+int8"
+    assert K.lookup_knobs(max_tokens=512, **nvfp4) is None
+    mxfp4 = dict(key, variant=K.variant_key("fp8shared", "bf16", 2))
+    assert mxfp4["variant"] == "fp8shared+mxfp4"
+    assert K.variant_key("fp8shared", "int8", 2) == "fp8shared+mxfp4+int8"
+    assert K.lookup_knobs(max_tokens=512, **mxfp4) is None
+    assert K.record_knobs(
+        {"transport_table": [2] * 16, "table_name": "nvfp4_gin"},
+        max_tokens=512,
+        **nvfp4,
+    )
+    assert K.lookup_knobs(max_tokens=512, **nvfp4)["table_name"] == "nvfp4_gin"
+    assert K.lookup_knobs(max_tokens=512, **mxfp4) is None
+    assert K.lookup_knobs(max_tokens=512, **key)["table_name"] == "a"
+    with pytest.raises(ValueError, match="unsupported act_codec"):
+        K.variant_key("fp8shared", "bf16", 99)
     entries = json.loads(path.read_text())["entries"]
-    assert other in entries and len(entries) == 3
+    assert other in entries and len(entries) == 4
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     assert K.lookup_knobs(max_tokens=512, **key) is None
+
+
+def test_tuned_table_isolates_activation_codecs(tmp_path, monkeypatch) -> None:
+    """_tuned_table folds ACT_CODEC into the knob-cache key so W4A8 tables never serve W4A4 twins."""
+
+    from types import SimpleNamespace
+    import torch.distributed as dist
+
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp4_bf16_cake import (
+        Sm120_Mxfp4_Mxfp4_Bf16_Cake_MegaMoeConfig,
+        Sm120Mxfp4Mxfp4CakeMegaKernelBackend,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake import (
+        Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
+        Sm120Mxfp4Mxfp8CakeMegaKernelBackend,
+        cake_knob_cache,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.nvfp4_nvfp4_bf16_cake import (
+        Sm120_Nvfp4_Nvfp4_Bf16_Cake_MegaMoeConfig,
+        Sm120Nvfp4Nvfp4CakeMegaKernelBackend,
+    )
+
+    cache_path = tmp_path / "knobs.json"
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(cache_path))
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: 0)
+    monkeypatch.setattr(
+        dist, "broadcast_object_list", lambda payload, src=0, group=None: None
+    )
+
+    reach = [[row != col for col in range(4)] for row in range(4)]
+    session = SimpleNamespace(world_size=4, gin_available=True)
+    kernel = {
+        "hidden": 4096,
+        "intermediate": 2048,
+        "local_experts": 64,
+        "top_k": 6,
+        "max_rows": 512,
+    }
+    lsa_cells = [0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0]
+    assert cake_knob_cache.record_knobs(
+        {"transport_table": lsa_cells, "table_name": "all_lsa"},
+        max_tokens=512,
+        device=None,
+        variant="noshared",
+        world_size=4,
+        hidden=4096,
+        intermediate=2048,
+        num_experts=256,
+        topk=6,
+        topology=cake_knob_cache.topology_digest(reach, True),
+    )
+
+    w4a8_backend = Sm120Mxfp4Mxfp8CakeMegaKernelBackend(
+        Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig(
+            intermediate_size=2048, top_k=6, transport_table="tuned"
+        )
+    )
+    nvfp4_backend = Sm120Nvfp4Nvfp4CakeMegaKernelBackend(
+        Sm120_Nvfp4_Nvfp4_Bf16_Cake_MegaMoeConfig(
+            intermediate_size=2048, top_k=6, transport_table="tuned"
+        )
+    )
+    mxfp4_backend = Sm120Mxfp4Mxfp4CakeMegaKernelBackend(
+        Sm120_Mxfp4_Mxfp4_Bf16_Cake_MegaMoeConfig(
+            intermediate_size=2048, top_k=6, transport_table="tuned"
+        )
+    )
+
+    w4a8_table, w4a8_report = w4a8_backend._tuned_table(session, kernel, reach, None)
+    assert w4a8_report["source"] == "knob_cache"
+    assert w4a8_report["key"]["variant"] == "noshared"
+    assert w4a8_table.cells == tuple(lsa_cells)
+
+    nvfp4_table, nvfp4_report = nvfp4_backend._tuned_table(session, kernel, reach, None)
+    assert nvfp4_report["source"] == "default"
+    assert nvfp4_report["key"]["variant"] == "noshared+nvfp4"
+    assert nvfp4_table.name == "all_gin"
+
+    mxfp4_table, mxfp4_report = mxfp4_backend._tuned_table(session, kernel, reach, None)
+    assert mxfp4_report["source"] == "default"
+    assert mxfp4_report["key"]["variant"] == "noshared+mxfp4"
+    assert mxfp4_table.name == "all_gin"
 
 
 def test_tuner_candidate_tables_are_feasible_and_distinct() -> None:

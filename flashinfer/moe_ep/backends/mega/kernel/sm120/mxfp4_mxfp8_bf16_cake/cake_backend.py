@@ -804,7 +804,9 @@ class Sm120Mxfp4Mxfp8CakeMegaKernelBackend(MegaKernelBackend):
     # Activation codec of the device build (MOE_ACT_CODEC): 0 MXFP8 here, 1 NVFP4 / 2 MXFP4 in the W4A4 subclasses.
     ACT_CODEC = 0
     # Config class this backend accepts (the configs are siblings, not subclasses of each other).
-    CONFIG_TYPE: type = Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig
+    CONFIG_TYPE: type[Sm120CakeMegaMoeConfigBase] = (
+        Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig
+    )
 
     def __init__(self, config: Sm120CakeMegaMoeConfigBase) -> None:
         if not isinstance(config, self.CONFIG_TYPE):
@@ -1039,7 +1041,9 @@ class Sm120Mxfp4Mxfp8CakeMegaKernelBackend(MegaKernelBackend):
         world = session.world_size
         key = {
             "variant": variant_key(
-                self._kernel_config.variant, self._kernel_config.return_codec
+                self._kernel_config.variant,
+                self._kernel_config.return_codec,
+                self.ACT_CODEC,
             ),
             "world_size": world,
             "hidden": int(kernel["hidden"]),
