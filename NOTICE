@@ -59,3 +59,10 @@ fork revision is be2582ffe69b5e7d61c3bc9bf7a5316bc48261f9.
 Copyright (c) 2025 DeepSeek, under the MIT License (LICENSE.deepep.txt).
 Original project: https://github.com/deepseek-ai/DeepEP
 Source provenance and adaptation notes: include/flashinfer/comm/rdma_moe_alltoall/VENDOR.md
+
+The persistent block-scaled grouped GEMM of the specialized SM103 FP8 MoE prefill
+path (flashinfer/fused_moe/cute_dsl/blackwell/fp8_block_scale_moe_prefill.py) is
+adapted from the CUTLASS CuTe DSL Blackwell blockwise contiguous grouped GEMM example,
+Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES, under the BSD-3-Clause
+License (licenses/LICENSE.cutlass.txt).
+Source: https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/blackwell/blockwise_gemm

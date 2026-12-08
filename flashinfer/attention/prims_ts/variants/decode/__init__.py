@@ -28,6 +28,7 @@ from ...common.scales import (
 )
 
 from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.trace.templates.attention import (
     attention_ts_decode_trace_dispatch,
@@ -35,6 +36,7 @@ from flashinfer.trace.templates.attention import (
 )
 
 from ..q_token_kv_block_sparse_metadata import selection as sparse_selection
+from ...common.quant_output import implied_quant_out_dtype, prepare_out_scale
 from ...common.tensors import (
     attention_dtype_key,
     resolve_cuda_device,
@@ -69,6 +71,7 @@ from .validation import (
     validate_head_dim,
     validate_head_geometry,
     validate_max_kv_len,
+    out_scale_dtype_key,
     validate_out,
     validate_packed_q_plan_values,
     validate_q,
@@ -121,6 +124,7 @@ def get_prims_ts_batch_decode_workspace_size(
     device: Optional[Union[int, str, torch.device]] = None,
     split_kv: bool = True,
     use_attention_sinks: bool = False,
+    out_scale_dtype: Optional[torch.dtype] = None,
     validate: bool = True,
 ) -> int:
     """Return caller-workspace bytes for one automatic FMHA policy.
@@ -155,7 +159,8 @@ def get_prims_ts_batch_decode_workspace_size(
     nonsplit execution when False. It is independent of Q layout and must
     match the value supplied to attention planning/launch.
     ``use_attention_sinks`` must also match planning because it can affect
-    the selected policy and scratch layout.
+    the selected policy and scratch layout. ``out_scale_dtype`` selects a
+    quantized output, as for planning; it sizes the 16-bit carrier plan.
 
     ``validate=False`` skips repeated input/device validation and packed-Q
     offset readbacks. The caller must ensure supported hardware, valid geometry,
@@ -201,7 +206,7 @@ def get_prims_ts_batch_decode_workspace_size(
     if out_dtype is None:
         out_dtype = q_dtype
     if validate:
-        validate_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype)
+        validate_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype, out_scale_dtype)
     inferred_device = (
         qo_indptr.device
         if device is None and isinstance(qo_indptr, torch.Tensor)
@@ -239,6 +244,7 @@ def get_prims_ts_batch_decode_workspace_size(
         resolved_device,
         split_kv=split_kv,
         use_attention_sinks=use_attention_sinks,
+        out_scale_dtype=out_scale_dtype,
         validate=validate,
     ).total_bytes
 
@@ -407,6 +413,7 @@ class PrimsTSBatchDecodePlan:
             self.k_sf_cache,
             self.v_sf_cache,
             out_view,
+            None,
             None if lse is None else lse.view(-1, lse.shape[-1]),
             self.seq_lens_kv,
             q_offsets,
@@ -439,6 +446,7 @@ class PrimsTSBatchDecodePlan:
         if self.compiled_reducer is not None:
             self.compiled_reducer(
                 out_view,
+                None,
                 None if lse is None else lse.view(-1, lse.shape[-1]),
                 self.seq_lens_kv,
                 q_offsets,
@@ -709,6 +717,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
     lse_mode: Literal["none", "base2"] = "none",
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
+    enable_pdl: Optional[bool] = None,
 ) -> PrimsTSBatchDecodePlan:
     """Validate and prepare a reusable dense-block-table PrimTS launch.
 
@@ -767,6 +776,15 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         of shape () or (1,) on the query device. Types select the compiled signature;
         values are retained as run defaults. Softmax uses natural units. Tensor
         contents must stay finite and positive and may change during replay.
+    enable_pdl : bool, optional
+        Launch the attention kernel and its standalone reducer with
+        programmatic dependent launch (PDL); each kernel waits in-kernel for
+        the preceding grid before it reads its inputs. ``None`` (default)
+        enables it on devices that support PDL. ``True`` or ``None`` is
+        honoured where the selected launch supports PDL; split launches with
+        fused or cluster reduction use plain stream ordering, which is logged
+        at debug level. It does not change the selected launch or the
+        workspace size.
 
     Returns
     -------
@@ -806,6 +824,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         use_q_token_kv_block_sparse_route=False,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        use_pdl=resolve_enable_pdl(enable_pdl, query.device),
         lse_mode=lse_mode,
         use_attention_sinks=use_attention_sinks,
     )
@@ -870,6 +889,8 @@ class BatchDecodePagedTSWrapper:
         initialize_workspace: bool = True,
         softmax_scale: Optional[GlobalScale] = None,
         output_scale: GlobalScale = 1.0,
+        out_scale_dtype: Optional[torch.dtype] = None,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         """Select/cache a bounded paged-decode execution and bind reusable scratch.
 
@@ -890,7 +911,24 @@ class BatchDecodePagedTSWrapper:
         the compiled signature; run() inherits these defaults. Device values
         must be finite and positive and may change in place during graph replay.
         Softmax scales use natural, not base-2, units.
-        """
+
+        ``out_scale_dtype`` selects a quantized output together with
+        ``out_dtype`` (MXFP8: ``out_dtype=torch.float8_e4m3fn`` with
+        ``out_scale_dtype`` ``torch.float8_e8m0fnu`` or ``torch.uint8``, one
+        UE8M0 scale per 32 channels), for every Q/K/V combination that
+        supports a 16-bit output. Block scales cover the [tokens, Hq * D]
+        output view, swizzled 128x4 as ``mxfp8_quantize`` writes them. The
+        kernel runs the FP16 (FP16 Q) or BF16 plan and quantizes in its final
+        stores.
+
+        ``enable_pdl`` launches the attention kernel and its standalone
+        reducer with programmatic dependent launch (PDL); each kernel waits
+        in-kernel for the preceding grid before it reads its inputs. ``None``
+        (default) enables it on devices that support PDL. ``True`` or ``None``
+        is honoured where the selected launch supports PDL; split launches
+        with fused or cluster reduction use plain stream ordering, which is
+        logged at debug level. It does not change the selected launch or the
+        workspace size."""
 
         if packed_query and max_q_len is None:
             raise ValueError("packed Q requires max_q_len in plan()")
@@ -933,6 +971,7 @@ class BatchDecodePagedTSWrapper:
                 k_dtype,
                 v_dtype,
                 out_dtype,
+                out_scale_dtype,
             )
 
             planned_seq_lens = normalize_plan_seq_lens_kv(
@@ -961,6 +1000,7 @@ class BatchDecodePagedTSWrapper:
         device, device_index = resolve_cuda_device(device)
         if validate:
             validate_runtime_device(device)
+        enable_pdl = resolve_enable_pdl(enable_pdl, device)
         softmax_scale = normalize_scale(
             head_dim**-0.5 if softmax_scale is None else softmax_scale,
             "softmax_scale",
@@ -988,7 +1028,11 @@ class BatchDecodePagedTSWrapper:
             storage_page_size,
         )
         spec = resolve_decode_launch_spec(
-            *policy_args, split_kv=split_kv, use_attention_sinks=use_attention_sinks
+            *policy_args,
+            use_pdl=enable_pdl,
+            split_kv=split_kv,
+            use_attention_sinks=use_attention_sinks,
+            out_scale_dtype_key=out_scale_dtype_key(out_dtype, out_scale_dtype),
         )
         kv_prefix_mode: Literal["dynamic", "planned_full"] = "dynamic"
         kv_lengths_mode: Literal["dynamic", "planned_uniform_max"] = "dynamic"
@@ -1080,12 +1124,17 @@ class BatchDecodePagedTSWrapper:
             ("kv_lengths_mode", compile_spec.kv_lengths_mode),
             ("split_kv_allowed", split_kv),
         )
+        import cutlass.torch as cutlass_torch
+
+        # Partials follow the config's out_dtype (a quantized output's carrier)
+        # and its separate-partial dtype.
         workspace_layout = make_decode_workspace_layout(
             spec.scratch_shapes,
-            out_dtype,
+            cutlass_torch.dtype(spec.config.out_dtype),
             use_separate_reduction_kernel=(spec.config.use_separate_reduction_kernel),
             use_split_kv=spec.config.use_split_kv,
             scratch_reserve=spec.scratch_reserve,
+            bf16_separate_partials=spec.config.use_bf16_separate_partial_o,
         )
         if workspace_buffer is None:
             initialize_workspace = True
@@ -1134,6 +1183,7 @@ class BatchDecodePagedTSWrapper:
             k_dtype=k_dtype,
             v_dtype=v_dtype,
             out_dtype=out_dtype,
+            out_scale_dtype=out_scale_dtype,
             mask_type=mask_type,
             window_left=window_left,
             config=spec.config,
@@ -1183,11 +1233,12 @@ class BatchDecodePagedTSWrapper:
         max_q_len: int | None = None,
         max_kv_len: int | None = None,
         out: Optional[torch.Tensor] = None,
+        out_scale: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: bool = False,
         attention_sinks: Optional[torch.Tensor] = None,
         validate: bool = True,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Launch paged FMHA using live lengths and request metadata.
 
         Uses the policy and compiled kernels prepared by plan(). Batch and query
@@ -1234,7 +1285,16 @@ class BatchDecodePagedTSWrapper:
 
         Enabled attention_sinks requires compact CUDA FP32 [Hq] natural-log logits
         after QK scaling. Values must be finite or -inf and add zero V contribution;
-        validation checks metadata without reading sink values."""
+        validation checks metadata without reading sink values.
+
+        Quantized-output plans write the format's data to ``out`` and its
+        block scales to ``out_scale``: a contiguous buffer of the planned
+        out_scale_dtype with round_up(tokens, 128) * round_up(Hq * D /
+        sf_vec_size, 4) swizzled scales, where tokens is B, B * SQ or total_q
+        (allocated flat when omitted). They return (out, out_scale), or
+        (out, out_scale, lse) with return_lse=True.
+        output_scale applies before quantization; scale padding is not written.
+        Inactive requests leave their scale bytes untouched like their output."""
 
         if not isinstance(validate, bool):
             raise TypeError("validate must be a bool")
@@ -1360,6 +1420,18 @@ class BatchDecodePagedTSWrapper:
             enabled=state.use_attention_sinks,
             validate=validate,
         )
+        # Plain-output plans skip scale handling; a stray out_scale still
+        # reaches prepare_out_scale, which rejects it.
+        runtime_out_scale = None
+        if out_scale is not None or state.out_scale_dtype is not None:
+            out_scale, runtime_out_scale = prepare_out_scale(
+                out_scale,
+                out_shape=tuple(runtime.out.shape),
+                out_dtype=state.out_dtype,
+                out_scale_dtype=state.out_scale_dtype,
+                device=state.device,
+                validate=validate,
+            )
         result = launch_decode(
             runtime,
             seq_lens_kv=effective_seq_lens,
@@ -1375,8 +1447,11 @@ class BatchDecodePagedTSWrapper:
             requested_splits=state.requested_splits,
             max_kv_len=max_kv_len,
             max_q_len=max_q_len,
+            out_scale=runtime_out_scale,
         )
-        return (result, lse) if return_lse else result
+        if out_scale is None:
+            return (result, lse) if return_lse else result
+        return (result, out_scale, lse) if return_lse else (result, out_scale)
 
 
 @flashinfer_experimental_api(trace=attention_ts_decode_trace_dispatch)
@@ -1406,7 +1481,9 @@ def batch_decode_with_paged_kv_cache(
     workspace_buffer: Optional[torch.Tensor] = None,
     max_kv_len: Optional[int] = None,
     validate: bool = True,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    out_scale: Optional[torch.Tensor] = None,
+    enable_pdl: Optional[bool] = None,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """One-shot fixed or packed-Q paged decode from fixed page tables.
 
     SQ1 preserves the ``[B, Hq, D]`` query/output contract. For fixed
@@ -1463,6 +1540,8 @@ def batch_decode_with_paged_kv_cache(
         Caller-owned output tensor.
     out_dtype : torch.dtype, optional
         Output dtype; defaults to ``out.dtype`` or the query dtype.
+        With ``out_scale`` it is the quantized data dtype, inferred from
+        ``out_scale.dtype`` when omitted.
     page_size : int, optional
         Semantic page-table size, defaulting to the physical cache extent.
         A smaller supported value must divide the physical extent and uses
@@ -1479,6 +1558,16 @@ def batch_decode_with_paged_kv_cache(
         Validate tensors and metadata values (may synchronize), default True.
         False trusts the caller and requires workspace and explicit bounds;
         skips tensor and metadata validation. Invalid inputs have undefined behavior.
+    out_scale : torch.Tensor, optional
+        Selects a quantized output and receives its block scales:
+        ``round_up(tokens, 128) * round_up(Hq * D / sf_vec_size, 4)`` swizzled
+        scales of a supported scale dtype (MXFP8: ``torch.float8_e8m0fnu``
+        or ``torch.uint8`` with ``float8_e4m3fn`` output). A quantized output
+        returns ``(output, out_scale)`` or ``(output, out_scale, lse)``.
+    enable_pdl : bool, optional
+        Launch with programmatic dependent launch (PDL). ``None`` (default)
+        enables it on devices that support PDL; see
+        :meth:`BatchDecodePagedTSWrapper.plan`.
 
     Returns
     -------
@@ -1599,6 +1688,9 @@ def batch_decode_with_paged_kv_cache(
     num_qo_heads = int(q.shape[-2])
     if validate and out is not None and not isinstance(out, torch.Tensor):
         raise TypeError("out must be a torch.Tensor")
+    if out_scale is not None:
+        # The scale buffer selects a quantized output with its own dtype.
+        out_dtype = implied_quant_out_dtype(out_dtype, out_scale)
     out_dtype = (
         out_dtype
         if out_dtype is not None
@@ -1638,6 +1730,7 @@ def batch_decode_with_paged_kv_cache(
         k_dtype=k_cache.dtype,
         v_dtype=v_cache.dtype,
         out_dtype=out_dtype,
+        out_scale_dtype=None if out_scale is None else out_scale.dtype,
         mask_type=mask_type,
         window_left=window_left,
         use_attention_sinks=attention_sinks is not None,
@@ -1649,6 +1742,7 @@ def batch_decode_with_paged_kv_cache(
         initialize_workspace=allocate_workspace,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        enable_pdl=enable_pdl,
     )
     return wrapper.run(
         q,
@@ -1660,6 +1754,7 @@ def batch_decode_with_paged_kv_cache(
         softmax_scale=softmax_scale,
         output_scale=output_scale,
         out=out,
+        out_scale=out_scale,
         lse=lse,
         return_lse=return_lse,
         attention_sinks=attention_sinks,

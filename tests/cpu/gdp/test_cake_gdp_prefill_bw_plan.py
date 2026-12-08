@@ -95,6 +95,12 @@ def _kw(H, arch, sm_count=None):
     )
 
 
+def _seq_slots(cu, H, arch, sm_count=None):
+    """Whether the batch's launch runs the SEQUENCE SLOTS layout instead of the pick's plan."""
+    sm = SMS[arch] if sm_count is None else sm_count
+    return loader._v6_reference_sq(*loader._v6_batch(cu, H, N_HH, sm, arch, cu[-1]))[2]
+
+
 def _plan(lengths, H, arch, sm_count=None):
     return loader.prefill_v6_plan(_cu(lengths), **_kw(H, arch, sm_count))
 
@@ -713,9 +719,10 @@ def test_the_chooser_takes_the_least_modeled_robust_candidate(arch):
         )
         got = loader.prefill_v6_plan_choice(cu, **_kw(H, arch))
         assert got == want, (H, lengths, choices)
-        assert loader.prefill_v6_plan_reference(
-            cu, **_kw(H, arch)
-        ) == loader.prefill_v6_candidate_plan(got, cu, **_kw(H, arch))
+        if not _seq_slots(cu, H, arch):
+            assert loader.prefill_v6_plan_reference(
+                cu, **_kw(H, arch)
+            ) == loader.prefill_v6_candidate_plan(got, cu, **_kw(H, arch))
         picks.add(got)
     assert {"main", "f12", "f18", "f24", "f36"} <= picks, picks
 
@@ -794,7 +801,10 @@ def test_the_plan_is_a_pure_function_of_the_batch(arch):
         assert loader.prefill_v6_plan(torch.tensor(cu), **_kw(H, arch)) == first[i]
         assert loader.prefill_v6_plan_reference(cu, **_kw(H, arch)) == first[i]
         name = loader.prefill_v6_plan_choice(cu, **_kw(H, arch))
-        assert loader.prefill_v6_candidate_plan(name, cu, **_kw(H, arch)) == first[i]
+        if not _seq_slots(cu, H, arch):
+            assert (
+                loader.prefill_v6_candidate_plan(name, cu, **_kw(H, arch)) == first[i]
+            )
 
 
 @pytest.mark.cpu_only
@@ -1010,6 +1020,15 @@ def plan_alone(monkeypatch):
     loader.clear_plan_caches()
 
 
+@pytest.fixture
+def seq_slots_off(monkeypatch):
+    """The chooser's launches without the SEQUENCE SLOTS (cake_jit, a rule after the chooser)."""
+    monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "off")
+    loader.clear_plan_caches()
+    yield
+    loader.clear_plan_caches()
+
+
 def _native_launch(cu, H, arch, sm, total, state_dtype="f32", pool=False):
     return loader.prefill_v6_launch(
         cu,
@@ -1045,10 +1064,11 @@ def test_the_native_chooser_is_the_python_chooser(arch):
         )
         ref = loader.prefill_v6_plan_reference(cu, **kw)
         pick = loader.prefill_v6_plan_choice(cu, **kw)
+        sq = loader._v6_reference_sq(*loader._v6_batch(cu, H, N_HH, sm, arch, total))[2]
         assert loader.prefill_v6_plan(cu, **kw) == ref, (cu, total, H, sm)
         launch = _native_launch(cu, H, arch, sm, total)
         assert (launch.candidate, launch.split, launch.grid, launch.num_items) == (
-            pick,
+            pick + ("/sq" if sq else ""),
             ref.split,
             ref.grid,
             len(ref.rows),
@@ -1218,7 +1238,7 @@ def test_the_native_hybrid_chooser_is_the_python_hybrid_chooser(
         assert items == list(loader.v6_item_words(arch, plan, cu)), where
         # the prefill launch's cut rules, over the call's batch (its rows name the call's sequences)
         bt = loader._V6Batch(tuple(cu), H, N_HH, sm, arch, total)
-        record = loader._v6_record_cuts(plan, bt)
+        record = not candidate.endswith("/sq") and loader._v6_record_cuts(plan, bt)
         assert launch.flags == (loader.V6_FLAG_RECORD_CUTS if record else 0), where
 
 
@@ -1320,7 +1340,12 @@ def test_the_hybrid_is_taken_only_when_modeled_faster_under_every_gate(arch):
         expected = _hybrid_expected(cu, total, H, arch, sm)
         if expected is None:
             whole_only += bool(expect_ones)
-            assert (candidate, ones) == (whole.name, ()) and plan == whole.plan()
+            name, launched, sq = loader._v6_reference_sq(
+                *loader._v6_batch(cu, H, N_HH, sm, arch, total)
+            )
+            assert name == whole.name
+            assert (candidate, ones) == (name + ("/sq" if sq else ""), ())
+            assert plan == launched and (sq or plan == whole.plan())
             continue
         taken += 1
         alone, keep = expected
@@ -1443,14 +1468,15 @@ def _e2_lists(launch):
     return [rows[offsets[b] : offsets[b + 1]] for b in range(grid)], w
 
 
-@pytest.mark.usefixtures("plan_alone")
+@pytest.mark.usefixtures("plan_alone", "seq_slots_off")
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", sorted(SMS))
 def test_the_native_slow_gate_layout_is_the_python_one(arch, monkeypatch):
     """The native chooser's slow-gate pass (``prefill_v6_launch`` with V6_NATIVE_E2) gives ``_e2_apply``'s table of
     the chooser's launch bit for bit (or both stay outside the band), modes auto and force, plain and hybrid calls,
     on the union set and the request's batches and on random batches of long sequences of any H and SM count, with
-    the band of record and a band of 0 % (more batches in it)."""
+    the band of record and a band of 0 % (more batches in it).  Without the SEQUENCE SLOTS, which replace the
+    pass on the batches they take."""
     _native()
     alt = loader.e2_alt_program(arch)
     batches = [
@@ -1683,3 +1709,104 @@ def _e2_launch_h(lengths, H, arch, mode, hybrid, monkeypatch):
     return loader.prefill_v6_launch(
         cu, total_tokens=cu[-1], hybrid=hybrid, **_kw(H, arch)
     )
+
+
+# SEQUENCE SLOTS: batches of several cut sequences (the union's C rows and nearby shapes)
+SEQ_SLOT_BATCHES = [
+    (80, [36864, 28672]),
+    (10, [36864, 28672]),
+    (20, [36864, 28672]),
+    (40, [36864, 28672]),
+    (80, [28672, 36864]),
+    (80, [32768, 32768]),
+    (96, [24576, 24576]),
+    (64, [36864, 16384, 12288]),
+    (80, [20000, 20000, 20000]),
+]
+
+
+def _seq_slot_cases(arch):
+    for H, lengths in SEQ_SLOT_BATCHES:
+        yield H, lengths, SMS[arch]
+    rng = random.Random(31 + len(arch))
+    for _ in range(60):
+        N = rng.choice((2, 2, 3, 4))
+        H = rng.choice((8, 10, 20, 40, 64, 80, 96, 128))
+        sm = rng.choice((SMS[arch], 132, 148, 152))
+        yield H, [rng.randrange(4096, 40000) for _ in range(N)], sm
+
+
+@pytest.mark.usefixtures("plan_alone")
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_cut_batches_take_the_sequence_slots(arch, monkeypatch):
+    """SEQUENCE SLOTS: a pick that cuts every sequence of a batch of two or more (V8-BAL slots or spans) runs one slot size for all
+    sequences, one full slot of one sequence per CTA (its cut-0 pieces
+    first) and the remainders on the last CTA: every chunk of every (sequence, head) exactly once, at most one cut
+    piece per CTA but the last, the grid within the SM count, the near-start rule; the native chooser launches the
+    Python plan bit for bit, and SEQ_SLOTS_MODE "off" keeps the pick's plan."""
+    native = loader._v6_native_module()
+    taken = 0
+    for H, lengths, sm in _seq_slot_cases(arch):
+        cu = _cu(lengths)
+        batch = loader._v6_batch(cu, H, N_HH, sm, arch, None)
+        bt = loader._V6Batch(*batch)
+        pick = loader._v6_choose(bt)
+        name, plan, sq = loader._v6_reference_sq(*batch)
+        wide = len(lengths) > 1 and all(
+            isinstance(pick, loader._V6Split) and pick.dec[c][0] != 1 for c in bt.chunks
+        )
+        if (H, lengths) in SEQ_SLOT_BATCHES and sm == SMS[arch]:
+            assert sq, (H, lengths, sm)
+        if not sq:
+            assert plan == pick.plan(), (H, lengths, sm)
+            continue
+        assert wide, (H, lengths, sm)
+        taken += 1
+        assert plan.split and 1 <= plan.grid <= sm
+        ctas = _cta_lists(plan)
+        covered = {}
+        slot = -plan.rows[0][3]
+        for b, rows in enumerate(ctas):
+            kinds = [r[2] != 0 for r in rows]
+            assert kinds == sorted(kinds), (H, lengths, b)
+            if b < plan.grid - 1:
+                assert sum(kinds) <= 1 and len({r[0] for r in rows}) == 1, (
+                    H,
+                    lengths,
+                    b,
+                )
+            for q, h, cut, span in rows:
+                assert span == -slot and 0 <= cut < bt.chunks[q]
+                covered.setdefault((q, h), []).append(cut)
+        for q, chunks in enumerate(bt.chunks):
+            pad = loader.split_align(N_HH) * (-(-chunks // loader.split_align(N_HH)))
+            for h in range(H):
+                # the pieces of (q, h) start at 0 and at the slot boundaries inside the head
+                want = [0] + [
+                    k * slot - h * pad
+                    for k in range(1, (H * pad) // slot + 1)
+                    if h * pad < k * slot < h * pad + chunks
+                ]
+                assert sorted(covered[(q, h)]) == want, (H, lengths, q, h)
+        assert not loader.prefill_v6_record_cuts(cu, **_kw(H, arch, sm))
+        if native is not None:
+            loader.clear_plan_caches()
+            assert loader.prefill_v6_plan(cu, **_kw(H, arch, sm)) == plan
+            launch = _native_launch(cu, H, arch, sm, cu[-1])
+            assert launch.candidate == name + "/sq" and launch.flags == 0
+            words = array.array("i", launch.words).tolist()
+            assert words == list(loader.v6_item_words(arch, plan, cu))
+            hybrid = loader.prefill_v6_launch(
+                cu, total_tokens=cu[-1], hybrid=True, **_kw(H, arch, sm)
+            )
+            assert hybrid[:6] == launch[:6] and hybrid.flags == 0
+        monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "off")
+        loader.clear_plan_caches()
+        assert loader._v6_reference_sq(*batch)[1:] == (pick.plan(), False)
+        if native is not None:
+            assert loader.prefill_v6_plan(cu, **_kw(H, arch, sm)) == pick.plan()
+            assert not _native_launch(cu, H, arch, sm, cu[-1]).candidate.endswith("/sq")
+        monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "auto")
+        loader.clear_plan_caches()
+    assert taken >= len(SEQ_SLOT_BATCHES), taken

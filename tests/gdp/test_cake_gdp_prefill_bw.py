@@ -910,6 +910,8 @@ E2_IDS = [
 
 
 def _e2_mode(monkeypatch, mode):
+    # the slow-gate layout itself: without the SEQUENCE SLOTS, which replace it on the batches they take
+    monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "off")
     monkeypatch.setattr(loader, "E2_MODE", mode)
     loader.clear_plan_caches()
     backend._ITEM_TABLES_EAGER.clear()
@@ -1031,6 +1033,68 @@ def test_a_slow_gate_graph_follows_the_gates_of_each_replay(
 # ``use_qk_l2norm_in_kernel=True``: one pre-pass launch normalizes the raw q / k rows (FP32 sum and product, one
 # rounding to BF16), then the prefill runs on the normalized operands.
 L2NORM_EPS = 1e-6
+
+
+# SEQUENCE SLOTS (cake_jit): batches of several cut sequences
+SEQ_SLOT_SHAPES = [
+    (10, [36864, 28672], [1, 0]),
+    (20, [36864, 28672], [1, 0]),
+    (96, [16384, 12288], [1, 0]),
+    (80, [36864, 28672], [1, 0]),
+]
+
+
+def _seq_slots_mode(monkeypatch, mode):
+    monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", mode)
+    loader.clear_plan_caches()
+    backend._ITEM_TABLES_EAGER.clear()
+
+
+@needs_cudnn
+@pytest.mark.parametrize(
+    "gates", ["fast", "slow", "mixh", "mixa", "one_slow"], ids=lambda x: x
+)
+@pytest.mark.parametrize(
+    "H,lengths,with_state",
+    SEQ_SLOT_SHAPES,
+    ids=[f"H{H}_T{sum(x)}" for H, x, _s in SEQ_SLOT_SHAPES],
+)
+def test_the_sequence_slots_match_cudnn(H, lengths, with_state, gates, monkeypatch):
+    """A batch of several cut sequences takes the sequence slots; under fast, slow and per-head mixed gates (the first
+    half of the heads fast, the rest slow; alternating heads; one slow head) it matches cuDNN within FlashInfer's
+    tolerance, per sequence too, and the pick's own plan (SEQ_SLOTS_MODE "off")."""
+    _seq_slots_mode(monkeypatch, "auto")
+    if not _e2_launch(lengths, H).candidate.endswith("/sq"):
+        pytest.skip("the batch does not take the sequence slots on this device")
+    inputs = _inputs(lengths, H, with_state, seed=41, gate_shift=2.0)
+    if gates != "fast":
+        slow = _inputs(lengths, H, with_state, seed=41, gate_shift=6.0)["g"]
+        heads = {
+            "slow": slice(None),
+            "mixh": slice(H // 2, None),
+            "mixa": slice(1, None, 2),
+            "one_slow": slice(0, 1),
+        }[gates]
+        inputs["g"][:, heads] = slow[:, heads]
+    out, state = _call(inputs, "cake")
+    _seq_slots_mode(monkeypatch, "off")
+    off_out, off_state = _call(inputs, "cake")
+    _seq_slots_mode(monkeypatch, "auto")
+    ref_out, ref_state = _call(inputs, "cudnn")
+    _check_close("output", out, ref_out, lengths)
+    _check_close("final state", state, ref_state, lengths)
+    _check_close("output vs the pick's plan", out, off_out, lengths)
+    _check_close("final state vs the pick's plan", state, off_state, lengths)
+    start = 0
+    for seq, length in enumerate(lengths):
+        _check_close(
+            f"output of sequence {seq}",
+            out[start : start + length],
+            ref_out[start : start + length],
+            lengths,
+        )
+        _check_close(f"state of sequence {seq}", state[seq], ref_state[seq], lengths)
+        start += length
 
 
 def _raw_qk(inputs, *, seed):
