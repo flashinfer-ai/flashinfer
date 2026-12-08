@@ -57,8 +57,8 @@ def _runner(op):
     return runner
 
 
-def _choose(tuner, op, m, config=CONFIG):
-    return tuner.choose_one(op, [_runner(op)], config, [torch.empty((m, 4))])[1]
+def _choose(tuner, op, m, config=CONFIG, k=4):
+    return tuner.choose_one(op, [_runner(op)], config, [torch.empty((m, k))])[1]
 
 
 def _tune(tuner, ops, tuning_buckets, round_up=True, m=32):
@@ -336,3 +336,27 @@ def test_autotuner_v2_is_not_affected(profiled):
         _tune(tuner, ["v2_op"], {"v2_op": (8, 24)})
         _tune(tuner, ["v2_tuple_op"], (8, 24))
     assert set(tuner._op_tuning_buckets) == {"bf16_gemm"}
+
+
+def test_later_tuning_profiles_the_op_sizes_too(profiled):
+    """After a pass with explicit buckets, autotune(True) without buckets
+    profiles the op's own sizes plus the remembered buckets: an old shape
+    gets only the sizes it lacks, a new shape also the buckets its lookups use;
+    the winners and the mapping of the first pass stay."""
+    tuner = reset_autotuner()
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": (8, 16, 24)}, m=24)
+    assert sorted(set(profiled["bf16_gemm"])) == [8, 16, 24]
+    calls = len(profiled["bf16_gemm"])
+    with autotune(True):
+        assert _choose(tuner, "bf16_gemm", 20) == 3  # the winner of 24, kept
+        old_shape = profiled["bf16_gemm"][calls:]
+        calls = len(profiled["bf16_gemm"])
+        _choose(tuner, "bf16_gemm", 40, k=8)
+        new_shape = profiled["bf16_gemm"][calls:]
+    assert sorted(set(old_shape)) == [32, 64]  # the op's sizes it lacked
+    assert sorted(set(new_shape)) == [8, 16, 24, 32, 64]
+    assert tuner._op_tuning_buckets == {"bf16_gemm": ((8, 16, 24), True)}
+    for k in (4, 8):
+        assert _choose(tuner, "bf16_gemm", 20, k=k) == 3  # up to 24
+        assert _choose(tuner, "bf16_gemm", 30, k=k) == 4  # 32: the op's own key
+        assert _choose(tuner, "bf16_gemm", 40, k=k) == 0  # 64: the op's own key

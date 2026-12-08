@@ -210,6 +210,22 @@ def _op_entry(table: Mapping[str, Any], custom_op: str) -> Any:
     return entry
 
 
+def _with_buckets(
+    gen: tuple[int, ...] | Callable[[int], Iterable[int]], buckets: tuple[int, ...]
+) -> tuple[int, ...] | Callable[[int], Iterable[int]]:
+    """An op's profiling sizes ``gen`` (a tuple or a generator of the input
+    size) with ``buckets`` added."""
+    if callable(gen):
+        return functools.partial(_generate_with_buckets, gen, buckets)
+    return tuple(sorted(set(gen).union(buckets)))
+
+
+def _generate_with_buckets(
+    gen: Callable[[int], Iterable[int]], buckets: tuple[int, ...], x: int
+) -> tuple[int, ...]:
+    return tuple(sorted(set(gen(x)).union(buckets)))
+
+
 def _tuned_range_bucket_mapper(
     buckets: tuple[int, ...], round_up: bool, own: Callable[[int], int]
 ) -> Callable[[int], int]:
@@ -3425,18 +3441,22 @@ class AutoTuner:
         buckets, round_up = entry
         specs = []
         for spec in tuning_config.dynamic_tensor_specs:
-            mapper = (
-                _tuned_range_bucket_mapper(
+            if in_range:
+                # Remembered buckets: tuning without a bucket override profiles
+                # the op's own sizes plus the remembered ones, as lookups map
+                # sizes in the tuned range to the remembered buckets.
+                mapper = _tuned_range_bucket_mapper(
                     buckets, round_up, spec.map_to_tuning_buckets
                 )
-                if in_range
-                else make_bucket_mapper(buckets, round_map=round_up)
-            )
+                gen = _with_buckets(spec.gen_tuning_buckets, buckets)
+            else:
+                mapper = make_bucket_mapper(buckets, round_map=round_up)
+                gen = buckets
             specs.append(
                 DynamicTensorSpec(
                     input_idx=spec.input_idx,
                     dim_idx=spec.dim_idx,
-                    gen_tuning_buckets=buckets,
+                    gen_tuning_buckets=gen,
                     map_to_tuning_buckets=mapper,
                 )
             )
