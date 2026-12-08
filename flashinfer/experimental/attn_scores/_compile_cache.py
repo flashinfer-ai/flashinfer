@@ -26,29 +26,13 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
-import os
-import threading
 from pathlib import Path
-from typing import Callable, Tuple
-
-from filelock import FileLock
+from typing import Callable, Optional, Tuple
 
 from ...jit._cute_dsl_source import _hash_source_files
-from ...jit.core import MissingJITCacheError, logger
-from ...jit.cute_dsl_core import JitSpecCuteDsl, cute_dsl_cache_disabled
+from ...jit.cute_dsl_core import _compile_in_process, build_and_load_cute_dsl_kernel
 
 _MODULE = "attn_scores_selective"
-_COMPILE_LOCK = threading.RLock()
-
-
-def _compile_serialized(compile_fn):
-    """CuTe compilation shares process-local MLIR session and location state.
-
-    Serialize compiler calls across selective stages, while other
-    processes compile independently and cached module loads remain concurrent.
-    """
-    with _COMPILE_LOCK:
-        return compile_fn()
 
 
 @functools.cache
@@ -61,6 +45,15 @@ def _source_files() -> Tuple[str, ...]:
     """
     root = Path(__file__).resolve().parent
     return tuple(sorted(str(path) for path in root.rglob("*.py")))
+
+
+@functools.cache
+def _source_sha256() -> Optional[str]:
+    """Hash the package sources once per process; None lets the loader retry and warn."""
+    try:
+        return _hash_source_files(_source_files())
+    except (OSError, TypeError, SyntaxError, ValueError):
+        return None
 
 
 def disk_cached_compile(
@@ -81,22 +74,8 @@ def disk_cached_compile(
 
         @functools.wraps(compile_entry)
         def wrapper(*args, **kwargs):
-            compiled_kernel = None
-            spec = None
-
             def compile_kernel():
-                nonlocal compiled_kernel
-                if os.environ.get("FLASHINFER_DISABLE_JIT"):
-                    raise MissingJITCacheError(
-                        "JIT compilation is disabled via FLASHINFER_DISABLE_JIT "
-                        "environment variable, but the required kernel is not "
-                        "found in the JIT cache.",
-                        spec=spec,
-                    )
-                compiled_kernel = _compile_serialized(
-                    lambda: compile_entry(*args, **kwargs)
-                )
-                return compiled_kernel
+                return compile_entry(*args, **kwargs)
 
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
@@ -108,37 +87,16 @@ def disk_cached_compile(
                     or value != signature.parameters[name].default
                 )
             )
-            if " at 0x" in key or cute_dsl_cache_disabled():
-                return compile_kernel()
+            if " at 0x" in key:
+                return _compile_in_process(compile_kernel)
             digest = hashlib.sha256(f"{entry}:{key}".encode()).hexdigest()[:32]
-            try:
-                source_sha256 = _hash_source_files(_source_files())
-            except (OSError, TypeError, SyntaxError, ValueError) as exc:
-                logger.warning(
-                    f"Cannot hash CuTe-DSL kernel sources for {_MODULE}/{entry} "
-                    f"({exc}); bypassing the disk cache for this kernel."
-                )
-                return compile_kernel()
-            spec = JitSpecCuteDsl(
+            return build_and_load_cute_dsl_kernel(
                 _MODULE,
                 f"{entry}_{digest}",
                 compile_kernel,
-                source_sha256,
+                _source_files(),
+                source_sha256=_source_sha256(),
             )
-            # Hold the module lock through metadata validation and artifact loading.
-            with FileLock(spec.lock_path, thread_local=False):
-                compiled = spec.try_load()
-            if compiled is None:
-                # Compile independently; serialize only the atomic artifact commit.
-                spec.compile_and_persist()
-                with FileLock(spec.lock_path, thread_local=False):
-                    # Reload our artifact strictly so load/architecture errors surface here.
-                    if spec.is_compiled:
-                        compiled = spec.load()
-                    else:
-                        # A foreign-source commit or failed export leaves our kernel valid.
-                        compiled = compiled_kernel
-            return compiled
 
         return wrapper
 
