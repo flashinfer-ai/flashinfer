@@ -13,6 +13,7 @@ from tests.comm.test_ulysses_communicator import (
     _run_multi_rank,
 )
 from tests.comm.test_ulysses_lowp_boundary import inputs
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 def _require_gpus(world_size):
@@ -165,7 +166,7 @@ def _correctness_body(rank, world, group, dim):
 
 @pytest.mark.parametrize(
     "world_size,head_dim",
-    [(p, d) for p in (2, 4, 8) for d in (64, 128)],
+    gpu_cases([(p, d) for p in (2, 4, 8) for d in (64, 128)], index=0),
     ids=[f"p{p}-d{d}" for p in (2, 4, 8) for d in (64, 128)],
 )
 def test_qkv_matches_standalone(world_size, head_dim):
@@ -197,6 +198,7 @@ def _payload_capacity_body(rank, world, group, _arg):
     return "ok", "joint QKV wire capacity includes scales and alignment"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_capacity_covers_joint_payload():
     _require_gpus(2)
     _run_multi_rank(_payload_capacity_body, 2, None, timeout=600)
@@ -274,6 +276,7 @@ def _ownership_body(rank, world, group, _arg):
     return "ok", "output ownership, metadata, aliases and closed owner"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_output_ownership_and_validation():
     _require_gpus(2)
     _run_multi_rank(_ownership_body, 2, None, timeout=600)
@@ -325,6 +328,7 @@ def _mutated_tensor_body(rank, world, group, _arg):
     return "ok", "tensor mutations revalidated before communication"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_revalidates_mutated_tensors_before_communication():
     _require_gpus(2)
     _run_multi_rank(_mutated_tensor_body, 2, None, timeout=600)
@@ -370,6 +374,7 @@ def _public_validation_body(rank, world, group, _arg):
     return "ok", "standalone public operations retain argument validation"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_standalone_primitives_keep_public_validation():
     _require_gpus(2)
     _run_multi_rank(_public_validation_body, 2, None, timeout=600)
@@ -426,6 +431,7 @@ def _prepare_failure_body(rank, world, group, _arg):
     return "ok", "collective prepare errors and rollback"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_prepare_failures_are_collective_and_recoverable():
     _require_gpus(2)
     _run_multi_rank(_prepare_failure_body, 2, None, timeout=600)
@@ -449,6 +455,7 @@ def _mixed_backend_body(rank, world, group, _arg):
     return "ok", "NCCL input followed by NVLink gather"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_nccl_input_nvlink_output():
     _require_gpus(2)
     _run_multi_rank(_mixed_backend_body, 2, None, timeout=600, allow_skip=True)
@@ -466,6 +473,7 @@ def _single_rank_body(rank, world, group, _arg):
     return "ok", "P1 rejects quantization and retains plain identity"
 
 
+@pytest.mark.gpu_resources(count=1)
 def test_qkv_rejects_single_rank_without_changing_plain_identity():
     _require_gpus(1)
     _run_multi_rank(_single_rank_body, 1, None)
@@ -487,6 +495,7 @@ def _non_nccl_group_body(rank, world, group, backend):
     return "ok", f"Gloo-only groups are rejected before {backend} resources are armed"
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("backend", ["nccl", "nvlink"])
 def test_qkv_rejects_group_without_nccl_at_construction(backend):
     _require_gpus(2)

@@ -1,5 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0
+#
+# The original NVIDIA implementation retains BSD-3-Clause.
+# FlashInfer modifications are licensed under Apache-2.0.
+# See LICENSE.sm120-fp8-prefill.txt and LICENSE.
 
 """
 Fused multi-head attention (FMHA) FP8 kernel for the NVIDIA Blackwell GeForce
@@ -57,14 +61,6 @@ import cutlass.experimental.cuda as cuda
 import cutlass.utils as cutlass_utils
 
 from cutlass.experimental import primitives as prims
-
-# The helper section below retains its original NVIDIA proprietary notice:
-# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
-# property and proprietary rights in and to this material, related
-# documentation and any modifications thereto. Any use, reproduction,
-# disclosure or distribution of this material and related documentation
-# without an express license agreement from NVIDIA CORPORATION or
-# its affiliates is strictly prohibited.
 
 SUPPORTED_PAGE_SIZES = (16, 32, 64, 128)
 

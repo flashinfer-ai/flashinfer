@@ -30,6 +30,8 @@ def attention_dtype_key(dtype: torch.dtype) -> str:
         torch.bfloat16: "bfloat16",
         torch.float8_e4m3fn: "float8_e4m3fn",
         torch.uint8: "float4_e2m1fn",
+        # Block-scale dtype of a quantized output (common/quant_output.py).
+        torch.float8_e8m0fnu: "float8_e8m0fnu",
     }
     try:
         return keys[dtype]
@@ -67,6 +69,7 @@ def cutlass_dtype(dtype_key: str):
         "float8_e4m3fn": cutlass.Float8E4M3FN,
         "float4_e2m1fn": cutlass.Float4E2M1FN,
         "int8": cutlass.Int8,
+        "float8_e8m0fnu": cutlass.Float8E8M0FNU,
     }[dtype_key]
 
 
