@@ -210,8 +210,11 @@ def test_deco_attention_single_token_strides():
         for x in (q, k, v)
     ]
     assert all(x.is_contiguous() and x.stride(1) != H * D for x in odd)
+    # SM120's FP8-PV kernel takes at least one key tile; its NVFP4-PV kernel takes one token.
+    pv = "nvfp4" if "nvfp4" in _offered() else "fp8"
     assert torch.equal(
-        flashinfer.deco_attention(*odd), flashinfer.deco_attention(q, k, v)
+        flashinfer.deco_attention(*odd, pv_format=pv),
+        flashinfer.deco_attention(q, k, v, pv_format=pv),
     )
 
 

@@ -219,7 +219,8 @@ def deco_attention_workspace_size(
         seq_len: tokens per batch element ``S``; with ``valid_seq_lens`` the padded length.
         heads: heads ``H``.
         device: the CUDA device of the call; ``"cuda"`` is the current device.
-        pv_format: ``"fp8"`` or ``"nvfp4"`` where the GPU offers it; ``None`` is the GPU's default.
+        pv_format: ``"fp8"`` (every supported GPU; the default, ``None``) or ``"nvfp4"`` (SM120). On SM120 the FP8
+            kernel takes sequences of at least 128 tokens and the NVFP4 kernel any length.
         backend: ``"auto"``.
         backend_options: options of the implementation. The current one (TensorRT-LLM DeCo-Attention) takes:
 
