@@ -129,6 +129,26 @@ def test_mxfp8_moe_trace_schema_includes_swiglu_oa_params():
 
 
 @pytest.mark.cpu_only
+def test_mxfp8_moe_trace_output_dtype_follows_output():
+    from flashinfer.fused_moe import (
+        trtllm_fp8_block_scale_moe,
+        trtllm_fp8_block_scale_routed_moe,
+    )
+
+    output = torch.empty(4, 128, dtype=torch.float32)
+    deepseek_v3 = dict(routing_method_type=2, n_group=2, topk_group=1)
+    # The routed template shares its output descriptor with the BF16 templates.
+    for api, kwargs in (
+        (trtllm_fp8_block_scale_moe, _mxfp8_trace_kwargs()),
+        (trtllm_fp8_block_scale_moe, {**_mxfp8_trace_kwargs(), **deepseek_v3}),
+        (trtllm_fp8_block_scale_routed_moe, _mxfp8_routed_trace_kwargs()),
+    ):
+        for buffer, dtype in ((None, "bfloat16"), (output, "float32")):
+            defn = api.fi_trace(**kwargs, output=buffer)
+            assert defn["outputs"]["output"]["dtype"] == dtype
+
+
+@pytest.mark.cpu_only
 def test_mxfp8_moe_trace_reference_applies_swiglu_oa_params():
     from flashinfer.trace.templates.moe import (
         trtllm_fp8_block_scale_moe_default_routing_trace,
