@@ -567,7 +567,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             and idle_pull_row_bytes % 512 == 0
             and idle_pull_row_bytes <= 8192
         )
-        self.idle_pull_warps_per_cta = 2 if self.idle_warp_pull else 0
         self.idle_pull_wg2_regs = 128
         if self.pull_warps:
             # The pull warps fetch every row, so the pusher CTAs of the
@@ -721,7 +720,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             if isinstance(self.intermediate_gateup_size, int)
             else 16
         )
-        _min_ring_slots = max(16, 2 * ceil_div(self.launch_cluster_count, _fc1_m_blocks))
+        # Size the ring for 3 concurrent cluster waves of token blocks
+        # (executing + prefetched + epilogue-draining) so high-concurrency waves
+        # (e.g. narrow intermediates with 7+ TBs/wave -> 32 slots) avoid
+        # ring-slot head-of-line stalls while wider intermediates (<=5 TBs/wave
+        # -> 16 slots) keep a compact L2 footprint.
+        _wave_token_blocks = ceil_div(self.launch_cluster_count, _fc1_m_blocks)
+        _min_ring_slots = max(16, 3 * _wave_token_blocks)
         _auto_ring_slots = 1 << (_min_ring_slots - 1).bit_length()
         self.fc1_pool_ring_slots = (
             _auto_ring_slots
@@ -733,6 +738,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 and self.fc1_pool_ring_slot_rows % 128 == 0
             )
             else 0
+        )
+        # When 3 concurrent waves outgrow the baseline 16-slot ring, FC1 drains
+        # faster per pulled token block than 2 WG2 pull warps can sustain;
+        # activate all 4 WG2 warps upfront and keep 2 warps (with dynamic skew
+        # escalation) otherwise so wider intermediates preserve MMA/TMA issue.
+        self.idle_pull_warps_per_cta = (
+            (4 if 3 * _wave_token_blocks > 16 else 2) if self.idle_warp_pull else 0
         )
 
         self._configure_shared_expert(problem_desc, impl_desc)
@@ -748,6 +760,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "dispatch_protocol": self.dispatch_protocol,
                 "pull_warps": self.pull_warps,
                 "idle_warp_pull": self.idle_warp_pull,
+                "idle_pull_warps_per_cta": self.idle_pull_warps_per_cta,
                 "fc1_pool_ring_slots": self.fc1_pool_ring_slots,
                 "idle_pull_lead_tiles": (
                     ceil_div(
@@ -3859,8 +3872,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 if not overflow:
                     pull_warp_local = warp_idx - Int32(self.gather_b_warp_ids[0])
                     active_pull_warps = Int32(self.idle_pull_warps_per_cta)
-                    if self.token_comm.idle_warp_is_skewed(self._device_workspace):
-                        active_pull_warps = Int32(4)
+                    if cutlass.const_expr(self.idle_pull_warps_per_cta < 4):
+                        if self.token_comm.idle_warp_is_skewed(self._device_workspace):
+                            active_pull_warps = Int32(4)
                     if pull_warp_local < active_pull_warps:
                         self.token_comm.run_idle_warp_pull_v8(
                             self._device_workspace,

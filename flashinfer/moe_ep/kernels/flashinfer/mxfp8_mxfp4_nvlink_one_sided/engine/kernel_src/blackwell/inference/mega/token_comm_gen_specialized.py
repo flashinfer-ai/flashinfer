@@ -877,6 +877,7 @@ class GenphaseTokenComm(KernelComponent):
             "fc1_token_pool_capacity": OptionalRequirement(int),
             "fc1_token_pool_fallback": OptionalRequirement(str),
             "idle_warp_pull": OptionalRequirement(bool),
+            "idle_pull_warps_per_cta": OptionalRequirement(int),
             "fc1_pool_ring_slots": OptionalRequirement(int),
             "idle_pull_lead_tiles": OptionalRequirement(int),
             "stamps": OptionalRequirement(bool),
@@ -1001,7 +1002,9 @@ class GenphaseTokenComm(KernelComponent):
         self.idle_warp_pull = bool(impl_desc.get("idle_warp_pull", False))
         self.fc1_pool_ring_slots = int(impl_desc.get("fc1_pool_ring_slots", 0))
         self.idle_pull_body_rows = 4
-        self.idle_pull_lead_rows = 2
+        self.idle_pull_lead_rows = (
+            1 if int(impl_desc.get("idle_pull_warps_per_cta", 2)) >= 4 else 2
+        )
         self.idle_pull_lead_tiles = int(impl_desc.get("idle_pull_lead_tiles", 3))
         # The Sentinel dispatch keeps one exchange CTA per peer; see "Expert-id
         # lists" for the pull dispatch, whose default may grow once the SMEM plan
