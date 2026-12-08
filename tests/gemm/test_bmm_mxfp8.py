@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer import autotune, autotune_v2, bmm_mxfp8
+from flashinfer.autotuner import AutoTuner
 from flashinfer.fp8_quantization import mxfp8_quantize
 from flashinfer.gemm import gemm_base
 from flashinfer.utils import get_compute_capability
@@ -330,6 +331,28 @@ def test_bmm_mxfp8_cute_dsl_tuning_buckets_cover_kernel_reads():
         for mb in buckets:
             # the SM107 kernel reads each batch's scales as whole 128-row blocks
             assert a_scale.infer_shape(((b, mb, k),)) >= b * mb * ((k + 127) // 128 * 4)
+
+
+def test_bmm_mxfp8_cudnn_tuning_buckets_cover_graph_reads(monkeypatch):
+    configs = []
+
+    def choose_one(self, custom_op, runners, tuning_config, inputs, *args, **kwargs):
+        configs.append(tuning_config)
+        return (lambda inputs, tactic: None), -1
+
+    monkeypatch.setattr(AutoTuner, "choose_one", choose_one)
+    t = torch.empty(0)
+    gemm_base.mxfp8_gemm_sm100(t, t, t, t, t, t, ["cudnn"])
+    (config,) = configs
+    (spec,) = config.dynamic_tensor_specs
+    specs = {c.input_idx: c for c in config.constraint_specs}
+    assert 2 in specs  # A_scale grows with the profiled M
+    for b, m, k in [(1, 1, 256), (1, 127, 256), (2, 129, 1024), (4, 1000, 160)]:
+        # autotune(tuning_buckets=...) may profile an M above the caller's
+        for mb in (*spec.gen_tuning_buckets(m), 128, 129, 2048):
+            # the cuDNN graph reads A_scale as [b, pad128(M), pad4(k / 32)]
+            reads = b * ((mb + 127) // 128 * 128) * ((k // 32 + 3) // 4 * 4)
+            assert specs[2].infer_shape(((b, mb, k),)) >= reads
 
 
 def test_bmm_mxfp8_cudnn_autotune_a_scale_covers_profiled_m(monkeypatch):
