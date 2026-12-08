@@ -29,6 +29,7 @@ import functools
 import logging
 import math
 import os
+import threading
 from typing import Any, Optional
 
 import cutlass
@@ -67,6 +68,17 @@ def _get_gpu_arch(device: torch.device) -> str:
 
 # Cache: arch -> {variant_name: sha256} parsed from downloaded checksums.txt
 _checksums_cache: dict[str, dict[str, str]] = {}
+_checksums_locks_guard = threading.Lock()
+_checksums_locks: dict[str, threading.Lock] = {}
+
+
+def _get_checksums_lock(gpu_arch: str) -> threading.Lock:
+    with _checksums_locks_guard:
+        lock = _checksums_locks.get(gpu_arch)
+        if lock is None:
+            lock = threading.Lock()
+            _checksums_locks[gpu_arch] = lock
+        return lock
 
 
 def _get_checksums(gpu_arch: str) -> dict[str, str]:
@@ -79,48 +91,54 @@ def _get_checksums(gpu_arch: str) -> dict[str, str]:
     if gpu_arch in _checksums_cache:
         return _checksums_cache[gpu_arch]
 
-    from flashinfer.jit.cubin_loader import download_file, safe_urljoin
-    from flashinfer.jit.cubin_loader import FLASHINFER_CUBINS_REPOSITORY
-    from flashinfer.jit.env import FLASHINFER_CUBIN_DIR
+    with _get_checksums_lock(gpu_arch):
+        if gpu_arch in _checksums_cache:
+            return _checksums_cache[gpu_arch]
 
-    cpu_arch = _get_cpu_arch()
-    checksums_rel = os.path.join(
-        DSL_FMHA_ARTIFACT_PATH, cpu_arch, gpu_arch, "checksums.txt"
-    )
-    local_path = FLASHINFER_CUBIN_DIR / checksums_rel
+        from flashinfer.jit.cubin_loader import download_file, safe_urljoin
+        from flashinfer.jit.cubin_loader import FLASHINFER_CUBINS_REPOSITORY
+        from flashinfer.jit.env import FLASHINFER_CUBIN_DIR
 
-    if not local_path.exists():
-        if os.getenv("FLASHINFER_NO_DOWNLOAD"):
-            logger.info(
-                f"FLASHINFER_NO_DOWNLOAD is set — skipping checksum fetch for {gpu_arch}"
+        cpu_arch = _get_cpu_arch()
+        checksums_rel = os.path.join(
+            DSL_FMHA_ARTIFACT_PATH, cpu_arch, gpu_arch, "checksums.txt"
+        )
+        local_path = FLASHINFER_CUBIN_DIR / checksums_rel
+
+        if not local_path.exists():
+            if os.getenv("FLASHINFER_NO_DOWNLOAD"):
+                logger.info(
+                    f"FLASHINFER_NO_DOWNLOAD is set — skipping checksum fetch for {gpu_arch}"
+                )
+                _checksums_cache[gpu_arch] = {}
+                return {}
+            os.makedirs(local_path.parent, exist_ok=True)
+            uri = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, checksums_rel)
+            logger.info(f"Fetching checksums for {gpu_arch} from {uri}")
+            download_file(uri, str(local_path))
+
+        if not local_path.exists():
+            # Cache an empty manifest for the process lifetime so hot-path calls
+            # fall back to JIT instead of repeating network retry backoffs.
+            logger.warning(
+                f"Checksums unavailable for {gpu_arch} at {local_path}; "
+                f"caching empty manifest to use JIT fallback."
             )
             _checksums_cache[gpu_arch] = {}
             return {}
-        os.makedirs(local_path.parent, exist_ok=True)
-        uri = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, checksums_rel)
-        logger.info(f"Fetching checksums for {gpu_arch} from {uri}")
-        download_file(uri, str(local_path))
 
-    if not local_path.exists():
-        logger.warning(
-            f"Checksums unavailable for {gpu_arch} at {local_path}; "
-            f"caching empty manifest to use JIT fallback."
-        )
-        _checksums_cache[gpu_arch] = {}
-        return {}
+        checksums = {}
+        with open(local_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                sha256, filename = line.split(None, 1)
+                variant_name = filename.rsplit(".", 1)[0]  # strip .so extension
+                checksums[variant_name] = sha256
 
-    checksums = {}
-    with open(local_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            sha256, filename = line.split(None, 1)
-            variant_name = filename.rsplit(".", 1)[0]  # strip .so extension
-            checksums[variant_name] = sha256
-
-    _checksums_cache[gpu_arch] = checksums
-    return checksums
+        _checksums_cache[gpu_arch] = checksums
+        return checksums
 
 
 def _dtype_to_str(dtype: torch.dtype) -> str:

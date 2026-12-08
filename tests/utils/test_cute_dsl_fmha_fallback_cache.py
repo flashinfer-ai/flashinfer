@@ -13,8 +13,13 @@
 # limitations under the License.
 """Unit tests for CuTe DSL FMHA checksum miss / JIT fallback caching and FLASHINFER_NO_DOWNLOAD."""
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import threading
+import time
 from unittest import mock
 
+import filelock
 import pytest
 import torch
 
@@ -34,7 +39,44 @@ def test_download_file_honors_no_download_for_urls(tmp_path, monkeypatch):
 
     assert ok is False
     assert not dest.exists()
+    assert not (tmp_path / "checksums.txt.lock").exists()
     session.get.assert_not_called()
+
+
+def test_download_file_no_download_does_not_wait_for_filelock(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_NO_DOWNLOAD", "1")
+    dest = tmp_path / "artifact.cubin"
+    lock_path = f"{dest}.lock"
+
+    # Hold the file lock externally; download_file must still return immediately.
+    with filelock.FileLock(lock_path):
+        t0 = time.monotonic()
+        ok = cubin_loader.download_file(
+            "https://example.invalid/artifact.cubin",
+            str(dest),
+            lock_timeout=5.0,
+        )
+        elapsed = time.monotonic() - t0
+
+    assert ok is False
+    assert elapsed < 1.0
+
+
+def test_download_file_no_download_reuses_matching_local_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_NO_DOWNLOAD", "1")
+    dest = tmp_path / "cached.cubin"
+    payload = b"cached-cubin-bytes"
+    dest.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    ok = cubin_loader.download_file(
+        "https://example.invalid/cached.cubin",
+        str(dest),
+        expected_sha256=digest,
+    )
+
+    assert ok is True
+    assert not (tmp_path / "cached.cubin.lock").exists()
 
 
 def test_download_file_still_copies_local_files_with_no_download(tmp_path, monkeypatch):
@@ -85,6 +127,41 @@ def test_get_checksums_caches_empty_manifest_on_download_failure(tmp_path, monke
     assert res2 == {}
     assert fmha._checksums_cache["sm_test_fail"] == {}
     assert m_dl.call_count == 1
+
+
+def test_get_checksums_concurrent_cold_start_downloads_once(tmp_path, monkeypatch):
+    pytest.importorskip("cutlass")
+    from flashinfer.attention.cute_dsl import fmha
+    import flashinfer.jit.env as fi_env
+
+    monkeypatch.delenv("FLASHINFER_NO_DOWNLOAD", raising=False)
+    monkeypatch.setattr(fi_env, "FLASHINFER_CUBIN_DIR", tmp_path)
+    monkeypatch.setattr(fmha, "_checksums_cache", {})
+    monkeypatch.setattr(fmha, "_checksums_locks", {})
+
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+    calls = 0
+
+    def fake_download(uri, dest):
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return False
+
+    def worker():
+        barrier.wait()
+        return fmha._get_checksums("sm_test_concurrent")
+
+    with (
+        mock.patch.object(cubin_loader, "download_file", side_effect=fake_download),
+        ThreadPoolExecutor(max_workers=num_threads) as pool,
+    ):
+        results = list(pool.map(lambda _: worker(), range(num_threads)))
+
+    assert results == [{} for _ in range(num_threads)]
+    assert calls == 1
+    assert fmha._checksums_cache["sm_test_concurrent"] == {}
 
 
 def test_resolve_ragged_kernel_caches_jit_fallback(tmp_path, monkeypatch):
