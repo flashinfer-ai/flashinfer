@@ -103,7 +103,7 @@ def test_dispatch_forwards_every_keyword_to_the_rubin_backend(
 
         return fake
 
-    monkeypatch.setattr(core, "_cake_nvfp4_mla_is_rubin", lambda device: True)
+    monkeypatch.setattr(core, "_cake_mla_is_rubin", lambda device: True)
     monkeypatch.setattr(cake_backend, "cake_mla_nvfp4_paged_decode", recorder("decode"))
     monkeypatch.setattr(
         cake_backend, "prepare_cake_mla_nvfp4_paged_decode", recorder("prepare")
@@ -152,7 +152,7 @@ def test_dispatch_keeps_the_sm100_path_free_of_rubin_only_semantics(
     )
 
     calls = []
-    monkeypatch.setattr(core, "_cake_nvfp4_mla_is_rubin", lambda device: False)
+    monkeypatch.setattr(core, "_cake_mla_is_rubin", lambda device: False)
     monkeypatch.setattr(
         blackwell,
         "cake_mla_nvfp4_paged_decode",
@@ -203,15 +203,15 @@ def test_dispatch_keeps_the_sm100_path_free_of_rubin_only_semantics(
 
 def test_routing_predicate_reads_the_capability() -> None:
     assert (
-        core._CAKE_NVFP4_MLA_RUBIN_CAPABILITY
+        core._CAKE_MLA_RUBIN_CAPABILITY
         == (10, 7)
         == next(iter(cake_jit.ARCH_BY_CAPABILITY))
     )
-    assert core._cake_nvfp4_mla_is_rubin(torch.device("cpu")) is False
+    assert core._cake_mla_is_rubin(torch.device("cpu")) is False
     if torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
         expected = tuple(torch.cuda.get_device_capability(device)) == (10, 7)
-        assert core._cake_nvfp4_mla_is_rubin(device) is expected
+        assert core._cake_mla_is_rubin(device) is expected
         assert cake_backend.is_supported(device) is expected
 
 
