@@ -1408,6 +1408,130 @@ def test_trtllm_batch_decode_bmm1_scale_log2(q_dtype, kv_dtype, o_dtype, device_
     )
 
 
+def _compact_io_decode_inputs():
+    """bf16 HND decode of 4 requests (37 / 100 / 1 / 64 tokens), 32 / 8 heads, head dim 128."""
+    torch.manual_seed(0)
+    batch_size, num_kv_heads, head_dim, page_size, pages_per_seq = 4, 8, 128, 16, 8
+    num_pages = batch_size * pages_per_seq
+    return dict(
+        query=torch.randn(
+            batch_size, 32, head_dim, dtype=torch.bfloat16, device=GPU_DEVICE
+        ),
+        kv_cache=torch.randn(
+            num_pages,
+            2,
+            num_kv_heads,
+            page_size,
+            head_dim,
+            dtype=torch.bfloat16,
+            device=GPU_DEVICE,
+        ),
+        workspace_buffer=create_workspace_buffers(GPU_DEVICE)[0],
+        block_tables=torch.randperm(
+            num_pages, dtype=torch.int32, device=GPU_DEVICE
+        ).reshape(batch_size, pages_per_seq),
+        seq_lens=torch.tensor([37, 100, 1, 64], dtype=torch.int32, device=GPU_DEVICE),
+        max_seq_len=100,
+        bmm1_scale=head_dim**-0.5,
+        bmm2_scale=1.0,
+        kv_layout="HND",
+        backend="trtllm-gen",
+    )
+
+
+def _noncontiguous_copy(x: torch.Tensor) -> torch.Tensor:
+    """x's values in a view that is not contiguous: every other element of a 1-D
+    buffer, or a window of a buffer whose rows are twice as long."""
+    if x.dim() == 1:
+        return torch.stack([x, torch.zeros_like(x)], -1)[:, 0]
+    wide = torch.zeros(*x.shape[:-1], 2 * x.shape[-1], dtype=x.dtype, device=x.device)
+    wide[..., : x.shape[-1]] = x
+    return wide[..., : x.shape[-1]]
+
+
+def test_trtllm_batch_decode_default_out_is_contiguous():
+    # empty_like(query) keeps the strides of a dense permuted query, but the kernels
+    # write the output compact: the default output must be allocated contiguous.
+    _skip_if_not_blackwell()
+    inputs = _compact_io_decode_inputs()
+    expected = flashinfer.decode.trtllm_batch_decode_with_kv_cache(**inputs)
+    query = inputs["query"].transpose(0, 1).contiguous().transpose(0, 1)
+    out = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+        **{**inputs, "query": query}
+    )
+    torch.testing.assert_close(out, expected)
+    assert out.is_contiguous()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "out",
+        "out_scale_factor",
+        "workspace_buffer",
+        "block_tables",
+        "seq_lens",
+        "cum_seq_lens_q",
+        "sinks",
+    ],
+)
+def test_trtllm_batch_decode_rejects_noncontiguous_io(name):
+    # The launcher passes these tensors to the kernels as bare pointers, which the
+    # kernels read or write as compact blocks whatever their strides.
+    _skip_if_not_blackwell()
+    inputs = _compact_io_decode_inputs()
+    query = inputs["query"]
+    if name == "out":
+        inputs["out"] = _noncontiguous_copy(torch.empty_like(query))
+    elif name == "out_scale_factor":
+        query = query.to(torch.float8_e4m3fn)
+        scale = torch.zeros(
+            round_up(query.shape[0], 128),
+            round_up(query.shape[1] * query.shape[2] // 16, 4),
+            dtype=torch.float8_e4m3fn,
+            device=GPU_DEVICE,
+        )
+        data = torch.empty(
+            *query.shape[:-1],
+            query.shape[-1] // 2,
+            dtype=torch.uint8,
+            device=GPU_DEVICE,
+        )
+        inputs.update(
+            query=query,
+            kv_cache=inputs["kv_cache"].to(torch.float8_e4m3fn),
+            out=FP4Tensor(data, _noncontiguous_copy(scale)),
+            o_sf_scale=300.0,
+            o_sf_vec_size=16,
+        )
+    elif name == "workspace_buffer":
+        inputs[name] = torch.zeros(256 << 20, dtype=torch.uint8, device=GPU_DEVICE)[::2]
+    elif name == "cum_seq_lens_q":
+        cum_seq_lens_q = torch.arange(5, dtype=torch.int32, device=GPU_DEVICE)
+        inputs.update(
+            q_len_per_req=None,
+            max_q_len=1,
+            cum_seq_lens_q=_noncontiguous_copy(cum_seq_lens_q),
+        )
+    elif name == "sinks":
+        sinks = torch.zeros(query.shape[1], dtype=torch.float32, device=GPU_DEVICE)
+        inputs[name] = _noncontiguous_copy(sinks)
+    else:
+        inputs[name] = _noncontiguous_copy(inputs[name])
+    with pytest.raises(ValueError, match=f"{name} must be contiguous"):
+        flashinfer.decode.trtllm_batch_decode_with_kv_cache(**inputs)
+
+
+@pytest.mark.parametrize("name", ["bmm1_scale", "bmm2_scale"])
+def test_trtllm_batch_decode_rejects_host_scale_tensor(name):
+    # The kernels read a tensor scale through its data pointer on the device.
+    _skip_if_not_blackwell()
+    inputs = _compact_io_decode_inputs()
+    inputs[name] = torch.tensor([inputs[name]], dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"{name} must be on the same device as query"):
+        flashinfer.decode.trtllm_batch_decode_with_kv_cache(**inputs)
+
+
 def test_bf16q_fp8kv_transform_mode_kwarg_exists():
     signature = inspect.signature(flashinfer.decode.trtllm_batch_decode_with_kv_cache)
     parameter = signature.parameters["bf16q_fp8kv_transform_mode"]

@@ -30,6 +30,7 @@ from tests.attention.test_trtllm_gen_attention_decode import (
     DTYPE_MAP,
     GPU_DEVICE,
     TRTLLM_GEN_WORKSPACE_CHECK_BYTES,
+    _noncontiguous_copy,
     _skip_if_not_blackwell,
     create_kv_cache,
     create_output,
@@ -1046,6 +1047,95 @@ def test_trtllm_batch_prefill_window_validation(monkeypatch):
                 [0, 2], dtype=torch.int32, device=GPU_DEVICE
             ),
         )
+
+
+def _compact_io_context_inputs():
+    """bf16 HND causal context: 4 requests of 8 query tokens over 37 / 100 / 8 / 64 KV
+    tokens, 32 / 8 heads, head dim 128."""
+    torch.manual_seed(0)
+    batch_size, q_len, num_kv_heads, head_dim = 4, 8, 8, 128
+    page_size, pages_per_seq = 16, 8
+    num_pages = batch_size * pages_per_seq
+    seq_lens = torch.tensor([37, 100, 8, 64], dtype=torch.int32, device=GPU_DEVICE)
+    cum_seq_lens_kv = torch.zeros(batch_size + 1, dtype=torch.int32, device=GPU_DEVICE)
+    cum_seq_lens_kv[1:] = torch.cumsum(seq_lens, 0)
+    return dict(
+        query=torch.randn(
+            batch_size * q_len, 32, head_dim, dtype=torch.bfloat16, device=GPU_DEVICE
+        ),
+        kv_cache=torch.randn(
+            num_pages,
+            2,
+            num_kv_heads,
+            page_size,
+            head_dim,
+            dtype=torch.bfloat16,
+            device=GPU_DEVICE,
+        ),
+        workspace_buffer=create_workspace_buffers(GPU_DEVICE)[0],
+        block_tables=torch.randperm(
+            num_pages, dtype=torch.int32, device=GPU_DEVICE
+        ).reshape(batch_size, pages_per_seq),
+        seq_lens=seq_lens,
+        max_q_len=q_len,
+        max_kv_len=100,
+        bmm1_scale=head_dim**-0.5,
+        bmm2_scale=1.0,
+        batch_size=batch_size,
+        cum_seq_lens_q=torch.arange(
+            0, (batch_size + 1) * q_len, q_len, dtype=torch.int32, device=GPU_DEVICE
+        ),
+        cum_seq_lens_kv=cum_seq_lens_kv,
+        kv_layout="HND",
+    )
+
+
+def test_trtllm_batch_prefill_default_out_is_contiguous():
+    # empty_like(query) keeps the strides of a dense permuted query, but the kernels
+    # write the output compact: the default output must be allocated contiguous.
+    _skip_if_not_blackwell()
+    inputs = _compact_io_context_inputs()
+    expected = flashinfer.prefill.trtllm_batch_context_with_kv_cache(**inputs)
+    query = inputs["query"].transpose(0, 1).contiguous().transpose(0, 1)
+    out = flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+        **{**inputs, "query": query}
+    )
+    torch.testing.assert_close(out, expected)
+    assert out.is_contiguous()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["out", "workspace_buffer", "block_tables", "seq_lens", "cum_seq_lens_q", "sinks"],
+)
+def test_trtllm_batch_prefill_rejects_noncontiguous_io(name):
+    # The launcher passes these tensors to the kernels as bare pointers, which the
+    # kernels read or write as compact blocks whatever their strides.
+    _skip_if_not_blackwell()
+    inputs = _compact_io_context_inputs()
+    if name == "out":
+        inputs["out"] = _noncontiguous_copy(torch.empty_like(inputs["query"]))
+    elif name == "workspace_buffer":
+        inputs[name] = torch.zeros(256 << 20, dtype=torch.uint8, device=GPU_DEVICE)[::2]
+    elif name == "sinks":
+        sinks = torch.zeros(
+            inputs["query"].shape[1], dtype=torch.float32, device=GPU_DEVICE
+        )
+        inputs[name] = _noncontiguous_copy(sinks)
+    else:
+        inputs[name] = _noncontiguous_copy(inputs[name])
+    with pytest.raises(ValueError, match=f"{name} must be contiguous"):
+        flashinfer.prefill.trtllm_batch_context_with_kv_cache(**inputs)
+
+
+@pytest.mark.parametrize("name", ["bmm1_scale", "bmm2_scale"])
+def test_trtllm_batch_prefill_rejects_host_scale_tensor(name):
+    # The kernels read a tensor scale through its data pointer on the device.
+    _skip_if_not_blackwell()
+    inputs = _compact_io_context_inputs()
+    inputs[name] = torch.tensor([inputs[name]], dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"{name} must be on the same device as query"):
+        flashinfer.prefill.trtllm_batch_context_with_kv_cache(**inputs)
 
 
 def test_trtllm_batch_prefill_wrapper_rejects_noncausal_sliding_window():
