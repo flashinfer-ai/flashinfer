@@ -536,6 +536,7 @@ def test_bf16_batch_invariant_public_layer_autotune_and_reload(monkeypatch):
     _require_cuda()
     import torch
 
+    from flashinfer import autotune_v2
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
@@ -588,7 +589,8 @@ def test_bf16_batch_invariant_public_layer_autotune_and_reload(monkeypatch):
     )
     try:
         assert automatic.batch_invariant_fingerprint == receipt
-        automatic.warmup(tensors(torch.arange(31, device="cuda")))
+        with autotune_v2(persistent_cache=False):
+            automatic.warmup(tensors(torch.arange(31, device="cuda")))
         selected = automatic.get_tuned_config()
         assert selected.batch_invariant is True
         assert selected.enable_in_kernel_fc2_reduce is False

@@ -240,6 +240,7 @@ from .gemm import mm_mxfp8 as mm_mxfp8
 from .gemm import mm_mxfp8_mxfp4 as mm_mxfp8_mxfp4
 from .gemm import mm_nvfp4_lora as mm_nvfp4_lora
 from .gemm import mm_nvfp4_svdquant as mm_nvfp4_svdquant
+from .gemm import mm_tf32 as mm_tf32
 from .gemm import nvfp4_quantize_smooth as nvfp4_quantize_smooth
 from .gemm import prepare_bf16_fp4_weights as prepare_bf16_fp4_weights
 from .gemm import prepare_nvfp4_lora_adapter as prepare_nvfp4_lora_adapter
@@ -357,6 +358,7 @@ from .quantization import packbits as packbits
 from .quantization import segment_packbits as segment_packbits
 from .qsa import qsa_forward as qsa_forward
 from .qsa import qsa_indexed_forward as qsa_indexed_forward
+from .qsa import qsa_topk_indexer as qsa_topk_indexer
 from .rope import apply_llama31_rope as apply_llama31_rope
 from .rope import apply_llama31_rope_inplace as apply_llama31_rope_inplace
 from .rope import apply_llama31_rope_pos_ids as apply_llama31_rope_pos_ids
@@ -377,6 +379,7 @@ from .sampling import log_probs as log_probs
 from .sampling import log_softmax as log_softmax
 from .sampling import sampling_from_logits as sampling_from_logits
 from .sampling import sampling_from_probs as sampling_from_probs
+from .sampling import softcap_sampling_from_logits as softcap_sampling_from_logits
 from .sampling import softmax as softmax
 from .sampling import top_k_mask_logits as top_k_mask_logits
 from .sampling import top_k_renorm_probs as top_k_renorm_probs
