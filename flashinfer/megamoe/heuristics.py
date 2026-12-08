@@ -290,7 +290,11 @@ def select_mxfp4_fused_plan(
     if weight_tile_bytes in (8448, 16384):
         supported_tokens: tuple[int, ...]
         if weight_tile_bytes == 8448:
-            supported_tokens = (1, 2, 4, 8) if num_ranks == 8 else (1, 4, 8)
+            supported_tokens = (
+                (1, 2, 4, 8, 16, 32, 64, 128, 256)
+                if num_ranks == 8
+                else (1, 4, 8, 16, 32, 64, 128, 256)
+            )
         else:
             supported_tokens = (1, 4, 8, 16, 32, 64)
             if num_ranks == 8:
@@ -315,10 +319,14 @@ def select_mxfp4_fused_plan(
             raise ValueError(
                 "compact MXFP4 with capacity <= 2 requires hidden divisible by 2048"
             )
-        epw, swap = 16, True
         rs = weight_tile_bytes == 8448
-        if rs or num_tokens <= 16:
+        epw, swap = (48 if rs and num_tokens >= 64 else 16), True
+        if num_tokens <= 16:
             bm, stages = 8, 4 if num_tokens <= 2 else 6
+        elif rs:
+            bm, stages = {32: (16, 6), 64: (24, 6), 128: (32, 6), 256: (32, 6)}[
+                num_tokens
+            ]
         else:
             bm, stages = {32: (16, 6), 64: (24, 5), 128: (32, 4)}[num_tokens]
         if (

@@ -160,20 +160,26 @@ def test_push_needs_one_publishing_sm_per_local_expert():
 @pytest.mark.parametrize("ep", [8, 16])
 @pytest.mark.parametrize(
     "tile_bytes,tokens",
-    [(8448, m) for m in (1, 4, 8)] + [(16384, m) for m in (1, 4, 8, 16, 32, 64)],
+    [(8448, m) for m in (1, 4, 8, 16, 32, 64, 128, 256)]
+    + [(16384, m) for m in (1, 4, 8, 16, 32, 64)],
 )
 def test_mxfp4_explicit_storage_plans(ep, tile_bytes, tokens):
     plan = select_mxfp4_fused_plan(
-        78, ep, 256, 6, 4096, 2048, 64, tokens, weight_tile_bytes=tile_bytes
+        78, ep, 256, 6, 4096, 2048, max(64, tokens), tokens, weight_tile_bytes=tile_bytes
     )
     expected = (
         (8, 4 if tokens == 1 else 6)
-        if tile_bytes == 8448 or tokens <= 16
-        else {32: (16, 6), 64: (24, 5)}[tokens]
+        if tokens <= 16
+        else (
+            {32: (16, 6), 64: (24, 6), 128: (32, 6), 256: (32, 6)}[tokens]
+            if tile_bytes == 8448
+            else {32: (16, 6), 64: (24, 5)}[tokens]
+        )
     )
     assert (plan.block_m, plan.num_stages) == expected
     assert plan.rs_swap_ab == (tile_bytes == 8448)
-    assert plan.block_n == 256 and plan.num_experts_per_wave == 16
+    expected_epw = (256 // ep) if (tile_bytes == 8448 and tokens >= 64) else 16
+    assert plan.block_n == 256 and plan.num_experts_per_wave == expected_epw
     assert plan.swap_ab and plan.use_interleaved_scheduler
     assert plan.push_dispatch == (ep == 8 and tokens <= 32)
     assert plan.no_clean_barrier == (ep == 8 and tokens <= 16)
@@ -595,10 +601,10 @@ def test_replica_plan_rejects_all_bad_inputs_before_mutating_tables(invalid):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("ep", [8, 16])
-@pytest.mark.parametrize("tokens", [16, 32, 64, 128])
+@pytest.mark.parametrize("tokens", [3, 512])
 def test_compact_prefill_rejected_before_kernel_dispatch(monkeypatch, ep, tokens):
     y, w1, w2, buffer = _mxfp4_call_inputs(tokens, 8448, ep=ep, nodes=ep // 8)
-    buffer.num_max_tokens_per_rank = buffer.num_staged_tokens = 128
+    buffer.num_max_tokens_per_rank = buffer.num_staged_tokens = 512
     monkeypatch.setattr(
         megamoe,
         "_run_kernel",

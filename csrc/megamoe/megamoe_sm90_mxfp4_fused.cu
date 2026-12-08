@@ -49,6 +49,7 @@ void launch(tvm::ffi::TensorView y, tvm::ffi::TensorView symm_buffer,
   if constexpr (cfg::kWeightTileBytes == 8448 || cfg::kWeightTileBytes == 16384) {
     TVM_FFI_ICHECK(num_tokens == 1 || num_tokens == 4 || num_tokens == 8 || num_tokens == 16 ||
                    num_tokens == 32 || num_tokens == 64 ||
+                   (cfg::kWeightTileBytes == 8448 && (num_tokens == 128 || num_tokens == 256)) ||
                    (cfg::kNumRanks == 8 &&
                     (num_tokens == 2 || (cfg::kWeightTileBytes == 16384 && num_tokens == 128))))
         << "unsupported token count for the prepared weight format";
