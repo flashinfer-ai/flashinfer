@@ -1082,3 +1082,73 @@ def test_sm107_shared_expert_smem_overlay_and_descriptors(
                     // 8
                     == 16384
                 )
+
+
+def test_direct_output_write_eligibility():
+    """can_write_output_directly accepts only aligned contiguous GenPhase BF16 caller buffers."""
+    import torch
+
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend.block_scaled import (
+        BlockScaledSymmBuffer,
+    )
+
+    hidden = 512
+
+    def _make_buf(
+        *,
+        kernel_variant: str = "genphase",
+        reduce_topk_in_kernel: bool = False,
+        combine_dtype: str = "bf16",
+    ):
+        buf = object.__new__(BlockScaledSymmBuffer)
+        buf.device = torch.device("cpu")
+        buf.config = SimpleNamespace(hidden=hidden)
+        buf._selected = SimpleNamespace(
+            config=SimpleNamespace(
+                kernel_variant=kernel_variant,
+                reduce_topk_in_kernel=reduce_topk_in_kernel,
+                combine_dtype=combine_dtype,
+            )
+        )
+        return buf
+
+    buf = _make_buf()
+    y = torch.empty((16, hidden), dtype=torch.bfloat16)
+    assert y.data_ptr() % 16 == 0
+    assert buf.can_write_output_directly(y, 16) is True
+    assert buf.can_write_output_directly(y, 7) is True
+    assert buf.can_write_output_directly(None, 7) is False
+    assert buf.can_write_output_directly(y, 0) is False
+    assert buf.can_write_output_directly(y, 17) is False
+    assert (
+        buf.can_write_output_directly(
+            torch.empty((16, hidden), dtype=torch.float16), 16
+        )
+        is False
+    )
+    assert (
+        buf.can_write_output_directly(
+            torch.empty((16, hidden // 2), dtype=torch.bfloat16), 16
+        )
+        is False
+    )
+    # Non-contiguous view (including 1-row strided view where is_contiguous() is True)
+    # and 2-byte-misaligned slice must fall back to copy.
+    strided = torch.empty((16, hidden * 2), dtype=torch.bfloat16)[:, :hidden]
+    assert not strided.is_contiguous()
+    assert buf.can_write_output_directly(strided, 16) is False
+    strided_1row = torch.empty((1, hidden * 2), dtype=torch.bfloat16)[:, :hidden]
+    assert strided_1row.is_contiguous() and strided_1row.stride() == (hidden * 2, 1)
+    assert buf.can_write_output_directly(strided_1row, 1) is False
+    flat = torch.empty(16 * hidden + 8, dtype=torch.bfloat16)
+    misaligned = flat[1 : 1 + 16 * hidden].view(16, hidden)
+    assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
+    assert buf.can_write_output_directly(misaligned, 16) is False
+    # Ineligible kernel variants / reduce modes must fall back.
+    assert (
+        _make_buf(reduce_topk_in_kernel=True).can_write_output_directly(y, 16) is False
+    )
+    assert _make_buf(combine_dtype="fp8").can_write_output_directly(y, 16) is False
+    assert (
+        _make_buf(kernel_variant="standard").can_write_output_directly(y, 16) is False
+    )

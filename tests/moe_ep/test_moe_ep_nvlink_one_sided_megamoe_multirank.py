@@ -3125,3 +3125,163 @@ def test_runtime_tactic_forced_protocol(request, sync_protocol):
         layer.destroy()
         fresh.destroy()
         dist.barrier()
+
+
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("shared_expert", [False, True], ids=["routed", "shared"])
+def test_direct_output_write_and_pdl_paths(request, shared_expert):
+    """Direct CombineTopkReduce writes into caller y match workspace views bit for bit.
+
+    Covers Sentinel and pull protocols, exact-size and oversized caller buffers
+    (verifying trailing canary rows stay untouched even with a shared expert),
+    non-contiguous and misaligned fallbacks, num_tokens=0, and CUDA graph replay
+    while ensuring ``workspace.output_activation`` is not touched on the direct path.
+    """
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=1559 * rank + int(shared_expert))
+    shared = _make_shared_expert(seed=4409) if shared_expert else None
+    weights.w13_bf16 = weights.w2_bf16 = None
+    pack = (
+        _shared_pack(weights, shared) if shared_expert else _prequantized_pack(weights)
+    )
+    fields = {"shared_expert": "fp8_in_kernel"} if shared_expert else {}
+    layer = _layer(
+        TACTIC_CAPACITY,
+        pack,
+        rank=rank,
+        world=world,
+        quantize_input=False,
+        **fields,
+    )
+    try:
+        workspace = layer._ensure_workspace()
+        canary = torch.tensor(123.5, dtype=torch.bfloat16, device="cuda")
+        seed = 8191 * (rank + 1) + 37 * int(shared_expert)
+
+        for step, runtime_max in enumerate((TACTIC_SENTINEL, TACTIC_FENCE)):
+            count = max(1, _uneven_count(runtime_max, step, rank, world))
+            batch = _make_batch(count, seed + step)
+            # Reference via workspace view (y=None writes workspace.output_activation).
+            ref = layer.forward(
+                _runtime_tensors(batch, runtime_max),
+                return_workspace_view=True,
+            ).clone()
+
+            # 1. Exact-size aligned contiguous y: direct write leaves output_activation untouched.
+            workspace.output_activation.fill_(canary)
+            t_exact = _runtime_tensors(batch, runtime_max)
+            t_exact.output = torch.full(
+                (count, HIDDEN), -7.25, dtype=torch.bfloat16, device="cuda"
+            )
+            assert workspace.can_write_output_directly(t_exact.output, count)
+            layer.forward(t_exact)
+            _assert_all_ranks(
+                _bitwise(t_exact.output, ref)
+                and bool((workspace.output_activation == canary).all()),
+                group,
+                f"step {step} exact direct output mismatch or workspace touched",
+            )
+
+            # 2. Oversized caller buffer: rows [count:] canary must stay untouched.
+            workspace.output_activation.fill_(canary)
+            t_over = _runtime_tensors(batch, runtime_max)
+            t_over.output = torch.full(
+                (count + 9, HIDDEN), canary, dtype=torch.bfloat16, device="cuda"
+            )
+            assert workspace.can_write_output_directly(t_over.output, count)
+            layer.forward(t_over)
+            _assert_all_ranks(
+                _bitwise(t_over.output[:count], ref)
+                and bool((t_over.output[count:] == canary).all())
+                and bool((workspace.output_activation == canary).all()),
+                group,
+                f"step {step} oversized direct output corrupted canary or touched workspace",
+            )
+
+            # 3. Non-contiguous and 2-byte-misaligned caller buffers fall back cleanly.
+            strided_backing = torch.full(
+                (count, HIDDEN * 2), canary, dtype=torch.bfloat16, device="cuda"
+            )
+            t_strided = _runtime_tensors(batch, runtime_max)
+            t_strided.output = strided_backing[:, :HIDDEN]
+            assert not workspace.can_write_output_directly(t_strided.output, count)
+            layer.forward(t_strided)
+            _assert_all_ranks(
+                _bitwise(t_strided.output, ref)
+                and bool((strided_backing[:, HIDDEN:] == canary).all()),
+                group,
+                f"step {step} strided fallback mismatch",
+            )
+
+            flat_backing = torch.full(
+                (count * HIDDEN + 8,), canary, dtype=torch.bfloat16, device="cuda"
+            )
+            t_misaligned = _runtime_tensors(batch, runtime_max)
+            t_misaligned.output = flat_backing[1 : 1 + count * HIDDEN].view(
+                count, HIDDEN
+            )
+            assert not workspace.can_write_output_directly(t_misaligned.output, count)
+            layer.forward(t_misaligned)
+            _assert_all_ranks(
+                _bitwise(t_misaligned.output, ref)
+                and bool((flat_backing[0] == canary).item())
+                and bool((flat_backing[1 + count * HIDDEN :] == canary).all()),
+                group,
+                f"step {step} misaligned fallback mismatch",
+            )
+
+        # 4. Zero tokens with pre-allocated output leaves every row untouched.
+        empty_batch = _make_batch(0, seed + 100)
+        t_empty = _runtime_tensors(empty_batch, TACTIC_SENTINEL)
+        t_empty.output = torch.full(
+            (4, HIDDEN), canary, dtype=torch.bfloat16, device="cuda"
+        )
+        layer.forward(t_empty)
+        _assert_all_ranks(
+            bool((t_empty.output == canary).all()),
+            group,
+            "num_tokens=0 modified caller output",
+        )
+
+        # 5. CUDA graph capture/replay with direct output write.
+        g_count = min(32, TACTIC_SENTINEL)
+        g_batch0 = _make_batch(g_count, seed + 200)
+        g_static = _runtime_tensors(g_batch0, TACTIC_SENTINEL)
+        g_static.output = torch.empty(
+            (g_count, HIDDEN), dtype=torch.bfloat16, device="cuda"
+        )
+        layer.warmup(g_static)
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.graph(graph, stream=stream):
+            layer.forward(g_static)
+        torch.cuda.current_stream().wait_stream(stream)
+        for rep in range(3):
+            g_batch = _make_batch(g_count, seed + 210 + rep)
+            ref_g = layer.forward(
+                _runtime_tensors(g_batch, TACTIC_SENTINEL),
+                return_workspace_view=True,
+            ).clone()
+            workspace.output_activation.fill_(canary)
+            g_static.hidden_states.copy_(g_batch.x_fp8)
+            g_static.scales.copy_(g_batch.x_sf_codes)
+            g_static.topk_ids.copy_(g_batch.topk_ids)
+            g_static.topk_weights.copy_(g_batch.topk_weights)
+            g_static.output.zero_()
+            graph.replay()
+            _assert_all_ranks(
+                _bitwise(g_static.output, ref_g)
+                and bool((workspace.output_activation == canary).all()),
+                group,
+                f"CUDA graph direct output replay {rep} mismatch or workspace touched",
+            )
+        del graph
+    finally:
+        torch.cuda.synchronize()
+        layer.destroy()
+        dist.barrier()

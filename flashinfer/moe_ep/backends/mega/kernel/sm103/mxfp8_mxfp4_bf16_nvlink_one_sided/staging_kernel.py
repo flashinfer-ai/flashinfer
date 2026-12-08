@@ -217,10 +217,11 @@ def _kernel_class():
 
     @dsl_user_op
     def store_v8(address: Int64, words, *, loc=None, ip=None):
+        """32 bytes (one sector) of staged payload, bypassing L1."""
         _asm(
             0,
             _ir([address], Int64, loc=loc, ip=ip) + _ir(words, Int32, loc=loc, ip=ip),
-            "st.global.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+            "st.global.L1::no_allocate.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
             "l,r,r,r,r,r,r,r,r",
             loc=loc,
             ip=ip,
@@ -440,6 +441,11 @@ def _kernel_class():
                     record = shared_records_out + Int64(slot) * Int64(8)
                     store_b32(record, lane)
                     store_b32(record + Int64(4), shared_record_high)
+
+            # Release the dependent token-comm grid (PDL) once this CTA's staging
+            # stores have been issued; token-comm waits via griddepcontrol_wait
+            # before reading any staged plane or releasing the main grid.
+            cute.arch.griddepcontrol_launch_dependents()
 
     return Stager
 

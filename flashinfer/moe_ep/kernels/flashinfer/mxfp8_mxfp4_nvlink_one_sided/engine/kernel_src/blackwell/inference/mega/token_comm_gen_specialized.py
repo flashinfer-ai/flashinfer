@@ -2623,6 +2623,7 @@ class GenphaseTokenComm(KernelComponent):
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -2642,15 +2643,16 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Dispatch CTA roles.
 
-        The dependent main kernel is released before anything else so its weight
-        streaming overlaps the whole payload transfer.
+        Launched with PDL so its preamble (SMEM allocation and epoch read,
+        which touch no staged tensor) overlaps with the preceding staging
+        kernel's tail. Once ``griddepcontrol_wait`` guarantees all staged writes
+        are visible, the dependent main kernel is released before any payload
+        transfer so weight streaming overlaps the communication phase.
 
         Every role takes the launch context explicitly rather than through
         instance attributes: the component is shared by all CTAs, and stashing
         per-CTA values on it makes the data flow invisible at the call site.
         """
-        cute.arch.griddepcontrol_launch_dependents()
-
         cta_idx_in_cluster, _, cluster_idx = cute.arch.block_idx()
         linear_cta_idx = (
             cluster_idx * Int32(self.launch_cluster_width) + cta_idx_in_cluster
@@ -2659,9 +2661,11 @@ class GenphaseTokenComm(KernelComponent):
         # Cluster padding: these CTAs hold no role and are counted by no readiness
         # target, so they leave before allocating anything rather than falling
         # through the whole body. The predicate is CTA-uniform and no barrier here
-        # is cluster-scoped, so the cluster peer is unaffected; the dependent grid
-        # was released above.
+        # is cluster-scoped, so the cluster peer is unaffected; wait for staging
+        # before releasing the dependent main grid.
         if linear_cta_idx >= Int32(self.grid_cta_count):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
             exit()
 
         thread_idx, _, _ = cute.arch.thread_idx()
@@ -2671,17 +2675,20 @@ class GenphaseTokenComm(KernelComponent):
         )
         smem_base = storage.buffer.data_ptr()
 
+        # The round's epoch word lives in the internal control region and is
+        # untouched by staging, so reading it overlaps with staging drain.
+        pingpong_buffer = self.select_pingpong_buffer(
+            device_workspace, local_workspace, shared_workspace
+        )
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+
         if cutlass.const_expr(self.dispatch_protocol == "sentinel"):
             plane_routes = self._plane_routes(max_num_tokens)
-            # The top-k planes do not depend on the round's ping-pong buffer, so their
-            # load leaves before the epoch read and the two latencies overlap.
             if linear_cta_idx < Int32(self.world_size):
                 self._issue_topk_load(
                     topk_indices, topk_scores, smem_base, thread_idx, plane_routes
                 )
-        pingpong_buffer = self.select_pingpong_buffer(
-            device_workspace, local_workspace, shared_workspace
-        )
         if thread_idx == Int32(0):
             self.stamp(device_workspace, self.stamp_comm_entry, linear_cta_idx)
 
