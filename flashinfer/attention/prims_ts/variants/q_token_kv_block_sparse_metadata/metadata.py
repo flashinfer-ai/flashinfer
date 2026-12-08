@@ -194,6 +194,7 @@ class SparsePlan:
         out: torch.Tensor,
         sm_scale: Optional[GlobalScale] = None,
         v_scale: Optional[GlobalScale] = None,
+        kv_tensors: tuple[torch.Tensor, ...],
     ) -> torch.Tensor:
         """Launch prepared QToken-KvBlock-Sparse-Attention metadata and attention on the current stream."""
 
@@ -222,6 +223,21 @@ class SparsePlan:
 
         validate_16byte_alignment(query, "query")
         validate_16byte_alignment(out, "out")
+        for tensor in kv_tensors:
+            validate_16byte_alignment(tensor, "paged_kv_cache")
+        kv_tensors = self.attention_plan.check_kv(
+            kv_tensors[:2], tuple(kv_tensors[2:]) or None
+        )
+        # Page count may change per run: keep cache locators and flat scale
+        # fragment rows within Int32.
+        k_cache = kv_tensors[0]
+        sparse_block_size = self.metadata_plan.sparse_block_size
+        validate_locator_capacity(k_cache, sparse_block_size=sparse_block_size)
+        if self.attention_plan.flat_kv_scales:
+            k_sf_cache = kv_tensors[2]
+            fragment_size = math.gcd(sparse_block_size, k_cache.shape[2])
+            if k_sf_cache.numel() // (fragment_size * k_sf_cache.shape[-1]) >= 1 << 31:
+                raise ValueError("flat scale factors exceed Int32 fragment rows")
 
         scale_qk = resolve_scale(sm_scale, self.bmm1_scale, "sm_scale", query.device)
         scale_v = resolve_scale(v_scale, self.bmm2_scale, "v_scale", query.device)
@@ -234,6 +250,7 @@ class SparsePlan:
             out=out,
             sm_scale=scale_qk,
             v_scale=scale_v,
+            kv_tensors=kv_tensors,
         )
 
     def run_unchecked(
@@ -247,6 +264,7 @@ class SparsePlan:
         out: torch.Tensor,
         sm_scale: GlobalScale,
         v_scale: GlobalScale,
+        kv_tensors: tuple[torch.Tensor, ...],
     ) -> torch.Tensor:
         """Launch tensors and scales that satisfy the prepared plan's ABI."""
         direct_q1_inputs = None
@@ -272,6 +290,7 @@ class SparsePlan:
             sm_scale,
             v_scale,
             direct_q1_inputs,
+            kv_tensors=kv_tensors,
         )
         return out
 
@@ -347,9 +366,10 @@ class WorkspaceLayout:
             if self.route_order_bytes
             else None
         )
+        # Attention takes the rest of the buffer, so its zero-at-rest state sits
+        # at the buffer end for every plan sharing this workspace.
         attention_workspace_buffer = workspace_bytes[
-            self.attention_workspace_byte_offset : self.attention_workspace_byte_offset
-            + self.attention_scratch_bytes
+            self.attention_workspace_byte_offset :
         ]
         return WorkspaceViews(
             q_token_kv_block_sparse_page_indices=q_token_kv_block_sparse_page_indices,

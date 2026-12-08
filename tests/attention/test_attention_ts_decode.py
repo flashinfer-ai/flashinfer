@@ -3680,6 +3680,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     assert (
         plan.run(
             dynamic_q,
+            packed_cache,
             out=eager_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3694,6 +3695,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     with torch.cuda.graph(graph):
         captured = plan.run(
             dynamic_q,
+            packed_cache,
             out=graph_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3707,6 +3709,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     with pytest.raises(ValueError, match="query must preserve"):
         plan.run(
             dynamic_q[:4],
+            packed_cache,
             out=graph_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -4019,6 +4022,7 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
         )
         result = plan.run(
             case.q,
+            packed_cache,
             out=prepared_output,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -4221,6 +4225,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
         )
         plan.run(
             case.q,
+            packed_cache,
             out=prepared_output,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -5249,7 +5254,9 @@ def _check_workspace_and_graph(
     def run_plan():
         return plan.run(
             case.q,
+            case.paged_kv_cache,
             out=explicit_out,
+            kv_scale_factors=kv_scale_factors,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
         )
@@ -11203,11 +11210,14 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
         )
         prepared_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(prepared_graph):
-            prepared.run(q, out=out, validate=False)
+            prepared.run(q, (k, v), out=out, validate=False)
         for scale in scales.values():
             scale.mul_(0.5)
         prepared_graph.replay()
         check(0.09375, 0.5625)
+        # The checked run rejects per-run K/V that differ from the prepared ones.
+        with pytest.raises(ValueError, match="prepared dtype"):
+            prepared.run(q, (k, v.half()), out=out)
     finally:
         resolve_decode_launch_spec.cache_clear()
 

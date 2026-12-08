@@ -109,8 +109,10 @@ groups are refused by `plan()`.
 
 `plan()` binds the single caller-owned byte workspace and fixes `batch_size`,
 `group_size`, head geometry, `block_topk`, `max_seq_len_kv`, dtypes, Q layout
-and `split_kv`. The first eager `run()` binds the tensor ABI, compiles the
-kernels and initializes split-KV state; capture only later runs. Pass the same
+and `split_kv`. The first `run()` binds the tensor ABI and compiles the
+kernels. It may be captured once the same configuration has run eagerly on
+the workspace (as in a capture warmup); preparation is then host-only. K/V are
+launch arguments, so one preparation serves every layer. Pass the same
 `group_size`, `split_kv`, `share_pattern_across_kv_heads` and
 `count_current_block_in_topk` to workspace sizing and `plan()`.
 
@@ -124,11 +126,12 @@ kernels and initializes split-KV state; capture only later runs. Pass the same
   lengths mark inactive requests.
 - `split_kv=False` forces one KV partition and omits reduction scratch
   (typical for prefill); True permits automatic splits (typical for decode).
-- `run(validate=False)` is allowed after a validated run. Shapes, strides,
-  dtypes and alignment must not change; K/V, `kv_scale_factors` and
-  `qo_indptr` must keep their storage, while Q, indexer IDs, tables,
-  per-token metadata and `out` may use replacement storage. Scale overrides
-  are still checked.
+- `run(validate=False)` skips the checks on runs that reuse the prepared plan;
+  preparing a plan (e.g. the first run after `plan()`) always validates. Shapes, strides,
+  dtypes and alignment must not change (K/V may change page count and
+  strides, not contiguity); `qo_indptr` must keep its storage, while Q, K/V,
+  `kv_scale_factors`, indexer IDs, tables, per-token metadata and `out` may
+  use replacement storage. Scale overrides are still checked.
 - One wrapper owns mutable route and split-KV scratch: order its runs on one
   stream. Output and workspace must not overlap any input (unchecked).
 

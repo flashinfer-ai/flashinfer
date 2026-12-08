@@ -122,6 +122,7 @@ class DecodeWorkspaceLayout:
     split_kv_counter: WorkspaceSection
     cu_seqlens_q: WorkspaceSection
     attention_sinks: WorkspaceSection
+    route_order_counter: WorkspaceSection
     uses_split_kv: bool
     total_bytes: int
 
@@ -135,6 +136,7 @@ class DecodeWorkspaceViews:
     split_kv_counter: torch.Tensor
     cu_seqlens_q: torch.Tensor
     attention_sinks: torch.Tensor
+    route_order_counter: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,7 @@ def bind_decode_workspace(
         split_kv_counter=state_view(layout.split_kv_counter),
         cu_seqlens_q=state_view(layout.cu_seqlens_q),
         attention_sinks=state_view(layout.attention_sinks),
+        route_order_counter=state_view(layout.route_order_counter),
     )
 
 
@@ -1212,8 +1215,8 @@ def make_decode_workspace_layout(
 ) -> DecodeWorkspaceLayout:
     """Lay out partials first, then zero-at-rest state.
 
-    The state (Q offsets, sinks, ``scratch_reserve`` split counters) comes
-    last; binding anchors it to the buffer end (see ``_bind_decode_workspace``).
+    The state (Q offsets, sinks, ``scratch_reserve`` split counters, route
+    counter) comes last; binding anchors it to the buffer end (see ``_bind_decode_workspace``).
     ``bf16_separate_partials`` is the config's ``use_bf16_separate_partial_o``
     for outputs whose dtype alone does not imply it (quantized outputs).
     """
@@ -1238,12 +1241,17 @@ def make_decode_workspace_layout(
     split_kv_counter, byte_end = append_workspace_section(
         byte_end, counter_shape, torch.int32, scratch_reserve
     )
+    # The QToken metadata grid's longest-first route counter.
+    route_order_counter, byte_end = append_workspace_section(
+        byte_end, (1,), torch.int32
+    )
     return DecodeWorkspaceLayout(
         partial_o=partial_o,
         partial_stats=partial_stats,
         split_kv_counter=split_kv_counter,
         cu_seqlens_q=cu_seqlens_q,
         attention_sinks=attention_sinks,
+        route_order_counter=route_order_counter,
         uses_split_kv=use_split_kv,
         total_bytes=align_up(byte_end),
     )

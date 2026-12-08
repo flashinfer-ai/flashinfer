@@ -292,14 +292,12 @@ def prepare_batch_decode_plan(
         v_cache.dtype,
         out_dtype,
     )
-    k_sf_cache, v_sf_cache, k_sf_strides, v_sf_strides = (
-        normalize_paged_kv_scale_factors(
-            kv_scale_factors,
-            k_cache=k_cache,
-            logical_head_dim=head_dim,
-            interleaved=nvfp4_interleaved_kv,
-            strided_rows=use_q_token_kv_block_sparse_route,
-        )
+    k_sf_cache, v_sf_cache, _, _ = normalize_paged_kv_scale_factors(
+        kv_scale_factors,
+        k_cache=k_cache,
+        logical_head_dim=head_dim,
+        interleaved=nvfp4_interleaved_kv,
+        strided_rows=use_q_token_kv_block_sparse_route,
     )
     resolved_device, device_index = resolve_cuda_device(query.device)
     validate_runtime_device(resolved_device)
@@ -507,8 +505,13 @@ def prepare_batch_decode_plan(
         ).uses_nvfp4_scale_gather4
     ):
         flat_nvfp4_scale_num_heads = num_kv_heads
-    kv_cache_layout = (
-        detect_kv_cache_layout(
+    detected_kv_cache_layout = None
+    if (
+        use_q_token_kv_block_sparse_route
+        and spec.config.uses_keeps_transformed_kv
+        and query.dtype == torch.bfloat16
+    ):
+        detected_kv_cache_layout = detect_kv_cache_layout(
             k_cache,
             v_cache,
             k_sf_cache,
@@ -517,13 +520,7 @@ def prepare_batch_decode_plan(
             storage_page_size=storage_page_size,
             uses_scale_tensors=spec.config.uses_nvfp4_scale_tensors,
         )
-        if (
-            use_q_token_kv_block_sparse_route
-            and spec.config.uses_keeps_transformed_kv
-            and query.dtype == torch.bfloat16
-        )
-        else "HND"
-    )
+    kv_cache_layout = detected_kv_cache_layout or "HND"
     q_token_sparse_block_size = (
         direct_q1_sparse_block_size if use_q_token_kv_block_sparse_route else 4
     )
@@ -600,13 +597,14 @@ def prepare_batch_decode_plan(
                 )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)
     workspace = bind_decode_workspace(workspace_buffer, layout)
-    # A fused split-KV launch uses a wrapping global completion counter.  The
-    # final arriving CTA restores it to zero, so initialization belongs here,
-    # once, rather than on every prepared-plan run.  The standalone reducer
-    # does not read this counter, but the same initialization is harmless and
-    # keeps one replay contract for every split policy.
-    if layout.uses_split_kv or workspace.split_kv_counter.numel() >= 64:
-        workspace.split_kv_counter.zero_()
+    # The split-KV and route counters are zero at rest (the last CTA of each
+    # launch restores them), so an eager preparation initializes them once.
+    # Preparing inside CUDA graph capture leaves the shared state alone: it
+    # relies on an earlier eager run on this workspace, such as the capture warmup.
+    if not torch.cuda.is_current_stream_capturing():
+        if layout.uses_split_kv or workspace.split_kv_counter.numel() >= 64:
+            workspace.split_kv_counter.zero_()
+        workspace.route_order_counter.zero_()
     from . import PrimsTSBatchDecodePlan
 
     plan = PrimsTSBatchDecodePlan(
@@ -618,11 +616,15 @@ def prepare_batch_decode_plan(
         q_dtype=query.dtype,
         out_dtype=out_dtype,
         head_dim=head_dim,
-        cache=normalized_cache,
-        k_sf_cache=k_sf_cache,
-        v_sf_cache=v_sf_cache,
-        k_sf_strides=k_sf_strides,
-        v_sf_strides=v_sf_strides,
+        kv_layout=kv_layout,
+        kv_dtype=k_cache.dtype,
+        v_dtype=v_cache.dtype,
+        kv_shape=tuple(k_cache.shape[1:]),
+        nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        strided_scale_rows=use_q_token_kv_block_sparse_route,
+        flat_kv=flat_native_kv_tma,
+        flat_kv_scales=flat_nvfp4_scale_num_heads > 0,
+        kv_cache_layout=detected_kv_cache_layout,
         seq_lens_kv=seq_lens_kv,
         qo_indptr=(
             qo_indptr
@@ -633,6 +635,7 @@ def prepare_batch_decode_plan(
         block_table=block_table,
         q_token_kv_block_sparse_page_memberships=q_token_kv_block_sparse_page_memberships,
         workspace=workspace,
+        scale_placeholder=workspace.cu_seqlens_q.view(torch.uint8)[:1],
         compiled_main=compiled_main,
         compiled_reducer=compiled_reducer,
         softmax_scale=softmax_scale,
