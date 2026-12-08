@@ -43,8 +43,10 @@ semantic BSR-block limit, which remains distinct from packed-route capacity.
 A prepare launched with ``use_pdl`` is a programmatic dependent of the grid
 launched immediately before it on the same stream. Each CTA acquires that
 grid before its first global read or write, so the routing inputs and the
-route workspace an earlier attention launch may still read are ordered, and
-releases the PDL-launched attention after its last route store.
+route workspace an earlier attention launch may still read are ordered. Each
+thread releases the PDL-launched attention once its route stores are issued;
+attention's ``griddepcontrol.wait`` returns only after the whole prepare grid
+has completed and its stores are visible.
 """
 
 from dataclasses import dataclass
@@ -79,7 +81,8 @@ class PrepareRoutesBase:
     when every KV head shares a pattern, and sizes the route rows. ``use_pdl``
     launches the prepare as a programmatic dependent of the grid launched
     immediately before it on the same stream, acquires that grid before its
-    first global access, and releases the following grid after its stores.
+    first global access, and releases the following grid from each thread once
+    its stores are issued; the following grid's wait covers the whole prepare.
     """
 
     def __init__(
