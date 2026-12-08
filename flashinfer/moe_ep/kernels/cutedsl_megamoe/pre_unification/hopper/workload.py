@@ -364,6 +364,85 @@ def select_hopper_bf16_push_policy(
     )
 
 
+def select_hopper_fp4_push_policy(
+    workload: Optional[HopperMoeWorkload],
+    *,
+    weight_format: str = "mxfp4",
+    device_name: str = "",
+    generate_c: bool = False,
+    deterministic: bool = False,
+) -> Optional[HopperPushDispatchPolicy]:
+    """Return Push dispatch parameters for low-density Hopper FP4xFP8 inference.
+
+    Shared by SM90 MXFP4 and NVFP4 mixed-input Swap-AB MegaMoE kernels
+    (``fp8_scale_mode='mxfp4_hybrid'``, 1-row FP8 activation TMA gather +
+    4-float32 replicated activation scale push, ``sm_reserve='resident'``).
+
+    Calibrated across EP4 and EP8 on both H100 and H200:
+    - K=128 shapes (when H or I is not divisible by 256): Push wins across
+      T<=4 (mu<=1.0) on both EP4 and EP8.
+    - K=256 shapes with huge per-expert weights (H*I >= 20M): H100 benefits
+      from Push across T<=16 (EP8) / T<=4 (EP4); H200 stays on Pull's
+      cluster=(2,1) K256 kernel to avoid regression.
+    - K=256 shapes with H*I < 20M scale cleanly by ``experts_per_rank``:
+      <=16 local experts -> T<=64; <=32 -> T<=8 (mu<=2.0); >32 -> T<=4 (wide)
+      or T<=2.
+    """
+    if workload is None or generate_c or deterministic or workload.world_size <= 1:
+        return None
+    if weight_format.lower() not in ("mxfp4", "nvfp4"):
+        raise ValueError(f"Unsupported Hopper FP4 weight_format {weight_format!r}")
+    if workload.hidden % 128 != 0 or (2 * workload.intermediate) % 256 != 0:
+        return None
+    mu = workload.mean_tokens_per_expert
+    t = workload.tokens_per_rank
+    can_k256 = (workload.hidden % 256 == 0) and (workload.intermediate % 256 == 0)
+    if not can_k256:
+        if t > 4 or mu > 1.0:
+            return None
+        token_tile = 8
+        tile_k = 128
+    else:
+        tile_k = 256
+        board = classify_hopper_board(device_name)
+        if workload.hidden * workload.intermediate >= 20_000_000:
+            if board != "h100":
+                return None
+            max_t = 16 if workload.world_size >= 8 else 4
+            if t > max_t or mu > 2.0:
+                return None
+            token_tile = 8
+        else:
+            e_local = workload.experts_per_rank
+            if e_local <= 16:
+                if t > 64 or mu > 32.0:
+                    return None
+                token_tile = 8 if mu <= 4.0 else (16 if mu <= 8.0 else 32)
+            elif e_local <= 32:
+                if t > 8 or mu > 2.0:
+                    return None
+                token_tile = 8
+            else:
+                max_t = 4 if workload.hidden > 4096 else 2
+                if t > max_t or mu > 1.0:
+                    return None
+                token_tile = 8
+
+    if t <= 4:
+        data_pushers = 1
+    elif t <= 16:
+        data_pushers = 2
+    else:
+        data_pushers = 4
+    return HopperPushDispatchPolicy(
+        mma_tiler_mnk=(256, token_tile, tile_k),
+        cluster_shape_mnk=(1, 1, 1),
+        sm_reserve="resident",
+        data_pushers=data_pushers,
+        sf_pushers=1,
+    )
+
+
 def select_bf16_forward_geometry(workload: HopperMoeWorkload) -> HopperForwardGeometry:
     """Select by routed rows per expert and matrix width, with K=64.
 

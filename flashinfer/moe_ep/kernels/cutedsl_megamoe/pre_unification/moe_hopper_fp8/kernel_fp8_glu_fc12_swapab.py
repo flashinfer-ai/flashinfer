@@ -1149,11 +1149,12 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         )
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
         if cutlass.const_expr(self.use_fc1_b_row_gather):
-            # Single-row (1, K=128) SW128 descriptor for row-wise TMA gather
-            # from the dense (2 * W * T_max, hidden) activation plane.
+            # Single-row (1, 128) SW128 descriptor (one swizzle atom) for
+            # row-wise TMA gather from the dense (2 * W * T_max, hidden)
+            # activation plane. Works for both K=128 (1 atom) and K=256 (2 atoms).
             activation_2d = activation_gemm[(None, None, 0)]
             gather_b_base = cute.make_layout(
-                (1, self.mma_tiler[2]), stride=(self.mma_tiler[2], 1)
+                (1, 128), stride=(128, 1)
             )
             gather_b_smem_layout = cute.make_composed_layout(
                 cute.make_swizzle(3, 4, 3), 0, gather_b_base
@@ -1163,7 +1164,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
                     cpasync.CopyBulkTensorTileG2SOp(),
                     activation_2d,
                     gather_b_smem_layout,
-                    (1, self.mma_tiler[2]),
+                    (1, 128),
                 )
             )
         else:

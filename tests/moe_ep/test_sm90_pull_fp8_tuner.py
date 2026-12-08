@@ -959,75 +959,75 @@ class TestHopperPushDispatchPolicy:
             wave_aligned_swapab_group_hint,
         )
 
-        # Wide EP8 (E=384, top-6, H=7168, I=3072) blockwise decode: T=1..16 -> Push N8; T>=32 -> Pull.
+        # Wide synthetic EP8 (E=512, K=8, H=6144, I=3584) blockwise decode: T=1..16 -> Push N8; T>=32 -> Pull.
         for t in (1, 2, 4, 8, 16):
-            w = HopperMoeWorkload(t, 6, 8, 384, 7168, 3072)
+            w = HopperMoeWorkload(t, 8, 8, 512, 6144, 3584)
             p = select_hopper_fp8_push_policy(w, scale_mode="blockwise")
             assert p is not None and p.mma_tiler_mnk == (256, 8, 128)
             assert p.sf_pushers == 1
         assert (
             select_hopper_fp8_push_policy(
-                HopperMoeWorkload(32, 6, 8, 384, 7168, 3072), scale_mode="blockwise"
+                HopperMoeWorkload(32, 8, 8, 512, 6144, 3584), scale_mode="blockwise"
             )
             is None
         )
         assert (
             select_hopper_fp8_push_policy(
-                HopperMoeWorkload(64, 6, 8, 384, 7168, 3072), scale_mode="blockwise"
+                HopperMoeWorkload(64, 8, 8, 512, 6144, 3584), scale_mode="blockwise"
             )
             is None
         )
 
-        # Narrow EP8 (E=512, top-10, H=2560, I=640) blockwise decode: T=1..16 -> Push N8; T=32 -> Push N16; T>=64 -> Pull.
+        # Narrow synthetic EP8 (E=256, K=8, H=3072, I=768) blockwise decode: T=1..16 -> Push N8; T=32 -> Push N16; T>=64 -> Pull.
         for t in (1, 2, 4, 8, 16):
             p = select_hopper_fp8_push_policy(
-                HopperMoeWorkload(t, 10, 8, 512, 2560, 640), scale_mode="blockwise"
+                HopperMoeWorkload(t, 8, 8, 256, 3072, 768), scale_mode="blockwise"
             )
             assert p is not None and p.mma_tiler_mnk == (256, 8, 128)
         p32 = select_hopper_fp8_push_policy(
-            HopperMoeWorkload(32, 10, 8, 512, 2560, 640), scale_mode="blockwise"
+            HopperMoeWorkload(32, 8, 8, 256, 3072, 768), scale_mode="blockwise"
         )
         assert p32 is not None and p32.mma_tiler_mnk == (256, 16, 128)
         assert (
             select_hopper_fp8_push_policy(
-                HopperMoeWorkload(64, 10, 8, 512, 2560, 640), scale_mode="blockwise"
+                HopperMoeWorkload(64, 8, 8, 256, 3072, 768), scale_mode="blockwise"
             )
             is None
         )
 
-        # Wide EP8 (H=7168, I=3072, H*I=22M) per_tensor decode: T=1 -> Push N8; T>=2 -> Pull (keeps M128 N8 cga=(1,2)).
+        # Large-weight wide synthetic EP8 (H=6144, I=3584, H*I=22M) per_tensor decode: T=1 -> Push N8; T>=2 -> Pull.
         p_pt = select_hopper_fp8_push_policy(
-            HopperMoeWorkload(1, 6, 8, 384, 7168, 3072), scale_mode="per_tensor"
+            HopperMoeWorkload(1, 8, 8, 512, 6144, 3584), scale_mode="per_tensor"
         )
         assert p_pt is not None and p_pt.mma_tiler_mnk == (256, 8, 128)
         assert p_pt.sf_pushers == 0
         for t in (2, 4, 8, 16, 32):
             assert (
                 select_hopper_fp8_push_policy(
-                    HopperMoeWorkload(t, 6, 8, 384, 7168, 3072), scale_mode="per_tensor"
+                    HopperMoeWorkload(t, 8, 8, 512, 6144, 3584), scale_mode="per_tensor"
                 )
                 is None
             )
 
-        # Smaller wide EP8 (H=7168, I=2048, H*I=14.7M) per_tensor decode: T=1..8 -> Push; T=16 (mu=4) -> Pull.
+        # Smaller wide synthetic EP8 (H=6144, I=1536, H*I=9.4M) per_tensor decode: T=1..8 -> Push; T=16 (mu=4) -> Pull.
         for t in (1, 2, 4, 8):
             assert (
                 select_hopper_fp8_push_policy(
-                    HopperMoeWorkload(t, 8, 8, 256, 7168, 2048), scale_mode="per_tensor"
+                    HopperMoeWorkload(t, 8, 8, 256, 6144, 1536), scale_mode="per_tensor"
                 )
                 is not None
             )
         assert (
             select_hopper_fp8_push_policy(
-                HopperMoeWorkload(16, 8, 8, 256, 7168, 2048), scale_mode="per_tensor"
+                HopperMoeWorkload(16, 8, 8, 256, 6144, 1536), scale_mode="per_tensor"
             )
             is None
         )
 
-        # Narrow EP8 (H=2560) per_tensor decode: T=1..32 -> Push.
+        # Narrow synthetic EP8 per_tensor decode: T=1..32 -> Push.
         for t in (1, 2, 4, 8, 16, 32):
             p_qpt = select_hopper_fp8_push_policy(
-                HopperMoeWorkload(t, 10, 8, 512, 2560, 640), scale_mode="per_tensor"
+                HopperMoeWorkload(t, 8, 8, 256, 3072, 768), scale_mode="per_tensor"
             )
             assert p_qpt is not None and p_qpt.sf_pushers == 0
 
@@ -1048,7 +1048,7 @@ class TestHopperPushDispatchPolicy:
         assert classify_hopper_board("") == "other"
         # Dynamic max_active_clusters scales wave-aligned group_hint for non-132-SM GPUs.
         g_114 = select_fp8_forward_geometry(
-            HopperMoeWorkload(64, 10, 8, 512, 2560, 640),
+            HopperMoeWorkload(64, 8, 8, 256, 3072, 768),
             generate_c=False,
             deterministic=False,
             scale_mode="blockwise",
@@ -1057,7 +1057,7 @@ class TestHopperPushDispatchPolicy:
         assert g_114.group_hint is not None and g_114.group_hint <= 57
         # H200 dense balanced inference selects rank_dedup="both" + reuse_dispatch_warps.
         cp_h200 = select_hopper_fp8_comm_policy(
-            HopperMoeWorkload(16384, 6, 8, 384, 7168, 3072),
+            HopperMoeWorkload(16384, 4, 8, 256, 4096, 2048),
             scale_mode="blockwise",
             device_name="NVIDIA H200",
             gate_up_clamp=10.0,
@@ -1066,14 +1066,14 @@ class TestHopperPushDispatchPolicy:
         assert cp_h200.token_back_mode == "reuse_dispatch_warps"
         # H100 per_tensor dispatch window selects rank_dedup="dispatch".
         cp_h100 = select_hopper_fp8_comm_policy(
-            HopperMoeWorkload(16384, 10, 8, 512, 2560, 640),
+            HopperMoeWorkload(2560, 16, 8, 128, 2048, 512),
             scale_mode="per_tensor",
             device_name="NVIDIA H100 80GB HBM3",
         )
         assert cp_h100.rank_dedup == "dispatch"
         # BF16 H100 stripe rule selects dispatch + stripe=1.
         bf_h100 = select_hopper_bf16_comm_policy(
-            HopperMoeWorkload(8192, 10, 8, 512, 2560, 1024),
+            HopperMoeWorkload(2048, 4, 8, 128, 1536, 768),
             device_name="NVIDIA H100 80GB HBM3",
             inference_dispatch_stripe_rows=1,
         )
@@ -1081,11 +1081,11 @@ class TestHopperPushDispatchPolicy:
         assert bf_h100.rank_source_stripe_rows == 1
 
         # Training / deterministic / single-rank stay Pull.
-        w_small = HopperMoeWorkload(8, 6, 8, 384, 7168, 3072)
+        w_small = HopperMoeWorkload(8, 8, 8, 256, 6144, 1536)
         assert select_hopper_fp8_push_policy(w_small, generate_c=True) is None
         assert select_hopper_fp8_push_policy(w_small, deterministic=True) is None
         assert (
-            select_hopper_fp8_push_policy(HopperMoeWorkload(8, 6, 1, 384, 7168, 3072))
+            select_hopper_fp8_push_policy(HopperMoeWorkload(8, 8, 1, 256, 6144, 1536))
             is None
         )
         with pytest.raises(ValueError, match="inference-only"):
@@ -1093,30 +1093,30 @@ class TestHopperPushDispatchPolicy:
 
         # BF16 decode: narrow T<=4 Push, wide T=1 Push / T>=2 Pull.
         assert (
-            select_hopper_bf16_push_policy(HopperMoeWorkload(4, 10, 8, 512, 2560, 640))
+            select_hopper_bf16_push_policy(HopperMoeWorkload(4, 8, 8, 256, 3072, 768))
             is not None
         )
         assert (
-            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 6, 8, 384, 7168, 3072))
+            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 8, 8, 256, 6144, 1536))
             is not None
         )
         assert (
-            select_hopper_bf16_push_policy(HopperMoeWorkload(2, 6, 8, 384, 7168, 3072))
+            select_hopper_bf16_push_policy(HopperMoeWorkload(2, 8, 8, 256, 6144, 1536))
             is None
         )
 
         # Wave-aligned group hint aligns multi-wave FC1 work to fc1_m.
         gh = wave_aligned_swapab_group_hint(
             max_active_clusters=128,
-            intermediate_gateup=6144,
+            intermediate_gateup=4096,
             tile_m=256,
             token_tile=8,
             cluster_m=1,
-            experts_per_rank=48,
+            experts_per_rank=32,
             mean_tokens_per_expert=1.0,
-            routed_tokens_per_rank=48,
+            routed_tokens_per_rank=32,
         )
-        assert gh > 0 and gh % 24 == 0
+        assert gh > 0 and gh % 16 == 0
 
     def test_shim_config_selects_push_intranode_and_keeps_internode_pull(
         self, monkeypatch
@@ -1130,7 +1130,7 @@ class TestHopperPushDispatchPolicy:
 
         # Intranode EP8 decode -> Push
         cfg_push = resolve_hopper_fp8_mega_moe_config(
-            384, 8, 6, 7168, 3072, 0, 8, fp8_scale_mode="blockwise"
+            256, 8, 8, 3072, 768, 0, 8, fp8_scale_mode="blockwise"
         )
         assert cfg_push.dispatch_mode == "push"
         assert cfg_push.swap_ab is True
@@ -1140,18 +1140,18 @@ class TestHopperPushDispatchPolicy:
         # Env override forces Pull
         monkeypatch.setenv("FLASHINFER_MOE_EP_DISPATCH_MODE", "pull")
         cfg_pull = resolve_hopper_fp8_mega_moe_config(
-            384, 8, 6, 7168, 3072, 0, 8, fp8_scale_mode="blockwise"
+            256, 8, 8, 3072, 768, 0, 8, fp8_scale_mode="blockwise"
         )
         assert cfg_pull.dispatch_mode == "pull"
         monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
 
         # Internode EP16 (GIN) ALWAYS stays Pull even at T=8
         cfg_gin = resolve_hopper_fp8_mega_moe_config(
-            384,
+            256,
             8,
-            6,
-            7168,
+            8,
             3072,
+            768,
             0,
             16,
             fp8_scale_mode="blockwise",
@@ -1163,7 +1163,107 @@ class TestHopperPushDispatchPolicy:
 
         # Training ALWAYS stays Pull
         cfg_train = resolve_hopper_fp8_mega_moe_config(
-            384, 8, 6, 7168, 3072, 0, 8, fp8_scale_mode="blockwise", generate_c=True
+            256, 8, 8, 3072, 768, 0, 8, fp8_scale_mode="blockwise", generate_c=True
         )
         assert cfg_train.dispatch_mode == "pull"
+
+    def test_hopper_fp4_push_policy_and_shim_resolution(self, monkeypatch):
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            HopperMoeWorkload,
+            select_hopper_fp4_push_policy,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+            _resolve_hopper_mxfp4_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_nvfp4 import (
+            _resolve_hopper_nvfp4_mega_moe_config,
+        )
+
+        monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+
+        # K=128 non-256-aligned I synthetic shape: T<=4 Push, T>=8 Pull on both EP4 & EP8.
+        for ep in (4, 8):
+            for t in (1, 2, 4):
+                p = select_hopper_fp4_push_policy(
+                    HopperMoeWorkload(t, 8, ep, 256, 2048, 384), weight_format="nvfp4"
+                )
+                assert p is not None and p.mma_tiler_mnk == (256, 8, 128)
+                assert p.sm_reserve == "resident"
+            assert (
+                select_hopper_fp4_push_policy(
+                    HopperMoeWorkload(8, 8, ep, 256, 2048, 384), weight_format="nvfp4"
+                )
+                is None
+            )
+
+        # K=256 synthetic shape (e_local<=16 @ EP8 -> T<=64; e_local=32 @ EP4 -> T<=8).
+        for t in (1, 8, 32, 64):
+            p = select_hopper_fp4_push_policy(
+                HopperMoeWorkload(t, 8, 8, 128, 3072, 1024), weight_format="mxfp4"
+            )
+            assert p is not None and p.mma_tiler_mnk[2] == 256
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(8, 8, 4, 128, 3072, 1024), weight_format="mxfp4"
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(16, 8, 4, 128, 3072, 1024), weight_format="mxfp4"
+            )
+            is None
+        )
+
+        # K=256 large weight synthetic shape (H*I >= 20M): H100 uses Push; H200 stays Pull.
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(8, 6, 8, 256, 6144, 3584),
+                weight_format="nvfp4",
+                device_name="NVIDIA H100 80GB HBM3",
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(8, 6, 8, 256, 6144, 3584),
+                weight_format="nvfp4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+
+        # Shim resolution: MXFP4 & NVFP4 auto-select Push in decode, Pull when forced or single-rank.
+        import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner as mxfp4_tuner
+
+        monkeypatch.setattr(
+            mxfp4_tuner,
+            "_current_hopper_device_identity",
+            lambda: ("NVIDIA H200", (9, 0), 132),
+        )
+        cfg_mx = _resolve_hopper_mxfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_mx.dispatch_mode == "push"
+        assert cfg_mx.mma_tiler_mnk == (256, 8, 256)
+
+        cfg_nv = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_nv.dispatch_mode == "push"
+        assert cfg_nv.mma_tiler_mnk == (256, 8, 256)
+        assert cfg_nv.nvfp4_fc1_k256_overlap is True
+
+        monkeypatch.setenv("FLASHINFER_MOE_EP_DISPATCH_MODE", "pull")
+        cfg_nv_pull = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_nv_pull.dispatch_mode == "pull"
+        monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
+
+        cfg_ep1 = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 1, gate_up_clamp=10.0
+        )
+        assert cfg_ep1.dispatch_mode == "pull"
 

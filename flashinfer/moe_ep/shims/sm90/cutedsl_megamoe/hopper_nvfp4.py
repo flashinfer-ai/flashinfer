@@ -72,6 +72,7 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
     MegaMoEHopperMxfp4Inputs,
     MegaMoEHopperMxfp4SymmBuffer,
     _allocate_fp4_symm_buffer,
+    _apply_fp4_push_policy,
     _build_fp4_inputs,
     _Mxfp4InputBuffer,
 )
@@ -535,6 +536,14 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
 
         return Sm90MegaMoESwapABNvfp4Fp8Kernel
 
+    @staticmethod
+    def _push_kernel_class():
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.nvfp4_kernels import (
+            Sm90MegaMoESwapABNvfp4Fp8PushKernel,
+        )
+
+        return Sm90MegaMoESwapABNvfp4Fp8PushKernel
+
     def _kernel_extra_kwargs(self) -> Dict[str, Any]:
         return {
             "nvfp4_fc1_k256_overlap": self._nvfp4_fc1_k256_overlap,
@@ -802,6 +811,7 @@ def _resolve_hopper_nvfp4_mega_moe_config(
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperNvfp4Config:
     """Resolve the complete NVFP4 constructor request without allocation."""
     if fc2_act_scale_k is None:
@@ -972,6 +982,25 @@ def _resolve_hopper_nvfp4_mega_moe_config(
         config = dataclasses.replace(
             config, nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap
         )
+    config = cast(
+        MegaMoEHopperNvfp4Config,
+        _apply_fp4_push_policy(
+            config,
+            dispatch_mode=dispatch_mode,
+            manual_selector=manual_selector,
+            knobs=knobs,
+            token_back_mode=token_back_mode,
+            weight_format="nvfp4",
+        ),
+    )
+    if (
+        nvfp4_fc1_k256_overlap is not None
+        and config.dispatch_mode == "push"
+        and config.mma_tiler_mnk[2] == 256
+    ):
+        config = dataclasses.replace(
+            config, nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap
+        )
     return config
 
 
@@ -1017,6 +1046,7 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperNvfp4SymmBuffer:
     """Allocate symmetric inputs and a fused NVFP4 frontend.
 
@@ -1072,6 +1102,7 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
         nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap,
         routing_profile=routing_profile,
         fc2_act_scale_k=fc2_act_scale_k,
+        dispatch_mode=dispatch_mode,
     )
     return _get_symm_buffer_for_hopper_nvfp4_mega_moe_from_resolved_config(config)
 

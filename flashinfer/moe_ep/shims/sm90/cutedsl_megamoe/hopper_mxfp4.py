@@ -30,6 +30,8 @@ epilogue.
 from __future__ import annotations
 
 import dataclasses
+import math
+import os
 import warnings
 from dataclasses import dataclass, field
 from typing import (
@@ -581,6 +583,14 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
 
         return Sm90MegaMoESwapABMxfp4Fp8Kernel
 
+    @staticmethod
+    def _push_kernel_class():
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_megamoe_kernel_fp8 import (
+            Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+        )
+
+        return Sm90MegaMoESwapABMxfp4Fp8PushKernel
+
     def _kernel_extra_kwargs(self) -> Dict[str, Any]:
         return {}
 
@@ -652,64 +662,133 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
             cluster_size
         )
-        group_hint = c.group_hint if c.group_hint is not None else max_active_clusters
         token_padding_block = c.mma_tiler_mnk[1]
 
-        # There is intentionally no conditional class selection or fallback.
-        kernel = self._kernel_class()(
-            mma_tiler_mnk=c.mma_tiler_mnk,
-            cluster_shape_mnk=c.cluster_shape_mnk,
-            use_2cta_instrs=c.use_2cta_instrs,
-            group_hint=group_hint,
-            token_padding_block=token_padding_block,
-            # The activation-SF TMA addresses a token tile as (expert SF base +
-            # tile * N) // N, so every expert's SF base must be a multiple of N.
-            sf_padding_block=-(-SfPaddingBlock // token_padding_block)
-            * token_padding_block,
-            load_balance_mode=c.load_balance_mode,
-            static_expert_shape=static_expert_shape,
-            force_static_sched=c.force_static_sched,
-            clc_bundle_size=c.clc_bundle_size,
-            num_sched_stages=c.num_sched_stages,
-            ab_dtype=_kind_to_cutlass_dtype(c.kind),
-            sf_vec_size=Fp8E8M0SfVecSize,
-            fp8_scale_mode="mxfp4_hybrid",
-            # The kernel derives the h block from mxfp4_fc2_act_scale_k.
-            fp8_accum_mode="1xacc",
-            pingpong=c.pingpong,
-            world_size=c.world_size,
-            local_rank=c.rank,
-            num_topk=c.num_topk,
-            max_tokens_per_rank=c.num_tokens_per_rank,
-            hidden=c.hidden,
-            fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
-            apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
-            token_back_mode=c.resolved_token_back_mode,
-            epi_flag_batch=c.epi_flag_batch,
-            flag_batch=c.flag_batch,
-            gate_up_clamp=self._gate_up_clamp,
-            grouped_token_back=c.grouped_token_back,
-            rank_dedup=c.effective_rank_dedup,
-            combine_format=c.combine_format,
-            active_dispatch_warps=c.active_dispatch_warps,
-            compact_pull_buffer=c.compact_pull_buffer,
-            dispatch_pull_rows=c.dispatch_pull_batch,
-            dispatch_pull_rotate=c.dispatch_pull_rotate,
-            fc1_store_offload=c.fc1_store_offload,
-            fc1_early_done_publish=c.fc1_early_done_publish,
-            fold_producer_warps=c.fold_producer_warps,
-            generate_c=False,
-            mxfp4_fc2_tail_n8=c.fc2_tail_n8,
-            mxfp4_fc1_ready_mode=c.fc1_ready_mode,
-            mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
-            mxfp4_fc2_row_store=c.fc2_row_store,
-            tail_split_pairs=c.tail_split_pairs,
-            **self._kernel_extra_kwargs(),
-        )
+        if c.dispatch_mode == "push":
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                validate_hopper_dispatch_mode,
+                wave_aligned_swapab_group_hint,
+            )
+
+            validate_hopper_dispatch_mode(
+                "push", generate_c=False, deterministic=c.deterministic
+            )
+            eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+            if c.push_sm_reserve in ("all", "resident"):
+                comm_ctas = (
+                    c.world_size + 1 + c.push_sf_pushers + c.push_data_pushers
+                    if c.push_sm_reserve == "all"
+                    else 1 + c.push_sf_pushers + c.push_data_pushers
+                )
+                avail_sms = max(
+                    cluster_size, max_active_clusters * cluster_size - comm_ctas
+                )
+                eff_clusters = min(eff_clusters, avail_sms // cluster_size)
+            group_hint = c.group_hint
+            if group_hint is None:
+                routed_per_rank = c.num_tokens_per_rank * c.num_topk
+                group_hint = wave_aligned_swapab_group_hint(
+                    max_active_clusters=eff_clusters,
+                    intermediate_gateup=c.fc1_out,
+                    tile_m=c.mma_tiler_mnk[0],
+                    token_tile=c.mma_tiler_mnk[1],
+                    cluster_m=c.cluster_shape_mnk[0],
+                    experts_per_rank=c.num_experts_per_rank,
+                    mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                    routed_tokens_per_rank=routed_per_rank,
+                )
+            kernel = self._push_kernel_class()(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                token_padding_block=token_padding_block,
+                sf_padding_block=math.lcm(SfPaddingBlock, token_padding_block),
+                static_expert_shape=static_expert_shape,
+                ab_dtype=_kind_to_cutlass_dtype(c.kind),
+                fp8_scale_mode="mxfp4_hybrid",
+                fp8_accum_mode="1xacc",
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
+                epi_flag_batch=c.epi_flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                sf_pusher_cta_count=c.push_sf_pushers,
+                data_pusher_cta_count=c.push_data_pushers,
+                compact_activation=c.push_compact_activation,
+                use_pdl=c.push_use_pdl,
+                load_balance_mode=c.load_balance_mode,
+                mxfp4_fc2_tail_n8=c.fc2_tail_n8,
+                mxfp4_fc1_ready_mode=c.fc1_ready_mode,
+                mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
+                mxfp4_fc2_row_store=False,
+                **self._kernel_extra_kwargs(),
+            )
+            launch_clusters = eff_clusters
+        else:
+            group_hint = (
+                c.group_hint if c.group_hint is not None else max_active_clusters
+            )
+            # There is intentionally no conditional class selection or fallback.
+            kernel = self._kernel_class()(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                token_padding_block=token_padding_block,
+                # The activation-SF TMA addresses a token tile as (expert SF base +
+                # tile * N) // N, so every expert's SF base must be a multiple of N.
+                sf_padding_block=-(-SfPaddingBlock // token_padding_block)
+                * token_padding_block,
+                load_balance_mode=c.load_balance_mode,
+                static_expert_shape=static_expert_shape,
+                force_static_sched=c.force_static_sched,
+                clc_bundle_size=c.clc_bundle_size,
+                num_sched_stages=c.num_sched_stages,
+                ab_dtype=_kind_to_cutlass_dtype(c.kind),
+                sf_vec_size=Fp8E8M0SfVecSize,
+                fp8_scale_mode="mxfp4_hybrid",
+                # The kernel derives the h block from mxfp4_fc2_act_scale_k.
+                fp8_accum_mode="1xacc",
+                pingpong=c.pingpong,
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
+                token_back_mode=c.resolved_token_back_mode,
+                epi_flag_batch=c.epi_flag_batch,
+                flag_batch=c.flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                grouped_token_back=c.grouped_token_back,
+                rank_dedup=c.effective_rank_dedup,
+                combine_format=c.combine_format,
+                active_dispatch_warps=c.active_dispatch_warps,
+                compact_pull_buffer=c.compact_pull_buffer,
+                dispatch_pull_rows=c.dispatch_pull_batch,
+                dispatch_pull_rotate=c.dispatch_pull_rotate,
+                fc1_store_offload=c.fc1_store_offload,
+                fc1_early_done_publish=c.fc1_early_done_publish,
+                fold_producer_warps=c.fold_producer_warps,
+                generate_c=False,
+                mxfp4_fc2_tail_n8=c.fc2_tail_n8,
+                mxfp4_fc1_ready_mode=c.fc1_ready_mode,
+                mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
+                mxfp4_fc2_row_store=c.fc2_row_store,
+                tail_split_pairs=c.tail_split_pairs,
+                **self._kernel_extra_kwargs(),
+            )
+            launch_clusters = max_active_clusters
 
         mega = self._allocate_compiled_workspace(kernel)
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
-        compile_kwargs["max_active_clusters"] = max_active_clusters
+        compile_kwargs["max_active_clusters"] = launch_clusters
         if c.enable_iket:
             compile_kwargs["options"] = "iket"
         mega.compiled = cute.compile(kernel, **compile_kwargs)
@@ -1123,6 +1202,136 @@ def resolve_hopper_mxfp4_knobs(
     )
 
 
+def _apply_fp4_push_policy(
+    config: MegaMoEHopperMxfp4Config,
+    *,
+    dispatch_mode: Literal["auto", "pull", "push"],
+    manual_selector: bool,
+    knobs: Optional[Any],
+    token_back_mode: Optional[str],
+    weight_format: str,
+) -> MegaMoEHopperMxfp4Config:
+    """Resolve and apply Hopper FP4 Push dispatch overrides onto a validated config."""
+    env_dispatch_mode = (
+        os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    )
+    requested = (
+        env_dispatch_mode
+        if (dispatch_mode == "auto" and env_dispatch_mode in ("auto", "pull", "push"))
+        else dispatch_mode
+    )
+    if requested not in ("auto", "pull", "push"):
+        raise ValueError(
+            f"dispatch_mode must be 'auto', 'pull', or 'push', got {requested!r}"
+        )
+    if requested == "pull":
+        return config
+
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+        select_hopper_fp4_push_policy,
+        validate_hopper_dispatch_mode,
+        workload_from_forward_context,
+    )
+
+    wl = workload_from_forward_context(
+        config.num_tokens_per_rank,
+        num_topk=config.num_topk,
+        world_size=config.world_size,
+        num_total_experts=config.num_total_experts,
+        hidden=config.hidden,
+        intermediate_gateup=2 * config.intermediate,
+    )
+    dev_name = (
+        torch.cuda.get_device_name(torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else ""
+    )
+    push_policy = select_hopper_fp4_push_policy(
+        wl,
+        weight_format=weight_format,
+        device_name=dev_name,
+        generate_c=False,
+        deterministic=config.deterministic,
+    )
+    push_eligible = (
+        config.world_size > 1
+        and not config.deterministic
+        and not manual_selector
+        and not isinstance(knobs, dict)
+        and knobs != "auto"
+        and not config.in_kernel_fc2_reduce
+        and not config.grouped_token_back
+        and config.combine_format == "bf16"
+        and token_back_mode in (None, "epi_warps")
+    )
+    if requested == "push":
+        validate_hopper_dispatch_mode(
+            "push", generate_c=False, deterministic=config.deterministic
+        )
+        use_push = True
+    else:
+        use_push = push_eligible and push_policy is not None
+
+    if not use_push:
+        return config
+
+    t = config.num_tokens_per_rank
+    data_pushers = (
+        push_policy.data_pushers
+        if push_policy is not None
+        else (1 if t <= 4 else (2 if t <= 16 else 4))
+    )
+    sm_reserve: Literal["all", "resident", "none"] = (
+        push_policy.sm_reserve if push_policy is not None else "resident"
+    )
+    updates: Dict[str, Any] = dict(
+        dispatch_mode="push",
+        push_compact_activation=False,
+        push_data_pushers=data_pushers,
+        push_sf_pushers=1,
+        push_sm_reserve=sm_reserve,
+        push_use_pdl=True,
+        dedup_dispatch=False,
+        rank_dedup="off",
+        active_dispatch_warps=1,
+        fold_producer_warps=True,
+        fc1_store_offload=False,
+        fc1_early_done_publish=True,
+        compact_pull_buffer=False,
+        dispatch_pull_batch=1,
+        dispatch_pull_rotate=False,
+        fc2_row_store=False,
+        fc2_tail_n8=False,
+        fc1_ready_mode="tile",
+        tail_split_pairs=False,
+        token_back_mode="epi_warps",
+        load_balance_mode="static",
+    )
+    if not manual_selector and push_policy is not None:
+        updates.update(
+            swap_ab=True,
+            pingpong=False,
+            mma_tiler_mnk=push_policy.mma_tiler_mnk,
+            cluster_shape_mnk=push_policy.cluster_shape_mnk,
+            group_hint=None,
+        )
+    final_tile = updates.get("mma_tiler_mnk", config.mma_tiler_mnk)
+    if hasattr(config, "nvfp4_fc1_k256_overlap"):
+        if final_tile[2] != 256:
+            updates["nvfp4_fc1_k256_overlap"] = False
+            if config.nvfp4_conversion.sf_stages != 0:
+                updates["nvfp4_conversion"] = dataclasses.replace(
+                    config.nvfp4_conversion, sf_stages=0
+                )
+        elif not manual_selector:
+            updates["nvfp4_fc1_k256_overlap"] = True
+            if config.nvfp4_conversion.sf_stages != 0:
+                updates["nvfp4_conversion"] = dataclasses.replace(
+                    config.nvfp4_conversion, sf_stages=0
+                )
+    return dataclasses.replace(config, **updates)
+
+
 @deprecated_aliases(apply_topk_in_fc1="apply_routing_weights_before_fc2")
 def _resolve_hopper_mxfp4_mega_moe_config(
     num_total_experts: int,
@@ -1166,6 +1375,7 @@ def _resolve_hopper_mxfp4_mega_moe_config(
     epi_flag_batch: Tuple[int, int] = (2, 4),
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperMxfp4Config:
     """Resolve the complete MXFP4 constructor request without allocation."""
     if fc2_act_scale_k is None:
@@ -1369,6 +1579,14 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         )
         if not isinstance(config, MegaMoEHopperMxfp4Config):
             raise RuntimeError("MXFP4 knob application changed config type.")
+    config = _apply_fp4_push_policy(
+        config,
+        dispatch_mode=dispatch_mode,
+        manual_selector=manual_selector,
+        knobs=knobs,
+        token_back_mode=token_back_mode,
+        weight_format="mxfp4",
+    )
     return config
 
 
@@ -1415,6 +1633,7 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
     epi_flag_batch: Tuple[int, int] = (2, 4),
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperMxfp4SymmBuffer:
     """Allocate symmetric inputs and a fused Humming MXFP4 frontend.
 
@@ -1468,6 +1687,7 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
         epi_flag_batch=epi_flag_batch,
         routing_profile=routing_profile,
         fc2_act_scale_k=fc2_act_scale_k,
+        dispatch_mode=dispatch_mode,
     )
     return _get_symm_buffer_for_hopper_mxfp4_mega_moe_from_resolved_config(config)
 

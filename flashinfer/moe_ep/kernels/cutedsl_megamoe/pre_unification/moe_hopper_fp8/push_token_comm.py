@@ -247,6 +247,7 @@ class HopperFp8PushTokenComm:
         pdl_first: bool = False,
         elem_bytes: int = 1,
         has_activation_sf: bool = True,
+        sf_cols_override: Optional[int] = None,
         extra_local_tail_reset_specs: Optional[List[_RegionSpec]] = None,
         extra_local_data_specs: Optional[List[_RegionSpec]] = None,
         extra_shared_data_specs: Optional[List[_RegionSpec]] = None,
@@ -300,8 +301,16 @@ class HopperFp8PushTokenComm:
         self.compact_activation = bool(compact_activation)
         self.pdl_first = bool(pdl_first)
 
-        # Blockwise FP32 activation scale layout matches Sm90MegaMoEFp8Kernel.
-        self.logical_sf_cols = _ceil_div(self.hidden, Fp8DispatchScaleAtomK) if self.has_activation_sf else 0
+        # Blockwise FP32 activation scale layout matches Sm90MegaMoEFp8Kernel
+        # (and mxfp4_hybrid passes sf_cols_override=4 for one replicated scale).
+        if self.has_activation_sf:
+            self.logical_sf_cols = (
+                int(sf_cols_override)
+                if sf_cols_override is not None
+                else _ceil_div(self.hidden, Fp8DispatchScaleAtomK)
+            )
+        else:
+            self.logical_sf_cols = 0
         self.sf_uint32_per_token = _round_up(self.logical_sf_cols, 4) if self.has_activation_sf else 4
         self.sf_bytes_per_token = self.sf_uint32_per_token * 4
         self.sf_vec4_cols = self.sf_uint32_per_token // 4

@@ -175,7 +175,7 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
             raise ValueError(
                 "fc2_in_kernel_topk_reduce requires apply_topk_in_fc1=True"
             )
-        if fp8_scale_mode not in ("blockwise", "per_tensor"):
+        if fp8_scale_mode not in ("blockwise", "per_tensor", "mxfp4_hybrid"):
             raise ValueError(f"Unsupported fp8_scale_mode: {fp8_scale_mode!r}")
 
         super().__init__(
@@ -210,8 +210,8 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
         token_tile = self.mma_tiler_mnk[1]
         if token_padding_block % token_tile != 0:
             raise ValueError("Swap-AB token_padding_block must be a multiple of token tile N.")
-        if self.fp8_scale_mode == "blockwise" and sf_padding_block % token_tile != 0:
-            raise ValueError("Swap-AB blockwise sf_padding_block must be a multiple of token tile N.")
+        if self.fp8_scale_mode in ("blockwise", "mxfp4_hybrid") and sf_padding_block % token_tile != 0:
+            raise ValueError("Swap-AB sf_padding_block must be a multiple of token tile N.")
 
         # Enable token-comm hooks & epilogue peer combine, keeping the lean
         # CTA with no in-kernel dispatch warps. For 2 math WGs (384 threads),
@@ -221,7 +221,7 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
         self.enable_token_comm = True
         self.has_in_kernel_dispatch_warps = False
         self.fold_producer_warps = True
-        self.has_activation_sf = self.fp8_scale_mode == "blockwise"
+        self.has_activation_sf = self.fp8_scale_mode in ("blockwise", "mxfp4_hybrid")
         if len(self.epilogue_warp_id) > 4:
             self.reallocate_folded_registers = True
             self.epi_reg_cnt = 224
@@ -237,6 +237,7 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
         self.use_dual_warp_gather_b = (
             bool(use_dual_warp_gather_b)
             and self.use_fc1_b_row_gather
+            and self.mma_tiler[2] == 128
             and rows_per_cta_b >= 4
             and (rows_per_cta_b % 2 == 0)
         )
@@ -259,7 +260,8 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
         self.intermediate_downproj = self.intermediate_gateup // 2
         self.num_total_experts = self.world_size * self.num_experts_per_rank
 
-        logical_fc2_sf_cols = self.intermediate_downproj // Fp8Fc2ActivationScaleK
+        fc2_act_scale_k = getattr(self, "fc2_activation_scale_k", Fp8Fc2ActivationScaleK)
+        logical_fc2_sf_cols = self.intermediate_downproj // fc2_act_scale_k
         self.fc2_activation_sf_storage_cols = _round_up(logical_fc2_sf_cols, 4)
 
         # Compute pool sizes identically to HopperFp8PushTokenComm so extra
@@ -323,11 +325,14 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
             pdl_first=pdl_first,
             elem_bytes=1,
             has_activation_sf=self.has_activation_sf,
+            sf_cols_override=4 if self.fp8_scale_mode == "mxfp4_hybrid" else None,
             extra_local_tail_reset_specs=extra_local_tail_reset,
             extra_local_data_specs=extra_local_data,
             extra_shared_data_specs=extra_shared_data,
         )
         self._tail = HopperPushTail(world_size=self.world_size)
+        self._local_region_specs = self.push_comm._local_region_specs
+        self._shared_region_specs = self.push_comm._shared_region_specs
         self._local_offsets = self.push_comm._local_offsets
         self._shared_offsets = self.push_comm._shared_offsets
         self._local_region_by_name = self.push_comm._local_region_by_name
@@ -636,7 +641,10 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
                 row_ids[r] = Int32(0) - (pad_id_base + local_r)
 
         sB_base_i32 = Int32(sB.iterator.toint())
-        stage_bytes = self.token_tile_size * self.mma_tiler[2]
+        atom_bytes = 128
+        k_atoms = self.mma_tiler[2] // atom_bytes
+        k_block_bytes = self.token_tile_size * atom_bytes
+        stage_bytes = k_atoms * k_block_bytes
         row_bytes = self.mma_tiler[2]
         parity = dual_parity
 
@@ -667,33 +675,40 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
             stage_dst_base = (
                 sB_base_i32
                 + handle.index * Int32(stage_bytes)
-                + cta_row_offset * Int32(row_bytes)
+                + cta_row_offset * Int32(atom_bytes)
             )
             with cute.arch.elect_one():
-                for r in cutlass.range_constexpr(own_rows):
-                    if cutlass.const_expr(self.is_b_mcast):
-                        sm90_tma_load_1row(
-                            tma_atom_fc1_activation,
-                            stage_dst_base + Int32(r * row_bytes),
-                            handle.barrier,
-                            col,
-                            row_ids[r],
-                            mcast_mask=b_mcast_mask,
-                            cache_hint=0x14F0000000000000,
-                        )
-                    else:
-                        sm90_tma_load_1row(
-                            tma_atom_fc1_activation,
-                            stage_dst_base + Int32(r * row_bytes),
-                            handle.barrier,
-                            col,
-                            row_ids[r],
-                            mcast_mask=None,
-                            cache_hint=0x14F0000000000000,
-                        )
+                for ka in cutlass.range_constexpr(k_atoms):
+                    ka_dst_base = stage_dst_base + Int32(ka * k_block_bytes)
+                    ka_col = col + Int32(ka * atom_bytes)
+                    for r in cutlass.range_constexpr(own_rows):
+                        if cutlass.const_expr(self.is_b_mcast):
+                            sm90_tma_load_1row(
+                                tma_atom_fc1_activation,
+                                ka_dst_base + Int32(r * atom_bytes),
+                                handle.barrier,
+                                ka_col,
+                                row_ids[r],
+                                mcast_mask=b_mcast_mask,
+                                cache_hint=0x14F0000000000000,
+                            )
+                        else:
+                            sm90_tma_load_1row(
+                                tma_atom_fc1_activation,
+                                ka_dst_base + Int32(r * atom_bytes),
+                                handle.barrier,
+                                ka_col,
+                                row_ids[r],
+                                mcast_mask=None,
+                                cache_hint=0x14F0000000000000,
+                            )
 
             if cutlass.const_expr(self.has_activation_sf):
-                scale_group_tile = handle.count // Int32(k_tiles_per_scale_group)
+                scale_group_tile = (
+                    Int32(0)
+                    if cutlass.const_expr(self.fp8_scale_mode == "mxfp4_hybrid")
+                    else handle.count // Int32(k_tiles_per_scale_group)
+                )
                 cute.copy(
                     tma_atom_activation_sf,
                     tBgActivationSf_slice[(None, scale_group_tile)],
@@ -1094,3 +1109,50 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
                     )
                 cute.arch.sync_warp()
                 iket.range_pop()
+
+
+from .kernel_mxfp4_fp8_glu_fc12_swapab import (  # noqa: E402
+    Sm90SwapABSwigluMxfp4Fp8Fc12Kernel,
+)
+
+
+class Sm90MegaMoESwapABMxfp4Fp8PushKernel(
+    Sm90MegaMoESwapABFp8PushKernel,
+    Sm90SwapABSwigluMxfp4Fp8Fc12Kernel,
+):
+    """Hopper SM90 packed MXFP4-weight x FP8-activation Swap-AB Push MegaMoE."""
+
+    def __init__(
+        self,
+        *args,
+        mxfp4_fc2_tail_n8: bool = False,
+        mxfp4_fc1_ready_mode: str = "tile",
+        mxfp4_fc2_act_scale_k: int = 64,
+        mxfp4_fc2_row_store: bool = False,
+        **kwargs,
+    ) -> None:
+        from .mxfp4_policy import validate_mxfp4_optional_optimizations
+
+        validate_mxfp4_optional_optimizations(
+            fc2_tail_n8=mxfp4_fc2_tail_n8,
+            fc1_ready_mode=mxfp4_fc1_ready_mode,
+        )
+        if mxfp4_fc2_act_scale_k not in (64, 128):
+            raise ValueError(
+                "mxfp4_fc2_act_scale_k must be 64 or 128, got "
+                f"{mxfp4_fc2_act_scale_k!r}."
+            )
+        if kwargs.setdefault("generate_c", False) is not False:
+            raise ValueError("MXFP4 currently requires generate_c=False")
+        self._mxfp4_fc2_tail_n8 = mxfp4_fc2_tail_n8
+        self._mxfp4_fc1_ready_mode = mxfp4_fc1_ready_mode
+        self._mxfp4_fc2_act_scale_k = mxfp4_fc2_act_scale_k
+        if type(mxfp4_fc2_row_store) is not bool:
+            raise ValueError("mxfp4_fc2_row_store must be a bool")
+        self._mxfp4_fc2_row_store = mxfp4_fc2_row_store
+        self.fc1_ready_mask = mxfp4_fc1_ready_mode == "k256"
+        kwargs.setdefault("fp8_scale_mode", "mxfp4_hybrid")
+        kwargs.setdefault("fp8_accum_mode", "1xacc")
+        kwargs.setdefault("fc2_activation_scale_k", mxfp4_fc2_act_scale_k)
+        super().__init__(*args, **kwargs)
+        self.mxfp4_optimizations = self._resolve_mxfp4_optimizations()
