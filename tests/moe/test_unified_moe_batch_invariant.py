@@ -4252,12 +4252,46 @@ def test_a_pick_is_ranked_and_kept_at_the_calls_hidden_size():
     )  # the runner's last hidden size when none is passed
 
 
+def test_launch_operands_keep_aliases_and_build_copies_per_launch():
+    """``api.launch_operands``: for a weights object a view keeps, a set of operands that aliases the weights' memory is
+    built once per arguments and kept; a set with a tensor that is a copy is marked ``_PER_LAUNCH`` and built at every
+    launch. A weights object no view keeps has its operands built at every call."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+    view = api.MoEWeights(w1, w2).view()
+    w = api.MoEWeights(view["w1i"], view["w2"])
+    calls = []
+
+    def aliasing(w, tag):
+        calls.append(("alias", tag))
+        return w.w1i.permute(1, 2, 0), w.w2.permute(1, 2, 0)
+
+    def copying(w, tag):
+        calls.append(("copy", tag))
+        return w.w1i.permute(1, 2, 0), w.w2.clone()
+
+    api.launch_operands(w, aliasing, "a")
+    api.launch_operands(w, aliasing, "a")
+    assert calls == [("alias", "a")] * 2  # a caller's object: nothing stays with it
+    calls.clear()
+    api.keep_weights(view, api.kept_weights(view, "class")[1], "class", w)
+    assert api.kept_weights(view, "class")[0] is w
+    first = api.launch_operands(w, aliasing, "a")
+    assert api.launch_operands(w, aliasing, "a") is first and len(calls) == 1
+    assert api.launch_operands(w, aliasing, "b") is not first and len(calls) == 2
+    calls.clear()
+    one, two = (api.launch_operands(w, copying, "c") for _ in range(2))
+    assert w._ops[("c",)] is api._PER_LAUNCH and one is not two
+    assert calls == [("copy", "c")] * 2 and one[1] is not two[1]
+
+
 @needs_device
-def test_kept_launch_operands_alias_the_weights_and_copies_are_made_per_launch():
-    """What a kept weights object keeps for the launches aliases the view's tensors (the kernel views of the weights,
-    their flat scale bytes): the prepared view's operands are all kept. A scale buffer that is not contiguous flattens
-    to a copy: that set of operands is built at every launch instead, so a write that moves neither the tensor's version
-    nor its pointer (here through ``.data``) is in the next call's output, as it is for a plain mapping."""
+def test_kept_launch_operands_alias_the_weights():
+    """What a kept weights object keeps for the launches aliases the view's tensors (the kernel views of the weights):
+    the prepared view's operands are all kept. This class flattens no scale bytes; the classes that do test the
+    operand sets built per launch (a set with a copy is never kept)."""
     from flashinfer.fused_moe.batch_invariant import api
 
     T, k, H, I, E = 9, 4, 256, 128, 16
@@ -4267,51 +4301,11 @@ def test_kept_launch_operands_alias_the_weights_and_copies_are_made_per_launch()
     runner = layer.runners[0]
     view = W.get_view(runner.backend_key)
 
-    ref = bits(layer(pack, W))
+    layer(pack, W)
     w = view._kept[2]
     assert w._ops and all(ops is not api._PER_LAUNCH for ops in w._ops.values())
     for ops in w._ops.values():
         assert api._storages(api._tensors_in(ops)) <= w._own
-    scales = ()
-    if not scales:
-        return  # this class keeps no flattened scale bytes
-    for name in scales:
-        sf = view[name]
-        wide = torch.zeros(sf.shape[0], 2 * sf.shape[1], dtype=sf.dtype, device="cuda")
-        gapped = wide[
-            :, : sf.shape[1]
-        ]  # each expert's bytes with a gap after them: not contiguous
-        gapped.copy_(sf)
-        assert not gapped.is_contiguous()
-        view[name] = gapped
-    assert torch.equal(bits(layer(pack, W)), ref)
-    w = view._kept[2]
-    assert api._PER_LAUNCH in w._ops.values()
-    # a graph captured after the eager call records the launch's own copy: its replay follows the write too
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        replayed = layer(pack, W)
-    for name in scales:
-        view[name].data.copy_(
-            view[name].flip(0)
-        )  # the experts' scales exchanged: no version, no pointer moves
-    plain = MoEWeightPack({})
-    plain.prepare_for(
-        runner.backend_key,
-        {
-            n: (t.contiguous().clone() if isinstance(t, torch.Tensor) else t)
-            for n, t in view.items()
-        },
-    )
-    want = bits(_layer(k, E, I)(pack, plain))
-    got = bits(layer(pack, W))
-    assert (
-        view._kept[2] is w
-    )  # the view was not read again: the operands were built for this launch
-    assert torch.equal(got, want) and not torch.equal(got, ref)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(bits(replayed), want)
 
 
 @needs_device
