@@ -309,8 +309,8 @@ class DDTreePrefill:
         )
 
         if attention_backend == "cudnn_ragged":
-            self.attn = BatchPrefillWithRaggedKVCacheWrapper(workspace["attention_float"], kv_layout="NHD",
-                                                             backend="cudnn")  # fmt: skip
+            self.attn: Any = BatchPrefillWithRaggedKVCacheWrapper(workspace["attention_float"], kv_layout="NHD",
+                                                                  backend="cudnn")  # fmt: skip
         else:
             self.attn = BatchPrefillWithPagedKVCacheWrapper(workspace["attention_float"], kv_layout="HND",
                                                             backend="fa2")  # fmt: skip
