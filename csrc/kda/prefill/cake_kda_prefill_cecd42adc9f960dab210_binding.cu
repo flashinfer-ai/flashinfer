@@ -92,6 +92,8 @@ void Run(TensorView a_split_state, TensorView a_map_state_bf16, TensorView a_car
   check_same_device(a_rows, a_split_state, "rows", "split_state");
   check_contiguous(a_row_starts, "row_starts");
   check_same_device(a_row_starts, a_split_state, "row_starts", "split_state");
+  TVM_FFI_CHECK((a_num_heads >= 1LL), ValueError)
+      << KERNEL_NAME << ": requires (num_heads >= 1)";
   TVM_FFI_CHECK(grid_x > 0 && grid_y > 0 && grid_z > 0, ValueError)
       << KERNEL_NAME << ": the grid (" << grid_x << ", " << grid_y << ", " << grid_z << ") must be positive";
   TVM_FFI_CHECK(grid_x <= 2147483647 && grid_y <= 65535 && grid_z <= 65535, ValueError)
