@@ -4489,3 +4489,44 @@ def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
     for c1, c2 in ((good, good), (None, None)):
         out = api.fused_moe(x[:0], ids[:0], wts[:0], w, config1=c1, config2=c2)
         assert out.shape == (0, H)
+
+
+@needs_device
+def test_a_view_tensor_given_another_layout_through_data_is_seen():
+    """A ``.data`` assignment that keeps a view tensor's address and shape and changes its strides (the experts taken at
+    another stride of one buffer) moves neither the version nor the pointer: the kept weights' state reads the shape and
+    the strides too, so the view is read and checked again and the next call computes the new layout's experts, as a
+    plain mapping's does."""
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=149)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+    name = next(
+        n
+        for n, t in view.items()
+        if isinstance(t, torch.Tensor) and tuple(t.shape) == (E, H, I)
+    )
+    g = torch.Generator().manual_seed(151)
+    backing = torch.randn(2 * E, H, I, generator=g).to(torch.bfloat16).cuda()
+    backing[:E] = view[name]
+    view[name] = backing[:E]  # the first E experts of the buffer
+    ref = bits(layer(pack, W))
+    t = view[name]
+    kept = view._kept[2]
+    before = (t._version, t.data_ptr(), tuple(t.shape))
+    t.data = backing[::2]  # every other expert of it: the same address and shape
+    assert (t._version, t.data_ptr(), tuple(t.shape)) == before
+    plain = MoEWeightPack({})
+    plain.prepare_for(
+        runner.backend_key,
+        {
+            n: (v.contiguous().clone() if isinstance(v, torch.Tensor) else v)
+            for n, v in view.items()
+        },
+    )
+    want = bits(_layer(k, E, I)(pack, plain))
+    got = bits(layer(pack, W))
+    assert view._kept[2] is not kept  # read and checked again
+    assert torch.equal(got, want) and not torch.equal(got, ref)

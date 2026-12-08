@@ -222,8 +222,14 @@ _IS_INFERENCE = operator.methodcaller("is_inference")
 
 def _tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
     """What changes when a tensor is changed in place: its version counter (a write, ``resize_``, ``set_``, an in-place
-    transpose or re-stride) and its data pointer (a ``.data`` assignment)."""
-    return tuple(map(_VERSION, tensors)), tuple(map(_DATA_PTR, tensors))
+    transpose or re-stride) and what a ``.data`` assignment replaces without a version: its data pointer, shape and
+    strides (another layout at the same address is another tensor to the kept operands)."""
+    return (
+        tuple(map(_VERSION, tensors)),
+        tuple(map(_DATA_PTR, tensors)),
+        tuple(map(_SHAPE, tensors)),
+        tuple(map(_STRIDE, tensors)),
+    )
 
 
 def _inference_tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
