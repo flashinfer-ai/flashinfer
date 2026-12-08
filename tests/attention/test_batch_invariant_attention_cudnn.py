@@ -669,6 +669,37 @@ def test_batch_composition():
     _assert_same(a, c, "decode batch 30")
 
 
+@pytest.mark.parametrize("d", [64, 128])
+def test_non_causal_packed_prefill_batch_composition(d):
+    """Bidirectional (encoder) prefill on the ragged wrapper: every token sees its whole request. A request's rows are the
+    same bits alone, permuted, duplicated and beside other requests, equal the paged wrapper's, and match fp32."""
+    dtype = torch.bfloat16
+    lengths = (1100, 517, 64, 3, 1, 2049, 700)
+    reqs = _problem(d, dtype, lengths=lengths)
+    full = _full(lengths[:5])
+    reference = _run("ragged", reqs, full, d, dtype, causal=False)
+    for label, segments in {
+        "permuted": full[::-1],
+        "isolated": [full[1]],
+        "single token": [full[4]],
+        "duplicated": [full[0], full[0], full[2]],
+        "other neighbours": [(5, 0, 2049), full[1], (6, 0, 700), full[3]],
+    }.items():
+        _assert_same(
+            reference, _run("ragged", reqs, segments, d, dtype, causal=False), label
+        )
+    _assert_same(
+        reference, _run("prefill", reqs, full, d, dtype, causal=False), "paged"
+    )
+    for r, t in [(0, 0), (0, 1099), (1, 300), (3, 2), (4, 0)]:
+        o_ref, lse_ref = _reference(reqs, d, r, t, causal=False)
+        o, lse = reference[(r, t)]
+        torch.testing.assert_close(o.float(), o_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(
+            lse.float() * math.log(2), lse_ref, atol=2e-2, rtol=2e-2
+        )
+
+
 @pytest.mark.parametrize("variant", ["window", "sinks", "non_causal", "lse_ln"])
 def test_variants(variant):
     d, dtype = 128, torch.bfloat16
