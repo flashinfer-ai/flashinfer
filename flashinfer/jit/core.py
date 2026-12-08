@@ -366,7 +366,9 @@ class JitSpec(abc.ABC):
         """Load the artifact that build() produced; raises on failure.
 
         Called by build_and_load() only after a successful build(), so a
-        failure here is a genuine error, not a cache miss.
+        failure here is a genuine error, not a cache miss. Runs outside
+        the ``lock_path`` lock: loading can block on GPU work owned by
+        another process, so it must never wait on the build lock.
         """
         ...
 
@@ -391,7 +393,11 @@ class JitSpec(abc.ABC):
                 return cached
 
             self._timed_build()
-            return self.load()
+
+        # Load outside the lock on purpose: loading a .so initializes
+        # CUDA modules and can block on GPU work owned by another rank,
+        # while that rank may be waiting on this lock (see #10500).
+        return self.load()
 
     def _timed_build(self) -> None:
         started = time.perf_counter()
@@ -616,7 +622,8 @@ class JitSpecNvcc(JitSpec):
     def _build_and_load_jit_fallback(self) -> Any:
         with FileLock(self.lock_path, thread_local=False):
             self._timed_build()
-            return self.load()
+        # Load outside the lock: see build_and_load().
+        return self.load()
 
     def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
