@@ -4288,7 +4288,10 @@ def test_a_mutable_item_of_the_weight_view_changed_in_place_is_seen():
 def test_kept_weights_follow_a_mutable_item_by_value():
     """``api.kept_weights``: an item that cannot change in place (a scalar, a string, a tuple of such) is not looked at
     again; a list, a dict or a tuple holding one is copied with the kept weights and compared with that copy at every
-    call, and an item that cannot be compared is never trusted."""
+    call, and an item that cannot be compared is never trusted; a view with an item that cannot be copied keeps nothing
+    (it is read and checked at every call, as a plain mapping is)."""
+    import threading
+
     from flashinfer.fused_moe.batch_invariant import api
 
     w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
@@ -4319,6 +4322,9 @@ def test_kept_weights_follow_a_mutable_item_by_value():
     view = api.MoEWeights(w1, w2).view()
     view["params"] = object()  # no equality of its own: a copy never equals it
     assert not keep(view)
+    view = api.MoEWeights(w1, w2).view()
+    view["params"] = [threading.Lock()]  # cannot be copied: no ticket, nothing kept
+    assert api.kept_weights(view, "class") == (None, None) and not keep(view)
     assert api._immutable((1, "a", (2.0, None))) and not api._immutable((1, [2]))
 
 

@@ -288,7 +288,8 @@ def kept_weights(view: Any, key: Any) -> Tuple[Any, Any]:
     view), or ``None`` when nothing is kept, the view changed since, one of its tensors was changed in place or one of
     its other items no longer equals what it was (a list changed in place) -- then with the ticket for
     :func:`keep_weights`: the view's token, its tensors and their state (and how it is taken) and its mutable items,
-    taken before the view is read and checked. A plain mapping keeps nothing (no ticket)."""
+    taken before the view is read and checked. A plain mapping keeps nothing (no ticket), nor does a view with an item
+    that cannot be copied: it is read and checked at every call."""
     if type(view) is not _WeightView:
         return None, None
     token, kept = view._token, view._kept
@@ -299,7 +300,11 @@ def kept_weights(view: Any, key: Any) -> Tuple[Any, Any]:
     state = (
         _inference_tensor_state if any(map(_IS_INFERENCE, tensors)) else _tensor_state
     )
-    return None, (token, tensors, state, state(tensors), _mutable_items(view))
+    try:
+        mutable = _mutable_items(view)
+    except Exception:  # noqa: BLE001 -- an item that cannot be copied cannot be compared later: nothing is kept
+        return None, None
+    return None, (token, tensors, state, state(tensors), mutable)
 
 
 def _tensors_in(obj: Any) -> Iterator[torch.Tensor]:
