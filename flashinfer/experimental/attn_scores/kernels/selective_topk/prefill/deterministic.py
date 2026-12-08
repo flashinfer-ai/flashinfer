@@ -21,6 +21,7 @@ from .bank_local_index import bank_index, store_row_vectors
 from .candidate_readiness import exchange_count, load_count
 from .selection import candidate_score, histogram_add, key_score, score_key
 from .subset_barrier import subset_barrier
+from ...._compile_cache import disk_cached_compile
 
 
 CROSSING_PENDING = 1 << 29
@@ -1020,6 +1021,7 @@ class ScoredOutputSort(OutputSort):
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("output_sort")
 def compile_output_sort(k, words_per_thread=0, score_dtype=None):
     indices = cute.runtime.make_fake_tensor(
         cutlass.Int32,

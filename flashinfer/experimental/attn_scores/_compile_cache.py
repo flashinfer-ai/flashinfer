@@ -56,8 +56,46 @@ def _source_sha256() -> Optional[str]:
         return None
 
 
+def _positional_launch(kernel, call: Callable) -> Callable:
+    """Bind keyword launch arguments to the positions of the kernel's ``__call__``.
+
+    A kernel loaded from disk is a positional TVM-FFI function, while one compiled
+    in process also accepts keywords and fills trailing defaults. Binding here
+    gives both the same calling convention.
+    """
+    parameters = [
+        parameter
+        for parameter in list(inspect.signature(call).parameters.values())[1:]
+        if "Constexpr" not in str(parameter.annotation)
+    ]
+    names = [parameter.name for parameter in parameters]
+    defaults = {
+        parameter.name: parameter.default
+        for parameter in parameters
+        if parameter.default is not inspect.Parameter.empty
+    }
+
+    def launch(*args, **kwargs):
+        values = list(args)
+        for name in names[len(args) :]:
+            if name in kwargs:
+                values.append(kwargs.pop(name))
+            elif name in defaults:
+                values.append(defaults[name])
+            else:
+                raise TypeError(f"missing kernel argument {name!r}")
+        if kwargs:
+            raise TypeError(f"unexpected kernel arguments {sorted(kwargs)}")
+        return kernel(*values)
+
+    return launch
+
+
 def disk_cached_compile(
-    entry: str, *, omit_defaults: tuple[str, ...] = ()
+    entry: str,
+    *,
+    omit_defaults: tuple[str, ...] = (),
+    call: Optional[Callable] = None,
 ) -> Callable[[Callable], Callable]:
     """Cache a compile entry point's kernel on disk, keyed by all its arguments.
 
@@ -66,7 +104,8 @@ def disk_cached_compile(
     entry. An argument whose repr is not stable across processes (an object
     address) cannot key a persistent cache; such a call compiles in process.
     ``omit_defaults`` preserves an existing key when optional scheduling fields
-    are added: only their exact default values may be omitted.
+    are added: only their exact default values may be omitted. ``call`` is the
+    kernel's ``__call__`` when launches pass keyword or defaulted arguments.
     """
 
     def decorate(compile_entry: Callable) -> Callable:
@@ -88,16 +127,95 @@ def disk_cached_compile(
                 )
             )
             if " at 0x" in key:
-                return _compile_in_process(compile_kernel)
-            digest = hashlib.sha256(f"{entry}:{key}".encode()).hexdigest()[:32]
-            return build_and_load_cute_dsl_kernel(
-                _MODULE,
-                f"{entry}_{digest}",
-                compile_kernel,
-                _source_files(),
-                source_sha256=_source_sha256(),
-            )
+                kernel = _compile_in_process(compile_kernel)
+            else:
+                digest = hashlib.sha256(f"{entry}:{key}".encode()).hexdigest()[:32]
+                kernel = build_and_load_cute_dsl_kernel(
+                    _MODULE,
+                    f"{entry}_{digest}",
+                    compile_kernel,
+                    _source_files(),
+                    source_sha256=_source_sha256(),
+                )
+            return kernel if call is None else _positional_launch(kernel, call)
 
         return wrapper
 
     return decorate
+
+
+_PACKAGE = __name__.rpartition(".")[0]
+
+
+def _stable_key(value, runtime: bool, depth: int = 0) -> Optional[str]:
+    """Render a compile input as process-independent text, or None if it cannot.
+
+    Kernel attributes are compile-time state and key by value. Launch arguments
+    (``runtime=True``) are dynamic scalars and tensors: a scalar keys by its type
+    and a tensor by the DSL's pointer-free ``__cache_key__`` (dtype, alignment
+    and layout). Objects from outside this package are not covered by the source
+    hash, so they do not key a persistent kernel.
+    """
+    if depth > 8:
+        return None
+    if value is None or isinstance(value, (bool, str)):
+        return repr(value)
+    if isinstance(value, (int, float)):
+        return type(value).__name__ if runtime else repr(value)
+    if isinstance(value, type):
+        return f"{value.__module__}.{value.__qualname__}"
+    if isinstance(value, (tuple, list)):
+        items = [_stable_key(item, runtime, depth + 1) for item in value]
+        return None if None in items else f"({','.join(items)})"
+    if isinstance(value, dict):
+        fields = [
+            (str(name), _stable_key(item, runtime, depth + 1))
+            for name, item in sorted(value.items())
+        ]
+        if any(text is None for _, text in fields):
+            return None
+        return "{" + ",".join(f"{name}:{text}" for name, text in fields) + "}"
+    cache_key = getattr(value, "__cache_key__", None)
+    if cache_key is not None:
+        return _stable_key(cache_key, False, depth + 1)
+    cls = type(value)
+    name = f"{cls.__module__}.{cls.__qualname__}"
+    if runtime:
+        from cuda.bindings.driver import CUstream
+        from cutlass.base_dsl.typing import Numeric
+
+        # Dynamic DSL scalars and the launch stream contribute only their type;
+        # any other DSL object, such as a tensor without a layout key, is unkeyed.
+        if isinstance(value, (Numeric, CUstream)):
+            return name
+    if not cls.__module__.startswith(_PACKAGE) or not hasattr(value, "__dict__"):
+        return None
+    state = _stable_key(vars(value), False, depth + 1)
+    return None if state is None else f"{name}{state}"
+
+
+def compile_runtime_kernel(
+    kernel, args: tuple, options: str, compile_fn: Callable[[], object]
+):
+    """Cache a kernel compiled against runtime arguments, without TVM-FFI.
+
+    The key is the kernel's class and attributes, the compile options, and the
+    type or layout of every launch argument. Inputs that cannot be keyed
+    stably compile in process.
+    """
+    kernel_key = _stable_key(kernel, False)
+    args_key = _stable_key(args, True)
+    if kernel_key is None or args_key is None:
+        return _compile_in_process(compile_fn)
+    digest = hashlib.sha256(f"{kernel_key}|{options}|{args_key}".encode()).hexdigest()[
+        :32
+    ]
+    return build_and_load_cute_dsl_kernel(
+        # Raw and TVM-FFI exports must not share a module directory.
+        f"{_MODULE}_raw",
+        f"{type(kernel).__name__}_{digest}",
+        compile_fn,
+        _source_files(),
+        enable_tvm_ffi=False,
+        source_sha256=_source_sha256(),
+    )

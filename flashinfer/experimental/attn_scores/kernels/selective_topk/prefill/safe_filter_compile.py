@@ -13,9 +13,11 @@ import functools
 import cutlass
 import cutlass.cute as cute
 from ..api import DTYPES
+from ...._compile_cache import disk_cached_compile
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("filter")
 def compile_filter(
     qkv,
     k,

@@ -752,9 +752,10 @@ class _CapacitySelectiveTopKPlan:
             if self._qkv_dtype in ("mxfp4", "mxfp8")
             else self._scales
         )
+        key_scales = scales.flatten()
         tensors = (
             state.weights.flatten(),
-            scales.flatten(),
+            key_scales,
             self._q_scale.flatten() if self._q_scale is not None else self._starts,
             state.active_shape,
             state.physical_kv_indptr,
@@ -799,7 +800,14 @@ class _CapacitySelectiveTopKPlan:
                 self._metadata_flags.numel(),
                 top_k=self.top_k,
             )
-        args = tuple(from_dlpack(tensor, assumed_align=4) for tensor in tensors)
+        # K scales follow the pool's extent; a dynamic layout keeps that extent
+        # out of the compiled kernel and its cache key.
+        args = tuple(
+            from_dlpack(tensor, assumed_align=4).mark_layout_dynamic()
+            if tensor is key_scales
+            else from_dlpack(tensor, assumed_align=4)
+            for tensor in tensors
+        )
         self._metadata_args[self._pool_key(keys)] = args
         if self._candidate_capacity:
             import cutlass
