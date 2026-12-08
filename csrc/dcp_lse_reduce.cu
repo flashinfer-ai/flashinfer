@@ -32,6 +32,16 @@ void CheckNccl(ncclResult_t result, const char* operation) {
   TORCH_CHECK(result == ncclSuccess, operation, ": ", ncclGetErrorString(result));
 }
 
+template <typename Memory>
+size_t WindowOffset(Memory* memory) {
+  if constexpr (requires { memory->get_window_offset(); }) {
+    return memory->get_window_offset();
+  } else {
+    // Older PyTorch windows start at the data buffer, without a signal-pad prefix.
+    return memory->get_offset();
+  }
+}
+
 template <typename T, bool BaseE, bool RowDistributed>
 void launch_fused_impl(const T* partial_o, const float* partial_lse, unsigned char* workspace,
                        ncclWindow_t window, size_t signal_window_offset,
@@ -204,7 +214,8 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
   TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % 16 == 0,
               "workspace must be 16-byte aligned");
   const size_t payload_offset = PayloadOffset(cp_size);
-  TORCH_CHECK((nccl_hdl->get_window_offset() + payload_offset) % 16 == 0,
+  const size_t window_base_offset = WindowOffset(nccl_hdl);
+  TORCH_CHECK((window_base_offset + payload_offset) % 16 == 0,
               "payload offset within the NCCL symmetric window must be 16-byte aligned");
 
   const size_t workspace_bytes = static_cast<size_t>(workspace.numel());
@@ -229,7 +240,6 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
   const size_t rows_per_slot = static_cast<size_t>(cp_size) * max_tokens * local_heads;
   const size_t slot_out_bytes = rows_per_slot * head_dim * partial_o.element_size();
   const size_t slot_lse_bytes = rows_per_slot * sizeof(float);
-  const size_t window_base_offset = nccl_hdl->get_window_offset();
   const size_t signal_window_offset = window_base_offset + kMetadataBytes;
   const size_t out_region_window_offset = window_base_offset + payload_offset;
   const size_t lse_region_window_offset = out_region_window_offset + kNumSlots * slot_out_bytes;
