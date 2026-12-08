@@ -11307,6 +11307,7 @@ def _b12x_gemm_fp4_runner(
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
         _select_default_dense_gemm_plan,
+        _select_default_fp4_tile_k,
     )
 
     from ..cute_dsl.utils import torch_to_cutlass_dtype
@@ -11320,7 +11321,12 @@ def _b12x_gemm_fp4_runner(
 
     def _default_dense_plan(m, n, real_k, device):
         return _select_default_dense_gemm_plan(
-            m, n, real_k, get_device_sm_count(device), expected_m=m
+            m,
+            n,
+            real_k,
+            get_device_sm_count(device),
+            expected_m=m,
+            allow_small_m_fp4=True,
         )
 
     class B12xFp4GemmRunner(TunableRunner):
@@ -11423,6 +11429,13 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
             ) = tactic
 
+            # A small-M tile holds the whole batch in one M tile. The tuner maps
+            # a live M down to its bucket, so the winner of bucket 16 or 32 is
+            # also handed M up to 31 or 63; those use the default plan for M.
+            if mma_tiler_mn[0] < 64 and m > mma_tiler_mn[0]:
+                plan = _default_dense_plan(m, n, real_k, a.device)
+                mma_tiler_mn, swap_ab = plan.mma_tiler_mn, plan.swap_ab
+
             # TMA requires 16-byte output rows, also for cached/tuned tactics.
             use_tma_store = (
                 use_tma_store is not False and n % (128 // c_cutlass_dtype.width) == 0
@@ -11435,6 +11448,11 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            # Small-M tiles run deeper K stages; None keeps the kernel default.
+            tile_k = _select_default_fp4_tile_k(
+                mma_tiler_mn, real_k, sf_vec_size=sf_vec_size, swap_ab=swap_ab
+            )
+
             cache_key = (
                 sf_vec_size,
                 mma_tiler_mn,
@@ -11445,6 +11463,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                tile_k,
             )
 
             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
@@ -11453,6 +11472,7 @@ def _b12x_gemm_fp4_runner(
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
+                tile_k=tile_k,
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
