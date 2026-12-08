@@ -883,6 +883,26 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te
     return input_tensor.view(M, K // blockK, blockK).permute(1, 0, 2).contiguous()
 
 
+@functools.lru_cache(maxsize=None)
+def make_cutlass_fused_moe_tuning_config(tune_max_num_tokens: int) -> TuningConfig:
+    """Build the autotuning config for ``cutlass_fused_moe``.
+
+    Kept at module scope so it can be unit-tested without building the CUTLASS
+    module. The result is cached per ``tune_max_num_tokens`` so repeated calls
+    return the same object, which the autotuner relies on for stable cache keys.
+    """
+    return TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                (0,),
+                (0,),
+                get_hybrid_num_tokens_buckets(tune_max_num_tokens),
+                make_hybrid_bucket_mapper(tune_max_num_tokens),
+            ),
+        )
+    )
+
+
 @functools.cache
 def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = False):
     if backend in ("120", "121"):
@@ -1204,18 +1224,8 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             )
 
         @classmethod
-        @functools.lru_cache(maxsize=None)
         def refine_tuning_config(cls, tune_max_num_tokens: int) -> TuningConfig:
-            return TuningConfig(
-                dynamic_tensor_specs=(
-                    DynamicTensorSpec(
-                        (0,),
-                        (0,),
-                        get_hybrid_num_tokens_buckets(tune_max_num_tokens),
-                        make_hybrid_bucket_mapper(tune_max_num_tokens),
-                    ),
-                )
-            )
+            return make_cutlass_fused_moe_tuning_config(tune_max_num_tokens)
 
     @register_custom_op(
         "flashinfer::cutlass_fused_moe",
