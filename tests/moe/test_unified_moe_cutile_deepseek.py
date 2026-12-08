@@ -47,6 +47,19 @@ def _quantize_weight(weight):
     return (weight.float() / expanded).clamp(-448, 448).to(torch.float8_e4m3fn), scale
 
 
+def _vary_block_scales(weight, generator):
+    """Scale each 128x128 block by its own power of two in [2^-6, 2^2].
+
+    The E4M3 payload is unchanged and the FP32 block scales then span up to
+    256x, so a wrong N-block, K-block, or transposed scale index fails the
+    comparison. The range keeps the RMS weight within about 2x of the original.
+    """
+    experts, n, k = weight.shape
+    exponent = torch.randint(-6, 3, (experts, n // 128, k // 128), generator=generator)
+    factor = (2.0**exponent).to(weight.device, weight.dtype)
+    return weight * factor.repeat_interleave(128, 1).repeat_interleave(128, 2)
+
+
 def _block_matmul(x, weight, weight_scale, a8):
     if a8:
         tiles = x.float().reshape(x.shape[0], -1, 128)
@@ -129,8 +142,9 @@ def _case(a8, activation, tokens=7, hidden=256, inter=256):
         * 0.04
     )
     w2 = torch.randn(4, hidden, inter, device="cuda", dtype=torch.bfloat16) * 0.04
-    q1, s1 = _quantize_weight(w1)
-    q2, s2 = _quantize_weight(w2)
+    generator = torch.Generator().manual_seed(41)
+    q1, s1 = _quantize_weight(_vary_block_scales(w1, generator))
+    q2, s2 = _quantize_weight(_vary_block_scales(w2, generator))
     checkpoint = q1, s1, q2, s2
     act = MoEActivationPack(x, None, ids, scores)
     runner, weights = _runner(a8, activation, act, checkpoint)
