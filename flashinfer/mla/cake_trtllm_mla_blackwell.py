@@ -824,10 +824,14 @@ class _SplitKvDirectFrom(NamedTuple):
 # quarter-value split.  The start need not be a tuning-bucket edge: the
 # ``backend="auto"`` memo keys keep the side of it a max_seq_len is on.  A device
 # that is not listed never selects the program.
-# PENDING_D1_RANGE_BASIS: the measured basis of these starts (direct program).
+# Same-node 6-round CUPTI cold-L2 A/B on B200 (sm_100a, 148 SMs) and GB300
+# (sm_103a, 152 SMs) across kv=128..16384 (92 sink cells each, FP64 acc 92/92)
+# measured the direct program faster than both vquarter and vhalf at every KV
+# length down to kv=128 (0 regressions; B200 2.19x vs vquarter / 1.44x vs vhalf,
+# GB300 2.06x vs vquarter / 1.39x vs vhalf), so it starts at max_seq_len=1.
 _SPLITKV_DIRECT_FROM: dict[tuple[str, int], _SplitKvDirectFrom] = {
-    ("sm_100a", 148): _SplitKvDirectFrom(max_seq_len=512, rows=38),
-    ("sm_103a", 152): _SplitKvDirectFrom(max_seq_len=512, rows=39),
+    ("sm_100a", 148): _SplitKvDirectFrom(max_seq_len=1, rows=38),
+    ("sm_103a", 152): _SplitKvDirectFrom(max_seq_len=1, rows=39),
 }
 # Most query rows of a one-split direct launch (the binding's
 # CAKE_SPLITKV_DIRECT_MAX_ROWS): the program's output element offsets are 32-bit.
