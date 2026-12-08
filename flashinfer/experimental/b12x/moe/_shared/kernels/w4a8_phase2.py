@@ -882,12 +882,16 @@ class W4A8MaterializedPhase2Kernel:
             if cutlass.const_expr(self.direct_routes):
                 m_half = Int32(0)
                 source_m_tile = source_half
-                expert_idx = task_expert[source_m_tile].to(Int32)
-                valid_rows = Int32(1)
-                if expert_idx < Int32(0):
-                    valid_rows = Int32(0)
-                if expert_idx >= Int32(down_alpha.shape[0]):
-                    valid_rows = Int32(0)
+                # Direct routes read the router ids (int32 or int64): check the
+                # stored width before narrowing, so 1 << 32 is not expert 0.
+                stored_expert = Int64(task_expert[source_m_tile])
+                expert_idx = Int32(0)
+                valid_rows = Int32(0)
+                if stored_expert >= Int64(0) and stored_expert < Int64(
+                    down_alpha.shape[0]
+                ):
+                    expert_idx = Int32(stored_expert)
+                    valid_rows = Int32(1)
             else:
                 m_half = source_half % Int32(self.source_halves)
                 source_m_tile = source_half // Int32(self.source_halves)
