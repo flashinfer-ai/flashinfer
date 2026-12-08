@@ -22,6 +22,7 @@ from datetime import timedelta
 import pytest
 
 from ._mpi_launch import adopt_mpi_launch
+from ._prims_eligibility import unavailable_prims_case
 
 _PG_TIMEOUT = timedelta(minutes=60)
 _BACKENDS = ["nvlink_one_sided", "cake", "nvlink_two_sided"]
@@ -396,6 +397,22 @@ def _split_candidate(quant_pair, prims_ts):
     return CuteDslConfig()
 
 
+def _skip_unavailable_prims_case(quant_pair, capabilities):
+    import torch
+    import torch.distributed as dist
+    from flashinfer.prims_ts.utils import is_prims_ts_arch_available
+
+    local_capability = torch.cuda.get_device_capability()
+    local_native = local_capability != (10, 7) or is_prims_ts_arch_available(
+        *local_capability
+    )
+    native_support = [None] * len(capabilities)
+    dist.all_gather_object(native_support, local_native)
+    reason = unavailable_prims_case(quant_pair, capabilities, native_support)
+    if reason:
+        pytest.skip(reason)
+
+
 def _fused_moe_split_config(
     comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
 ):
@@ -490,6 +507,8 @@ def test_split_layer_quantizes_tokens_before_dispatch(backend, quant_pair, prims
             and (major, minor) == (10, 7)
         ):
             pytest.skip("CuTe-DSL W4A8 does not support SM107")
+    if prims_ts:
+        _skip_unavailable_prims_case(quant_pair, capabilities)
     _backend_config(backend)
     num_tokens, hidden, intermediate = 16, 1024, 512
     num_experts = 4 * world_size
@@ -579,10 +598,15 @@ def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypa
         pytest.skip("Prims-TS needs nvidia-cutlass-dsl with cutlass.experimental")
     quant_pair = ("MXFP4", "MXFP8")
     candidate = _split_candidate(quant_pair, prims_ts=True)
-    major, minor = torch.cuda.get_device_capability()
-    if not candidate.supported(major * 10 + minor):
-        pytest.skip(f"{type(candidate).__name__} does not support SM{major}{minor}")
     rank, world_size = _init_dist()
+    capabilities = [None] * world_size
+    torch.distributed.all_gather_object(
+        capabilities, torch.cuda.get_device_capability()
+    )
+    for major, minor in capabilities:
+        if not candidate.supported(major * 10 + minor):
+            pytest.skip(f"{type(candidate).__name__} does not support SM{major}{minor}")
+    _skip_unavailable_prims_case(quant_pair, capabilities)
     comm = _backend_config("nvlink_one_sided", sync_protocol=sync_protocol)
     num_tokens, hidden, intermediate = 16, 1024, 512
     num_experts = 4 * world_size
