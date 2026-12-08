@@ -59,7 +59,14 @@ from flashinfer.tllm_enums import (
 )
 
 from ..moe_utils import validate_cute_dsl_moe_situ_config
-from .moe_w4a16_utils import decode_nvfp4_fragment_to_bf16
+from .moe_w4a16_utils import (
+    _HAS_DIRECT_FP4_TO_BF16_CVT,
+    decode_prq2_fragment_to_bf16,
+    decode_prq2_fragment_to_bf16_lean,
+    decode_prq1_fragment_to_bf16,
+    prq2_scale_bf16x2,
+    decode_nvfp4_fragment_to_bf16,
+)
 from .utils import (
     blk_reduce_bf16,
     fmin,
@@ -75,6 +82,9 @@ _iket: Any = None
 
 _NVFP4_SCALE_GRANULARITY_M = 1
 _NVFP4_SCALE_GRANULARITY_K = 16
+# PRQ2/PRQ1 A16: the G128 scales of up to 4 x this many K tiles are preloaded per tile
+# into registers (four bytes per word); longer K keeps one scale load per K tile.
+_PRQ2_MAX_SCALE_WORDS = 8
 _TMA_CACHE_HINT_EVICT_FIRST = 0x12F0000000000000
 _TMA_CACHE_HINT_EVICT_LAST = 0x14F0000000000000
 _SCHED_BROADCAST_BANK_SIZE = 8
@@ -107,6 +117,86 @@ def _mbarrier_wait_acquire_cluster(
         "P1, [$0], $1, 10000000;\n\t"
         "@P1 bra.uni DONE;\n\tbra.uni LAB_WAIT;\n\tDONE:\n\t}",
         "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_shared_v4(address, *, loc=None, ip=None):
+    """One 128-bit shared load at an absolute shared address."""
+    i32 = ir.IntegerType.get_signless(32)
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([i32, i32, i32, i32]),
+        [Int32(address).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return [
+        Int32(llvm.extractvalue(i32, result, [i], loc=loc, ip=ip)) for i in range(4)
+    ]
+
+
+@dsl_user_op
+def _ld_shared_b32(address, *, loc=None, ip=None):
+    """One 32-bit shared load at an absolute shared address."""
+    return Int32(
+        llvm.inline_asm(
+            ir.IntegerType.get_signless(32),
+            [Int32(address).ir_value(loc=loc, ip=ip)],
+            "ld.shared.b32 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_shared_u8(address, *, loc=None, ip=None):
+    """One zero-extended byte load at an absolute shared address."""
+    return Int32(
+        llvm.inline_asm(
+            ir.IntegerType.get_signless(32),
+            [Int32(address).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u8 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bulk_copy_g2s(dst, src, size, mbar, *, loc=None, ip=None):
+    """cp.async.bulk of `size` bytes (16-byte aligned) from global `src` to the
+    absolute shared address `dst`; completes `size` transaction bytes on `mbar`
+    after raising its expected transaction count by `size`."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(src).ir_value(loc=loc, ip=ip),
+            Int32(size).ir_value(loc=loc, ip=ip),
+            Int32(mbar).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [$3], $2;\n"
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
+        "r,l,r,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -312,8 +402,31 @@ class Sm100W4A16GroupedGemmKernel:
         gather_input: bool = False,
         gather_top_k: int = 1,
         enable_iket: bool = False,
+        prq2_weights: bool = False,
+        prq1_weights: bool = False,
+        prq1_codebook: str = "lcg64",
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
+        # PRQ2: operand A is int32 seed pairs [E, N, K/16] (16 weights each) and
+        # signed G128 E4M3 scales [E, N, K/128]. The seeds take the raw E2M1
+        # stage; the transform warps expand them (no stored E2M1 copy).
+        # PRQ1 (1 bit, G128 scales): uint16 seeds [E, N, K/16] (16 weights each,
+        # lcg64), read as int32 seed pairs [E, N, K/32]; same G128 scales. It
+        # uses the PRQ2 seed path; one 16-byte chunk holds 128 weights, not 64.
+        self.prq2_weights = prq2_weights or prq1_weights
+        self.prq1_weights = prq1_weights
+        # PRQ1 codebook: "lcg64" (default) or "dual32" (same storage).
+        if prq1_codebook not in ("lcg64", "dual32"):
+            raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
+        self.prq1_dual32 = bool(prq1_weights) and prq1_codebook == "dual32"
+        self.seed_chunk_k = 128 if prq1_weights else 64
+        if prq1_weights and (
+            not _HAS_DIRECT_FP4_TO_BF16_CVT or transform_fragment_size % 32
+        ):
+            raise ValueError(
+                "PRQ1 W1A16 needs the direct E2M1 -> BF16 conversion (CUDA >= 13.2) "
+                "and transform fragments of a multiple of 32 values"
+            )
         self.enable_iket = enable_iket
         if enable_iket:
             # Compile with options="iket" to collect these optional ranges.
@@ -584,6 +697,8 @@ class Sm100W4A16GroupedGemmKernel:
             or self.use_fused_finalize
             or not self.m_cluster_aligned
             or self.transform_a_source != tcgen05.OperandSource.TMEM
+            # PRQ seeds and scales are planned per 128-row tile.
+            or self.prq2_weights
         ):
             return 1
         m, k = self.problem_mk
@@ -758,7 +873,25 @@ class Sm100W4A16GroupedGemmKernel:
             1,
             cute.rank(tArA_transform_store),
         )
+        cA_frag = None
+        if cutlass.const_expr(self.prq2_weights):
+            # (row, k) of every element this thread transforms, in the same
+            # partition as tArA_load (MMA, TMEM copy, warpgroup K split, fragment).
+            cA = cute.make_identity_tensor(
+                (self.cta_tile_shape_mnk[0], self.mma_tiler[2])
+            )
+            tCcA = tiled_mma.get_slice(0).partition_A(cA)
+            reg2tmem = tcgen05.make_tmem_copy(
+                copy_atom_a_transform, transform_destination[(None, None, None, 0)]
+            )
+            tAcA = reg2tmem.get_slice(transform_tidx).partition_S(tCcA)
+            tAcA = cute.logical_divide(
+                tAcA, (None, None, None, blocks_per_transform_group)
+            )[(None, None, None, (None, transform_group_idx))]
+            cA_frag = cute.flat_divide(tAcA, transform_tiler)
+            cA_frag = cute.group_modes(cA_frag, 1, cute.rank(cA_frag))
         return (
+            cA_frag,
             dst_copy_a,
             tAsA_input,
             tAsA_transform,
@@ -803,6 +936,74 @@ class Sm100W4A16GroupedGemmKernel:
             a_load2trans_pipeline.consumer_release(cur_a_load2trans_consumer_state)
         trans2mma_pipeline.producer_commit(trans2mma_producer_state)
 
+    def _seed_words(self) -> int:
+        """Seed int32 words per row and K tile (16 for PRQ2, 8 for PRQ1)."""
+        return 4 * self.mma_tiler[2] // self.seed_chunk_k
+
+    def _seed_stage_layout(self, stages: int = 0):
+        """(words, 128 rows[, stages]) int32 seed stage, row-major with the TMA
+        swizzle of the row width (64B for 16 words, 32B for 8 words). As for the
+        other TMA shared layouts here, the swizzle bits are byte-address bits."""
+        words = self._seed_words()
+        shape: tuple[int, ...] = (words, 128)
+        stride: tuple[int, ...] = (1, words)
+        if stages:
+            shape, stride = shape + (stages,), stride + (16 * self.mma_tiler[2],)
+        return cute.make_composed_layout(
+            cute.make_swizzle(int(log2(words // 4)), 4, 3),
+            0,
+            cute.make_layout(shape, stride=stride),
+        )
+
+    @cute.jit
+    def _seed_offset(self, row, chunk, word):
+        """Byte offset of seed word `word` of 16-byte chunk `chunk` of `row` in
+        a seed stage: the TMA 64B/32B swizzle XORs the chunk index (address
+        bits 4..) with address bits 7.."""
+        words = self._seed_words()
+        offset = row * (4 * words) + chunk * 16
+        offset = offset ^ (((offset >> 7) & (words // 4 - 1)) << 4)
+        return offset + word * 4
+
+    def _prq2_scale_block(self, prq2_scales, k_tile_cnt: int):
+        """Static plan of the PRQ2/PRQ1 per-tile scale copy.
+
+        Returns (rows, groups, seed_bytes, stage_bytes, bulk). The scales of one
+        128-row tile are one contiguous block of rows x groups bytes. With
+        ``bulk`` the weight TMA warp copies that block into the unused end of the
+        tile's first raw weight stage (one cp.async.bulk counted on the stage's
+        barrier), so the transform warps read their scales from shared memory.
+        """
+        rows = cute.size(prq2_scales, mode=[0])
+        groups = cute.size(prq2_scales, mode=[1])
+        seed_bytes = 128 * self.mma_tiler[2] * 16 // self.seed_chunk_k
+        stage_bytes = 64 * self.mma_tiler[2]
+        # A cluster padded past the last row tile (m_cluster_aligned False) gets
+        # tiles that start beyond the expert's rows: keep the guarded loads there.
+        bulk = (
+            self.cta_tile_shape_mnk[0] == 128
+            and self.m_cluster_aligned
+            and rows % 128 == 0
+            and k_tile_cnt <= 4 * _PRQ2_MAX_SCALE_WORDS
+            and seed_bytes + 128 * groups <= stage_bytes
+        )
+        return rows, groups, seed_bytes, stage_bytes, bulk
+
+    @cute.jit
+    def _load_prq2_scale(
+        self,
+        prq2_scales: cute.Tensor,
+        row: cutlass.Int32,
+        group: cutlass.Int32,
+        expert: cutlass.Int32,
+    ) -> cutlass.Int32:
+        """Signed G128 scale byte of (row, group); rows past N and groups past K
+        give 0 (their seeds arrive zero-filled from TMA)."""
+        scale = cutlass.Int32(0)
+        if (row < prq2_scales.shape[0]) & (group < prq2_scales.shape[1]):
+            scale = cutlass.Int32(prq2_scales[row, group, expert])
+        return scale
+
     @cute.jit
     def _transform_tile(
         self,
@@ -823,6 +1024,11 @@ class Sm100W4A16GroupedGemmKernel:
         consumed_k: cutlass.Constexpr[int],
         transform_group_idx: cutlass.Int32,
         m_tiles_per_unit: cutlass.Constexpr[int] = 1,
+        cA_frag: Optional[cute.Tensor] = None,
+        seeds_address: cutlass.Int32 = 0,
+        prq2_scales: Optional[cute.Tensor] = None,
+        expert: cutlass.Int32 = 0,
+        m0: cutlass.Int32 = 0,
     ) -> tuple[pipeline.PipelineState, pipeline.PipelineState]:
         k_tile_cnt = cute.ceil_div(consumed_k, self.mma_tiler[2])
         num_stages = k_tile_cnt * m_tiles_per_unit
@@ -845,6 +1051,51 @@ class Sm100W4A16GroupedGemmKernel:
             peek_trans2mma_empty_status = trans2mma_pipeline.producer_try_acquire(
                 trans2mma_producer_state
             )
+        # PRQ2/PRQ1: a thread's fragments of one K tile lie in one G128 group (its
+        # warpgroup's 128-wide K half), so it needs one scale byte per K tile. Every
+        # K tile ends with mbarrier arrives (release), which wait for all earlier
+        # loads, so a global load inside the K loop costs its full latency in every
+        # K tile. Load the scales of all K tiles once per tile instead, packed four
+        # per register; the K loop then selects its byte without memory access.
+        prq2_preload = self.prq2_weights and k_tile_cnt <= 4 * _PRQ2_MAX_SCALE_WORDS
+        prq2_scale_words = []
+        if cutlass.const_expr(prq2_preload):
+            prq2_first = cA_frag[(0, 0)]
+            prq2_row = m0 + prq2_first[0]
+            _, prq2_groups, prq2_seed_bytes, prq2_stage_bytes, prq2_bulk = (
+                self._prq2_scale_block(prq2_scales, k_tile_cnt)
+            )
+            prq2_block_address = cutlass.Int32(0)
+            if cutlass.const_expr(prq2_bulk):
+                # The block arrives with the tile's first weight stage.
+                a_load2trans_pipeline.consumer_wait(
+                    a_load2trans_consumer_state, peek_load2trans_full_status
+                )
+                prq2_block_address = (
+                    seeds_address
+                    + a_load2trans_consumer_state.index * prq2_stage_bytes
+                    + prq2_seed_bytes
+                    + prq2_first[0] * prq2_groups
+                )
+            for w in cutlass.range_constexpr((k_tile_cnt + 3) // 4):
+                word = cutlass.Uint32(0)
+                for j in cutlass.range_constexpr(4):
+                    if cutlass.const_expr(4 * w + j < k_tile_cnt):
+                        group = ((4 * w + j) * self.mma_tiler[2] + prq2_first[1]) // 128
+                        byte = cutlass.Int32(0)
+                        if cutlass.const_expr(prq2_bulk):
+                            # Groups past K (K tail) decode to zero.
+                            if group < prq2_groups:
+                                byte = _ld_shared_u8(prq2_block_address + group)
+                        else:
+                            byte = self._load_prq2_scale(
+                                prq2_scales, prq2_row, group, expert
+                            )
+                        word = word | (
+                            (cutlass.Uint32(byte) & cutlass.Uint32(0xFF))
+                            << cutlass.Uint32(8 * j)
+                        )
+                prq2_scale_words.append(word)
 
         for _stage in cutlass.range(0, num_stages, 1, unroll=1):
             _k_tile = _stage
@@ -877,7 +1128,86 @@ class Sm100W4A16GroupedGemmKernel:
             if cutlass.const_expr(0 < tail_k <= self.mma_tiler[2] - group_k):
                 transform_valid = _k_tile < transform_k_tiles
             cur_a_load2trans_consumer_state = a_load2trans_consumer_state.clone()
-            if transform_valid:
+            if cutlass.const_expr(self.prq2_weights):
+                if transform_valid:
+                    # Seeds of this stage sit in the row-major shared seed stage.
+                    stage_address = (
+                        seeds_address
+                        + a_load2trans_consumer_state.index * (64 * self.mma_tiler[2])
+                    )
+                    fragment = cute.size(transform_tiler)
+                    scale = cutlass.Int32(0)
+                    if cutlass.const_expr(prq2_preload):
+                        word = prq2_scale_words[0]
+                        for w in cutlass.range_constexpr(1, len(prq2_scale_words)):
+                            if (_k_tile >> 2) == w:
+                                word = prq2_scale_words[w]
+                        scale = cutlass.Int32(
+                            (word >> (cutlass.Uint32(_k_tile & 3) * cutlass.Uint32(8)))
+                            & cutlass.Uint32(0xFF)
+                        )
+                    else:
+                        first = cA_frag[(0, 0)]
+                        scale = self._load_prq2_scale(
+                            prq2_scales,
+                            m0 + first[0],
+                            (_k_tile * self.mma_tiler[2] + first[1]) // 128,
+                            expert,
+                        )
+                    scale_bf16x2 = cutlass.Uint32(0)
+                    if cutlass.const_expr(_HAS_DIRECT_FP4_TO_BF16_CVT):
+                        scale_bf16x2 = prq2_scale_bf16x2(scale)
+                    for idx in cutlass.range_constexpr(cute.size(tArA_load, mode=[1])):
+                        if cutlass.const_expr(
+                            idx == cute.size(tArA_load, mode=[1]) - 1
+                        ):
+                            a_load2trans_consumer_state.advance()
+                            if a_load2trans_consumer_state.count < num_stages:
+                                peek_load2trans_full_status = (
+                                    a_load2trans_pipeline.consumer_try_wait(
+                                        a_load2trans_consumer_state
+                                    )
+                                )
+                        pairs = []
+                        ck = self.seed_chunk_k
+                        if cutlass.const_expr(fragment % ck == 0):
+                            # Four seed words of one row are one 16-byte chunk.
+                            for quad in cutlass.range_constexpr(fragment // ck):
+                                coord = cA_frag[(ck * quad, idx)]
+                                pairs.extend(
+                                    _ld_shared_v4(
+                                        stage_address
+                                        + self._seed_offset(coord[0], coord[1] // ck, 0)
+                                    )
+                                )
+                        for chunk in cutlass.range_constexpr(
+                            0 if fragment % ck == 0 else fragment // (ck // 4)
+                        ):
+                            coord = cA_frag[((ck // 4) * chunk, idx)]
+                            pairs.append(
+                                _ld_shared_b32(
+                                    stage_address
+                                    + self._seed_offset(
+                                        coord[0],
+                                        coord[1] // ck,
+                                        (coord[1] % ck) // (ck // 4),
+                                    )
+                                )
+                            )
+                        if cutlass.const_expr(self.prq1_weights):
+                            decoded = decode_prq1_fragment_to_bf16(
+                                pairs, scale_bf16x2, dual32=self.prq1_dual32
+                            )
+                        elif cutlass.const_expr(_HAS_DIRECT_FP4_TO_BF16_CVT):
+                            decoded = decode_prq2_fragment_to_bf16_lean(
+                                pairs, scale_bf16x2
+                            )
+                        else:
+                            decoded = decode_prq2_fragment_to_bf16(pairs, scale)
+                        tArA_transform_store[(None, idx)].store(decoded)
+                else:
+                    a_load2trans_consumer_state.advance()
+            elif transform_valid:
                 scale_stage_coord = (None,) * (cute.rank(tSsS_trans) - 1) + (
                     a_load2trans_consumer_state.index,
                 )
@@ -1243,6 +1573,21 @@ class Sm100W4A16GroupedGemmKernel:
         stream: cuda.CUstream,
     ):
         """Build logical tensors over FlashInfer's packed NVFP4 storage."""
+        seeds = prq2_scales = None
+        if cutlass.const_expr(self.prq2_weights):
+            seeds = cute.make_tensor(
+                cute.recast_ptr(weight_ptr, dtype=cutlass.Int32),
+                cute.make_ordered_layout(
+                    (m, k // (self.seed_chunk_k // 4), self.group_count),
+                    order=(1, 0, 2),
+                ),
+            )
+            prq2_scales = cute.make_tensor(
+                cute.recast_ptr(weight_sf_ptr, dtype=cutlass.Uint8),
+                cute.make_ordered_layout(
+                    (m, k // 128, self.group_count), order=(1, 0, 2)
+                ),
+            )
         weights = cute.make_tensor(
             weight_ptr,
             cute.make_ordered_layout((m, k, self.group_count), order=(1, 0, 2)),
@@ -1314,6 +1659,8 @@ class Sm100W4A16GroupedGemmKernel:
             sched_counter,
             max_active_clusters,
             stream,
+            seeds,
+            prq2_scales,
         )
 
     @cute.jit
@@ -1333,6 +1680,8 @@ class Sm100W4A16GroupedGemmKernel:
         sched_counter: Optional[cute.Tensor],
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
+        seeds: Optional[cute.Tensor] = None,
+        prq2_scales: Optional[cute.Tensor] = None,
     ):
         """Configure and launch the grouped GEMM."""
         self.a_dtype: type[cutlass.Numeric] = a.element_type
@@ -1442,6 +1791,36 @@ class Sm100W4A16GroupedGemmKernel:
         )
 
         self.num_tma_load_bytes_a_scale = a_copy_size + a_scale_copy_size
+        tma_atom_seed = tma_seeds = None
+        if cutlass.const_expr(self.prq2_weights):
+            if cutlass.const_expr(
+                self.use_2cta_instrs
+                or self.is_a_mcast
+                or self.cta_tile_shape_mnk[0] != 128
+            ):
+                raise ValueError("PRQ W2A16/W1A16 supports one-CTA M128 tiles only")
+            # Row-major seed stage: one TMA row per weight row (64 bytes for PRQ2,
+            # 32 for PRQ1), with the 64B/32B swizzle so that one thread per row
+            # reads its 16-byte chunks without bank conflicts (_seed_offset).
+            # A 16-byte box row (the previous chunk-major stage) made 4x (PRQ2)
+            # or 2x (PRQ1) more TMA requests per stage and bounded small-batch decode.
+            # It reuses the raw E2M1 stage storage.
+            seeds_by_row = cute.make_tensor(
+                seeds.iterator,
+                cute.make_layout(
+                    (seeds.shape[1], seeds.shape[0], seeds.shape[2]),
+                    stride=(1, seeds.stride[0], seeds.stride[2]),
+                ),
+            )
+            tma_atom_seed, tma_seeds = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                seeds_by_row,
+                self._seed_stage_layout(),
+                (self._seed_words(), 128),
+            )
+            self.num_tma_load_bytes_a_scale = (
+                128 * self.mma_tiler[2] * 16 // self.seed_chunk_k
+            )
         self.num_tma_load_bytes_b = b_copy_size * cute.size(tiled_mma.thr_id.shape)
         self.tile_sched_params, grid = self._compute_grid(
             c,
@@ -1543,6 +1922,9 @@ class Sm100W4A16GroupedGemmKernel:
             self.c_smem_layout_staged,
             self.epi_tile,
             self.tile_sched_params,
+            tma_atom_seed,
+            tma_seeds,
+            prq2_scales,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1583,6 +1965,9 @@ class Sm100W4A16GroupedGemmKernel:
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
+        tma_atom_seed: Optional[cute.CopyAtom] = None,
+        tma_seeds: Optional[cute.Tensor] = None,
+        prq2_scales: Optional[cute.Tensor] = None,
     ):
         """Run the persistent W4A16 grouped GEMM."""
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -1769,6 +2154,21 @@ class Sm100W4A16GroupedGemmKernel:
         sS_tma = cute.make_tensor(sS_input.iterator, scale_tma_smem_layout)
         sA_transform_input = sA_input
         sS_transform_input = sS_input
+        sSeeds = None
+        seeds_address = cutlass.Int32(0)
+        if cutlass.const_expr(self.prq2_weights):
+            # One seed stage (128 rows x K/4 bytes) fits in one raw E2M1 stage
+            # (128 rows x K/2 bytes); stage s keeps the raw stage's base address.
+            seeds_address = cutlass.Int32(sA_input.iterator.toint())
+            sSeeds = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.Int32,
+                    sA_input.iterator.toint(),
+                    cute.AddressSpace.smem,
+                    assumed_align=1024,
+                ),
+                self._seed_stage_layout(self.num_load2trans_stage),
+            )
         # Prepared 16-row groups already match each epilogue warp's TMEM rows.
         if cutlass.const_expr(self.gated and self.gated_weight_group_size == 64):
             # Pair 16-row up/gate slices during decode so each epilogue warp
@@ -1897,6 +2297,19 @@ class Sm100W4A16GroupedGemmKernel:
             cute.group_modes(tCgS, 0, 3),
         )
         tSsS = cute.filter_zeros(tSsS)
+        tSsSeed = tSgSeed = None
+        if cutlass.const_expr(self.prq2_weights):
+            # (words, 128, k tiles, m tiles, experts)
+            gSeed = cute.local_tile(
+                tma_seeds, (self._seed_words(), 128), (None, None, None)
+            )
+            tSsSeed, tSgSeed = cpasync.tma_partition(
+                tma_atom_seed,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sSeeds, 0, 2),
+                cute.group_modes(gSeed, 0, 2),
+            )
         tSgS = cute.filter_zeros(tSgS)
 
         # TMA load B partition_S/D
@@ -2505,6 +2918,16 @@ class Sm100W4A16GroupedGemmKernel:
                 a_load2trans_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.num_load2trans_stage
                 )
+                prq2_rows = prq2_groups = prq2_seed_bytes = prq2_stage_bytes = 0
+                prq2_bulk = False
+                if cutlass.const_expr(self.prq2_weights):
+                    (
+                        prq2_rows,
+                        prq2_groups,
+                        prq2_seed_bytes,
+                        prq2_stage_bytes,
+                        prq2_bulk,
+                    ) = self._prq2_scale_block(prq2_scales, k_tile_cnt)
                 if cutlass.const_expr(self.enable_pdl and self.fuse_activation):
                     with cute.arch.elect_one():
                         if cutlass.const_expr(self.gather_input):
@@ -2564,25 +2987,68 @@ class Sm100W4A16GroupedGemmKernel:
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_pop()
                                 _iket.range_push("weight_tma_issue")
-                            cute.copy(
-                                tma_atom_a,
-                                tAgA_slice[(None, _k_tile)],
-                                tAsA[(None, a_load2trans_producer_state.index)],
-                                tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
-                                    a_load2trans_producer_state
-                                ),
-                                mcast_mask=a_full_mcast_mask,
-                                cache_policy=cutlass.Int64(_TMA_CACHE_HINT_EVICT_FIRST),
-                            )
-                            cute.copy(
-                                tma_atom_s,
-                                tSgS_slice_filtered[(None, _k_tile)],
-                                tSsS[(None, a_load2trans_producer_state.index)],
-                                tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
-                                    a_load2trans_producer_state
-                                ),
-                                mcast_mask=s_full_mcast_mask,
-                            )
+                            if cutlass.const_expr(self.prq2_weights):
+                                # PRQ keeps one M tile per unit (one-CTA M128).
+                                if cutlass.const_expr(prq2_bulk):
+                                    # The tile's scale block rides on its first stage.
+                                    if _k_tile == 0:
+                                        with cute.arch.elect_one():
+                                            _bulk_copy_g2s(
+                                                seeds_address
+                                                + a_load2trans_producer_state.index
+                                                * prq2_stage_bytes
+                                                + prq2_seed_bytes,
+                                                prq2_scales.iterator.toint()
+                                                + cutlass.Int64(
+                                                    work_tile.group_idx * prq2_rows
+                                                    + mma_tile_m * 128
+                                                )
+                                                * cutlass.Int64(prq2_groups),
+                                                128 * prq2_groups,
+                                                a_load2trans_pipeline.producer_get_barrier(
+                                                    a_load2trans_producer_state
+                                                ).toint(),
+                                            )
+                                cute.copy(
+                                    tma_atom_seed,
+                                    tSgSeed[
+                                        (
+                                            None,
+                                            _k_tile,
+                                            mma_tile_m,
+                                            work_tile.group_idx,
+                                        )
+                                    ],
+                                    tSsSeed[(None, a_load2trans_producer_state.index)],
+                                    tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
+                                        a_load2trans_producer_state
+                                    ),
+                                    cache_policy=cutlass.Int64(
+                                        _TMA_CACHE_HINT_EVICT_FIRST
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_a,
+                                    tAgA_slice[(None, _k_tile)],
+                                    tAsA[(None, a_load2trans_producer_state.index)],
+                                    tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
+                                        a_load2trans_producer_state
+                                    ),
+                                    mcast_mask=a_full_mcast_mask,
+                                    cache_policy=cutlass.Int64(
+                                        _TMA_CACHE_HINT_EVICT_FIRST
+                                    ),
+                                )
+                                cute.copy(
+                                    tma_atom_s,
+                                    tSgS_slice_filtered[(None, _k_tile)],
+                                    tSsS[(None, a_load2trans_producer_state.index)],
+                                    tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
+                                        a_load2trans_producer_state
+                                    ),
+                                    mcast_mask=s_full_mcast_mask,
+                                )
                             a_load2trans_pipeline.producer_commit(
                                 a_load2trans_producer_state
                             )
@@ -2767,6 +3233,7 @@ class Sm100W4A16GroupedGemmKernel:
             accumulators = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
 
             (
+                cA_frag,
                 dst_copy_a,
                 tAsA_input,
                 tAsA_transform,
@@ -2829,6 +3296,11 @@ class Sm100W4A16GroupedGemmKernel:
                     mA_mkl.shape[1],
                     transform_group_idx,
                     self.m_tiles_per_unit,
+                    cA_frag,
+                    seeds_address,
+                    prq2_scales,
+                    work_tile.group_idx,
+                    work_tile.cta_coord_m * 128,
                 )
                 # Advance to next tile
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)

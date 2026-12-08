@@ -87,6 +87,9 @@ from ...quantization.nvfp4_quantization_utils import (
 )
 from ...utils import supported_compute_capability
 from .moe_utils import (
+    canonicalize_prq_name,
+    deprecated_alias_property,
+    take_deprecated_kwarg,
     moe_output_memset_inplace,
     moe_sort,
     normalize_cute_dsl_moe_activation_type,
@@ -135,7 +138,7 @@ def _intermediate_c_dtype(output_dtype: torch.dtype) -> str:
 
 
 def _canonicalize_quant_mode(quant_mode: str) -> str:
-    quant_mode = quant_mode.lower()
+    quant_mode = canonicalize_prq_name(quant_mode.lower(), "quant_mode")
     if quant_mode == "nvfp4":
         warnings.warn(
             "quant_mode='nvfp4' is deprecated; use quant_mode='w4a4' instead.",
@@ -144,6 +147,24 @@ def _canonicalize_quant_mode(quant_mode: str) -> str:
         )
         return "w4a4"
     return quant_mode
+
+
+def _check_prq2_supported(
+    quant_mode: str, swap_ab: bool, device: Union[str, torch.device]
+) -> None:
+    """PRQ seeds decode into operand A of the SM100/SM103 swap-AB (A4) and
+    W4A16 (A16) kernels."""
+    if quant_mode not in ("prq2_w2a4", "prq1_w1a4", "prq2_w2a16", "prq1_w1a16"):
+        return
+    if not swap_ab:
+        raise ValueError(f"quant_mode={quant_mode!r} requires swap_ab=True")
+    device = torch.device(device)
+    if (
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3))
+    ):
+        raise ValueError(f"quant_mode={quant_mode!r} requires SM100 or SM103")
 
 
 def _check_clamped_relu2_supported(
@@ -687,6 +708,9 @@ def _moe_core_impl(
     gemm1_use_clc_scheduler: bool = True,
     gemm2_use_clc_scheduler: bool = False,
     swap_ab: bool = False,
+    prq2_operand_a: Optional[Union[str, Tuple[str, str]]] = None,
+    gemm1_epilogue_warps: int = 4,
+    nrv2_operand_a: Optional[Union[str, Tuple[str, str]]] = None,
 ) -> torch.Tensor:
     """Core MoE implementation shared by functional and wrapper APIs.
 
@@ -780,6 +804,10 @@ def _moe_core_impl(
     Returns:
         Output tensor [num_tokens, hidden_size].
     """
+    weight_dtype = canonicalize_prq_name(weight_dtype, "weight_dtype")
+    prq2_operand_a = take_deprecated_kwarg(
+        "nrv2_operand_a", nrv2_operand_a, "prq2_operand_a", prq2_operand_a, None
+    )
     activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
     is_mxfp8 = x.dtype == torch.float8_e4m3fn
     if weight_dtype is None:
@@ -794,8 +822,23 @@ def _moe_core_impl(
             if probe_weight is not None and probe_weight.dtype == torch.float8_e4m3fn
             else "float4_e2m1fn"
         )
-    if weight_dtype not in ("float4_e2m1fn", "float8_e4m3fn"):
+    if weight_dtype not in (
+        "float4_e2m1fn",
+        "float8_e4m3fn",
+        "prq2",
+        "prq1",
+        "prq1_dual32",
+    ):
         raise ValueError(f"Unsupported weight_dtype {weight_dtype!r}")
+    if weight_dtype in ("prq2", "prq1", "prq1_dual32") and (
+        is_mxfp8 or not swap_ab or localized_weights
+    ):
+        # PRQ2 seeds decode into operand A of the swap-AB kernels only.
+        raise ValueError("PRQ2 weights require NVFP4 activations and swap_ab=True")
+    if weight_dtype in ("prq2", "prq1", "prq1_dual32") and any(
+        w.shape[0] != num_local_experts for w in (w1_weight, w2_weight)
+    ):
+        raise ValueError("PRQ seeds must have num_local_experts experts")
     if weight_dtype == "float8_e4m3fn" and not is_mxfp8:
         raise ValueError("MXFP8 weights require MXFP8 (float8_e4m3fn) activations")
     weight_elems_per_byte = 2 if weight_dtype == "float4_e2m1fn" else 1
@@ -1016,10 +1059,21 @@ def _moe_core_impl(
             "k_steps": gemm1_k_steps,
             "use_clc_scheduler": gemm1_use_clc_scheduler,
         }
+        if gemm1_epilogue_warps != 4:
+            gemm1_options["epilogue_warps"] = gemm1_epilogue_warps
         gemm2_options: Dict[str, Any] = {
             "k_steps": gemm2_k_steps,
             "use_clc_scheduler": gemm2_use_clc_scheduler,
         }
+        if weight_dtype in ("prq2", "prq1", "prq1_dual32"):
+            # One placement for both GEMMs, or a (gemm1, gemm2) pair.
+            operand_a = (
+                (prq2_operand_a, prq2_operand_a)
+                if prq2_operand_a is None or isinstance(prq2_operand_a, str)
+                else tuple(prq2_operand_a)
+            )
+            gemm1_options["prq2_operand_a"] = operand_a[0]
+            gemm2_options["prq2_operand_a"] = operand_a[1]
     else:
         gather_gemm = blockscaled_contiguous_gather_grouped_gemm_act_fusion
         finalize_gemm = blockscaled_contiguous_grouped_gemm_finalize_fusion
@@ -1564,6 +1618,8 @@ class CuteDslMoEWrapper:
         swap_ab: bool = False,
         *,
         routing_weights_before_fc2: bool = False,
+        prq1_codebook: str = "dual32",
+        nrv1_codebook: Optional[str] = None,
     ):
         r"""Configure the CuTe-DSL block-scaled fused-MoE wrapper.
 
@@ -1649,9 +1705,16 @@ class CuteDslMoEWrapper:
             weighting. Requires W4A4, ClampedRelu2, BF16 output,
             ``tile_size=128``, ``sf_vec_size=16`` and ``swap_ab=False``.
             Per-token scales are unsupported. See :func:`cute_dsl_fused_moe`.
+        prq1_codebook : str
+            PRQ1 seed expansion for ``quant_mode="prq1_w1a4"``: ``"dual32"``
+            (default) or ``"lcg64"``; see :func:`cute_dsl_fused_moe`. Ignored
+            by the other quant modes.
         """
         activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         quant_mode = _canonicalize_quant_mode(quant_mode)
+        prq1_codebook = take_deprecated_kwarg(
+            "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "dual32"
+        )
         validate_cute_dsl_moe_clamped_relu2_config(activation, clamped_relu2_limit)
         validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
         _check_clamped_relu2_supported(activation, quant_mode, device)
@@ -1688,6 +1751,12 @@ class CuteDslMoEWrapper:
         self.use_fused_finalize = use_fused_finalize
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
+        if prq1_codebook not in ("lcg64", "dual32"):
+            raise ValueError(
+                f"prq1_codebook={prq1_codebook!r} needs 'lcg64' or 'dual32'"
+            )
+        self.prq1_codebook = prq1_codebook if quant_mode == "prq1_w1a4" else "lcg64"
+        _check_prq2_supported(quant_mode, swap_ab, device)
         if swap_ab:
             from ..prepare import _cute_dsl_gated_weight_group_size
 
@@ -1725,7 +1794,7 @@ class CuteDslMoEWrapper:
         self._runner: Optional[CuteDslFusedMoERunner] = None
         self._per_token_runner: Optional[CuteDslFusedMoERunner] = None
         self._w4a16_runner: Optional[CuteDslFusedMoEW4A16Runner] = None
-        if quant_mode in ("w4a4", "w4a8", "mxfp8"):
+        if quant_mode in ("w4a4", "w4a8", "mxfp8", "prq2_w2a4", "prq1_w1a4"):
             wrapper_ref = weakref.ref(self)
 
             def _forward_with_tactic_weak(*args, **kwargs):
@@ -1759,6 +1828,7 @@ class CuteDslMoEWrapper:
                 routing_weights_before_fc2=routing_weights_before_fc2,
                 quant_mode=quant_mode,
                 swap_ab=swap_ab,
+                prq1_codebook=self.prq1_codebook,
             )
             if quant_mode == "w4a4" and not routing_weights_before_fc2:
                 self._per_token_runner = CuteDslFusedMoERunner(
@@ -1805,7 +1875,8 @@ class CuteDslMoEWrapper:
             )
         else:
             raise ValueError(
-                "quant_mode must be 'w4a4', 'w4a8', 'w4a16', or 'mxfp8' "
+                "quant_mode must be 'w4a4', 'w4a8', 'w4a16', 'mxfp8', or "
+                "'prq2_w2a4' "
                 f"(got {quant_mode!r})."
             )
 
@@ -1904,7 +1975,14 @@ class CuteDslMoEWrapper:
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
+            weight_dtype={"prq2_w2a4": "prq2", "prq1_w1a4": "prq1"}.get(self.quant_mode)
+            if self.prq1_codebook == "lcg64"
+            else "prq1_dual32",
+            prq2_operand_a=kwargs.get("prq2_operand_a"),
+            gemm1_epilogue_warps=kwargs.get("gemm1_epilogue_warps", 4),
         )
+
+    nrv1_codebook = deprecated_alias_property("nrv1_codebook", "prq1_codebook")
 
     @flashinfer_api(trace=cute_dsl_moe_wrapper_run_trace)
     def run(
@@ -1989,8 +2067,13 @@ class CuteDslMoEWrapper:
                 raise ValueError(
                     "per_token_scale is not supported for MXFP8 activations"
                 )
-        if self.quant_mode == "w4a4" and x.dtype is not torch.uint8:
-            raise TypeError("quant_mode='w4a4' requires packed uint8 input")
+        if (
+            self.quant_mode in ("w4a4", "prq2_w2a4", "prq1_w1a4")
+            and x.dtype is not torch.uint8
+        ):
+            raise TypeError(
+                f"quant_mode={self.quant_mode!r} requires packed uint8 input"
+            )
 
         moe_output = torch.empty(
             (num_tokens, self.hidden_size),
@@ -2002,7 +2085,7 @@ class CuteDslMoEWrapper:
         tuner = AutoTuner.get()
         runner: CuteDslFusedMoERunner | CuteDslFusedMoEW4A16Runner | None
 
-        if self.quant_mode in ("w4a4", "w4a8", "mxfp8"):
+        if self.quant_mode in ("w4a4", "w4a8", "mxfp8", "prq2_w2a4", "prq1_w1a4"):
             use_per_token_activation = per_token_scale is not None
             runner = (
                 self._per_token_runner if use_per_token_activation else self._runner
@@ -2060,6 +2143,8 @@ class CuteDslMoEWrapper:
 
         if self.swap_ab:
             op_name += "::SwapAB"
+        if self.prq1_codebook != "lcg64":
+            op_name += f"::{self.prq1_codebook}"
         if runner is None:
             raise RuntimeError(f"{self.quant_mode} runner was not initialized")
         recipe_kwargs = _cute_dsl_recipe_kwargs(
@@ -2075,7 +2160,7 @@ class CuteDslMoEWrapper:
             inputs,
             **recipe_kwargs,
         )
-        if self.quant_mode in ("w4a4", "w4a8", "mxfp8"):
+        if self.quant_mode in ("w4a4", "w4a8", "mxfp8", "prq2_w2a4", "prq1_w1a4"):
             # Timed tactic runs retain the default async path; only this
             # selected-tactic execution is single-stream while tuning.
             runner_kwargs = {"use_async_memset": not tuner.is_tuning_mode}
@@ -2187,6 +2272,9 @@ def _cute_dsl_fused_moe_impl(
     localized_options: Optional[dict] = None,
     gemm2_raster_along_m: bool = False,
     gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+    weight_dtype: Optional[str] = None,
+    prq2_operand_a: Optional[Union[str, Tuple[str, str]]] = None,
+    gemm1_epilogue_warps: int = 4,
 ) -> torch.Tensor:
     """Internal implementation called by auto-tuner for functional API."""
     return _moe_core_impl(
@@ -2242,6 +2330,9 @@ def _cute_dsl_fused_moe_impl(
         localized_options=localized_options,
         gemm2_raster_along_m=gemm2_raster_along_m,
         gemm2_epilogue=gemm2_epilogue,
+        weight_dtype=weight_dtype,
+        prq2_operand_a=prq2_operand_a,
+        gemm1_epilogue_warps=gemm1_epilogue_warps,
     )
 
 
@@ -2291,6 +2382,8 @@ def cute_dsl_fused_moe(
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
+    prq1_codebook: str = "dual32",
+    nrv1_codebook: Optional[str] = None,
 ) -> torch.Tensor:
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
@@ -2484,6 +2577,12 @@ def cute_dsl_fused_moe(
         layout with an in-kernel transpose.
     autotune_use_cuda_graph : bool
         Profile tactics through CUDA Graph replay.
+    prq1_codebook : str
+        Seed expansion of ``"prq1_w1a4"`` / ``"prq1_w1a16"``: ``"dual32"``
+        (default; low word ``1664525 s + 1013904223``, high word
+        ``1103515245 s + 12345``, each mod 2**32) or ``"lcg64"`` (64-bit LCG
+        ``s * 16645251664525 + 10139042231013904223``). Same stored tensors.
+        Ignored by the other quant modes.
 
     routing_weights_before_fc2 : bool
         Apply routing weights after ClampedRelu2 and before NVFP4
@@ -2499,6 +2598,9 @@ def cute_dsl_fused_moe(
         Output tensor of shape ``[num_tokens, hidden_size]``.
     """
     quant_mode = _canonicalize_quant_mode(quant_mode)
+    prq1_codebook = take_deprecated_kwarg(
+        "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "dual32"
+    )
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
     _require_cute_dsl_arch_for(x.device, native_only=True)
     if swap_ab:
@@ -2527,8 +2629,15 @@ def cute_dsl_fused_moe(
         is_sm107 = torch.cuda.get_device_capability(x.device) == (10, 7)
         if quant_mode == "w4a8" and is_sm107:
             raise ValueError(f"quant_mode={quant_mode!r} is not supported on SM107")
-    elif quant_mode == "w4a4" and x.dtype is not torch.uint8:
-        raise TypeError("quant_mode='w4a4' requires packed uint8 input")
+    elif (
+        quant_mode in ("w4a4", "prq2_w2a4", "prq1_w1a4") and x.dtype is not torch.uint8
+    ):
+        raise TypeError(f"quant_mode={quant_mode!r} requires packed uint8 input")
+    _check_prq2_supported(quant_mode, swap_ab, x.device)
+    if prq1_codebook not in ("lcg64", "dual32"):
+        raise ValueError(f"prq1_codebook={prq1_codebook!r} needs 'lcg64' or 'dual32'")
+    if quant_mode not in ("prq1_w1a4", "prq1_w1a16"):
+        prq1_codebook = "lcg64"  # neutral value: no codebook tag in the tuner keys
 
     if num_local_experts is None:
         num_local_experts = num_experts
@@ -2554,7 +2663,7 @@ def cute_dsl_fused_moe(
             f"paths only, got quant_mode={quant_mode!r}."
         )
 
-    if quant_mode in ("w4a4", "w4a8", "mxfp8"):
+    if quant_mode in ("w4a4", "w4a8", "mxfp8", "prq2_w2a4", "prq1_w1a4"):
         use_per_token_activation = per_token_scale is not None
         if localized_weights is not None and use_per_token_activation:
             raise NotImplementedError(
@@ -2586,6 +2695,7 @@ def cute_dsl_fused_moe(
             quant_mode=quant_mode,
             use_cuda_graph=autotune_use_cuda_graph,
             swap_ab=swap_ab,
+            prq1_codebook=prq1_codebook,
         )
         if localized_weights is None:
             runners = [CuteDslFusedMoERunner(**runner_kwargs)]
@@ -2633,7 +2743,7 @@ def cute_dsl_fused_moe(
                 "AdaptiveLocalized" if localized_allow_nonlocalized else "Localized"
             )
             op_name = f"{op_name}::{policy}"
-    elif quant_mode == "w4a16":
+    elif quant_mode in ("w4a16", "prq2_w2a16", "prq1_w1a16"):
         if (
             x_sf is not None
             or fc2_input_scale is not None
@@ -2641,8 +2751,10 @@ def cute_dsl_fused_moe(
         ):
             raise ValueError(
                 "x_sf, fc2_input_scale, and per_token_scale must be None "
-                "when quant_mode='w4a16'"
+                f"when quant_mode={quant_mode!r}"
             )
+        if quant_mode in ("prq2_w2a16", "prq1_w1a16") and not swap_ab:
+            raise ValueError(f"quant_mode={quant_mode!r} requires swap_ab=True")
         runner = CuteDslFusedMoEW4A16Runner(
             num_experts=num_experts,
             top_k=top_k,
@@ -2658,6 +2770,9 @@ def cute_dsl_fused_moe(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             swap_ab=swap_ab,
+            prq2_weights=quant_mode == "prq2_w2a16",
+            prq1_weights=quant_mode == "prq1_w1a16",
+            prq1_codebook=prq1_codebook,
         )
         runners = [runner]
         inputs = [
@@ -2673,7 +2788,7 @@ def cute_dsl_fused_moe(
             moe_output,
         ]
         activation_name = "Situ" if situ_beta is not None else activation.name
-        op_name = f"CuteDslFusedMoE::run_moe_w4a16::{activation_name}"
+        op_name = f"CuteDslFusedMoE::run_moe_{quant_mode}::{activation_name}"
     else:
         raise ValueError(
             "quant_mode must be 'w4a4', 'w4a8', 'w4a16', or 'mxfp8' "
@@ -2682,6 +2797,8 @@ def cute_dsl_fused_moe(
 
     if swap_ab:
         op_name += "::SwapAB"
+    if prq1_codebook != "lcg64":
+        op_name += f"::{prq1_codebook}"
     if tactic is not None:
         return runners[0](inputs, tactic=tactic, aux_stream=aux_stream, **recipe_kwargs)
 
@@ -2694,7 +2811,7 @@ def cute_dsl_fused_moe(
         **recipe_kwargs,
     )
     call_kwargs = {"aux_stream": aux_stream, **recipe_kwargs}
-    if quant_mode != "w4a16":
+    if quant_mode not in ("w4a16", "prq2_w2a16", "prq1_w1a16"):
         call_kwargs["use_async_memset"] = not tuner.is_tuning_mode
     return best_runner(inputs, tactic=best_tactic, **call_kwargs)
 

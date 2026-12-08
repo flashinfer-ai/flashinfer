@@ -59,6 +59,9 @@ from .blackwell.moe_w4a16 import launch_w4a16_moe
 from .blackwell.moe_w4a16_kernel import Sm100W4A16GroupedGemmKernel
 from .moe_utils import (
     W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES,
+    canonicalize_prq_name,
+    deprecated_alias_property,
+    take_deprecated_kwarg,
     normalize_cute_dsl_moe_activation_type,
     rubin_moe_cluster_covers_one_tile,
     validate_cute_dsl_moe_clamped_relu2_config,
@@ -562,13 +565,24 @@ class CuteDslFusedMoERunner(TunableRunner):
         swap_ab: bool = False,
         routing_weights_before_fc2: bool = False,
         localized_options: Optional[dict] = None,
+        prq1_codebook: str = "dual32",
+        nrv1_codebook: Optional[str] = None,
     ):
+        prq1_codebook = take_deprecated_kwarg(
+            "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "dual32"
+        )
         activation_type, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit)
         validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
-        quant_mode = quant_mode.lower()
-        if quant_mode not in ("w4a4", "w4a8", "mxfp8"):
+        quant_mode = canonicalize_prq_name(quant_mode.lower(), "quant_mode")
+        if quant_mode not in ("w4a4", "w4a8", "mxfp8", "prq2_w2a4", "prq1_w1a4"):
             raise ValueError(f"unsupported CuTe-DSL quant_mode {quant_mode!r}")
+        if quant_mode in ("prq2_w2a4", "prq1_w1a4") and (
+            not swap_ab or use_per_token_activation
+        ):
+            raise ValueError(
+                f"quant_mode={quant_mode!r} requires swap_ab=True and per-tensor scales"
+            )
         if quant_mode in ("w4a8", "mxfp8") and use_per_token_activation:
             raise ValueError(
                 f"per-token activation scaling is not supported for {quant_mode}"
@@ -606,6 +620,11 @@ class CuteDslFusedMoERunner(TunableRunner):
         self.use_per_token_activation = use_per_token_activation
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
+        # PRQ1 seed expansion ("dual32" or "lcg64"); see cute_dsl_fused_moe.
+        # Other quant modes keep the neutral "lcg64" (no codebook tag in the keys).
+        if prq1_codebook not in ("lcg64", "dual32"):
+            raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
+        self.prq1_codebook = prq1_codebook if quant_mode == "prq1_w1a4" else "lcg64"
         self.use_cuda_graph = use_cuda_graph
         self.localized_weights = localized_weights
         self.localized_streams = localized_streams
@@ -784,7 +803,10 @@ class CuteDslFusedMoERunner(TunableRunner):
                 if self.routing_weights_before_fc2
                 else ()
             )
+            + ((self.prq1_codebook,) if self.prq1_codebook != "lcg64" else ())
         )
+
+    nrv1_codebook = deprecated_alias_property("nrv1_codebook", "prq1_codebook")
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
         # No local_expert_offset: EP ranks must share persisted entries (#6082).
@@ -807,6 +829,8 @@ class CuteDslFusedMoERunner(TunableRunner):
             extras += ("swap_ab",)
         if self.use_cuda_graph:
             extras += ("cuda_graph",)
+        if self.prq1_codebook != "lcg64":
+            extras += (self.prq1_codebook,)
         return extras + self._localization_signature()
 
     def _weights_for_tuning(
@@ -1103,15 +1127,24 @@ class CuteDslFusedMoERunner(TunableRunner):
 
             if tactic is None or tactic == -1:
                 tactic = DEFAULT_SWAP_AB_MOE_TACTIC
-            tile_size, gemm1, gemm2, k_steps, use_clc = canonicalize_swap_ab_tactic(
-                tactic
-            )
+            (
+                tile_size,
+                gemm1,
+                gemm2,
+                k_steps,
+                use_clc,
+                operand_a,
+                fc1_epilogue_warps,
+            ) = canonicalize_swap_ab_tactic(tactic)
             kwargs.update(
                 gemm1_k_steps=k_steps[0],
                 gemm2_k_steps=k_steps[1],
                 gemm1_use_clc_scheduler=use_clc,
                 gemm2_use_clc_scheduler=use_clc,
+                gemm1_epilogue_warps=fc1_epilogue_warps,
             )
+            if self.quant_mode in ("prq2_w2a4", "prq1_w1a4"):
+                kwargs.update(prq2_operand_a=operand_a)
             tactic = (tile_size, gemm1, gemm2)
         else:
             if tactic is None or tactic == -1:
@@ -1208,6 +1241,15 @@ class CuteDslFusedMoERunner(TunableRunner):
             situ_linear_beta=self.situ_linear_beta,
             clamped_relu2_limit=self.clamped_relu2_limit,
             swap_ab=self.swap_ab,
+            **(
+                {
+                    "weight_dtype": "prq1_dual32"
+                    if self.quant_mode == "prq1_w1a4" and self.prq1_codebook == "dual32"
+                    else {"prq2_w2a4": "prq2", "prq1_w1a4": "prq1"}[self.quant_mode]
+                }
+                if self.quant_mode in ("prq2_w2a4", "prq1_w1a4")
+                else {}
+            ),
             **kwargs,
         )
 
@@ -1291,10 +1333,35 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swap_ab: bool = False,
+        prq2_weights: bool = False,
+        prq1_weights: bool = False,
+        prq1_codebook: str = "dual32",
+        nrv2_weights: Optional[bool] = None,
+        nrv1_weights: Optional[bool] = None,
+        nrv1_codebook: Optional[str] = None,
     ):
+        prq2_weights = take_deprecated_kwarg(
+            "nrv2_weights", nrv2_weights, "prq2_weights", prq2_weights, False
+        )
+        prq1_weights = take_deprecated_kwarg(
+            "nrv1_weights", nrv1_weights, "prq1_weights", prq1_weights, False
+        )
+        prq1_codebook = take_deprecated_kwarg(
+            "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "dual32"
+        )
         activation_type, _ = normalize_cute_dsl_moe_activation_type(
             activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
         )
+        if prq2_weights and not swap_ab:
+            raise ValueError("PRQ2 W2A16 requires swap_ab=True")
+        # PRQ2 W2A16: int32 seed pairs [E, N, K/16] and signed G128 scales
+        # [E, N, K/128]; one-CTA M128 tactics only.
+        self.prq2_weights = prq2_weights
+        # PRQ1 W1A16: uint16 seeds [E, N, K/16] (lcg64), same scales.
+        self.prq1_weights = prq1_weights
+        self.prq1_codebook = prq1_codebook if prq1_weights else "lcg64"
+        if prq1_weights and (prq2_weights or not swap_ab):
+            raise ValueError("PRQ1 W1A16 requires swap_ab=True and excludes PRQ2")
         validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
         if output_dtype != torch.bfloat16:
             raise ValueError("W4A16 only supports BF16 output")
@@ -1383,23 +1450,36 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 self.situ_linear_beta,
             )
             + (("swap_ab",) if self.swap_ab else ())
+            + (("prq2",) if self.prq2_weights else ())
+            + (("prq1",) if self.prq1_weights else ())
+            + ((self.prq1_codebook,) if self.prq1_codebook != "lcg64" else ())
         )
+
+    nrv2_weights = deprecated_alias_property("nrv2_weights", "prq2_weights")
+    nrv1_weights = deprecated_alias_property("nrv1_weights", "prq1_weights")
+    nrv1_codebook = deprecated_alias_property("nrv1_codebook", "prq1_codebook")
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
         return (
-            self.num_experts,
-            self.top_k,
-            self.num_local_experts,
-            self.use_fused_finalize,
-            self.output_dtype,
-            self.enable_pdl,
-            int(self.activation_type),
-            self.swiglu_alpha,
-            self.swiglu_beta,
-            self.swiglu_limit,
-            self.situ_beta,
-            self.situ_linear_beta,
-        ) + (("swap_ab",) if self.swap_ab else ())
+            (
+                self.num_experts,
+                self.top_k,
+                self.num_local_experts,
+                self.use_fused_finalize,
+                self.output_dtype,
+                self.enable_pdl,
+                int(self.activation_type),
+                self.swiglu_alpha,
+                self.swiglu_beta,
+                self.swiglu_limit,
+                self.situ_beta,
+                self.situ_linear_beta,
+            )
+            + (("swap_ab",) if self.swap_ab else ())
+            + (("prq2",) if self.prq2_weights else ())
+            + (("prq1",) if self.prq1_weights else ())
+            + ((self.prq1_codebook,) if self.prq1_codebook != "lcg64" else ())
+        )
 
     def get_valid_tactics(  # type: ignore[override]
         self,
@@ -1420,8 +1500,11 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             gemm_tactic: Tuple,
         ) -> bool:
             m = weight.shape[1]
-            k = weight.shape[2] * 2
+            seeds = self.prq2_weights or self.prq1_weights
+            k = weight.shape[2] * (16 if seeds else 2)
             mma_tiler_mnk, cluster_shape_mn, _ = gemm_tactic
+            if seeds and mma_tiler_mnk[0] != 128:
+                return False
             mma_tiler_m = mma_tiler_mnk[0]
             return Sm100W4A16GroupedGemmKernel.can_implement(
                 mnkl=(m, route_slots, k, self.num_local_experts),
@@ -1514,6 +1597,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             situ_linear_beta=self.situ_linear_beta,
             tactic=None if tactic is None or tactic == -1 else tactic,
             swap_ab=self.swap_ab,
+            prq2_weights=self.prq2_weights,
+            prq1_weights=self.prq1_weights,
+            prq1_codebook=self.prq1_codebook,
         )
 
 

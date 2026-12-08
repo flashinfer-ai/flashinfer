@@ -37,7 +37,9 @@ from flashinfer.tllm_enums import (
 from flashinfer.utils import get_compute_capability
 
 from ..moe_utils import (
+    canonicalize_prq_name,
     normalize_cute_dsl_moe_activation_type,
+    take_deprecated_kwarg,
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
@@ -99,6 +101,11 @@ def _run_blockscaled_gemm(
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
+    # False, or the seed codec ("prq2", "prq1" or "prq1_dual32") from
+    # _prq2_weight_check.
+    prq2_weights=False,
+    prq2_operand_a: Optional[str] = None,
+    epilogue_warps: int = 4,
 ):
     cache_policies = {
         "normal": 0,
@@ -110,6 +117,9 @@ def _run_blockscaled_gemm(
             f"Unsupported block-scaled cache policy: {activation_cache_policy!r}"
         )
     activation_cache_hint = cache_policies[activation_cache_policy]
+    prq1_weights = prq2_weights in (PRQ1_WEIGHT_DTYPE, PRQ1_DUAL32_WEIGHT_DTYPE)
+    prq1_codebook = "dual32" if prq2_weights == PRQ1_DUAL32_WEIGHT_DTYPE else "lcg64"
+    prq2_weights = bool(prq2_weights)
     if output.dtype == torch.uint8:
         output_dtype = cutlass.Float4E2M1FN
     else:
@@ -120,7 +130,8 @@ def _run_blockscaled_gemm(
         scale_dtype = torch_to_cutlass_dtype(token_final_scales.dtype)
     channels, reduction, experts = (
         weight.shape[1],
-        weight.shape[2] * (2 if weight_dtype is cutlass.Float4E2M1FN else 1),
+        weight.shape[2]
+        * (16 if prq2_weights else 2 if weight_dtype is cutlass.Float4E2M1FN else 1),
         weight.shape[0],
     )
     routes = token_mapping.numel()
@@ -136,15 +147,52 @@ def _run_blockscaled_gemm(
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         k_steps=k_steps,
+        prq2_weights=prq2_weights,
     ):
         raise ValueError(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
     mma_m, route_tile = mma_tiler_mn
+    # PRQ2 decodes operand A into tensor memory where it fits (M128/M256 at
+    # K256 or K512, M512 at K256 with route tiles up to 128); other tactics
+    # keep shared operand A.
+    # PRQ2 operand A: "tmem" (default) decodes into tensor memory where eligible,
+    # "shared" into shared memory, "slab" into one TMEM stage per K tile that is
+    # reused across one expert's route tiles (blocked static schedule).
+    if prq2_operand_a not in (None, "tmem", "shared", "slab", "tsfa"):
+        raise ValueError(f"Unsupported PRQ2 operand-A placement {prq2_operand_a!r}")
+    prq2_tmem_a = (
+        prq2_weights
+        and prq2_operand_a != "shared"
+        and Sm100BlockScaledGroupedGemmKernel.prq2_tmem_a_fits(
+            mma_m, route_tile, k_steps
+        )
+    )
+    prq2_slab_stages = 0
+    if (
+        prq2_tmem_a
+        and prq2_operand_a == "slab"
+        and mma_m <= 256
+        and k_steps in (None, 8)
+    ):
+        k_tiles = (reduction + 511) // 512
+        allocated_n = max(32, route_tile)
+        sfb_cols = 32 * max(1, allocated_n // 128)
+        # One accumulator, the SFB and one K512 A stage (64 A + 32 SFA columns)
+        # per K tile in 512 columns.
+        # The slab schedule gives every CTA group one M tile: it needs at least
+        # as many CTA groups as M tiles.
+        cta_groups = (sm_count or get_num_sm(activation.device)) // cluster_shape_mn[0]
+        if (
+            allocated_n + sfb_cols + 96 * k_tiles <= 512
+            and cta_groups >= (channels + mma_m - 1) // mma_m
+        ):
+            prq2_slab_stages = k_tiles
+            use_clc_scheduler = False
     stream = current_cuda_stream()
     pointers = (
-        _blockscaled_ptr(weight, weight_dtype, 32),
-        _blockscaled_ptr(weight_sf, sf_dtype),
+        _blockscaled_ptr(weight, cutlass.Int32 if prq2_weights else weight_dtype, 32),
+        _blockscaled_ptr(weight_sf, cutlass.Uint8 if prq2_weights else sf_dtype),
         _blockscaled_ptr(activation, activation_dtype, 32),
         _blockscaled_ptr(activation_sf, sf_dtype, 4 if gather_input else 16),
         _blockscaled_ptr(output, output_dtype, 32),
@@ -177,6 +225,13 @@ def _run_blockscaled_gemm(
         num_sms >= device_sms
         and work_clusters > num_sms // cluster_shape_mn[0]
         and routes // route_tile <= _CUDA_GRID_Y_MAX
+    )
+    # Shared scale block (TMEM SFA path): full M tiles and a 16-byte aligned
+    # scale tensor for the bulk copy; otherwise per-row global scale loads.
+    scale_block_groups = (
+        reduction // 128
+        if prq2_tmem_a and channels % mma_m == 0 and weight_sf.data_ptr() % 16 == 0
+        else 0
     )
     key = (
         activation.device.index,
@@ -213,6 +268,23 @@ def _run_blockscaled_gemm(
         per_token_scale is not None,
         use_fused_finalize,
         enable_pdl,
+        prq2_weights,
+        prq2_tmem_a,
+        prq2_slab_stages,
+        prq1_weights,
+        prq1_codebook,
+        epilogue_warps,
+        prq2_operand_a == "tsfa",
+        scale_block_groups,
+    )
+    seed_box_words = (
+        Sm100BlockScaledGroupedGemmKernel.prq2_seed_box_words(
+            reduction,
+            prq1_weights,
+            64 * (k_steps if k_steps is not None else (8 if mma_m <= 256 else 4)),
+        )
+        if prq2_tmem_a
+        else 4
     )
     compiled = _blockscaled_kernel_cache.get(key)
     if compiled is None:
@@ -225,6 +297,7 @@ def _run_blockscaled_gemm(
         if (
             native_mma_k == 64
             and sf_vec_size == 16
+            and not prq2_weights
             and get_compute_capability(activation.device) == (10, 3)
         ):
             native_mma_k = 96
@@ -263,6 +336,15 @@ def _run_blockscaled_gemm(
             use_fused_finalize=use_fused_finalize,
             enable_pdl=enable_pdl,
             max_active_clusters=num_sms,
+            prq2_weights=prq2_weights,
+            prq2_tmem_a=prq2_tmem_a,
+            prq2_slab_stages=prq2_slab_stages,
+            prq1_weights=prq1_weights,
+            prq1_codebook=prq1_codebook,
+            epilogue_warps=epilogue_warps,
+            seed_box_words=seed_box_words,
+            force_tmem_sfa=prq2_tmem_a and prq2_operand_a == "tsfa",
+            scale_block_groups=scale_block_groups,
         )
         args = (*pointers, channels, routes, reduction, experts, num_tokens)
         compiled = cute.compile(kernel.wrapper, *args, stream=stream)
@@ -272,16 +354,63 @@ def _run_blockscaled_gemm(
     compiled(*pointers, routes, num_tokens, stream=stream)
 
 
+PRQ2_WEIGHT_DTYPE = "prq2"
+PRQ1_WEIGHT_DTYPE = "prq1"
+# PRQ1 seeds with the dual32 codebook (same storage, other expansion).
+PRQ1_DUAL32_WEIGHT_DTYPE = "prq1_dual32"
+SEED_WEIGHT_DTYPES = (PRQ2_WEIGHT_DTYPE, PRQ1_WEIGHT_DTYPE, PRQ1_DUAL32_WEIGHT_DTYPE)
+
+
+def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
+    """Seed weights: False, or the codec name ("prq2", "prq1" or "prq1_dual32").
+
+    PRQ2: int32 seed pairs [E, N, K/16]; PRQ1 (1 bit, G128 scales): uint16 seeds [E, N, K/16]
+    (lcg64, or dual32 for "prq1_dual32"). All use uint8 signed G128
+    scales [E, N, K/128].
+    """
+    if b_dtype not in SEED_WEIGHT_DTYPES:
+        return False
+    if a_dtype != "float4_e2m1fn" or sf_vec_size != 16:
+        raise ValueError("PRQ weights require NVFP4 activations")
+    seed_dtypes = (
+        (torch.int32,) if b_dtype == PRQ2_WEIGHT_DTYPE else (torch.uint16, torch.int16)
+    )
+    if b.dtype not in seed_dtypes or b.dim() != 3 or not b.is_contiguous():
+        raise ValueError(
+            "PRQ2 seeds must be contiguous int32 [E, N, K/16]; "
+            "PRQ1 seeds contiguous uint16 [E, N, K/16]"
+        )
+    if (
+        b_scale.dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or tuple(b_scale.shape) != (b.shape[0], b.shape[1], b.shape[2] // 8)
+        or b.shape[2] % 8
+        or not b_scale.is_contiguous()
+        or b_scale.device != b.device
+    ):
+        raise ValueError(
+            "PRQ2 scales must be contiguous [E, N, K/128] bytes on the seeds' device"
+        )
+    return b_dtype
+
+
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
     assert a.device.type == "cuda", "Input tensors must be on CUDA device"
     assert b.device.type == "cuda", "Input tensors must be on CUDA device"
+    if b_dtype in SEED_WEIGHT_DTYPES and b.device != a.device:
+        raise ValueError("PRQ seeds must be on the activation device")
     arch = get_compute_capability(a.device)
+    if b_dtype in SEED_WEIGHT_DTYPES and arch not in ((10, 0), (10, 3)):
+        raise ValueError(
+            f"PRQ weights require SM100 or SM103, got SM{arch[0]}{arch[1]}"
+        )
     if arch not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
             f"Swap-AB block-scaled MoE requires SM100, SM103 or SM107, got SM{arch[0]}{arch[1]}"
         )
     k = a.shape[1] * (2 if a_dtype == "float4_e2m1fn" else 1)
-    b_k = b.shape[2] * (2 if b_dtype == "float4_e2m1fn" else 1)
+    b_k = b.shape[2] * (
+        16 if b_dtype in SEED_WEIGHT_DTYPES else 2 if b_dtype == "float4_e2m1fn" else 1
+    )
     if b_k != k:
         raise ValueError(f"A and B logical K dimensions must match, got {k} and {b_k}")
     if k_steps is not None and (type(k_steps) is not int or k_steps not in (4, 8)):
@@ -335,8 +464,18 @@ def launch_gather_gemm(
     gated: bool = True,
     k_steps: Optional[int] = None,
     use_clc_scheduler: bool = True,
+    prq2_operand_a: Optional[str] = None,
+    epilogue_warps: int = 4,
+    nrv2_operand_a: Optional[str] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Gather input inside FC1 with the swap-AB weight layout."""
+    """Gather input inside FC1 with the swap-AB weight layout.
+
+    ``epilogue_warps`` is 4 or 8 (two epilogue warpgroups split the token slabs).
+    """
+    b_dtype = canonicalize_prq_name(b_dtype, "b_dtype")
+    prq2_operand_a = take_deprecated_kwarg(
+        "nrv2_operand_a", nrv2_operand_a, "prq2_operand_a", prq2_operand_a, None
+    )
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
     if a.dtype == torch.uint8:
         reduction = a.shape[1] * 2
@@ -428,8 +567,9 @@ def launch_gather_gemm(
             "out_scale and global_scale are only supported when quantize_output is True"
         )
 
+    prq2_weights = _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size)
     a_dtype_cutlass = get_cutlass_dtype(a_dtype)
-    b_dtype_cutlass = get_cutlass_dtype(b_dtype)
+    b_dtype_cutlass = get_cutlass_dtype("float4_e2m1fn" if prq2_weights else b_dtype)
     sf_dtype_cutlass = get_cutlass_dtype(sf_dtype)
     c_dtype_cutlass = get_cutlass_dtype(c_dtype)
     if (
@@ -516,6 +656,9 @@ def launch_gather_gemm(
         activation_cache_policy="evict_last",
         use_clc_scheduler=use_clc_scheduler,
         sm_count=sm_count,
+        prq2_weights=prq2_weights,
+        prq2_operand_a=prq2_operand_a,
+        epilogue_warps=epilogue_warps,
     )
     return out, out_scale
 
@@ -545,15 +688,22 @@ def launch_finalize_gemm(
     use_fused_finalize: bool = True,
     k_steps: Optional[int] = None,
     use_clc_scheduler: bool = False,
+    prq2_operand_a: Optional[str] = None,
+    nrv2_operand_a: Optional[str] = None,
 ) -> torch.Tensor:
     """Launch FC2 with padded routed rows or fused atomic finalize.
 
     Unfused output has one row per entry in ``permuted_idx_to_expanded_idx``;
     fused output has one row per token.
     """
+    b_dtype = canonicalize_prq_name(b_dtype, "b_dtype")
+    prq2_operand_a = take_deprecated_kwarg(
+        "nrv2_operand_a", nrv2_operand_a, "prq2_operand_a", prq2_operand_a, None
+    )
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
+    prq2_weights = _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size)
     a_dtype_cutlass = get_cutlass_dtype(a_dtype)
-    b_dtype_cutlass = get_cutlass_dtype(b_dtype)
+    b_dtype_cutlass = get_cutlass_dtype("float4_e2m1fn" if prq2_weights else b_dtype)
     sf_dtype_cutlass = get_cutlass_dtype(sf_dtype)
     out_dtype_cutlass = get_cutlass_dtype(out_dtype)
     if token_final_scales.dtype not in (torch.float32, torch.bfloat16, torch.float16):
@@ -635,5 +785,7 @@ def launch_finalize_gemm(
         activation_cache_policy="evict_last",
         use_clc_scheduler=use_clc_scheduler,
         sm_count=sm_count,
+        prq2_weights=prq2_weights,
+        prq2_operand_a=prq2_operand_a,
     )
     return out

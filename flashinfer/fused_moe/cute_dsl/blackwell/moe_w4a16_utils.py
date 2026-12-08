@@ -382,7 +382,232 @@ def decode_nvfp4_fragment_to_bf16(
     return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
 
 
+@dsl_user_op
+def prq2_scale_bf16x2(scale, *, loc=None, ip=None) -> Uint32:
+    """Signed G128 scale byte -> BF16x2 (magnitude as E4M3, then the sign bit).
+
+    Multiplying by the negative scale equals flipping every E2M1 sign bit: the
+    E2M1 x E4M3 product is exact in BF16 and -(+0) = -0 as with the sign flip.
+    """
+    scale = Uint32(scale)
+    magnitude = Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [(scale & Uint32(0x7F)).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 sb; .reg .b16 sp; prmt.b32 sb, $1, 0, 0x4400; "
+            "mov.b32 {sp, _}, sb; cvt.rn.bf16x2.e4m3x2 $0, sp; }",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+    return magnitude | (((scale >> Uint32(7)) & Uint32(1)) * Uint32(0x80008000))
+
+
+@dsl_user_op
+def prq2_pair_to_bf16x16(pair, scale_bf16x2, *, loc=None, ip=None):
+    """One int32 seed pair (16 weights) -> 16 BF16 values times the signed scale."""
+    asm = """
+    {
+        .reg .b32 t, lo, hi;
+        .reg .b8 q0, q1, q2, q3, q4, q5, q6, q7;
+        and.b32 t, $8, 65535;
+        mad.lo.u32 lo, t, 1664525, 1013904223;
+        shr.u32 t, $8, 16;
+        mad.lo.u32 hi, t, 1664525, 1013904223;
+        mov.b32 {q0, q1, q2, q3}, lo;
+        mov.b32 {q4, q5, q6, q7}, hi;
+        cvt.rn.bf16x2.e2m1x2 $0, q0;
+        cvt.rn.bf16x2.e2m1x2 $1, q1;
+        cvt.rn.bf16x2.e2m1x2 $2, q2;
+        cvt.rn.bf16x2.e2m1x2 $3, q3;
+        cvt.rn.bf16x2.e2m1x2 $4, q4;
+        cvt.rn.bf16x2.e2m1x2 $5, q5;
+        cvt.rn.bf16x2.e2m1x2 $6, q6;
+        cvt.rn.bf16x2.e2m1x2 $7, q7;
+        mul.rn.bf16x2 $0, $0, $9;
+        mul.rn.bf16x2 $1, $1, $9;
+        mul.rn.bf16x2 $2, $2, $9;
+        mul.rn.bf16x2 $3, $3, $9;
+        mul.rn.bf16x2 $4, $4, $9;
+        mul.rn.bf16x2 $5, $5, $9;
+        mul.rn.bf16x2 $6, $6, $9;
+        mul.rn.bf16x2 $7, $7, $9;
+    }
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([Uint32.mlir_type] * 8),
+        [
+            Uint32(pair).ir_value(loc=loc, ip=ip),
+            Uint32(scale_bf16x2).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=r,=r,=r,=r,=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    packed_type = ir.VectorType.get([8], Uint32.mlir_type, loc=loc)
+    packed = vector.from_elements(
+        packed_type,
+        [
+            llvm.extractvalue(Uint32.mlir_type, result, [i], loc=loc, ip=ip)
+            for i in range(8)
+        ],
+        loc=loc,
+        ip=ip,
+    )
+    values = llvm.bitcast(
+        ir.VectorType.get([16], BFloat16.mlir_type, loc=loc), packed, loc=loc, ip=ip
+    )
+    return [vector.extract(values, [], [i], loc=loc, ip=ip) for i in range(16)]
+
+
+@dsl_user_op
+def decode_prq2_fragment_to_bf16_lean(
+    seed_pairs, scale_bf16x2, *, loc=None, ip=None
+) -> cute.TensorSSA:
+    """Lean PRQ2 fragment decode (direct E2M1 -> BF16 conversion, CUDA >= 13.2)
+    with a precomputed signed BF16x2 scale (``prq2_scale_bf16x2``)."""
+    output_values: list[ir.Value] = []
+    for pair in seed_pairs:
+        output_values.extend(prq2_pair_to_bf16x16(pair, scale_bf16x2, loc=loc, ip=ip))
+    fragment_size = 16 * len(seed_pairs)
+    output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
+    output = vector.from_elements(output_type, output_values, loc=loc, ip=ip)
+    return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
+
+
+@dsl_user_op
+def prq1_word_to_bf16x32(word, scale_bf16x2, *, dual32=False, loc=None, ip=None):
+    """One int32 of two PRQ1 uint16 seeds (32 weights) -> 32 BF16 times the signed scale.
+
+    Each seed s gives the lcg64 word s * 16645251664525 + 10139042231013904223
+    (mod 2^64): mad.wide.u32 with the low multiplier half, then mad.lo.u32 adds
+    s * 3875 (high half) to the high word. 16 E2M1 nibbles, LSB first; the low
+    seed half of the int32 holds the first 16 weights.
+    ``dual32=True``: low word 1664525 s + 1013904223, high word
+    1103515245 s + 12345 (each mod 2^32), same nibble order.
+    """
+    if dual32:
+        step = """
+        mad.lo.u32 lo, t, 1664525, 1013904223;
+        mad.lo.u32 hi, t, 1103515245, 12345;"""
+    else:
+        step = """
+        mad.wide.u32 w, t, 0x86500A8D, c;
+        mov.b64 {lo, h}, w;
+        mad.lo.u32 hi, t, 3875, h;"""
+    asm = (
+        """
+    {
+        .reg .b32 t, lo, hi, h;
+        .reg .b64 w, c;
+        .reg .b8 q<16>;
+        mov.b64 c, 0x8CB51D30AE448F5F;
+        and.b32 t, $16, 65535;"""
+        + step
+        + """
+        mov.b32 {q0, q1, q2, q3}, lo;
+        mov.b32 {q4, q5, q6, q7}, hi;
+        shr.u32 t, $16, 16;"""
+        + step
+        + """
+        mov.b32 {q8, q9, q10, q11}, lo;
+        mov.b32 {q12, q13, q14, q15}, hi;
+"""
+    )
+    for i in range(16):
+        asm += f"        cvt.rn.bf16x2.e2m1x2 ${i}, q{i};\n"
+    for i in range(16):
+        asm += f"        mul.rn.bf16x2 ${i}, ${i}, $17;\n"
+    asm += "    }\n"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([Uint32.mlir_type] * 16),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(scale_bf16x2).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        ",".join(["=r"] * 16 + ["r", "r"]),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    packed = vector.from_elements(
+        ir.VectorType.get([16], Uint32.mlir_type, loc=loc),
+        [
+            llvm.extractvalue(Uint32.mlir_type, result, [i], loc=loc, ip=ip)
+            for i in range(16)
+        ],
+        loc=loc,
+        ip=ip,
+    )
+    values = llvm.bitcast(
+        ir.VectorType.get([32], BFloat16.mlir_type, loc=loc), packed, loc=loc, ip=ip
+    )
+    return [vector.extract(values, [], [i], loc=loc, ip=ip) for i in range(32)]
+
+
+@dsl_user_op
+def decode_prq1_fragment_to_bf16(
+    seed_words, scale_bf16x2, *, dual32=False, loc=None, ip=None
+) -> cute.TensorSSA:
+    """PRQ1 fragment decode: 32 values per int32 (two uint16 seeds), direct
+    E2M1 -> BF16 conversion (CUDA >= 13.2), signed BF16x2 scale."""
+    output_values: list[ir.Value] = []
+    for word in seed_words:
+        output_values.extend(
+            prq1_word_to_bf16x32(word, scale_bf16x2, dual32=dual32, loc=loc, ip=ip)
+        )
+    fragment_size = 32 * len(seed_words)
+    output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
+    output = vector.from_elements(output_type, output_values, loc=loc, ip=ip)
+    return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
+
+
+@dsl_user_op
+def decode_prq2_fragment_to_bf16(
+    seed_pairs,
+    scale,
+    *,
+    loc=None,
+    ip=None,
+) -> cute.TensorSSA:
+    """Decode one PRQ2 transform fragment (16 values per int32 seed pair) to BF16.
+
+    Each uint16 seed gives one LCG word, eight E2M1 values in K order. The sign
+    of the signed G128 scale flips the E2M1 sign bits; its magnitude is the E4M3
+    scale of every 16-value block, as in the NVFP4 expansion of PRQ2.
+    """
+    scale = Uint32(scale)
+    sign = (Uint32(0) - ((scale >> Uint32(7)) & Uint32(1))) & Uint32(0x88888888)
+    magnitude = scale & Uint32(0x7F)
+    output_values: list[ir.Value] = []
+    for pair in seed_pairs:
+        pair = Uint32(pair)
+        lo = ((pair & Uint32(0xFFFF)) * Uint32(1664525) + Uint32(1013904223)) ^ sign
+        hi = ((pair >> Uint32(16)) * Uint32(1664525) + Uint32(1013904223)) ^ sign
+        output_values.extend(
+            value.ir_value(loc=loc, ip=ip)
+            for value in e2m1x16_e4m3_to_bf16x16(lo, hi, magnitude, loc=loc, ip=ip)
+        )
+    fragment_size = 16 * len(seed_pairs)
+    output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
+    output = vector.from_elements(output_type, output_values, loc=loc, ip=ip)
+    return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
+
+
 __all__ = [
+    "decode_prq1_fragment_to_bf16",
+    "decode_prq2_fragment_to_bf16",
     "decode_nvfp4_fragment_to_bf16",
     "e2m1x16_e4m3_to_bf16x16",
 ]

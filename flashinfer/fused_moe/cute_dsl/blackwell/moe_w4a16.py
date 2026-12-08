@@ -14,12 +14,15 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
+from flashinfer.utils import get_compute_capability
+
 from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     get_max_active_clusters,
     make_ptr,
 )
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
+    take_deprecated_kwarg,
     allocate_moe_sort_buffers,
     get_max_num_permuted_tokens,
     moe_output_memset_inplace,
@@ -47,6 +50,12 @@ W4A16MoeTactic = Tuple[W4A16GemmTactic, W4A16GemmTactic]
 DEFAULT_W4A16_MOE_TACTIC: W4A16MoeTactic = (
     ((256, 128, 256), (2, 1), True),
     ((256, 128, 256), (2, 1), True),
+)
+
+# PRQ2 W2A16 supports one-CTA M128 tiles only.
+DEFAULT_PRQ2_W2A16_MOE_TACTIC: W4A16MoeTactic = (
+    ((128, 8, 256), (1, 1), True),
+    ((128, 8, 256), (1, 1), True),
 )
 
 
@@ -384,6 +393,9 @@ def _get_compiled_kernel(
     raster_along_m: bool,
     gated_weight_group_size: int,
     gather_input: bool,
+    prq2_weights: bool = False,
+    prq1_weights: bool = False,
+    prq1_codebook: str = "lcg64",
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
@@ -414,6 +426,9 @@ def _get_compiled_kernel(
         m_cluster_aligned,
         gated_weight_group_size,
         gather_input,
+        prq2_weights,
+        prq1_weights,
+        prq1_codebook,
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
@@ -440,6 +455,9 @@ def _get_compiled_kernel(
             gated_weight_group_size=gated_weight_group_size,
             gather_input=gather_input,
             gather_top_k=top_k if gather_input else 1,
+            prq2_weights=prq2_weights,
+            prq1_weights=prq1_weights,
+            prq1_codebook=prq1_codebook,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -497,12 +515,17 @@ def _run_grouped_gemm(
     gather_top_k: int = 1,
     sched_counter: Optional[torch.Tensor] = None,
     sched_counter_event: Optional[torch.cuda.Event] = None,
+    prq2_weights: bool = False,
+    prq1_weights: bool = False,
+    prq1_codebook: str = "lcg64",
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
     gated_weight_group_size = _cute_dsl_gated_weight_group_size(weight.device, swap_ab)
     m = int(weight.size(1))
-    k = int(weight.size(2)) * 2
+    # PRQ2 stores one int32 seed pair per 16 weights, PRQ1 one uint16 seed per
+    # 16 weights; NVFP4 packs 2 per byte.
+    k = int(weight.size(2)) * (16 if prq2_weights or prq1_weights else 2)
     n = int(output.size(0)) if gather_input else int(activations.size(0))
     stream = current_cuda_stream()
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
@@ -644,6 +667,9 @@ def _run_grouped_gemm(
         raster_along_m,
         gated_weight_group_size,
         gather_input,
+        prq2_weights,
+        prq1_weights,
+        prq1_codebook,
     )
     compiled(
         weight_ptr,
@@ -689,10 +715,79 @@ def launch_w4a16_moe(
     situ_linear_beta: Optional[float] = None,
     tactic: Optional[W4A16MoeTactic] = None,
     swap_ab: bool = False,
+    prq2_weights: bool = False,
+    prq1_weights: bool = False,
+    prq1_codebook: str = "lcg64",
+    nrv2_weights: Optional[bool] = None,
+    nrv1_weights: Optional[bool] = None,
+    nrv1_codebook: Optional[str] = None,
 ) -> torch.Tensor:
-    """Run BF16 activations against online-decoded NVFP4 expert weights."""
+    """Run BF16 activations against online-decoded NVFP4 expert weights.
+
+    ``prq2_weights=True``: the weights are PRQ2 int32 seed pairs [E, N, K/16]
+    and signed G128 E4M3 scales [E, N, K/128] (the same tensors as
+    ``prq2_w2a4``); requires swap_ab and one-CTA M128 tactics.
+    ``prq1_weights=True``: PRQ1 (1 bit, G128 scales) uint16 seeds [E, N, K/16] (lcg64, 16 weights each) and the same signed G128 scales (the same tensors
+    as ``prq1_w1a4``); same requirements. ``prq1_codebook="dual32"`` expands
+    the same seeds with the dual32 codebook (see ``cute_dsl_fused_moe``).
+    The old keywords ``nrv2_weights``, ``nrv1_weights`` and ``nrv1_codebook``
+    are deprecated aliases.
+    """
+    prq2_weights = take_deprecated_kwarg(
+        "nrv2_weights", nrv2_weights, "prq2_weights", prq2_weights, False
+    )
+    prq1_weights = take_deprecated_kwarg(
+        "nrv1_weights", nrv1_weights, "prq1_weights", prq1_weights, False
+    )
+    prq1_codebook = take_deprecated_kwarg(
+        "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "lcg64"
+    )
+    if prq1_codebook not in ("lcg64", "dual32"):
+        raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
+    if not prq1_weights:
+        prq1_codebook = "lcg64"
+    if prq2_weights and prq1_weights:
+        raise ValueError("prq2_weights and prq1_weights are exclusive")
+    if (prq2_weights or prq1_weights) and not swap_ab:
+        raise ValueError("PRQ W2A16/W1A16 requires swap_ab=True")
+    if prq2_weights or prq1_weights:
+        arch = get_compute_capability(x.device)
+        if arch not in ((10, 0), (10, 3)):
+            raise ValueError(
+                f"PRQ weights require SM100 or SM103, got SM{arch[0]}{arch[1]}"
+            )
+        seed_dtypes = (torch.uint16, torch.int16) if prq1_weights else (torch.int32,)
+        for w, sf in ((w1_weight, w1_weight_sf), (w2_weight, w2_weight_sf)):
+            if w.dtype not in seed_dtypes or w.dim() != 3 or not w.is_contiguous():
+                raise ValueError(
+                    "PRQ2 seeds must be contiguous int32 [E, N, K/16]; "
+                    "PRQ1 seeds contiguous uint16 [E, N, K/16]"
+                )
+            if (
+                sf.dtype not in (torch.uint8, torch.float8_e4m3fn)
+                or tuple(sf.shape) != (w.shape[0], w.shape[1], w.shape[2] // 8)
+                or w.shape[2] % 8
+                or not sf.is_contiguous()
+                or sf.device != x.device
+                or w.device != x.device
+            ):
+                raise ValueError(
+                    "PRQ scales must be contiguous [E, N, K/128] bytes on the "
+                    "device of the seeds and activations"
+                )
+            # The tile scale block is one cp.async.bulk: 16-byte aligned rows.
+            if sf.data_ptr() % 16:
+                raise ValueError("PRQ scales must start at a 16-byte aligned address")
+            if w.shape[0] != num_local_experts:
+                raise ValueError("PRQ seeds must have num_local_experts experts")
+        if 16 * w1_weight.size(2) != x.size(1):
+            raise ValueError(
+                "PRQ FC1 seeds must cover the activation K (16 per seed word)"
+            )
     top_k = int(token_selected_experts.size(1))
-    intermediate_size = int(w2_weight.size(2)) * 2
+    intermediate_size = int(w2_weight.size(2)) * (
+        16 if prq2_weights or prq1_weights else 2
+    )
     activation_type, gated = normalize_cute_dsl_moe_activation_type(
         activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
     )
@@ -704,7 +799,11 @@ def launch_w4a16_moe(
             f"{activation_type.name}, got {w1_weight.size(1)}"
         )
     if tactic is None:
-        tactic = DEFAULT_W4A16_MOE_TACTIC
+        tactic = (
+            DEFAULT_PRQ2_W2A16_MOE_TACTIC
+            if prq2_weights or prq1_weights
+            else DEFAULT_W4A16_MOE_TACTIC
+        )
     gemm1_tactic, gemm2_tactic = tactic
     route_tile = gemm1_tactic[0][1]
     if gemm2_tactic[0][1] != route_tile:
@@ -780,6 +879,9 @@ def launch_w4a16_moe(
         gather_top_k=top_k,
         sched_counter=gemm1_sched_counter,
         sched_counter_event=gemm1_sched_event,
+        prq2_weights=prq2_weights,
+        prq1_weights=prq1_weights,
+        prq1_codebook=prq1_codebook,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
@@ -810,6 +912,9 @@ def launch_w4a16_moe(
         swap_ab=swap_ab,
         gather_input=False,
         gather_top_k=1,
+        prq2_weights=prq2_weights,
+        prq1_weights=prq1_weights,
+        prq1_codebook=prq1_codebook,
     )
     if not use_fused_finalize:
         moe_unpermute(

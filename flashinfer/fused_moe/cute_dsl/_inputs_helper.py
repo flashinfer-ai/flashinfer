@@ -82,13 +82,19 @@ class CuteDslMoEInputsHelper:
         self.tse_idx = tse_idx
 
     def generate_num_tokens_per_expert(
-        self, num_tokens: int, approx_max_load: bool = False
+        self, num_tokens: int, approx_max_load: bool = False, expert_skew: bool = False
     ) -> List[int]:
         """Compute per-expert token counts under approx-max-load assumption.
 
         Models worst-case load skew using the balls-into-bins concentration
         bound (https://en.wikipedia.org/wiki/Balls_into_bins_problem); c=1.0
         matches trt-llm's reference implementation.
+
+        ``expert_skew`` spreads the rank's tokens over its experts like
+        uniform routing does (a seeded multinomial draw, at most ``num_tokens``
+        per expert) instead of equal counts. Equal counts hide the extra route
+        tiles that real routing creates whenever an expert's count crosses a
+        tile boundary, so they rank small route tiles too well.
         """
         ep_size = self.num_experts // self.num_local_experts
         average_num_tokens_per_rank = num_tokens * self.top_k / ep_size
@@ -102,10 +108,30 @@ class CuteDslMoEInputsHelper:
 
         num_tokens_on_curr_rank = min(num_tokens * self.top_k, num_tokens_on_curr_rank)
 
-        base, remainder = divmod(num_tokens_on_curr_rank, self.num_local_experts)
-        per_expert = [base + 1] * remainder + [base] * (
-            self.num_local_experts - remainder
-        )
+        if expert_skew:
+            generator = torch.Generator().manual_seed(self.seed)
+            draws = torch.randint(
+                0,
+                self.num_local_experts,
+                (num_tokens_on_curr_rank,),
+                generator=generator,
+                device="cpu",
+            )
+            counts = torch.bincount(draws, minlength=self.num_local_experts)
+            # An expert takes each token at most once; move any excess to the
+            # least-loaded experts.
+            excess = int((counts - num_tokens).clamp_min(0).sum())
+            counts = counts.clamp_max(num_tokens)
+            while excess > 0:
+                j = int(torch.argmin(counts))
+                counts[j] += 1
+                excess -= 1
+            per_expert = counts.tolist()
+        else:
+            base, remainder = divmod(num_tokens_on_curr_rank, self.num_local_experts)
+            per_expert = [base + 1] * remainder + [base] * (
+                self.num_local_experts - remainder
+            )
         assert len(per_expert) == self.num_local_experts
         assert sum(per_expert) == num_tokens_on_curr_rank
         return per_expert
@@ -193,7 +219,7 @@ class CuteDslMoEInputsHelper:
         num_tokens = token_selected_experts.size(0)
 
         per_expert = self.generate_num_tokens_per_expert(
-            num_tokens, approx_max_load=True
+            num_tokens, approx_max_load=True, expert_skew=True
         )
         new_tse = self.generate_token_selected_experts(
             num_tokens=num_tokens,

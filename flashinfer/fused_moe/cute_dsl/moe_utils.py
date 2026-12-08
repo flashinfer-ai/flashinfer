@@ -24,7 +24,61 @@ import torch
 
 from ...jit.moe_utils import gen_moe_utils_module
 from ...tllm_enums import ActivationType, is_gated_activation, normalize_activation_type
+from ...api_logging import _warn_from_external_caller
 from ...utils import check_shape_dtype_device, get_compute_capability
+
+
+# PRQ was called NRV before; the old spellings stay accepted as deprecated aliases.
+_DEPRECATED_NRV_NAMES = {
+    "nrv2_w2a4": "prq2_w2a4",
+    "nrv1_w1a4": "prq1_w1a4",
+    "nrv2_w2a16": "prq2_w2a16",
+    "nrv1_w1a16": "prq1_w1a16",
+    "nrv2": "prq2",
+    "nrv1": "prq1",
+    "nrv1_dual32": "prq1_dual32",
+}
+
+
+def canonicalize_prq_name(value, what: str):
+    """Map a deprecated NRV quant mode or weight dtype string to its PRQ name."""
+    if isinstance(value, str) and value.lower() in _DEPRECATED_NRV_NAMES:
+        new = _DEPRECATED_NRV_NAMES[value.lower()]
+        _warn_from_external_caller(
+            f"{what}={value!r} is deprecated; use {what}={new!r}.", DeprecationWarning
+        )
+        return new
+    return value
+
+
+def deprecated_alias_property(old_name: str, new_name: str) -> property:
+    """Read-only attribute ``old_name`` that returns ``new_name`` with a
+    DeprecationWarning (NRV attribute spellings of the PRQ runners)."""
+
+    def get(self):
+        _warn_from_external_caller(
+            f"{old_name} is deprecated; use {new_name}.", DeprecationWarning
+        )
+        return getattr(self, new_name)
+
+    return property(get)
+
+
+def take_deprecated_kwarg(old_name: str, old_value, new_name: str, new_value, default):
+    """Return the value of keyword ``new_name``, accepting its deprecated NRV
+    spelling ``old_name`` (``old_value`` is None when the caller did not pass it).
+
+    The old keyword wins when the new one is left at ``default``; different
+    non-default values for both raise TypeError.
+    """
+    if old_value is None:
+        return new_value
+    _warn_from_external_caller(
+        f"{old_name} is deprecated; use {new_name}.", DeprecationWarning
+    )
+    if new_value != default and new_value != old_value:
+        raise TypeError(f"pass {new_name} or {old_name}, not both")
+    return old_value
 
 
 # NVFP4 stores two E2M1 values per byte and one E4M3 scale per block.
