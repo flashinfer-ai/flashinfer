@@ -35,7 +35,9 @@ from flashinfer.comm import (
     is_mnnvl_cutedsl_supported,
 )
 
-pytestmark = pytest.mark.gpu_4
+pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+]
 
 HIDDEN = 8192
 TOP_K = 10

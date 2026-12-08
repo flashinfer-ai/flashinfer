@@ -1,7 +1,7 @@
 """Unit tests for split-path inner kernels (identity + registry).
 
 4-GPU multirank test:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v -m "nvep and gpu_4" --backend=nccl_ep      # or nixl_ep
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v -m "nvep and gpu_resources" --backend=nccl_ep      # or nixl_ep
 """
 
 from __future__ import annotations
@@ -273,7 +273,7 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.usefixtures("require_ep_cuda13")
 def test_identity_split_kernel_multirank_roundtrip(comm_backend):
     """SplitConfig + IdentityConfig roundtrips hidden_states on 4+ GPUs."""

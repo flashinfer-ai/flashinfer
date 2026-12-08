@@ -211,6 +211,9 @@ from .jit.cake_concat_mla_kv_quant_fp8 import (
 from .jit.cake_grouped_mxfp8_quantize import (
     aot_specs as gen_cake_grouped_mxfp8_quantize_aot_modules,
 )
+from .jit.cake_deco_fp8_attention import (
+    aot_specs as gen_cake_deco_fp8_attention_aot_modules,
+)
 from .jit.cake_bf16_bmm_swap_ab import (
     aot_specs as gen_cake_bf16_bmm_swap_ab_aot_modules,
 )
@@ -866,6 +869,19 @@ def gen_all_modules(
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_100a"))
     if has_sm103a_exact:
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_103a"))
+
+    # Cake FP8 DeCo-Attention (deco_fp8_attention): five-stage pipeline across
+    # SM90, SM100, SM103 and SM107.
+    if sm_capabilities.get("sm90a_exact", False):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_90a"))
+    if has_sm100a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_100a"))
+    if has_sm103a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_103a"))
+    if sm_capabilities.get("sm107a_exact", False) and get_cuda_version() >= Version(
+        "13.4"
+    ):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_107a"))
 
     # Register the physical source-closed portfolio independently for each
     # exact Blackwell target. Each JitSpec contains one generated selector TU.

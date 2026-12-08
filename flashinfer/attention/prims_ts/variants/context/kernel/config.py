@@ -31,6 +31,7 @@ from ...sage.kernel.int32_scores import sage_score_seed_tile_bytes
 from ...sage.layout import SageScaleLayout
 from ...sage.modes import SageKTransport, SageScoreScaling
 from ...vc_attention import VC_MEAN_MMA_K, VC_MEAN_OPERANDS
+from .device.vc_scales import VC_KSCALE_WINDOW_TILES
 
 
 # ---------------------------------------------------------------------------
@@ -734,10 +735,11 @@ class FmhaConfig:
         """Bytes of one softmax group's fp32 K-scale table, one word per K/V
         tile of the K/V length the kernel was built with, 16-byte padded. The
         table is sized at construction from ``max_kv_len``, before the fixed
-        plan lengths reach ``cfg``."""
+        plan lengths reach ``cfg``. A longer K/V length reuses one window of
+        ``VC_KSCALE_WINDOW_TILES`` words."""
         max_kv_len = self.max_num_pages_per_seq_kv * self.num_tokens_per_page
         entries = max((max_kv_len + self.kv_tile_n - 1) // self.kv_tile_n, 1)
-        return (entries * 4 + 15) // 16 * 16
+        return (min(entries, VC_KSCALE_WINDOW_TILES) * 4 + 15) // 16 * 16
 
     @property
     def vc_mean_operand_bytes(self) -> int:

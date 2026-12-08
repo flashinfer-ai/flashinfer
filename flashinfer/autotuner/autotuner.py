@@ -4020,6 +4020,18 @@ class AutoTuner:
                 ).file_key
             )
 
+    def _keep_listed_record(self, custom_op: str):
+        """Managed-record predicate for this process's tactics blocklist.
+
+        None when no blocklist is loaded, so retirement removes every record.
+        """
+        if not self._blocklist.is_loaded:
+            return None
+        blocklist = self._blocklist
+        return lambda record: blocklist.is_blocked(
+            custom_op, record.runner, record.tactic
+        )
+
     def _discard_profile_cache(
         self,
         custom_op,
@@ -4036,11 +4048,18 @@ class AutoTuner:
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        A managed record whose tactic this process's tactics blocklist lists
+        stays on disk: no lookup here serves it, and the store is shared with
+        processes that may run without the blocklist. The store decides on
+        the record on disk, not on this process's lookup memos, since another
+        process may have published since. A successful retune overwrites it
+        through publish.
         """
         winners = self._winner_cache()
         ranked = self._ranked_cache()
         identity = self._winner_cache_identity()
         store = self._active_managed_store
+        keep = self._keep_listed_record(custom_op) if store is not None else None
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
@@ -4083,7 +4102,7 @@ class AutoTuner:
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
-                        store.discard(key.file_key)
+                        store.discard(key.file_key, keep=keep)
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
             for table in (winners, ranked):

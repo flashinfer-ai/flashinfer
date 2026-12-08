@@ -762,6 +762,39 @@ def test_localized_runner_uses_shard_shapes_and_separate_cache_key():
     )
 
 
+def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
+    from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoERunner
+
+    kwargs = dict(
+        forward_impl=lambda **kwargs: None,
+        num_experts=8,
+        top_k=2,
+        num_local_experts=8,
+    )
+    default_runner = CuteDslFusedMoERunner(**kwargs)
+    swap_ab_runner = CuteDslFusedMoERunner(**kwargs, swap_ab=True)
+    swap_ab_eager = CuteDslFusedMoERunner(**kwargs, swap_ab=True, use_cuda_graph=False)
+    explicit_cg = CuteDslFusedMoERunner(**kwargs, swap_ab=False, use_cuda_graph=True)
+
+    assert not default_runner.use_cuda_graph
+    assert not default_runner.tuning_config.use_cuda_graph
+    assert default_runner.tuning_config.use_cold_l2_cache
+
+    assert swap_ab_runner.use_cuda_graph
+    assert swap_ab_runner.tuning_config.use_cuda_graph
+    assert swap_ab_runner.tuning_config.use_cold_l2_cache
+
+    assert not swap_ab_eager.use_cuda_graph
+    assert not swap_ab_eager.tuning_config.use_cuda_graph
+    assert swap_ab_runner.get_cache_key_extras(
+        []
+    ) != swap_ab_eager.get_cache_key_extras([])
+    assert hash(swap_ab_runner) != hash(swap_ab_eager)
+
+    assert explicit_cg.use_cuda_graph
+    assert explicit_cg.tuning_config.use_cuda_graph
+
+
 def test_localized_runner_injects_localized_execution_resources():
     from flashinfer.fused_moe.cute_dsl.tuner import (
         DEFAULT_BLACKWELL_MOE_TACTIC,

@@ -6,6 +6,7 @@ or dtypes. General workflow rules are in [AGENTS.md](../../AGENTS.md).
 - [cuDNN linear attention](#cudnn-linear-attention)
 - [cuDNN query sparse attention](#cudnn-query-sparse-attention)
 - [Attention plans and CUDA graphs](#attention-plan-and-cuda-graph-lifetime)
+- [SM100 blk64 Sage FP8 and KV tails](#sm100-blk64-sage-fp8-and-kv-tails)
 - [Grouped FP8 GEMM](#grouped-fp8-gemm)
 - [SM90 FP4 MegaMoE](#sm90-fp4-megamoe)
 - [Prims-TS decode dtypes](#prims-ts-decode-dtypes)
@@ -58,6 +59,19 @@ rewrites cached entries must respect that:
   for a new reason; keep separate state and re-check the on-disk value.
 - Before touching shared `AutoTuner` state, read every consumer of the field
   and note what each one assumes.
+- The tactics blocklist (`FLASHINFER_TACTICS_BLOCKLIST`, loaded once in
+  `AutoTuner.__init__`) belongs to one process. It applies at every
+  cached-winner source (memory, config file, managed cache, bundled config),
+  where a listed entry is a miss. The managed store is shared, so retiring a
+  key keeps a listed record, also when distributed tuning retires the key
+  before profiling; a successful retune overwrites it through publish.
+  `ManagedAutotuneCache.discard(keep=...)` decides on the record on disk, not
+  on the lookup memos, since another process may have published after this
+  one remembered a miss or a winner. The check and the removal hold the
+  entry's writer lock, which publish also takes.
+  See `TestBlocklistAllSources` in
+  `tests/autotuner/test_tactics_blocklist.py` and
+  `tests/cpu/autotuner/test_managed_store_multiwriter.py`.
 - Add a two-writer regression in `tests/autotuner/` using two independent
   `AutoTuner` instances (reset `AutoTuner._instance` between them): writer A
   drops or invalidates a key, writer B re-tunes it to a permitted tactic and
@@ -235,6 +249,61 @@ The transfer changes admission only. Existing shape-override eligibility is
 unchanged. Test actual FP16 auto execution and retained captures; matching
 predicate decisions alone does not establish runtime or performance parity.
 
+## SM100 blk64 Sage FP8 and KV tails
+
+The CuTe blk64 kernel incorporates the Sage FP8 optimizations and prerequisite
+native-tail/synchronization fixes from Block-Sparse-Attention commit `9698fce`
+(upstream PR #9). Its existing MHA, head dimension 128, FP8 batch size 1 and
+4/8-head admission remains in place. Cake remains the default eligible `auto`
+backend; scheduler overrides and split-KV requests use CuTe as before.
+
+Keep the real Q/K/V sequence extents in FP8 TMA descriptors. BF16 partial KV
+blocks use the exact rank-5 descriptor, with Int32 or Int64 strides as required.
+The softmax takes the minimum of a physical tail length and an explicit
+`block_sizes` entry, even if the supplied entry is 64. It masks phantom sparse
+slots independently of whether `block_sizes` is present. Valid sparse indices
+and counts remain the caller's responsibility. Explicit block sizes accept
+`[Nk]`, `[B,Nk]` and `[B,H,Nk]` layouts.
+
+The direct CuTe API supports partial Q/KV tiles, variable counts, and empty rows
+(zero output and negative-infinite LSE). The `BlockSparseAttentionWrapper`
+accepts partial KV blocks for `vsa_sm100_blk64`, using ceiling division for the
+block count; its Q-length alignment and rejection of empty sparse rows remain.
+Other wrapper backends retain their existing alignment requirements.
+
+Unsplit FP8 uses CLC by default on SM100/SM103 and a separate epilogue shared
+allocation. Split-KV keeps the static default and aliases epilogue/KV storage,
+with the load/epilogue pipeline protecting reuse. CLC roles must not meet on a
+CTA-aligned barrier inside their independently progressing scheduler loops.
+FP8 TMEM allocation and teardown still synchronize the entire CTA.
+
+Automatic FP8 splitting uses the input device's SM count and Q-tile parallelism.
+For underfilled GPUs with variable counts, eager execution reads the maximum
+active count; capture/fake execution uses index capacity without host readback.
+Consequently eager and captured executions can select different, valid split
+counts. Warm the capture specialization before capture, or specify a split
+count when the application needs a fixed workspace bound. Do not read back
+metadata or change captured tensor storage during graph replay.
+
+Check capture status on the input device, even when another device is current.
+Scale conversion and compile keys use the same explicit unit-stride axis
+(preferring the last axis); scales without a unit stride keep all strides
+dynamic. This also accepts aliased scale views with multiple unit-stride axes
+without making a contiguous copy.
+
+Unsplit FP8 writes contiguous, aligned BSHD outputs directly. Other requested
+output layouts use an aligned temporary and copy back. The split combine also
+writes directly to aligned caller outputs. This reduces live
+output memory without retaining a resource pool. The compile-key schema is
+bumped for the changed layouts and masking behavior.
+
+Use `benchmarks/bench_bsa_sage_fp8.py` for matching CuTe/Cake/auto measurements;
+`--quantize` includes the existing fused quantizer and `--cold-l2` flushes L2
+for the eager GPU measurement. Graph replay measurements always flush L2. Compilation
+and warmup are excluded; warmed host enqueue and peak temporary allocation are
+reported separately. CUPTI measures the span of the operation's kernels,
+including gaps between multiple launches, rather than their summed durations.
+
 ## Grouped FP8 GEMM
 
 `flashinfer.gemm.group_gemm_fp8_nt_groupwise_contiguous` is the standalone
@@ -252,6 +321,77 @@ With `skip_check=False`, `validate_indices=True` checks routing values for
 non-empty inputs and synchronizes with the CPU. Validate new routing data before
 capture. The default checks metadata only; `skip_check=True` bypasses both
 metadata and routing-value checks, even when `validate_indices=True`.
+
+## SM120 specialized SSD prefill: precision and allocation
+
+`SSDCombined(backend="specialized")` (and `backend="auto"` on SM120) serves
+`chunk_size=128`, `headdim=64`, `dstate=128`, `ngroups=8`, 64 or 128 heads,
+BF16 input and output, `dt_softplus=True`, no `z`, batch dimension 1. The
+native module has two entries and neither takes a workspace: `run` (one
+sequence, zero initial state, no final state, BF16 `dt_bias`, contiguous
+operands) and `run_seq` (everything else below). The Python wrapper picks the
+entry per call.
+
+Served call forms:
+
+- one sequence, or several packed sequences through `cu_seqlens` (int32
+  offsets on the device, read at execution time, so a captured graph follows
+  the offsets present at replay; an empty sequence keeps its state);
+- dense per-sequence `initial_states` `[num_seqs, nheads, 64, 128]`
+  (constructor `has_initial_states=True`) and `return_final_states=True`,
+  which returns a new tensor of that shape; state dtype BF16 or FP32;
+- BF16 or FP32 `dt_bias`;
+- `x`, `dt`, `B`, `C` contiguous, or token-strided views whose trailing
+  dimensions are contiguous (last-axis slices of one `[1, seqlen, width]`
+  projection or activation). The kernel reads such views in place. For `x`,
+  `B` and `C` the token stride and the first element must be 16-byte aligned.
+
+Raising `NotImplementedError` with a reason: caller-owned `final_states`,
+state slots and flags, `null_slot_id`, the `seq_idx` / `chunk_indices` /
+`chunk_offsets` triple, `seq_chunk_cumsum`, checkpoints, batch > 1, FP16
+state, `z`, `dt_softplus=False`, a non-default `dt_limit`.
+
+Precision. The SSM state is accumulated in FP32 registers and the products
+are BF16 `mma.sync` with FP32 accumulation, the precision class of the
+reference chunk scan (`tests/mamba/triton_reference/ssd_combined.py`). There
+is no certificate, no FP64 path and no repair pass. Three things go beyond
+single BF16 operands: the state a later 64-row window reads is passed as two
+BF16 planes (rounded value and rounding residual); the 128-head kernel also
+carries its scores as two planes; and a head with a step above 4096 or a
+chunk whose cumulative log-decay exceeds 65536 in magnitude (128 heads: also
+a window whose score error bound is too large) is recomputed in FP32 inside
+the same launch, in the block's shared memory. `dt = softplus(dt + dt_bias)`
+is `log(exp(z) + 1)` in FP32 with `z` itself above 20, as in the reference,
+in the 64-head kernel, and `log1p(exp(z))` in the 128-head kernel, whose
+residual plane uses the low bits. The tests hold the backend to the
+reference's error on every tested input class, not to FP64.
+
+Allocation. A call is one kernel launch on the caller's current stream. The
+kernel uses its own shared memory (about 99 KiB per block) and no device
+allocation; the module keeps no pool and no per-call or per-graph state.
+What a call allocates is the wrapper's, through the Torch allocator:
+
+| Tensor | When | Bytes |
+|---|---|---|
+| output `[1, seqlen, nheads, 64]` BF16 | `out` not passed | `seqlen * nheads * 128` |
+| final states `[num_seqs, nheads, 64, 128]` | `return_final_states=True` | `num_seqs * nheads * 16384` (BF16) or `* 32768` (FP32) |
+| contiguous copy of `x`, `dt`, `B` or `C` | only for a view the kernel cannot read in place (a transposed layout, an element-strided last axis, an unaligned token stride) | the tensor's size; counted in `strided_input_copies` |
+
+Under CUDA-graph capture these allocations happen once, at capture, and the
+captured graph keeps them for its lifetime and rewrites them on every replay;
+replays allocate nothing. A captured call that passes `out` and contiguous or
+in-place views retains only its final-state tensor, if it asks for one. Size
+a retained graph as the sum of the rows above over its captured calls.
+
+First use. The module JIT-builds for `sm_120a` (CUDA 13.3 or newer toolkit)
+and the first call of each native entry (plain, sequence/state, and
+sequence/state with strided views) sets up its launch state, so that call
+must not run under capture: an unwarmed entry is refused with
+`capture_unwarmed`. `flashinfer.mamba.specialized_ssd_prefill_warmup(nheads,
+device)` runs all three. The first successful submission binds the module to
+its CUDA device; other devices are refused in that process. The 128-head
+kernel is a cooperative launch of 136 blocks at one block per SM and needs
+that many SMs.
 
 ## SM90 FP4 MegaMoE
 
