@@ -95,6 +95,7 @@ class _HostHintValidation:
             state.physical_kv_indptr,
             state.active_shape,
             state.row_ends,
+            *state.score_windows,
         ):
             tensor.masked_fill_(self.bad, 0)
         state.row_requests.masked_fill_(self.bad, -1)

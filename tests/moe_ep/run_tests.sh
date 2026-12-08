@@ -11,6 +11,7 @@
 #   bash tests/moe_ep/run_tests.sh mega_sm90     # 4-GPU Hopper sm90 pull FP8 + BF16 mega multirank
 #   bash tests/moe_ep/run_tests.sh mega_sm90_mxfp4 # 4-GPU Hopper MXFP4 accuracy
 #   bash tests/moe_ep/run_tests.sh mega_sm90_nvfp4 # 4-GPU Hopper NVFP4 accuracy + graph replay
+#   bash tests/moe_ep/run_tests.sh mega_sm90_int4 # 4-GPU Hopper INT4 accuracy + graph replay
 #   bash tests/moe_ep/run_tests.sh mega_sm120_cake # 4/8-GPU Blackwell-consumer sm120_mxfp4_mxfp8_bf16_cake (NCCL LSA + GIN)
 #   bash tests/moe_ep/run_tests.sh mega_sm107    # Rubin EP2/4/8 (NPROC_MULTIRANK, default 4), all three formats
 #   bash tests/moe_ep/run_tests.sh qualify_sm107 # strict Rubin host/single/multirank suite; rejects skips
@@ -23,6 +24,7 @@
 #   bash tests/moe_ep/run_tests.sh oracle        # 1-GPU torch-oracle correctness (all paths)
 #   bash tests/moe_ep/run_tests.sh oracle_sm90   # 1-GPU Hopper sm90 pull FP8 + BF16 vs drop reference
 #   bash tests/moe_ep/run_tests.sh oracle_sm90_mxfp4 # 1-GPU Hopper MXFP4 accuracy
+#   bash tests/moe_ep/run_tests.sh oracle_sm90_int4 # 1-GPU Hopper INT4 conversion + accuracy
 #   bash tests/moe_ep/run_tests.sh oracle_sm107  # 1-GPU Rubin sm107 block-scaled (mxfp8 + nvfp4) vs torch oracle
 #   bash tests/moe_ep/run_tests.sh smoke         # torchrun smoke scripts
 #   bash tests/moe_ep/run_tests.sh ft            # 4-GPU fault tolerance (kills a rank)
@@ -139,6 +141,7 @@ run_unit() {
     --ignore=tests/moe_ep/test_moe_ep_sm90_pull_bf16_mega_multirank.py \
     --ignore=tests/moe_ep/test_moe_ep_sm90_pull_mxfp4_mega_multirank.py \
     --ignore=tests/moe_ep/test_moe_ep_sm90_pull_nvfp4_mega_multirank.py \
+    --ignore=tests/moe_ep/test_moe_ep_sm90_pull_int4_mega_multirank.py \
     --ignore=tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py \
     --ignore=tests/moe_ep/test_moe_ep_sm107_block_scaled_mega_multirank.py \
     --ignore=tests/moe_ep/test_moe_ep_sm120_w4a8_cake_mega.py \
@@ -150,6 +153,8 @@ run_unit() {
     --ignore=tests/moe_ep/test_sm90_pull_fp8_kernel_vs_reference.py \
     --ignore=tests/moe_ep/test_sm90_pull_bf16_kernel_vs_reference.py \
     --ignore=tests/moe_ep/test_sm90_pull_mxfp4_kernel_vs_reference.py \
+    --ignore=tests/moe_ep/test_sm90_int4_conversion.py \
+    --ignore=tests/moe_ep/test_sm90_pull_int4_kernel_vs_reference.py \
     --ignore=tests/moe_ep/test_sm107_block_scaled_kernel_vs_reference.py \
     --ignore=tests/moe_ep/test_sm107_kernel_boundaries.py \
     --ignore=tests/moe_ep/test_sm107_genphase_kernel.py \
@@ -316,11 +321,7 @@ run_oracle() {
 # Single-GPU Hopper torch-oracle correctness: sm90 pull FP8 + BF16 mega kernels
 # (sm90_fp8_fp8_bf16_pull_cutedsl, sm90_bf16_bf16_bf16_pull_cutedsl) vs the
 # kernel drop's own pure-torch references (compute_megamoe_reference_fp8/_bf16).
-# Runs in its OWN pytest process: the SM90 and SM100 kernel trees share
-# top-level module names and are mutually exclusive per process, so these files
-# are excluded from run_unit and must not share an invocation with
-# SM100-importing tests.  MEGA_NO_DIST=1 single-rank (the sm90 shim's comm
-# bootstrap supports it, like the sm100 cutedsl oracle runs above).
+# Run separately from run_unit with MEGA_NO_DIST=1 for single-rank execution.
 run_oracle_sm90() {
   MEGA_NO_DIST=1 "${PY}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
@@ -333,6 +334,14 @@ run_oracle_sm90_mxfp4() {
   MEGA_NO_DIST=1 "${PY}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_sm90_pull_mxfp4_kernel_vs_reference.py -v \
+    -m arch_hopper
+}
+
+run_oracle_sm90_int4() {
+  MEGA_NO_DIST=1 "${PY}" -m pytest \
+    "${MOE_EP_PYTEST_FLAGS[@]}" \
+    tests/moe_ep/test_sm90_int4_conversion.py \
+    tests/moe_ep/test_sm90_pull_int4_kernel_vs_reference.py -v \
     -m arch_hopper
 }
 
@@ -399,6 +408,11 @@ for device in range(nproc):
     fi
     launch=(--nnodes="${nnodes}" --rdzv_backend=c10d
       --rdzv_endpoint="${RDZV_ENDPOINT}" --rdzv_id="${RDZV_ID:-bf16-rank-major}")
+    # Across nodes, NVSHMEM's default NVLS setup exhausts its internal teams
+    # ("No more teams available"). The ranks share one NVLink domain, so use
+    # the direct peer-memory path without NVLS or a remote transport.
+    export NVSHMEM_DISABLE_NVLS="${NVSHMEM_DISABLE_NVLS:-1}"
+    export NVSHMEM_REMOTE_TRANSPORT="${NVSHMEM_REMOTE_TRANSPORT:-none}"
   fi
   "${TORCHRUN}" "${launch[@]}" --nproc_per_node="${nproc}" \
     -m pytest "${MOE_EP_PYTEST_FLAGS[@]}" \
@@ -421,12 +435,8 @@ run_oracle_sm107() {
 }
 
 # 4-GPU Hopper sm90 pull FP8 + BF16 mega multirank (layer-vs-direct-shim parity
-# on real cross-rank EP traffic).  Own torchrun pytest process: the SM90 and
-# SM100 kernel trees share top-level module names and are mutually exclusive
-# per process, so this must not share an invocation with the Blackwell mega
-# tests above (and is excluded from run_unit).  FP8 and BF16 run as separate
-# invocations so a failure (or a poisoned NVSHMEM session) in one cannot mask
-# the other.
+# on real cross-rank EP traffic). FP8 and BF16 use separate torchrun pytest
+# invocations so each owns its NVSHMEM session.
 run_mega_sm90() {
   local rc=0
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
@@ -451,6 +461,13 @@ run_mega_sm90_nvfp4() {
   FAIL_ON_DISTRIBUTED_SKIP=1 "${TORCHRUN}" --standalone --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_sm90_pull_nvfp4_mega_multirank.py -v \
+    -m arch_hopper
+}
+
+run_mega_sm90_int4() {
+  FAIL_ON_DISTRIBUTED_SKIP=1 "${TORCHRUN}" --standalone --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
+    "${MOE_EP_PYTEST_FLAGS[@]}" \
+    tests/moe_ep/test_moe_ep_sm90_pull_int4_mega_multirank.py -v \
     -m arch_hopper
 }
 
@@ -495,9 +512,7 @@ run_sm90_bf16_push_cake() {
 }
 
 # 4-GPU Blackwell-consumer sm120_mxfp8_mxfp8_bf16_cutedsl mega multirank.
-# Own torchrun pytest process for the same reason as run_mega_sm90: the
-# SM120 kernel tree shares top-level module names with the SM100/SM90 trees
-# and is mutually exclusive per process (and is excluded from run_unit).
+# Run in its own torchrun pytest process with an independent NVSHMEM session.
 run_mega_sm120() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
@@ -613,6 +628,7 @@ run_all() {
   run_section "split_path_correctness_ht (4 GPU)" run_split_path_correctness_ht
   run_section "mega multirank (Blackwell)" run_mega
   run_section "sm90 NVFP4 accuracy + graph replay (Hopper)" run_mega_sm90_nvfp4
+  run_section "sm90 INT4 accuracy + graph replay (Hopper)" run_mega_sm90_int4
   run_section "smoke scripts" run_smoke
   print_summary
 }
@@ -626,6 +642,7 @@ case "${1:-all}" in
   oracle) run_section "torch-oracle correctness (1 GPU)" run_oracle; print_summary ;;
   oracle_sm90) run_section "sm90 pull FP8 + BF16 torch-oracle correctness (1 Hopper GPU)" run_oracle_sm90; print_summary ;;
   oracle_sm90_mxfp4) run_section "sm90_fp8_mxfp4_bf16_pull_cutedsl torch-oracle correctness (1 Hopper GPU)" run_oracle_sm90_mxfp4; print_summary ;;
+  oracle_sm90_int4) run_section "sm90_fp8_int4_bf16_pull_cutedsl conversion + torch-oracle correctness (1 Hopper GPU)" run_oracle_sm90_int4; print_summary ;;
   oracle_sm107) run_section "sm107 block-scaled torch-oracle correctness (1 Rubin GPU)" run_oracle_sm107; print_summary ;;
   multirank) run_section "split-path multirank (NCCL-EP)" run_multirank; print_summary ;;
   comm) run_section "MoEEpCommunication multirank" run_comm; print_summary ;;
@@ -638,6 +655,7 @@ case "${1:-all}" in
   mega_sm90) run_section "sm90 pull FP8 + BF16 mega multirank (Hopper)" run_mega_sm90; print_summary ;;
   mega_sm90_nvfp4) run_section "sm90_fp8_nvfp4_bf16_pull_cutedsl mega multirank (Hopper)" run_mega_sm90_nvfp4; print_summary ;;
   mega_sm90_mxfp4) run_section "sm90_fp8_mxfp4_bf16_pull_cutedsl mega multirank (Hopper)" run_mega_sm90_mxfp4; print_summary ;;
+  mega_sm90_int4) run_section "sm90_fp8_int4_bf16_pull_cutedsl mega multirank (Hopper)" run_mega_sm90_int4; print_summary ;;
   mega_sm120) run_section "sm120_mxfp8_mxfp8_bf16_cutedsl mega multirank (Blackwell-consumer)" run_mega_sm120; print_summary ;;
   mega_sm107) run_section "sm107 block-scaled mega multirank (Rubin)" run_mega_sm107; print_summary ;;
   sm90_push) run_section "sm90_fp8_fp8_bf16_push_cuda kernel + backend (2 Hopper GPUs)" run_sm90_push; print_summary ;;
@@ -646,7 +664,7 @@ case "${1:-all}" in
   ft) run_section "fault tolerance (4 GPU)" run_ft; print_summary ;;
   all) run_all ;;
   *)
-    echo "Usage: $0 [unit|oracle|oracle_sm90|oracle_sm90_mxfp4|oracle_sm107|qualify_sm107|qualify_bi|multirank|comm|sm90_push|sm90_bf16_push_cake|split_path_correctness_bf16|split_path_correctness_nvfp4|split_path_correctness_ht|mega|bf16-rank-major|mega_sm90|mega_sm90_mxfp4|mega_sm90_nvfp4|mega_sm120|mega_sm120_cake|mega_sm107|smoke|ft|all]" >&2
+    echo "Usage: $0 [unit|oracle|oracle_sm90|oracle_sm90_mxfp4|oracle_sm90_int4|oracle_sm107|qualify_sm107|qualify_bi|multirank|comm|sm90_push|sm90_bf16_push_cake|split_path_correctness_bf16|split_path_correctness_nvfp4|split_path_correctness_ht|mega|bf16-rank-major|mega_sm90|mega_sm90_mxfp4|mega_sm90_nvfp4|mega_sm90_int4|mega_sm120|mega_sm120_cake|mega_sm107|smoke|ft|all]" >&2
     exit 1
     ;;
 esac

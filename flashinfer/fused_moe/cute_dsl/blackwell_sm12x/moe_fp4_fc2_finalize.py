@@ -129,12 +129,22 @@ class CuteDslSm120GroupedNvfp4Fc2FinalizeOp:
         return get_moe_worklist_grid_size(total_rows, num_experts, self.n, self.tile)
 
 
-TACTICS = tuple(
-    (bm, bn, epi)
-    for bm, bn in CuteDslSm120GroupedNvfp4Fc2FinalizeOp.TILES
-    for epi in EPIS
-    if CuteDslSm120GroupedNvfp4Fc2FinalizeOp.is_constructible((bm, bn, BK), epi)
-)
+# Built on first use: the entries instantiate kernels, which ask CuTe DSL for the
+# target arch through cuInit and would break fork() after import (#4889).
+@functools.cache
+def _tactics():
+    return tuple(
+        (bm, bn, epi)
+        for bm, bn in CuteDslSm120GroupedNvfp4Fc2FinalizeOp.TILES
+        for epi in EPIS
+        if CuteDslSm120GroupedNvfp4Fc2FinalizeOp.is_constructible((bm, bn, BK), epi)
+    )
+
+
+def __getattr__(name):
+    if name == "TACTICS":
+        return _tactics()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def split_tactic(tactic):
@@ -397,7 +407,7 @@ class _Fc2FinalizeRunner(TunableRunner):
         n, k = int(b_q.shape[1]), int(b_q.shape[2]) * 2
         return [
             t
-            for t in TACTICS
+            for t in _tactics()
             if CuteDslSm120GroupedNvfp4Fc2FinalizeOp.can_implement(
                 n=n, k=k, tile=split_tactic(t)[0], epi=split_tactic(t)[1]
             )

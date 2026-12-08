@@ -75,14 +75,14 @@ def test_provider_release_matrices_are_explicit(cuda_config_module):
     shim_matrix = cuda_config_module.build_jit_cache_shim_matrix(config)
 
     assert "jit_cache_wheel_format" not in config
-    assert len(provider_matrix) == 42
-    assert len(shim_matrix) == 6
+    assert len(provider_matrix) == 58
+    assert len(shim_matrix) == 8
     assert all(entry["provider_tag"].startswith("sm") for entry in provider_matrix)
     assert {
         (entry["cuda_label"], entry["cpu_architecture"])
         for entry in provider_matrix
         if entry["provider_tag"] == "sm121a"
-    } == {("cu130", "aarch64"), ("cu134", "aarch64")}
+    } == {("cu130", "aarch64"), ("cu134", "aarch64"), ("cu135", "aarch64")}
     assert all(entry["provider_tag"] != "sm86" for entry in provider_matrix)
 
 
@@ -162,7 +162,7 @@ printf ' %s %s' "${{FLASHINFER_SCCACHE_INSTALL_SOURCE}}" "${{FLASHINFER_SCCACHE_
 
 @pytest.mark.cpu_only
 def test_pr_aot_matrix_waits_for_published_cuda_image_tag():
-    workflow = (REPO_ROOT / ".github" / "workflows" / "pr-test.yml").read_text(
+    workflow = (REPO_ROOT / ".github" / "workflows" / "pr-test-dispatch.yml").read_text(
         encoding="utf-8"
     )
 
@@ -266,11 +266,11 @@ def _workflow(name: str) -> dict:
     )
 
 
-@pytest.mark.parametrize("caller", ["release.yml", "nightly-release.yml"])
+@pytest.mark.parametrize("caller", ["release.yml", "nightly-release-dispatch.yml"])
 def test_release_workflows_share_build_pipeline(caller):
     """The wheel build lives once in release-build.yml; callers only publish."""
     jobs = _workflow(caller)["jobs"]
-    shared = "./.github/workflows/release-build.yml"
+    shared = "flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main"
 
     assert jobs["build"]["uses"] == shared
     # Builds moved into the shared workflow must not be redefined in a caller.
@@ -286,6 +286,7 @@ def test_release_build_workflow_defines_expected_jobs():
 
     assert {"ref", "repository", "dev_suffix", "wheel_version"} <= set(inputs)
     assert set(workflow["jobs"]) == {
+        "authorize",
         "setup",
         "build-flashinfer-python",
         "build-flashinfer-cubin",

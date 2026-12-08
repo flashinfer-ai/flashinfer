@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import traceback
 import types
 from pathlib import Path
@@ -183,6 +185,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    _install_guardword_checks(config)
     if os.environ.get("FLASHINFER_TEST_TORCH_COMPILE", "0") == "1":
         if torch_version < TorchVersion("2.4"):
             pytest.skip("torch.compile requires torch >= 2.4")
@@ -225,8 +228,53 @@ def pytest_configure(config):
     )
 
 
+# What installing the guardword checks printed, for the report header.
+_GUARDWORD_LINES = []
+
+
+def _install_guardword_checks(config):
+    # Does nothing outside NVIDIA; see "Guardword Hooks" in CONTRIBUTING.md.
+    # Not in the report header, which -q and --no-header skip; once per run,
+    # not in each pytest-xdist worker.
+    if hasattr(config, "workerinput"):
+        return
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "infra" / "guardword_hooks.py"
+    if not script.is_file():
+        return
+    result = subprocess.run(
+        [sys.executable, str(script), "ensure"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _GUARDWORD_LINES[:] = result.stderr.splitlines()
+
+
+def pytest_report_header(config):
+    return _GUARDWORD_LINES or None
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Skip moe_ep tests on hosts that lack the requisite env / GPUs / arch."""
+    """Deselect incompatible EP runtimes and skip unavailable GPU configurations."""
+    # Deselect before the sharding plugin exports collected nodes.
+    cuda_version = torch.version.cuda
+    try:
+        cuda_major = int(cuda_version.split(".")[0]) if cuda_version else None
+    except ValueError:
+        cuda_major = None
+    if cuda_major is not None and cuda_major < 13:
+        deselected = [
+            item for item in items if "require_ep_cuda13" in item.fixturenames
+        ]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = [
+                item for item in items if "require_ep_cuda13" not in item.fixturenames
+            ]
+
     nvep_built = False
     try:
         from importlib import import_module
