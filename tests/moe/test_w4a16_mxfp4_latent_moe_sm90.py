@@ -686,6 +686,11 @@ def test_green_stream_decode_capacity_and_replay():
             graph.replay()
             torch.testing.assert_close(dst, sign * expected[:8], atol=0, rtol=0)
     reduced.synchronize()
+    # The graph's nodes belong to the green context, so the graph has to go
+    # first. Frame teardown releases locals in definition order, which would
+    # destroy ``ctx`` while the instantiated graph still refers to it.
+    del graph
+    del reduced, ctx
 
 
 def _fresh_stream():
