@@ -2466,12 +2466,11 @@ class BatchInvariantAttention:
 
 def routes_to_cudnn(backend: Optional[str], device) -> bool:
     """Whether the decode / paged prefill / ragged prefill wrappers' ``batch_invariant=True`` delegate on ``device`` is
-    cuDNN's class: ``backend="cudnn"``, or ``"auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
-    (``ATTENTION_ARCHS``) where cuDNN-FE provides one. ``fingerprint()`` names the class by the same rule."""
+    cuDNN's class: ``backend="auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
+    (``ATTENTION_ARCHS``) where cuDNN-FE provides one. The mode takes no other backend. ``fingerprint()`` names the class by
+    the same rule; moving an architecture between the classes changes its receipt (a release-note item)."""
     from . import cudnn as cudnn_class
 
-    if backend == "cudnn":
-        return True
     device = torch.device(device)
     return (
         backend in ("auto", None)
@@ -2489,9 +2488,9 @@ def make_batch_invariant_attention(
     jit_args,
     use_cuda_graph: bool = False,
 ):
-    """The wrappers' ``batch_invariant=True`` delegate. ``backend="cudnn"`` selects cuDNN's class (``cudnn.py``);
-    ``backend="auto"`` selects FlashInfer's class on the architectures it serves (``ATTENTION_ARCHS``) and cuDNN's class
-    elsewhere when cuDNN-FE provides one. The choice depends on the backend argument and the device alone, so every wrapper
+    """The wrappers' ``batch_invariant=True`` delegate: ``backend="auto"`` selects FlashInfer's class on the architectures it
+    serves (``ATTENTION_ARCHS``) and cuDNN's class (``cudnn.py``) elsewhere when cuDNN-FE provides one; any other backend
+    reaches FlashInfer's class, which refuses it. The choice depends on the backend argument and the device alone, so every wrapper
     of a process computes one class."""
     from . import cudnn as cudnn_class
 

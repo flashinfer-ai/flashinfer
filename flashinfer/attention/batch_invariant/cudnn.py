@@ -1,11 +1,12 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The cuDNN batch-invariant attention class behind ``batch_invariant=True`` on the paged decode, paged prefill and ragged
-prefill wrappers: ``backend="cudnn"`` on every architecture cuDNN's class serves, and ``backend="auto"`` where FlashInfer's own
-class has no kernel (SM90).
+"""The cuDNN batch-invariant attention class behind ``backend="auto", batch_invariant=True`` on the paged decode, paged
+prefill and ragged prefill wrappers where FlashInfer's own class has no kernel (SM90). The SM100 / SM103 / SM107 members below
+are served once ``auto`` routes those architectures here (``wrappers.routes_to_cudnn``).
 
 cuDNN-FE runs the class through its graph API with the ``BATCH_INVARIANT`` numerical note (``pygraph.sdpa``; FROST engines
-``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103). The guarantee is the mode's:
+``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103, ``sdpa_fwd_sm107_bi`` on
+SM107). The guarantee is the mode's:
 a token's output and LSE bits depend on its own Q, K, V, position, head, window and sink alone -- not on the batch around it,
 its padding, the SM count, the plan or the graph capacities -- and every wrapper computes the same bits for the same token,
 so prefill, chunked prefill, ragged prefill, decode and multi-token decode agree. It is cuDNN's class, not FlashInfer's: its
@@ -15,7 +16,8 @@ since a fallback would mix two classes in one model.
 
 Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
 left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
-cuDNN's: 64 and 128 everywhere, 256 on SM90 and for SM100 decode. On SM100 / SM103 at head dims 64 and 128, also low-bit KV
+cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103 (prefill from cuDNN-FE 1.35); SM107 serves fp16 / bf16 at 64
+and 128 without custom masks. On SM100 / SM103 at head dims 64 and 128, also low-bit KV
 caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
 (``kv_data_type=torch.uint8``, paged wrappers) with the per-tensor scales and the ``kv_cache_sf`` e4m3 block scales, V scales
 linear or ``plan(v_sf_swizzled=True)``; fp8 with ``plan(use_token_head_sf=True)`` and ``kv_cache_sf`` float32 per-(token, KV
@@ -37,7 +39,14 @@ from ...batch_invariant.support import compute_capability, unsupported
 from . import engine, neutral
 
 CLASS = "attention.cudnn"
-ARCHS = ((9, 0), (10, 0), (10, 3))
+ARCHS = ((9, 0), (10, 0), (10, 3), (10, 7))
+# cuDNN-FE's batch-invariant row per SM10x architecture; SM107's serves fp16 / bf16 at D64 / D128 only
+_BI_ROWS = {
+    (10, 0): "sdpa_fwd_sm100_bi",
+    (10, 3): "sdpa_fwd_sm100_bi",
+    (10, 7): "sdpa_fwd_sm107_bi",
+}
+_LOW_BIT_ARCHS = ((10, 0), (10, 3))
 _LOG2E = 1.4426950408889634
 # the class's head dims; per-architecture limits (e.g. D256 prefill on SM100) are the graph's to decline
 _HEAD_DIMS = (64, 128, 256)
@@ -74,7 +83,10 @@ def _cudnn():
 def available(device: torch.device) -> bool:
     """Whether ``backend="auto"`` may route to this class on ``device``: cuDNN-FE with the note and its FROST runtime are
     installed and the architecture is one cuDNN's class serves."""
-    if _cudnn() is None or compute_capability(device) not in ARCHS:
+    cc = compute_capability(device)
+    if _cudnn() is None or cc not in ARCHS:
+        return False
+    if cc in _BI_ROWS and _bi_capabilities(cc) is None:
         return False
     from ...cudnn.utils import cudnn_frontend_frost_runtime_available
 
@@ -83,17 +95,20 @@ def available(device: torch.device) -> bool:
 
 @functools.lru_cache(maxsize=1)
 def sm100_d256_prefill() -> bool:
-    """Whether the installed cuDNN-FE serves D256 prefill on SM100 / SM103 under the note: release 1.36 or later, or a
+    """Whether the installed cuDNN-FE serves D256 prefill on SM100 / SM103 under the note: release 1.35 or later, or a
     development build that carries the class's D256 lookahead kernel (cuDNN-FE #3034)."""
     cudnn = _cudnn()
     if cudnn is None:
         return False
+    from packaging.version import InvalidVersion, Version
+
     try:
-        major, minor = (int(x) for x in cudnn.__version__.split(".")[:2])
-    except ValueError:
-        major, minor = 0, 0
-    if (major, minor) >= (1, 36):
-        return True
+        if Version(cudnn.__version__) >= Version(
+            "1.35.0"
+        ):  # a 1.35 dev build may predate #3034
+            return True
+    except InvalidVersion:
+        pass
     try:
         return (
             importlib.util.find_spec(
@@ -103,6 +118,22 @@ def sm100_d256_prefill() -> bool:
         )
     except ImportError:
         return False
+
+
+@functools.lru_cache(maxsize=1)
+def sm100_d256_decode() -> bool:
+    """Whether the installed cuDNN-FE serves D256 decode on SM100 / SM103 under the note (its swap-AB batch-invariant row
+    takes D256; nvidia-cudnn-frontend 1.34 does not)."""
+    if _cudnn() is None:
+        return False
+    try:
+        from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 -- an FE without the module has no such row
+        return False
+    return any(
+        e.name == "sdpa_fwd_sm100_bi_swap" and (256, 256) in e.capabilities.d_shapes
+        for e in ENGINE_SPECS
+    )
 
 
 # The first cuDNN-FE release whose dense split-KV launch runs a batch below the declared one (cuDNN-FE #3206)
@@ -182,25 +213,24 @@ def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
     return words.view(Bc, 1, Sq, W)
 
 
-@functools.lru_cache(maxsize=1)
-def _sm100_bi_capabilities():
-    """The ``Capabilities`` of cuDNN-FE's SM100 / SM103 batch-invariant row, or None. The probes below read features from
-    it rather than from a version, so they hold whichever release first carries each one."""
-    if _cudnn() is None:
+@functools.lru_cache(maxsize=None)
+def _bi_capabilities(cc=(10, 0)):
+    """The ``Capabilities`` of cuDNN-FE's batch-invariant row on SM10x architecture ``cc``, or None. The probes below read
+    features from it rather than from a version, so they hold whichever release first carries each one."""
+    if _cudnn() is None or tuple(cc) not in _BI_ROWS:
         return None
     try:
         from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
     except Exception:  # noqa: BLE001 -- an FE without the module has no such row
         return None
-    return next(
-        (e.capabilities for e in ENGINE_SPECS if e.name == "sdpa_fwd_sm100_bi"), None
-    )
+    name = _BI_ROWS[tuple(cc)]
+    return next((e.capabilities for e in ENGINE_SPECS if e.name == name), None)
 
 
-def sm100_fp8_kv() -> bool:
-    """Whether the SM100 / SM103 batch-invariant row serves an fp8 KV cache with in-kernel per-tensor ``descale_k`` /
-    ``descale_v`` (cuDNN-FE #3209 and #3251)."""
-    caps = _sm100_bi_capabilities()
+def sm100_fp8_kv(cc=(10, 0)) -> bool:
+    """Whether the batch-invariant row of ``cc`` serves an fp8 KV cache with in-kernel per-tensor ``descale_k`` /
+    ``descale_v`` (cuDNN-FE #3209 and #3251; SM100 / SM103)."""
+    caps = _bi_capabilities(tuple(cc))
     return bool(
         caps is not None
         and getattr(caps, "mixed_fp8_kv_d_shapes", None)
@@ -208,25 +238,28 @@ def sm100_fp8_kv() -> bool:
     )
 
 
-def sm100_nvfp4_kv() -> bool:
-    """Whether the SM100 / SM103 batch-invariant row serves an NVFP4 KV cache (cuDNN-FE #3251)."""
-    caps = _sm100_bi_capabilities()
+def sm100_nvfp4_kv(cc=(10, 0)) -> bool:
+    """Whether the batch-invariant row of ``cc`` serves an NVFP4 KV cache (cuDNN-FE #3251; SM100 / SM103)."""
+    caps = _bi_capabilities(tuple(cc))
     return bool(
-        sm100_fp8_kv() and caps is not None and getattr(caps, "nvfp4_kv_d_shapes", None)
+        sm100_fp8_kv(cc)
+        and caps is not None
+        and getattr(caps, "nvfp4_kv_d_shapes", None)
     )
 
 
-def sm100_token_head_kv() -> bool:
-    """Whether the SM100 / SM103 batch-invariant row serves an fp8 KV cache with per-(token, KV head) scales (cuDNN-FE
-    #3252)."""
-    caps = _sm100_bi_capabilities()
-    return bool(sm100_fp8_kv() and "token_head" in getattr(caps, "kv_descales", ()))
+def sm100_token_head_kv(cc=(10, 0)) -> bool:
+    """Whether the batch-invariant row of ``cc`` serves an fp8 KV cache with per-(token, KV head) scales (cuDNN-FE
+    #3252; SM100 / SM103)."""
+    caps = _bi_capabilities(tuple(cc))
+    return bool(sm100_fp8_kv(cc) and "token_head" in getattr(caps, "kv_descales", ()))
 
 
-def sm100_key_mask() -> bool:
-    """Whether the installed cuDNN-FE's SM100 batch-invariant row takes the per-row ``key_mask`` input (cuDNN-FE #3212).
-    A feature probe: an older cuDNN-FE accepts the ``key_mask`` keyword and ignores it, so no call-time error guards it."""
-    caps = _sm100_bi_capabilities()
+def sm100_key_mask(cc=(10, 0)) -> bool:
+    """Whether the installed cuDNN-FE's batch-invariant row of ``cc`` takes the per-row ``key_mask`` input (cuDNN-FE
+    #3212; SM100 / SM103). A feature probe: an older cuDNN-FE accepts the ``key_mask`` keyword and ignores it, so no
+    call-time error guards it."""
+    caps = _bi_capabilities(tuple(cc))
     return bool(getattr(caps, "key_mask", False))
 
 
@@ -301,15 +334,23 @@ def fingerprint(
     major, minor = compute_capability(torch.device(device))
     if (major, minor) not in ARCHS:
         raise unsupported(
-            CLASS, f"compute capability {major}.{minor}", "SM90, SM100 or SM103"
+            CLASS, f"compute capability {major}.{minor}", "SM90, SM100, SM103 or SM107"
         )
-    if custom_mask and (D not in (64, 128) or major != 10 or kv_dt != dt):
+    if (major, minor) == (10, 7) and D not in (64, 128):
+        raise unsupported(
+            CLASS, f"head_dim {D} on SM107", "head dims 64 or 128 on SM107"
+        )
+    if custom_mask and (
+        D not in (64, 128) or (major, minor) not in _LOW_BIT_ARCHS or kv_dt != dt
+    ):
         raise unsupported(
             CLASS,
             f"a custom mask at head_dim {D} on SM{major}{minor} with kv_dtype {kv_dt}",
             "a custom mask (cuDNN-FE's key_mask) at head dims 64 or 128 on SM100 / SM103 over an fp16 / bf16 KV cache",
         )
-    if kv_dt != dt and (D not in _FP8_HEAD_DIMS or major != 10):
+    if kv_dt != dt and (
+        D not in _FP8_HEAD_DIMS or (major, minor) not in _LOW_BIT_ARCHS
+    ):
         raise unsupported(
             CLASS,
             f"a low-bit KV cache at head_dim {D} on SM{major}{minor}",
@@ -413,8 +454,17 @@ class CudnnBatchInvariantAttention:
         cc = compute_capability(self.device)
         if cc not in ARCHS:
             raise unsupported(
-                CLASS, f"compute capability {cc[0]}.{cc[1]}", "SM90, SM100 or SM103"
+                CLASS,
+                f"compute capability {cc[0]}.{cc[1]}",
+                "SM90, SM100, SM103 or SM107",
             )
+        if cc in _BI_ROWS and _bi_capabilities(cc) is None:
+            raise unsupported(
+                CLASS,
+                f"SM{cc[0]}{cc[1]} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "nvidia-cudnn-frontend whose batch-invariant SDPA serves this architecture (SM107: cuDNN-FE #3030)",
+            )
+        self.cc = cc
         self.kind = kind
         self.kv_layout = kv_layout
         self.workspace = float_workspace_buffer
@@ -546,7 +596,7 @@ class CudnnBatchInvariantAttention:
             "nvfp4": "an NVFP4 KV cache",
             "th": "an fp8 KV cache with per-(token, KV head) scales",
         }[kv_fmt]
-        if compute_capability(self.device)[0] != 10:
+        if self.cc not in _LOW_BIT_ARCHS:
             raise unsupported(CLASS, f"{name} on this architecture", "SM100 / SM103")
         if D not in _FP8_HEAD_DIMS:
             raise unsupported(CLASS, f"head_dim {D} with {name}", "head dims 64 or 128")
@@ -555,7 +605,7 @@ class CudnnBatchInvariantAttention:
             "nvfp4": (sm100_nvfp4_kv, "#3251"),
             "th": (sm100_token_head_kv, "#3252"),
         }[kv_fmt]
-        if not probe():
+        if not probe(self.cc):
             raise unsupported(
                 CLASS,
                 f"{name} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
@@ -639,6 +689,21 @@ class CudnnBatchInvariantAttention:
             )
         if D not in _HEAD_DIMS:
             raise unsupported(CLASS, f"head_dim {D}", "head dims 64, 128 or 256")
+        if D == 256 and self.cc == (10, 7):
+            raise unsupported(
+                CLASS, "head_dim 256 on SM107", "head dims 64 or 128 on SM107"
+            )
+        if (
+            D == 256
+            and self.kind == "decode"
+            and self.cc in _LOW_BIT_ARCHS
+            and not sm100_d256_decode()
+        ):
+            raise unsupported(
+                CLASS,
+                "D256 decode on SM100 / SM103 with this cuDNN-FE",
+                "nvidia-cudnn-frontend >= 1.35",
+            )
         if (
             D == 256
             and self.kind != "decode"
@@ -648,7 +713,7 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS,
                 "D256 prefill on SM100 / SM103 with this cuDNN-FE",
-                "nvidia-cudnn-frontend >= 1.36",
+                "nvidia-cudnn-frontend >= 1.35",
             )
         Hq, Hkv = int(num_qo_heads), int(num_kv_heads)
         if Hkv <= 0 or Hq <= 0 or Hq % Hkv:
@@ -700,13 +765,13 @@ class CudnnBatchInvariantAttention:
                 "v_sf_swizzled=True without an NVFP4 KV cache",
                 "the V block-scale layout of an NVFP4 cache (kv_data_type uint8)",
             )
-        if masked and compute_capability(self.device)[0] != 10:
+        if masked and self.cc not in _LOW_BIT_ARCHS:
             raise unsupported(
                 CLASS,
                 "a custom mask on this architecture",
                 "SM100 / SM103 (cuDNN-FE's key_mask)",
             )
-        if masked and not sm100_key_mask():
+        if masked and not sm100_key_mask(self.cc):
             raise unsupported(
                 CLASS,
                 f"a custom mask with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",

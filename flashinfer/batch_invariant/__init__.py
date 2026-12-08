@@ -130,7 +130,6 @@ def _attention_fingerprint(
     sinks: bool = False,
     kv_dtype: Union[torch.dtype, str, None] = None,
     use_token_head_sf: bool = False,
-    backend: Optional[str] = None,
     device=None,
     dtype=None,
 ) -> str:
@@ -141,19 +140,14 @@ def _attention_fingerprint(
     ``sinks`` name the class's LSE and sink members: the causal and the non-causal class have both, for every cache format
     with a receipt each, the explicit-key-set class the LSE member alone. The explicit-key-set class is a bf16-KV class:
     ``custom_mask=True`` with a low-bit ``kv_dtype`` (or ``use_token_head_sf``) names no class and raises."""
-    # ``backend`` / ``device`` select the class as the wrappers' ``batch_invariant=True`` delegate does
-    # (``routes_to_cudnn``): ``backend="cudnn"``, or ``device`` of an architecture FlashInfer's class does not serve (with
-    # ``"auto"`` or no backend), names cuDNN's class (``attention.cudnn``). Without either the receipt is FlashInfer's class,
-    # independent of the machine: a caller that may run on such an architecture passes its device. ``dtype`` is the
-    # Q / K / V / O dtype, which only cuDNN's class takes other than bf16
+    # ``device`` selects the class as the wrappers' ``batch_invariant=True`` delegate does (``routes_to_cudnn``): a device of
+    # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
+    # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
+    # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import routes_to_cudnn
 
-    if backend not in (None, "auto", "cudnn"):
-        raise ValueError(
-            f"fingerprint(<attention wrapper>) takes backend 'auto' or 'cudnn' (the batch-invariant mode's), not {backend!r}"
-        )
-    if backend == "cudnn" or (device is not None and routes_to_cudnn(backend, device)):
+    if device is not None and routes_to_cudnn("auto", device):
         return cudnn_class.fingerprint(
             head_dim,
             causal=causal,
@@ -1050,7 +1044,6 @@ CLASSES: Dict[str, ClassInfo] = {
             "sinks",
             "kv_dtype",
             "use_token_head_sf",
-            "backend",
             "device",
             "dtype",
         ),
@@ -1068,7 +1061,6 @@ CLASSES: Dict[str, ClassInfo] = {
             "sinks",
             "kv_dtype",
             "use_token_head_sf",
-            "backend",
             "device",
             "dtype",
         ),
@@ -1085,7 +1077,6 @@ CLASSES: Dict[str, ClassInfo] = {
             "sinks",
             "kv_dtype",
             "use_token_head_sf",
-            "backend",
             "device",
             "dtype",
         ),
