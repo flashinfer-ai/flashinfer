@@ -856,6 +856,19 @@ class KdaOutputOnlyUmma:
                 # v rows free once the consumers read the previous item's
                 if it > 0:
                     cute.arch.mbarrier_wait(v_free, ph ^ 1)
+                if cutlass.const_expr(DROPIN):
+                    # the consumers read all T rows; rows past the sequence (not
+                    # copied in) are zeroed so they never read uninitialized SMEM
+                    # (those values only feed dead tokens). Generic writes: proxy
+                    # fence before a later bulk copy into the row, warp sync before
+                    # the elected release arrive below.
+                    if seq_len < T:
+                        zv = Uint32(0)
+                        for t in cutlass.range_constexpr(T):
+                            if (Int32(t) >= seq_len) & (lane < 16):
+                                U.sts_v4(v_addr + t * VB + lane * 16, zv, zv, zv, zv)
+                        cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     nv = _sel(seq_len < T, seq_len, T, Int32)
                     nv = _sel(nv < 0, 0, nv, Int32)
