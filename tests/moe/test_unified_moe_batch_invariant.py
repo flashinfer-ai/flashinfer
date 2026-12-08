@@ -4054,7 +4054,10 @@ def test_tuned_head_counts_the_placements_of_one_grouped_object_once():
 def test_grouped_entries_fetch_the_compiled_object_once(monkeypatch):
     """``grouped_gemm`` and ``grouped_gemm_gather`` ask for the compiled object once per call: a call with rows gets it
     from the launch (its handle, once kept, asks no more), an empty call asks for it itself, since an empty call still
-    compiles the object."""
+    compiles the object. The records fix their grid, so the handle is kept without the device's occupancy answer (a
+    cold device may still be on the fallback count, whose handle is built again: the test below)."""
+    import dataclasses
+
     from flashinfer.fused_moe.batch_invariant import api
     from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
     from flashinfer.gemm.batch_invariant.generator import Knobs
@@ -4077,8 +4080,12 @@ def test_grouped_entries_fetch_the_compiled_object_once(monkeypatch):
     w = torch.randn(E, N, K, generator=g).to(torch.bfloat16).cuda()
     a = torch.randn(Tk, K, generator=g).to(torch.bfloat16).cuda()
     perm = torch.randperm(Tk, generator=g).to(torch.int32).cuda()
-    dense = Knobs((64, 64), (1, 1), False, True, "m", 1)
-    narrow = next(c for c in swapped_knobs() if c.swap_ab)
+    dense = dataclasses.replace(
+        Knobs((64, 64), (1, 1), False, True, "m", 1), grid_clusters=4
+    )
+    narrow = dataclasses.replace(
+        next(c for c in swapped_knobs() if c.swap_ab), grid_clusters=4
+    )
     empty = torch.zeros(E, dtype=torch.int32, device="cuda")
     for entry, cfg, args, none in (
         (api.grouped_gemm, dense, (a, w, cnt), (a[:0], w, empty)),
