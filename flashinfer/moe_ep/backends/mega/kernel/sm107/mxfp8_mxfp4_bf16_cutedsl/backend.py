@@ -69,11 +69,12 @@ class Sm107Mxfp8Mxfp4MegaKernelBackend(Sm107Mxfp8BlockScaledMegaKernelBackend):
         ):
             from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
 
-            knobs = default_knobs(
-                fleet_params.max_tokens_per_rank, quant_kind=config.kind
+            return default_knobs(
+                fleet_params.max_tokens_per_rank,
+                quant_kind=config.kind,
+                kernel_variant=config.kernel_variant,
+                combine_dtype=config.combine_dtype,
             )
-            knobs["fallback_cluster_shape_mn"] = None
-            return knobs
         return manual_defaults | overrides
 
     def preprocess_weights(self, weights, fleet_params):

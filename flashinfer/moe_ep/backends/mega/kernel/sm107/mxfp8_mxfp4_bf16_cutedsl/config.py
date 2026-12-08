@@ -54,7 +54,7 @@ class Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None  # None -> (256, 128, 128)
     cluster_shape_mn: Optional[Tuple[int, int]] = None  # None -> (2, 1)
     # Mixed-cluster launch: fill leftover SMs with smaller fallback clusters
-    # (e.g. preferred (4, 1) + fallback (2, 1)). None -> uniform launch.
+    # (e.g. preferred (4, 1) + fallback (2, 1)). None keeps manual launches uniform.
     fallback_cluster_shape_mn: Optional[Tuple[int, int]] = None
     # None uses the configured fields and their defaults; a dict overrides KNOB_KEYS.
     # "cache" uses an offline winner or heuristic; "auto" also permits a

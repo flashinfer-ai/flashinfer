@@ -212,8 +212,8 @@ tuning during a FlashInfer `autotune_v2()` warmup. It uses the same candidates
 and sampled numerical checks as the offline tuner.
 
 Distributed MXFP8 × MXFP4 SwiGLU inference with BF16 combine uses the
-capacity-based schedule when launch controls are omitted. This default uses
-a uniform 4×1 cluster and runs without looking up a cache record. An explicit
+cache-miss schedule when launch controls are omitted. It uses 4×1 preferred
+clusters with a 2×1 fallback and runs without a cache lookup. An explicit
 schedule, work assignment, bulk FC2 setting, epilogue flags, or fixed knob
 dictionary keeps the manual defaults for the remaining controls.
 

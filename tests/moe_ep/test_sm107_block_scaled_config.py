@@ -13,6 +13,7 @@ file in one shared pytest process.  Shim/kernel validation coverage lives in
 from __future__ import annotations
 
 import dataclasses
+from unittest.mock import Mock
 
 import pytest
 
@@ -70,18 +71,27 @@ def _config(config_cls, **overrides):
 
 
 @pytest.mark.parametrize(("capacity", "tile_n"), [(128, 128), (2048, 256)])
-def test_mixed_inference_defaults_use_capacity_schedule(monkeypatch, capacity, tile_n):
-    backend = create_mega_kernel(_config(Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig))
-    backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=4))
+def test_mixed_inference_defaults_match_cache_miss(monkeypatch, capacity, tile_n):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
-    def cache_lookup(*args, **kwargs):
-        pytest.fail("knobs=None must not look up cached knobs")
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr(knob_cache, "lookup_knobs", lookup)
+    config_cls = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+    bootstrap = BootstrapConfig(rank=0, world_size=4)
+    fleet = FleetParams(16, capacity, 1024, tuning_live_tokens=32)
+    backend = create_mega_kernel(_config(config_cls))
+    backend.bind_ep_bootstrap(bootstrap)
+    config = backend._resolved_config(fleet)
+    lookup.assert_not_called()
 
-    monkeypatch.setattr(backend, "_workspace_knobs", cache_lookup)
-    config = backend._resolved_config(FleetParams(16, capacity, 1024))
+    cache_backend = create_mega_kernel(_config(config_cls, knobs="cache"))
+    cache_backend.bind_ep_bootstrap(bootstrap)
+    assert config == cache_backend._resolved_config(fleet)
+    lookup.assert_called_once()
+
     assert config.mma_tiler_mnk == (256, tile_n, 128)
     assert config.cluster_shape_mn == (4, 1)
-    assert config.fallback_cluster_shape_mn is None
+    assert config.fallback_cluster_shape_mn == (2, 1)
     assert config.schedule_policy == ("phase_interleave", None)
     assert config.work_id_mode == "atomic_counter"
     assert config.fc2_use_bulk
@@ -93,6 +103,7 @@ def test_mixed_inference_defaults_use_capacity_schedule(monkeypatch, capacity, t
     [
         {"schedule_policy": ("grouped", None)},
         {"fc2_use_bulk": False},
+        {"cluster_shape_mn": (2, 1), "fallback_cluster_shape_mn": None},
         {"knobs": {"epi_flag_batches": (2, 4)}},
         {"combine_dtype": "nvfp4"},
         {"batch_invariant": True},
@@ -105,6 +116,7 @@ def test_mixed_inference_preserves_manual_defaults(overrides):
     backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=4))
     config = backend._resolved_config(FleetParams(16, 128, 1024))
     assert config.cluster_shape_mn == (2, 1)
+    assert config.fallback_cluster_shape_mn is None
     assert config.schedule_policy == ("grouped", None)
     assert config.work_id_mode == "grid_stride"
     assert not config.fc2_use_bulk
