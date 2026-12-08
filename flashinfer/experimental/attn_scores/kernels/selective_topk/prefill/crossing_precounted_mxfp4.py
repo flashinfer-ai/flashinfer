@@ -97,12 +97,10 @@ class Crossing:
         det_capacity=0,
         sort=True,
         with_scores=False,
-        producer_complete=False,
         pooled_segments=0,
         recover_failed_row=False,
     ):
         self.with_scores = with_scores
-        self.producer_complete = bool(producer_complete)
         self.bank_local = bool(bank_local)
         assert not bank_local or (packed and dtype == cutlass.BFloat16 and k == 512)
         self.sort = sort
@@ -216,11 +214,7 @@ class Crossing:
         request_queue = None
         if cutlass.const_expr(isinstance(recovery_queue, tuple)):
             recovery_queue, request_marks, request_queue, request_rows = recovery_queue
-        if cutlass.const_expr(self.producer_complete):
-            if cutlass.const_expr(self.pdl):
-                cute.arch.griddepcontrol_launch_dependents()
-        else:
-            pdl_prologue(self.pdl)
+        pdl_prologue(self.pdl)
         pooled_cursors = None
         if cutlass.const_expr(self.pooled_segments):
             counts, pooled_cursors = counts
@@ -1015,10 +1009,6 @@ class Crossing:
                         enqueue_request(row, request_rows, request_marks, request_queue)
 
 
-        if cutlass.const_expr(self.producer_complete and self.pdl):
-            if row == 0:
-                cute.arch.griddepcontrol_wait()
-
         if cutlass.const_expr(self.with_scores):
             if tid == 0:
                 score_ready[row] = row_scored
@@ -1051,7 +1041,6 @@ def compile_selector(
     det_capacity=0,
     sort=True,
     score_dtype=None,
-    producer_complete=False,
     request_recovery=False,
     arena_cols=0,
 ):
@@ -1108,7 +1097,6 @@ def compile_selector(
             narrow_cache=narrow_cache,
             det_capacity=det_capacity,
             sort=sort,
-            producer_complete=producer_complete,
         ),
         *tensors,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),

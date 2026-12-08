@@ -106,6 +106,11 @@ def compile_pooled_selector(
     recover_failed_row=False,
     arena_cols=0,
 ):
+    """Compile the K3 selector over pooled candidate arenas.
+
+    Pooled token IDs must stay below ``2**20``: the selection metadata packs
+    each cached ID with its histogram bucket into one 32-bit word.
+    """
     if request_recovery and qblock != 1:
         raise ValueError("request recovery requires one query row per selector CTA")
     kernel = PooledSelector(
