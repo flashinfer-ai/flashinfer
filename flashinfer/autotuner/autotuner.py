@@ -2341,12 +2341,12 @@ class AutoTuner:
         # Cache overridden TuningConfig objects to keep stable object identity
         # for the nearest-profile LRU cache.
         # Two-level: WeakKeyDictionary[TuningConfig,
-        # Dict[(buckets, round_up, profile_replays), TuningConfig]]
+        # Dict[(buckets, round_up, profile_replays, v1), TuningConfig]]
         # keyed by identity so configs that share a hash but carry distinct
         # closures (e.g. gen/map buckets, tensor_initializers) don't collide.
         self._override_config_cache: weakref.WeakKeyDictionary[
             TuningConfig,
-            dict[tuple[tuple[int, ...] | None, bool, int | None], TuningConfig],
+            dict[tuple[tuple[int, ...] | None, bool, int | None, bool], TuningConfig],
         ] = weakref.WeakKeyDictionary()
         # Buckets that autotune(True, tuning_buckets={op: ...}) tuned ops with,
         # and those of loaded cache files: op -> (sorted buckets, round_up).
@@ -3279,13 +3279,18 @@ class AutoTuner:
 
         The result is cached so the same logical override produces the same
         object, keeping the nearest-profile LRU cache effective.
+
+        Explicit ``tuning_buckets`` are keyed by the listed sizes (rounded per
+        ``round_up``) with autotuner v1; with autotuner v2 each op keeps its own
+        mapper and one listed size per key is profiled, as before.
         """
         buckets = self._override_tuning_buckets
         round_up_flag = self._override_round_up
         profile_replays = self._override_cuda_graph_profile_replays
+        v1 = self._v1_op_buckets_enabled
 
         per_config = self._override_config_cache.get(tuning_config)
-        cache_key = (buckets, round_up_flag, profile_replays)
+        cache_key = (buckets, round_up_flag, profile_replays, v1)
         if per_config is not None and cache_key in per_config:
             return per_config[cache_key]
 
@@ -3293,9 +3298,24 @@ class AutoTuner:
         for spec in tuning_config.dynamic_tensor_specs:
             new_gen: tuple[int, ...] | Callable[[int], Iterable[int]]
             new_map: Callable[[int], int]
-            if buckets is not None:
+            if buckets is not None and v1:
                 new_gen = tuple(sorted(set(buckets)))
                 new_map = make_bucket_mapper(new_gen, round_map=round_up_flag)
+            elif buckets is not None:
+                # Autotuner v2: keep the op's own mapper, so tuning and lookups
+                # build the same key even if the largest bucket is off the op's
+                # grid; profile one listed size per key: the size equal to the
+                # key, else the largest.
+                new_map = spec.map_to_tuning_buckets
+                sizes_by_key: dict[int, list[int]] = {}
+                for size in sorted(set(buckets)):
+                    sizes_by_key.setdefault(new_map(size), []).append(size)
+                new_gen = tuple(
+                    sorted(
+                        key if key in sizes else sizes[-1]
+                        for key, sizes in sizes_by_key.items()
+                    )
+                )
             elif round_up_flag:
                 if isinstance(spec.gen_tuning_buckets, (list, tuple)):
                     sorted_gen = tuple(sorted(set(spec.gen_tuning_buckets)))

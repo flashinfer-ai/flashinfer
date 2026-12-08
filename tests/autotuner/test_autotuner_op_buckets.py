@@ -360,3 +360,35 @@ def test_later_tuning_profiles_the_op_sizes_too(profiled):
         assert _choose(tuner, "bf16_gemm", 20, k=k) == 3  # up to 24
         assert _choose(tuner, "bf16_gemm", 30, k=k) == 4  # 32: the op's own key
         assert _choose(tuner, "bf16_gemm", 40, k=k) == 0  # 64: the op's own key
+
+
+def test_tuple_buckets_under_v2_keep_upstream_behavior(profiled):
+    """Autotuner v2 keeps the upstream handling of tuple tuning_buckets: the
+    op's own mapper builds the keys (24 -> 32) and one listed size per key is
+    profiled; autotuner v1 keys by the listed sizes.  Alternating v1 and v2
+    with the same buckets and config never serves one the other's config."""
+    from flashinfer.autotune_cache import autotune_v2
+
+    tuner = reset_autotuner()
+    buckets = (8, 12, 16, 24)
+    with autotune_v2(persistent_cache=False):
+        with autotune(True, tuning_buckets=buckets, round_up=True):
+            mapper = tuner.get_effective_map_to_tuning_buckets(CONFIG)
+            assert [mapper(m) for m in (10, 20, 24)] == [16, 32, 32]
+            assert _choose(tuner, "v2_op", 24) == 3  # profiled at 24, key 32
+        assert sorted(set(profiled["v2_op"])) == [8, 16, 24]  # 12 shares key 16
+        assert _choose(tuner, "v2_op", 20) == 3
+    assert "v2_op" not in tuner._op_tuning_buckets
+
+    with autotune(True, tuning_buckets=buckets, round_up=True):
+        mapper = tuner.get_effective_map_to_tuning_buckets(CONFIG)
+        assert [mapper(m) for m in (10, 20, 24)] == [12, 24, 24]
+        _choose(tuner, "v1_op", 24)
+    assert sorted(set(profiled["v1_op"])) == [8, 12, 16, 24]
+
+    with (
+        autotune_v2(persistent_cache=False),
+        autotune(False, tuning_buckets=buckets, round_up=True),
+    ):
+        mapper = tuner.get_effective_map_to_tuning_buckets(CONFIG)
+        assert [mapper(m) for m in (10, 20, 24)] == [16, 32, 32]
