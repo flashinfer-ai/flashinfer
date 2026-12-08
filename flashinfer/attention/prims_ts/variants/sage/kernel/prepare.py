@@ -195,7 +195,8 @@ class PrepareSageScales:
                     float4_in_section=float4_in_sequence - q_rows_first_float4,
                 )
         if cutlass.const_expr(self.enable_pdl):
-            cute.arch.sync_threads()
+            # No CTA-wide sync: a dependent's griddepcontrol.wait returns only
+            # after this whole grid has completed and its stores are visible.
             prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 

@@ -663,15 +663,13 @@ def _wait_for_pdl_producer(use_pdl: cutlass.Constexpr[bool]) -> None:
 
 @cute.jit
 def _release_pdl_dependents(use_pdl: cutlass.Constexpr[bool]) -> None:
-    """Release the following PDL grid after the CTA's last route store.
+    """Release the following PDL grid once this thread's route stores are issued.
 
-    Each warp stores its own row, and a CTA's first ``launch_dependents``
-    is the one that counts, so the barrier holds the release until every
-    warp of the CTA has stored its row.
+    No CTA-wide sync: a dependent's ``griddepcontrol.wait`` returns only after
+    this whole grid has completed and its stores are visible.
     """
 
     if cutlass.const_expr(use_pdl):
-        cute.arch.sync_threads()
         prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
