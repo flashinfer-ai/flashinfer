@@ -18,7 +18,7 @@ rows, the quantized weight view with its scales, the W8A8 chains, the fused fp8 
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -119,13 +119,14 @@ class BatchInvariantFp8PerTensorRunner(BatchInvariantMoeRunnerBase):
 
         return w, pending
 
-    def _accept_tactic(self, tactic: tuple, c1: Any, c2: Any, w: Any) -> None:
+    def _accept_tactic(
+        self, tactic: tuple, c1: Any, c2: Any, w: Any, H: Optional[int] = None
+    ) -> None:
+        H = self._hidden if H is None else H
         memo = self._memo()
-        key = ("tactic", tactic, self._hidden)
+        key = ("tactic", tactic, H)
         if key not in memo:
-            _names.check_records(
-                c1, c2, w, self._hidden, w.intermediate_size, w.num_experts
-            )
+            _names.check_records(c1, c2, w, H, w.intermediate_size, w.num_experts)
             keep_pick(memo, key, ())
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:

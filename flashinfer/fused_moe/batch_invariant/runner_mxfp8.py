@@ -233,16 +233,19 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
 
         return w, pending
 
-    def _accept_tactic(self, tactic: tuple, c1: Any, c2: Any, w: Any) -> None:
+    def _accept_tactic(
+        self, tactic: tuple, c1: Any, c2: Any, w: Any, H: Optional[int] = None
+    ) -> None:
+        H = self._hidden if H is None else H
         memo = self._memo()
-        key = ("tactic", tactic, self._hidden)
+        key = ("tactic", tactic, H)
         if key not in memo:
             _names.check_records(
                 "fused_moe_mxfp8",
                 c1,
                 c2,
                 w,
-                self._hidden,
+                H,
                 w.intermediate_size,
                 w.num_experts,
                 self._in_fmt or "mxfp8",

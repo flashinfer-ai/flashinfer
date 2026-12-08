@@ -2449,8 +2449,8 @@ def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
     r._hidden = 1024
     orig, calls = r._ranked, []
 
-    def ranked_then_cleared(T):
-        out = orig(T)
+    def ranked_then_cleared(T, H=None):
+        out = orig(T, H)
         calls.append(T)
         if len(calls) == 1:
             rank.cache_clear()  # another thread clears the rankings ...

@@ -647,9 +647,10 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         return packed
 
     # ---- tactics ---------------------------------------------------------------------------------------------------
-    def _ranked(self, T: int) -> Tuple[list, list]:
+    def _ranked(self, T: int, H: Optional[int] = None) -> Tuple[list, list]:
         """The dispatcher's ranked records of the two GEMMs at ``T`` tokens (``rank_grouped`` memoises its arguments, all
-        scalars of the configuration and the part: a forward without a tactic pays the ranking once per token count)."""
+        scalars of the configuration and the part: a forward without a tactic pays the ranking once per token count).
+        ``H``: the call's hidden size (a call passes its own; the runner's last one otherwise)."""
         cfg = self.config
         E, k, I = (
             cfg.routing.num_experts,
@@ -657,7 +658,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             cfg.experts.intermediate_size,
         )
         E_local = self._local_experts()[1]
-        H = self._hidden
+        H = self._hidden if H is None else H
         # the rows per expert follow the global routing; the groups are the shard's experts
         rows, n_act = _api.rows_per_expert(T, k, E), _api.active_experts(T, k, E_local)
         a = self._activation()
@@ -688,17 +689,17 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             ),
         )
 
-    def _tuned_records(self, T: int) -> Tuple[list, list]:
+    def _tuned_records(self, T: int, H: Optional[int] = None) -> Tuple[list, list]:
         """The records of the two GEMMs the autotuner profiles at ``T`` tokens (the tactics are their product): GEMM1's
         ranked list and, of GEMM2's, the records of its best-ranked compiled objects (``schedule.tuned_head``). Each list
         starts with the dispatcher's pick; a record left out stays a tactic the runner replays."""
-        r1, r2 = self._ranked(T)
+        r1, r2 = self._ranked(T, H)
         return r1, _api.tuned_head(r2)
 
     def get_valid_tactics(self, inputs: List[torch.Tensor], profile) -> List[Any]:
         self._require_built()
-        self._hidden = int(inputs[_X].shape[1])
-        r1, r2 = self._tuned_records(int(inputs[_X].shape[0]))
+        self._hidden = H = int(inputs[_X].shape[1])
+        r1, r2 = self._tuned_records(int(inputs[_X].shape[0]), H)
         return [_tactic(c1, c2) for c1 in r1 for c2 in r2]
 
     def _memo(self) -> Dict[tuple, tuple]:
@@ -710,19 +711,23 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             self._picks_gen = gen
         return self._picks
 
-    def _pick(self, T: int) -> Tuple[Any, Any]:
+    def _pick(self, T: int, H: Optional[int] = None) -> Tuple[Any, Any]:
         """The dispatcher's records of the two GEMMs at ``T`` tokens (a forward without a tactic), memoised per (token
-        count, hidden size): a forward ranks nothing after the first at its shape."""
+        count, hidden size): a forward ranks nothing after the first at its shape. The key and the ranking take the one
+        hidden size the call passes (another thread's forward may move the runner's in between)."""
+        H = self._hidden if H is None else H
         memo = self._memo()
-        key = (T, self._hidden)
+        key = (T, H)
         p = memo.get(key)
         if p is None:
             gen = pick_generation()  # before the rankings are read
-            r1, r2 = self._ranked(T)
+            r1, r2 = self._ranked(T, H)
             p = keep_pick(memo, key, (r1[0], r2[0]), gen)
         return p
 
-    def _accept_tactic(self, tactic: tuple, c1: Any, c2: Any, w: Any) -> None:
+    def _accept_tactic(
+        self, tactic: tuple, c1: Any, c2: Any, w: Any, H: Optional[int] = None
+    ) -> None:
         """A given tactic's records against the class's record space at this shape, where the class's op refuses a record
         outside it (a hand-made tactic: a host error instead of an assertion or a compile); memoised per tactic and
         hidden size, so a replayed winner pays it once. The dispatcher's pick is never asked. The bf16 op takes its
@@ -770,10 +775,10 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         plan = (
             tuple(inputs[n + 1 :]) or None
         )  # the plan's tensors, in the form the class packed them
-        self._hidden = int(xs[0].shape[1])
+        self._hidden = H = int(xs[0].shape[1])
         given = None
         if tactic == -1 or tactic is None:
-            c1, c2 = self._pick(int(xs[0].shape[0]))
+            c1, c2 = self._pick(int(xs[0].shape[0]), H)
         else:
             given = tuple(tactic)
             c1, c2 = _configs_from_tactic(given)
@@ -782,7 +787,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         if w is None:
             w = self._weights_from_tensors(self._activation(), tensors)
         if given is not None:
-            self._accept_tactic(given, c1, c2, w)
+            self._accept_tactic(given, c1, c2, w, H)
         x = xs[0] if na == 1 else tuple(xs)
         return self._launch(x, ids, wts, w, out, c1, c2, plan, inputs)
 

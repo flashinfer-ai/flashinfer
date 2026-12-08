@@ -4177,8 +4177,8 @@ def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
     r._hidden = 1024
     orig, calls = r._ranked, []
 
-    def ranked_then_cleared(T):
-        out = orig(T)
+    def ranked_then_cleared(T, H=None):
+        out = orig(T, H)
         calls.append(T)
         if len(calls) == 1:
             rank.cache_clear()  # another thread clears the rankings ...
@@ -4191,6 +4191,31 @@ def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
     assert pick_generation() == g + 1 and (7, 1024) not in r._picks
     assert r._pick(7) == first and calls == [7, 7] and (7, 1024) in r._picks
     assert r._pick(7) == first and calls == [7, 7]
+
+
+def test_a_pick_is_ranked_and_kept_at_the_calls_hidden_size():
+    """A forward passes its hidden size to the pick: the memo's key and the ranking take that one value, whatever the
+    runner's last hidden size is by then (another thread's forward at another size moves it between the two reads)."""
+    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    want = r._ranked(7)
+    orig, asked = r._ranked, []
+
+    def ranked_after_another_forward(T, H=None):
+        r._hidden = 2048  # another thread's forward, at another hidden size
+        asked.append(H)
+        return orig(T, H)
+
+    r._ranked = ranked_after_another_forward  # type: ignore[method-assign]
+    r._hidden = 2048
+    assert r._pick(7, 1024) == (want[0][0], want[1][0]) and asked == [1024]
+    assert (7, 1024) in r._picks and (7, 2048) not in r._picks
+    assert r._ranked(7, 1024) == want and r._tuned_records(7, 1024)[0] == want[0]
+    r._hidden = 1024
+    assert r._pick(7) == r._pick(
+        7, 1024
+    )  # the runner's last hidden size when none is passed
 
 
 @needs_device
