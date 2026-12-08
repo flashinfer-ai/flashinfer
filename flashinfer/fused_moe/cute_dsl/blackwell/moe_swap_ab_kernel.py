@@ -3626,6 +3626,8 @@ class Sm100BlockScaledGroupedGemmKernel:
                 )
                 # Acquire the A stage before the decode reads the seed stage.
                 a_pipe.producer_acquire(a_state)
+                # Order the A-stage tcgen05.st after the MMA reads that freed it.
+                _tcgen05_fence_after_sync()
                 if decode:
                     self.decode_prq2_tmem_stage(
                         seeds_address,

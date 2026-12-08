@@ -59,6 +59,7 @@ from flashinfer.tllm_enums import (
 )
 
 from ..moe_utils import validate_cute_dsl_moe_situ_config
+from .moe_swap_ab_kernel import _tcgen05_fence_after_sync
 from .moe_w4a16_utils import (
     _HAS_DIRECT_FP4_TO_BF16_CVT,
     decode_prq2_fragment_to_bf16,
@@ -1122,6 +1123,11 @@ class Sm100W4A16GroupedGemmKernel:
                 trans2mma_producer_state,
                 peek_trans2mma_empty_status,
             )
+            if cutlass.const_expr(
+                self.transform_a_source == tcgen05.OperandSource.TMEM
+            ):
+                # Order the TMEM A-stage stores after the MMA reads that freed it.
+                _tcgen05_fence_after_sync()
             self._trace_transform_pop()
             self._trace_transform_push("transform_load_decode_nvfp4", _k_tile)
             transform_valid = True
@@ -3154,6 +3160,13 @@ class Sm100W4A16GroupedGemmKernel:
                                     trans2mma_pipeline.consumer_wait(
                                         trans2mma_consumer_state
                                     )
+                                    if cutlass.const_expr(
+                                        self.transform_a_source
+                                        == tcgen05.OperandSource.TMEM
+                                    ):
+                                        # Order the MMA reads of TMEM A after
+                                        # the transform warps' stores.
+                                        _tcgen05_fence_after_sync()
                                     if cutlass.const_expr(self.enable_iket):
                                         _iket.range_pop()
                                     if cutlass.const_expr(unit_tile == 0):
