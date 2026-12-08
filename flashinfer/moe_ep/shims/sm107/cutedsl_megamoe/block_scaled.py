@@ -72,6 +72,12 @@ TransformedBlockScaledWeights = Tuple[torch.Tensor, torch.Tensor]
 
 _SCALAR_NAMES = ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
 
+# GenPhase route words carry ``local_expert << 16 | offset``. The 16-bit offset
+# indexes one source rank's top-k routes, so a rank sends at most 2**16 routes
+# (padded capacity times top-k). Kernel construction additionally requires the
+# token exchange's shared-memory plan, which stages the top-k plane, to fit.
+GENPHASE_MAX_ROUTES_PER_RANK = 1 << 16
+
 
 def _require_sm107() -> None:
     cc = torch.cuda.get_device_capability()
@@ -486,8 +492,15 @@ class Sm107BlockScaledMoeConfig:
             )
 
         if self.kernel_variant == "genphase":
-            if self.padded_tokens_per_rank > 1024:
-                raise ValueError("GenPhase supports at most 1024 tokens per rank.")
+            if (
+                self.padded_tokens_per_rank * self.num_topk
+                > GENPHASE_MAX_ROUTES_PER_RANK
+            ):
+                raise ValueError(
+                    f"GenPhase supports at most {GENPHASE_MAX_ROUTES_PER_RANK} "
+                    "routes (padded tokens x top-k) per rank, got "
+                    f"{self.padded_tokens_per_rank} x {self.num_topk}."
+                )
             n64_decode = (
                 self.cluster_shape_mn in ((2, 1), (4, 1))
                 and tiler == (256, 64, 2 * instruction_k)

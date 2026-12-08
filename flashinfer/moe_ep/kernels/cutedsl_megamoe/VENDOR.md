@@ -134,6 +134,14 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
+The Rubin GenPhase token exchange in
+`sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py` no
+longer limits `max_tokens_per_rank` to 1024. Its existing checks bound the
+capacity: the route words' 16-bit offset (`routes_per_rank <= 65536`) and the
+shared-memory plan, which stages the whole top-k plane. This is an in-tree
+change made after the export (manifest hash updated); preserve it across
+future snapshot refreshes.
+
 The reference-op helper kernels in
 `pre_unification/moe_nvfp4_swapab/cute_ref_ops.py` launch on the caller's current
 CUDA stream, passed as a launch argument. Preserve this across future snapshot

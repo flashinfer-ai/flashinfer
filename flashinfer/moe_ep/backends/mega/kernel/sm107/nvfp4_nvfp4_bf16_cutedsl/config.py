@@ -62,7 +62,8 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     fc2_alpha: Optional["torch.Tensor"] = None
     fc1_norm_const: Optional["torch.Tensor"] = None
     # "auto" compares eligible variants with knobs="auto" during warmup.
-    # GenPhase requires cluster (4, 1), fc2_use_bulk=True, and <=1024 tokens/rank.
+    # GenPhase requires cluster (4, 1) and fc2_use_bulk=True; its token exchange
+    # bounds the capacity (see the SM107 TUNING.md).
     kernel_variant: Literal["inference", "genphase", "auto"] = "inference"
     # Quantizes the FC2 return payload; the operator still returns BF16.
     combine_dtype: Literal["bf16", "nvfp4", "mxfp8"] = "bf16"

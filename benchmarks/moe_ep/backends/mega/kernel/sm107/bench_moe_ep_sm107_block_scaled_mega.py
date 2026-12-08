@@ -736,12 +736,8 @@ def _testlist(args, world):
             raise ValueError("invalid kernel variant, format or input policy")
         if case.mode != "forward" or case.knobs not in ("default", "heuristic"):
             raise ValueError("testlists require forward timing and built-in knobs")
-        if case.kernel_variant == "genphase" and (
-            case.knobs != "heuristic" or case.capacity > 1024
-        ):
-            raise ValueError(
-                "GenPhase testlists require heuristic knobs and capacity <= 1024"
-            )
+        if case.kernel_variant == "genphase" and case.knobs != "heuristic":
+            raise ValueError("GenPhase testlists require heuristic knobs")
         cases.append(case)
     if not cases:
         raise ValueError(f"no testlist cases for EP{world}")
@@ -855,11 +851,9 @@ def _parse_args(argv=None):
     if (
         not args.testlist
         and args.kernel_variant == "genphase"
-        and (args.knobs == "default" or (args.capacity or max(token_list)) > 1024)
+        and args.knobs == "default"
     ):
-        parser.error(
-            "GenPhase requires heuristic, cache, or explicit knobs and capacity <= 1024"
-        )
+        parser.error("GenPhase requires heuristic, cache, or explicit knobs")
     rank, world = (
         int(os.environ.get("RANK", "0")),
         int(os.environ.get("WORLD_SIZE", "1")),

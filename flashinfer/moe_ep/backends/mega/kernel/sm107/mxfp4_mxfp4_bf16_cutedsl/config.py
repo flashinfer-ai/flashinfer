@@ -51,7 +51,8 @@ class Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
     situ_linear_beta: Optional[float] = None
     swiglu_alpha: Optional[float] = field(default=None, kw_only=True)
     swiglu_beta: Optional[float] = field(default=None, kw_only=True)
-    # GenPhase requires cluster (4, 1), fc2_use_bulk=True, and <=1024 tokens/rank.
+    # GenPhase requires cluster (4, 1) and fc2_use_bulk=True; its token exchange
+    # bounds the capacity (see the SM107 TUNING.md).
     kernel_variant: Literal["inference", "genphase"] = "inference"
     # Quantizes the FC2 return payload; the operator still returns BF16.
     combine_dtype: Literal["bf16", "nvfp4", "mxfp8"] = "bf16"

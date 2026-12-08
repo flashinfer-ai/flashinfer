@@ -13,7 +13,11 @@ from flashinfer.autotuner import AutoTuner
 from flashinfer.moe_ep.backends.mega.kernel.sm107 import variant_selection as selection
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
-from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import block_scaled, knob_cache
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
+    GENPHASE_MAX_ROUTES_PER_RANK,
+    block_scaled,
+    knob_cache,
+)
 
 
 CONFIGS = [
@@ -49,7 +53,9 @@ def host(monkeypatch, tmp_path):
     "capacity,combine,expected",
     [
         (128, "bf16", ["inference", "genphase"]),
-        (1025, "bf16", ["inference"]),
+        (1025, "bf16", ["inference", "genphase"]),
+        # Top-3 routes past the GenPhase route words leave only inference.
+        (GENPHASE_MAX_ROUTES_PER_RANK // 3 + 1, "bf16", ["inference"]),
         (128, "mxfp8", ["inference"]),
     ],
 )
