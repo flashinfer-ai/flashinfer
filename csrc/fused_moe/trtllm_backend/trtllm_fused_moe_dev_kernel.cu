@@ -45,6 +45,14 @@ namespace moe::dev {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+inline bool isAlignedTo(void const* ptr, std::size_t alignment) {
+  return (reinterpret_cast<std::uintptr_t>(ptr) & (alignment - 1)) == 0;
+}
+
+inline bool isAligned16(void const* ptr) { return isAlignedTo(ptr, 16); }
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 namespace activation {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -748,10 +756,6 @@ __global__ void __launch_bounds__(DEEP_SEEK_ACTIVATION_PERSISTENT_THREADS_PER_CT
   } else {                                                                                       \
     FLASHINFER_WARN("Unsupported dtypeElt");                                                     \
   }
-
-inline bool isAligned16(void const* ptr) {
-  return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0;
-}
 
 // Whether activationDeepSeekKernelPersistent128 can run: the row -> token map and its bound (the
 // fused MoE runner sets them; the standalone activation op does not, and its primary is not a
@@ -1686,6 +1690,96 @@ __global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Ordered small-batch finalize, for SMALL_BATCH_FINALIZE_MAX_LOADS < topK <=
+// ORDERED_FINALIZE_LOADS. Same (token, hidden slice) grid as finalizeKernelSmallBatch, but each
+// thread sums its topK outputs itself in k order, like finalizeKernel, finalizeKernelVecLoad and
+// the warp-per-token kernels. A token's output then does not depend on the batch size
+// (flashinfer-ai/flashinfer#8831), at about the cost of the split: up to 8 independent 128-bit
+// loads per thread are in flight.
+constexpr int ORDERED_FINALIZE_THREADS = 128;
+constexpr int ORDERED_FINALIZE_LOADS = 8;
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
+    finalizeKernelSmallBatchOrdered(KernelParams params) {
+  using Type = typename KernelParams::Type;
+  constexpr int ElemPerVec = 128 / cutlass::sizeof_bits<Type>::value;
+  using VecElem = cutlass::Array<Type, ElemPerVec>;
+  using ComputeElem = cutlass::Array<float, ElemPerVec>;
+
+  int64_t const tokenIdx = blockIdx.x;
+  int const vecIdx = blockIdx.y * blockDim.x + threadIdx.x;
+  int const numVecs = params.hiddenDim / ElemPerVec;
+  int64_t const numVecsPadded = params.hiddenDimPadded / ElemPerVec;
+  bool const active = vecIdx < numVecs;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  // Let the next kernel launch while this one runs; it waits on this grid before reading the
+  // output.
+  if constexpr (KernelParams::UsePdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+  // Wait on the primary kernel before reading the permutation and expert weights from routing.
+  if constexpr (KernelParams::UsePdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+
+  // Every thread reads all topK slots, so each block knows whether the token has a local expert.
+  int permutedIdx[ORDERED_FINALIZE_LOADS];
+  float scale[ORDERED_FINALIZE_LOADS];
+  bool hasLocalExpert = false;
+#pragma unroll
+  for (int k = 0; k < ORDERED_FINALIZE_LOADS; ++k) {
+    permutedIdx[k] = -1;
+    scale[k] = 0.f;
+    if (k < params.topK) {
+      int64_t const expandedIdx = tokenIdx * params.topK + k;
+      permutedIdx[k] = params.expandedIdxToPermutedIdx[expandedIdx];
+      scale[k] = params.expertWeightsPtr != nullptr
+                     ? static_cast<float>(params.expertWeightsPtr[expandedIdx])
+                     : 1.f;
+      hasLocalExpert = hasLocalExpert || permutedIdx[k] != -1;
+    }
+  }
+  if (!active || (!hasLocalExpert && !params.zeroRowsWithoutLocalExpert)) {
+    return;
+  }
+
+  VecElem in[ORDERED_FINALIZE_LOADS];
+  VecElem in2[ORDERED_FINALIZE_LOADS];
+#pragma unroll
+  for (int k = 0; k < ORDERED_FINALIZE_LOADS; ++k) {
+    if (permutedIdx[k] != -1) {
+      float4 const v = vectorizedLoadPtx(reinterpret_cast<float4 const*>(params.inPtr) +
+                                         permutedIdx[k] * numVecsPadded + vecIdx);
+      in[k] = *reinterpret_cast<VecElem const*>(&v);
+      if constexpr (KernelParams::UseSecondInput) {
+        float4 const v2 = vectorizedLoadPtx(reinterpret_cast<float4 const*>(params.inPtr2) +
+                                            permutedIdx[k] * numVecsPadded + vecIdx);
+        in2[k] = *reinterpret_cast<VecElem const*>(&v2);
+      }
+    }
+  }
+  ComputeElem acc;
+  acc.fill(0.f);
+#pragma unroll
+  for (int k = 0; k < ORDERED_FINALIZE_LOADS; ++k) {
+    if (permutedIdx[k] != -1) {
+      ComputeElem expertResult = arrayConvert<VecElem, ComputeElem>(in[k]);
+      if constexpr (KernelParams::UseSecondInput) {
+        expertResult = expertResult + arrayConvert<VecElem, ComputeElem>(in2[k]);
+      }
+      acc = acc + scale[k] * expertResult;
+    }
+  }
+  reinterpret_cast<VecElem*>(params.outPtr +
+                             static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
+      arrayConvert<ComputeElem, VecElem>(acc);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 template <typename KernelParams>
 __global__ void finalizeDeepSeekKernel(KernelParams params) {
   using Type = typename KernelParams::Type;
@@ -1775,9 +1869,10 @@ void run(Data const& data, void* stream) {
     int const elemPerVec = data.mDtypeElt == tg::Dtype::E4m3 ? 16 : 8;
     FLASHINFER_CHECK(!data.mUseDeepSeekFp8 && data.inPtr2 == nullptr &&
                          data.hiddenDim % elemPerVec == 0 &&
-                         data.hiddenDimPadded % elemPerVec == 0 && data.topK <= 32,
+                         data.hiddenDimPadded % elemPerVec == 0 && isAligned16(data.inPtr) &&
+                         isAligned16(data.outPtr) && data.topK <= 32,
                      "Finalize of multi-expert tokens needs one input, 128-bit aligned rows "
-                     "and topK <= 32");
+                     "and pointers, and topK <= 32");
     LAUNCH_EXPW(LAUNCH_FINALIZE_SINGLE_INPUT_PDL, data, finalizeKernelMultiExpertTokens, 1,
                 warpPerTokenGrid(data, elemPerVec),
                 /*numThreads=*/FINALIZE_WARP_THREADS, 0, stream);
@@ -1800,15 +1895,28 @@ void run(Data const& data, void* stream) {
     int const numBlocksY = std::min(8192, data.numTokens);
 
     int64_t const finalizeElemsPerVector = 128 / tg::dtypeGetNumBits(data.mDtypeElt);
-    bool const vectorWidthAligned = data.hiddenDim % finalizeElemsPerVector == 0 &&
-                                    data.hiddenDimPadded % finalizeElemsPerVector == 0;
+    // Vectorized finalize kernels issue 128-bit loads/stores (float4 / VecElem). Require both
+    // row-width divisibility and 16-byte pointer alignment so misaligned slices fall back to
+    // the scalar finalizeKernel instead of faulting with cudaErrorMisalignedAddress.
+    bool const vectorPointersAligned = isAligned16(data.inPtr) && isAligned16(data.outPtr) &&
+                                       (data.inPtr2 == nullptr || isAligned16(data.inPtr2));
+    bool const vectorWidthAligned =
+        data.hiddenDim > 0 && data.hiddenDim % finalizeElemsPerVector == 0 &&
+        data.hiddenDimPadded % finalizeElemsPerVector == 0 && vectorPointersAligned;
     // With topK <= SMALL_BATCH_FINALIZE_MAX_LOADS there is a single topK group, and the
     // shared-memory reduction costs more than the split saves.
     bool const useSmallBatch =
         numBlocksX * numBlocksY < 1184 && vectorWidthAligned &&
         data.topK > SMALL_BATCH_FINALIZE_MAX_LOADS &&
         data.topK <= SMALL_BATCH_FINALIZE_MAX_TOPK_GROUPS * SMALL_BATCH_FINALIZE_MAX_LOADS;
-    if (useSmallBatch) {
+    if (useSmallBatch && data.topK <= ORDERED_FINALIZE_LOADS) {
+      // One topK group summed in k order, so decode-sized batches match the large-batch kernels.
+      int const numVecs = data.hiddenDim / finalizeElemsPerVector;
+      dim3 numBlocks(data.numTokens,
+                     (numVecs + ORDERED_FINALIZE_THREADS - 1) / ORDERED_FINALIZE_THREADS);
+      LAUNCH_TOPK_EXPW(data, finalizeKernelSmallBatchOrdered, numBlocks, ORDERED_FINALIZE_THREADS,
+                       0, stream);
+    } else if (useSmallBatch) {
       // Fewest topK groups that keep each thread at SMALL_BATCH_FINALIZE_MAX_LOADS loads or fewer.
       int kSplit = 1;
       while (kSplit * SMALL_BATCH_FINALIZE_MAX_LOADS < data.topK) {
@@ -1832,12 +1940,27 @@ void run(Data const& data, void* stream) {
                   warpPerTokenGrid(data, finalizeElemsPerVector),
                   /*numThreads=*/FINALIZE_WARP_THREADS, 0, stream);
     } else {
-      FLASHINFER_CHECK(
-          data.topK <= MaxTopK,
-          "Finalize kernel with vectorized loading is not supported for this TopK value: %d",
-          data.topK);
-      LAUNCH_TOPK_EXPW(data, finalizeKernelVecLoad, /*numBlocks=*/data.numTokens,
-                       /*numThreads=*/FINALIZE_THREADS_PER_BLOCK, 0, stream);
+      // finalizeKernelVecLoad reads expandedIdxToPermutedIdx and expertWeightsPtr in packed
+      // TopKUnrollFactor-element vectors (1, 2, or 4 elements). Fall back to the scalar kernel
+      // when either routing buffer is not aligned to that packed width.
+      std::size_t const topKUnroll = data.topK % 4 == 0 ? 4 : (data.topK % 2 == 0 ? 2 : 1);
+      std::size_t const expWBytes =
+          static_cast<std::size_t>(tg::dtypeGetNumBits(data.mDtypeExpW)) / 8;
+      bool const vecLoadRoutingAligned =
+          isAlignedTo(data.expandedIdxToPermutedIdx, topKUnroll * sizeof(int32_t)) &&
+          (data.expertWeightsPtr == nullptr ||
+           isAlignedTo(data.expertWeightsPtr, topKUnroll * expWBytes));
+      if (!vecLoadRoutingAligned) {
+        dim3 numBlocks(numBlocksX, numBlocksY);
+        LAUNCH_TOPK_EXPW(data, finalizeKernel, numBlocks, numThreads, 0, stream);
+      } else {
+        FLASHINFER_CHECK(
+            data.topK <= MaxTopK,
+            "Finalize kernel with vectorized loading is not supported for this TopK value: %d",
+            data.topK);
+        LAUNCH_TOPK_EXPW(data, finalizeKernelVecLoad, /*numBlocks=*/data.numTokens,
+                         /*numThreads=*/FINALIZE_THREADS_PER_BLOCK, 0, stream);
+      }
     }
   }
 }

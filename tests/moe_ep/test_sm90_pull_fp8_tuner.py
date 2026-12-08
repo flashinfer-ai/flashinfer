@@ -1182,9 +1182,9 @@ class TestHopperPushDispatchPolicy:
         monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
         monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
 
-        # K=128 non-256-aligned I synthetic shape: T<=4 Push, T>=8 Pull on both EP4 & EP8.
+        # K=128 non-256-aligned I synthetic shape: T<=2 Push, T>=4 Pull on both EP4 & EP8.
         for ep in (4, 8):
-            for t in (1, 2, 4):
+            for t in (1, 2):
                 p = select_hopper_fp4_push_policy(
                     HopperMoeWorkload(t, 8, ep, 256, 2048, 384), weight_format="nvfp4"
                 )
@@ -1192,7 +1192,7 @@ class TestHopperPushDispatchPolicy:
                 assert p.sm_reserve == "resident"
             assert (
                 select_hopper_fp4_push_policy(
-                    HopperMoeWorkload(8, 8, ep, 256, 2048, 384), weight_format="nvfp4"
+                    HopperMoeWorkload(4, 8, ep, 256, 2048, 384), weight_format="nvfp4"
                 )
                 is None
             )
@@ -1216,10 +1216,10 @@ class TestHopperPushDispatchPolicy:
             is None
         )
 
-        # K=256 large weight synthetic shape (H*I >= 20M): H100 uses Push; H200 stays Pull.
+        # K=256 large weight synthetic shape (H*I >= 20M): H100 uses Push only at T=1; T>=2 and H200 stay Pull.
         assert (
             select_hopper_fp4_push_policy(
-                HopperMoeWorkload(8, 6, 8, 256, 6144, 3584),
+                HopperMoeWorkload(1, 6, 8, 256, 6144, 3584),
                 weight_format="nvfp4",
                 device_name="NVIDIA H100 80GB HBM3",
             )
@@ -1227,8 +1227,33 @@ class TestHopperPushDispatchPolicy:
         )
         assert (
             select_hopper_fp4_push_policy(
-                HopperMoeWorkload(8, 6, 8, 256, 6144, 3584),
+                HopperMoeWorkload(2, 6, 8, 256, 6144, 3584),
                 weight_format="nvfp4",
+                device_name="NVIDIA H100 80GB HBM3",
+            )
+            is None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(1, 6, 8, 256, 6144, 3584),
+                weight_format="nvfp4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+        # e_local > 32 wide shape (H > 4096, H*I < 20M): H100 keeps T<=4, H200 keeps T<=1.
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 8, 4, 256, 6144, 2048),
+                weight_format="mxfp4",
+                device_name="NVIDIA H100 80GB HBM3",
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 8, 4, 256, 6144, 2048),
+                weight_format="mxfp4",
                 device_name="NVIDIA H200",
             )
             is None
@@ -1266,4 +1291,25 @@ class TestHopperPushDispatchPolicy:
             128, 8, 8, 3072, 1024, 0, 1, gate_up_clamp=10.0
         )
         assert cfg_ep1.dispatch_mode == "pull"
+
+        # split_reduce_tail=True (output_addend path) is Pull-only: auto falls back
+        # to Pull and explicit dispatch_mode="push" raises ValueError.
+        cfg_mx_split = _resolve_hopper_mxfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, split_reduce_tail=True
+        )
+        assert cfg_mx_split.dispatch_mode == "pull"
+        assert cfg_mx_split.split_reduce_tail is True
+        with pytest.raises(ValueError, match="split_reduce_tail"):
+            _resolve_hopper_mxfp4_mega_moe_config(
+                128,
+                8,
+                8,
+                3072,
+                1024,
+                0,
+                8,
+                gate_up_clamp=10.0,
+                dispatch_mode="push",
+                split_reduce_tail=True,
+            )
 

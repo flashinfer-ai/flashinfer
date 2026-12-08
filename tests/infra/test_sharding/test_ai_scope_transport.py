@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts/infra/pr_checks"))
 import ai_test_scope as scope
-import test_ai_test_scope as fixtures
+from tests.infra.test_sharding import test_ai_test_scope as fixtures
 
 
 def completion(content='{"read_paths": []}', finish="stop"):

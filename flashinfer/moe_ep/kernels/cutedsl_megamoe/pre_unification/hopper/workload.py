@@ -378,15 +378,16 @@ def select_hopper_fp4_push_policy(
     (``fp8_scale_mode='mxfp4_hybrid'``, 1-row FP8 activation TMA gather +
     4-float32 replicated activation scale push, ``sm_reserve='resident'``).
 
-    Calibrated across EP4 and EP8 on both H100 and H200:
+    Calibrated across EP4 and EP8 on both H100 and H200 against the #10124
+    8-rank default tactics and direct-output Pull path:
     - K=128 shapes (when H or I is not divisible by 256): Push wins across
-      T<=4 (mu<=1.0) on both EP4 and EP8.
+      T<=2 (mu<=1.0) on both EP4 and EP8; T>=4 stays on Pull.
     - K=256 shapes with huge per-expert weights (H*I >= 20M): H100 benefits
-      from Push across T<=16 (EP8) / T<=4 (EP4); H200 stays on Pull's
-      cluster=(2,1) K256 kernel to avoid regression.
+      from Push at single-token decode (T<=1); T>=2 and all H200 shapes stay
+      on Pull.
     - K=256 shapes with H*I < 20M scale cleanly by ``experts_per_rank``:
-      <=16 local experts -> T<=64; <=32 -> T<=8 (mu<=2.0); >32 -> T<=4 (wide)
-      or T<=2.
+      <=16 local experts -> T<=64; <=32 -> T<=8 (mu<=2.0); >32 -> T<=4
+      (H100 wide) or T<=1.
     """
     if workload is None or generate_c or deterministic or workload.world_size <= 1:
         return None
@@ -398,7 +399,7 @@ def select_hopper_fp4_push_policy(
     t = workload.tokens_per_rank
     can_k256 = (workload.hidden % 256 == 0) and (workload.intermediate % 256 == 0)
     if not can_k256:
-        if t > 4 or mu > 1.0:
+        if t > 2 or mu > 1.0:
             return None
         token_tile = 8
         tile_k = 128
@@ -406,10 +407,7 @@ def select_hopper_fp4_push_policy(
         tile_k = 256
         board = classify_hopper_board(device_name)
         if workload.hidden * workload.intermediate >= 20_000_000:
-            if board != "h100":
-                return None
-            max_t = 16 if workload.world_size >= 8 else 4
-            if t > max_t or mu > 2.0:
+            if board != "h100" or t > 1:
                 return None
             token_tile = 8
         else:
@@ -423,7 +421,7 @@ def select_hopper_fp4_push_policy(
                     return None
                 token_tile = 8
             else:
-                max_t = 4 if workload.hidden > 4096 else 2
+                max_t = 4 if (workload.hidden > 4096 and board == "h100") else 1
                 if t > max_t or mu > 1.0:
                     return None
                 token_tile = 8

@@ -18,6 +18,7 @@ limitations under the License.
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -112,10 +113,18 @@ def apply_cutlass_patches(cutlass_dir: Path) -> None:
         b"        epi_load_pipeline_params,\n"
         b"        cute::bool_constant<!IsNoSmemEpilogue>{});"
     ).replace(b"\n", newline)
+    # Upstream CUTLASS v4.9.0+ includes this 3-argument constructor (formatted across
+    # two lines rather than four); accept any whitespace layout of the same fix.
+    patched_pattern = re.compile(
+        rb"EpiLoadPipeline\s+epi_load_pipeline\(\s*"
+        rb"shared_storage\.pipelines\.epi_load\s*,\s*"
+        rb"epi_load_pipeline_params\s*,\s*"
+        rb"cute::bool_constant<!IsNoSmemEpilogue>\{\}\s*\);"
+    )
     if before in original:
         header.write_bytes(original.replace(before, after))
         print(f"Applied CUTLASS SM103 NoSmem pipeline fix: {header}")
-    elif after not in original:
+    elif not patched_pattern.search(original):
         raise RuntimeError(
             f"Expected original or patched SM103 epilogue-load constructor in {header}"
         )

@@ -23,4 +23,4 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s scripts/infra/tests -p test_check_bot_run_request.py -v
-      - run: python3 -m unittest discover -s tests/infra/test_sharding -p test_ai_scope_transport.py -v
+      - run: python3 -m unittest discover -s tests/infra/test_sharding -p 'test_ai_*.py' -v
