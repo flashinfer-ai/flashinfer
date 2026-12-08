@@ -497,11 +497,14 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     }
 #endif
 
+    // The device token count is an input like the scores: read once, after the wait.
+    int32_t const numActiveTokens = routingActiveTokenCount(params);
+
     BaseType const minScore = BaseType{-INFINITY};
     bool const expertThread = threadIdx.x < NumThreadsBlock;
 
     // ----- Phase A: per-warp topK extraction, one token at a time (≤4) -----
-    for (int tokenIdx = 0; tokenIdx < params.mNumTokens; ++tokenIdx) {
+    for (int tokenIdx = 0; tokenIdx < numActiveTokens; ++tokenIdx) {
       InputT const* scorePtr = params.mPtrScores + tokenIdx * params.mNumExperts;
 
       BaseType score[ExpertsPerThread];
@@ -548,7 +551,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     __syncthreads();
 
     // ----- Phase B: merge the per-warp lists — warp t handles token t -----
-    if (warpIdx < params.mNumTokens) {
+    if (warpIdx < numActiveTokens) {
       int32_t const tokenIdx = warpIdx;
       // Lane l walks warp-list l. Empty-lane sentinel 0 is strictly below any candidate:
       // every candidate has (65535 - idx) > 0 in its low bits.
@@ -633,7 +636,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                              (localExpIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
         if (isLocal) {
           int offset = expert;
-          for (int j = 0; j < params.mNumTokens; ++j) {
+          for (int j = 0; j < numActiveTokens; ++j) {
             if (smemKIdx[offset] >= 0) {
               smemOffset[offset] = static_cast<int8_t>(accExpertCount[e]);
               accExpertCount[e]++;
@@ -731,7 +734,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     }
 
     if (expertThread) {
-      for (int tokenIdx = 0; tokenIdx < params.mNumTokens; ++tokenIdx) {
+      for (int tokenIdx = 0; tokenIdx < numActiveTokens; ++tokenIdx) {
 #pragma unroll
         for (int e = 0; e < ExpertsPerThread; ++e) {
           int const expert = threadIdx.x * ExpertsPerThread + e;
