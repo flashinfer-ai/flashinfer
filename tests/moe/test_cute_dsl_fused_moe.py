@@ -727,9 +727,7 @@ def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
     )
     default_runner = CuteDslFusedMoERunner(**kwargs)
     swap_ab_runner = CuteDslFusedMoERunner(**kwargs, swap_ab=True)
-    swap_ab_eager = CuteDslFusedMoERunner(
-        **kwargs, swap_ab=True, use_cuda_graph=False
-    )
+    swap_ab_eager = CuteDslFusedMoERunner(**kwargs, swap_ab=True, use_cuda_graph=False)
     explicit_cg = CuteDslFusedMoERunner(**kwargs, swap_ab=False, use_cuda_graph=True)
 
     assert not default_runner.use_cuda_graph
@@ -742,9 +740,9 @@ def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
 
     assert not swap_ab_eager.use_cuda_graph
     assert not swap_ab_eager.tuning_config.use_cuda_graph
-    assert swap_ab_runner.get_cache_key_extras([]) != swap_ab_eager.get_cache_key_extras(
+    assert swap_ab_runner.get_cache_key_extras(
         []
-    )
+    ) != swap_ab_eager.get_cache_key_extras([])
     assert hash(swap_ab_runner) != hash(swap_ab_eager)
 
     assert explicit_cg.use_cuda_graph
