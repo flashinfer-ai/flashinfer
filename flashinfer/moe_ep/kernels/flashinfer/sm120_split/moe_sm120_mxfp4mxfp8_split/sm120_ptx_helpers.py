@@ -281,3 +281,36 @@ def prefetch_global_l2(addr: Int64, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def st_volatile_shared_i32(ptr, val: Int32, *, loc=None, ip=None) -> None:
+    """Unhoistable CTA-scope shared-memory int32 store for warp-to-warp signaling."""
+    llvm.inline_asm(
+        None,
+        [ptr.toint().ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+        "st.volatile.shared.s32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_volatile_shared_i32(ptr, *, loc=None, ip=None) -> Int32:
+    """Unhoistable CTA-scope shared-memory int32 load for warp-to-warp signaling."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [ptr.toint().ir_value(loc=loc, ip=ip)],
+        "ld.volatile.shared.s32 $0, [$1];",
+        "=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)

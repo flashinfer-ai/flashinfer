@@ -1483,7 +1483,7 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
                     self._fused_state = self._fused_state  # balanced else-side rebind
             state = self._fused_state  # re-bind alias
 
-            # Carry loop-condition fields as locals.
+            # non-PyIR: carry loop-condition fields as locals.
             inner_expert_tile_end = state.current_expert_tile_end
             while cluster_linear_tile_idx >= inner_expert_tile_end:
                 self._advance_expert_within_phase(loc=loc, ip=ip)

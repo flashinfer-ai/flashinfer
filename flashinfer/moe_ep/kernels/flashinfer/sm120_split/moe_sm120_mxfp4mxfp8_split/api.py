@@ -21,6 +21,9 @@ from .heuristic import (
     MegaMoEKernelConfig,
     select_mainloop_opt,
     RESET_BARRIER_ELISION_MAX_K1_CTAS,
+    RESET_BARRIER_ELISION_SPLIT_MAX_K1_CTAS,
+    FUSED_SINGLE_KERNEL_CO_RESERVE_SMS,
+    RESET_BARRIER_ELISION_SPLIT_MAX_TOKENS,
     select_megamoe_config,
     select_config_and_dispatch,
 )
@@ -65,7 +68,11 @@ from .jit_config import Sm120JitConfig
 # dispatch commit, compact offs | lists record without one).
 # ABI53: decode K2 staged 16-byte stores (mainloop_opt bit 32 for N in 16/32/64)
 # and p2p_split EP8 decode mainloop_opt defaults (bit 64 T64, bit 96 T128-256).
-KERNEL_CACHE_ABI = 54
+# ABI54: decode K1 A-stage deepening (mainloop_opt bit 16 on N16/32/64),
+# w12_n16 xnuma epilogue support, and p2p_split T<=16 160-CTA reset-barrier elision.
+# ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
+# and pure-ratio L2 prefetch scaling.
+KERNEL_CACHE_ABI = 56
 
 
 @dataclass(frozen=True)
@@ -139,6 +146,7 @@ class SplitKernelBuildOptions:
     concurrent_k1_k2: bool = True
     k1_active_clusters: Optional[int] = None
     k2_active_clusters: Optional[int] = None
+    ep_numa_split: bool = False
 
     def validate(self) -> None:
         cm, cn, ck = self.cluster_shape_mnk
@@ -202,15 +210,16 @@ class MegaMoECompileSpec:
 
 @dataclass(frozen=True)
 class SplitKernelBundle:
-    """Constructed K1/K2 objects and their shared opaque-workspace contract."""
+    """Constructed K1/K2 (or fused single-kernel) objects and workspace contract."""
 
     k1: Any
-    k2: Any
+    k2: Optional[Any]
     k2_drain: Optional[Any]
     k2_finalizer: Optional[Any]
     local_workspace_bytes: int
     shared_workspace_bytes: int
     cache_key: str
+    fused_launch_ctas: Optional[int] = None
 
 
 _ONE_DISPATCH_WARP_ROWS_PER_EXPERT_MAX = 192.0
@@ -377,6 +386,108 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     problem = spec.problem
     config = spec.kernel
     options = spec.build
+
+    if config.fused_single_kernel:
+        from .megamoe_kernel import Sm120MegaMoEMxfp8SwapABKernel
+
+        fused_tile_n = 16
+        fused_stages = 5
+        fused_ctas_per_sm = 1
+        fused_dw = 4
+        fused_launch_ctas = (
+            config.total_sms * fused_ctas_per_sm
+            - FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+        )
+        fused_group_hint = options.group_hint or fused_launch_ctas
+        token_padding_block = min(CTA_TOKEN_TILE, fused_tile_n)
+        fused_jit = replace(
+            spec.jit,
+            fc2_ready_bundle_k_tiles=36,
+            dispatch_warp_count=fused_dw,
+        )
+        k_fused = Sm120MegaMoEMxfp8SwapABKernel(
+            mma_tiler_mnk=(64, fused_tile_n, 128),
+            cluster_shape_mnk=options.cluster_shape_mnk,
+            use_2cta_instrs=False,
+            group_hint=fused_group_hint,
+            token_padding_block=token_padding_block,
+            sf_padding_block=SfPaddingBlock,
+            load_balance_mode="atomic_counter",
+            static_expert_shape=(
+                problem.num_experts_per_rank,
+                problem.intermediate,
+                problem.hidden,
+            ),
+            force_static_sched=options.force_static_sched,
+            clc_bundle_size=options.clc_bundle_size,
+            num_sched_stages=options.num_sched_stages,
+            num_ab_stages_override=fused_stages,
+            world_size=problem.expert_parallel_size,
+            local_rank=problem.expert_parallel_rank,
+            num_topk=problem.num_topk,
+            max_tokens_per_rank=problem.tokens_per_rank,
+            hidden=problem.hidden,
+            comm_backend=config.kernel_comm_backend,
+            ibgda_dispatch_chunk_tokens=config.dispatch_chunk_tokens,
+            fc2_output_dtype=cutlass.BFloat16,
+            non_ubulk_fc2_store=options.non_ubulk_fc2_store,
+            in_kernel_fc2_reduce=options.in_kernel_fc2_reduce,
+            token_back_mode="epi_warps",
+            apply_topk_in_fc1=False,
+            gate_up_clamp=problem.gate_up_clamp,
+            epi_flag_batch=options.epi_flag_batch,
+            flag_batch=options.flag_batch,
+            dispatch_pull_mode="token_strided",
+            dispatch_warps_per_tile=config.dispatch_warps_per_tile,
+            dispatch_compute_overlap=config.dispatch_compute_overlap,
+            dispatch_rank_cache=False,
+            dispatch_rank_cache_debug=False,
+            rank_local_combine=False,
+            fc1_ready_tile_tokens=fused_tile_n,
+            fc1_producer_tile_tokens=fused_tile_n,
+            k2_token_tile_tokens=fused_tile_n,
+            split_role="fused",
+            k1_ready_queue_workspace=True,
+            k2_ready_queue=False,
+            k2_ready_queue_bundle=1,
+            k2_tail_reclaim=False,
+            skip_global_tail=False,
+            dispatch_warp_count=fused_dw,
+            jit_config=fused_jit,
+            green_trace_role=0,
+            ready_queue_done_sentinels=ready_queue_done_sentinels(config.total_sms),
+        )
+        k_fused.fc1_utility_postprocess = True
+        k_fused.fused_single_barrier_tail = True
+        k_fused.k1_t0_prefetch = config.k1_t0_prefetch if config.k1_t0_prefetch > 0 else 64
+        k_fused.fused_active_t0_pf = False
+        k_fused.fused_interleaved_fc2 = False
+        k_fused.token_comm.fused_interleaved_fc2 = False
+        k_fused.token_comm.k2_done_sentinels = ready_queue_done_sentinels(config.total_sms)
+        k_fused.token_comm.k1_static_order = k_fused.k1_t0_prefetch > 0
+        k_fused.weight_eviction_policy = (
+            config.weight_eviction_policy
+            if config.weight_eviction_policy != "default"
+            else "evict_first"
+        )
+        k_fused.activation_eviction_policy = (
+            config.activation_eviction_policy
+            if config.activation_eviction_policy != "default"
+            else "evict_last"
+        )
+        k_fused.weight_prefetch_ahead = config.weight_prefetch_ahead
+        k_fused.token_comm.call_end_barrier = True
+        local_bytes, shared_bytes = k_fused.get_workspace_sizes()
+        return SplitKernelBundle(
+            k1=k_fused,
+            k2=None,
+            k2_drain=None,
+            k2_finalizer=None,
+            local_workspace_bytes=local_bytes,
+            shared_workspace_bytes=shared_bytes,
+            cache_key=spec.cache_key,
+            fused_launch_ctas=fused_launch_ctas,
+        )
     cluster_size = options.cluster_shape_mnk[0] * options.cluster_shape_mnk[1]
     k1_clusters = options.k1_active_clusters or config.k1_sms // cluster_size
     k2_clusters = options.k2_active_clusters or config.k2_sms // cluster_size
@@ -559,9 +670,17 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     # (token_comm.reset_barrier_elided, MEGA_SPLIT_ELIDE_RESET_BARRIER).
     # Scoped to K1 grids of at most RESET_BARRIER_ELISION_MAX_K1_CTAS
     # resident CTAs (see heuristic).
+    _elide_cap = (
+        RESET_BARRIER_ELISION_SPLIT_MAX_K1_CTAS
+        if (
+            options.ep_numa_split
+            and spec.problem.tokens_per_rank <= RESET_BARRIER_ELISION_SPLIT_MAX_TOKENS
+        )
+        else RESET_BARRIER_ELISION_MAX_K1_CTAS
+    )
     k1.token_comm.call_end_barrier = (
         k2_finalizer is not None
-        and config.k1_sms * config.k1_ctas_per_sm <= RESET_BARRIER_ELISION_MAX_K1_CTAS
+        and config.k1_sms * config.k1_ctas_per_sm <= _elide_cap
     )
     workspace_sizes = k1.get_workspace_sizes()
     peers = [k2]

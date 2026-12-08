@@ -472,3 +472,8 @@ The same-NUMA drop includes the production dispatch rank cache and owner-local
 combine policies. Their caller-stream reset, graph launch events, and finalizer
 form one replay ownership protocol and must be updated together with the raw
 kernel source.
+
+### 2026-12-08 Sync (ABI 56)
+- Pure-ratio L2 weight prefetch in `transport/xnuma.py` (scales with `L2_cache_size`, removes 48/96 MB hard caps).
+- Clean B3 (`fused_single_kernel`) integrated into `api.py`, `heuristic.py`, `tuned_table.py`, and `shims/sm120/split_cutedsl/runtime.py` (`p2p_split` auto-enables `fused` for `T <= 16` and `split` for `T >= 32` or `p2p_direct`; supports table + `MEGAMOE_FUSED_SINGLE_KERNEL` override).
+- Merged 156-SM (RTX PRO 6000D EP4/EP8/EP16 DSv4.1 + GLM-5.3) and 110-SM (RTX PRO 5000 EP8 GLM-5.3) tuned tables.

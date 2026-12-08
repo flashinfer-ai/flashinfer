@@ -366,15 +366,15 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             and os.environ.get("MEGAMOE_DUAL_N8_STREAMING_K3", "0") == "1"
         )
         self.k2_ready_queue = (
-            split_role in ("k1", "k2")
+            split_role in ("k1", "k2", "fused")
             and k2_ready_queue
         )
         self.k1_ready_queue_workspace = (
-            split_role in ("k1", "k2")
+            split_role in ("k1", "k2", "fused")
             and k1_ready_queue_workspace
         )
         self.k1_ready_queue = (
-            split_role == "k1" and self.k1_ready_queue_workspace
+            split_role in ("k1", "fused") and self.k1_ready_queue_workspace
         )
         if dispatch_warp_count not in (1, 2, 4):
             raise ValueError(
@@ -666,10 +666,15 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             )
         self.ready_queue_done_sentinels = ready_queue_done_sentinels
         self.k2_ready_queue_capacity = (
-            fc1_done_slots
-            * queue_bundles_per_token_block
-            * k2_token_tiles_per_ready_block
-        ) + ready_queue_done_sentinels
+            (
+                fc1_done_slots
+                * queue_bundles_per_token_block
+                * k2_token_tiles_per_ready_block
+            )
+            + ready_queue_done_sentinels
+            if self.k2_ready_queue
+            else 0
+        )
         self.k1_ready_queue_m_tiles = (
             self.intermediate_gateup + self.mma_tiler_mnk[0] - 1
         ) // self.mma_tiler_mnk[0]
@@ -1187,7 +1192,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                     16,
                 )
             )
-        if self.k2_ready_queue:
+        if self.k2_ready_queue or self.k1_ready_queue_workspace:
             specs.extend(
                 [
                     _RegionSpec(
@@ -1540,7 +1545,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         fc1_done_counter = self._view_local(
             local_workspace, "fc1_done_counter",
         )
-        if cutlass.const_expr(self.k2_ready_queue):
+        if cutlass.const_expr(self.k2_ready_queue or self.k1_ready_queue_workspace):
             k2_ready_queue_desc = self._view_local(
                 local_workspace, "k2_ready_queue_desc",
             )
@@ -1968,6 +1973,16 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             # cross-rank writes consumed by K3. Tail-reclaim worker kernels
             # defer that barrier to the one-CTA finalizer graph node.
             pass
+        elif cutlass.const_expr(
+            self.split_role == "fused"
+            and getattr(self, "fused_single_barrier_tail", False)
+        ):
+            self.token_comm.kernel_tail_fused_single(
+                token_comm_args,
+                warp_idx=warp_idx,
+                lane_idx=lane_idx,
+                tidx=tidx,
+            )
         else:
             self.token_comm.kernel_tail(
                 token_comm_args,

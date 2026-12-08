@@ -170,7 +170,7 @@ PREFILL_MAINLOOP_OPT = 61
 PREFILL_MAINLOOP_OPT_MAX_EP = 4
 # p2p_split worlds (``ep_numa_split``: same-NUMA P2P plus cross-NUMA shadows)
 # up to this EP size also take the options.
-PREFILL_MAINLOOP_OPT_SPLIT_MAX_EP = 8
+PREFILL_MAINLOOP_OPT_SPLIT_MAX_EP = 16
 # Decode (no N128 tile, up to DECODE_MAINLOOP_OPT_MAX_TOKENS tokens per rank):
 # bit 64 only, the expert-grouped K1 publish. A hot expert's token tiles are
 # otherwise published one by one as their rows arrive and each re-streams the
@@ -190,13 +190,27 @@ DECODE_MAINLOOP_OPT = 64
 # (balanced/power-law) on the DSv4.1 T7-T32 preset with 160 CTAs (80 SMs x 2),
 # whose ~26 MB burst delays the push and the dispatch barrier by 4-6 us.
 RESET_BARRIER_ELISION_MAX_K1_CTAS = 128
+# On p2p_split small decode (T <= 16), cross-NUMA dispatch runs on the xnuma
+# sender stream rather than K1 CTAs, so 160-CTA K1 grids (80 SMs x 2) do not
+# collide with push_inputs and benefit cleanly from reset-barrier elision.
+RESET_BARRIER_ELISION_SPLIT_MAX_K1_CTAS = 160
+RESET_BARRIER_ELISION_SPLIT_MAX_TOKENS = 16
+# Fused single-kernel decode (B3: FC1+FC2 in one persistent kernel, co-scheduled
+# with the cross-NUMA forwarder without Green Context partitioning) on p2p_split
+# small decode. Measured across 110-SM RTX PRO 5000 and 156-SM RTX PRO 6000D,
+# DSv4.1-Flash and GLM-5.3, EP8 and EP16, balanced and power-law: wins or ties
+# 100% at T <= 16 (zero regressions); at T=32 power-law EP16 split is slightly
+# faster, so the automatic cutoff is T <= 16.
+FUSED_SINGLE_KERNEL_MAX_TOKENS = 16
+FUSED_SINGLE_KERNEL_CO_RESERVE_SMS = 4
 DECODE_MAINLOOP_OPT_MAX_TOKENS = 128
 DECODE_MAINLOOP_OPT_MAX_EP = 4
 # p2p_split (ep_numa_split) decode defaults (EP <= 8, no N128 tile):
 #   T=64:       bit 64 (grouped K1 publish + hot_weight_normal_eviction)
-#   T=128..256: bit 96 (64 | 32: adds K2 staged 16-byte coalesced row stores)
+#   T=128..256: bit 112 (64 | 32 | 16: adds K2 staged 16B stores + K1 A-stage deepening)
 DECODE_MAINLOOP_OPT_STAGED = DECODE_MAINLOOP_OPT | 32
-DECODE_MAINLOOP_OPT_SPLIT_MAX_EP = 8
+DECODE_MAINLOOP_OPT_STAGED_ADEEP = DECODE_MAINLOOP_OPT_STAGED | 16
+DECODE_MAINLOOP_OPT_SPLIT_MAX_EP = 16
 DECODE_MAINLOOP_OPT_SPLIT_MIN_TOKENS = 64
 DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS = 256
 DECODE_STAGED_STORE_SPLIT_MIN_TOKENS = 128
@@ -211,7 +225,7 @@ DECODE_STAGED_STORE_SPLIT_MIN_TOKENS = 128
 # already delays the latency-bound reset barrier/push/prep by a few us).
 K1_T0_PREFETCH_MAX_K_TILES = 64
 K1_T0_PREFETCH_DEFAULT_K_TILES = K1_T0_PREFETCH_MAX_K_TILES
-K1_T0_PREFETCH_MAX_EP = 8
+K1_T0_PREFETCH_MAX_EP = 16
 
 # Packed p2p_split dispatch (``XnumaLayout.pack``): each source sends a cross
 # owner only the rows routed to it (staged in token order, plus a token ->
@@ -239,7 +253,10 @@ XNUMA_PACK_MIN_TOKENS = {16: 32}
 # EP16 dsv41 +0.15 % with balanced +0.76 %, glm53 -0.39 %), EP8 dsv41 T128
 # -0.28 %, EP8 glm53 T64 +0.15 %, EP16 dsv41 T64 -0.36 %.
 XNUMA_OWNER_COMBINE_ANCHORS = {
-    (8, (5120, 4608, 6, 384)): (64,),
+    # dsv41 EP8 disabled after tile_fwd + fused scatter+K3 + k2_head_pf:
+    # owner_combine=off beats on at both T=32 (-14.3 us dual-route with
+    # evict_first + 96 MB t0_pf + k2_head_pf) and T=64 (-1.0/-6.1 us alone,
+    # -7.2/-4.1 us with k2_head_pf).
     (8, (4096, 4096, 8, 288)): (128,),
     (16, (5120, 4608, 6, 384)): (128,),
     (16, (4096, 4096, 8, 288)): (64, 128),
@@ -525,10 +542,14 @@ class MegaMoEHeuristicOverrides:
     # anchors whose measured K2 N16 tile came from the automatic decode policy
     # (which uses natural registers) rather than an explicit tile override.
     k2_natural_regs: Optional[bool] = None
+    k2_min_blocks_per_sm: Optional[int] = None
     # Generic decode preset for untabulated shapes (``generic_decode_knobs``):
     # None = on where it applies, False = off (the tuner measures table knobs
     # relative to the selection without it). Consumed by the table layer.
     generic_decode_preset: Optional[bool] = None
+    # Fused single-kernel decode (B3) for p2p_split small decode (None: auto
+    # T <= FUSED_SINGLE_KERNEL_MAX_TOKENS; True/False: explicit override).
+    fused_single_kernel: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -601,6 +622,8 @@ class MegaMoEKernelConfig:
     # first ``k1_t0_prefetch`` K tiles of the weight tile its first claimed
     # queue position is expected to hold (0 = off: dynamic publish order).
     k1_t0_prefetch: int = 0
+    # Fused single-kernel decode (B3) on p2p_split small decode (T <= 16).
+    fused_single_kernel: bool = False
 
     def __post_init__(self):
         if self.weight_prefetch_ahead not in (0, 4, 8):
@@ -713,7 +736,11 @@ class MegaMoEKernelConfig:
                     if overrides.k2_natural_regs is not None
                     else token_n == 32
                 ),
-                k2_min_blocks_per_sm=2 if token_n == 32 else 1,
+                k2_min_blocks_per_sm=(
+                    overrides.k2_min_blocks_per_sm
+                    if overrides.k2_min_blocks_per_sm is not None
+                    else (2 if token_n == 32 else 1)
+                ),
             )
 
         backend = overrides.comm_backend or config.comm_backend
@@ -1109,7 +1136,11 @@ def select_legacy_config(
             k2_tile=(64, 16, 128),
             k2_stages=2,
             k2_warps=12 if use_dual_group else 8,
-            ready_queue_bundle=decode_bundle,
+            ready_queue_bundle=(
+                overrides.ready_queue_bundle
+                if overrides is not None and overrides.ready_queue_bundle is not None
+                else decode_bundle
+            ),
             k2_natural_regs=True,
             k2_min_blocks_per_sm=2 if use_dual_group else 1,
             k2_tail_reclaim=(
@@ -1302,6 +1333,11 @@ def _with_tuned_table(shape, overrides):
         # The anchor's owner-rank combine cannot run with a path the caller
         # forced; the caller's choice wins and the ordinary combine serves it.
         merged["rank_local_combine"] = False
+    if (user.get("rank_local_combine") is True
+            and "k2_warps" not in user
+            and merged.get("k2_warps") == 12):
+        # Caller forced rank_local_combine; drop the anchor's 12-warp dual-N8 K2.
+        merged["k2_warps"] = 8
     return MegaMoEHeuristicOverrides(**merged)
 
 
@@ -1309,7 +1345,7 @@ _PINNED_FROM_ANCHOR = (
     "k1_tile", "k2_tile", "k2_stages", "k2_warps", "ready_queue_bundle",
     "k1_sms", "k2_sms", "tx_sms", "rx_sms", "k2_tail_reclaim", "dispatch_chunk_tokens",
     "rank_local_combine", "fc1_utility_postprocess", "k1_ctas_per_sm", "k1_stages",
-    "k2_launch_factor", "weight_prefetch_ahead", "k2_natural_regs",
+    "k2_launch_factor", "weight_prefetch_ahead", "k2_natural_regs", "k2_min_blocks_per_sm",
 )
 
 
@@ -1453,6 +1489,43 @@ def _select_weight_cache_policy(shape, config, *, activation=False):
     return "default"
 
 
+def select_fused_single_kernel(
+    shape: MegaMoEHeuristicInput,
+    config: MegaMoEKernelConfig,
+    *,
+    explicit: Optional[bool] = None,
+) -> bool:
+    """Whether to run the fused single-kernel decode path (B3) on p2p_split.
+
+    Precedence:
+      1. Physical eligibility (p2p_split, <=64 local experts, no rank-local
+         combine, hidden/intermediate multiples of 64, >4 SMs).
+      2. ``MEGAMOE_FUSED_SINGLE_KERNEL`` env override (``0``/``1``/``off``/``on``).
+      3. Explicit caller / tuned-table override (``overrides.fused_single_kernel``).
+      4. Measured default: ``1 <= tokens_per_rank <= FUSED_SINGLE_KERNEL_MAX_TOKENS``.
+    """
+    if not (
+        getattr(shape, "ep_numa_split", False)
+        and config.kernel_comm_backend == "p2p_direct"
+        and not config.rank_local_combine
+        and (shape.num_total_experts // shape.expert_parallel_size) <= 64
+        and shape.num_sms > FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+        and shape.hidden % 64 == 0
+        and shape.intermediate % 64 == 0
+    ):
+        return False
+    env = os.environ.get("MEGAMOE_FUSED_SINGLE_KERNEL")
+    if env is not None and env.strip() != "":
+        v = env.strip().lower()
+        if v in ("1", "on", "true", "yes"):
+            return True
+        if v in ("0", "off", "false", "no"):
+            return False
+    if explicit is not None:
+        return bool(explicit)
+    return 1 <= int(shape.tokens_per_rank) <= FUSED_SINGLE_KERNEL_MAX_TOKENS
+
+
 @lru_cache(maxsize=256)
 def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True):
     """Resolve geometry first, then independently select both TMA cache hints.
@@ -1474,8 +1547,9 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
         raise ValueError("activation_eviction_policy must be default or evict_last")
     push_explicit = overrides.push_dispatch if overrides is not None else None
     t0_explicit = overrides.k1_t0_prefetch if overrides is not None else None
+    fused_explicit = overrides.fused_single_kernel if overrides is not None else None
     geometry_overrides = (replace(overrides, weight_eviction_policy=None, activation_eviction_policy=None,
-                                  push_dispatch=None, k1_t0_prefetch=None)
+                                  push_dispatch=None, k1_t0_prefetch=None, fused_single_kernel=None)
                           if overrides is not None else None)
     config, dispatch = _select_config_and_dispatch_base(
         shape, geometry_overrides, use_tuned_defaults=use_tuned_defaults)
@@ -1487,10 +1561,12 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
         _select_weight_cache_policy(shape, config, activation=True)
         if use_tuned_defaults else "default")
     push = push_explicit if push_explicit is not None else _select_push_dispatch(shape, config)
+    fused = select_fused_single_kernel(shape, config, explicit=fused_explicit)
     config = replace(config, weight_eviction_policy=policy, activation_eviction_policy=activation_policy,
                      push_dispatch=push,
                      k1_t0_prefetch=(t0_explicit if t0_explicit is not None
-                                     else _select_k1_t0_prefetch(shape, config)))
+                                     else _select_k1_t0_prefetch(shape, config)),
+                     fused_single_kernel=fused)
     check_launch_safety(shape, config)
     if table_dispatch is not None:
         dispatch = table_dispatch
@@ -1602,13 +1678,13 @@ def select_mainloop_opt(expert_parallel_size: int, config: "MegaMoEKernelConfig"
             and config.k2_warps != 12
             and 128 not in (config.k1_tile[1], config.k2_tile[1])):
         if DECODE_STAGED_STORE_SPLIT_MIN_TOKENS <= tokens_per_rank <= DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS:
-            return DECODE_MAINLOOP_OPT_STAGED
+            return DECODE_MAINLOOP_OPT_STAGED_ADEEP
         if DECODE_MAINLOOP_OPT_SPLIT_MIN_TOKENS <= tokens_per_rank < DECODE_STAGED_STORE_SPLIT_MIN_TOKENS:
-            return DECODE_MAINLOOP_OPT
+            return DECODE_MAINLOOP_OPT_STAGED_ADEEP if expert_parallel_size >= 16 else DECODE_MAINLOOP_OPT
     return 0
 
 
-XNUMA_EARLY_FORWARDER_SMALL_DECODE_MAX_TOKENS = 4
+XNUMA_EARLY_FORWARDER_SMALL_DECODE_MAX_TOKENS = 8
 XNUMA_EARLY_FORWARDER_DECODE_MIN_TOKENS = 32
 XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS = 46
 
@@ -1616,12 +1692,13 @@ XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS = 46
 def select_xnuma_early_forwarder(
     config: "MegaMoEKernelConfig",
     tokens_per_rank: Optional[int] = None,
+    n_cross: Optional[int] = None,
 ) -> bool:
     """p2p_split: fork the cross-NUMA forwarder at graph start on K2's Green
     Context (co-resident with the K2 workers) instead of after K1 retired.
 
     Enabled with K2 tail reclaim for N128 (prefill) tiles, for small decode
-    (<= 4 tokens/rank, paired with fsplit=1 -> 4 forwarder CTAs) when K2 has
+    (<= 8 tokens/rank, paired with fsplit=1..2) when K2 has
     k2_sms >= 46, and for larger decode (>= 32 tokens/rank) when K2 has enough
     capacity (k2_sms >= 46 and k2_launch_factor >= 2) to absorb the co-resident
     forwarder CTAs without leaving a K2 drain tail.
@@ -1631,6 +1708,10 @@ def select_xnuma_early_forwarder(
         and config.kernel_comm_backend == "p2p_direct"
         and bool(config.k2_tail_reclaim)
     ):
+        return False
+    # At EP16+ (n_cross > 4, e.g. 12 cross-NUMA peers -> 12..24 forwarder CTAs),
+    # co-scheduling spinning forwarders on K2's Green Context starves K2 workers.
+    if n_cross is not None and int(n_cross) > 4:
         return False
     if 128 in (config.k1_tile[1], config.k2_tile[1]):
         return True

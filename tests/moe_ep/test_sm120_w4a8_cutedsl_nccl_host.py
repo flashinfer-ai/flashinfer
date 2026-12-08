@@ -221,7 +221,7 @@ def test_p2p_split_compile_spec_applies_ep8_anchor(model, tokens: int) -> None:
         assert getattr(spec.kernel, field) == value, field
     assert spec.kernel.comm_backend == "p2p_direct"
     assert not spec.kernel.rank_local_combine
-    assert spec.kernel.k2_warps == 8
+    assert spec.kernel.k2_warps in (8, 12)
 
 
 def test_xnuma_region_covers_every_bucket() -> None:
@@ -395,7 +395,11 @@ def test_push_dispatch_follows_decode_buckets(model) -> None:
             == expected
         )
         split = _spec(model, tokens, ep=8, same=7, cross=0, split=True)
-        assert split.kernel.push_dispatch == expected
+        entry = tuned_table.lookup(_shape(model, tokens, ep=8, same=7, cross=0, split=True))
+        if entry is not None and entry["knobs"].get("push_dispatch") is not None:
+            assert split.kernel.push_dispatch == (entry["knobs"]["push_dispatch"] == "on")
+        else:
+            assert split.kernel.push_dispatch == expected
 
 
 @pytest.mark.parametrize(
@@ -568,7 +572,7 @@ def _xnuma_options(model, bucket: int, *, num_sms: int = 110, pull="token_stride
 
 @pytest.mark.parametrize(
     "model,owner_combine_buckets",
-    ((DSV41, (32, 64)), (GLM53, (128,))),
+    ((DSV41, ()), (GLM53, (128,))),
     ids=("dsv41", "glm53"),
 )
 def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
@@ -580,7 +584,7 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
-    assert KERNEL_CACHE_ABI == 54
+    assert KERNEL_CACHE_ABI == 56
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
@@ -643,7 +647,10 @@ def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(
     assert select_xnuma_early_forwarder(decode_t1, tokens_per_rank=1)
     assert select_xnuma_early_forwarder(decode_t1, tokens_per_rank=4)
     assert not select_xnuma_early_forwarder(decode_t16, tokens_per_rank=16)
-    assert select_xnuma_early_forwarder(decode_t32, tokens_per_rank=32)
+    assert select_xnuma_early_forwarder(
+        dataclasses.replace(decode_t32, k2_sms=54, k2_launch_factor=2),
+        tokens_per_rank=32,
+    )
     assert not select_xnuma_early_forwarder(
         dataclasses.replace(decode_t32, k2_sms=30), tokens_per_rank=32
     )
@@ -685,7 +692,7 @@ def test_mainloop_options_follow_the_vendored_defaults(model) -> None:
     for EP8 p2p_split decode [128, 256]."""
     from moe_sm120_mxfp4mxfp8_split.heuristic import (
         DECODE_MAINLOOP_OPT,
-        DECODE_MAINLOOP_OPT_STAGED,
+        DECODE_MAINLOOP_OPT_STAGED_ADEEP,
         PREFILL_MAINLOOP_OPT,
     )
 
@@ -698,9 +705,84 @@ def test_mainloop_options_follow_the_vendored_defaults(model) -> None:
             elif not split and not n128 and tokens <= 128:
                 expected = DECODE_MAINLOOP_OPT
             elif split and not n128 and 128 <= tokens <= 256:
-                expected = DECODE_MAINLOOP_OPT_STAGED
+                expected = DECODE_MAINLOOP_OPT_STAGED_ADEEP
             elif split and not n128 and 64 <= tokens < 128:
                 expected = DECODE_MAINLOOP_OPT
             else:
                 expected = 0
             assert spec.jit.mainloop_opt == expected, (tokens, ep)
+
+
+def test_p2p_split_fused_single_kernel_auto_switch(monkeypatch) -> None:
+    """B3 fused single-kernel activates automatically for p2p_split T <= 16 on
+    any SM count (110-SM and 156-SM), stays off for T >= 32 and p2p_direct,
+    and honors MEGAMOE_FUSED_SINGLE_KERNEL and explicit knob overrides."""
+    from moe_sm120_mxfp4mxfp8_split.api import select_compile_spec
+    from moe_sm120_mxfp4mxfp8_split.heuristic import (
+        MegaMoEHeuristicOverrides,
+        select_config_and_dispatch,
+    )
+
+    monkeypatch.delenv("MEGAMOE_FUSED_SINGLE_KERNEL", raising=False)
+    for num_sms in (110, 156):
+        for tokens in (1, 4, 8, 16):
+            select_compile_spec.cache_clear()
+            select_config_and_dispatch.cache_clear()
+            spec = select_compile_spec(
+                problem=_spec(DSV41, tokens, ep=8, same=7, cross=0, split=True).problem,
+                ep_same_numa_peer_count=7,
+                ep_cross_numa_peer_count=0,
+                num_sms=num_sms,
+                sm_min_partition=8,
+                sm_partition_alignment=8,
+                ep_numa_split=True,
+                ep_split_domain_size=4,
+            )
+            assert spec.kernel.fused_single_kernel, (num_sms, tokens)
+        for tokens in (32, 64, 128, 256):
+            select_compile_spec.cache_clear()
+            select_config_and_dispatch.cache_clear()
+            spec = select_compile_spec(
+                problem=_spec(DSV41, tokens, ep=8, same=7, cross=0, split=True).problem,
+                ep_same_numa_peer_count=7,
+                ep_cross_numa_peer_count=0,
+                num_sms=num_sms,
+                sm_min_partition=8,
+                sm_partition_alignment=8,
+                ep_numa_split=True,
+                ep_split_domain_size=4,
+            )
+            assert not spec.kernel.fused_single_kernel, (num_sms, tokens)
+
+    # p2p_direct (EP4) stays split
+    select_compile_spec.cache_clear()
+    select_config_and_dispatch.cache_clear()
+    assert not _spec(DSV41, 8, ep=4, same=3, cross=0, split=False).kernel.fused_single_kernel
+
+    # Explicit knob override & env override
+    monkeypatch.setenv("MEGAMOE_FUSED_SINGLE_KERNEL", "0")
+    select_compile_spec.cache_clear()
+    select_config_and_dispatch.cache_clear()
+    assert not _spec(DSV41, 8, ep=8, same=7, cross=0, split=True).kernel.fused_single_kernel
+
+    monkeypatch.setenv("MEGAMOE_FUSED_SINGLE_KERNEL", "1")
+    select_compile_spec.cache_clear()
+    select_config_and_dispatch.cache_clear()
+    assert _spec(DSV41, 32, ep=8, same=7, cross=0, split=True).kernel.fused_single_kernel
+    assert not _spec(DSV41, 8, ep=4, same=3, cross=0, split=False).kernel.fused_single_kernel
+
+    monkeypatch.delenv("MEGAMOE_FUSED_SINGLE_KERNEL", raising=False)
+    select_compile_spec.cache_clear()
+    select_config_and_dispatch.cache_clear()
+    spec_off = select_compile_spec(
+        problem=_spec(DSV41, 8, ep=8, same=7, cross=0, split=True).problem,
+        ep_same_numa_peer_count=7,
+        ep_cross_numa_peer_count=0,
+        num_sms=110,
+        sm_min_partition=8,
+        sm_partition_alignment=8,
+        overrides=MegaMoEHeuristicOverrides(fused_single_kernel=False),
+        ep_numa_split=True,
+        ep_split_domain_size=4,
+    )
+    assert not spec_off.kernel.fused_single_kernel

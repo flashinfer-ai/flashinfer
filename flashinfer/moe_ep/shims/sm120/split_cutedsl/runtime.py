@@ -572,19 +572,15 @@ class MegaMoESm120W4A8Frontend:
         # cross-NUMA peers into one P2P group of shadow segments.
         values["comm_backend"] = "p2p_direct"
         if split_compatible:
-            # The cross-NUMA forwarder tracks the 8-warp K2's per-expert
-            # progress and scatters into the per-slot combine output.
-            if values.get("rank_local_combine") or values.get("k2_warps") == 12:
-                raise ValueError(
-                    "p2p_split requires rank_local_combine=False and k2_warps=8"
-                )
+            # The cross-NUMA forwarder scatters into the per-slot combine output.
+            if values.get("rank_local_combine"):
+                raise ValueError("p2p_split requires rank_local_combine=False")
             values["rank_local_combine"] = False
-            values["k2_warps"] = 8
         return MegaMoEHeuristicOverrides(**values)
 
     @staticmethod
     def _split_compatible(spec) -> bool:
-        return not spec.kernel.rank_local_combine and spec.kernel.k2_warps == 8
+        return not spec.kernel.rank_local_combine
 
     def _select_spec(self, tokens_per_rank: int):
         from moe_sm120_mxfp4mxfp8_split.api import (
@@ -666,6 +662,7 @@ class MegaMoESm120W4A8Frontend:
                 concurrent_k1_k2=True,
                 k1_active_clusters=actual_k1 * spec.kernel.k1_ctas_per_sm,
                 k2_active_clusters=actual_k2 * spec.kernel.k2_launch_factor,
+                ep_numa_split=p2p_split,
             ),
         )
 
@@ -747,20 +744,34 @@ class MegaMoESm120W4A8Frontend:
                 f"k2_launch_factor={kernel.k2_launch_factor} "
                 f"mainloop_opt={spec.jit.mainloop_opt} "
                 f"backend={'p2p_split' if self._p2p_split else kernel.comm_backend} "
-                f"green={kernel.k1_sms}/{kernel.k2_sms}",
+                f"fused={kernel.fused_single_kernel} green={kernel.k1_sms}/{kernel.k2_sms}",
                 flush=True,
             )
         bundle = build_split_kernels(spec)
         if self._p2p_split:
-            from moe_sm120_mxfp4mxfp8_split.kernel_fc2_combine import (
-                Sm120Fc2CombineKernel,
-            )
-
-            if type(bundle.k2) is not Sm120Fc2CombineKernel:
-                raise RuntimeError(
-                    "p2p_split needs the 8-warp K2 (Sm120Fc2CombineKernel); "
-                    f"bucket {bucket} selected {type(bundle.k2).__name__}"
+            if spec.kernel.fused_single_kernel:
+                if bundle.k2 is not None or bundle.fused_launch_ctas is None:
+                    raise RuntimeError(
+                        "p2p_split fused_single_kernel bundle is malformed for "
+                        f"bucket {bucket}"
+                    )
+            else:
+                from moe_sm120_mxfp4mxfp8_split.kernel_fc2_combine import (
+                    Sm120Fc2CombineKernel,
                 )
+                from moe_sm120_mxfp4mxfp8_split.kernel_fc2_combine_n16_dual import (
+                    Sm120Fc2CombineN16DualGroupKernel,
+                )
+
+                if type(bundle.k2) not in (
+                    Sm120Fc2CombineKernel,
+                    Sm120Fc2CombineN16DualGroupKernel,
+                ):
+                    raise RuntimeError(
+                        "p2p_split needs Sm120Fc2CombineKernel or "
+                        "Sm120Fc2CombineN16DualGroupKernel; "
+                        f"bucket {bucket} selected {type(bundle.k2).__name__}"
+                    )
             # Peer-store barriers wait only for same-NUMA ranks; cross-NUMA
             # sources are delivered by the cross-NUMA transport.
             same_numa_mask = ((1 << self.config.world_size) - 1) & ~int(
@@ -821,9 +832,10 @@ class MegaMoESm120W4A8Frontend:
             workspace.topk_ids[:bucket],
             workspace.topk_weights[:bucket],
         )
+        k2_target = bundle.k2 if bundle.k2 is not None else bundle.k1
         view = SimpleNamespace(
             rank=cfg.rank,
-            _kernel_k2=bundle.k2,
+            _kernel_k2=k2_target,
             kernel_config=spec.kernel,
             my_activation=inputs[0],
             my_activation_sf=inputs[1],
@@ -842,11 +854,11 @@ class MegaMoESm120W4A8Frontend:
             input_regions=inputs,
             zero_reserved=False,
         )
-        # Compile-time hooks; set before K1/K2 are compiled for this bucket
-        # (the K1 pull waits for chunk commits when the dispatch is chunked).
+        # Compile-time hooks; set before K1/K2 (or fused K12) are compiled for
+        # this bucket (the K1 pull waits for chunk commits when chunked).
         bundle.k1.token_comm.xnuma = transport.k1_config()
         tile_fwd_cfg = transport.k2_tile_fwd_config()
-        for kernel in (bundle.k2, bundle.k2_drain):
+        for kernel in (k2_target, bundle.k2_drain):
             if kernel is not None:
                 kernel.xnuma_tile_fwd = tile_fwd_cfg
                 kernel.xnuma_progress_addr = (
@@ -1009,24 +1021,37 @@ class MegaMoESm120W4A8Frontend:
         )
         runtime_k1 = dict(base_runtime, stream=k1_cuda)
         runtime_k2 = dict(base_runtime, stream=k2_cuda)
+        is_fused = bool(
+            spec.kernel.fused_single_kernel
+            and bundle.k2 is None
+            and bundle.fused_launch_ctas is not None
+        )
         # Residency knobs multiply the launch grids on unchanged physical
         # Green partitions (k1_ctas_per_sm: two K1 CTAs per K1 SM;
-        # k2_launch_factor: two 8-warp K2 CTAs per K2 SM).
-        k1_launch_clusters = spec.kernel.k1_sms * spec.kernel.k1_ctas_per_sm
+        # k2_launch_factor: two 8-warp K2 CTAs per K2 SM). Fused single-kernel
+        # decode co-schedules on (total_sms - 4) CTAs alongside the forwarder.
+        k1_launch_clusters = (
+            int(bundle.fused_launch_ctas)
+            if is_fused
+            else spec.kernel.k1_sms * spec.kernel.k1_ctas_per_sm
+        )
         compile_k1 = dict(runtime_k1, max_active_clusters=k1_launch_clusters)
         k2_ctas_per_sm = 2 if spec.kernel.k2_warps == 12 else 1
         k2_launch_clusters = (
-            spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
+            0
+            if is_fused
+            else spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
         )
-        compile_k2 = dict(
-            runtime_k2,
-            max_active_clusters=k2_launch_clusters,
+        compile_k2 = (
+            None
+            if is_fused
+            else dict(runtime_k2, max_active_clusters=k2_launch_clusters)
         )
         compiled_pair = self.workspace._compiled_k12.get(self.compile_bucket)
         if compiled_pair is None:
             compiled_pair = (
                 cute.compile(bundle.k1, **compile_k1),
-                cute.compile(bundle.k2, **compile_k2),
+                None if is_fused else cute.compile(bundle.k2, **compile_k2),
             )
             self.workspace._compiled_k12[self.compile_bucket] = compiled_pair
         compiled_k1, compiled_k2 = compiled_pair
@@ -1139,12 +1164,14 @@ class MegaMoESm120W4A8Frontend:
             k1_graph_grid_blocks.append(1)
 
         k1_executor = compiled_k1.to(None)
-        k2_executor = compiled_k2.to(None)
+        k2_executor = compiled_k2.to(None) if compiled_k2 is not None else None
         drain_executor = compiled_drain.to(None) if compiled_drain else None
         finalizer_executor = compiled_finalizer.to(None) if compiled_finalizer else None
         k3_executor = compiled_k3.to(None) if compiled_k3 is not None else None
         graph_owns_epoch_reset = (
-            spec.kernel.k2_tail_reclaim or finalizer_executor is not None
+            spec.kernel.k2_tail_reclaim
+            or finalizer_executor is not None
+            or is_fused
         )
         all_kernels_ready = time.monotonic()
         from moe_sm120_mxfp4mxfp8_split.runtime import fused_fill
@@ -1163,8 +1190,11 @@ class MegaMoESm120W4A8Frontend:
         early_forwarder = (
             xnuma.compiled_forwarder
             if xnuma is not None
-            and select_xnuma_early_forwarder(
-                spec.kernel, tokens_per_rank=self.compile_bucket
+            and (
+                is_fused
+                or select_xnuma_early_forwarder(
+                    spec.kernel, tokens_per_rank=self.compile_bucket
+                )
             )
             else None
         )
@@ -1192,7 +1222,11 @@ class MegaMoESm120W4A8Frontend:
                 1: (compiled_k2, early_forwarder),
             },
             launch_k1=lambda: k1_executor(**runtime_k1),
-            launch_k2=lambda: k2_executor(**runtime_k2),
+            launch_k2=(
+                (lambda: k2_executor(**runtime_k2))
+                if k2_executor is not None
+                else None
+            ),
             launch_k2_drain=(
                 (lambda: drain_executor(**runtime_drain))
                 if drain_executor is not None
@@ -1245,6 +1279,7 @@ class MegaMoESm120W4A8Frontend:
                 else None
             ),
             xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
+            skip_green_binding=is_fused,
         )
         graph_captured = time.monotonic()
         if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
@@ -1252,7 +1287,7 @@ class MegaMoESm120W4A8Frontend:
                 "[FlashInfer MegaMoE frontend] "
                 f"rank={self.config.rank} "
                 f"bucket={self.compile_bucket} "
-                f"k2_launch_ctas={k2_launch_clusters} "
+                f"fused={is_fused} k1_launch_ctas={k1_launch_clusters} k2_launch_ctas={k2_launch_clusters} "
                 f"k2_drain_launch_ctas={k2_drain_launch_clusters} "
                 f"reset_barrier_elided="
                 f"{bundle.k1.token_comm.reset_barrier_elided} "

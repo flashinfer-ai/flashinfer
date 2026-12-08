@@ -398,6 +398,7 @@ class NativeGreenContextGraph:
         early_forwarder: bool = False,
         xnuma_t0_pf: Optional[tuple[int, int]] = None,
         xnuma_fused_k3_out_addr: int = 0,
+        skip_green_binding: bool = False,
     ) -> "NativeGreenContextGraph":
         """Capture on ordinary streams, then rebind K1/K2 graph nodes."""
         from cuda.bindings import driver as cuda
@@ -445,7 +446,8 @@ class NativeGreenContextGraph:
                 # resident, so the polling forwarder never blocks persistent
                 # residency. K1-stream completion includes it.
                 forwarder_done = xnuma.launch_forwarder_after(k1_stream)
-            launch_k2()
+            if launch_k2 is not None:
+                launch_k2()
             if launch_k2_drain is not None:
                 # Same G1 stream: the drain worker begins only after K1 has
                 # released its SM partition.
@@ -494,7 +496,7 @@ class NativeGreenContextGraph:
             k1_handles.update(cls._function_handles(k2_drain_executor))
         if streaming_k3 and k3_executor is not None:
             k1_handles.update(cls._function_handles(k3_executor))
-        k2_handles = cls._function_handles(k2_executor)
+        k2_handles = cls._function_handles(k2_executor) if k2_executor is not None else set()
         if k1_handles and k2_handles and k1_handles & k2_handles:
             _check_cuda(cuda.cuGraphDestroy(graph), "cuGraphDestroy")
             raise RuntimeError("K1 and K2 CUfunction handle sets overlap.")
@@ -502,7 +504,13 @@ class NativeGreenContextGraph:
         _check_cuda(cuda.cuInit(0), "cuInit")
         (cuda_device,) = _check_cuda(cuda.cuDeviceGet(device), "cuDeviceGet")
         owns_green_contexts = green_resources is None
-        if green_resources is None:
+        if skip_green_binding:
+            resources = None
+            k2_sm_count = 0
+            green_contexts = []
+            execution_contexts = []
+            owns_green_contexts = False
+        elif green_resources is None:
             (sm_resource,) = _check_cuda(
                 cuda.cuDeviceGetDevResource(
                     cuda_device,
@@ -548,7 +556,7 @@ class NativeGreenContextGraph:
             raise ValueError("k1_grid_blocks must contain positive grid sizes")
         if k2_grid_blocks is None:
             k2_grid_blocks = k2_sm_count
-        if k2_grid_blocks <= 0:
+        if not skip_green_binding and launch_k2 is not None and k2_grid_blocks <= 0:
             raise ValueError("k2_grid_blocks must be positive")
         try:
             library_kernels = cls._library_kernels(compiled_kernels)
@@ -559,7 +567,7 @@ class NativeGreenContextGraph:
                         raise RuntimeError("Compiled K1/K2 role identities overlap")
                     role_functions[function] = role
             binding_receipts = []
-            if green_resources is None:
+            if not skip_green_binding and green_resources is None:
                 for index, resource in enumerate(resources):
                     (descriptor,) = _check_cuda(
                         cuda.cuDevResourceGenerateDesc([resource], 1),
@@ -580,14 +588,17 @@ class NativeGreenContextGraph:
                     )
                     execution_contexts.append(execution_context)
 
-            nodes, num_nodes = _check_cuda(
-                cuda.cuGraphGetNodes(graph, 0),
-                "cuGraphGetNodes(count)",
-            )
-            nodes, num_nodes = _check_cuda(
-                cuda.cuGraphGetNodes(graph, num_nodes),
-                "cuGraphGetNodes",
-            )
+            nodes = ()
+            num_nodes = 0
+            if not skip_green_binding:
+                nodes, num_nodes = _check_cuda(
+                    cuda.cuGraphGetNodes(graph, 0),
+                    "cuGraphGetNodes(count)",
+                )
+                nodes, num_nodes = _check_cuda(
+                    cuda.cuGraphGetNodes(graph, num_nodes),
+                    "cuGraphGetNodes",
+                )
             rebound = [0, 0]
             for node in nodes:
                 (node_type,) = _check_cuda(
@@ -645,7 +656,7 @@ class NativeGreenContextGraph:
                     returned_func=int(checked.func), returned_context=int(checked.ctx), grid=grid_blocks))
                 rebound[context_index] += 1
 
-            if min(rebound) <= 0:
+            if not skip_green_binding and min(rebound) <= 0:
                 raise RuntimeError(
                     "Failed to identify both CuTeDSL K1/K2 graph nodes: "
                     f"rebound={tuple(rebound)}."
@@ -671,7 +682,7 @@ class NativeGreenContextGraph:
             k2_sm_count=k2_sm_count,
             _graph=graph,
             _graph_exec=graph_exec,
-            _green_contexts=(green_contexts[0], green_contexts[1]),
+            _green_contexts=tuple(green_contexts),
             _owns_green_contexts=owns_green_contexts,
             _launch_ready=torch.cuda.Event(),
             _launch_done=torch.cuda.Event(),

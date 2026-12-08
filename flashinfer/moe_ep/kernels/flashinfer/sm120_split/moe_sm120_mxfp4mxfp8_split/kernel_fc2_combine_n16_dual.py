@@ -10,7 +10,8 @@ from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
-from .sm120_ptx_helpers import prefetch_global_l2
+from .k2_head_prefetch import run_k2_head_prefetch
+from .sm120_ptx_helpers import prefetch_global_l2, st_volatile_shared_i32
 try:
     from cutlass.cute import iket  # type: ignore
 except ImportError:  # pragma: no cover -- wheels without cute.iket
@@ -166,6 +167,12 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
             sSFB: cute.struct.Align[cute.struct.MemRange[self.sf_dtype, cute.cosize(sfb_smem_layout_staged)], 128]
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
+        xnuma_head_pf = getattr(self, "xnuma_head_pf", None)
+        head_pf_smem = None
+        if cutlass.const_expr(xnuma_head_pf is not None):
+            head_pf_smem = smem.allocate_array(cutlass.Int32, 256)
+            if tidx == cutlass.Int32(0):
+                st_volatile_shared_i32(head_pf_smem, cutlass.Int32(0))
         tma_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, len(self.compute_warp_id))
         a_producer, a_consumer = pipeline.PipelineTmaAsync.create(barrier_storage=storage.ab_full_mbar_ptr.data_ptr(), num_stages=self.num_ab_stage, producer_group=tma_pipeline_producer_group, consumer_group=ab_pipeline_consumer_group, tx_count=self.num_tma_a_load_bytes, cta_layout_vmnk=cluster_layout_vmnk, defer_sync=True).make_participants()
@@ -211,6 +218,9 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                         lambda ready: ready != cutlass.Int32(0),
                         fail_sleep_cycles=500,
                     )
+                if cutlass.const_expr(head_pf_smem is not None):
+                    if sched_tile_seq == cutlass.Int32(0) and cute.arch.lane_idx() == cutlass.Int32(0):
+                        st_volatile_shared_i32(head_pf_smem, cutlass.Int32(1))
                 cute.arch.sync_warp()
                 cute.arch.fence_acq_rel_gpu()
                 dequeue_end = cutlass.Int64(0)
@@ -628,6 +638,18 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                 (self.mma_tiler[0], compute_tile_n)
             )
             accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
+            if cutlass.const_expr(xnuma_head_pf is not None):
+                gdx, gdy, gdz = cute.arch.grid_dim()
+                run_k2_head_prefetch(
+                    xnuma_head_pf,
+                    head_pf_smem,
+                    cta_linear_id,
+                    gdx * gdy * gdz,
+                    compute_warp,
+                    lane_idx,
+                    len(self.compute_warp_id),
+                    self.epilog_sync_bar_id,
+                )
             work_tile_info = sched_consumer.consume_work()
             green_trace_seen_work = cutlass.Int32(0)
             k2_trace_tile_count = cutlass.Int64(0)
@@ -1071,6 +1093,126 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=32 * len(self.compute_warp_id))
                     self.token_comm_hook_fc2_tile_complete(token_comm_args, combine_ready_flags, fc2_block_done_counter, work_tile_info, compute_warp=compute_warp, lane_idx=lane_idx)
+                xtf = getattr(self, "xnuma_tile_fwd", None)
+                if cutlass.const_expr(xtf is not None):
+                    cute.arch.barrier(
+                        barrier_id=self.epilog_sync_bar_id,
+                        number_of_threads=32 * len(self.compute_warp_id),
+                    )
+                    if compute_warp == cutlass.Int32(0):
+                        tile_done = cutlass.Int32(0)
+                        pool_base = (
+                            work_tile_info.cumulative_data_physical_row
+                            + work_tile_info.tile_n_idx * cutlass.Int32(self.mma_tiler[1])
+                        )
+                        tile_slot = pool_base
+                        if lane_idx == cutlass.Int32(0):
+                            td_ptr = cute.make_ptr(
+                                cutlass.Int32,
+                                cutlass.Int64(xtf.tile_done_addr)
+                                + cutlass.Int64(tile_slot) * cutlass.Int64(4),
+                                cute.AddressSpace.gmem,
+                                assumed_align=4,
+                            )
+                            old_ht = cute.arch.atomic_add(
+                                td_ptr,
+                                cutlass.Int32(1),
+                                sem="acq_rel",
+                                scope="gpu",
+                            )
+                            if old_ht + cutlass.Int32(1) == cutlass.Int32(
+                                xtf.hidden_tiles
+                            ):
+                                cute.arch.store(
+                                    td_ptr,
+                                    cutlass.Int32(0),
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+                                tile_done = cutlass.Int32(1)
+                        tile_done = cute.arch.shuffle_sync(
+                            tile_done,
+                            offset=0,
+                            mask=0xFFFFFFFF,
+                            mask_and_clamp=31,
+                        )
+                        if tile_done != cutlass.Int32(0):
+                            cute.arch.fence_acq_rel_gpu()
+                            xepoch = cute.arch.load(
+                                cute.make_ptr(
+                                    cutlass.Int64,
+                                    cutlass.Int64(xtf.epoch_addr),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=8,
+                                ),
+                                cutlass.Int64,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                            xtag = xepoch & cutlass.Int64(0xFFFFFFFF)
+                            ti = lane_idx
+                            while ti < work_tile_info.valid_tokens_in_tile:
+                                md_t = TokenSrcMetadata.load(
+                                    token_comm_args.token_src_metadata.iterator.toint()
+                                    + cutlass.Int64(pool_base + ti)
+                                    * cutlass.Int64(TokenSrcMetadata.nbytes)
+                                )
+                                if (
+                                    (cutlass.Int32(xtf.cross_mask) >> md_t.src_rank)
+                                    & cutlass.Int32(1)
+                                ) != cutlass.Int32(0):
+                                    qpos = cute.arch.atomic_add(
+                                        cute.make_ptr(
+                                            cutlass.Int32,
+                                            cutlass.Int64(xtf.count_addr)
+                                            + cutlass.Int64(md_t.src_rank)
+                                            * cutlass.Int64(4),
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=4,
+                                        ),
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                                    entry = (
+                                        xtag << cutlass.Int64(32)
+                                    ) | cutlass.Int64(
+                                        md_t.src_token * cutlass.Int32(self.num_topk)
+                                        + md_t.src_topk
+                                    )
+                                    cute.arch.store(
+                                        cute.make_ptr(
+                                            cutlass.Int64,
+                                            cutlass.Int64(xtf.queue_addr)
+                                            + (
+                                                cutlass.Int64(md_t.src_rank)
+                                                * cutlass.Int64(xtf.max_routes)
+                                                + cutlass.Int64(qpos)
+                                            )
+                                            * cutlass.Int64(8),
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=8,
+                                        ),
+                                        entry,
+                                        sem="release",
+                                        scope="gpu",
+                                    )
+                                ti = ti + cutlass.Int32(32)
+                elif cutlass.const_expr(getattr(self, "xnuma_progress_addr", None) is not None):
+                    cute.arch.sync_warp()
+                    if lane_idx == cutlass.Int32(0):
+                        cute.arch.atomic_add(
+                            cute.make_ptr(
+                                cutlass.Int32,
+                                cutlass.Int64(self.xnuma_progress_addr)
+                                + cutlass.Int64(work_tile_info.expert_idx) * cutlass.Int64(4),
+                                cute.AddressSpace.gmem,
+                                assumed_align=4,
+                            ),
+                            cutlass.Int32(work_tile_info.valid_tokens_in_tile),
+                            sem="release",
+                            scope="gpu",
+                        )
                 if cutlass.const_expr(self.token_back_by_dispatch):
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=32 * len(self.compute_warp_id))

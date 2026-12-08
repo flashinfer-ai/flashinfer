@@ -3025,12 +3025,13 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                     source_tokens = Int32(
                         self.world_size * self.max_tokens_per_rank
                     )
+                    rlc_epoch = Int32(0)
                     if (
                         cta_linear_id == Int32(0)
                         and local_warp_idx == Int32(0)
                         and lane_idx == Int32(0)
                     ):
-                        epoch = cute.arch.load(
+                        rlc_epoch = cute.arch.load(
                             combine_ready_flags.iterator
                             + Int32(self.max_tokens_per_rank * self.world_size),
                             Int32,
@@ -3052,7 +3053,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                 )
                                 cute.arch.store(
                                     peer_epoch,
-                                    epoch,
+                                    rlc_epoch,
                                     sem="release",
                                     scope="sys",
                                 )
@@ -3206,6 +3207,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                 _ps.stamp("k1_pull_exit_min", _ps_now)
 
         if cutlass.const_expr(self.k1_ready_queue):
+            is_last_producer = Int32(0)
             if lane_idx == Int32(0):
                 old_done = cute.arch.atomic_add(
                     k1_ready_queue_state.iterator + Int32(6),
@@ -3217,21 +3219,110 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                     token_comm_args.sm_count * self.num_dispatch_warps
                 )
                 if old_done + Int32(1) == expected_producers:
-                    for _ in cutlass.range(
-                        0, token_comm_args.sm_count, 1, unroll=1
-                    ):
-                        self._push_k1_ready_queue(
-                            k1_ready_queue_desc,
-                            k1_ready_queue_ready,
-                            k1_ready_queue_state,
-                            expert_idx=Int32(-1),
-                            tile_m_idx=Int32(0),
-                            tile_n_idx=Int32(0),
-                            cumulative_data=Int32(0),
-                            cumulative_sf=Int32(0),
-                            cumulative_token_block=Int32(0),
-                            valid_tokens=Int32(0),
+                    is_last_producer = Int32(1)
+            is_last_producer = cute.arch.shuffle_sync(
+                is_last_producer,
+                offset=0,
+                mask=0xFFFFFFFF,
+                mask_and_clamp=31,
+            )
+            if is_last_producer != Int32(0):
+                sentinel_base = Int32(0)
+                if lane_idx == Int32(0):
+                    sentinel_base = cute.arch.atomic_add(
+                        k1_ready_queue_state.iterator + Int32(4),
+                        Int32(token_comm_args.sm_count),
+                        scope="gpu",
+                    )
+                sentinel_base = cute.arch.shuffle_sync(
+                    sentinel_base,
+                    offset=0,
+                    mask=0xFFFFFFFF,
+                    mask_and_clamp=31,
+                )
+                if cutlass.const_expr(getattr(self, "fused_interleaved_fc2", False)):
+                    # Exact total (expert, tile_n) ready blocks emitted; release B+1
+                    # into state[2]. Whoever brings state[2] to 1 emits k2 DONE.
+                    total_ready_blocks = sentinel_base // Int32(self.k1_ready_queue_m_tiles)
+                    rem_after = Int32(0)
+                    if lane_idx == Int32(0):
+                        old_rem = cute.arch.atomic_add(
+                            k1_ready_queue_state.iterator + Int32(2),
+                            total_ready_blocks + Int32(1),
+                            sem="acq_rel",
+                            scope="gpu",
                         )
+                        rem_after = old_rem + total_ready_blocks + Int32(1)
+                    rem_after = cute.arch.shuffle_sync(
+                        rem_after, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31
+                    )
+                    if rem_after == Int32(1):
+                        k2_sbase = Int32(0)
+                        k2_nsent = Int32(getattr(self, "k2_done_sentinels", 256))
+                        if lane_idx == Int32(0):
+                            k2_sbase = cute.arch.atomic_add(
+                                k1_ready_queue_state.iterator + Int32(1),
+                                k2_nsent,
+                                scope="gpu",
+                            )
+                        k2_sbase = cute.arch.shuffle_sync(
+                            k2_sbase, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31
+                        )
+                        k2_si = lane_idx
+                        while k2_si < k2_nsent:
+                            k2_pos = k2_sbase + k2_si
+                            k2_db = k2_pos * Int32(7)
+                            k1_ready_queue_desc[k2_db + Int32(0)] = Int32(-1)
+                            k1_ready_queue_desc[k2_db + Int32(1)] = Int32(0)
+                            k1_ready_queue_desc[k2_db + Int32(2)] = Int32(0)
+                            k1_ready_queue_desc[k2_db + Int32(3)] = Int32(0)
+                            k1_ready_queue_desc[k2_db + Int32(4)] = Int32(0)
+                            k1_ready_queue_desc[k2_db + Int32(5)] = Int32(0)
+                            k1_ready_queue_desc[k2_db + Int32(6)] = Int32(0)
+                            k2_si = k2_si + Int32(32)
+                        cute.arch.sync_warp()
+                        cute.arch.fence_acq_rel_gpu()
+                        k2_si = lane_idx
+                        while k2_si < k2_nsent:
+                            cute.arch.store(
+                                k1_ready_queue_ready.iterator + k2_sbase + k2_si,
+                                Int32(1),
+                                sem=_PUBLISH_SEM,
+                                scope="gpu",
+                            )
+                            k2_si = k2_si + Int32(32)
+                sentinel_idx = lane_idx
+                while sentinel_idx < Int32(token_comm_args.sm_count):
+                    queue_pos = (
+                        Int32(self.k1_ready_queue_base)
+                        + sentinel_base
+                        + sentinel_idx
+                    )
+                    desc_base = queue_pos * Int32(7)
+                    k1_ready_queue_desc[desc_base + Int32(0)] = Int32(-1)
+                    k1_ready_queue_desc[desc_base + Int32(1)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(2)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(3)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(4)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(5)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(6)] = Int32(0)
+                    sentinel_idx = sentinel_idx + Int32(32)
+                cute.arch.sync_warp()
+                cute.arch.fence_acq_rel_gpu()
+                sentinel_idx = lane_idx
+                while sentinel_idx < Int32(token_comm_args.sm_count):
+                    queue_pos = (
+                        Int32(self.k1_ready_queue_base)
+                        + sentinel_base
+                        + sentinel_idx
+                    )
+                    cute.arch.store(
+                        k1_ready_queue_ready.iterator + queue_pos,
+                        Int32(1),
+                        sem=_PUBLISH_SEM,
+                        scope="gpu",
+                    )
+                    sentinel_idx = sentinel_idx + Int32(32)
 
         if cutlass.const_expr(not self.dispatch_compute_overlap):
             # A/B reference path: preserve the same pull algorithm and all
@@ -3465,6 +3556,90 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                 epilogue_grid_sync=True,
             )
             _iket.range_pop()
+
+    @cute.jit
+    def kernel_tail_fused_single(
+        self,
+        token_comm_args,
+        *,
+        warp_idx,
+        lane_idx,
+        tidx,
+    ):
+        """Single-barrier cleanup for fused single-kernel p2p_split.
+
+        All CTAs finish FC1+FC2, rendezvous CTA-locally, then run one
+        software_grid_sync across all fused CTAs. CTA 0 zeroes local
+        expert_recv_count(_sum), fences system-wide, and runs one same-NUMA
+        nvlink_barrier. Non-zero CTAs exit immediately after the grid sync;
+        the kernel does not return (and scatter_reduce cannot start) until
+        CTA 0 completes the single barrier.
+        """
+        nb_kernel_tail = pipeline.NamedBarrier(
+            barrier_id=self.kernel_tail_named_barrier_id,
+            num_threads=self.kernel_tail_threads,
+        )
+        _iket.range_push("kernel_tail_cta_rendezvous")
+        nb_kernel_tail.arrive_and_wait()
+        _iket.range_pop()
+
+        if (warp_idx >= self.dispatch_warp_start) and (
+            warp_idx < self.dispatch_warp_start + self.num_dispatch_warps
+        ):
+            bidx, bidy, bidz = cute.arch.block_idx()
+            cta_linear_id = (
+                Int32(bidx)
+                + Int32(self.cluster_shape_mn[1]) * Int32(bidy)
+                + Int32(self.cluster_shape_mn[1] * self.cluster_shape_mn[0])
+                * Int32(bidz)
+            )
+            local_warp_idx = Int32(warp_idx) - Int32(self.dispatch_warp_start)
+            tid_in_group = local_warp_idx * Int32(self.warp_threads) + lane_idx
+            software_grid_sync(
+                token_comm_args.grid_sync_counter,
+                cta_linear_id,
+                token_comm_args.sm_count,
+                tid_in_group,
+                num_threads=self.num_dispatch_threads,
+            )
+            if cta_linear_id == Int32(0):
+                thread_linear = tid_in_group
+                stride = Int32(self.num_dispatch_threads)
+                recv_total: cutlass.Constexpr[int] = (
+                    self.world_size * self.num_experts_per_rank
+                )
+                i = thread_linear
+                while i < Int32(recv_total):
+                    rank_idx = i // Int32(self.num_experts_per_rank)
+                    expert_idx = i % Int32(self.num_experts_per_rank)
+                    token_comm_args.expert_recv_count[rank_idx, expert_idx] = Int64(0)
+                    i = i + stride
+
+                i = thread_linear
+                while i < Int32(self.num_experts_per_rank):
+                    token_comm_args.expert_recv_count_sum[i] = Int64(0)
+                    i = i + stride
+
+                cute.arch.barrier(
+                    barrier_id=0, number_of_threads=self.num_dispatch_threads
+                )
+                cute.arch.fence_acq_rel_sys()
+
+                self.nvlink_barrier(
+                    token_comm_args.nvlink_barrier_signal,
+                    token_comm_args.nvlink_barrier_counter,
+                    token_comm_args.grid_sync_counter,
+                    token_comm_args.peer_rank_ptr_mapper,
+                    Int32(0),
+                    local_warp_idx,
+                    lane_idx,
+                    slot=1,
+                    num_sms=1,
+                    prologue_grid_sync=False,
+                    epilogue_grid_sync=False,
+                    signal_slot_base=32,
+                    counter_index=1,
+                )
 
     @cute.jit
     def kernel_tail_after_grid_drain(

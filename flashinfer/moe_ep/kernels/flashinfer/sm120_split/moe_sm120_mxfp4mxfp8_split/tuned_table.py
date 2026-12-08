@@ -223,11 +223,13 @@ def overrides_for(knobs: dict) -> dict:
         out["k2_warps"] = int(knobs["k2_warps"])
     if knobs.get("k2_ready_queue_bundle") is not None:
         out["ready_queue_bundle"] = int(knobs["k2_ready_queue_bundle"])
-    for key in ("k2_tail_reclaim", "fc1_utility_postprocess", "push_dispatch", "rank_local_combine"):
+    for key in ("k2_tail_reclaim", "fc1_utility_postprocess", "push_dispatch", "rank_local_combine", "fused_single_kernel"):
         if knobs.get(key) is not None:
             out[key] = knobs[key] == "on"
     if knobs.get("weight_eviction_policy") is not None:
         out["weight_eviction_policy"] = knobs["weight_eviction_policy"]
+    if knobs.get("activation_eviction_policy") is not None:
+        out["activation_eviction_policy"] = knobs["activation_eviction_policy"]
     sms = knobs.get("sms")
     if sms is not None:
         if len(sms) == 2:

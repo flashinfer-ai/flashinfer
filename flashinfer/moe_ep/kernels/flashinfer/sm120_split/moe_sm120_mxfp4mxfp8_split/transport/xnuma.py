@@ -101,8 +101,9 @@ class XnumaK1Config:
     tokens_per_rank: int
     k2tot_addr: int
     k2meta_addr: int
-    # FlashInfer: no ``pack`` field; the standalone packed EP16 dispatch
-    # (``XnumaLayout.pack``) is not ported and the K1 hook treats it as off.
+    # FlashInfer: packed EP16 dispatch (``XnumaLayout.pack``) is not ported;
+    # kept as False so K1's compile-time branch folds away cleanly.
+    pack: bool = False
     cross_mask: int = 0
     # Chunked dispatch (``XnumaLayout.chunks``): the inbox record of source j
     # (stride ``record_stride``) is followed by map[T] i32 at ``map_off``
@@ -168,6 +169,22 @@ class XnumaK2TileFwdConfig:
 FLAG_REFRESH_LOG2 = 31
 
 
+@dataclass(frozen=True)
+class XnumaK2HeadPfConfig:
+    """Compile-time constants for K2 idle-window active-expert FC2 L2 prefetch."""
+
+    epoch_addr: int
+    k2meta_addr: int
+    k2tot_addr: int
+    fc2_addr: int
+    fc2_per_exp: int
+    num_experts: int
+    max_bytes: int
+    max_ctas: int = 16
+    budget_ns: int = 12000
+    check_stride: int = 8
+
+
 class XnumaTransport:
     def __init__(self, tester, session, layout: XnumaLayout, *, region: XnumaLayout = None,
                  epoch: torch.Tensor = None, input_regions=None, zero_reserved: bool = True):
@@ -211,9 +228,20 @@ class XnumaTransport:
             raise ValueError("layout n_cross differs from the topology")
         k2 = tester._kernel_k2
         from ..kernel_fc2_combine import Sm120Fc2CombineKernel
+        from ..kernel_fc2_combine_n16_dual import Sm120Fc2CombineN16DualGroupKernel
+        from ..megamoe_kernel import Sm120MegaMoEMxfp8SwapABKernel
 
-        if type(k2) is not Sm120Fc2CombineKernel:
-            raise RuntimeError("p2p_split needs the 8-warp K2 (Sm120Fc2CombineKernel)")
+        if type(k2) not in (
+            Sm120Fc2CombineKernel,
+            Sm120Fc2CombineN16DualGroupKernel,
+            Sm120MegaMoEMxfp8SwapABKernel,
+        ):
+            raise RuntimeError(
+                "p2p_split needs Sm120Fc2CombineKernel, "
+                "Sm120Fc2CombineN16DualGroupKernel, or fused Sm120MegaMoEMxfp8SwapABKernel"
+            )
+        if layout.rlc and type(k2) is not Sm120Fc2CombineKernel:
+            raise RuntimeError("p2p_split rank_local_combine needs the 8-warp K2 (Sm120Fc2CombineKernel)")
         if layout.hidden % int(k2.mma_tiler[0]):
             raise RuntimeError("hidden must be a multiple of the K2 M tile")
         self.hidden_tiles = layout.hidden // int(k2.mma_tiler[0])
@@ -464,10 +492,15 @@ class XnumaTransport:
         elif L.chunks == 0 and 4 <= L.tokens_per_rank <= 64:
             _l2_mb = float(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size) / (1024.0 * 1024.0)
             _evict = getattr(getattr(self.tester, "kernel_config", None), "weight_eviction_policy", "default")
-            if L.tokens_per_rank >= 64 and _evict == "evict_first":
-                _t0_pf_mb = min(96.0, _l2_mb) if _l2_mb > 0 else 48.0
+            if _l2_mb <= 0:
+                _t0_pf_mb = 48.0
+            elif _l2_mb >= 120.0:
+                # Large-L2 SM120 (e.g. 128 MB RTX PRO 6000D, 192 MB RTX PRO 6000): scale at 75% of L2.
+                _t0_pf_mb = 0.75 * _l2_mb
+            elif L.tokens_per_rank >= 32 and _evict == "evict_first":
+                _t0_pf_mb = 1.0 * _l2_mb
             else:
-                _t0_pf_mb = min(48.0, 0.5 * _l2_mb) if _l2_mb > 0 else 48.0
+                _t0_pf_mb = 0.5 * _l2_mb
         else:
             _t0_pf_mb = 0.0
         T0_PF_BYTES = (int(_t0_pf_mb * 1024 * 1024) // 128) * 128
@@ -2508,4 +2541,4 @@ class XnumaTransport:
             self._scatter(self._raw(stream))
 
 
-__all__ = ["XnumaK1Config", "XnumaK2TileFwdConfig", "XnumaTransport"]
+__all__ = ["XnumaK1Config", "XnumaK2HeadPfConfig", "XnumaK2TileFwdConfig", "XnumaTransport"]

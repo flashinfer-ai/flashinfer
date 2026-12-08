@@ -10,7 +10,8 @@ from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
-from .sm120_ptx_helpers import prefetch_global_l2
+from .k2_head_prefetch import run_k2_head_prefetch
+from .sm120_ptx_helpers import prefetch_global_l2, st_volatile_shared_i32
 from . import phase_stamps as _ps
 try:
     from cutlass.cute import iket  # type: ignore
@@ -659,6 +660,12 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
         rank_combine_last_tile = None
         if cutlass.const_expr(self.rank_local_combine):
             rank_combine_last_tile = smem.allocate_array(cutlass.Int32, 1)
+        xnuma_head_pf = getattr(self, "xnuma_head_pf", None)
+        head_pf_smem = None
+        if cutlass.const_expr(xnuma_head_pf is not None):
+            head_pf_smem = smem.allocate_array(cutlass.Int32, 256)
+            if tidx == cutlass.Int32(0):
+                st_volatile_shared_i32(head_pf_smem, cutlass.Int32(0))
         sOut = None
         if cutlass.const_expr(self.k2_staged_store):
             # (token, hidden) BF16 staging; 144-byte rows keep the 16-byte
@@ -712,6 +719,9 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                         lambda ready: ready != cutlass.Int32(0),
                         fail_sleep_cycles=500,
                     )
+                if cutlass.const_expr(head_pf_smem is not None):
+                    if sched_tile_seq == cutlass.Int32(0) and cute.arch.lane_idx() == cutlass.Int32(0):
+                        st_volatile_shared_i32(head_pf_smem, cutlass.Int32(1))
                 cute.arch.sync_warp()
                 cute.arch.fence_acq_rel_gpu()
                 dequeue_end = cutlass.Int64(0)
@@ -1163,6 +1173,18 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                 (self.mma_tiler[0], compute_n)
             )
             accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
+            if cutlass.const_expr(xnuma_head_pf is not None):
+                gdx, gdy, gdz = cute.arch.grid_dim()
+                run_k2_head_prefetch(
+                    xnuma_head_pf,
+                    head_pf_smem,
+                    cta_linear_id,
+                    gdx * gdy * gdz,
+                    compute_warp,
+                    lane_idx,
+                    len(self.compute_warp_id),
+                    self.epilog_sync_bar_id,
+                )
             work_tile_info = sched_consumer.consume_work()
             fc2_detail_tiles_seen = cutlass.Int32(0)
             green_trace_seen_work = cutlass.Int32(0)
