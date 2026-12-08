@@ -44,13 +44,19 @@ def test_prebuild_selection_preserves_pytest_skip_and_fixture_ownership():
 
 def test_prebuild_respects_worker_and_host_budgets(monkeypatch):
     """A host prebuild allowance cannot override a smaller per-worker limit."""
-    monkeypatch.setattr(prebuild.os, "sched_getaffinity", lambda pid: set(range(64)))
+    # raising=False: Windows has no sched_getaffinity; prebuild_workers()
+    # falls back to os.cpu_count() there, but the patched value still wins.
+    monkeypatch.setattr(
+        prebuild.os, "sched_getaffinity", lambda pid: set(range(64)), raising=False
+    )
     monkeypatch.setenv("MAX_JOBS", "3")
     monkeypatch.setenv("FLASHINFER_JIT_PREBUILD_MAX_JOBS", "8")
     assert prebuild.prebuild_workers() == 3
     monkeypatch.setenv("FLASHINFER_JIT_PREBUILD_MAX_JOBS", "2")
     assert prebuild.prebuild_workers() == 2
-    monkeypatch.setattr(prebuild.os, "sched_getaffinity", lambda pid: {0})
+    monkeypatch.setattr(
+        prebuild.os, "sched_getaffinity", lambda pid: {0}, raising=False
+    )
     assert prebuild.prebuild_workers() == 1
 
 
@@ -101,10 +107,10 @@ def test_validation_only_mla_schedule_keeps_exhaustive_checking(monkeypatch):
     """The JIT-time optimization must preserve explicit offline verification."""
     pytest.importorskip("cutlass", minversion="4.7.0")
     from cutlass.experimental.task_scheduling.task_manager import TaskManager
-    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.config import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
         make_mla_decode_config,
     )
-    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.kernel import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
         build_mla_decode_task_manager,
     )
 

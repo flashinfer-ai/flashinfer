@@ -4,6 +4,7 @@ import os
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.distributed_c10d as c10d
 
 
 def _get_rank_info_from_env():
@@ -111,13 +112,15 @@ def _get_master_addr():
     return "localhost"
 
 
-def init_torch_distributed_from_mpi():
+def init_torch_distributed_from_mpi(*, device_id: torch.device | None = None):
     """Initialize torch.distributed using environment rank info.
 
     Supports SLURM (srun), torchrun, or MPI launchers.
     Safe to call multiple times - will skip if already initialized.
 
     Uses explicit init_method to avoid modifying environment variables.
+    Pass device_id to bind NCCL to the selected GPU instead of inferring it
+    from the global rank, which can be wrong for sparse multi-node launches.
     """
     if dist.is_initialized():
         return
@@ -134,6 +137,7 @@ def init_torch_distributed_from_mpi():
         init_method=init_method,
         rank=rank,
         world_size=world_size,
+        device_id=device_id,
     )
 
 
@@ -143,4 +147,8 @@ def cleanup_torch_distributed():
     Safe to call even if torch.distributed was not initialized.
     """
     if dist.is_initialized():
+        # Symmetric-memory registrations can keep the TCP store alive across
+        # tests. Keep group names unique so re-init cannot reuse stale records.
+        group_count = c10d._world.group_count
         dist.destroy_process_group()
+        c10d._world.group_count = group_count
