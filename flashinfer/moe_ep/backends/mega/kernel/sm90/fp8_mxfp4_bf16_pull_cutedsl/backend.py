@@ -107,7 +107,11 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
 
     def _knob_resolver_kwargs(self) -> dict[str, Any]:
         k = self._kernel_config
-        return {"fc2_act_scale_k": k.fc2_act_scale_k, "fc1_activation": k.activation}
+        return {
+            "fc2_act_scale_k": k.fc2_act_scale_k,
+            "fc1_activation": k.activation,
+            "defer_topk_reduce": k.finalize_mode is FinalizeMode.NONE,
+        }
 
     def _staging_kwargs(self) -> dict[str, Any]:
         return {}
@@ -529,7 +533,8 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
 
         Row ``t * top_k + k`` is expert ``topk_ids[t, k]``'s output for token
         ``t``. The weights are the staged routing weights, or ones when
-        ``apply_routing_weights_before_fc2`` already applied them. All three
+        ``apply_routing_weights_before_fc2`` already applied them. A masked
+        route (``topk_ids < 0``) returns a zero row and weight. All three
         borrow workspace storage until the next launch on this workspace.
         """
         if not self.supports_unfinalized_output:
@@ -550,25 +555,26 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         )
         route_map = getattr(workspace, "_unfinalized_route_map", None)
         if route_map is None:
-            # Identity map, built once (warm up before CUDA graph capture).
+            # Identity map and weight buffer, built once (warm up before CUDA
+            # graph capture).
             capacity = workspace.topk_idx.shape[0]
             route_map = torch.arange(
                 capacity * k.top_k, dtype=torch.int32, device=rows.device
             ).view(capacity, k.top_k)
             workspace._unfinalized_route_map = route_map
-            workspace._unfinalized_ones = torch.ones(
-                (capacity, k.top_k), dtype=torch.float32, device=rows.device
-            )
-        weights = (
-            workspace._unfinalized_ones
-            if k.apply_routing_weights_before_fc2
-            else workspace.topk_weights
-        )
-        return (
-            rows.reshape(num_tokens * k.top_k, rows.shape[-1]),
-            weights[:num_tokens],
-            route_map[:num_tokens],
-        )
+            workspace._unfinalized_weights = torch.empty_like(workspace.topk_weights)
+        # Dispatch skips masked routes: their rows keep the previous launch's
+        # output and their staged score may be NaN.
+        masked = workspace.topk_idx[:num_tokens] < 0
+        rows = rows.reshape(num_tokens * k.top_k, rows.shape[-1])
+        rows.masked_fill_(masked.reshape(-1, 1), 0)
+        weights = workspace._unfinalized_weights[:num_tokens]
+        if k.apply_routing_weights_before_fc2:
+            weights.fill_(1.0)
+        else:
+            weights.copy_(workspace.topk_weights[:num_tokens])
+        weights.masked_fill_(masked, 0)
+        return rows, weights, route_map[:num_tokens]
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
         request = self._workspace_pool_request(fleet_params)

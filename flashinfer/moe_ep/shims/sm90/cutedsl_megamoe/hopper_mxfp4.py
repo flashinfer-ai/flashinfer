@@ -1344,12 +1344,16 @@ def resolve_hopper_mxfp4_knobs(
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
     fc1_activation: Literal["swiglu", "relu2"] = "swiglu",
+    defer_topk_reduce: bool = False,
 ) -> Dict[str, Any]:
     """Resolve only MXFP4-keyed knobs; never consult FP8 heuristics/cache.
 
     Cache entries are keyed by the h block and the FC1 activation, and the
     heuristic falls back only to tactics that can form the h block (M=256
     cooperative for SwiGLU 1x128). ReLU^2 needs ``fc1_ready_mode='tile'``.
+    ``defer_topk_reduce`` keeps one FC2 row per route, which rank-deduplicated
+    dispatch does not: a cached, default or heuristic tactic resolves with
+    ``dedup_dispatch=False`` and is otherwise unchanged.
     """
     if fc2_act_scale_k is None:
         fc2_act_scale_k = default_fp4_fc2_act_scale_k(
@@ -1414,7 +1418,7 @@ def resolve_hopper_mxfp4_knobs(
                 f"fc2_act_scale_k={fc2_act_scale_k}, "
                 f"fc1_activation={fc1_activation!r}"
             )
-        return tactic
+        return _without_dedup_if_deferred(tactic, defer_topk_reduce)
 
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
         hopper_fp4_shared_default_tactic,
@@ -1446,22 +1450,34 @@ def resolve_hopper_mxfp4_knobs(
             # The K256 readiness map assumes folded SwiGLU output; the tile
             # mode runs the same geometry.
             default = {**default, "fc1_ready_mode": "tile"}
-        return _validate_complete_mxfp4_tactic(
-            default, source="MXFP4 per-bucket default"
+        return _without_dedup_if_deferred(
+            _validate_complete_mxfp4_tactic(default, source="MXFP4 per-bucket default"),
+            defer_topk_reduce,
         )
     # Otherwise prefer the legacy bucket winner when legal; smaller shapes may
     # require the first legal tactic in the stable manifest union instead.
-    return _validate_complete_mxfp4_tactic(
-        _ordered_base_candidates(
-            num_max_tokens,
-            hidden=hidden,
-            intermediate=intermediate,
-            routing_profile=routing_profile,
-            fc2_act_scale_k=fc2_act_scale_k,
-            fc1_activation=fc1_activation,
-        )[0],
-        source="MXFP4 legacy heuristic",
+    return _without_dedup_if_deferred(
+        _validate_complete_mxfp4_tactic(
+            _ordered_base_candidates(
+                num_max_tokens,
+                hidden=hidden,
+                intermediate=intermediate,
+                routing_profile=routing_profile,
+                fc2_act_scale_k=fc2_act_scale_k,
+                fc1_activation=fc1_activation,
+            )[0],
+            source="MXFP4 legacy heuristic",
+        ),
+        defer_topk_reduce,
     )
+
+
+def _without_dedup_if_deferred(
+    tactic: Dict[str, Any], defer_topk_reduce: bool
+) -> Dict[str, Any]:
+    if defer_topk_reduce and tactic.get("dedup_dispatch"):
+        return {**tactic, "dedup_dispatch": False}
+    return tactic
 
 
 _Fp4Cfg = TypeVar("_Fp4Cfg", bound=MegaMoEHopperMxfp4Config)
@@ -1731,6 +1747,7 @@ def _resolve_hopper_mxfp4_mega_moe_config(
             routing_profile=routing_profile,
             fc2_act_scale_k=fc2_act_scale_k,
             fc1_activation=fc1_activation,
+            defer_topk_reduce=defer_topk_reduce,
         )
         # Match the established FP8 shim's precedence rule: an explicit
         # caller token-back choice wins over a cache entry.

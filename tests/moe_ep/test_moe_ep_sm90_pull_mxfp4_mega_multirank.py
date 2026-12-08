@@ -490,6 +490,7 @@ def _run_raw_oracle(
     fc2_act_scale_k=K64,
     activation="swiglu",
     unfinalized=False,
+    weights_before_fc2=False,
 ):
     """``tactic="heuristic"`` with ``fc2_act_scale_k=None`` builds the config
     with every selector and the h block at their defaults."""
@@ -546,7 +547,7 @@ def _run_raw_oracle(
     if unfinalized:
         assert not capture_graph
         selectors.update(
-            apply_routing_weights_before_fc2=False,
+            apply_routing_weights_before_fc2=weights_before_fc2,
             finalize_mode=FinalizeMode.NONE,
         )
     config = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig(
@@ -637,12 +638,16 @@ def _run_raw_oracle(
         def run(item):
             if not unfinalized:
                 return layer.forward(tensors(item)).clone()
-            weights = item[2]
+            _, ids, weights = item
             n = weights.shape[0]
             rows, row_weights, route_map = layer.forward_unfinalized(tensors(item))
-            # Identity route map, unchanged weights, [n * top_k, hidden] rows.
-            # Every rank votes before asserting so that a one-rank failure
-            # cannot leave its peers waiting in a later collective.
+            expected_weights = (
+                torch.ones_like(weights) if weights_before_fc2 else weights.clone()
+            ).masked_fill_(ids < 0, 0)
+            # Identity route map, staged (or unit) weights, [n * top_k, hidden]
+            # rows, and a zero row and weight for each masked route. Every
+            # rank votes before asserting so that a one-rank failure cannot
+            # leave its peers waiting in a later collective.
             ok = (
                 rows.shape == (n * world_size, HIDDEN)
                 and route_map.dtype == torch.int32
@@ -652,7 +657,8 @@ def _run_raw_oracle(
                         n * world_size, dtype=torch.int32, device=rows.device
                     ).view(n, world_size),
                 )
-                and torch.equal(row_weights, weights)
+                and torch.equal(row_weights, expected_weights)
+                and not rows.view(n, world_size, HIDDEN)[ids < 0].any()
             )
             vote = torch.tensor([int(ok)], dtype=torch.int32, device=rows.device)
             dist.all_reduce(vote, op=dist.ReduceOp.MIN)
@@ -665,6 +671,19 @@ def _run_raw_oracle(
         second_repeat = run(launches[1])
         torch.cuda.synchronize()
         torch.testing.assert_close(second_repeat, second, atol=0.0, rtol=0.0)
+        if unfinalized:
+            # Replay on the same workspace with one route masked and a NaN
+            # score: the route's stale row and score must not be returned.
+            hidden, ids, weights = launches[1]
+            ids = ids.clone()
+            weights = weights.clone()
+            ids[0, 0] = -1
+            weights[0, 0] = float("nan")
+            launches.append((hidden, ids, weights))
+            hidden_global.append(hidden_global[1])
+            ids_global.append(_all_gather_stack(ids))
+            weights_global.append(_all_gather_stack(weights))
+            third = run(launches[2])
         if isinstance(tactic, dict):
             # The pull fields do not change outputs: check that the requested
             # ones reached the kernel instead of the serial, unrotated pull
@@ -694,19 +713,21 @@ def _run_raw_oracle(
             _all_gather_stack(first),
             _all_gather_stack(second),
         ]
+        if unfinalized:
+            actual_global.append(_all_gather_stack(third))
         expected_global = [
             _global_route_reference(
                 hidden_global[launch],
                 ids_global[launch],
                 weights_global[launch],
                 raw_global,
-                require_all_experts=routing_pattern == "cross_rank",
+                require_all_experts=routing_pattern == "cross_rank" and launch < 2,
                 fc2_scale_k=fc2_act_scale_k,
                 activation=activation,
-                weighted=not unfinalized,
+                weighted=not unfinalized or weights_before_fc2,
                 reduce=not unfinalized,
             )
-            for launch in range(2)
+            for launch in range(len(actual_global))
         ]
         for launch, (actual, expected) in enumerate(
             zip(actual_global, expected_global, strict=True)
@@ -772,14 +793,18 @@ def test_moe_ep_sm90_pull_mxfp4_h128_independent_oracle(monkeypatch, tile_k):
 
 @pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("unfinalized", (False, True), ids=("reduced", "unfinalized"))
+@pytest.mark.parametrize(
+    "unfinalized, weights_before_fc2",
+    ((False, True), (True, False), (True, True)),
+    ids=("reduced", "unfinalized", "unfinalized-preweighted"),
+)
 @pytest.mark.parametrize(
     "mma_tiler_mnk",
     (None, (256, 64, 256), (128, 32, 128)),
     ids=("heuristic", "m256", "m128"),
 )
 def test_moe_ep_sm90_pull_mxfp4_relu2_independent_oracle(
-    monkeypatch, unfinalized, mma_tiler_mnk
+    monkeypatch, unfinalized, weights_before_fc2, mma_tiler_mnk
 ):
     """Non-gated ReLU^2 FC1 with its 1x128 h block, routed and reduced or
     returned as unweighted per-route rows."""
@@ -809,6 +834,7 @@ def test_moe_ep_sm90_pull_mxfp4_relu2_independent_oracle(
         fc2_act_scale_k=None,
         activation="relu2",
         unfinalized=unfinalized,
+        weights_before_fc2=weights_before_fc2,
     )
 
 
