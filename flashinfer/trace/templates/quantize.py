@@ -113,7 +113,8 @@ def _quantize_fp4_block_scale(
             torch.tensor(2.0, device=x.device), (exp - 127).to(torch.float32)
         )
     else:
-        scales_raw = block_scale.to(torch.float8_e4m3fn)
+        # Match the CUDA kernel's saturating E4M3 conversion.
+        scales_raw = block_scale.clamp(max=448.0).to(torch.float8_e4m3fn)
         actual_scale = scales_raw.to(torch.float32)
     # Avoid division by zero for all-zero blocks.
     actual_scale = torch.where(

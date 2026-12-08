@@ -39,6 +39,31 @@ def test_nvfp4_kv_quantize_reference_exact_bytes(
     assert scales.dtype == torch.uint8
 
 
+def test_nvfp4_kv_quantize_trace_saturates_block_scale():
+    overflowing_block = [-1536, 896, 672, -448, 336, -224, 112, 0] * 2
+    in_range_block = [-768, 512, 256, -256, 192, -128, 64, 0] * 2
+    inputs = torch.tensor([overflowing_block + in_range_block], dtype=torch.bfloat16)
+    global_scale = torch.tensor([0.5], dtype=torch.float32)
+    definition = nvfp4_kv_quantize.fi_trace(input=inputs, global_scale=global_scale)
+    namespace = {}
+    exec(definition["reference"], namespace)  # noqa: S102
+    packed, scales = namespace["_nvfp4_kv_quantize_reference"](
+        input=inputs, global_scale=global_scale
+    )
+
+    # Unclamped block scales are 512 and 256; E4M3 saturates 512 to 448.
+    torch.testing.assert_close(scales, torch.tensor([[0x7E, 0x78]], dtype=torch.uint8))
+    # Dividing by 0.5 times the stored scales maps 672 to 3 and 256 to 2.
+    # Their E2M1 codes (5 and 4) pair with the code C for -2 in the high nibble.
+    torch.testing.assert_close(
+        packed,
+        torch.tensor(
+            [[0x6F, 0xC5, 0xA3, 0x01] * 2 + [0x6F, 0xC4, 0xA3, 0x01] * 2],
+            dtype=torch.uint8,
+        ),
+    )
+
+
 def test_nvfp4_kv_quantize_export_replays_with_captured_width(tmp_path):
     definition = nvfp4_kv_quantize.fi_trace(
         save_dir=tmp_path,
