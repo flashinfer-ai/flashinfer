@@ -21,6 +21,14 @@ def make_workspace_config(
     tuning = {name: getattr(k, name) for name in KNOB_KEYS if hasattr(k, name)}
     tuning["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
     tuning.update(overrides)
+    die_aware = getattr(k, "die_aware", "off")
+    if die_aware != "off":
+        # The die-aware forms run on GenPhase's decode scheduler only.
+        policy = tuning.get("schedule_policy") or ("decode", None)
+        if policy[0] != "decode":
+            policy = ("decode", None)
+        tuning["schedule_policy"] = policy
+        tuning["work_id_mode"] = "atomic_counter"
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
         # side stream) needs a uniform cluster launch: the mixed-CGA fallback
@@ -64,6 +72,7 @@ def make_workspace_config(
             epilogue_warpgroups=k.epilogue_warpgroups,
             shared_expert=k.shared_expert,
             combine_dedup=k.combine_dedup,
+            die_aware=die_aware,
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
             max_sm_count=k.max_sm_count,
             **block_scaled_batch_invariant_metadata(k),

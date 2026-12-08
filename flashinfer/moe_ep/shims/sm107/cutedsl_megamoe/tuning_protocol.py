@@ -146,6 +146,7 @@ class RubinTuningProtocol:
                 batch_invariant=getattr(self.cfg, "batch_invariant", False),
                 combine_dedup=self.cfg.combine_dedup,
                 token_back_mode=self.cfg.token_back_mode,
+                die_aware=getattr(self.cfg, "die_aware", "off"),
             )
             if candidates is None
             else candidates

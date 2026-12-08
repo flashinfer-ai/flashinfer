@@ -186,12 +186,23 @@ class Sm107BlockScaledMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    # GenPhase decode only: "on" (die-major weight halves, n_split) or
+    # "expert_half" (each die half the local experts); see die_id.py.
+    die_aware: str = "off"
     genphase_pusher_ctas: tuple[int, int] | None = dataclasses.field(
         default=None, kw_only=True
     )
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
+        if self.die_aware not in ("off", "on", "expert_half"):
+            raise ValueError(f"unknown die_aware {self.die_aware!r}.")
+        if self.die_aware != "off" and (
+            self.kernel_variant != "genphase" or self.schedule_policy[0] != "decode"
+        ):
+            raise ValueError(
+                "die_aware requires GenPhase with schedule_policy 'decode'."
+            )
         if self.shared_expert is not None:
             if self.hidden % 128:
                 raise ValueError("shared fusion requires hidden size divisible by 128")
@@ -1076,6 +1087,8 @@ class Sm107BlockScaledSymmBuffer:
             "token_back_mode": cfg.token_back_mode,
             "reduce_topk_in_kernel": cfg.reduce_topk_in_kernel,
         }
+        if cfg.die_aware != "off":
+            impl_fields["die_aware"] = cfg.die_aware
         if cfg.kernel_variant == "inference":
             impl_fields["epilogue_warpgroups"] = cfg.epilogue_warpgroups
             impl_fields["combine_dedup"] = cfg.combine_dedup
@@ -1310,6 +1323,15 @@ class Sm107BlockScaledSymmBuffer:
                 else self._runtime_kwargs(transformed_l1, transformed_l2, output)
             )
             if self._compiled is None:
+                if self.config.die_aware != "off":
+                    from .die_id import ensure_locality_domain_id
+
+                    if not ensure_locality_domain_id(self.device):
+                        raise RuntimeError(
+                            "die_aware needs the die of each SM: this CuTe DSL "
+                            "has no locality_domain_id and the GPU no probed "
+                            "SM-to-die table."
+                        )
                 self._compiled = cute.compile(self.kernel, **kwargs)
             self._launch_key = key
             self._launch_kwargs = kwargs
@@ -1556,6 +1578,13 @@ def _expected_weight_shapes(
         fc2_shape = (experts, cfg.intermediate, cfg.hidden)
     fc1_sf = swizzled_flat_sf_size(fc1_out, cfg.hidden // vec)
     fc2_sf = swizzled_flat_sf_size(cfg.hidden, cfg.intermediate // vec)
+    if getattr(cfg, "die_aware", "off") == "on":
+        # Die-major halves: entry half * E + e holds expert e's half of the
+        # weight rows (and of its 128-row scale blocks).
+        fc1_shape = (2 * experts, fc1_shape[1], fc1_out // 2)
+        fc2_shape = (2 * experts, fc2_shape[1], cfg.hidden // 2)
+        fc1_sf = swizzled_flat_sf_size(fc1_out // 2, cfg.hidden // vec)
+        fc2_sf = swizzled_flat_sf_size(cfg.hidden // 2, cfg.intermediate // vec)
     return fc1_shape, fc2_shape, fc1_sf, fc2_sf
 
 

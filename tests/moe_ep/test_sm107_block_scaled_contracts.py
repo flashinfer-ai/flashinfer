@@ -968,3 +968,54 @@ def test_genphase_ll_halves_have_disjoint_storage(monkeypatch, world, early):
     assert done.reset == "zero_on_first_allocate"
     assert workspace.offset(done.name) >= workspace.tail_reset_bytes("local")
     assert "_llparity" in kernel.name()
+
+
+@pytest.mark.parametrize("die_aware", ["on", "expert_half"])
+def test_die_aware_candidates_are_genphase_decode(die_aware):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+
+    candidates = sm107_candidates(
+        "nvfp4", kernel_variant="genphase", die_aware=die_aware
+    )
+    assert candidates
+    assert all(
+        c["schedule_policy"] == ("decode", None)
+        and c["work_id_mode"] == "atomic_counter"
+        for c in candidates
+    )
+    with pytest.raises(ValueError, match="die-aware candidates"):
+        sm107_candidates("nvfp4", die_aware=die_aware)
+
+
+def test_die_aware_workspace_runs_the_decode_schedule():
+    from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
+        make_workspace_config,
+    )
+
+    fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=1024)
+    for die_aware, schedule in (("off", "phase_interleave"), ("on", "decode")):
+        k = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=512,
+            top_k=4,
+            kernel_variant="genphase",
+            cluster_shape_mn=(4, 1),
+            fc2_use_bulk=True,
+            die_aware=die_aware,
+        )
+        cfg = make_workspace_config(
+            k,
+            fleet,
+            rank=0,
+            world_size=1,
+            quant_kind="nvfp4",
+            gate_up_clamp=None,
+            overrides={
+                "schedule_policy": ("phase_interleave", None),
+                "work_id_mode": "atomic_counter",
+            },
+        )
+        assert cfg.schedule_policy[0] == schedule
+        assert cfg.die_aware == die_aware
+    with pytest.raises(ValueError, match="die_aware requires GenPhase"):
+        dataclasses.replace(cfg, schedule_policy=("phase_interleave", None))

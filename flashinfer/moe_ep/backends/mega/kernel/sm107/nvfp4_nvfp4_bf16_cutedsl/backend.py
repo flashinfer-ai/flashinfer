@@ -159,9 +159,28 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
         )
-        return prepare_shared_weights(
-            self._kernel_config, weights, routed, fleet_params
+        return self._place_by_die(
+            prepare_shared_weights(self._kernel_config, weights, routed, fleet_params)
         )
+
+    def prepare_transformed_weights(
+        self,
+        transformed_weights: TransformedMegaWeights,
+        bootstrap: BootstrapConfig,
+        fleet_params: FleetParams,
+    ) -> TransformedMegaWeights:
+        """Validate standard-layout weights; with ``die_aware``, place copies by die."""
+        self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
+        return self._place_by_die(transformed_weights)
+
+    def _place_by_die(
+        self, transformed: TransformedMegaWeights
+    ) -> TransformedMegaWeights:
+        if self._kernel_config.die_aware == "off":
+            return transformed
+        from .weights import place_weights_by_die
+
+        return place_weights_by_die(transformed, self._kernel_config.die_aware)
 
     def validate_transformed_weights(
         self,
@@ -568,6 +587,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             k.epilogue_warpgroups,
             k.shared_expert,
             k.combine_dedup,
+            k.die_aware,
             knobs_pool_key(self._knob_overrides(fleet_params)),
         )
 

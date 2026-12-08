@@ -97,6 +97,7 @@ class RubinVariantBackend(VariantBackend):
                     and cfg.combine_dtype == "bf16",
                     combine_dedup=cfg.combine_dedup,
                     token_back_mode=cfg.token_back_mode,
+                    die_aware=getattr(cfg, "die_aware", "off"),
                 ):
                     if not is_valid_sm107(knobs, cfg):
                         continue
@@ -371,6 +372,7 @@ class _VariantProtocol:
                             dict(
                                 combine_dedup=True,
                                 token_back_mode=workspace.config.token_back_mode,
+                                die_aware=getattr(workspace.config, "die_aware", "off"),
                             )
                             if workspace.config.combine_dedup
                             else {}

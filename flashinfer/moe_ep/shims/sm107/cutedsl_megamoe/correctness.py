@@ -22,6 +22,36 @@ def _launch_scalar(symm_buffer, name):
     return getattr(symm_buffer, name, None)
 
 
+def _standard_from_die_major(leg):
+    """A (weight, scale) pair of ``die_aware="on"`` (entry ``half * E + e``: expert
+    ``e``'s half of the weight rows and of its 128-row scale blocks) as a copy in
+    the standard layout, for the reference."""
+    weight, scale = leg
+    entries, k2, half_rows = weight.shape
+    experts = entries // 2
+    die_major = weight.view(torch.uint8).as_strided(
+        (2, experts, half_rows, k2),
+        (experts * half_rows * k2, half_rows * k2, k2, 1),
+    )
+    standard = torch.empty(
+        (experts, 2 * half_rows, k2), dtype=torch.uint8, device=weight.device
+    )
+    standard.view(experts, 2, half_rows, k2).copy_(die_major.transpose(0, 1))
+    half_size = scale.shape[1]
+    standard_scale = torch.empty(
+        (experts, 2 * half_size), dtype=torch.uint8, device=scale.device
+    )
+    standard_scale.view(experts, 2, half_size).copy_(
+        scale.view(torch.uint8).view(2, experts, half_size).transpose(0, 1)
+    )
+    return (
+        standard.view(weight.dtype).as_strided(
+            (experts, k2, 2 * half_rows), (2 * half_rows * k2, 1, k2)
+        ),
+        standard_scale.view(scale.dtype),
+    )
+
+
 def sampled_reference(
     symm_buffer, l1, l2, num_tokens: int, *, process_group=None, sample_size=64
 ):
@@ -32,6 +62,8 @@ def sampled_reference(
     one expert, independent of the session's token capacity and expert count.
     """
     cfg = symm_buffer.config
+    if getattr(cfg, "die_aware", "off") == "on":
+        l1, l2 = _standard_from_die_major(l1), _standard_from_die_major(l2)
     count = min(sample_size, num_tokens)
     indices = torch.linspace(
         0, max(num_tokens - 1, 0), count, device="cuda", dtype=torch.float32

@@ -70,9 +70,32 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    # Split the GenPhase work between the GPU's two dies (two locality domains,
+    # each die reading its own memory at about twice the bandwidth of the
+    # other's). "on" halves every expert's weight rows between the dies' memory
+    # (die-major) and each die's clusters claim their own half first;
+    # "expert_half" homes the first and the second half of the local experts on
+    # one die each (weights in the standard layout). The backend places the
+    # weights when it prepares them (from standard-layout weights, one copy),
+    # and the layer runs GenPhase's decode schedule, the only schedule of these
+    # forms: kernel_variant "genphase", no shared expert, not batch invariant.
+    # Placed weights slow the die-blind schedules (they read each tile from one
+    # die's memory), so the option suits layers that run GenPhase only.
+    die_aware: Literal["off", "on", "expert_half"] = "off"
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
+        if self.die_aware not in ("off", "on", "expert_half"):
+            raise ValueError(f"unknown die_aware {self.die_aware!r}")
+        if self.die_aware != "off" and (
+            self.kernel_variant != "genphase"
+            or self.shared_expert is not None
+            or self.batch_invariant
+        ):
+            raise ValueError(
+                "die_aware requires kernel_variant='genphase', no shared expert "
+                "and batch_invariant=False"
+            )
         if not self.batch_invariant and (
             self.swiglu_alpha is not None or self.swiglu_beta is not None
         ):
