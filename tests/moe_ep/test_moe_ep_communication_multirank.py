@@ -1,6 +1,7 @@
 """Multi-GPU dispatch/combine correctness of the MoEEpCommunication backends.
 
-Launched via torchrun:
+Launched via torchrun (both two- and four-rank cases are scheduled):
+    torchrun --nproc_per_node=2 -m pytest tests/moe_ep/test_moe_ep_communication_multirank.py -v
     torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_communication_multirank.py -v
 or via an MPI launcher, including across nodes:
     mpirun -np 8 pytest tests/moe_ep/test_moe_ep_communication_multirank.py -v
@@ -26,6 +27,33 @@ _PG_TIMEOUT = timedelta(minutes=60)
 _BACKENDS = ["nvlink_one_sided", "cake", "nvlink_two_sided"]
 # At import, so that collection's multi-rank checks see WORLD_SIZE.
 adopt_mpi_launch()
+
+
+@pytest.fixture(
+    autouse=True,
+    params=[
+        pytest.param(
+            2,
+            marks=pytest.mark.gpu_resources(
+                count=2, launcher="torchrun", ranks=2, nodes=(1, 2)
+            ),
+            id="ep2",
+        ),
+        pytest.param(
+            4,
+            marks=pytest.mark.gpu_resources(
+                count=4, launcher="torchrun", ranks=4, nodes=(1, 4)
+            ),
+            id="ep4",
+        ),
+    ],
+)
+def _rank_count(request):
+    # Keep larger direct launches on the existing EP4 matrix, without running
+    # its new EP2 copy again on those same ranks.
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if request.param == 2 and world_size != 2:
+        pytest.skip("EP2 case requires exactly two ranks")
 
 
 def _init_dist():
@@ -81,7 +109,6 @@ def _identity_round_trip_reference(x, topk_ids, world_size, experts_per_rank):
     return x.float() * num_target_ranks.float()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("top_k", [4, 8])
 @pytest.mark.parametrize(
     "backend,empty_rank",
@@ -167,7 +194,6 @@ def test_dispatch_combine_matches_local_reference(backend, top_k, empty_rank):
         comm.destroy()
 
 
-@pytest.mark.gpu_2
 def test_dispatch_views_outlive_communication():
     """Retained dispatch views keep their descriptor and allocation alive."""
     import gc
@@ -212,7 +238,6 @@ def test_dispatch_views_outlive_communication():
         dist.barrier()
 
 
-@pytest.mark.gpu_2
 def test_split_layer_identity_round_trip_over_nvlink_one_sided():
     """MoEEpSplitLayer drives a communication backend end to end.
 
@@ -271,7 +296,6 @@ def test_split_layer_identity_round_trip_over_nvlink_one_sided():
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_split_layer_cuda_graph_replays_new_inputs(backend):
     """A captured MoEEpSplitLayer forward serves inputs rewritten in place."""
@@ -403,7 +427,6 @@ def _fused_moe_split_config(
     return SplitConfig(comm=comm, kernel=FusedMoeKernelConfig(moe_config=moe_config))
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize(
     "quant_pair, prims_ts",
     [
@@ -523,7 +546,6 @@ def test_split_layer_quantizes_tokens_before_dispatch(backend, quant_pair, prims
         unquantized.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("sync_protocol", ["fence", "sentinel"])
 def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypatch):
     """NVLinkOneSided combines read only the received rows with a local expert,
@@ -626,7 +648,6 @@ def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypa
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_split_layer_dispatches_runtime_max_tokens_per_rank(backend):
     """MoEEpTensors.runtime_max_tokens_per_rank sizes the layer's dispatch.
@@ -712,7 +733,6 @@ def test_split_layer_dispatches_runtime_max_tokens_per_rank(backend):
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 def test_nvlink_one_sided_low_precision_eplb_and_rank_mask():
     """FP8 combine, EPLB statistics and an all-active rank mask in one round."""
     import torch
@@ -791,7 +811,6 @@ def test_nvlink_one_sided_low_precision_eplb_and_rank_mask():
         comm.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("backend", ["nvlink_one_sided", "cake"])
 def test_checkpoint_restore_keeps_captured_graph_valid(backend):
     """A graph captured before checkpoint_prepare/checkpoint_restore replays
