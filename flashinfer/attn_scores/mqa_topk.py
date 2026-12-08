@@ -56,7 +56,9 @@ class FP8MQATopKWrapper:
     num_heads : int
         Number of indexer heads (4, 32 or 64).
     strategy : str
-        Scoring strategy, currently ``"selective"``.
+        Scoring strategy: ``"selective"`` (K1 sample -> K2 filter -> K3 -> K4)
+        or ``"ratchet"`` (zero-K1 monotonic streaming waves with single-buffer
+        in-place updates and K4 safety net).
     backend : str
         Kernel backend: ``"cutedsl"`` (default), ``"specialized"`` (SM103
         full prefill; see ``mqa_topk_specialized``) or ``"auto"``, a router
@@ -84,7 +86,10 @@ class FP8MQATopKWrapper:
     candidate_capacity : int
         Set to 2048 to consume a candidate block table, or zero to disable it.
     deterministic : bool
-        Prefer smaller indices at the cutoff when scores tie.
+        Prefer smaller indices at the cutoff when scores tie. Under
+        ``strategy="ratchet"``, guarantees bitwise-repeatable outputs across
+        eager and CUDA Graph replays while preserving strict-``>`` cross-wave
+        mass-tie immunity.
     sort : bool
         Return the selected indices in ascending order.
 
@@ -140,7 +145,7 @@ class FP8MQATopKWrapper:
         max_batch_size: int,
         device: torch.device | str,
         num_heads: int,
-        strategy: Literal["selective"] = "selective",
+        strategy: Literal["selective", "ratchet"] = "selective",
         backend: Literal["auto", "cutedsl", "specialized"] = "cutedsl",
         head_dim: int = 128,
         top_k: int = 512,
@@ -157,10 +162,12 @@ class FP8MQATopKWrapper:
         sort: bool = False,
         declare_specialized_contract: bool = False,
     ) -> None:
-        if strategy != "selective":
-            raise ValueError("continuous TopK supports selective only")
+        if strategy not in ("selective", "ratchet"):
+            raise ValueError("continuous TopK supports 'selective' or 'ratchet' only")
         if backend not in ("auto", "cutedsl", "specialized"):
             raise ValueError("backend must be 'auto', 'cutedsl' or 'specialized'")
+        if strategy == "ratchet" and backend != "cutedsl":
+            raise ValueError("strategy='ratchet' requires backend='cutedsl'")
         if declare_specialized_contract and backend == "cutedsl":
             raise ValueError(
                 "declare_specialized_contract applies to backend='auto' "
@@ -189,6 +196,8 @@ class FP8MQATopKWrapper:
             deterministic=deterministic,
             sort=sort,
         )
+        if strategy == "ratchet":
+            options["strategy"] = "ratchet"
         self._capacity_plan: Any
         if backend == "specialized":
             # Agent-generated SM103 kernel for aligned full prefill

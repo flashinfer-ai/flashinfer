@@ -33,11 +33,13 @@ def publish(
     finite,
     skip_empty=False,
     packed=False,
+    strict_gt=False,
     *,
     loc=None,
     ip=None,
 ):
     # Pointer is the beginning of one private warp bank. Capacity is in entries.
+    cmp_op = "setp.gt.f32" if strict_gt else "setp.ge.f32"
     nan = "" if finite else "setp.nan.f32 pn,$2,$2; or.pred ph,ph,pn; "
     cast = (
         "cvt.rn.f16.f32 h,$2; cvt.f32.f16 rounded,h; mov.b32 value,rounded; "
@@ -53,7 +55,9 @@ def publish(
     asm = (
         "{ .reg .pred ph,pa,pn,ps,pe; .reg .b32 mask,lower,prefix,total,pos,value; "
         ".reg .b64 address; .reg .b16 h; .reg .b32 packed_half; .reg .f32 rounded; "
-        "setp.ge.f32 ph,$2,$3; " + nan + "setp.ne.u32 pa,$4,0; and.pred ph,ph,pa; "
+        + f"{cmp_op} ph,$2,$3; "
+        + nan
+        + "setp.ne.u32 pa,$4,0; and.pred ph,ph,pa; "
         "vote.ballot.sync.b32 mask,ph,0xffffffff; "
         + skip
         + "mov.u32 lower,%lanemask_lt; and.b32 lower,lower,mask; "
@@ -126,12 +130,15 @@ def publish_pair(
     bounds=None,
     already_rounded=False,
     bank_local=False,
+    strict_gt=False,
     *,
     loc=None,
     ip=None,
 ):
     from cutlass._mlir import ir
 
+    cmp_ord = "setp.gt.f32" if strict_gt else "setp.ge.f32"
+    cmp_unord = "setp.gtu.f32" if strict_gt else "setp.geu.f32"
     cast = (
         "cvt.rn.f16.f32 h0,$4; cvt.f32.f16 rounded0,h0; mov.b32 value0,rounded0; "
         "cvt.rn.f16.f32 h1,$5; cvt.f32.f16 rounded1,h1; mov.b32 value1,rounded1; "
@@ -148,8 +155,8 @@ def publish_pair(
         "{ .reg .pred p0,p1,pn,pa,ps0,ps1,pe; "
         ".reg .b32 mask,mask0,mask1,lower,lower0,lower1,prefix0,prefix1,total0,total1,pos0,pos1,value0,value1; "
         ".reg .b64 address0,address1; .reg .b16 h0,h1; .reg .b32 packed_half0,packed_half1; .reg .f32 rounded0,rounded1; "
-        "setp.ge.f32 p0,$4,$6; setp.nan.f32 pn,$4,$4; or.pred p0,p0,pn; "
-        "setp.ge.f32 p1,$5,$7; setp.nan.f32 pn,$5,$5; or.pred p1,p1,pn; "
+        f"{cmp_ord} p0,$4,$6; setp.nan.f32 pn,$4,$4; or.pred p0,p0,pn; "
+        f"{cmp_ord} p1,$5,$7; setp.nan.f32 pn,$5,$5; or.pred p1,p1,pn; "
         "setp.ne.u32 pa,$8,0; and.pred p0,p0,pa; "
         "setp.ne.u32 pa,$9,0; and.pred p1,p1,pa; "
         "vote.ballot.sync.b32 mask0,p0,0xffffffff; vote.ballot.sync.b32 mask1,p1,0xffffffff; "
@@ -183,13 +190,13 @@ def publish_pair(
         # The caller canonicalizes a NaN filtering bound to +inf once per row.
         asm = _replace_ptx(
             asm,
-            "setp.ge.f32 p0,$4,$6; setp.nan.f32 pn,$4,$4; or.pred p0,p0,pn;",
-            "setp.geu.f32 p0,$4,$6;",
+            f"{cmp_ord} p0,$4,$6; setp.nan.f32 pn,$4,$4; or.pred p0,p0,pn;",
+            f"{cmp_unord} p0,$4,$6;",
         )
         asm = _replace_ptx(
             asm,
-            "setp.ge.f32 p1,$5,$7; setp.nan.f32 pn,$5,$5; or.pred p1,p1,pn;",
-            "setp.geu.f32 p1,$5,$7;",
+            f"{cmp_ord} p1,$5,$7; setp.nan.f32 pn,$5,$5; or.pred p1,p1,pn;",
+            f"{cmp_unord} p1,$5,$7;",
         )
     if packed:
         assert dtype in (cutlass.Float16, cutlass.BFloat16)
