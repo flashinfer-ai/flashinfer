@@ -65,6 +65,17 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             return BlackwellVariantBackend(config, cls)
         return cls(config)
 
+    def workspace_tuning_backend(self, config, kernel_variant):
+        if kernel_variant != "genphase":
+            return super().workspace_tuning_backend(config, kernel_variant)
+
+        from .variant_selection import BlackwellVariantBackend
+
+        return BlackwellVariantBackend(
+            dataclasses.replace(config, kernel_variant="genphase", knobs="auto"),
+            type(self),
+        )
+
     def __init__(self, config):
         """Validate selector constraints and initialize output capabilities."""
         super().__init__(config)

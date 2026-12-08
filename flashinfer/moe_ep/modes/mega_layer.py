@@ -288,10 +288,8 @@ class MoEEpMegaLayer(nn.Module):
                 max_tokens_per_rank=max_tokens_per_rank,
                 tuning_live_tokens=None,
             )
-            kernel = create_mega_kernel(
-                dataclasses.replace(
-                    self._megakernel_config, kernel_variant="auto", knobs="auto"
-                )
+            kernel = self._kernel.workspace_tuning_backend(
+                self._megakernel_config, kernel_variant
             )
             assert isinstance(kernel, VariantBackend)
             kernel.bind_ep_bootstrap(self._bootstrap)

@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from flashinfer import autotune_v2, moe_ep
-from flashinfer.autotuner import AutoTuner
+from flashinfer.autotuner import AutoTuner, TuningResult
 from flashinfer.moe_ep.backends.mega.kernel import variant_selection as common
 from flashinfer.moe_ep.backends.mega.kernel.sm100 import variant_selection as blackwell
 from flashinfer.moe_ep.backends.mega.kernel.sm107 import variant_selection as rubin
@@ -146,3 +146,87 @@ def test_workspace_tuning_reads_existing_variant_record(
         assert layer.tune_workspace(tensors, 128) is None
     allocate.assert_not_called()
     cache_write.assert_not_called()
+
+
+def test_workspace_tuning_preserves_blackwell_genphase_schedule(monkeypatch, tmp_path):
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
+
+    schedule = ("grouped", None)
+    config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+        256, 2, kernel_variant="genphase", schedule_policy=schedule
+    )
+    bootstrap = moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
+    fleet = moe_ep.FleetParams(
+        num_experts=8, max_tokens_per_rank=128, token_hidden_size=512
+    )
+    tensors = moe_ep.MoEEpTensors(
+        torch.zeros((4, 512), dtype=torch.bfloat16),
+        torch.zeros((4, 2), dtype=torch.int32),
+        torch.ones((4, 2), dtype=torch.float32),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(multi_processor_count=148),
+    )
+    monkeypatch.setattr(knob_cache, "device_identity", lambda: "test-device")
+    monkeypatch.setattr(
+        blackwell._workspace_type("genphase"), "_build_kernel", lambda cfg: None
+    )
+    layer = object.__new__(moe_ep.MoEEpMegaLayer)
+    layer._kernel = create_mega_kernel(config)
+    layer._kernel.bind_ep_bootstrap(bootstrap)
+    layer._bootstrap, layer._fleet_params = bootstrap, fleet
+    layer._megakernel_config = config
+    layer._mega_config = SimpleNamespace(quantize_input=True)
+    layer._destroyed, layer._transformed = False, (object(), object())
+    backend_type = type(layer._kernel)
+    monkeypatch.setattr(backend_type, "validate_forward", Mock())
+    monkeypatch.setattr(backend_type, "stage_inputs", Mock())
+    trial = SimpleNamespace(
+        config=layer._kernel._genphase_config(fleet), destroy=Mock()
+    )
+    allocate = Mock(return_value=trial)
+    monkeypatch.setattr(backend_type, "_allocate_workspace", allocate)
+
+    def measure(*args, candidates, constraints, execution_contract, **kwargs):
+        assert constraints == {"schedule_policy": schedule}
+        assert execution_contract["genphase_constraints"] == {
+            "schedule_policy": ["grouped", None]
+        }
+        assert candidates and all(
+            knobs["schedule_policy"] == schedule for knobs in candidates
+        )
+        return SimpleNamespace(
+            run=lambda context: TuningResult(candidates[0]),
+            latency_us=1.0,
+            selected_record=None,
+        )
+
+    monkeypatch.setattr(blackwell, "BlackwellTuningProtocol", measure)
+    with pytest.raises(RuntimeError, match="GenPhase geometry overrides"):
+        layer.tune_workspace(tensors, 128)
+    cache_root = str(tmp_path / "cache")
+    with autotune_v2(mode="tune", cache_root=cache_root):
+        winner = layer.tune_workspace(tensors, 128, kernel_variant="genphase")
+    assert winner.kernel_variant == "genphase"
+    assert winner.schedule_policy == winner.knobs["schedule_policy"] == schedule
+    allocate.assert_called_once()
+    trial.destroy.assert_called_once()
+    with autotune_v2(mode="replay", cache_root=cache_root):
+        assert layer.tune_workspace(tensors, 128, kernel_variant="genphase") == winner
+        tuner = AutoTuner.get()
+        lookup = tuner.get_protocol_record
+
+        def mismatched_schedule(namespace, key):
+            record = lookup(namespace, key)
+            assert record is not None
+            knobs = {**record["knobs"], "schedule_policy": ("grouped", 16)}
+            assert knob_cache._decode({"knobs": knobs}, trial.config) is not None
+            return {**record, "knobs": knobs}
+
+        monkeypatch.setattr(tuner, "get_protocol_record", mismatched_schedule)
+        assert layer.tune_workspace(tensors, 128, kernel_variant="genphase") is None
+    allocate.assert_called_once()

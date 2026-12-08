@@ -32,7 +32,7 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning_protocol impor
 )
 
 from .....config import FinalizeMode
-from .....core.selection import Collective, record_key
+from .....core.selection import Collective, plain, record_key
 from .....core.validation.common import MoEEpConfigError
 from ..variant_selection import VariantBackend
 from .forward_tuning import ForwardExecution
@@ -51,7 +51,7 @@ def _workspace_type(variant):
     )
 
 
-def _candidates(cfg, live_tokens, *, allow_nondeterministic=False):
+def _candidates(cfg, live_tokens, *, allow_nondeterministic=False, constraints=None):
     if cfg.kernel_variant == "genphase":
         return sm100_genphase_candidates(
             cfg,
@@ -59,6 +59,7 @@ def _candidates(cfg, live_tokens, *, allow_nondeterministic=False):
                 torch.cuda.current_device()
             ).multi_processor_count,
             live_tokens=live_tokens,
+            constraints=constraints,
         )
     return sm100_standard_candidates(cfg, allow_nondeterministic=allow_nondeterministic)
 
@@ -74,7 +75,7 @@ class BlackwellVariantBackend(VariantBackend):
             raise MoEEpConfigError(
                 "Batch-invariant and unfinalized execution require an explicit kernel_variant"
             )
-        if any(
+        if config.kernel_variant == "auto" and any(
             getattr(config, name) is not None
             for name in ("mma_tiler_mnk", "cluster_shape_mn", "schedule_policy")
         ):
@@ -156,6 +157,9 @@ class _VariantProtocol:
         self.install_winner = install_winner
         self.kernel_variant = kernel_variant
         self.collective = Collective(backend._ep_bootstrap)
+        self.constraints = (
+            owner.kernel._genphase_constraints() if kernel_variant == "genphase" else {}
+        )
 
     def _execution(self, kernel):
         return ForwardExecution(
@@ -164,6 +168,12 @@ class _VariantProtocol:
             quantize_input=self.owner.quantize_input,
             output=self.output,
         )
+
+    def _execution_contract(self, execution):
+        contract = execution.contract()
+        if self.constraints:
+            contract["genphase_constraints"] = plain(self.constraints)
+        return contract
 
     def _compatible(self, record, contract, configs, measurement, context):
         if not isinstance(record, dict) or record.get("contract") != contract:
@@ -174,7 +184,7 @@ class _VariantProtocol:
         if not isinstance(variant, str) or variant not in configs:
             return False
         try:
-            knobs = knob_cache._decode(record, configs[variant])
+            knobs = knob_cache._decode(record, configs[variant], self.constraints)
             allow_ikr = (
                 variant == "inference"
                 and contract["execution"]["allow_nondeterministic"]
@@ -290,7 +300,10 @@ class _VariantProtocol:
                     self.candidates[variant]
                     if self.candidates is not None
                     else _candidates(
-                        cfg, live_tokens, allow_nondeterministic=allow_nondeterministic
+                        cfg,
+                        live_tokens,
+                        allow_nondeterministic=allow_nondeterministic,
+                        constraints=self.constraints,
                     )
                 )
                 protocol = BlackwellTuningProtocol(
@@ -298,8 +311,9 @@ class _VariantProtocol:
                     *self.weights,
                     workspace,
                     candidates=choices,
-                    execution_contract=execution.contract(),
+                    execution_contract=self._execution_contract(execution),
                     allow_nondeterministic=allow_nondeterministic,
+                    constraints=self.constraints,
                     remeasure_cached=True,
                     **counts,
                 )
@@ -338,6 +352,7 @@ class _VariantProtocol:
                 native.skipped,
                 measurement,
                 self.candidates,
+                self.constraints,
                 self.timed_iters,
                 self.install_winner,
                 self.kernel_variant,
@@ -360,7 +375,7 @@ class _VariantProtocol:
             "execution": {
                 "allow_nondeterministic": backend._config.enable_in_kernel_fc2_reduce,
                 "layouts": self.collective.gather(
-                    self._execution(owner.kernel).contract()
+                    self._execution_contract(self._execution(owner.kernel))
                 ),
             },
             "native_skipped": native.skipped,

@@ -88,9 +88,9 @@ class VariantBackend(MegaKernelBackend):
         if config.knobs != "auto":
             raise MoEEpConfigError("kernel_variant='auto' requires knobs='auto'")
         self._backend_type = backend_type
-        self._fallback = backend_type(
-            dataclasses.replace(config, kernel_variant="inference")
-        )
+        if config.kernel_variant == "auto":
+            config = dataclasses.replace(config, kernel_variant="inference")
+        self._fallback = backend_type(config)
 
     def ep_weight_pack(self, weights):
         return self._fallback.ep_weight_pack(weights)
