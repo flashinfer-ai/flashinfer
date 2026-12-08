@@ -24,7 +24,7 @@ weight expansion is ever materialized), the gated "situ" activation
 (``4*tanh(g/4)*sigmoid(g) * 25*tanh(u/25)``) with a single bf16 rounding of
 the activated intermediate, and the weighted combine back to latent space.
 Routing is CONSUMED, not computed: ``topk_ids`` carry GLOBAL expert ids and
-only slots with ``id < E_local`` contribute; the output is the rank-partial
+only slots with ``0 <= id < E_local`` contribute; the output is the rank-partial
 combine (tokens with no local hit are zero rows).
 
 This is a fixed-geometry specialist: the kernel is compiled for exactly
@@ -298,7 +298,7 @@ def w4a16_mxfp4_latent_routed_moe(
     r"""One EP rank's W4A16 latent-MoE routed-expert block under given routing.
 
     Computes, per token ``t`` and per routed slot ``k`` with
-    ``topk_ids[t, k] < E_local``::
+    ``0 <= topk_ids[t, k] < E_local``::
 
         g, u = x[t] @ deq(w13[e])[:I].T, x[t] @ deq(w13[e])[I:].T
         h    = bf16(4*tanh(g/4)*sigmoid(g) * 25*tanh(u/25))

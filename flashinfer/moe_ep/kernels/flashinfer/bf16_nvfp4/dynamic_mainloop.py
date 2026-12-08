@@ -16,9 +16,14 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, builtin
 
 
+def _align_n(x, alignment: int):
+    """Round Int32 SSA ``x`` up to a multiple of power-of-two ``alignment``."""
+    return (Int32(x) + Int32(alignment - 1)) & Int32(-alignment)
+
+
 def _align16(x):
     """Round Int32 SSA ``x`` up to a multiple of 16 (mask off bottom 4 bits)."""
-    return (Int32(x) + Int32(15)) & Int32(-16)
+    return _align_n(x, 16)
 
 
 @dsl_user_op
@@ -124,10 +129,11 @@ def issue_dynamic_bf16_mma_tile(
         or cute.size(b_frag_tile, mode=[2]) != tile_k // 16
     ):
         raise ValueError("Dynamic BF16 MMA requires one M/N atom and K16 fragments.")
-    descriptor = Int32(bf16_static_idesc(umma_m)) | (
-        (_align16(valid_tokens_in_tile) >> Int32(3)) << Int32(17)
-    )
     cta_group = 2 if umma_m == 256 else 1
+    n_alignment = 8 * cta_group
+    descriptor = Int32(bf16_static_idesc(umma_m)) | (
+        (_align_n(valid_tokens_in_tile, n_alignment) >> Int32(3)) << Int32(17)
+    )
     for inner_k in range(tile_k // 16):
         a_atom = a_frag_tile[(None, 0, inner_k)]
         b_atom = b_frag_tile[(None, 0, inner_k)]

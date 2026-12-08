@@ -379,6 +379,7 @@ from .sampling import log_probs as log_probs
 from .sampling import log_softmax as log_softmax
 from .sampling import sampling_from_logits as sampling_from_logits
 from .sampling import sampling_from_probs as sampling_from_probs
+from .sampling import softcap_sampling_from_logits as softcap_sampling_from_logits
 from .sampling import softmax as softmax
 from .sampling import top_k_mask_logits as top_k_mask_logits
 from .sampling import top_k_renorm_probs as top_k_renorm_probs
@@ -401,6 +402,11 @@ from .topk import top_k_page_table_transform as top_k_page_table_transform
 from .topk import top_k_ragged_transform as top_k_ragged_transform
 from .topk import TopKTieBreak as TopKTieBreak
 from .topk_varlen.topk_varlen import top_k_varlen as top_k_varlen
+from .deco import DecoAttentionOperands as DecoAttentionOperands
+from .deco import deco_attention as deco_attention
+from .deco import deco_attention_prepare as deco_attention_prepare
+from .deco import deco_attention_run as deco_attention_run
+from .deco import deco_attention_workspace_size as deco_attention_workspace_size
 from .sparse import BlockSparseAttentionWrapper as BlockSparseAttentionWrapper
 from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,

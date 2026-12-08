@@ -386,8 +386,13 @@ class TestBf16Fc2Persistent:
             **self.PERSISTENT_CFG,
         )
 
-    def test_validate_persistent_pdl_uses_split_barriers(self):
+    def test_validate_persistent_pdl_uses_split_barriers(self, monkeypatch):
         from cutlass.experimental.task_scheduling.enums import ScheduleStage
+        from cutlass.experimental.task_scheduling.schedule_builder import (
+            Step,
+            WorkTileLoop,
+        )
+        from cutlass.experimental.task_scheduling.task import Task
         from flashinfer.prims_ts.batched_gemm.pdl_resources import (
             PdlLaunchBarrier,
             PdlWaitBarrier,
@@ -396,6 +401,16 @@ class TestBf16Fc2Persistent:
         from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
             build_batched_gemm_task_manager,
         )
+
+        # CUTLASS DSL 4.7/4.8 Tasks lower the captured schedule tree into flat
+        # lists and drop it; keep it so every DSL is checked against the tree.
+        task_init = Task.__init__
+
+        def recording_init(task, *args, **kwargs):
+            task_init(task, *args, **kwargs)
+            task._captured_schedule = kwargs["schedule"]
+
+        monkeypatch.setattr(Task, "__init__", recording_init)
 
         task_manager = build_batched_gemm_task_manager(
             num_experts=2,
@@ -418,32 +433,30 @@ class TestBf16Fc2Persistent:
             r for r in load_a_task.dst_resources if isinstance(r, PdlLaunchBarrier)
         )
 
-        assert (
-            id(pdl_wait),
-            ScheduleStage.ConsumerWork,
-            0,
-        ) in load_a_task.pre_work_loop_head_slots
-        assert (
-            id(pdl_launch),
-            ScheduleStage.ProducerWork,
-            0,
-        ) in load_a_task.post_work_loop_tail_slots
+        body = load_a_task._captured_schedule.body
 
-        wait_pos = next(
-            idx
-            for idx, (resource, stage, _call_id, _label) in enumerate(
-                load_a_task.head_schedule_list
+        def top_level_step_pos(matches, stage):
+            return next(
+                idx
+                for idx, node in enumerate(body)
+                if isinstance(node, Step)
+                and matches(node.memory_resource)
+                and node.schedule_stage == stage
             )
-            if resource is pdl_wait and stage == ScheduleStage.ConsumerWork
+
+        wait_pos = top_level_step_pos(
+            lambda r: r is pdl_wait, ScheduleStage.ConsumerWork
         )
-        gmem_a_aux_pos = next(
-            idx
-            for idx, (resource, stage, _call_id, _label) in enumerate(
-                load_a_task.head_schedule_list
-            )
-            if resource.name == "GmemA" and stage == ScheduleStage.ConsumerAuxWork
+        gmem_a_aux_pos = top_level_step_pos(
+            lambda r: r.name == "GmemA", ScheduleStage.ConsumerAuxWork
         )
-        assert wait_pos < gmem_a_aux_pos
+        loop_pos = next(
+            idx for idx, node in enumerate(body) if isinstance(node, WorkTileLoop)
+        )
+        launch_pos = top_level_step_pos(
+            lambda r: r is pdl_launch, ScheduleStage.ProducerWork
+        )
+        assert wait_pos < gmem_a_aux_pos < loop_pos < launch_pos
 
         dep_graph = {
             downstream.name: [upstream.name for upstream in upstreams]
@@ -745,6 +758,30 @@ class TestBf16Fc2HighThroughput:
                     **cfg,
                 )
                 assert result
+
+    def test_ht_forced_clc_exit_barrier(self, monkeypatch):
+        """Trace and launch the CLC exit barrier on DSLs whose gate is off."""
+        from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
+        from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+            _uses_clc_exit_cluster_barrier,
+        )
+        from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
+            reference_check,
+        )
+
+        monkeypatch.setenv("FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER", "1")
+        shape = dict(
+            tile_n=64,
+            tile_k=128,
+            mma_n=64,
+            epi_tile_n=64,
+            **uniform_pipeline_stage_overrides(4),
+            **self.HT_CFG,
+        )
+        assert _uses_clc_exit_cluster_barrier(make_config(**shape))
+
+        result = reference_check(num_experts=2, num_tokens=256, top_k=1, **shape)
+        assert result
 
     @pytest.mark.parametrize("tile_n", [128, 256])
     def test_ht_batch_m_epi128_two_accumulator_stages(self, tile_n):

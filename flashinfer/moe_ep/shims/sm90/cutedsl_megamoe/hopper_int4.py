@@ -23,6 +23,7 @@ from .hopper_mxfp4 import (
     MegaMoEHopperMxfp4Frontend,
     MegaMoEHopperMxfp4Inputs,
     MegaMoEHopperMxfp4SymmBuffer,
+    _OPTIONAL_VALUES,
     _allocate_fp4_symm_buffer,
     _build_fp4_inputs,
     default_fp4_fc2_act_scale_k,
@@ -88,6 +89,8 @@ class MegaMoEHopperInt4Frontend(MegaMoEHopperMxfp4Frontend):
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
             ("fc2_row_store", c.fc2_row_store),
             ("fc2_act_scale_k", c.fc2_act_scale_k),
+            ("optional_fields", _OPTIONAL_VALUES(c)),
+            ("split_reduce_tail", c.split_reduce_tail),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 

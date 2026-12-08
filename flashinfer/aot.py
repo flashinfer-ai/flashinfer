@@ -34,6 +34,9 @@ from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
 from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.allreduce_fusion_ws2_specialized import (
+    gen_allreduce_fusion_ws2_specialized_module,
+)
 from .jit.attention import (
     gen_batch_decode_module,
     gen_batch_mla_module,
@@ -51,6 +54,7 @@ from .jit.attention.utils import _is_nvfp4_kv_dtype
 from .jit.cascade import gen_cascade_module
 from .jit.cake_fmha import gen_cake_fmha_compat_module
 from .jit.cake_fmha_super_nvfp4 import gen_cake_fmha_super_nvfp4_module
+from .jit.cake_sdsa_nvfp4 import gen_cake_sdsa_nvfp4_module
 from .jit.cake_fp4_allreduce import gen_cake_fp4_allreduce_aot_modules
 from .jit.cpp_ext import get_cuda_version
 from .jit.fp4_quantization import (
@@ -101,6 +105,7 @@ from .jit.cake_kda_packed_t1 import (
     gen_cake_kda_packed_t1_module,
 )
 from .jit.cake_megamoe_topk_reduce import gen_cake_megamoe_topk_reduce_module
+from .fused_moe.backends.specialized.registry import gen_specialized_moe_aot_modules
 from .jit.nvfp4_attention_sm120 import gen_nvfp4_attention_sm120_module
 from .jit.fp8_quantization import gen_mxfp8_quantization_sm100_module
 from .jit.cudnn_frost import FROST_DTYPES, gen_cudnn_frost_moe_module
@@ -172,6 +177,7 @@ from .jit.mamba.cake_selective_state_update import (
     gen_cake_selective_state_update_modules,
 )
 from .jit.mhc import gen_mhc_module
+from .jit.mhc_pre_glm import gen_mhc_pre_glm_module
 from .jit.cake_minimax_h3_mxfp8_pre_attention import (
     aot_specs as gen_cake_minimax_h3_mxfp8_pre_attention_aot_modules,
 )
@@ -184,6 +190,7 @@ from .jit.cake_minimax_h3_qkv_quantize_pack import (
 from .jit.mla import (
     gen_mla_module,
     gen_mla_swa_sm90_module,
+    gen_sparse_mla_sm90_module,
     gen_sparse_mla_sm120_module,
 )
 from .jit.cake_sparse_mla_sm120_dsv4_nvfp4 import (
@@ -226,12 +233,11 @@ from .jit.quantization import gen_quantization_module
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
-from .jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
-from .jit.kda_batch_invariant import gen_kda_batch_invariant_module
 from .jit.sampling import gen_sampling_module
 from .jit.top_p_renorm_specialized import gen_top_p_renorm_specialized_module
 from .jit.spdlog import gen_spdlog_module
 from .jit.moe_utils import gen_moe_utils_module
+from .jit.colonels import gen_colonels_aot_modules
 from .jit.hash_topk import gen_hash_topk_module
 from .jit import cake_tinygemm2_tcgen05, cake_tinygemm2_wgmma
 from .jit.tinygemm2 import (
@@ -784,6 +790,12 @@ def gen_all_modules(
     # Cake FMHA super_nvfp4 routes: sm_100a only, CUDA 13.0 or newer.
     if has_sm100a_exact and get_cuda_version() >= Version("13.0"):
         jit_specs.append(gen_cake_fmha_super_nvfp4_module())
+    # Cake SDSA NVFP4 core attention: one module per exact target, CUDA 13.4 or newer.
+    if get_cuda_version() >= Version("13.4"):
+        if has_sm100a_exact:
+            jit_specs.append(gen_cake_sdsa_nvfp4_module("sm100"))
+        if has_sm103a_exact:
+            jit_specs.append(gen_cake_sdsa_nvfp4_module("sm103"))
     # Fused MLA context K/V pack (attention side, not MoE), two backends behind
     # concat_mla_kv_quant_fp8: the Cake programs, one per head group, one
     # library each per exact target (the loader spells the targets "sm_100a" /
@@ -797,6 +809,12 @@ def gen_all_modules(
     # programs (other targets JIT it on first use).
     if has_sm100a_exact or has_sm103a_exact:
         jit_specs.append(gen_mla_kv_pack_fp8_module())
+    # Fused full-op GLM mHC PRE kernel (backend="specialized" of mhc_pre),
+    # SM103-exact: without this registration a jit-cache install cannot serve
+    # explicit "specialized" calls and "auto" loses the fast path when nvcc
+    # is unavailable.
+    if has_sm103a_exact:
+        jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
     # QSA sparse paged attention: one build (SM80 instructions) over the 8.x and 9.x targets.
@@ -955,6 +973,10 @@ def gen_all_modules(
             jit_specs.append(gen_act_and_mul_module(act_name))
 
     if add_moe:
+        if has_sm90 and get_cuda_version() >= Version("12.5"):
+            jit_specs.extend(gen_colonels_aot_modules(90))
+        if has_sm103a_exact:
+            jit_specs.extend(gen_colonels_aot_modules(103))
         jit_specs.append(gen_gemm_module())
         if has_sm100a_exact or has_sm103a_exact:
             jit_specs.append(gen_alphamoe_nvfp4_sm100_module())
@@ -1080,6 +1102,9 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm103_module_cutlass_fp4())
         if sm_capabilities.get("sm103a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm103a"))
+        # Kernels of the specialized MoELayer backend register their own modules
+        # (flashinfer/fused_moe/backends/specialized/kernels/).
+        jit_specs.extend(gen_specialized_moe_aot_modules(sm_capabilities))
         if has_sm107:
             jit_specs.extend(
                 gen_cudnn_frost_moe_module(dtype) for dtype in FROST_DTYPES
@@ -1215,6 +1240,10 @@ def gen_all_modules(
             jit_specs.append(gen_trtllm_comm_module())
         if has_sm100 or has_sm103:
             jit_specs.append(gen_trtllm_mnnvl_comm_module())
+        # Specialized two-rank AR + residual + RMSNorm (allreduce_fusion on compute
+        # capability 10.3): one module, built for the exact sm_103a target only.
+        if has_sm103a_exact:
+            jit_specs.append(gen_allreduce_fusion_ws2_specialized_module())
         if has_sm100 or has_sm103 or has_sm110:
             # dcp_alltoall: kernel itself supports SM90+, but ptxas 12.6.0 has
             # a known state-space inference bug on cp.async.bulk that aborts
@@ -1287,9 +1316,6 @@ def gen_all_modules(
             jit_specs.append(gen_top_p_renorm_specialized_module())
         if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_blackwell_softmax_module())
-        if has_sm100 or has_sm103 or has_sm107:
-            jit_specs.append(gen_gdn_batch_invariant_module())
-            jit_specs.append(gen_kda_batch_invariant_module())
         # Cake radix sampling: one fatbin over every 9.x-12.x target (clusters + DSM only).
         if any(
             (has_sm90, has_sm100, has_sm103, has_sm107, has_sm110, has_sm120, has_sm121)
@@ -1433,6 +1459,8 @@ def gen_all_modules(
 
     if has_sm90:
         jit_specs.append(gen_mla_swa_sm90_module())
+        # DSA sparse-MLA decode over the fp8_ds_mla Page64 cache (SM90).
+        jit_specs.append(gen_sparse_mla_sm90_module())
 
     # Sparse-MLA paged attention for SM120 family (DSv4 + DSv3.2 / GLM5.1).
     if has_sm120 or has_sm121:
