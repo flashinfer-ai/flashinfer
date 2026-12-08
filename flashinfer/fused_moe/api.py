@@ -25,6 +25,7 @@ configuration.  They group related tensors for ergonomics (no more counting
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 from collections.abc import Mapping
 import math
@@ -35,6 +36,8 @@ from typing import Any, ClassVar, Dict, Literal, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
+
+from .backends.colonels.tactics import ColonelsTactic
 
 from ..tllm_enums import (
     DEFAULT_POWLU_M,
@@ -118,7 +121,8 @@ class RoutingConfig:
     topk_group : int or None
         Number of groups selected in DeepSeekV3.
     routed_scaling_factor : float or None
-        Fixed routing weight scaling (DeepSeekV3).
+        Fixed routing weight scaling (DeepSeekV3, MiniMax2, LogitBiasSigmoid,
+        LogitBiasSigmoidRenorm).
     """
 
     num_experts: int
@@ -375,6 +379,21 @@ class GeGLU(ActivationConfig):
 @dataclass(frozen=True)
 class ReLU2(ActivationConfig):
     type: ClassVar[ActivationType] = ActivationType.Relu2
+
+
+@dataclass(frozen=True)
+class ClampedReLU2(ActivationConfig):
+    """Squared soft-clamped ReLU: ``(limit * tanh(relu(x) / limit)) ** 2``."""
+
+    type: ClassVar[ActivationType] = ActivationType.ClampedRelu2
+    limit: float = 0.5
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _validate_finite("limit", self.limit, positive=True)
+        value = ctypes.c_float(self.limit).value
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("limit must be positive and finite in float32")
 
 
 @dataclass(frozen=True)
@@ -2793,7 +2812,7 @@ class CuteDslConfig:
 
 @dataclass(frozen=True)
 class FireflyNvfp4Config:
-    """Firefly: NVFP4×NVFP4 routed MoE on SM100 / SM103 in CuTe DSL
+    """Firefly: NVFP4×NVFP4 routed MoE on SM100 / SM103 / SM107 in CuTe DSL
     (experimental backend :mod:`flashinfer.experimental.firefly`).
 
     Pre-routed packs only (``PackedPrecomputed`` or ``UnpackedPrecomputed``;
@@ -2823,8 +2842,8 @@ class FireflyNvfp4Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        # datacenter Blackwell with tcgen05 (firefly.moe.SUPPORTED_ARCHS)
-        return arch in (100, 103)
+        # datacenter Blackwell and Rubin, tcgen05 (firefly.moe.SUPPORTED_ARCHS)
+        return arch in (100, 103, 107)
 
     @staticmethod
     def prepare_weights(
@@ -2838,6 +2857,7 @@ class FireflyNvfp4Config:
         activation: Optional[ActivationConfig] = None,
         device=None,
         nvfp4_4over6: Optional[NVFP44Over6Config] = None,
+        localize: Union[bool, str] = False,
     ):
         """Build the ``firefly_nvfp4`` weight view from canonical BF16 weights.
 
@@ -2846,6 +2866,20 @@ class FireflyNvfp4Config:
         same arguments as :meth:`CuteDslConfig.prepare_weights` (``nvfp4_4over6``
         must resolve to ``None``). One global scale per expert from its amax.
         Register the result with ``MoEWeightPack.prepare_for("firefly_nvfp4", ...)``.
+
+        ``localize`` (SM107 with two locality domains; elsewhere ignored):
+        store each expert's two halves of rows in the memory of the two dies
+        (``firefly.weights.localize_weights``), so that each die's SMs read
+        their own memory where the schedule runs the GEMMs by die.
+        ``"split"`` (or ``True``) keeps only that layout (one copy; the
+        kernels not run by die then read each weight tile from one die's
+        memory), ``"copy"`` adds it next to the ordinary weights (twice the
+        weight memory), ``False`` (default) neither.
+
+        On SM107 call it outside any CUDA graph capture on the target device:
+        it first releases the memory of localized weights dropped there
+        (``flashinfer.experimental.firefly.locality.release_deferred``), and
+        ``localize`` probes the SM-to-die table and allocates driver memory.
         """
         from ..experimental.firefly.weights import prepare_view
 
@@ -2859,6 +2893,7 @@ class FireflyNvfp4Config:
             activation=activation,
             device=device,
             nvfp4_4over6=nvfp4_4over6,
+            localize=localize,
         )
 
     def __repr__(self) -> str:
@@ -3771,6 +3806,101 @@ class FrostLowLatencyConfig:
         )
 
 
+@dataclass(frozen=True)
+class ColonelsBf16Config:
+    """Colonels fused BF16 MoE on SM90/SM103.
+
+    Empty ``tactics`` searches the complete configuration catalogue. Pass entries
+    from ``get_colonels_tactics(...)`` to restrict the search explicitly.
+    The default search includes GEMV only for batches of at most 16 tokens.
+    Prepare weights on the target device: SM103 uses K64-blocked storage for all
+    activations; SM90 retains row-major storage. On SM103, narrow GEMV-only widths
+    use the largest divisor of 64 that divides the width.
+    """
+
+    tactics: Tuple[ColonelsTactic, ...] = ()
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch in (90, 103)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tactics, tuple) or any(
+            not isinstance(t, ColonelsTactic) for t in self.tactics
+        ):
+            raise TypeError("tactics must be a tuple of ColonelsTactic values")
+
+    @staticmethod
+    def prepare_weights(
+        w1,
+        w2,
+        *,
+        num_local_experts,
+        hidden_size,
+        intermediate_size,
+        activation=None,
+        device=None,
+        expert_map=None,
+    ):
+        from .backends.colonels.prepare import prepare_weights
+
+        return prepare_weights(
+            w1,
+            w2,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+            expert_map=expert_map,
+        )
+
+
+@dataclass(frozen=True)
+class ColonelsFp8BlockConfig(ColonelsBf16Config):
+    """Hopper E4M3 W8A8, K128 activation and 128x128 weight scales."""
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch == 90
+
+    @staticmethod
+    def prepare_weights(
+        w1,
+        w2,
+        *,
+        num_local_experts,
+        hidden_size,
+        intermediate_size,
+        activation=None,
+        device=None,
+        w1_scale=None,
+        w2_scale=None,
+        expert_map=None,
+    ):
+        from .backends.colonels.prepare import prepare_weights
+
+        return prepare_weights(
+            w1,
+            w2,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+            fp8=True,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            expert_map=expert_map,
+        )
+
+    @staticmethod
+    def prepare_activations(x):
+        from .backends.colonels.prepare import prepare_activations
+
+        return prepare_activations(x)
+
+
 # Design notes: the kernels of this backend took optimisation ideas from the package's other MoE backends: the swapped-AB
 # decode records and the PDL wait / trigger placement follow Prims-TS (the open counterpart of TRTLLM-Gen's MoE GEMMs)
 # and TRTLLM-Gen's routing and finalize kernels; the token gather folded into GEMM1 follows the CuTe-DSL MoE kernels' and
@@ -3802,7 +3932,7 @@ class BatchInvariantBf16Config:
     ``RenormalizeNaive``, ``Sigmoid``, ``SigmoidRenorm``, ``TopK``, ``Llama4`` (``top_k = 1``), ``TopKSigmoid`` and
     ``DeepSeekV3`` with or without expert groups), the pre-routed modes take the caller's ids and weights under any
     ``RoutingConfig``: a routing term the from-logits mode has no class for (the group shape rule, ``Llama4`` with
-    ``top_k > 1``, ``MiniMax2``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
+    ``top_k > 1``, ``MiniMax2``, ``LogitBiasSigmoid``, ``LogitBiasSigmoidRenorm``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
     its argument below, so a masked expert keeps a positive score of the smallest magnitudes; while ``top_k`` unmasked
     experts exist it is never selected and the weights are exactly those of the row without it, otherwise masked experts
     fill the remaining slots (in index order; by their bias for the biased methods) with such weights, and a fully masked
@@ -4604,8 +4734,47 @@ class BatchInvariantW4A16Config:
         return "BatchInvariantW4A16Config()"
 
 
+@dataclass(frozen=True)
+class SpecializedMoEConfig:
+    """Specialized backend: MoE kernels generated for one served configuration each.
+
+    Each kernel serves exactly one configuration (a model's expert geometry,
+    routing, quantization and token counts on one GPU architecture) and computes
+    the data path of an existing backend, whose prepared weight view it reads.
+    The kernels are registered automatically, one subpackage of
+    ``flashinfer/fused_moe/backends/specialized/kernels/`` each, and
+    ``flashinfer.fused_moe.backends.specialized.registered_kernels()`` lists them
+    with their declarations. A layer binds the kernels whose guard admits its
+    configuration; for any other configuration the layer skips this backend.
+
+    It is the first entry of the default backend list, so a default
+    ``MoELayer`` needs no extra preparation: any call that no bound kernel admits
+    (token count, tensor layout, the first call of a token count under CUDA-graph
+    capture, a kernel not yet built) runs on the other candidates. A kernel
+    admits only the calls where it was measured faster than the other backends,
+    so the backend prefers itself where it admits a call
+    (``prefer_when_accepted``): outside ``flashinfer.autotune(True)``,
+    ``MoELayer`` takes it there without timing it against the other candidates;
+    under ``autotune(True)`` it is timed against them like any candidate. A
+    kernel is built for a device by the first eager call it admits, never inside
+    a capture. ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` keeps every call on
+    the other candidates.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        from .backends.specialized.registry import supports_arch
+
+        return supports_arch(arch)
+
+    def __repr__(self) -> str:
+        return "SpecializedMoEConfig()"
+
+
 # Union type for backend config
 BackendConfigType = Union[
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     SpecializedW4A16Config,
     W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
@@ -4658,9 +4827,12 @@ BackendConfigType = Union[
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
     BatchInvariantW4A16Config,
+    SpecializedMoEConfig,
 ]
 
 ALL_BACKEND_CONFIGS = (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     SpecializedW4A16Config,
     W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
@@ -4713,6 +4885,7 @@ ALL_BACKEND_CONFIGS = (
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
     BatchInvariantW4A16Config,
+    SpecializedMoEConfig,
 )
 
 
@@ -4759,6 +4932,9 @@ class BackendOptions:
 # Default backend search order
 _DEFAULT_BACKEND = BackendOptions(
     candidates=(
+        # Kernels specialized for one served configuration, taken first where
+        # they admit a call (see SpecializedMoEConfig).
+        SpecializedMoEConfig(),
         TrtllmFp4Config(),
         TrtllmFp8BlockConfig(),
         TrtllmFp8PerTensorConfig(),
@@ -4852,6 +5028,11 @@ class MoEConfig:
     def _validate_fused_shared_experts(self) -> None:
         s = self.experts.num_fused_shared_experts
         if s == 0:
+            return
+
+        if self.backend.candidates and any(
+            isinstance(b, ColonelsBf16Config) for b in self.backend
+        ):
             return
 
         # Only DeepSeekV3 routing emits shared-expert slots.
@@ -5009,7 +5190,7 @@ class MoEActivationPack:
       ids and BF16 or FP32 weights directly, avoiding packed-id construction.
       The launcher consumes the weights in their native dtype.
     * ``FromLogits`` — **in-kernel**: the caller passes raw ``routing_logits`` (and, for bias-aware
-      methods like DeepSeekV3/MiniMax2, ``routing_bias``); the kernel computes the top-k selection
+      methods like DeepSeekV3/MiniMax2/LogitBiasSigmoid, ``routing_bias``); the kernel computes the top-k selection
       itself per ``RoutingConfig.method``.  ``topk_ids`` / ``topk_weights`` stay ``None`` — the
       runner allocates internal kernel-filled buffers, and the routing result is not surfaced
       back through the pack (routing replay is a separate, future capability). TRTLLM FP4,

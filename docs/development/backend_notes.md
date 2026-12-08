@@ -253,6 +253,77 @@ non-empty inputs and synchronizes with the CPU. Validate new routing data before
 capture. The default checks metadata only; `skip_check=True` bypasses both
 metadata and routing-value checks, even when `validate_indices=True`.
 
+## SM120 specialized SSD prefill: precision and allocation
+
+`SSDCombined(backend="specialized")` (and `backend="auto"` on SM120) serves
+`chunk_size=128`, `headdim=64`, `dstate=128`, `ngroups=8`, 64 or 128 heads,
+BF16 input and output, `dt_softplus=True`, no `z`, batch dimension 1. The
+native module has two entries and neither takes a workspace: `run` (one
+sequence, zero initial state, no final state, BF16 `dt_bias`, contiguous
+operands) and `run_seq` (everything else below). The Python wrapper picks the
+entry per call.
+
+Served call forms:
+
+- one sequence, or several packed sequences through `cu_seqlens` (int32
+  offsets on the device, read at execution time, so a captured graph follows
+  the offsets present at replay; an empty sequence keeps its state);
+- dense per-sequence `initial_states` `[num_seqs, nheads, 64, 128]`
+  (constructor `has_initial_states=True`) and `return_final_states=True`,
+  which returns a new tensor of that shape; state dtype BF16 or FP32;
+- BF16 or FP32 `dt_bias`;
+- `x`, `dt`, `B`, `C` contiguous, or token-strided views whose trailing
+  dimensions are contiguous (last-axis slices of one `[1, seqlen, width]`
+  projection or activation). The kernel reads such views in place. For `x`,
+  `B` and `C` the token stride and the first element must be 16-byte aligned.
+
+Raising `NotImplementedError` with a reason: caller-owned `final_states`,
+state slots and flags, `null_slot_id`, the `seq_idx` / `chunk_indices` /
+`chunk_offsets` triple, `seq_chunk_cumsum`, checkpoints, batch > 1, FP16
+state, `z`, `dt_softplus=False`, a non-default `dt_limit`.
+
+Precision. The SSM state is accumulated in FP32 registers and the products
+are BF16 `mma.sync` with FP32 accumulation, the precision class of the
+reference chunk scan (`tests/mamba/triton_reference/ssd_combined.py`). There
+is no certificate, no FP64 path and no repair pass. Three things go beyond
+single BF16 operands: the state a later 64-row window reads is passed as two
+BF16 planes (rounded value and rounding residual); the 128-head kernel also
+carries its scores as two planes; and a head with a step above 4096 or a
+chunk whose cumulative log-decay exceeds 65536 in magnitude (128 heads: also
+a window whose score error bound is too large) is recomputed in FP32 inside
+the same launch, in the block's shared memory. `dt = softplus(dt + dt_bias)`
+is `log(exp(z) + 1)` in FP32 with `z` itself above 20, as in the reference,
+in the 64-head kernel, and `log1p(exp(z))` in the 128-head kernel, whose
+residual plane uses the low bits. The tests hold the backend to the
+reference's error on every tested input class, not to FP64.
+
+Allocation. A call is one kernel launch on the caller's current stream. The
+kernel uses its own shared memory (about 99 KiB per block) and no device
+allocation; the module keeps no pool and no per-call or per-graph state.
+What a call allocates is the wrapper's, through the Torch allocator:
+
+| Tensor | When | Bytes |
+|---|---|---|
+| output `[1, seqlen, nheads, 64]` BF16 | `out` not passed | `seqlen * nheads * 128` |
+| final states `[num_seqs, nheads, 64, 128]` | `return_final_states=True` | `num_seqs * nheads * 16384` (BF16) or `* 32768` (FP32) |
+| contiguous copy of `x`, `dt`, `B` or `C` | only for a view the kernel cannot read in place (a transposed layout, an element-strided last axis, an unaligned token stride) | the tensor's size; counted in `strided_input_copies` |
+
+Under CUDA-graph capture these allocations happen once, at capture, and the
+captured graph keeps them for its lifetime and rewrites them on every replay;
+replays allocate nothing. A captured call that passes `out` and contiguous or
+in-place views retains only its final-state tensor, if it asks for one. Size
+a retained graph as the sum of the rows above over its captured calls.
+
+First use. The module JIT-builds for `sm_120a` (CUDA 13.3 or newer toolkit)
+and the first call of each native entry (plain, sequence/state, and
+sequence/state with strided views) sets up its launch state, so that call
+must not run under capture: an unwarmed entry is refused with
+`capture_unwarmed`. `flashinfer.mamba.specialized_ssd_prefill_warmup(nheads,
+device)` runs all three. The first successful submission binds the module to
+its CUDA device; other devices are refused in that process. The 128-head
+kernel is a cooperative launch of 136 blocks at one block per SM and needs
+that many SMs.
+
 ## SM90 FP4 MegaMoE
 
 For SM90 NVFP4 fused/split and MXFP4 fused MegaMoE, use
@@ -282,7 +353,7 @@ alias `kv_dtype`. `BlockSparseTSWrapper.plan()` instead accepts `k_data_type`,
 `v_data_type`, and the common-KV alias `kv_data_type`. Use the names for the
 specific wrapper.
 
-### H100 D256 paged admission
+### H100 / H200 D256 paged admission
 
 The expanded NHD layout and page sizes 32/64/128 apply only to causal
 attention. Noncausal admission retains HND with page size 16; combining these
@@ -292,7 +363,9 @@ On H100 80GB HBM3 with 132 SMs, BF16 or FP16 D256 auto may select cuDNN
 with HND or NHD KV storage and page sizes 16/32/64/128 when the native planner
 selects FA3. The existing short-query FA2 domain is
 retained. The domain covers batches 1–32, query heads 16–48, GQA groups 1/2/4/8/16,
-maximum Q 65–16384 and maximum KV at most 32768. Actual positive Q/KV lengths
+maximum Q 65–16384 and maximum KV at most 131072 for causal attention (32768
+for noncausal). H200 (132 SMs) shares the causal domain; noncausal admission and
+other Hopper parts (H20, H100 PCIe, H200 NVL) are not qualified. Actual positive Q/KV lengths
 must already be on CPU, satisfy Q≤KV per request, match the declared maxima,
 and use physical query offsets as the valid query lengths. Independent masks
 and device-only metadata do not extend admission. Admission also requires at

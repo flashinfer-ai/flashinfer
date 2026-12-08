@@ -18,7 +18,12 @@ import importlib
 import warnings
 
 # Unified MoE API
-from .api import (  # noqa: F401
+from .backends.colonels.tactics import get_colonels_tactics as get_colonels_tactics
+from .api import (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
+    ColonelsTactic,
+    ClampedReLU2,  # noqa: F401
     # Typed activation values
     ActivationConfig,
     GELU,
@@ -92,6 +97,7 @@ from .api import (  # noqa: F401
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
+    SpecializedMoEConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
@@ -366,6 +372,11 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "ColonelsBf16Config",
+    "ColonelsFp8BlockConfig",
+    "ColonelsTactic",
+    "ClampedReLU2",
+    "get_colonels_tactics",
     "alphamoe_fp8_block_scale_aligned_moe",
     "alphamoe_interleave_gated_weights",
     # Typed activation values
@@ -497,6 +508,7 @@ __all__ = [
     "SM12xNvfp4Runner",
     "SpecializedFp8BlockSmallTConfig",
     "SpecializedFp8BlockSmallTRunner",
+    "SpecializedMoEConfig",
     "TrtllmBf16Config",
     "TrtllmFp4Config",
     "TrtllmFp8BlockConfig",

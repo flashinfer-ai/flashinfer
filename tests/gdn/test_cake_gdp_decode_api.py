@@ -61,6 +61,7 @@ PARAMETERS = (
     "output_state_indices",
     "rand_seed",
     "philox_rounds",
+    "lower_bound",
 )
 
 
@@ -100,7 +101,8 @@ def test_function_is_exported() -> None:
 def test_signature_follows_gated_delta_rule_mtp() -> None:
     """The facade takes the parameters of ``flashinfer.gated_delta_rule_mtp`` in its order and with its
     defaults (``k`` / ``v`` / ``b`` carry the Householder axis), then the stochastic rounding of an FP16 pool
-    (``rand_seed`` None: round to nearest even; ``philox_rounds`` 10, as FlashInfer's Mamba kernels)."""
+    (``rand_seed`` None: round to nearest even; ``philox_rounds`` 10, as FlashInfer's Mamba kernels) and the
+    decay's ``lower_bound`` (None: no bound)."""
     signature = inspect.signature(cake_gated_delta_product_mtp)
     assert tuple(signature.parameters) == PARAMETERS
     defaults = {
@@ -117,6 +119,7 @@ def test_signature_follows_gated_delta_rule_mtp() -> None:
         "output_state_indices": None,
         "rand_seed": None,
         "philox_rounds": 10,
+        "lower_bound": None,
     }
     assert inspect.signature(backend.cake_gated_delta_product_mtp) == signature
     supported = inspect.signature(is_cake_gdp_supported).parameters["state_dtype"]

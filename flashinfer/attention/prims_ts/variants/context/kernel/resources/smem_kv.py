@@ -42,6 +42,7 @@ from ..device.common import (
 )
 from .....device.placeholders import placeholder_smem_array
 from .....device.stage import WorkStage
+from .....device.task import consumer_work_stage
 from typing import Any, Optional
 
 
@@ -891,7 +892,7 @@ class SmemPageOffsetsKvResource(MemoryResource):
         cfg = self.cfg
         pages_per_tile = cfg.kv_tile_n // cfg.num_tokens_per_page
         window_entries = cfg.page_table_window_entries
-        stage_idx = self.state_src.consumer_work_stage
+        stage_idx = consumer_work_stage(self)
         group_page_idx = (tile_idx * Int32(pages_per_tile)) & Int32(window_entries - 1)
         offset = stage_idx * Int32(window_entries) + group_page_idx
         if cutlass.const_expr(pages_per_tile <= 8):

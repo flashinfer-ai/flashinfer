@@ -50,14 +50,16 @@ def _reference(
     eps: float,
     gain_center: float,
     weight_before_norm: bool,
+    topk_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_tokens = expanded_idx_to_permuted_idx.shape[0]
+    hidden_size = norm_weight.shape[-1]
     indices = expanded_idx_to_permuted_idx.reshape(-1).long()
     valid = (indices >= 0) & (indices < gemm2_permuted.shape[0])
     rows = gemm2_permuted.index_select(
         0, indices.clamp(0, gemm2_permuted.shape[0] - 1)
-    )[:, :HIDDEN_SIZE]
-    rows = rows.view(num_tokens, TOPK, HIDDEN_SIZE)
+    )[:, :hidden_size]
+    rows = rows.view(num_tokens, TOPK, hidden_size)
     rows.masked_fill_(~valid.view(num_tokens, TOPK, 1), 0)
     # Bound oracle memory while enforcing rank order rather than NCCL's tree.
     reduced = torch.empty_like(rows)
@@ -70,17 +72,30 @@ def _reference(
             total += peer.float()
         reduced[start : start + 32] = total.bfloat16()
     rows = reduced.float()
+    valid_expert = None
+    if norm_weight.ndim == 2:
+        assert topk_ids is not None
+        num_local_experts = norm_weight.shape[0]
+        valid_expert = (topk_ids >= 0) & (topk_ids < num_local_experts)
+        safe_ids = topk_ids.clamp(0, num_local_experts - 1).long()
+        scale = norm_weight[safe_ids].float() + gain_center
+        scale = scale.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
+    else:
+        scale = norm_weight.float() + gain_center
     if weight_before_norm:
-        rows *= norm_weight.float() + gain_center
+        rows *= scale
     inv_rms = torch.rsqrt(rows.square().mean(dim=-1, keepdim=True) + eps)
     normalized = rows * inv_rms
     if not weight_before_norm:
-        normalized *= norm_weight.float() + gain_center
+        normalized *= scale
     result = torch.zeros_like(normalized[:, 0])
     for expert in range(TOPK):
-        result += normalized[:, expert] * expert_weights[:, expert].float().unsqueeze(
+        contrib = normalized[:, expert] * expert_weights[:, expert].float().unsqueeze(
             -1
         )
+        if valid_expert is not None:
+            contrib = contrib.masked_fill(~valid_expert[:, expert].unsqueeze(-1), 0.0)
+        result += contrib
     return result.bfloat16()
 
 
@@ -125,6 +140,7 @@ def _make_permuted(
     partial_rows: torch.Tensor,
     *,
     seed: int,
+    pad_cols: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scatter logical rows into a padded physical GEMM2 buffer.
 
@@ -132,10 +148,11 @@ def _make_permuted(
     any implementation that reads a fallback row and tries to mask it later.
     """
     num_tokens = partial_rows.shape[0]
+    hidden_size = partial_rows.shape[2]
     num_logical_rows = num_tokens * TOPK
     num_rows = num_logical_rows + EXTRA_ROWS
     gemm2_permuted = torch.full(
-        (num_rows, HIDDEN_SIZE_PADDED),
+        (num_rows, hidden_size + pad_cols),
         float("nan"),
         dtype=partial_rows.dtype,
         device=partial_rows.device,
@@ -147,8 +164,8 @@ def _make_permuted(
         ]
         + 1
     )
-    gemm2_permuted[physical_rows, :HIDDEN_SIZE] = partial_rows.reshape(
-        num_logical_rows, HIDDEN_SIZE
+    gemm2_permuted[physical_rows, :hidden_size] = partial_rows.reshape(
+        num_logical_rows, hidden_size
     )
     return gemm2_permuted, physical_rows.to(torch.int32).view(num_tokens, TOPK)
 
@@ -1153,4 +1170,375 @@ def test_tp_moe_finalize_rmsnorm_backend_keyword() -> None:
             gain_center=0.0,
             weight_before_norm=False,
             backend="cake",
+        )
+
+
+def _per_expert_h8192_worker(
+    local_rank: int,
+    master_port: int | None,
+    world_size: int,
+    path: str,
+    weight_before_norm: bool,
+) -> None:
+    _init_group(local_rank, master_port, world_size)
+    module = importlib.import_module("flashinfer.comm.tp_moe_finalize_rmsnorm")
+    selector = module._select_path
+    crossover_fn = module._token_crossover
+    hidden_size = 8192
+    num_local_experts = 32
+    try:
+        if path == "token1":
+            module._token_crossover = lambda nsm: 1
+        elif path != "auto":
+            module._select_path = lambda *_: path
+        assert init_tp_moe_finalize_rmsnorm(backend="auto", hidden_size=hidden_size)
+
+        device = torch.device("cuda", local_rank)
+        rank = dist.get_rank()
+        crossover = module._token_crossover(module._WS.nsm)
+        tokens = dict.fromkeys(
+            n
+            for n in (
+                1,
+                3,
+                7,
+                8,
+                crossover - 1,
+                crossover,
+                crossover + 1,
+                33,
+                65,
+                module._WS.nsm,
+                module._WS.nsm + 1,
+                512,
+                1025,
+            )
+            if n > 0
+        )
+        tokens = [*tokens, 33, 2]
+        gain = 1.0 if weight_before_norm else 0.0
+        scale_gen = torch.Generator(device=device).manual_seed(31000)
+        expert_bias = torch.linspace(
+            -0.75, 1.35, num_local_experts, dtype=torch.float32, device=device
+        ).unsqueeze(1)
+        norm_scales = (
+            expert_bias
+            + 0.5
+            + torch.rand(
+                (num_local_experts, hidden_size),
+                dtype=torch.float32,
+                device=device,
+                generator=scale_gen,
+            )
+            * 0.0078125
+            + 0.001234567
+        ).contiguous()
+
+        for num_tokens in tokens:
+            shared = torch.Generator(device=device).manual_seed(32000 + num_tokens)
+            local = torch.Generator(device=device).manual_seed(33000 + rank)
+            partial = torch.randn(
+                num_tokens,
+                TOPK,
+                hidden_size,
+                dtype=torch.bfloat16,
+                device=device,
+                generator=local,
+            )
+            partial[0] *= 1e-4
+            rows, indices = _make_permuted(partial, seed=34000 + rank)
+            # Rank 0 invalidates one physical slot while peers keep valid rows;
+            # all ranks also share invalid physical slots.
+            if rank == 0:
+                indices[0, 3] = -1
+            indices[0, 0] = -1
+            indices[-1, -1] = rows.shape[0]
+
+            topk_ids = torch.randint(
+                0,
+                num_local_experts,
+                (num_tokens, TOPK),
+                dtype=torch.int32,
+                device=device,
+                generator=shared,
+            )
+            # Duplicate expert IDs on token 0 and masked logical slots whose
+            # valid physical rows contain NaN.
+            topk_ids[0, 1] = topk_ids[0, 0]
+            topk_ids[0, 5] = topk_ids[0, 0]
+            topk_ids[0, 2] = -1
+            rows[int(indices[0, 2].item()), :hidden_size] = float("nan")
+            topk_ids[-1, 6] = num_local_experts
+            rows[int(indices[-1, 6].item()), :hidden_size] = float("nan")
+
+            weights = torch.rand(
+                num_tokens,
+                TOPK,
+                device=device,
+                generator=shared,
+                dtype=torch.float32,
+            )
+            weights /= weights.sum(-1, keepdim=True)
+            out = torch.empty(
+                num_tokens, hidden_size, device=device, dtype=torch.bfloat16
+            )
+
+            def call():
+                tp_moe_finalize_rmsnorm(
+                    rows,
+                    weights,
+                    indices,
+                    norm_scales,
+                    out,
+                    eps=1e-6,
+                    gain_center=gain,
+                    weight_before_norm=weight_before_norm,
+                    topk_ids=topk_ids,
+                )
+
+            def check():
+                expected = _reference(
+                    rows,
+                    indices,
+                    weights,
+                    norm_scales,
+                    1e-6,
+                    gain,
+                    weight_before_norm,
+                    topk_ids=topk_ids,
+                )
+                assert torch.isfinite(out).all()
+                _assert_model_close(
+                    out,
+                    expected,
+                    context=f"h8192 {path=} {num_tokens=} {weight_before_norm=} {rank=}",
+                )
+                rank0 = out.clone()
+                dist.broadcast(rank0, src=0)
+                assert torch.equal(out, rank0), (
+                    f"rank disagreement: {path=} {num_tokens=}"
+                )
+
+            call()
+            check()
+            key = module._program_key(
+                num_tokens,
+                rows,
+                weights,
+                weight_before_norm,
+                1e-6,
+                gain,
+                per_expert_norm=True,
+            )
+            built = module._PROGRAMS[key].path
+            selected = module._select_path(num_tokens, module._WS.nsm)
+            assert built == selected, (
+                f"h8192 {path=} {num_tokens=}: built {built}, expected {selected}"
+            )
+
+            # Verify CUDA Graph replay reads mutated topk_ids dynamically.
+            if num_tokens in (1, 17, 33, module._WS.nsm + 1):
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    call()
+                prev_out = out.clone()
+                for replay in range(3):
+                    new_topk = torch.randint(
+                        0,
+                        num_local_experts,
+                        (num_tokens, TOPK),
+                        dtype=torch.int32,
+                        device=device,
+                        generator=shared,
+                    )
+                    new_topk[0, 1] = new_topk[0, 0]
+                    if replay == 0:
+                        new_topk[0, 2] = -1
+                        new_topk[-1, 6] = num_local_experts
+                    else:
+                        new_topk[0, 4] = -1
+                    topk_ids.copy_(new_topk)
+                    if replay > 0:
+                        partial.normal_(generator=local)
+                        new_rows, new_indices = _make_permuted(
+                            partial, seed=35000 + rank + replay
+                        )
+                        if rank == 0:
+                            new_indices[0, 3] = -1
+                        new_rows[int(new_indices[0, 4].item()), :hidden_size] = float(
+                            "nan"
+                        )
+                        rows.copy_(new_rows)
+                        indices.copy_(new_indices)
+                    graph.replay()
+                    check()
+                    if replay == 0:
+                        assert not torch.equal(out, prev_out), (
+                            "mutating topk_ids before graph replay must change output"
+                        )
+                del graph
+
+        # Verify FP32 scale precision and the single BF16 conversion point.
+        if not weight_before_norm:
+            prec_tokens = 8
+            shared = torch.Generator(device=device).manual_seed(36000)
+            p_rows_local = torch.randn(
+                prec_tokens,
+                TOPK,
+                hidden_size,
+                dtype=torch.bfloat16,
+                device=device,
+                generator=shared,
+            )
+            p_rows_rank = p_rows_local if rank == 0 else torch.zeros_like(p_rows_local)
+            p_gemm2, p_idx = _make_permuted(p_rows_rank, seed=36100 + rank)
+            p_topk = torch.randint(
+                0,
+                num_local_experts,
+                (prec_tokens, TOPK),
+                dtype=torch.int32,
+                device=device,
+                generator=shared,
+            )
+            p_weights = torch.full(
+                (prec_tokens, TOPK), 1.0 / TOPK, dtype=torch.float32, device=device
+            )
+            p_scales = (
+                torch.full(
+                    (num_local_experts, hidden_size),
+                    1.0 + 0.00390625 * 0.49,
+                    dtype=torch.float32,
+                    device=device,
+                )
+                * (
+                    1.0
+                    + torch.arange(
+                        num_local_experts, dtype=torch.float32, device=device
+                    ).unsqueeze(1)
+                    * 0.13
+                )
+            ).contiguous()
+            p_out = torch.empty(
+                prec_tokens, hidden_size, dtype=torch.bfloat16, device=device
+            )
+            tp_moe_finalize_rmsnorm(
+                p_gemm2,
+                p_weights,
+                p_idx,
+                p_scales,
+                p_out,
+                eps=1e-6,
+                gain_center=0.0,
+                weight_before_norm=False,
+                topk_ids=p_topk,
+            )
+            ref_fp32 = _reference(
+                p_gemm2, p_idx, p_weights, p_scales, 1e-6, 0.0, False, topk_ids=p_topk
+            )
+            ref_bf16 = _reference(
+                p_gemm2,
+                p_idx,
+                p_weights,
+                p_scales.bfloat16().float(),
+                1e-6,
+                0.0,
+                False,
+                topk_ids=p_topk,
+            )
+            assert torch.count_nonzero(ref_fp32 != ref_bf16) > 0
+            err_fp32 = (p_out.float() - ref_fp32.float()).norm()
+            err_bf16 = (p_out.float() - ref_bf16.float()).norm()
+            assert err_fp32 < err_bf16
+
+            c_tokens = 4
+            c_partial = torch.zeros(
+                c_tokens, TOPK, hidden_size, dtype=torch.bfloat16, device=device
+            )
+            if rank == 0:
+                c_partial[:, :, 0::2] = 1.0
+                c_partial[:, :, 1::2] = 2.0
+            elif rank in (1, 2, 3):
+                c_partial[:, :, 0::2] = 0.003
+            c_gemm2, c_idx = _make_permuted(c_partial, seed=37000 + rank)
+            c_topk = torch.zeros(c_tokens, TOPK, dtype=torch.int32, device=device)
+            c_weights = torch.full(
+                (c_tokens, TOPK), 1.0 / TOPK, dtype=torch.float32, device=device
+            )
+            c_scales = torch.full(
+                (num_local_experts, hidden_size),
+                100.0,
+                dtype=torch.float32,
+                device=device,
+            )
+            c_out = torch.empty(
+                c_tokens, hidden_size, dtype=torch.bfloat16, device=device
+            )
+            tp_moe_finalize_rmsnorm(
+                c_gemm2,
+                c_weights,
+                c_idx,
+                c_scales,
+                c_out,
+                eps=1e-6,
+                gain_center=0.0,
+                weight_before_norm=False,
+                topk_ids=c_topk,
+            )
+            ref_single_bf16 = _reference(
+                c_gemm2, c_idx, c_weights, c_scales, 1e-6, 0.0, False, topk_ids=c_topk
+            )
+            step_rows = torch.zeros(
+                c_tokens, TOPK, hidden_size, dtype=torch.bfloat16, device=device
+            )
+            step_rows[:, :, 0::2] = 1.0
+            step_rows[:, :, 1::2] = 2.0
+            step_f32 = step_rows.float()
+            step_norm = (
+                step_f32
+                * torch.rsqrt(step_f32.square().mean(dim=-1, keepdim=True) + 1e-6)
+                * 100.0
+            )
+            ref_per_rank_bf16 = (
+                (step_norm * c_weights.unsqueeze(-1)).sum(dim=1).bfloat16()
+            )
+            assert torch.count_nonzero(ref_single_bf16 != ref_per_rank_bf16) > 0
+            err_single = (c_out.float() - ref_single_bf16.float()).norm()
+            err_step = (c_out.float() - ref_per_rank_bf16.float()).norm()
+            assert err_single < err_step
+    finally:
+        module._select_path = selector
+        module._token_crossover = crossover_fn
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("path", ["auto", "expert", "token", "token1"])
+@pytest.mark.parametrize("weight_before_norm", [False, True])
+def test_tp_moe_finalize_rmsnorm_hidden8192_per_expert_fp32(
+    world_size: int, path: str, weight_before_norm: bool
+) -> None:
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("TP MoE finalize requires SM100, SM103, or SM107")
+    if "LOCAL_RANK" in os.environ:
+        if int(os.environ["WORLD_SIZE"]) != world_size:
+            pytest.skip("different torchrun world size")
+        _run_env_worker(
+            _per_expert_h8192_worker,
+            (
+                int(os.environ["LOCAL_RANK"]),
+                None,
+                world_size,
+                path,
+                weight_before_norm,
+            ),
+        )
+    else:
+        if torch.cuda.device_count() < world_size:
+            pytest.skip(f"{world_size} GPUs are required")
+        mp.spawn(
+            _per_expert_h8192_worker,
+            args=(_free_port(), world_size, path, weight_before_norm),
+            nprocs=world_size,
         )
