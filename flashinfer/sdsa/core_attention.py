@@ -65,6 +65,7 @@ def core_attention_nvfp4(
     out: Optional[torch.Tensor] = None,
     lse: Optional[torch.Tensor] = None,
     lengths: Optional[torch.Tensor] = None,
+    shared_block_table: bool = False,
 ) -> torch.Tensor:
     r"""SDSA core attention over an NVFP4 KV cache, computed in FP8.
 
@@ -123,6 +124,12 @@ def core_attention_nvfp4(
         int32 ``[rows]``, with ``lse``: each row's count of valid keys (the first entries
         of ``positions``). Cake skips the tiles past it.
 
+    shared_block_table : bool
+        With a one-row ``block_table``: every row is its own request and all rows
+        read pages through that one table (``positions`` are then positions in
+        the table's page space, e.g. pool slots with an identity table). Decode
+        kernel only (Cake ``mtp0`` on sm103, needs ``lse``); other targets raise.
+
     Returns
     -------
     torch.Tensor
@@ -157,7 +164,16 @@ def core_attention_nvfp4(
         and positions.shape[1] == _CAKE_TOP_K
     ):
         batch = block_table.shape[0]
-        kernel = _cake.select_kernel(target, rows // batch, batch)
+        if shared_block_table:
+            kernel = _cake.select_kernel(target, 1, rows)
+        else:
+            kernel = _cake.select_kernel(target, rows // batch, batch)
+    if shared_block_table and (
+        block_table.shape[0] != 1 or lse is None or kernel != _cake.MTP0
+    ):
+        raise ValueError(
+            "shared_block_table needs a one-row block_table, lse, and the Cake mtp0 kernel (sm103, 32 heads, top_k 2048)"
+        )
     # The kernels' module is loaded (built on first use) only for a call routed to one.
     if lse is not None and kernel not in (_cake.MTP0, _cake.PREFILL):
         kernel = _cake.TRTLLM_GEN  # only mtp0 and sm103 prefill write the LSE

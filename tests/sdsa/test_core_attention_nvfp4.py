@@ -631,3 +631,41 @@ def test_lse(case, with_lengths):
         # FP8 rounding of K and P moves the LSE by a few hundredths of a bit
         assert (got - want).abs().max() < 0.3, float((got - want).abs().max())
     assert_close(case, a, out)
+
+
+def test_shared_block_table():
+    """One shared identity table + pool slots as positions gives the per-request result (DCP rank call shape)."""
+    if _target_module() != "sm103":
+        pytest.skip("shared_block_table runs the sm103 mtp0 kernel")
+    a = make_inputs(decode(150, 2, 600))
+    rows_total = a["query"].shape[0]
+    bt, pos = a["block_table"], a["positions"]
+    req = torch.arange(rows_total, device="cuda") // (rows_total // bt.shape[0])
+    page = torch.gather(bt[req].long(), 1, (pos.clamp(min=0) // 64).long())
+    slots = (
+        torch.where(pos >= 0, page * 64 + pos % 64, pos).to(torch.int32).contiguous()
+    )
+    lengths = (pos >= 0).sum(dim=1, dtype=torch.int32)
+    ident = torch.arange(a["kv_cache"].shape[0], dtype=torch.int32, device="cuda")[
+        None, :
+    ].contiguous()
+    ws = _workspace(torch.cuda.current_device())
+    outs = []
+    for p, t, kw in ((pos, bt, {}), (slots, ident, {"shared_block_table": True})):
+        out = torch.zeros_like(a["query"], dtype=torch.bfloat16)
+        lse = torch.empty((rows_total, HEADS), device="cuda")
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            p,
+            t,
+            ws,
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            out=out,
+            lse=lse,
+            lengths=lengths,
+            **kw,
+        )
+        outs.append((out, lse))
+    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
