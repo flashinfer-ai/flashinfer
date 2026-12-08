@@ -667,6 +667,7 @@ def get_kernel_code(kspec: FMHAv2KernelSpec, kname: str, lname: str) -> Optional
     local_ns_close = ""
 
     tmp = dict(locals(), **asdict(kspec))
+    tmp["copyright"] = copyright
 
     template_dir = jit_env.FLASHINFER_CSRC_DIR / "fmha_v2" / "templates"
     if effective_sm < 90:
