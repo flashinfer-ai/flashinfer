@@ -37,8 +37,20 @@ ONE_CTA = cake_program.CakeProgram(
     ),
     targets=("sm_100a", "sm_103a", "sm_107a"),
     compile_options=(
-        ("sm_100a", ("--fmad=true", "-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",)),
-        ("sm_103a", ("--fmad=true", "-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",)),
+        (
+            "sm_100a",
+            (
+                "--fmad=true",
+                "-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",
+            ),
+        ),
+        (
+            "sm_103a",
+            (
+                "--fmad=true",
+                "-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",
+            ),
+        ),
         ("sm_107a", ("-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",)),
     ),
     args=(
@@ -74,7 +86,9 @@ SPLIT = cake_program.CakeProgram(
         "cake_concat_mla_k_binding.cu",
     ),
     targets=("sm_107a",),
-    compile_options=(("sm_107a", ("-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_1e22ce3ebf0f18dbe15f",)),),
+    compile_options=(
+        ("sm_107a", ("-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_1e22ce3ebf0f18dbe15f",)),
+    ),
     args=(
         "k",
         "k_nope",
