@@ -4668,6 +4668,17 @@ def trtllm_batch_decode_with_kv_cache(
 
     workspace_buffer : torch.Tensor
         Workspace used for trtllm-gen softmax stats/scratch or xqa scratch.
+        The workspace holds LSE statistics only when ``lse`` or ``return_lse`` is used.
+        The statistics take
+        ``8 * num_qo_heads * batch_size * round_up(max_q_len, 256)`` bytes plus a 1 MiB guard.
+        The remaining space holds partial results when a KV sequence is split across CTAs
+        and reduced through global memory. For the default one-wave split, the shipped
+        kernels need at most ``num_sms * 128 * (8 + 2 * min(head_dim, 256))`` bytes for
+        those partial results (4.8 MiB for head dim 128 on 148 SMs).
+
+        The opt-in multi-wave split can require more space. If it does not fit,
+        decode retries with the default split. An undersized workspace for the
+        default split raises ``RuntimeError``.
 
     block_tables : torch.Tensor
         Page table of kv cache. Must be contiguous for the ``trtllm-gen`` backend.
