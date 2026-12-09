@@ -225,6 +225,20 @@ page IDs and the four-token-interleaved NVFP4 V scales; a linear scale array
 of the same shape is not interchangeable. FP8-only and NVFP4-only attention
 continue to use their existing APIs.
 
+The Triton kernels emit PTX 9.4. If Triton's bundled Blackwell assembler
+rejects it, select CUDA 13.4 or newer before starting the Python process.
+For example, to install only the assembler tooling in a separate directory
+on Linux (use a wheel matching the host CPU architecture):
+
+.. code-block:: bash
+
+    python -m pip install --only-binary=:all: --no-deps --target ./cuda-tools nvidia-cuda-nvcc==13.4.92
+    export TRITON_PTXAS_BLACKWELL_PATH="$(pwd)/cuda-tools/nvidia/cu13/bin/ptxas"
+    "$TRITON_PTXAS_BLACKWELL_PATH" --version
+
+An existing toolkit's absolute ``ptxas`` path works too. This setting selects
+the Triton assembler; it does not replace the CUDA runtime or driver.
+
 
 SM120 NVFP4 Attention
 ---------------------
