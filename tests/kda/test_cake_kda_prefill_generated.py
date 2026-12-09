@@ -847,9 +847,18 @@ def test_merging_correction_builds_reduce_into_the_composite():
 
 
 def _with_gathered_indices(plan):
-    """``plan`` with the window-index arguments before its workspace entries."""
-    body = [entry for entry in plan if entry[0] not in ("workspace", "grid")]
-    rest = [entry for entry in plan if entry[0] in ("workspace", "grid")]
+    """``plan`` with the window-index arguments before ``state_indices64`` and workspace entries."""
+    body = [
+        entry
+        for entry in plan
+        if entry[0] not in ("workspace", "grid")
+        and entry != ["buffer", "state_indices64"]
+    ]
+    rest = [
+        entry
+        for entry in plan
+        if entry[0] in ("workspace", "grid") or entry == ["buffer", "state_indices64"]
+    ]
     return [*body, *GATHERED_INDEX_ARGS, *rest]
 
 
