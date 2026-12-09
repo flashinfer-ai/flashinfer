@@ -3722,6 +3722,7 @@ def test_wrapper_shared_buffers_require_cuda_graph(monkeypatch):
         _make_cpu_wrapper(monkeypatch, use_cuda_graph=False, shared_output=output)
 
 
+@pytest.mark.gpu_resources(count=2)
 @sm120_required
 @cuda_13_required
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")

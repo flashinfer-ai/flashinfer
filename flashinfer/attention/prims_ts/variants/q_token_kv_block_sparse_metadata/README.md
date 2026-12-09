@@ -48,7 +48,8 @@ out = wrapper.run(q, (k, v), block_table, indexer_block_ids, seq_lens=seq_lens)
 | API | Use |
 | --- | --- |
 | `QTokenKvBlockSparsePagedTSWrapper` | `plan()` fixes capacity outside capture; `run()` rebuilds routes from live indexer output |
-| `get_q_token_kv_block_sparse_workspace_size` | Bytes for route metadata plus disjoint attention scratch |
+| `get_q_token_kv_block_sparse_workspace_size` | Bytes for one plan's route metadata plus disjoint attention scratch (tensor or scalar form) |
+| `get_q_token_kv_block_sparse_max_workspace_size` | Upper-bound shared workspace bytes across group sizes, route counts, and split-KV regimes |
 | `q_token_kv_block_sparse_attention_with_paged_kv_cache` | Eager plan-plus-run; not capturable; infers `page_size` from the cache |
 | `suggest_q_token_kv_block_sparse_group_size`, `validate_q_token_kv_block_sparse_group_size`, `make_q_token_kv_block_sparse_qo_indptr` | Group-size helpers, exported from `prims_ts.decode` |
 
@@ -63,7 +64,7 @@ out = wrapper.run(q, (k, v), block_table, indexer_block_ids, seq_lens=seq_lens)
 | `kv_block_size` | 4, 8, 16, 32, 64, 128 (semantic indexer block) |
 | `page_size` | Positive multiple of 4; blocks may cross pages, resolved per fragment of `gcd(kv_block_size, page_size)` tokens |
 | Head dim | 64, 128, 192, 256 |
-| Dtypes | Matching FP16 or BF16 Q/K/V/O; FP8-E4M3 Q/K/V with FP16/BF16 O; D256 NVFP4 K/V (`torch.uint8`) with BF16 or FP8 Q and BF16 O |
+| Dtypes | Matching FP16 or BF16 Q/K/V/O; FP8-E4M3 Q/K/V with FP16/BF16 O; D256 NVFP4 K/V (`torch.uint8`) with BF16 or FP8 Q and BF16 O; D256 BF16 Q with FP8-E4M3 K/V and BF16 O |
 | `group_size` G | 1-8, 16, 32 with `G * Hq/Hkv <= 128`; G16/G32 need packed Q and fragments of at most 16 tokens |
 | Mask | Causal, no sliding window |
 | Tiles | KV128; Swaps up to Q32 rows, Keeps Q64/Q128 |
@@ -86,12 +87,33 @@ in-kernel Cluster-DSMEM (`S = 2..8`, and `S = 16` for direct G1), adaptive
 water-filling, or ordinary 1-pass L2 reduction (for eligible `S > 8` up to
 `32`); non-split launches write outputs directly without a reducer.
 
+D256 also accepts FP8 E4M3 K/V (`torch.float8_e4m3fn`, separate HND caches
+`[pages, Hkv, page_size, D]`, no `kv_scale_factors`) with BF16 Q and BF16
+output. E4M3 is the second transform-KV storage dtype: every E4M3 value is a
+BF16 value, so the task expands each 128-channel E4M3 band of a KV128 tile
+(the loader's SW128 band layout, 16 KB) into one BF16 D128-band SMEM stage of
+the Keeps recipe, and QK and PV run the BF16 route's MMAs with FP32
+accumulation. The sparse policy takes the one-instance Keeps recipe for it,
+as for BF16 Q over NVFP4. Against the BF16 route over the upcast cache the
+result is bit-identical where that route takes the same recipe (more than
+`SWAPS_MAX_ROWS_D256` = 16 Q rows per KV head). With fewer rows that route
+takes a Swaps recipe, which rounds intermediate values differently: about
+half the output elements then differ, by at most two BF16 ulps of the largest
+output in the measured geometries, and both results are about equally close
+to the FP32 reference. The caller composes per-tensor FP8 dequantization scales as for FP8
+Q/K/V: the K scale multiplies `sm_scale`, the V scale is `v_scale`. The
+combination is qualified for fixed queries of at most 64 Q rows per KV head
+(one Q64 Keeps tile); FP16 Q, other head dimensions, packed queries and wider
+groups are refused by `plan()`.
+
 ## Lifecycle and ownership
 
 `plan()` binds the single caller-owned byte workspace and fixes `batch_size`,
 `group_size`, head geometry, `block_topk`, `max_seq_len_kv`, dtypes, Q layout
-and `split_kv`. The first eager `run()` binds the tensor ABI, compiles the
-kernels and initializes split-KV state; capture only later runs. Pass the same
+and `split_kv`. The first `run()` binds the tensor ABI and compiles the
+kernels. It may be captured once the same configuration has run eagerly on
+the workspace (as in a capture warmup); preparation is then host-only. K/V are
+launch arguments, so one preparation serves every layer. Pass the same
 `group_size`, `split_kv`, `share_pattern_across_kv_heads` and
 `count_current_block_in_topk` to workspace sizing and `plan()`.
 
@@ -103,13 +125,16 @@ kernels and initializes split-KV state; capture only later runs. Pass the same
 - Request-aligned fixed Q may pass `seq_lens` (`[B]`, including the `Nq * G`
   queries) instead of `token_to_request` and `query_positions`. Nonpositive
   lengths mark inactive requests.
-- `split_kv=False` forces one KV partition and omits reduction scratch
-  (typical for prefill); True permits automatic splits (typical for decode).
-- `run(validate=False)` is allowed after a validated run. Shapes, strides,
-  dtypes and alignment must not change; K/V, `kv_scale_factors` and
-  `qo_indptr` must keep their storage, while Q, indexer IDs, tables,
-  per-token metadata and `out` may use replacement storage. Scale overrides
-  are still checked.
+- `split_kv=False` forces one KV partition and omits ordinary split-KV reduction
+  scratch (typical for prefill; NVFP4 persistent Tail-64 wave balancing still
+  reserves its bounded 64-route tail scratch); True permits automatic splits
+  (typical for decode).
+- `run(validate=False)` skips the checks on runs that reuse the prepared plan;
+  preparing a plan (e.g. the first run after `plan()`) always validates. Shapes, strides,
+  dtypes and alignment must not change (K/V may change page count and
+  strides, not contiguity); `qo_indptr` must keep its storage, while Q, K/V,
+  `kv_scale_factors`, indexer IDs, tables, per-token metadata and `out` may
+  use replacement storage. Scale overrides are still checked.
 - One wrapper owns mutable route and split-KV scratch: order its runs on one
   stream. Output and workspace must not overlap any input (unchecked).
 

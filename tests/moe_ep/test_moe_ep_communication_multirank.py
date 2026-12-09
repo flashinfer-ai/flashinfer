@@ -22,7 +22,6 @@ from datetime import timedelta
 import pytest
 
 from ._mpi_launch import adopt_mpi_launch
-from ._prims_eligibility import unavailable_prims_case
 
 _PG_TIMEOUT = timedelta(minutes=60)
 _BACKENDS = ["nvlink_one_sided", "cake", "nvlink_two_sided"]
@@ -397,25 +396,59 @@ def _split_candidate(quant_pair, prims_ts):
     return CuteDslConfig()
 
 
-def _skip_unavailable_prims_case(quant_pair, capabilities):
+def _skip_unless_prims_runner_admits(quant_pair, *, rank, world_size, num_experts):
+    """Skip together when the exact Prims-TS runner rejects this test config."""
     import torch
     import torch.distributed as dist
-    from flashinfer.prims_ts.utils import is_prims_ts_arch_available
 
-    local_capability = torch.cuda.get_device_capability()
-    local_native = local_capability != (10, 7) or is_prims_ts_arch_available(
-        *local_capability
-    )
-    native_support = [None] * len(capabilities)
-    dist.all_gather_object(native_support, local_native)
-    reason = unavailable_prims_case(quant_pair, capabilities, native_support)
-    if reason:
-        pytest.skip(reason)
+    outcome = ("ok", None)
+    try:
+        from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
+        from flashinfer.prims_ts.utils import is_prims_ts_arch_available
+
+        moe_config = _split_moe_config(
+            quant_pair,
+            rank=rank,
+            world_size=world_size,
+            num_experts=num_experts,
+            prims_ts=True,
+        )
+        (candidate,) = moe_config.backend
+        runner = _BACKEND_RUNNERS[type(candidate)](
+            moe_config, device=torch.device("cuda", torch.cuda.current_device())
+        )
+        capability = torch.cuda.get_device_capability()
+        try:
+            runner.check_support()
+        except NotImplementedError as exc:
+            outcome = ("skip", str(exc))
+        except RuntimeError as exc:
+            # PrimsTsRunner reports an unavailable SM107 compiler target as a
+            # RuntimeError. Preserve that prerequisite skip; surface other
+            # runtime errors as failures.
+            if capability == (10, 7) and not is_prims_ts_arch_available(*capability):
+                outcome = ("skip", str(exc))
+            else:
+                outcome = ("error", f"{type(exc).__name__}: {exc}")
+    except Exception as exc:
+        outcome = ("error", f"{type(exc).__name__}: {exc}")
+
+    outcomes = [None] * world_size
+    dist.all_gather_object(outcomes, outcome)
+    for rejected_rank, (status, message) in enumerate(outcomes):
+        if status == "error":
+            pytest.fail(
+                f"PrimsTsRunner.check_support failed on rank {rejected_rank}: "
+                f"{message}",
+                pytrace=False,
+            )
+    for status, message in outcomes:
+        if status == "skip":
+            assert message is not None
+            pytest.skip(message)
 
 
-def _fused_moe_split_config(
-    comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
-):
+def _split_moe_config(quant_pair, *, rank, world_size, num_experts, prims_ts=False):
     from flashinfer.fused_moe.api import (
         BackendOptions,
         ExecutionConfig,
@@ -425,12 +458,11 @@ def _fused_moe_split_config(
         QuantFormat,
         RoutingConfig,
     )
-    from flashinfer.moe_ep import FusedMoeKernelConfig, SplitConfig
 
     weight, activation = (QuantFormat[name] for name in quant_pair)
     local_num_experts = num_experts // world_size
     candidate = _split_candidate(quant_pair, prims_ts)
-    moe_config = MoEConfig(
+    return MoEConfig(
         routing=RoutingConfig(num_experts=num_experts, top_k=2),
         quant=QuantConfig(weight=weight, activation=activation),
         experts=ExpertConfig(
@@ -440,6 +472,20 @@ def _fused_moe_split_config(
         ),
         backend=BackendOptions(candidates=(candidate,)),
         execution=ExecutionConfig(tune_max_num_tokens=16 * world_size),
+    )
+
+
+def _fused_moe_split_config(
+    comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
+):
+    from flashinfer.moe_ep import FusedMoeKernelConfig, SplitConfig
+
+    moe_config = _split_moe_config(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+        prims_ts=prims_ts,
     )
     return SplitConfig(comm=comm, kernel=FusedMoeKernelConfig(moe_config=moe_config))
 
@@ -507,11 +553,16 @@ def test_split_layer_quantizes_tokens_before_dispatch(backend, quant_pair, prims
             and (major, minor) == (10, 7)
         ):
             pytest.skip("CuTe-DSL W4A8 does not support SM107")
+    num_experts = 4 * world_size
     if prims_ts:
-        _skip_unavailable_prims_case(quant_pair, capabilities)
+        _skip_unless_prims_runner_admits(
+            quant_pair,
+            rank=rank,
+            world_size=world_size,
+            num_experts=num_experts,
+        )
     _backend_config(backend)
     num_tokens, hidden, intermediate = 16, 1024, 512
-    num_experts = 4 * world_size
     generator = torch.Generator().manual_seed(23 + rank)
     x = torch.randn(num_tokens, hidden, generator=generator).to("cuda", torch.bfloat16)
     topk_ids, topk_weights = _random_routing(num_tokens, num_experts, 2, generator)
@@ -606,10 +657,15 @@ def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypa
     for major, minor in capabilities:
         if not candidate.supported(major * 10 + minor):
             pytest.skip(f"{type(candidate).__name__} does not support SM{major}{minor}")
-    _skip_unavailable_prims_case(quant_pair, capabilities)
+    num_experts = 4 * world_size
+    _skip_unless_prims_runner_admits(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+    )
     comm = _backend_config("nvlink_one_sided", sync_protocol=sync_protocol)
     num_tokens, hidden, intermediate = 16, 1024, 512
-    num_experts = 4 * world_size
     generator = torch.Generator().manual_seed(29 + rank)
     x = torch.randn(num_tokens, hidden, generator=generator).to("cuda", torch.bfloat16)
     topk_ids, topk_weights = _random_routing(num_tokens, num_experts, 2, generator)

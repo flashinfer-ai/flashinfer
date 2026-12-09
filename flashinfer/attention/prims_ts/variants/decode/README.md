@@ -135,6 +135,10 @@ flowchart LR
 
 `page_offsets` stages 32-page page-table windows for the load warp;
 `transform_kv` runs only for converted K/V and `scheduler` only for CLC launches.
+QToken-KvBlock-Sparse BF16-Q/E4M3-KV D256 Keeps stages each 128-channel E4M3
+band (one SW128 plane) in a raw ring and a transform warp group expands it
+exactly into one BF16 D128-band K or V ring stage, so QK and PV run the BF16
+Keeps MMAs.
 
 ### Programmatic dependent launch
 

@@ -1745,6 +1745,7 @@ def test_mxfp8_experts_quantize_empty(batch_shape, use_silu_and_mul):
     assert out_scale.shape == (32, 4, padded_m // 128, 4, padded_k // 128, b)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("use_silu_and_mul", [True, False])
 @torch.inference_mode()
 def test_mxfp8_experts_quantize_non_current_device(use_silu_and_mul):

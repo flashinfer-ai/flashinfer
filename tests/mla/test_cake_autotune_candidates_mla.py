@@ -6,7 +6,8 @@ lists, a comparison of that winner with Cake's generated Blackwell route. These
 tests check that the first stage keeps its op, runners, config and cache entries;
 that Cake joins only the second stage, only for listed units, requests it serves,
 while the tuner may select it and never while an autotune process group tunes;
-that the committed offer table is well formed and lists only measured units; that a tuning bucket
+that the committed offer table is well formed and lists only measured units,
+none with sinks at the one-split direct program's query rows; that a tuning bucket
 offers Cake only when every batch the bucket serves is listed and launches the
 programs of the profiled batch; that Cake is profiled only against a first-stage
 winner and a Cake choice stays valid only while that winner does; that both
@@ -1342,6 +1343,21 @@ def test_offer_table_well_formed():
     domain under the committed ``_SPLITKV_RANGE``. No GPU needed."""
     _check_offer_table(core._CAKE_MLA_AUTO_OFFERS)
     _check_offer_table(_SYNTHETIC_OFFERS)
+
+
+def test_committed_offer_units_with_sinks_stay_below_the_direct_rows():
+    """No committed unit with sinks reaches the one-split direct rows of its
+    device (``_SPLITKV_DIRECT_FROM``), so ``backend="auto"`` never launches that
+    program: its binding needs a 32-byte aligned output, and the decision does
+    not read the output's address. No GPU needed."""
+    for key, units in core._CAKE_MLA_AUTO_OFFERS.items():
+        arch, num_sms, _, _, q_len, has_sinks = key
+        direct = cake_module._SPLITKV_DIRECT_FROM.get((arch, num_sms))
+        if not has_sinks or direct is None:
+            continue
+        for domain, _, _, last in units:
+            assert domain != cake_module.DOMAIN_BF16_SPLITKV_DIRECT, (key, domain)
+            assert last * q_len < direct.rows, (key, domain, last)
 
 
 def test_committed_offer_table_unlisted_units_offer_nothing(monkeypatch, cake_families):
@@ -3188,8 +3204,14 @@ def test_auto_memo_stays_bounded_when_max_seq_len_varies(
     value of the memo field (one per KV tile count, 519 for max_seq_len 1 to
     65536), one offered-ranges entry per bucket, and the decision memo is
     cleared past ``_CAKE_MLA_MEMO_LIMIT`` entries. No GPU needed."""
-    # A split-KV range starting on a KV tile edge adds no field.
+    # A split-KV range and a one-split direct start on a KV tile edge add no
+    # field.
     monkeypatch.setattr(cake_module, "_SPLITKV_RANGE", {("sm_100a", 148): (2049, 18)})
+    monkeypatch.setattr(
+        cake_module,
+        "_SPLITKV_DIRECT_FROM",
+        {("sm_100a", 148): cake_module._SplitKvDirectFrom(max_seq_len=2049, rows=38)},
+    )
     max_seq_lens = range(1, 65537)
     fields = {core._mla_auto_memo_seq_len(value, 0) for value in max_seq_lens}
     assert len(fields) == 65536 // 128 + 7
@@ -3735,10 +3757,13 @@ def test_cake_miss_runs_the_tuned_first_stage_winner(monkeypatch, fresh_tuner, m
 # generated for the device, see ``_one_wave_route``) and with the longest-first
 # order program (128; 300 and 1000 with a partial last order CTA; 1024, the
 # device work-order window and the row cap); FP8 page 64 has one domain. Sinks
-# make every BF16 row VQUARTER, with several work items per cluster above 18
-# rows. The split-KV geometries (max_seq_len bucket 4096, few rows) reach
-# the split-KV program on the devices whose ``_SPLITKV_RANGE`` covers them (B200
-# and GB300 from 2049). The tail domains never join backend="auto".
+# make a BF16 row count VQUARTER, with several work items per cluster above 18
+# rows, up to the device's one-split direct rows (``_SPLITKV_DIRECT_FROM``: 38
+# on B200 and 39 on GB300, from max_seq_len 512), from which they take the
+# one-split direct program (64 rows and more here); devices it does not list
+# keep VQUARTER. The split-KV geometries (max_seq_len bucket 4096, few rows)
+# reach the split-KV program on the devices whose ``_SPLITKV_RANGE`` covers them
+# (B200 and GB300 from 2049). The tail domains never join backend="auto".
 _PARITY_GEOMETRIES = {
     "bf16_p32_vquarter": (torch.bfloat16, 32, 4),
     "bf16_p32_vhalf": (torch.bfloat16, 32, 32),
@@ -3780,8 +3805,9 @@ def _skip_unserved_geometry(geometry, variant, arch, num_sms) -> None:
     bmm2_scale != 1, the one-wave CLC geometry on a device without that program
     and the split-KV geometries outside the device's ``_SPLITKV_RANGE``. With
     sinks every geometry of up to the row cap reaches a Cake program (the
-    quarter-value split or split-KV one), offered when a unit lists it with
-    sinks (``_offer_case``)."""
+    quarter-value split, the split-KV one or, from the device's
+    ``_SPLITKV_DIRECT_FROM`` rows and max_seq_len on, the one-split direct
+    one), offered when a unit lists it with sinks (``_offer_case``)."""
     dtype = _PARITY_GEOMETRIES[geometry][0]
     if "sinks" in variant and dtype != torch.bfloat16:
         pytest.skip("FP8 with sinks takes the tail program, which never joins")
@@ -3792,7 +3818,7 @@ def _skip_unserved_geometry(geometry, variant, arch, num_sms) -> None:
     if "splitkv" in geometry:
         _, _, rows, max_seq_len = _PARITY_GEOMETRIES[geometry]
         limits = cake_module._SPLITKV_RANGE.get((arch, num_sms))
-        if limits is None or max_seq_len < limits[0] or rows > limits[1]:
+        if limits is None or rows > cake_module._splitkv_max_rows(limits, max_seq_len):
             pytest.skip(
                 f"no split-KV domain for {geometry} on {arch} with {num_sms} SMs"
             )
@@ -5053,7 +5079,9 @@ def _check_splitkv_launches(launches, max_seq_lens):
     arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
     limits = cake_module._SPLITKV_RANGE.get((arch, num_sms))
     for value, launch in zip(max_seq_lens, launches, strict=True):
-        splitkv = limits is not None and value >= limits[0] and limits[1] >= 4
+        splitkv = (
+            limits is not None and cake_module._splitkv_max_rows(limits, value) >= 4
+        )
         assert (launch.kind == cake_module._LAUNCH_SPLITKV) == splitkv, value
         if splitkv:
             split = cake_module.plan_kv_split(4, value, num_sms)
@@ -5104,7 +5132,7 @@ def test_auto_decision_follows_the_splitkv_range_across_max_seq_len(
     limits = cake_module._SPLITKV_RANGE.get(facts)
     if limits is None:
         pytest.skip(f"no split-KV range on {facts}")
-    start = limits[0]
+    start = limits[0] if isinstance(limits[0], int) else limits[0][0]
     max_seq_lens = [start - 129, start - 1, start, start + 1, start + 127]
     max_seq_lens += [start - 1, start, start + 128, start - 128, start + 1]
     case = _make_case(
