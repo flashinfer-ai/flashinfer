@@ -969,13 +969,16 @@ class BatchPrefillPagedTSWrapper:
                     )
                 ):
                     raise ValueError("NVFP4 requires two rank-four scale tensors")
+
+                def pack_hnd_scales(sf: torch.Tensor) -> torch.Tensor:
+                    if sf.size(2) == 1:
+                        # contiguous() ignores singleton strides. Reinsert the head
+                        # axis so its stride matches the folded HND scale descriptor.
+                        return sf.squeeze(2).contiguous().unsqueeze(1)
+                    return sf.transpose(1, 2).contiguous()
+
                 ks, vs = kv_scale_factors
-                # Folded scale loads need adjacent token rows for each KV head.
-                # Pack NHD scales into compact HND order, preserving V's four-token interleave.
-                kv_scale_factors = (
-                    ks.transpose(1, 2).contiguous(),
-                    vs.transpose(1, 2).contiguous(),
-                )
+                kv_scale_factors = (pack_hnd_scales(ks), pack_hnd_scales(vs))
         k_scales = v_scales = None
         if geometry.is_fp8_q_nvfp4_kv:
             from ...common.paged_kv import normalize_paged_kv_scale_factors

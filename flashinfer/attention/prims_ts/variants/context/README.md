@@ -106,6 +106,11 @@ halves cover different channels. The leader issues a two-CTA MMA once both
 halves are ready. Pairing heads from the same KV group gives both CTAs the
 same causal loop bound even when Q and KV lengths differ.
 
+For clustered paged D256 BF16 Q / FP8 KV, `splits_v_by_tokens` divides the
+128-token V tile into two successive 64-token stages. Within each stage, each
+CTA supplies 128 of the 256 V channels. Both stages accumulate into the same
+output tile.
+
 For paged caches, `nvfp4_quantize_paged_kv_cache` supplies the payloads, scale
 tensors and global factors. Multiply the usual softmax scale by its K global
 factor and the output scale by its V global factor. HND binds the scale rows
@@ -207,7 +212,7 @@ Kernel notes (internal, not tunable):
 - Positive windows need GQA with an even `Hq/Hkv > 1` (not implemented): the kernel pairs Q heads that share a K/V head.
 - Causal attention needs `Sq[b] <= Sk[b]` for every active request (not implemented).
 - QK192/V128 is contiguous only, with no positive left window; paged K/V keeps equal head dims (not implemented).
-- No custom masks; Q and K share one dtype; paged plans reject INT8; MXFP8 needs fixed tensors and no window (not implemented).
+- No custom masks; paged plans reject INT8; MXFP8 needs fixed tensors and no window (not implemented).
 - Sage and VC-Attention run only dense fixed-length contiguous D128 plans; VC also needs `Hq == Hkv` and rejects SM107 (not implemented).
 - Extremely small effective QK scales, such as `softmax_scale=1e-38`, are outside the supported masking range (not implemented).
 - SM107 is admitted but not measured (not yet validated).

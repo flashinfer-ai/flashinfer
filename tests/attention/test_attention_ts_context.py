@@ -2048,11 +2048,14 @@ def test_attention_ts_context_plan_enable_pdl_reaches_compiled_kernel(
     monkeypatch.setattr(torch.cuda, "device", lambda _index: contextlib.nullcontext())
     for module in (context_geometry, context_compile):
         monkeypatch.setattr(module, "get_max_active_clusters", lambda _size: 148)
-        for resolver in (
-            "resolve_context_scheduler",
+        monkeypatch.setattr(
+            module, "resolve_context_scheduler", lambda _g: "static_persistent"
+        )
+        monkeypatch.setattr(
+            module,
             "resolve_paged_context_scheduler",
-        ):
-            monkeypatch.setattr(module, resolver, lambda _g: "static_persistent")
+            lambda _g, two_cta_umma=False: "static_persistent",
+        )
     # Uncached, so the CPU-planned specs stay out of the shared caches.
     for cached in (
         "context_compile_spec",
