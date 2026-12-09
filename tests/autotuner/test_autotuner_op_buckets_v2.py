@@ -353,3 +353,46 @@ def test_tuple_buckets_under_v2_are_not_recorded(root, profiled):
     assert _sizes(profiled, "v2_op") == [8, 16, 24]  # one listed size per key
     assert not list(root.glob("v2/*/tuning_buckets.json"))
     assert all(not r for r in AutoTuner.get()._op_tuning_bucket_partitions.values())
+
+
+def test_joined_buckets_in_and_after_the_context(root, profiled):
+    """(8, 16) on one shape, then (8, 24) on another: the store records
+    (8, 16, 24) and the second shape is profiled, looked up and mapped for
+    runners with it in the context, after it and after a replay attach in a
+    new process (no profiling); a subset of the record does the same."""
+    with autotune_v2(
+        cache_root=root, tuning_buckets={"bf16_gemm": (8, 16)}, round_up=True
+    ):
+        _choose("bf16_gemm", 16)
+    cases = ((5, 1), (12, 2), (16, 2), (20, 3), (24, 3))
+    tuner = AutoTuner.get()
+    for k, buckets in ((8, (8, 24)), (16, (16,))):
+        calls = len(profiled["bf16_gemm"])
+        with autotune_v2(
+            cache_root=root, tuning_buckets={"bf16_gemm": buckets}, round_up=True
+        ):
+            _choose("bf16_gemm", 24, k=k)
+            assert _sizes(profiled, "bf16_gemm", calls) == [8, 16, 24], k
+            mapper = tuner.get_effective_map_to_tuning_buckets(
+                CONFIG, custom_op="bf16_gemm_pdl"
+            )
+            assert [mapper(m) for m in (12, 20)] == [16, 24]
+            for m, tactic in cases:
+                assert _choose("bf16_gemm", m, k=k) == tactic, (k, m)
+        for m, tactic in cases:
+            assert _choose("bf16_gemm", m, k=k) == tactic, (k, m)
+    assert _bucket_file(root) == {
+        "bf16_gemm": {"buckets": [8, 16, 24], "round_up": True}
+    }
+
+    _fresh_process()
+    calls = len(profiled["bf16_gemm"])
+    with autotune_v2(mode="replay", cache_root=root):
+        for k in (8, 16):
+            for m, tactic in cases:
+                assert _choose("bf16_gemm", m, k=k) == tactic, (k, m)
+    for k in (8, 16):
+        for m, tactic in cases:
+            assert _choose("bf16_gemm", m, k=k) == tactic, (k, m)
+    assert [_choose("bf16_gemm", m) for m in (5, 12, 16)] == [1, 2, 2]
+    assert len(profiled["bf16_gemm"]) == calls

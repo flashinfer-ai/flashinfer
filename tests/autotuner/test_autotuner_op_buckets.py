@@ -441,9 +441,10 @@ def test_new_buckets_are_saved_when_every_lookup_hits(profiled, tmp_path, monkey
 
 def test_inner_base_entry_overrides_outer_pdl_entry(profiled):
     """An inner "bf16_gemm" entry covers "bf16_gemm_pdl", so it replaces an
-    outer "bf16_gemm_pdl" entry; leaving the inner context restores it."""
+    outer "bf16_gemm_pdl" entry; leaving the inner context restores it (here
+    rounding down, so it is not joined with the buckets tuned inside)."""
     tuner = reset_autotuner()
-    with autotune(False, tuning_buckets={"bf16_gemm_pdl": (8, 24)}, round_up=True):
+    with autotune(False, tuning_buckets={"bf16_gemm_pdl": (8, 24)}, round_up=False):
         with autotune(True, tuning_buckets={"bf16_gemm": BUCKETS}, round_up=True):
             mapper = tuner.get_effective_map_to_tuning_buckets(
                 CONFIG, custom_op="bf16_gemm_pdl"
@@ -453,7 +454,7 @@ def test_inner_base_entry_overrides_outer_pdl_entry(profiled):
         mapper = tuner.get_effective_map_to_tuning_buckets(
             CONFIG, custom_op="bf16_gemm_pdl"
         )
-        assert mapper(12) == 24
+        assert mapper(12) == 8
     assert sorted(set(profiled["bf16_gemm_pdl"])) == list(BUCKETS)
 
 
@@ -701,3 +702,48 @@ def test_remembered_buckets_profile_one_size_per_key(profiled, gen):
             assert _choose(tuner, "bf16_gemm", m, config, k=k) == tactic, (k, m)
     assert _choose(tuner, "bf16_gemm", 64, config, k=8) == 0
     assert tuner._op_tuning_buckets == {"bf16_gemm": ((24, 48), True)}
+
+
+def test_joined_buckets_in_and_after_the_context(profiled, tmp_path, monkeypatch):
+    """(8, 16) on one shape, then (8, 24) on another: the record is
+    (8, 16, 24) and the second shape is profiled, looked up and mapped for
+    runners with it in the context, after it and from the loaded file; a
+    subset of the record on a third shape does the same."""
+    monkeypatch.setattr(autotuner_module, "_collect_metadata", lambda: {"gpu": "test"})
+    path = str(tmp_path / "schedule.json")
+    tuner = reset_autotuner()
+    with autotune(
+        True, cache=path, tuning_buckets={"bf16_gemm": (8, 16)}, round_up=True
+    ):
+        _choose(tuner, "bf16_gemm", 16)
+    # 16 and 24 have different winners (2 and 3).
+    cases = ((5, 1), (12, 2), (16, 2), (20, 3), (24, 3))
+    for k, buckets in ((8, (8, 24)), (16, (16,))):
+        calls = len(profiled["bf16_gemm"])
+        with autotune(
+            True, cache=path, tuning_buckets={"bf16_gemm": buckets}, round_up=True
+        ):
+            _choose(tuner, "bf16_gemm", 24, k=k)
+            assert sorted(set(profiled["bf16_gemm"][calls:])) == [8, 16, 24], k
+            mapper = tuner.get_effective_map_to_tuning_buckets(
+                CONFIG, custom_op="bf16_gemm_pdl"
+            )
+            assert [mapper(m) for m in (12, 20)] == [16, 24]
+            for m, tactic in cases:
+                assert _choose(tuner, "bf16_gemm", m, k=k) == tactic, (k, m)
+        for m, tactic in cases:
+            assert _choose(tuner, "bf16_gemm", m, k=k) == tactic, (k, m)
+    assert tuner._op_tuning_buckets == {"bf16_gemm": ((8, 16, 24), True)}
+
+    fresh = _fresh_tuner(monkeypatch)
+    calls = len(profiled["bf16_gemm"])
+    with autotune(False, cache=path):
+        for k in (8, 16):
+            for m, tactic in cases:
+                assert _choose(fresh, "bf16_gemm", m, k=k) == tactic, (k, m)
+    for k in (8, 16):
+        for m, tactic in cases:
+            assert _choose(fresh, "bf16_gemm", m, k=k) == tactic, (k, m)
+    # The first shape keeps its winners.
+    assert [_choose(fresh, "bf16_gemm", m) for m in (5, 12, 16)] == [1, 2, 2]
+    assert len(profiled["bf16_gemm"]) == calls

@@ -2430,6 +2430,8 @@ class AutoTuner:
         # _winner_partitions (see _op_buckets_registry).
         self._op_tuning_buckets: OpTuningBuckets = {}
         self._op_tuning_bucket_partitions: dict[tuple, OpTuningBuckets] = {}
+        # (record, context buckets) -> joined record; see _joined_op_buckets.
+        self._joined_op_buckets_cache: dict[tuple, tuple[tuple[int, ...], bool]] = {}
         # custom_op -> (config, bucket entry, in_range, config with the buckets):
         # one entry per op keeps the per-call lookup an identity check.
         self._op_buckets_config_cache: dict[
@@ -3515,6 +3517,28 @@ class AutoTuner:
             registry[op] = merged
             return True
 
+    def _joined_op_buckets(
+        self,
+        custom_op: str,
+        record: tuple[tuple[int, ...], bool],
+        context: tuple[tuple[int, ...], bool],
+    ) -> tuple[tuple[int, ...], bool]:
+        """The op's recorded buckets with the context's joined, as a tuning
+        pass registers them; the context's own when they conflict (a lookup
+        outside tuning, which registers nothing). Memoized by value, so the
+        result is one object per pair (the per-op config cache keys on it)."""
+        if record == context:
+            return record
+        key = (record, context)
+        joined = self._joined_op_buckets_cache.get(key)
+        if joined is None:
+            try:
+                joined = _merge_op_tuning_buckets(_base_op(custom_op), record, *context)
+            except ValueError:
+                joined = context
+            self._joined_op_buckets_cache[key] = joined
+        return joined
+
     def _effective_tuning_config(
         self, custom_op: str, tuning_config: TuningConfig, register: bool = False
     ) -> TuningConfig:
@@ -3527,7 +3551,10 @@ class AutoTuner:
         only sizes within their range (``_tuned_range_bucket_mapper``).  With
         ``register`` in tuning mode, the buckets of the active context are
         recorded as the op's, in the registry of the active winner cache
-        (``_op_buckets_registry``).  Under autotune_v2 a tuple
+        (``_op_buckets_registry``), and the context's buckets act joined with
+        the op's record (e.g. ``(8, 24)`` after ``(8, 16)``: ``(8, 16, 24)``),
+        so profiling, lookups and runners in the context use the list serving
+        uses after it.  Under autotune_v2 a tuple
         ``tuning_buckets`` keeps the upstream handling and is not recorded;
         per-op dict buckets work as with autotuner v1.
         """
@@ -3540,18 +3567,27 @@ class AutoTuner:
         # Entries pushed by code that predates the per-op field have 4 items.
         op_buckets = top[4] if top is not None and len(top) > 4 else None
         entry = _op_entry(op_buckets, custom_op) if op_buckets else None
-        if register and self.is_tuning_mode:
-            tuned_with = entry
-            if v1 and tuned_with is None and top is not None and top[0] is not None:
-                tuned_with = (top[0], top[1])
-            if tuned_with is not None and self._register_op_tuning_buckets(
-                custom_op, *tuned_with
-            ):
-                # New buckets to save, even if every winner was a cache hit.
-                self._dirty = True
-                self._dirty_seq += 1
+        tuned_with = entry
+        if v1 and tuned_with is None and top is not None and top[0] is not None:
+            tuned_with = (top[0], top[1])
+        if (
+            register
+            and self.is_tuning_mode
+            and tuned_with is not None
+            and self._register_op_tuning_buckets(custom_op, *tuned_with)
+        ):
+            # New buckets to save, even if every winner was a cache hit.
+            self._dirty = True
+            self._dirty_seq += 1
         in_range = False
-        if entry is None and (top is None or top[0] is None):
+        if tuned_with is not None:
+            # The context's buckets joined with the op's record (what tuning
+            # just registered): tuning, lookups and runners in the context
+            # use the same list as serving after it.
+            record = self._op_buckets_registry().get(_base_op(custom_op))
+            if record is not None:
+                entry = self._joined_op_buckets(custom_op, record, tuned_with)
+        elif top is None or top[0] is None:
             registry = self._op_buckets_registry()
             if registry:
                 entry = registry.get(_base_op(custom_op))
@@ -6375,6 +6411,7 @@ class AutoTuner:
             self._logged_cache_miss_oor.clear()
             self._op_tuning_buckets.clear()
             self._op_tuning_bucket_partitions.clear()
+            self._joined_op_buckets_cache.clear()
             self._op_buckets_config_cache.clear()
             self._tune_data_memo.clear()
             self._dirty = False
