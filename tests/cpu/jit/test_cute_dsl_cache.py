@@ -1006,12 +1006,22 @@ def test_mm_mxfp8_sm107_kernel_name_varies_with_every_argument(param):
 
 
 def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
-    from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm107
-
-    assert (
-        dense_blockscaled_gemm_sm107.__file__
-        in _blockscaled_mxfp8_sm107_cache_key_files()
+    from flashinfer.gemm.kernels import (
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm107,
+        epilogue_utils,
     )
+
+    # The kernel, its SM100 base classes and its epilogue helpers all generate code.
+    sources = _blockscaled_mxfp8_sm107_cache_key_files()
+    for module in (
+        dense_blockscaled_gemm_sm107,
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        epilogue_utils,
+    ):
+        assert module.__file__ in sources, module.__name__
 
 
 MM_MXFP8_SM120_NAME_BASELINE = {
@@ -1072,12 +1082,13 @@ def test_mm_mxfp8_sm120_kernel_name_varies_with_every_argument(param):
 
 
 def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm120_b12x
 
-    assert (
-        dense_blockscaled_gemm_sm120_b12x.__file__
-        in _blockscaled_mxfp8_sm120_cache_key_files()
-    )
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
+    sources = _blockscaled_mxfp8_sm120_cache_key_files()
+    assert dense_blockscaled_gemm_sm120_b12x.__file__ in sources
+    assert cute_dsl_utils.__file__ in sources
 
 
 WARP_SPLITK_NAME_BASELINE = {

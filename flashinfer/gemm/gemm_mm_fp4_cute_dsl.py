@@ -256,11 +256,20 @@ def _mxfp8_sm107_kernel_disk_name(cache_key, batch_size, max_active_clusters):
 def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk SM107 mm_mxfp8 kernels."""
     from . import gemm_base
-    from .kernels import dense_blockscaled_gemm_sm107
+    from .kernels import (
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm107,
+        epilogue_utils,
+    )
 
+    # The SM107 kernel subclasses the SM100 kernel and uses its epilogue helpers.
     return (
         __file__,
         dense_blockscaled_gemm_sm107.__file__,
+        dense_blockscaled_gemm_sm100.__file__,
+        dense_blockscaled_gemm_sm100_common.__file__,
+        epilogue_utils.__file__,
         gemm_base.__file__,
     )
 
@@ -316,12 +325,15 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
 
 def _blockscaled_mxfp8_sm120_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk SM120 mm_mxfp8 kernels."""
+    from ..cute_dsl import utils as cute_dsl_utils
     from . import gemm_mm_mxfp8_cute_dsl
     from .kernels import dense_blockscaled_gemm_sm120_b12x
 
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
     return (
         __file__,
         dense_blockscaled_gemm_sm120_b12x.__file__,
+        cute_dsl_utils.__file__,
         gemm_mm_mxfp8_cute_dsl.__file__,
     )
 
