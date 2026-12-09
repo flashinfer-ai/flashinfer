@@ -273,6 +273,24 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                     "die_local_weights needs swap-AB atomic-counter claims on a uniform launch and static "
                     "dimensions that split into whole cluster tiles per die."
                 )
+            # Every FC2 tile waits for the other die's counter to pass its
+            # group's FC1 end before publishing. With a tiny grid (small
+            # max_sm_count), every cluster can sit on one die and reach that
+            # wait while the other die's counter still trails by <= lead_limit,
+            # deadlocking (even at lead_limit=0 when two clusters both claim
+            # from own_stream before reading the updated count, or when the
+            # per-stream group's FC1 width is <= lead_limit). Using strict
+            # balancing (lead_limit = -1: always claim from the stream with
+            # strictly fewer claims, falling back to own_die on ties) whenever
+            # the launch has fewer clusters than die_claim_lead_limit guarantees
+            # both streams advance together; full-sized launches keep
+            # ``die_claim_lead_limit`` unchanged.
+            self._effective_die_claim_lead_limit = (
+                -1
+                if self.launch_cluster_cnt_merge_as_preferred
+                <= self.die_claim_lead_limit
+                else self.die_claim_lead_limit
+            )
         if self.shared_expert_tiles is not None and (
             not self.is_swap_ab
             or self.work_id_mode != "atomic_counter"
@@ -802,7 +820,9 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
         searching = exhausted_streams != Int32(3)
         while searching:
             stream, work_id = work_id_worker.claim_next_die_local_work(
-                self._own_die, exhausted_streams, Int32(self.die_claim_lead_limit)
+                self._own_die,
+                exhausted_streams,
+                Int32(self._effective_die_claim_lead_limit),
             )
             mapping_state = first_state
             if stream != Int32(0):
@@ -969,6 +989,9 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             setattr(result, field_name, getattr(self, field_name))
         if self.die_local_weights:
             result.die_half_cta_tiles = self.die_half_cta_tiles
+            result._effective_die_claim_lead_limit = (
+                self._effective_die_claim_lead_limit
+            )
         return result
 
 

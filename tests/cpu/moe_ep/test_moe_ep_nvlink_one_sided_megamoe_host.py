@@ -1280,3 +1280,37 @@ def test_integer_gate_up_clamp_coerced_to_float():
         gate_up_clamp=7,
     )
     assert eng.gate_up_clamp == 7
+
+
+def test_die_local_weights_admits_max_sm_count(dist_not_initialized, monkeypatch):
+    """die_local_weights admits max_sm_count and caps launch_cluster_count accordingly."""
+    pytest.importorskip("cutlass")
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseSymmBuffer,
+        block_scaled,
+    )
+
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 148 // cluster_size
+    )
+    for capacity, cap_sms, expected_lead in (
+        (128, 120, 16),
+        (1024, 100, 16),
+        (128, 32, -1),
+        (128, 2, -1),
+    ):
+        cfg = _engine_config(
+            capacity, 8, {"max_sm_count": cap_sms}, die_local_weights=True
+        )
+        assert cfg.max_sm_count == cap_sms
+        assert cfg.resolved_die_local_weights is True
+        kernel = Sm100GenphaseSymmBuffer._build_kernel(cfg)
+        assert kernel.die_local_weights is True
+        assert kernel.launch_cluster_count == cap_sms // 2
+        assert kernel.scheduler._effective_die_claim_lead_limit == expected_lead
+        assert "_dielocal" in kernel.name()
+        assert f"clusters{cap_sms // 2}_" in kernel.name()
+
+    # max_sm_count below one cluster is still rejected.
+    with pytest.raises(MoEEpConfigError, match="at least one cluster"):
+        _engine_config(128, 8, {"max_sm_count": 1}, die_local_weights=True)

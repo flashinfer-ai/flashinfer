@@ -1053,9 +1053,9 @@ class BlockScaledMoeConfig:
         if self.die_local_weights and not self._admits_die_local_weights:
             raise ValueError(
                 "die_local_weights requires GenPhase MXFP4 block-major weights, cluster "
-                "(2, 1) with tile M 256, grouped atomic-counter scheduling over the full "
-                "launch, and 2 * intermediate and hidden that split into whole M256 "
-                "tiles per die (multiples of 512)."
+                "(2, 1) with tile M 256, grouped atomic-counter scheduling, and "
+                "2 * intermediate and hidden that split into whole M256 tiles per die "
+                "(multiples of 512)."
             )
 
     @property
@@ -1078,7 +1078,6 @@ class BlockScaledMoeConfig:
             and tiler[0] == 256
             and self.schedule_policy[0] == "grouped"
             and self.work_id_mode == "atomic_counter"
-            and self.max_sm_count is None
             and (2 * self.intermediate) % 512 == 0
             and self.hidden % 512 == 0
         )

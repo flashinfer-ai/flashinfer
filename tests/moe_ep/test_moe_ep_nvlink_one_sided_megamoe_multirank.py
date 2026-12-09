@@ -1592,6 +1592,20 @@ def test_die_local_weights(request, capacity):
             die_local_weights=True,
         )
         layers.append(converted)
+        sm_count = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+        capped_sms = max(4, (sm_count - 24) // 2 * 2)
+        capped = _layer(
+            capacity,
+            _prequantized_pack(weights),
+            rank=rank,
+            world=world,
+            quantize_input=False,
+            knobs={"max_sm_count": capped_sms},
+            die_local_weights=True,
+        )
+        layers.append(capped)
 
         workspace = die_local._ensure_workspace()
         _assert_path(request, workspace.config, world)
@@ -1601,6 +1615,11 @@ def test_die_local_weights(request, capacity):
         assert "_dielocal" not in plain._ensure_workspace().kernel.name()
         assert helper._ensure_workspace() is workspace
         assert converted._ensure_workspace() is workspace
+        capped_ws = capped._ensure_workspace()
+        assert capped_ws.config.resolved_die_local_weights
+        assert capped_ws.config.max_sm_count == capped_sms
+        assert capped_ws.kernel.launch_cluster_count == capped_sms // 2
+        assert "_dielocal" in capped_ws.kernel.name()
         for leg, plain_leg, helper_leg in zip(
             die_local._transformed, plain._transformed, helper._transformed, strict=True
         ):
@@ -1627,6 +1646,7 @@ def test_die_local_weights(request, capacity):
                 ("die-local", die_local),
                 ("helper die-local", helper),
                 ("converted", converted),
+                ("capped die-local", capped),
             ):
                 _assert_all_ranks(
                     torch.equal(
