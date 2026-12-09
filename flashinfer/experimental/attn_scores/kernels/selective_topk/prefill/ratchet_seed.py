@@ -26,6 +26,7 @@ from .selection import (
     bits32,
     candidate_index,
     candidate_score,
+    encode,
     float32,
     score_key,
 )
@@ -1043,6 +1044,1048 @@ def compile_ratchet_seed_selector(
         _vec(cutlass.Int32),
         cutlass.Int32(0),
         cutlass.Int32(0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
+
+
+class RatchetDenseW0Selector:
+    """Zero-spill hot-path Dense FP32 W0 K3_seed selector (half HBM & half SMEM).
+
+    Reads raw 4-byte FP32 scores written by W0_K2 (`w0_dense`, aliased onto `self.buf`)
+    into 16 KiB (K=512, 4,096 keys) or 32 KiB (K>=1024, 8,192 keys) SMEM via 128-bit
+    `cp.async`, caches per-thread visibility in a single `vis_mask` register, and runs
+    the fast 1,024-bin linear histogram + crossing-bin exact selector.
+
+    Cold rows (`not use_linear` or `m_cross > 128`, e.g. heavy tie plateaus) leave
+    `w0_dense[row]` untouched and enqueue `row` into `fb_queue` for the separate
+    unrestricted-register `RatchetDenseW0Fallback` kernel — keeping hot-path register
+    pressure well below the 32-reg (K=512, 4 CTAs/SM) and 64-reg (K=2048) ceilings.
+    """
+
+    def __init__(
+        self,
+        k: int,
+        num_banks: int,
+        qblock: int,
+        *,
+        pdl: bool = True,
+        deterministic: bool = False,
+    ):
+        assert num_banks in (4, 8)
+        assert k in (512, 1024, 2048)
+        self.k = k
+        self.num_banks = num_banks
+        self.qblock = qblock
+        self.pdl = bool(pdl)
+        self.deterministic = bool(deterministic)
+        self.threads = 512
+        self.bins = 1024
+        self.barrier_id = 13
+        self.max_keys = 4096 if k == 512 else 8192
+        self.items_per_thread = self.max_keys // self.threads  # 8 (K=512) or 16 (K>=1024)
+        self.min_blocks = 2 if k >= 1024 else 4
+
+    @cute.jit
+    def __call__(
+        self,
+        w0_dense: cute.Tensor,
+        w0_tiles: cute.Tensor,
+        starts: cute.Tensor,
+        ends: cute.Tensor,
+        next_candidates: cute.Tensor,
+        thresholds: cute.Tensor,
+        samples: cute.Tensor,
+        fb_queue: cute.Tensor,
+        next_counts: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            w0_dense,
+            w0_tiles,
+            starts,
+            ends,
+            next_candidates,
+            thresholds,
+            samples,
+            fb_queue,
+            next_counts,
+        ).launch(
+            grid=(starts.shape[0], 1, 1),
+            block=(self.threads, 1, 1),
+            min_blocks_per_mp=self.min_blocks,
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        w0_dense: cute.Tensor,
+        w0_tiles: cute.Tensor,
+        starts: cute.Tensor,
+        ends: cute.Tensor,
+        next_candidates: cute.Tensor,
+        thresholds: cute.Tensor,
+        samples: cute.Tensor,
+        fb_queue: cute.Tensor,
+        next_counts: cute.Tensor,
+    ):
+        pdl_prologue(self.pdl)
+        row = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        lane = cute.arch.lane_idx()
+        warp = tid // 32
+
+        mem = indexer_memory.SmemAllocator()
+        cached_f32 = mem.allocate_tensor(
+            cutlass.Float32,
+            cute.make_layout(self.max_keys),
+            byte_alignment=128,
+        )
+        staged = mem.allocate_tensor(
+            cutlass.Int64,
+            cute.make_layout(self.k),
+            byte_alignment=128,
+        )
+        hist = mem.allocate_tensor(
+            cutlass.Int32,
+            cute.make_layout(1408),
+            byte_alignment=128,
+        )
+        ck = cute.make_tensor(hist.iterator + 1024, cute.make_layout(128))
+        ci = mem.allocate_tensor(
+            cutlass.Int64,
+            cute.make_layout(128),
+            byte_alignment=128,
+        )
+        sTiles = mem.allocate_tensor(
+            cutlass.Int32,
+            cute.make_layout(64),
+            byte_alignment=16,
+        )
+        state = cute.make_tensor(hist.iterator + 1280, cute.make_layout(8))
+
+        row_start = starts[row]
+        row_end = ends[row]
+        vis_len = row_end - row_start
+        required = min(cutlass.Int32(self.k), vis_len)
+
+        if vis_len <= cutlass.Int32(self.k):
+            if tid < self.num_banks:
+                next_candidates[row, tid] = cutlass.Int64(0)
+            if tid == 0:
+                thresholds[row] = cutlass.Float32(float("-inf"))
+                next_counts[row] = required
+        else:
+            num_tiles = w0_tiles.shape[1]
+            w0_keys = num_tiles * cutlass.Int32(256)
+            if tid < num_tiles:
+                sTiles[tid] = w0_tiles[0, tid]
+
+            # 128-bit cp.async (4 floats = 16 B) caches 100% of W0 scores into SMEM.
+            copy_atom = cute.make_copy_atom(
+                cpasync.CopyG2SOp(), cutlass.Float32, num_bits_per_copy=128
+            )
+            for group in cutlass.range_constexpr(self.items_per_thread // 4):
+                offset = group * (self.threads * 4) + tid * 4
+                if offset < w0_keys:
+                    src = cute.make_tensor(
+                        (
+                            w0_dense.iterator
+                            + cutlass.Int64(row) * w0_dense.stride[0]
+                            + offset
+                        ).align(16),
+                        cute.make_layout(4),
+                    )
+                    dst = cute.make_tensor(
+                        (cached_f32.iterator + offset).align(16),
+                        cute.make_layout(4),
+                    )
+                    cute.copy(copy_atom, src, dst)
+            cute.arch.cp_async_commit_group()
+            hist[tid] = cutlass.Int32(0)
+            hist[tid + self.threads] = cutlass.Int32(0)
+            if tid < 8:
+                state[tid] = cutlass.Int32(0)
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.barrier(
+                barrier_id=self.barrier_id, number_of_threads=self.threads
+            )
+
+            # Pass 1: build 1-register vis_mask + count visible keys + min/max finite score
+            vis_mask = cutlass.Uint32(0)
+            my_vis = cutlass.Int32(0)
+            my_lo = cutlass.Float32(float("inf"))
+            my_hi = cutlass.Float32(float("-inf"))
+            lane_off = tid & cutlass.Int32(255)
+            half_tile = tid >> cutlass.Int32(8)
+            for j in cutlass.range_constexpr(self.items_per_thread):
+                idx = j * self.threads + tid
+                if idx < w0_keys:
+                    phys = sTiles[j * 2 + half_tile] * cutlass.Int32(256) + lane_off
+                    if (phys >= row_start) & (phys < row_end):
+                        vis_mask = vis_mask | (cutlass.Uint32(1) << cutlass.Uint32(j))
+                        my_vis += cutlass.Int32(1)
+                        sc = cached_f32[idx]
+                        if sc == sc:
+                            my_lo = min(my_lo, sc)
+                            my_hi = max(my_hi, sc)
+
+            my_vis = cute.arch.warp_redux_sync(my_vis, "add")
+            for step in cutlass.range_constexpr(5):
+                my_lo = min(my_lo, cute.arch.shuffle_sync_bfly(my_lo, 1 << step))
+                my_hi = max(my_hi, cute.arch.shuffle_sync_bfly(my_hi, 1 << step))
+            if lane == 0:
+                hist[1200 + warp] = my_vis
+                hist[1232 + warp] = cutlass.Int32(bits32(my_lo))
+                hist[1264 + warp] = cutlass.Int32(bits32(my_hi))
+            cute.arch.barrier(
+                barrier_id=self.barrier_id, number_of_threads=self.threads
+            )
+
+            n_vis = cutlass.Int32(0)
+            lo_val = cutlass.Float32(float("inf"))
+            hi_val = cutlass.Float32(float("-inf"))
+            if lane < self.threads // 32:
+                n_vis = hist[1200 + lane]
+                lo_val = float32(cutlass.Uint32(hist[1232 + lane]))
+                hi_val = float32(cutlass.Uint32(hist[1264 + lane]))
+            n_vis = cute.arch.warp_redux_sync(n_vis, "add")
+            for step in cutlass.range_constexpr(5):
+                lo_val = min(lo_val, cute.arch.shuffle_sync_bfly(lo_val, 1 << step))
+                hi_val = max(hi_val, cute.arch.shuffle_sync_bfly(hi_val, 1 << step))
+
+            if n_vis < required:
+                if tid == 0:
+                    next_counts[row] = cutlass.Int32(-16777216)
+                    thresholds[row] = cutlass.Float32(float("inf"))
+            else:
+                span_f = hi_val - lo_val
+                use_linear = (
+                    (span_f > cutlass.Float32(0.0))
+                    & (span_f < cutlass.Float32(float("inf")))
+                    & (lo_val > cutlass.Float32(float("-inf")))
+                    & (hi_val < cutlass.Float32(float("inf")))
+                )
+                done_fast = cutlass.Boolean(False)
+
+                if use_linear:
+                    inv_span = cutlass.Float32(0.0)
+                    if (span_f >= cutlass.Float32(1.2037062152420224e-35)) & (
+                        span_f <= cutlass.Float32(8.307674973655724e34)
+                    ):
+                        inv_span = cutlass.Float32(
+                            self.bins - 1
+                        ) * cute.arch.rcp_approx(span_f)
+                    else:
+                        inv_span = cutlass.Float32(self.bins - 1) / span_f
+
+                    b_cache = cute.make_rmem_tensor(
+                        (self.items_per_thread // 2,), cutlass.Uint32
+                    )
+                    for pair_j in cutlass.range_constexpr(self.items_per_thread // 2):
+                        j0 = pair_j * 2
+                        j1 = j0 + 1
+                        b0_v = cutlass.Uint32(0xFFFF)
+                        b1_v = cutlass.Uint32(0xFFFF)
+                        if ((vis_mask >> cutlass.Uint32(j0)) & cutlass.Uint32(1)) != 0:
+                            b0_i = _numeric_bucket(
+                                cached_f32[j0 * self.threads + tid],
+                                lo_val,
+                                inv_span,
+                                self.bins,
+                            )
+                            b0_v = cutlass.Uint32(b0_i)
+                            cute.arch.atomic_add(
+                                (hist.iterator + b0_i).llvm_ptr,
+                                cutlass.Int32(1),
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                        if ((vis_mask >> cutlass.Uint32(j1)) & cutlass.Uint32(1)) != 0:
+                            b1_i = _numeric_bucket(
+                                cached_f32[j1 * self.threads + tid],
+                                lo_val,
+                                inv_span,
+                                self.bins,
+                            )
+                            b1_v = cutlass.Uint32(b1_i)
+                            cute.arch.atomic_add(
+                                (hist.iterator + b1_i).llvm_ptr,
+                                cutlass.Int32(1),
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                        b_cache[pair_j] = b0_v | (b1_v << cutlass.Uint32(16))
+
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+
+                    # 1-barrier parallel 1,024-bin prefix scan (identical to RatchetSeedSelector)
+                    c0 = hist[2 * tid]
+                    c1 = hist[2 * tid + 1]
+                    pair_sum = c0 + c1
+                    inc = pair_sum
+                    for step in cutlass.range_constexpr(5):
+                        delta = 1 << step
+                        other = cute.arch.shuffle_sync_up(
+                            inc, delta, mask=-1, mask_and_clamp=0
+                        )
+                        if lane >= delta:
+                            inc += other
+                    if lane == 31:
+                        hist[1312 + warp] = inc
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+                    prior = cutlass.Int32(0)
+                    if lane < warp:
+                        prior = hist[1312 + lane]
+                    prior = cute.arch.warp_redux_sync(prior, "add")
+
+                    base_pair = prior + (inc - pair_sum)
+                    excl0 = base_pair
+                    excl1 = base_pair + c0
+                    incl0 = excl1
+                    incl1 = excl1 + c1
+                    hist[2 * tid] = excl0
+                    hist[2 * tid + 1] = excl1
+                    if (excl0 < required) & (incl0 >= required):
+                        state[0] = cutlass.Int32(2 * tid)
+                        state[1] = excl0
+                        state[2] = c0
+                    elif (excl1 < required) & (incl1 >= required):
+                        state[0] = cutlass.Int32(2 * tid + 1)
+                        state[1] = excl1
+                        state[2] = c1
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+
+                    crossing = state[0]
+                    above = state[1]
+                    m_cross = state[2]
+                    need = required - above
+                    whole = m_cross == need
+
+                    if (m_cross <= cutlass.Int32(128)) | whole:
+                        done_fast = cutlass.Boolean(True)
+                        for j in cutlass.range_constexpr(self.items_per_thread):
+                            b = cutlass.Int32(
+                                (b_cache[j // 2] >> ((j % 2) * 16))
+                                & cutlass.Uint32(0xFFFF)
+                            )
+                            if b <= crossing:
+                                sc = cached_f32[j * self.threads + tid]
+                                phys = (
+                                    sTiles[j * 2 + half_tile] * cutlass.Int32(256)
+                                    + lane_off
+                                )
+                                entry = cutlass.Int64(
+                                    encode(sc, phys, cutlass.Float32, False)
+                                )
+                                if (b < crossing) | whole:
+                                    pos = cute.arch.atomic_add(
+                                        (hist.iterator + b).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                    staged[pos] = entry
+                                else:
+                                    pos = cute.arch.atomic_add(
+                                        (state.iterator + 3).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                    ck[pos] = cutlass.Int32(score_key(sc))
+                                    ci[pos] = entry
+                        cute.arch.barrier(
+                            barrier_id=self.barrier_id, number_of_threads=self.threads
+                        )
+                        if not whole:
+                            for item in cutlass.range(
+                                warp, m_cross, self.threads // 32
+                            ):
+                                key = cutlass.Uint32(ck[item])
+                                my_id = candidate_index(ci[item], False)
+                                rank = cutlass.Int32(0)
+                                for base in cutlass.range(0, m_cross, 32):
+                                    j_i = base + lane
+                                    other_key = cutlass.Uint32(0xFFFFFFFF)
+                                    other_id = cutlass.Int32(0x7FFFFFFF)
+                                    if j_i < m_cross:
+                                        other_key = cutlass.Uint32(ck[j_i])
+                                        other_id = candidate_index(ci[j_i], False)
+                                    less = (j_i < m_cross) & (
+                                        (other_key < key)
+                                        | ((other_key == key) & (other_id < my_id))
+                                    )
+                                    rank += cutlass.Int32(
+                                        cute.arch.popc(
+                                            cute.arch.vote_ballot_sync(less)
+                                        )
+                                    )
+                                if lane == 0 and rank < need:
+                                    staged[above + rank] = ci[item]
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
+
+                if done_fast:
+                    if cutlass.const_expr(self.deterministic):
+                        for s_exp in cutlass.range_constexpr(
+                            9 if self.k == 512 else (10 if self.k == 1024 else 11)
+                        ):
+                            size = 1 << (s_exp + 1)
+                            for sub_exp in cutlass.range_constexpr(s_exp + 1):
+                                sh = s_exp - sub_exp
+                                stride = 1 << sh
+                                for p in cutlass.range_constexpr(
+                                    (self.k // 2 + self.threads - 1) // self.threads
+                                ):
+                                    pair = p * self.threads + tid
+                                    if pair < self.k // 2:
+                                        lo_i = ((pair >> sh) << (sh + 1)) | (
+                                            pair & (stride - 1)
+                                        )
+                                        hi_i = lo_i + stride
+                                        ea = staged[lo_i]
+                                        eb = staged[hi_i]
+                                        ka = candidate_index(ea, False)
+                                        kb = candidate_index(eb, False)
+                                        if (lo_i & size) == 0:
+                                            if ka > kb:
+                                                staged[lo_i] = eb
+                                                staged[hi_i] = ea
+                                        else:
+                                            if ka < kb:
+                                                staged[lo_i] = eb
+                                                staged[hi_i] = ea
+                                cute.arch.barrier(
+                                    barrier_id=self.barrier_id,
+                                    number_of_threads=self.threads,
+                                )
+
+                    win_lo = cutlass.Float32(float("inf"))
+                    win_hi = cutlass.Float32(float("-inf"))
+                    next_span = (next_candidates.shape[1] - 8) // self.num_banks
+                    bank_slots = self.k // self.num_banks
+                    for si in cutlass.range_constexpr(self.k // self.threads):
+                        pos = si * self.threads + tid
+                        win_entry = staged[pos]
+                        win_score = candidate_score(win_entry, cutlass.Float32, False)
+                        if win_score == win_score:
+                            win_lo = min(win_lo, win_score)
+                            win_hi = max(win_hi, win_score)
+                        else:
+                            win_lo = cutlass.Float32(float("-inf"))
+                        next_candidates[
+                            row,
+                            8 + (pos // bank_slots) * next_span + (pos % bank_slots),
+                        ] = win_entry
+                    if tid < self.num_banks:
+                        next_candidates[row, tid] = cutlass.Int64(bank_slots)
+
+                    for step in cutlass.range_constexpr(5):
+                        win_lo = min(
+                            win_lo, cute.arch.shuffle_sync_bfly(win_lo, 1 << step)
+                        )
+                        win_hi = max(
+                            win_hi, cute.arch.shuffle_sync_bfly(win_hi, 1 << step)
+                        )
+                    if lane == 0:
+                        hist[warp] = cutlass.Int32(bits32(win_lo))
+                        hist[32 + warp] = cutlass.Int32(bits32(win_hi))
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+
+                    win_lo = cutlass.Float32(float("inf"))
+                    win_hi = cutlass.Float32(float("-inf"))
+                    if lane < self.threads // 32:
+                        win_lo = float32(cutlass.Uint32(hist[lane]))
+                        win_hi = float32(cutlass.Uint32(hist[32 + lane]))
+                    for step in cutlass.range_constexpr(5):
+                        win_lo = min(
+                            win_lo, cute.arch.shuffle_sync_bfly(win_lo, 1 << step)
+                        )
+                        win_hi = max(
+                            win_hi, cute.arch.shuffle_sync_bfly(win_hi, 1 << step)
+                        )
+                    if tid == 0:
+                        thresholds[row] = win_lo
+                        samples[row, samples.shape[1] - 32] = win_hi
+                        samples[row, samples.shape[1] - 31] = win_lo
+                        samples[row, samples.shape[1] - 30] = win_hi
+                        next_counts[row] = cutlass.Int32(self.k)
+                else:
+                    # Leave w0_dense[row] intact and enqueue for unrestricted-register fallback!
+                    if tid == 0:
+                        slot = cute.arch.atomic_add(
+                            (fb_queue.iterator + 0).llvm_ptr,
+                            cutlass.Int32(1),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                        fb_queue[1 + slot] = row
+
+
+class RatchetDenseW0Fallback:
+    """Unrestricted-register cold fallback for Dense FP32 W0 rows with heavy ties.
+
+    Exits immediately in ~4-5 us when `fb_queue[0] == 0` (normal `tie=0%` and real
+    captures). For queued rows (`m_cross > 128` or constant plateau), reads the intact
+    `w0_dense[row]` into SMEM and runs exact 4-pass 8-bit in-SMEM radix selection with
+    optional deterministic key-ID tie-breaking and Bitonic sort.
+    """
+
+    def __init__(
+        self,
+        k: int,
+        num_banks: int,
+        qblock: int,
+        *,
+        pdl: bool = True,
+        deterministic: bool = False,
+    ):
+        assert num_banks in (4, 8)
+        assert k in (512, 1024, 2048)
+        self.k = k
+        self.num_banks = num_banks
+        self.qblock = qblock
+        self.pdl = bool(pdl)
+        self.deterministic = bool(deterministic)
+        self.threads = 512
+        self.barrier_id = 13
+        self.max_keys = 4096 if k == 512 else 8192
+        self.items_per_thread = self.max_keys // self.threads
+
+    @cute.jit
+    def __call__(
+        self,
+        w0_dense: cute.Tensor,
+        w0_tiles: cute.Tensor,
+        starts: cute.Tensor,
+        ends: cute.Tensor,
+        next_candidates: cute.Tensor,
+        thresholds: cute.Tensor,
+        samples: cute.Tensor,
+        fb_queue: cute.Tensor,
+        next_counts: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        grid_x = min(starts.shape[0], cutlass.Int32(296))
+        self.kernel(
+            w0_dense,
+            w0_tiles,
+            starts,
+            ends,
+            next_candidates,
+            thresholds,
+            samples,
+            fb_queue,
+            next_counts,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(self.threads, 1, 1),
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        w0_dense: cute.Tensor,
+        w0_tiles: cute.Tensor,
+        starts: cute.Tensor,
+        ends: cute.Tensor,
+        next_candidates: cute.Tensor,
+        thresholds: cute.Tensor,
+        samples: cute.Tensor,
+        fb_queue: cute.Tensor,
+        next_counts: cute.Tensor,
+    ):
+        pdl_prologue(self.pdl)
+        q_len = fb_queue[0]
+        bid = cute.arch.block_idx()[0]
+        grid_x = cute.arch.grid_dim()[0]
+        tid = cute.arch.thread_idx()[0]
+        lane = cute.arch.lane_idx()
+        warp = tid // 32
+
+        mem = indexer_memory.SmemAllocator()
+        cached_f32 = mem.allocate_tensor(
+            cutlass.Float32,
+            cute.make_layout(self.max_keys),
+            byte_alignment=128,
+        )
+        staged = mem.allocate_tensor(
+            cutlass.Int64,
+            cute.make_layout(self.k),
+            byte_alignment=128,
+        )
+        hist = mem.allocate_tensor(
+            cutlass.Int32,
+            cute.make_layout(1408),
+            byte_alignment=128,
+        )
+        sTiles = mem.allocate_tensor(
+            cutlass.Int32,
+            cute.make_layout(64),
+            byte_alignment=16,
+        )
+        state = cute.make_tensor(hist.iterator + 1280, cute.make_layout(8))
+
+        if q_len > cutlass.Int32(0):
+            num_tiles = w0_tiles.shape[1]
+            w0_keys = num_tiles * cutlass.Int32(256)
+            if tid < num_tiles:
+                sTiles[tid] = w0_tiles[0, tid]
+            cute.arch.barrier(
+                barrier_id=self.barrier_id, number_of_threads=self.threads
+            )
+
+            copy_atom = cute.make_copy_atom(
+                cpasync.CopyG2SOp(), cutlass.Float32, num_bits_per_copy=128
+            )
+            lane_off = tid & cutlass.Int32(255)
+            half_tile = tid >> cutlass.Int32(8)
+            next_span = (next_candidates.shape[1] - 8) // self.num_banks
+            bank_slots = self.k // self.num_banks
+
+            for q_idx in cutlass.range(bid, q_len, grid_x):
+                row = fb_queue[1 + q_idx]
+                row_start = starts[row]
+                row_end = ends[row]
+                required = min(cutlass.Int32(self.k), row_end - row_start)
+
+                for group in cutlass.range_constexpr(self.items_per_thread // 4):
+                    offset = group * (self.threads * 4) + tid * 4
+                    if offset < w0_keys:
+                        src = cute.make_tensor(
+                            (
+                                w0_dense.iterator
+                                + cutlass.Int64(row) * w0_dense.stride[0]
+                                + offset
+                            ).align(16),
+                            cute.make_layout(4),
+                        )
+                        dst = cute.make_tensor(
+                            (cached_f32.iterator + offset).align(16),
+                            cute.make_layout(4),
+                        )
+                        cute.copy(copy_atom, src, dst)
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+
+                vis_mask = cutlass.Uint32(0)
+                for j in cutlass.range_constexpr(self.items_per_thread):
+                    idx = j * self.threads + tid
+                    if idx < w0_keys:
+                        phys = sTiles[j * 2 + half_tile] * cutlass.Int32(256) + lane_off
+                        if (phys >= row_start) & (phys < row_end):
+                            vis_mask = vis_mask | (
+                                cutlass.Uint32(1) << cutlass.Uint32(j)
+                            )
+
+                # Exact 4-pass 8-bit in-SMEM radix select on descending score_key(sc)
+                prefix_mask = cutlass.Uint32(0)
+                prefix_val = cutlass.Uint32(0)
+                remaining = required
+                for p in cutlass.range_constexpr(4):
+                    shift = cutlass.Uint32(24 - p * 8)
+                    if tid < 256:
+                        hist[tid] = cutlass.Int32(0)
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+                    for j in cutlass.range_constexpr(self.items_per_thread):
+                        if ((vis_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)) != 0:
+                            k32 = score_key(cached_f32[j * self.threads + tid])
+                            if (k32 & prefix_mask) == prefix_val:
+                                digit = cutlass.Int32(
+                                    (k32 >> shift) & cutlass.Uint32(0xFF)
+                                )
+                                cute.arch.atomic_add(
+                                    (hist.iterator + digit).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+                    c_val = hist[tid] if tid < 256 else cutlass.Int32(0)
+                    inc = c_val
+                    for step in cutlass.range_constexpr(5):
+                        delta = 1 << step
+                        oth = cute.arch.shuffle_sync_up(
+                            inc, delta, mask=-1, mask_and_clamp=0
+                        )
+                        if lane >= delta:
+                            inc += oth
+                    if (tid < 256) & (lane == 31):
+                        hist[1312 + warp] = inc
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+                    prior = cutlass.Int32(0)
+                    if (tid < 256) & (lane < warp):
+                        prior = hist[1312 + lane]
+                    prior = cute.arch.warp_redux_sync(prior, "add")
+                    if tid < 256:
+                        ex = prior + (inc - c_val)
+                        incl = ex + c_val
+                        if (ex < remaining) & (incl >= remaining):
+                            state[0] = tid
+                            state[1] = ex
+                    cute.arch.barrier(
+                        barrier_id=self.barrier_id, number_of_threads=self.threads
+                    )
+                    remaining = remaining - state[1]
+                    prefix_val = prefix_val | (cutlass.Uint32(state[0]) << shift)
+                    prefix_mask = prefix_mask | (cutlass.Uint32(0xFF) << shift)
+
+                # Emit strictly-better keys (`score_key < prefix_val`).
+                # Use state[3] (disjoint from radix state[0..1]) with barriers to prevent WAR races.
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+                if tid == 0:
+                    state[3] = cutlass.Int32(0)
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+                for j in cutlass.range_constexpr(self.items_per_thread):
+                    if ((vis_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)) != 0:
+                        sc = cached_f32[j * self.threads + tid]
+                        if score_key(sc) < prefix_val:
+                            phys = (
+                                sTiles[j * 2 + half_tile] * cutlass.Int32(256)
+                                + lane_off
+                            )
+                            pos = cute.arch.atomic_add(
+                                (state.iterator + 3).llvm_ptr,
+                                cutlass.Int32(1),
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                            staged[pos] = cutlass.Int64(
+                                encode(sc, phys, cutlass.Float32, False)
+                            )
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+
+                tie_need = required - state[3]
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+                if tie_need > cutlass.Int32(0):
+                    if cutlass.const_expr(self.deterministic):
+                        # 4-pass 8-bit radix on unique phys_key ascending
+                        id_mask = cutlass.Uint32(0)
+                        id_val = cutlass.Uint32(0)
+                        id_rem = tie_need
+                        for p in cutlass.range_constexpr(4):
+                            shift = cutlass.Uint32(24 - p * 8)
+                            if tid < 256:
+                                hist[tid] = cutlass.Int32(0)
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
+                            for j in cutlass.range_constexpr(self.items_per_thread):
+                                if (
+                                    (vis_mask >> cutlass.Uint32(j))
+                                    & cutlass.Uint32(1)
+                                ) != 0:
+                                    if (
+                                        score_key(cached_f32[j * self.threads + tid])
+                                        == prefix_val
+                                    ):
+                                        phys = (
+                                            sTiles[j * 2 + half_tile]
+                                            * cutlass.Int32(256)
+                                            + lane_off
+                                        )
+                                        pu = cutlass.Uint32(phys)
+                                        if (pu & id_mask) == id_val:
+                                            dig = cutlass.Int32(
+                                                (pu >> shift) & cutlass.Uint32(0xFF)
+                                            )
+                                            cute.arch.atomic_add(
+                                                (hist.iterator + dig).llvm_ptr,
+                                                cutlass.Int32(1),
+                                                sem="relaxed",
+                                                scope="cta",
+                                            )
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
+                            c_val = hist[tid] if tid < 256 else cutlass.Int32(0)
+                            inc = c_val
+                            for step in cutlass.range_constexpr(5):
+                                delta = 1 << step
+                                oth = cute.arch.shuffle_sync_up(
+                                    inc, delta, mask=-1, mask_and_clamp=0
+                                )
+                                if lane >= delta:
+                                    inc += oth
+                            if (tid < 256) & (lane == 31):
+                                hist[1312 + warp] = inc
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
+                            prior = cutlass.Int32(0)
+                            if (tid < 256) & (lane < warp):
+                                prior = hist[1312 + lane]
+                            prior = cute.arch.warp_redux_sync(prior, "add")
+                            if tid < 256:
+                                ex = prior + (inc - c_val)
+                                incl = ex + c_val
+                                if (ex < id_rem) & (incl >= id_rem):
+                                    state[1] = tid
+                                    state[2] = ex
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
+                            id_rem = id_rem - state[2]
+                            id_val = id_val | (cutlass.Uint32(state[1]) << shift)
+                            id_mask = id_mask | (cutlass.Uint32(0xFF) << shift)
+                        for j in cutlass.range_constexpr(self.items_per_thread):
+                            if (
+                                (vis_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)
+                            ) != 0:
+                                sc = cached_f32[j * self.threads + tid]
+                                if score_key(sc) == prefix_val:
+                                    phys = (
+                                        sTiles[j * 2 + half_tile] * cutlass.Int32(256)
+                                        + lane_off
+                                    )
+                                    if cutlass.Uint32(phys) <= id_val:
+                                        pos = cute.arch.atomic_add(
+                                            (state.iterator + 3).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                        if pos < required:
+                                            staged[pos] = cutlass.Int64(
+                                                encode(sc, phys, cutlass.Float32, False)
+                                            )
+                    else:
+                        for j in cutlass.range_constexpr(self.items_per_thread):
+                            if (
+                                (vis_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)
+                            ) != 0:
+                                sc = cached_f32[j * self.threads + tid]
+                                if score_key(sc) == prefix_val:
+                                    pos = cute.arch.atomic_add(
+                                        (state.iterator + 3).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                    if pos < required:
+                                        phys = (
+                                            sTiles[j * 2 + half_tile]
+                                            * cutlass.Int32(256)
+                                            + lane_off
+                                        )
+                                        staged[pos] = cutlass.Int64(
+                                            encode(sc, phys, cutlass.Float32, False)
+                                        )
+
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+
+                if cutlass.const_expr(self.deterministic):
+                    for s_exp in cutlass.range_constexpr(
+                        9 if self.k == 512 else (10 if self.k == 1024 else 11)
+                    ):
+                        size = 1 << (s_exp + 1)
+                        for sub_exp in cutlass.range_constexpr(s_exp + 1):
+                            sh = s_exp - sub_exp
+                            stride = 1 << sh
+                            for p in cutlass.range_constexpr(
+                                (self.k // 2 + self.threads - 1) // self.threads
+                            ):
+                                pair = p * self.threads + tid
+                                if pair < self.k // 2:
+                                    lo_i = ((pair >> sh) << (sh + 1)) | (
+                                        pair & (stride - 1)
+                                    )
+                                    hi_i = lo_i + stride
+                                    ea = staged[lo_i]
+                                    eb = staged[hi_i]
+                                    ka = candidate_index(ea, False)
+                                    kb = candidate_index(eb, False)
+                                    if (lo_i & size) == 0:
+                                        if ka > kb:
+                                            staged[lo_i] = eb
+                                            staged[hi_i] = ea
+                                    else:
+                                        if ka < kb:
+                                            staged[lo_i] = eb
+                                            staged[hi_i] = ea
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
+
+                win_lo = cutlass.Float32(float("inf"))
+                win_hi = cutlass.Float32(float("-inf"))
+                for si in cutlass.range_constexpr(self.k // self.threads):
+                    pos = si * self.threads + tid
+                    win_entry = staged[pos]
+                    win_score = candidate_score(win_entry, cutlass.Float32, False)
+                    if win_score == win_score:
+                        win_lo = min(win_lo, win_score)
+                        win_hi = max(win_hi, win_score)
+                    else:
+                        win_lo = cutlass.Float32(float("-inf"))
+                    next_candidates[
+                        row, 8 + (pos // bank_slots) * next_span + (pos % bank_slots)
+                    ] = win_entry
+                if tid < self.num_banks:
+                    next_candidates[row, tid] = cutlass.Int64(bank_slots)
+
+                for step in cutlass.range_constexpr(5):
+                    win_lo = min(
+                        win_lo, cute.arch.shuffle_sync_bfly(win_lo, 1 << step)
+                    )
+                    win_hi = max(
+                        win_hi, cute.arch.shuffle_sync_bfly(win_hi, 1 << step)
+                    )
+                if lane == 0:
+                    hist[warp] = cutlass.Int32(bits32(win_lo))
+                    hist[32 + warp] = cutlass.Int32(bits32(win_hi))
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+
+                win_lo = cutlass.Float32(float("inf"))
+                win_hi = cutlass.Float32(float("-inf"))
+                if lane < self.threads // 32:
+                    win_lo = float32(cutlass.Uint32(hist[lane]))
+                    win_hi = float32(cutlass.Uint32(hist[32 + lane]))
+                for step in cutlass.range_constexpr(5):
+                    win_lo = min(
+                        win_lo, cute.arch.shuffle_sync_bfly(win_lo, 1 << step)
+                    )
+                    win_hi = max(
+                        win_hi, cute.arch.shuffle_sync_bfly(win_hi, 1 << step)
+                    )
+                if tid == 0:
+                    thresholds[row] = win_lo
+                    samples[row, samples.shape[1] - 32] = win_hi
+                    samples[row, samples.shape[1] - 31] = win_lo
+                    samples[row, samples.shape[1] - 30] = win_hi
+                    next_counts[row] = cutlass.Int32(self.k)
+                cute.arch.barrier(
+                    barrier_id=self.barrier_id, number_of_threads=self.threads
+                )
+
+
+def _dense_w0_fake_args():
+    f_dense = cute.runtime.make_fake_tensor(
+        cutlass.Float32,
+        (cute.sym_int(), cute.sym_int()),
+        stride=(cute.sym_int64(), 1),
+        assumed_align=16,
+    )
+    f_tiles = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32,
+        (1, cute.sym_int()),
+        stride_order=(1, 0),
+        assumed_align=16,
+    )
+    f_cand = cute.runtime.make_fake_tensor(
+        cutlass.Int64,
+        (cute.sym_int(), cute.sym_int()),
+        stride=(cute.sym_int64(), 1),
+        assumed_align=16,
+    )
+
+    def _vec(dtype):
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (cute.sym_int(),), stride_order=(0,), assumed_align=16
+        )
+
+    f_samp = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32,
+        (cute.sym_int(), cute.sym_int()),
+        stride_order=(1, 0),
+        assumed_align=16,
+    )
+    return (
+        f_dense,
+        f_tiles,
+        _vec(cutlass.Int32),
+        _vec(cutlass.Int32),
+        f_cand,
+        _vec(cutlass.Float32),
+        f_samp,
+        _vec(cutlass.Int32),
+        _vec(cutlass.Int32),
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def compile_ratchet_dense_w0_selector(
+    k: int,
+    num_banks: int,
+    qblock: int,
+    *,
+    pdl: bool = True,
+    deterministic: bool = False,
+):
+    return cute.compile(
+        RatchetDenseW0Selector(
+            k,
+            num_banks,
+            qblock,
+            pdl=pdl,
+            deterministic=deterministic,
+        ),
+        *_dense_w0_fake_args(),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def compile_ratchet_dense_w0_fallback(
+    k: int,
+    num_banks: int,
+    qblock: int,
+    *,
+    pdl: bool = True,
+    deterministic: bool = False,
+):
+    return cute.compile(
+        RatchetDenseW0Fallback(
+            k,
+            num_banks,
+            qblock,
+            pdl=pdl,
+            deterministic=deterministic,
+        ),
+        *_dense_w0_fake_args(),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )

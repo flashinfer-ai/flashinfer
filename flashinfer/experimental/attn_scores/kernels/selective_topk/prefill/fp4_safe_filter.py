@@ -193,6 +193,7 @@ class FP4PrefillMQALogitsKernel:
         ratchet_max_smem_tiles: int = 0,
         ratchet_init_cursor: int = 0,
         ratchet_strict_gt: bool = False,
+        ratchet_w0_dense: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.bank_local_candidates = bool(bank_local_candidates)
@@ -210,6 +211,7 @@ class FP4PrefillMQALogitsKernel:
         self.ratchet_max_smem_tiles = int(ratchet_max_smem_tiles)
         self.ratchet_init_cursor = int(ratchet_init_cursor)
         self.ratchet_strict_gt = bool(ratchet_strict_gt)
+        self.ratchet_w0_dense = bool(ratchet_w0_dense)
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -2346,23 +2348,26 @@ class FP4PrefillMQALogitsKernel:
                             else:
                                 score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                             if outrow < num_q_tokens:
-                                valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                                cursor = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    raw_half=self.dsv4_cast,
-                                    raw_packed=(
-                                        self.dsv4_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    strict_gt=self.ratchet_strict_gt,
-                                )
+                                if cutlass.const_expr(self.ratchet_w0_dense):
+                                    mLogits[outrow, (kv_idx + math_group) * 128 + m_coord] = score
+                                else:
+                                    valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
+                                    cursor = publish_bank(
+                                        score,
+                                        valid,
+                                        tau,
+                                        0,
+                                        kv_pos,
+                                        cursor,
+                                        bank_rows,
+                                        self.output_dtype,
+                                        raw_half=self.dsv4_cast,
+                                        raw_packed=(
+                                            self.dsv4_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                        strict_gt=self.ratchet_strict_gt,
+                                    )
                             kv_idx = kv_idx + 2
                     while kv_idx + (
                         6 if cutlass.const_expr(self.dsv4_unroll) else 30
@@ -2527,27 +2532,30 @@ class FP4PrefillMQALogitsKernel:
                             else:
                                 score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                             if outrow < num_q_tokens:
-                                valid = (
-                                    True
-                                    if cutlass.const_expr(self.dsv4_full_tiles)
-                                    else (kv_pos >= kv_start) & (kv_pos < kv_end)
-                                )
-                                cursor = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    raw_half=self.dsv4_cast,
-                                    raw_packed=(
-                                        self.dsv4_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    strict_gt=self.ratchet_strict_gt,
-                                )
+                                if cutlass.const_expr(self.ratchet_w0_dense):
+                                    mLogits[outrow, (kv_idx + math_group) * 128 + m_coord] = score
+                                else:
+                                    valid = (
+                                        True
+                                        if cutlass.const_expr(self.dsv4_full_tiles)
+                                        else (kv_pos >= kv_start) & (kv_pos < kv_end)
+                                    )
+                                    cursor = publish_bank(
+                                        score,
+                                        valid,
+                                        tau,
+                                        0,
+                                        kv_pos,
+                                        cursor,
+                                        bank_rows,
+                                        self.output_dtype,
+                                        raw_half=self.dsv4_cast,
+                                        raw_packed=(
+                                            self.dsv4_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                        strict_gt=self.ratchet_strict_gt,
+                                    )
                             kv_idx = kv_idx + 2
                     while kv_idx < num_kv:
                         kv_pos = ((sTiles[kv_idx >> 1] * 2 + math_group) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else ((kv_idx + math_group) * 128 + m_coord)
@@ -2692,25 +2700,32 @@ class FP4PrefillMQALogitsKernel:
                         else:
                             score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                         if outrow < num_q_tokens:
-                            valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                            cursor = publish_bank(
-                                score,
-                                valid,
-                                tau,
-                                0,
-                                kv_pos,
-                                cursor,
-                                bank_rows,
-                                self.output_dtype,
-                                raw_half=self.dsv4_cast,
-                                raw_packed=(
-                                    self.dsv4_packed_store
-                                    and bank_rows.element_type == cutlass.Int32
-                                ),
-                                strict_gt=self.ratchet_strict_gt,
-                            )
+                            if cutlass.const_expr(self.ratchet_w0_dense):
+                                mLogits[outrow, (kv_idx + math_group) * 128 + m_coord] = score
+                            else:
+                                valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
+                                cursor = publish_bank(
+                                    score,
+                                    valid,
+                                    tau,
+                                    0,
+                                    kv_pos,
+                                    cursor,
+                                    bank_rows,
+                                    self.output_dtype,
+                                    raw_half=self.dsv4_cast,
+                                    raw_packed=(
+                                        self.dsv4_packed_store
+                                        and bank_rows.element_type == cutlass.Int32
+                                    ),
+                                    strict_gt=self.ratchet_strict_gt,
+                                )
                         kv_idx = kv_idx + 2
-                    if outrow < num_q_tokens and cute.arch.lane_idx() == 0:
+                    if (
+                        cutlass.const_expr(not self.ratchet_w0_dense)
+                        and outrow < num_q_tokens
+                        and cute.arch.lane_idx() == 0
+                    ):
                         # Each bank has an even span. Publish initialized
                         # padding for K3's final 128-bit candidate pair.
                         if ((cursor & 1) != 0) & (cursor < bank_span):
@@ -3365,7 +3380,26 @@ class FP4PrefillMQALogitsKernel:
                                                 + umma_cons_state_0.index
                                             )
                                             umma_cons_state_0.advance()
-                                        if cutlass.const_expr(
+                                        if cutlass.const_expr(self.ratchet_w0_dense):
+                                            _wp = (kv_idx + math_group) * 128 + m_coord
+                                            for local_q in cutlass.range_constexpr(
+                                                queries_per_wg
+                                            ):
+                                                _orow = (
+                                                    q_block_idx * self.block_q
+                                                    + query_slot * queries_per_wg
+                                                    + local_q
+                                                )
+                                                if (
+                                                    cutlass.const_expr(
+                                                        self.full_q_blocks
+                                                    )
+                                                    or _orow < num_q_tokens
+                                                ):
+                                                    mLogits[_orow, _wp] = scores[
+                                                        local_q
+                                                    ]
+                                        elif cutlass.const_expr(
                                             self.num_heads == 32
                                             and self.output_dtype
                                             in (
@@ -4002,7 +4036,22 @@ class FP4PrefillMQALogitsKernel:
                                         kv_pos = (
                                             sTiles[kv_idx >> 1] * 2 + math_group
                                         ) * 128 + m_coord
-                                    if cutlass.const_expr(
+                                    if cutlass.const_expr(self.ratchet_w0_dense):
+                                        _wp = (kv_idx + math_group) * 128 + m_coord
+                                        for local_q in cutlass.range_constexpr(
+                                            queries_per_wg
+                                        ):
+                                            _orow = (
+                                                q_block_idx * self.block_q
+                                                + query_slot * queries_per_wg
+                                                + local_q
+                                            )
+                                            if (
+                                                cutlass.const_expr(self.full_q_blocks)
+                                                or _orow < num_q_tokens
+                                            ):
+                                                mLogits[_orow, _wp] = scores[local_q]
+                                    elif cutlass.const_expr(
                                         self.num_heads == 32
                                         and self.output_dtype
                                         in (
@@ -4621,7 +4670,20 @@ class FP4PrefillMQALogitsKernel:
                                 kv_pos = (
                                     sTiles[kv_idx >> 1] * 2 + math_group
                                 ) * 128 + m_coord
-                            if cutlass.const_expr(
+                            if cutlass.const_expr(self.ratchet_w0_dense):
+                                _wp = (kv_idx + math_group) * 128 + m_coord
+                                for local_q in cutlass.range_constexpr(queries_per_wg):
+                                    _orow = (
+                                        q_block_idx * self.block_q
+                                        + query_slot * queries_per_wg
+                                        + local_q
+                                    )
+                                    if (
+                                        cutlass.const_expr(self.full_q_blocks)
+                                        or _orow < num_q_tokens
+                                    ):
+                                        mLogits[_orow, _wp] = scores[local_q]
+                            elif cutlass.const_expr(
                                 self.num_heads == 32
                                 and self.output_dtype
                                 in (cutlass.Float16, cutlass.BFloat16, cutlass.Float32)
@@ -4882,9 +4944,13 @@ class FP4PrefillMQALogitsKernel:
                                 + local_q
                             )
                             if (
-                                cutlass.const_expr(self.full_q_blocks)
-                                or outrow < num_q_tokens
-                            ) and cute.arch.lane_idx() == 0:
+                                cutlass.const_expr(not self.ratchet_w0_dense)
+                                and (
+                                    cutlass.const_expr(self.full_q_blocks)
+                                    or outrow < num_q_tokens
+                                )
+                                and cute.arch.lane_idx() == 0
+                            ):
                                 bank_span = (candidates.shape[1] - 8) // (
                                     4 * self.num_groups
                                 )
@@ -5184,7 +5250,20 @@ class FP4PrefillMQALogitsKernel:
                                 kv_pos = (
                                     sTiles[kv_idx >> 1] * 2 + math_group
                                 ) * 128 + m_coord
-                            if cutlass.const_expr(
+                            if cutlass.const_expr(self.ratchet_w0_dense):
+                                _wp = (kv_idx + math_group) * 128 + m_coord
+                                for local_q in cutlass.range_constexpr(queries_per_wg):
+                                    _orow = (
+                                        q_block_idx * self.block_q
+                                        + query_slot * queries_per_wg
+                                        + local_q
+                                    )
+                                    if (
+                                        cutlass.const_expr(self.full_q_blocks)
+                                        or _orow < num_q_tokens
+                                    ):
+                                        mLogits[_orow, _wp] = scores[local_q]
+                            elif cutlass.const_expr(
                                 self.num_heads == 32
                                 and not self.branchless_publish
                                 and self.output_dtype
@@ -5421,9 +5500,13 @@ class FP4PrefillMQALogitsKernel:
                                 + local_q
                             )
                             if (
-                                cutlass.const_expr(self.full_q_blocks)
-                                or outrow < num_q_tokens
-                            ) and cute.arch.lane_idx() == 0:
+                                cutlass.const_expr(not self.ratchet_w0_dense)
+                                and (
+                                    cutlass.const_expr(self.full_q_blocks)
+                                    or outrow < num_q_tokens
+                                )
+                                and cute.arch.lane_idx() == 0
+                            ):
                                 bank_span = (candidates.shape[1] - 8) // (
                                     4 * self.num_groups
                                 )
