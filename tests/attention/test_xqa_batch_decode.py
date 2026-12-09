@@ -1329,7 +1329,89 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         atol=5e-2,
     )
 
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
+@pytest.mark.parametrize(
+    "q_len_per_req,head_grp_size",
+    [
+        (1, 4),  # generic kernel (test mha.cu)
+        (4, 16),  # SM90 kernel (test mha_sm90.cu)
+    ],
+)
+def test_xqa_batch_decode_zero_batch_size(
+    kv_dtype, kv_layout, q_len_per_req, head_grp_size
+):
+    """Ensure batch_size == 0 does not crash."""
+    batch_size = 0
+    page_size = 16
+    num_kv_heads = 2
+    num_qo_heads = num_kv_heads * head_grp_size
+    head_dim = 128
 
+    q = torch.empty(
+        batch_size * q_len_per_req,
+        num_qo_heads,
+        head_dim,
+        dtype=torch.bfloat16,
+        device=GPU_DEVICE,
+    )
+    kv_torch_dtype = DTYPE_MAP[kv_dtype]
+    if kv_layout == "NHD":
+        kv_cache = torch.empty(
+            1,
+            2,
+            page_size,
+            num_kv_heads,
+            head_dim,
+            dtype=kv_torch_dtype,
+            device=GPU_DEVICE,
+        )
+    else:
+        kv_cache = torch.empty(
+            1,
+            2,
+            num_kv_heads,
+            page_size,
+            head_dim,
+            dtype=kv_torch_dtype,
+            device=GPU_DEVICE,
+        )
+
+    page_table = torch.empty((batch_size, 1), dtype=torch.int32, device=GPU_DEVICE)
+    seq_lens = torch.empty((batch_size,), dtype=torch.int32, device=GPU_DEVICE)
+    workspace_buffer, _ = create_workspace_buffers(GPU_DEVICE)
+    out = torch.empty_like(q)
+    sm_scale = float(1.0 / (head_dim**0.5))
+    mask = (
+        generate_spec_dec_mask(batch_size, q_len_per_req, GPU_DEVICE, "causal")
+        if q_len_per_req > 1
+        else None
+    )
+
+    output = flashinfer.decode.xqa_batch_decode_with_kv_cache(
+        q,
+        kv_cache,
+        workspace_buffer,
+        page_table,
+        seq_lens,
+        0,  # max_seq_len
+        sm_scale,  # bmm1_scale
+        1.0,  # bmm2_scale
+        -1,  # window_left
+        out=out,
+        kv_layout=kv_layout,
+        q_len_per_req=q_len_per_req,
+        mask=mask,
+    )
+    torch.cuda.synchronize()
+
+    assert output.shape == q.shape
+    assert output.numel() == 0
+    
 if __name__ == "__main__":
     # Run a simple test case
     test_xqa_batch_decode(
