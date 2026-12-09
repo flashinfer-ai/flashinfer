@@ -654,13 +654,15 @@ def test_cp_delta_rule_prefill_varlen_matches_non_cp_prefill(
 
 @torch.inference_mode()
 @pytest.mark.parametrize(
-    "num_q_heads, num_k_heads, num_v_heads", [(4, 1, 1), (1, 1, 4)]
+    "num_q_heads, num_k_heads, num_v_heads, seq_lens",
+    [(4, 1, 1, [96, 64]), (1, 1, 4, [96, 64]), (2, 2, 6, [193]), (2, 2, 6, [96, 64])],
 )
 def test_cp_delta_rule_prefill_varlen_matches_non_cp_prefill_unequal_heads(
     qkv_factory,
     num_q_heads,
     num_k_heads,
     num_v_heads,
+    seq_lens,
     seed=int(os.environ.get("SEED", "0")),
 ):
     _skip_if_cp_unsupported()
@@ -669,7 +671,6 @@ def test_cp_delta_rule_prefill_varlen_matches_non_cp_prefill_unequal_heads(
     dtype = torch.bfloat16
     head_size = 128
     cp_chunk_len = 64
-    seq_lens = [96, 64]
     total_seqlen = sum(seq_lens)
     max_seqlen = max(seq_lens)
     cu_values = [0]
