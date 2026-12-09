@@ -237,7 +237,6 @@ def _paged_recovery(page_size, next_n, capture=False, queues=None):
     pages_per_request = max_keys // page_size
     num_pages = 2 * batch * pages_per_request
     q, weights, pages, scales = _quantized_inputs(rows, heads, (num_pages, page_size))
-    scales = scales[:, :1].expand_as(scales).contiguous()
     rng = torch.Generator(device="cuda").manual_seed(349)
     table = (
         (2 * torch.randperm(num_pages // 2, generator=rng, device="cuda"))
@@ -339,6 +338,11 @@ def _paged_recovery(page_size, next_n, capture=False, queues=None):
                 s[:end] for s, end in zip(scores, upper[query].tolist(), strict=True)
             )
         _assert_topk(out, expected)
+        if len(queues) > 1:
+            assert queue[0].item() == 0
+            assert queue[-1].item() == 0
+            assert marks.count_nonzero().item() == 0
+            assert counts.count_nonzero().item() == 0
 
     set_extents((k - 19, k, 3 * k + 37))
     run()
@@ -389,7 +393,6 @@ def test_paged_recovery_clamps_incomplete_final_request():
     pages_per_request = max_keys // page_size
     num_pages = 2 * batch * pages_per_request
     q, weights, pages, scales = _quantized_inputs(rows, heads, (num_pages, page_size))
-    scales = scales[:, :1].expand_as(scales).contiguous()
     table = torch.arange(
         batch * pages_per_request, dtype=torch.int32, device="cuda"
     ).reshape(batch, pages_per_request)

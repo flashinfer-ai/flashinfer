@@ -140,7 +140,8 @@ class FP8MQATopKWrapper:
     range because values with ``|q| < 8`` round to integers. Exception:
     ``model_config="Qwen3.8-Flash-Next"`` uses unscaled unit-scale FP8 inputs
     (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
-    ``Q . K`` dot products to stay within FP16 range (``<= 65504``).
+    ``Q . K`` dot products and partial sums to stay within FP16 range
+    (``<= 65504``).
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.

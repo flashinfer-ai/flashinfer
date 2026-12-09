@@ -30,7 +30,10 @@ Padding and NaNs return negative infinity. The wrapper reuses its score
 buffer on the next call. Use `scores.clone()` to keep a layer's result.
 Rows resolved from candidates reuse their stored ranking scores. Some short
 or recovered rows recompute only the selected logits with warp MMA. FP32
-rounding can differ slightly between the two accumulation paths.
+rounding can differ slightly between the two accumulation paths; with
+`acc_dtype=torch.float16`, recomputed rows use FP32 QK accumulation on
+unrescaled Q, so their scores can differ from the FP16 filter's ranking scores
+by more than FP32 rounding.
 
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
@@ -63,7 +66,8 @@ cores read them. That step rounds Q elements below 8 in magnitude to integers,
 so Q must fill the range as the 448 / amax quantization does; a much smaller
 range loses recall silently. `model_config="Qwen3.8-Flash-Next"` uses unscaled
 unit-scale FP8 inputs, skips the `2**-9` Q rescale, and requires raw `Q . K`
-dot products to remain within FP16 range (`<= 65504`). See `FP8MQATopKWrapper`.
+dot products and partial sums to remain within FP16 range (`<= 65504`). See
+`FP8MQATopKWrapper`.
 
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` requires weights of
@@ -281,3 +285,24 @@ bit 0x20 is cleared by `plan()`, not by preparing another pool. Pool warmup
 uses inactive candidate bounds and does not validate a stale candidate table.
 Model tuning uses prepared capacity so launch templates remain fixed during
 CUDA Graph replay; a short live step may therefore use a large-capacity template.
+
+## Experimental low-level pooled selection and paged recovery
+
+Separate from `FP8MQATopKWrapper` (which serves continuous K prefill only), two
+internal experimental CuTe DSL entry points support pooled candidate arenas and
+paged-KV decode recovery:
+
+- `compile_pooled_selector` (`kernels/selective_topk/prefill/pooled_selection.py`):
+  selects exact TopK from pooled 1/2/4/8-segment candidate arenas with
+  multiple-of-4 `k`, `qblock in [1, 32]`, pooled token IDs `< 2**20`, and
+  optional request-level recovery queueing (`request_recovery=True`, `qblock=1`).
+- `FP8PrefillMQALogitsKernel.paged` (`kernels/selective_topk/prefill/fp8_queue_recovery.py`):
+  direct FP8 recovery kernel (`mode="recover"`, `paged_kv=True`,
+  `page_size in (32, 64, 128)`, `block_kv % page_size == 0`, `next_n >= 1`)
+  accepting a `(block_table, lengths, marks)` or chained 4-tuple
+  `(block_table, lengths, marks, (row_queue, reset_counts))` metadata argument
+  that retires queue headers, cleanup tickets, claim marks, and counts in-kernel
+  across CUDA Graph replays.
+
+See `tests/experimental/attn_scores/test_selective_selector_recovery.py` for
+runnable examples of both paths.

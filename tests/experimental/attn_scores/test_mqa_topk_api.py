@@ -921,3 +921,60 @@ def test_selective_compile_cache_includes_gvr_source():
         / "gvr2_topk_decode.py"
     )
     assert gvr in _source_files()
+
+
+def test_compile_cache_falls_back_on_lock_oserror(monkeypatch):
+    from flashinfer.experimental.attn_scores import _compile_cache as cache
+
+    calls = []
+
+    def fake_build(module, name, compile_fn, sources, **kwargs):
+        raise PermissionError("read-only lock dir")
+
+    monkeypatch.setattr(cache, "build_and_load_cute_dsl_kernel", fake_build)
+    monkeypatch.setattr(cache, "_compile_in_process", lambda fn: fn())
+
+    @cache.disk_cached_compile("lock_test")
+    def compile_entry(x):
+        calls.append(x)
+        return f"compiled:{x}"
+
+    assert compile_entry(7) == "compiled:7"
+    assert calls == [7]
+
+    # An OSError raised inside compile_fn itself must propagate, not retry.
+    def fake_build_runs(module, name, compile_fn, sources, **kwargs):
+        return compile_fn()
+
+    monkeypatch.setattr(cache, "build_and_load_cute_dsl_kernel", fake_build_runs)
+
+    @cache.disk_cached_compile("compile_err_test")
+    def failing_entry():
+        raise OSError("compiler failed")
+
+    with pytest.raises(OSError, match="compiler failed"):
+        failing_entry()
+
+
+def test_pooled_and_paged_geometry_validation():
+    pytest.importorskip("cutlass")
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_queue_recovery import (
+        FP8PrefillMQALogitsKernel,
+    )
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
+        PooledSelector,
+        compile_pooled_selector,
+    )
+
+    with pytest.raises(ValueError, match="multiple-of-4"):
+        PooledSelector(5, 1, 2)
+    with pytest.raises(ValueError, match="pooled capacity"):
+        compile_pooled_selector(512, 1, 2, arena_cols=10)
+    with pytest.raises(ValueError, match="invalid paged recovery geometry"):
+        FP8PrefillMQALogitsKernel(
+            num_heads=64, mode="recover", paged_kv=True, page_size=128, block_kv=64
+        )
+    with pytest.raises(ValueError, match="invalid paged recovery geometry"):
+        FP8PrefillMQALogitsKernel(
+            num_heads=64, mode="recover", paged_kv=True, page_size=64, block_kv=96
+        )

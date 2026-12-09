@@ -31,9 +31,9 @@ class PooledSelector(Crossing):
         *,
         recover_failed_row=False,
     ):
-        if k <= 0 or not 1 <= qblock <= 32 or segments not in (1, 2, 4, 8):
+        if k <= 0 or k % 4 != 0 or not 1 <= qblock <= 32 or segments not in (1, 2, 4, 8):
             raise ValueError(
-                "pooled selection requires positive k, qblock in [1, 32], and 1/2/4/8 segments"
+                "pooled selection requires positive multiple-of-4 k, qblock in [1, 32], and 1/2/4/8 segments"
             )
         if candidate_cols and (candidate_cols <= 8 or (candidate_cols - 8) % 16):
             raise ValueError("pooled capacity must be a positive multiple of 16 records")
@@ -113,6 +113,9 @@ def compile_pooled_selector(
     """
     if request_recovery and qblock != 1:
         raise ValueError("request recovery requires one query row per selector CTA")
+    columns = arena_cols or candidate_cols
+    if columns and (columns <= 8 or (columns - 8) % 16):
+        raise ValueError("pooled capacity must be a positive multiple of 16 records")
     kernel = PooledSelector(
         k,
         qblock,
@@ -123,7 +126,6 @@ def compile_pooled_selector(
         recover_failed_row=recover_failed_row,
     )
     rows = cute.sym_int()
-    columns = arena_cols or candidate_cols
     source = cute.runtime.make_fake_tensor(
         cutlass.Int64,
         (rows, columns or cute.sym_int()),

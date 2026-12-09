@@ -95,6 +95,38 @@ def _positional_launch(kernel, call: Callable) -> Callable:
     return launch
 
 
+def _build_or_compile_in_process(
+    module: str,
+    name: str,
+    compile_fn: Callable[[], object],
+    sources: Tuple[str, ...],
+    *,
+    enable_tvm_ffi: bool = True,
+    source_sha256: Optional[str] = None,
+):
+    """Load/store through the disk cache, falling back on cache/lock setup OSError."""
+    compiled = False
+
+    def run_compile():
+        nonlocal compiled
+        compiled = True
+        return compile_fn()
+
+    try:
+        return build_and_load_cute_dsl_kernel(
+            module,
+            name,
+            run_compile,
+            sources,
+            enable_tvm_ffi=enable_tvm_ffi,
+            source_sha256=source_sha256,
+        )
+    except OSError:
+        if compiled:
+            raise
+        return _compile_in_process(compile_fn)
+
+
 def disk_cached_compile(
     entry: str,
     *,
@@ -134,7 +166,7 @@ def disk_cached_compile(
                 kernel = _compile_in_process(compile_kernel)
             else:
                 digest = hashlib.sha256(f"{entry}:{key}".encode()).hexdigest()[:32]
-                kernel = build_and_load_cute_dsl_kernel(
+                kernel = _build_or_compile_in_process(
                     _MODULE,
                     f"{entry}_{digest}",
                     compile_kernel,
@@ -214,7 +246,7 @@ def compile_runtime_kernel(
     digest = hashlib.sha256(f"{kernel_key}|{options}|{args_key}".encode()).hexdigest()[
         :32
     ]
-    return build_and_load_cute_dsl_kernel(
+    return _build_or_compile_in_process(
         # Raw and TVM-FFI exports must not share a module directory.
         f"{_MODULE}_raw",
         f"{type(kernel).__name__}_{digest}",

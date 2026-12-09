@@ -94,7 +94,12 @@ class FP8PrefillMQALogitsKernel:
         self.request_recovery = bool(request_recovery)
         self.page_size = page_size
         self.next_n = next_n
-        if paged_kv and (page_size not in (32, 64, 128) or next_n < 1):
+        if paged_kv and (
+            page_size not in (32, 64, 128)
+            or next_n < 1
+            or block_kv < page_size
+            or block_kv % page_size != 0
+        ):
             raise ValueError("invalid paged recovery geometry")
         self.pdl = bool(pdl)
         self.deterministic = deterministic
