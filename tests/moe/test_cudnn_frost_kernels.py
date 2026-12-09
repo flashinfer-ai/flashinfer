@@ -71,6 +71,38 @@ MXFP8_RECORDS = read_manifest(MXFP8_ROOT / "cudnn_frost_selected_kernels.json")[
 ]
 
 
+def pr_cases(function, cases, count):
+    """Keep host shortlist checks and a fixed numerical replay prefix per dtype/arch."""
+    if function in (
+        test_bf16_packaged_shortlists_resolve_all_profiles,
+        test_mxfp8_packaged_shortlists_resolve_all_profiles,
+        test_nvfp4_packaged_shortlists_resolve_all_profiles,
+        test_mxfp8_mxfp4_packaged_shortlists_resolve_all_profiles,
+    ):
+        # Each dtype checks both architecture tables, separately parametrized for BF16.
+        return cases
+    if function is test_mxfp8_grouped_kernel_and_graph_replay:
+        # This grid indexes both architectures in one list. The others select
+        # the running device inside each replay case.
+        kernels = mxfp8.discover()
+        seen = {}
+        selected = []
+        for case in cases:
+            arch = kernels[case.callspec.params["index"]].arch
+            rank = seen.get(arch, 0)
+            if rank < count:
+                selected.append(case)
+            seen[arch] = rank + 1
+        return selected
+    if function in (
+        test_bf16_explicit_final_boundary_and_graph,
+        test_nvfp4_grouped_kernel_extremes_alpha_and_graph,
+        test_mxfp8_mxfp4_grouped_kernel_extremes_and_graph,
+    ):
+        return cases[:count]
+    return []
+
+
 # Every dtype packages SM107a sources and SM120a sources of the warp-MMA templates.
 frost_gpu = pytest.mark.skipif(
     not torch.cuda.is_available()

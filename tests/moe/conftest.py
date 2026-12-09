@@ -16,6 +16,7 @@
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +39,24 @@ def pytest_make_parametrize_id(config, val, argname):
     from tests.moe.utils import parametrize_id
 
     return parametrize_id(val)
+
+
+_FROST_KERNEL_TEST = Path(__file__).with_name("test_cudnn_frost_kernels.py")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_pycollect_makeitem(collector, name, obj):
+    cases = yield
+    if collector.path == _FROST_KERNEL_TEST and name.startswith("test_") and cases:
+        value = os.environ.get("FLASHINFER_FROST_MOE_CASES_PER_PATH")
+        if value is not None:
+            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                raise pytest.UsageError(
+                    "FLASHINFER_FROST_MOE_CASES_PER_PATH must be a positive integer"
+                )
+            # Sample before pytest resolves individual node IDs for the sharded runner.
+            return collector.module.pr_cases(obj, cases, int(value))
+    return cases
 
 
 @pytest.fixture(autouse=True)
