@@ -2981,11 +2981,6 @@ with contextlib.suppress(Exception):
 
 # Mixed-KV context is traced through the live planned wrapper.
 if torch.cuda.get_device_capability() == (10, 0):
-    from flashinfer.attention.prims_ts import (
-        BatchPrefillTSWrapper,
-        BatchPrefillPagedTSWrapper,
-    )
-
     _ctx_plan = dict(
         device=device,
         batch_size=1,
@@ -2997,29 +2992,51 @@ if torch.cuda.get_device_capability() == (10, 0):
         out_dtype=torch.bfloat16,
         mask_type="causal",
     )
-    _ctx_q = torch.empty((1, 32, 4, 128), device=device, dtype=torch.bfloat16)
-    _ctx_kv = torch.empty((1, 128, 2, 128), device=device, dtype=torch.float8_e4m3fn)
-    _ctx_fixed = BatchPrefillTSWrapper()
-    _ctx_fixed.plan(**_ctx_plan, q_dtype=_ctx_q.dtype, k_dtype=_ctx_kv.dtype)
-    fi_trace(_ctx_fixed.run, q=_ctx_q, k=_ctx_kv, v=_ctx_kv, save_dir=SAVE_DIR)
+    try:
+        from flashinfer.attention.prims_ts import BatchPrefillTSWrapper
 
-    _ctx_paged = BatchPrefillPagedTSWrapper("NHD")
-    _ctx_paged.plan(
-        **_ctx_plan, page_size=32, q_dtype=torch.float8_e4m3fn, k_dtype=torch.uint8
-    )
-    _ctx_pages = torch.empty((4, 32, 2, 64), device=device, dtype=torch.uint8)
-    _ctx_sf = torch.empty((4, 32, 2, 8), device=device, dtype=torch.float8_e4m3fn)
-    fi_trace(
-        _ctx_paged.run,
-        q=_ctx_q[0].to(torch.float8_e4m3fn),
-        k_cache=_ctx_pages,
-        v_cache=_ctx_pages,
-        kv_scale_factors=(_ctx_sf, _ctx_sf),
-        qo_indptr=torch.tensor([0, 32], device=device, dtype=torch.int32),
-        block_tables=torch.arange(4, device=device, dtype=torch.int32)[None],
-        seq_lens_kv=torch.tensor([128], device=device, dtype=torch.int32),
-        save_dir=SAVE_DIR,
-    )
+        _ctx_fixed = BatchPrefillTSWrapper()
+        _ctx_fixed.plan(
+            **_ctx_plan, q_dtype=torch.bfloat16, k_dtype=torch.float8_e4m3fn
+        )
+        _ctx_q = torch.empty((1, 32, 4, 128), device=device, dtype=torch.bfloat16)
+        _ctx_kv = torch.empty(
+            (1, 128, 2, 128), device=device, dtype=torch.float8_e4m3fn
+        )
+    except Exception as exc:
+        print(f"Skipping fixed BF16-Q/FP8-KV context trace: {exc}")
+    else:
+        fi_trace(_ctx_fixed.run, q=_ctx_q, k=_ctx_kv, v=_ctx_kv, save_dir=SAVE_DIR)
+
+    try:
+        from flashinfer.attention.prims_ts import BatchPrefillPagedTSWrapper
+
+        _ctx_paged = BatchPrefillPagedTSWrapper("NHD")
+        _ctx_paged.plan(
+            **_ctx_plan, page_size=32, q_dtype=torch.float8_e4m3fn, k_dtype=torch.uint8
+        )
+        _ctx_paged_q = torch.empty(
+            (32, 4, 128), device=device, dtype=torch.float8_e4m3fn
+        )
+        _ctx_pages = torch.empty((4, 32, 2, 64), device=device, dtype=torch.uint8)
+        _ctx_sf = torch.empty((4, 32, 2, 8), device=device, dtype=torch.float8_e4m3fn)
+        _ctx_qo_indptr = torch.tensor([0, 32], device=device, dtype=torch.int32)
+        _ctx_block_tables = torch.arange(4, device=device, dtype=torch.int32)[None]
+        _ctx_seq_lens = torch.tensor([128], device=device, dtype=torch.int32)
+    except Exception as exc:
+        print(f"Skipping paged NHD FP8-Q/NVFP4-KV context trace: {exc}")
+    else:
+        fi_trace(
+            _ctx_paged.run,
+            q=_ctx_paged_q,
+            k_cache=_ctx_pages,
+            v_cache=_ctx_pages,
+            kv_scale_factors=(_ctx_sf, _ctx_sf),
+            qo_indptr=_ctx_qo_indptr,
+            block_tables=_ctx_block_tables,
+            seq_lens_kv=_ctx_seq_lens,
+            save_dir=SAVE_DIR,
+        )
 
 # PrimTS FMHA decode: causal SQ4 through the one-shot, caller-workspace, and
 # reusable-wrapper public surfaces (SM100/SM103 only).

@@ -555,13 +555,15 @@ class _PrimsTSScaleTraceTemplate(TraceTemplate):
         self._base = base
         self._scale_names = names
         self._bound = bound
-        self._scale_suffix = "_scales_" + "".join(
-            "t" if device else "f" for device in scale_types
-        )
         axes, inputs = dict(base.axes), dict(base.inputs)
-        axes["global_scale_size"] = Const(
-            abbrev="", value=1, description="One global FP32 attention scale."
-        )
+        self._scale_suffix = ""
+        if any(scale_types):
+            self._scale_suffix = "_scales_" + "".join(
+                "t" if device else "f" for device in scale_types
+            )
+            axes["global_scale_size"] = Const(
+                abbrev="", value=1, description="One global FP32 attention scale."
+            )
         for name, device in zip(names, scale_types, strict=True):
             if device:
                 inputs[name] = Tensor(
@@ -594,36 +596,24 @@ class _PrimsTSScaleTraceTemplate(TraceTemplate):
         # Preserve storage-specific names such as packed NVFP4 decode.
         return self._base.definition_name(axis_values) + self._scale_suffix
 
-    def _build_axis_extractors(self):
-        extractors = super()._build_axis_extractors()
-
-        def global_scale_size(namespace):
-            # TraceApply skips build_fi_trace_fn and forwards this namespace to
-            # the solution: inherit plan operands and normalize scalar tensors.
-            namespace.update(
-                _prims_ts_trace_scale_values(
-                    namespace, self._scale_names, bound=self._bound
-                )
-            )
-            return 1
-
-        return {**extractors, "global_scale_size": global_scale_size}
+    def canonical_inputs(self, namespace):
+        values = _prims_ts_trace_scale_values(
+            namespace, self._scale_names, bound=self._bound
+        )
+        return {**namespace, **values}
 
     def build_fi_trace_fn(self, fi_api):
         build = super().build_fi_trace_fn(fi_api)
 
         def fi_trace(save_dir=None, name=None, **kwargs):
-            values = _prims_ts_trace_scale_values(
-                kwargs, self._scale_names, bound=self._bound
-            )
-            return build(save_dir=save_dir, name=name, **{**kwargs, **values})
+            return build(save_dir=save_dir, name=name, **self.canonical_inputs(kwargs))
 
         return fi_trace
 
 
 @lru_cache(maxsize=None)
 def _prims_ts_scale_trace_variant(base, names, scale_types, *, bound):
-    if not any(scale_types):
+    if not bound and not any(scale_types):
         return base
     return _PrimsTSScaleTraceTemplate(base, names, scale_types, bound=bound)
 

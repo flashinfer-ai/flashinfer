@@ -732,18 +732,15 @@ class SmemKVResource(MemoryResource):
                     + (scale_block + rank * blocks_per_row) * 4
                     + row % 4
                 )
-            # E2M1 has only finite values. Zero one block scale for a padded
-            # row, including when the unused cache scale holds NaN.
             token = first_row + full_row
             row_valid = token < seqlen_k
-            scale_byte = Int32((scales + scale_idx).load())
             if cutlass.const_expr(self.cfg.window_size_left > 0):
                 row_valid = row_valid & (
-                    first_row + full_row
-                    >= kv_page_idx_lb * self.cfg.num_tokens_per_page
+                    token >= kv_page_idx_lb * self.cfg.num_tokens_per_page
                 )
-            if not row_valid:
-                scale_byte = Int32(0)
+            scale_byte = Int32(0)
+            if row_valid:
+                scale_byte = Int32((scales + scale_idx).load())
             scale = scale_byte * Int32(0x01010101)
             words = (packed + (row * blocks_per_row + block) * 2).load(
                 count=2, alignment=8
