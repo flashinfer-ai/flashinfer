@@ -743,8 +743,16 @@ class RatchetTopK:
 
         w0_jump = self.use_jump and self.jump_wave_idx == 0
         if self.use_w0_dense:
+            w0k3_fast = os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
+            w0k3_mb = int(os.environ.get("FLASHINFER_RATCHET_W0K3_MIN_BLOCKS", "0") or "0")
             k3_w0_fn = compile_ratchet_dense_w0_selector(
-                512, 8, 4, pdl=self.pdl, deterministic=self.deterministic
+                512,
+                8,
+                4,
+                pdl=self.pdl,
+                deterministic=self.deterministic,
+                fast_w0k3=w0k3_fast,
+                min_blocks_override=w0k3_mb,
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
                 512, 8, 4, pdl=self.pdl, deterministic=self.deterministic
@@ -975,8 +983,16 @@ class RatchetTopK:
 
         w0_jump = self.use_jump and self.jump_wave_idx == 0
         if self.use_w0_dense:
+            w0k3_fast = os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
+            w0k3_mb = int(os.environ.get("FLASHINFER_RATCHET_W0K3_MIN_BLOCKS", "0") or "0")
             k3_w0_fn = compile_ratchet_dense_w0_selector(
-                top_k, num_banks, qtile, pdl=self.pdl, deterministic=self.deterministic
+                top_k,
+                num_banks,
+                qtile,
+                pdl=self.pdl,
+                deterministic=self.deterministic,
+                fast_w0k3=w0k3_fast,
+                min_blocks_override=w0k3_mb,
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
                 top_k, num_banks, qtile, pdl=self.pdl, deterministic=self.deterministic
