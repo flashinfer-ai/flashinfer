@@ -53,6 +53,7 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
   const int B = static_cast<int>(block_table.size(0));
   const int tw = static_cast<int>(block_table.size(1));
   const int rows = R / B;
+  const int nh = static_cast<int>(query.size(1));
   const int device = query.device().device_id;
   const std::pair<const void*, int> kernels[] = {
       {reinterpret_cast<const void*>(cake_plain::device::kernel_kf_cake_plain), kSmemPlain},
@@ -87,7 +88,7 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     cfg.attrs = cooperative ? attr : nullptr;
     cfg.numAttrs = cooperative ? 1 : 0;
     CheckCuda(cudaLaunchKernelEx(&cfg, kernel, q, kv, pos, bt, o, cooperative ? partials : nullptr,
-                                 cooperative ? counters : nullptr, sc1, sc2, rows, tw, splits),
+                                 cooperative ? counters : nullptr, sc1, sc2, rows, tw, splits, nh),
               "large launch");
   };
 

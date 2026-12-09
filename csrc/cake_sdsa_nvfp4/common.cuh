@@ -18,7 +18,8 @@
 //
 // Every kernel takes the same arguments: query FP8 E4M3 [R, 32, 256]; the NVFP4 cache uint8
 // [pages, 2, 64, 144]; key positions int32 [R, 2048] (positions in the request, -1 padded);
-// block table int32 [B, width]; BF16 output [R, 32, 256]. Every request has R / B rows. Scratch
+// block table int32 [B, width]; BF16 output [R, 32, 256] (the sm90 small and large kernels take 1
+// to 32 heads in query and output). Every request has R / B rows. Scratch
 // comes from the caller's workspace, so a call allocates nothing and is CUDA-graph safe.
 #include <cuda.h>
 #include <cuda_runtime.h>

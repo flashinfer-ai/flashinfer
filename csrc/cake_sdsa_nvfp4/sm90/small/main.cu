@@ -27,11 +27,11 @@ using namespace flashinfer::sdsa_nvfp4;
 
 size_t sdsa1_scratch_floats(int R);
 void sdsa1_launch(const void* q, const void* kv, const int* pos, const int* bt, void* out,
-                  float* scratch, int R, int B, int table_width, float bmm1, float bmm2,
+                  float* scratch, int R, int B, int table_width, int nh, float bmm1, float bmm2,
                   cudaStream_t stream);
 size_t sdsa_scratch_words(int R, int B, int table_width);
 void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, void* out,
-                 uint32_t* scratch, int R, int B, int table_width, float bmm1, float bmm2,
+                 uint32_t* scratch, int R, int B, int table_width, int nh, float bmm1, float bmm2,
                  cudaStream_t stream);
 
 namespace {
@@ -52,6 +52,7 @@ void small_run_sized(TensorView query, TensorView kv_cache, TensorView positions
   const int R = static_cast<int>(query.size(0));
   const int B = static_cast<int>(block_table.size(0));
   const int table_width = static_cast<int>(block_table.size(1));
+  const int nh = static_cast<int>(query.size(1));
   const int64_t budget = workspace_bytes - sm90::kCounterBytes;
   // Calls the warp-specialized kernel cannot take (more pages than it indexes, more key lists than
   // the workspace holds) run per row, whose scratch kScratchBytes always holds.
@@ -65,11 +66,11 @@ void small_run_sized(TensorView query, TensorView kv_cache, TensorView positions
   if (warp_specialized) {
     sdsa_launch(Ptr<uint8_t>(query), Ptr<uint8_t>(kv_cache), Ptr<int>(positions),
                 Ptr<int>(block_table), Ptr<uint8_t>(out), reinterpret_cast<uint32_t*>(scratch), R,
-                B, table_width, bmm1, bmm2, stream);
+                B, table_width, nh, bmm1, bmm2, stream);
   } else {
     sdsa1_launch(Ptr<uint8_t>(query), Ptr<uint8_t>(kv_cache), Ptr<int>(positions),
                  Ptr<int>(block_table), Ptr<uint8_t>(out), reinterpret_cast<float*>(scratch), R, B,
-                 table_width, bmm1, bmm2, stream);
+                 table_width, nh, bmm1, bmm2, stream);
   }
   CheckCuda(cudaGetLastError(), "small launch");
 }
