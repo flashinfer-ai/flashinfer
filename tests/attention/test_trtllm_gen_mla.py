@@ -2042,9 +2042,9 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
             "mla_fp8_tail",
         ),
         ({"page_size": 64, "wants_lse": True}, "mla_bf16_tail"),
-        # The split-KV domain serves the devices _SPLITKV_RANGE lists (GB300: from
-        # max_seq_len 2049, the first max_seq_len of tuning bucket 4096, up to 18
-        # query rows), sinks, page 64, bmm2_scale != 1 and q_len > 1 included.
+        # The split-KV domain serves the devices _SPLITKV_RANGE lists:
+        # GB300 (sm_103a, 152 SMs): 1-18 rows from 2049, 19-24 from 8192,
+        # 25-38 from 16384; sinks, page 64, bmm2_scale != 1 and q_len > 1 included.
         (
             {
                 "arch": "sm_103a",
@@ -2083,9 +2083,88 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "batch_size": 19,
                 "q_len": 1,
                 "total_q": 19,
-                "max_seq_len": 4096,
+                "max_seq_len": 8191,
             },
             "mla_bf16_vquarter",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 19,
+                "q_len": 1,
+                "total_q": 19,
+                "max_seq_len": 8192,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 24,
+                "q_len": 1,
+                "total_q": 24,
+                "max_seq_len": 8192,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 25,
+                "q_len": 1,
+                "total_q": 25,
+                "max_seq_len": 16383,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 25,
+                "q_len": 1,
+                "total_q": 25,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 38,
+                "q_len": 1,
+                "total_q": 38,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 39,
+                "q_len": 1,
+                "total_q": 39,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_clc",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "batch_size": 39,
+                "q_len": 1,
+                "total_q": 39,
+                "enable_sink": True,
+                "page_size": 64,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv_direct",
         ),
         (
             {
@@ -2144,8 +2223,8 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
             },
             "mla_bf16_native_split8_pdl",
         ),
-        # B200: from max_seq_len 2049, the first max_seq_len of tuning bucket
-        # 4096, up to 18 query rows.
+        # B200 (sm_100a, 148 SMs): 1-18 rows from 2049, 19-24 from 8192,
+        # 25-37 from 16384; sink fallback beyond resident // 4 takes vhalf.
         (
             {
                 "arch": "sm_100a",
@@ -2177,9 +2256,106 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
                 "batch_size": 19,
                 "q_len": 1,
                 "total_q": 19,
-                "max_seq_len": 4096,
+                "max_seq_len": 8191,
             },
             "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 19,
+                "q_len": 1,
+                "total_q": 19,
+                "max_seq_len": 8192,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 37,
+                "q_len": 1,
+                "total_q": 37,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 38,
+                "q_len": 1,
+                "total_q": 38,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_clc",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 19,
+                "q_len": 1,
+                "total_q": 19,
+                "enable_sink": True,
+                "max_seq_len": 2048,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "page_size": 64,
+                "max_seq_len": 4096,
+            },
+            "mla_bf16_splitkv_direct",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "ragged_query": True,
+                "max_seq_len": 1024,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "skip_softmax": True,
+                "max_seq_len": 1024,
+            },
+            "mla_bf16_vhalf",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "batch_size": 47,
+                "q_len": 1,
+                "total_q": 47,
+                "enable_sink": True,
+                "bmm2_scale": 0.5,
+                "max_seq_len": 1024,
+            },
+            "mla_bf16_splitkv_direct",
         ),
         # Devices not listed (B300 and other SM counts) and callers without arch
         # never select it.
@@ -2188,6 +2364,62 @@ def test_trtllm_mla_prefill_matches_decode_multi_token_bf16():
             "mla_bf16_vquarter",
         ),
         ({"num_sms": 152, "max_seq_len": 4096}, "mla_bf16_vquarter"),
+        # The one-split direct domain serves BF16 requests with sinks of many
+        # query rows on the devices _SPLITKV_DIRECT_FROM lists (B200 from 38 rows,
+        # GB300 from 39), page 64, bmm2_scale != 1 and q_len > 1 included; both
+        # edges of its ranges are checked in
+        # test_trtllm_mla_blackwell_splitkv_direct_domain_selection.
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "enable_sink": True,
+                "batch_size": 38,
+                "q_len": 1,
+                "total_q": 38,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv_direct",
+        ),
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "enable_sink": True,
+                "batch_size": 39,
+                "q_len": 1,
+                "total_q": 39,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv_direct",
+        ),
+        (
+            {
+                "arch": "sm_100a",
+                "num_sms": 148,
+                "enable_sink": True,
+                "page_size": 64,
+                "bmm2_scale": 0.5,
+                "batch_size": 1023,
+                "q_len": 2,
+                "total_q": 2046,
+                "max_seq_len": 16384,
+            },
+            "mla_bf16_splitkv_direct",
+        ),
+        # A sink request of few query rows with long KV keeps the split-KV program.
+        (
+            {
+                "arch": "sm_103a",
+                "num_sms": 152,
+                "enable_sink": True,
+                "batch_size": 18,
+                "q_len": 1,
+                "total_q": 18,
+                "max_seq_len": 4096,
+            },
+            "mla_bf16_splitkv",
+        ),
     ],
 )
 def test_trtllm_mla_blackwell_domain_selection(
@@ -2253,11 +2485,118 @@ def test_trtllm_mla_blackwell_domain_selection(
             "mla_bf16_vhalf",
             "mla_bf16_clc",
             "mla_bf16_splitkv",
+            "mla_bf16_splitkv_direct",
             "mla_bf16_tail",
             "mla_fp8_tail",
             "mla_fp8_page64_pdl",
         }
     assert f"{domain}__sm_100a" in ROUTES and f"{domain}__sm_103a" in ROUTES
+
+
+@pytest.mark.parametrize(("arch", "num_sms"), [("sm_100a", 148), ("sm_103a", 152)])
+def test_trtllm_mla_blackwell_splitkv_direct_domain_selection(
+    arch: str, num_sms: int, monkeypatch
+) -> None:
+    """Both edges of a listed device's one-split direct range: the query rows
+    from which (``rows``) and the max_seq_len from which (``max_seq_len``) a BF16
+    request with sinks takes it, up to ``_SPLITKV_DIRECT_MAX_ROWS`` rows.  Outside
+    the range, and for requests it does not serve (no sinks, ragged,
+    skip-softmax, LSE output, an output that is not 32-byte aligned, FP8, other
+    head counts, unlisted devices, callers without arch), the selection is the
+    one without the domain.  Inside both
+    ranges the split-KV program wins.  No GPU needed."""
+    from flashinfer.mla import cake_trtllm_mla_blackwell as module
+
+    direct = module._SPLITKV_DIRECT_FROM[(arch, num_sms)]
+    start, min_rows = direct.max_seq_len, direct.rows
+    top = module._SPLITKV_DIRECT_MAX_ROWS
+
+    def values(**overrides):
+        request = {
+            "dtype": torch.bfloat16,
+            "num_heads": 128,
+            "qk_dim": 576,
+            "value_dim": 512,
+            "qk_nope_head_dim": 128,
+            "page_size": 32,
+            "topk": 0,
+            "uses_shared_paged_kv_idx": True,
+            "ragged_query": False,
+            "enable_sink": True,
+            "skip_softmax": False,
+            "wants_lse": False,
+            "bmm2_scale": 1.0,
+            "batch_size": min_rows,
+            "q_len": 1,
+            "total_q": min_rows,
+            "max_seq_len": start,
+            "table_width": 64,
+            "kv_lens": None,
+            "num_sms": num_sms,
+            "arch": arch,
+        }
+        request.update(overrides)
+        return request
+
+    def without_direct(request):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_SPLITKV_DIRECT_FROM", {})
+            return module.select_domain(**request)
+
+    def rows(total_q, q_len=1):
+        return {"batch_size": total_q // q_len, "q_len": q_len, "total_q": total_q}
+
+    inside = [
+        values(),
+        values(max_seq_len=max(start, 128), **rows(1023)),
+        values(max_seq_len=max(start, 256), **rows(1023)),
+        values(max_seq_len=max(start, 4096)),
+        values(max_seq_len=65536, page_size=64),
+        values(bmm2_scale=0.5),
+        values(**rows(top)),
+        values(**rows(top, 2)),
+    ]
+    for total_q in (47, 64, 128, 1023):
+        inside.append(values(**rows(total_q)))
+        inside.append(values(**rows(total_q), page_size=64))
+    inside.append(values(**rows(2046, 2), bmm2_scale=0.75))
+    for request in inside:
+        assert module.select_domain(**request) == module.DOMAIN_BF16_SPLITKV_DIRECT, (
+            request
+        )
+        assert without_direct(request) != module.DOMAIN_BF16_SPLITKV_DIRECT
+
+    outside = [
+        values(**rows(min_rows - 1)),
+        values(max_seq_len=start - 1),
+        values(**rows(top + 1)),
+        values(enable_sink=False),
+        values(enable_sink=False, **rows(1023)),
+        values(ragged_query=True),
+        values(skip_softmax=True),
+        values(wants_lse=True),
+        values(out_aligned_32=False),
+        values(out_aligned_32=False, **rows(1023)),
+        values(dtype=torch.float8_e4m3fn, page_size=64),
+        values(num_heads=64),
+        values(arch=None),
+        values(num_sms=num_sms - 4),
+    ]
+    for request in outside:
+        domain = module.select_domain(**request)
+        assert domain != module.DOMAIN_BF16_SPLITKV_DIRECT, request
+        assert domain == without_direct(request), request
+
+    # Inside both ranges the split-KV program wins; past its row cap the one-split
+    # direct one serves the request.
+    monkeypatch.setattr(module, "_SPLITKV_RANGE", {(arch, num_sms): (2049, 64)})
+    request = values(max_seq_len=4096, **rows(64))
+    assert module.select_domain(**request) == module.DOMAIN_BF16_SPLITKV
+    request = values(max_seq_len=4096, **rows(65))
+    assert module.select_domain(**request) == module.DOMAIN_BF16_SPLITKV_DIRECT
+    if start <= 2048:
+        request = values(max_seq_len=2048, **rows(64))
+        assert module.select_domain(**request) == module.DOMAIN_BF16_SPLITKV_DIRECT
 
 
 @pytest.mark.parametrize(
@@ -2658,9 +2997,23 @@ def _list_splitkv_device(domain: str, monkeypatch) -> None:
     """For a split-KV case, list the current device in ``_SPLITKV_RANGE`` from
     max_seq_len 1025 up to 18 query rows, so the case reaches the split-KV
     program on every Blackwell device, also one that is not listed or whose
-    listed range starts at a longer max_seq_len (B200 and GB300: 2049)."""
+    listed range starts at a longer max_seq_len (B200 and GB300: 2049).  For a
+    one-split direct case, list the current device in ``_SPLITKV_DIRECT_FROM``
+    from max_seq_len 512 and 38 query rows, so the case reaches that program on
+    every Blackwell device whatever starts the listed devices have."""
     from flashinfer.mla import cake_trtllm_mla_blackwell as module
 
+    if domain == "mla_bf16_splitkv_direct":
+        facts = module._device_facts(torch.cuda.current_device())
+        monkeypatch.setattr(
+            module,
+            "_SPLITKV_DIRECT_FROM",
+            {
+                **module._SPLITKV_DIRECT_FROM,
+                facts: module._SplitKvDirectFrom(max_seq_len=512, rows=38),
+            },
+        )
+        return
     if domain != "mla_bf16_splitkv":
         return
     facts = module._device_facts(torch.cuda.current_device())
@@ -2842,6 +3195,7 @@ def test_trtllm_mla_blackwell_device_row_bindings() -> None:
         _CLC_BINDING,
         _FP8_PAGE64_BINDING,
         _SPLITKV_BINDING,
+        _SPLITKV_DIRECT_BINDING,
         _VALUE_SPLIT_BINDINGS,
         FAMILIES,
         ROUTES,
@@ -2900,9 +3254,23 @@ def test_trtllm_mla_blackwell_device_row_bindings() -> None:
             "cake_trtllm_mla_blackwell_26168a31cc8a607d8a15",
             "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b",
         ]
+        # The one-split direct binding takes them too and links one program, the
+        # direct-output build of the split-KV mainloop (no reducer).
+        direct = FAMILIES[ROUTES[f"mla_bf16_splitkv_direct__{arch}"]]
+        assert direct["binding"] == _SPLITKV_DIRECT_BINDING
+        assert direct["arch"] == arch
+        assert direct["domain"] == "mla_bf16_splitkv_direct"
+        assert len(direct["dependencies"]) == 1
+        assert direct["dependencies"][0] not in splitkv["dependencies"]
     assert _SPLITKV_BINDING != _CLC_BINDING
     assert _SPLITKV_BINDING not in _VALUE_SPLIT_BINDINGS
     assert _SPLITKV_BINDING != _FP8_PAGE64_BINDING
+    assert _SPLITKV_DIRECT_BINDING not in {
+        _CLC_BINDING,
+        _SPLITKV_BINDING,
+        _FP8_PAGE64_BINDING,
+        *_VALUE_SPLIT_BINDINGS,
+    }
 
 
 # name: (dtype, batch, q_len, page_size, sink, return_lse, max_len, domain)
@@ -2919,6 +3287,27 @@ _PADDED_ROW_CASES = {
         "mla_bf16_vquarter",
     ),
     "vhalf": (torch.bfloat16, 8, 4, 32, False, False, 1024, "mla_bf16_vhalf"),
+    "vhalf_sink": (torch.bfloat16, 8, 4, 32, True, False, 1024, "mla_bf16_vhalf"),
+    "vhalf_page64_sink": (
+        torch.bfloat16,
+        8,
+        4,
+        64,
+        True,
+        False,
+        1024,
+        "mla_bf16_vhalf",
+    ),
+    "splitkv_direct_multiwave_page64_sink": (
+        torch.bfloat16,
+        48,
+        1,
+        64,
+        True,
+        False,
+        1024,
+        "mla_bf16_splitkv_direct",
+    ),
     "clc_one_wave": (torch.bfloat16, 16, 4, 32, False, False, 1024, "mla_bf16_clc"),
     "clc_ordered": (torch.bfloat16, 64, 4, 32, False, False, 1024, "mla_bf16_clc"),
     "clc_unordered": (torch.bfloat16, 300, 4, 32, False, False, 256, "mla_bf16_clc"),
@@ -2998,6 +3387,37 @@ _PADDED_ROW_CASES = {
         2048,
         "mla_bf16_splitkv",
     ),
+    # One split per query row with sinks: 48, 40 and 47 query rows.
+    "splitkv_direct": (
+        torch.bfloat16,
+        24,
+        2,
+        32,
+        True,
+        False,
+        1024,
+        "mla_bf16_splitkv_direct",
+    ),
+    "splitkv_direct_page64": (
+        torch.bfloat16,
+        20,
+        2,
+        64,
+        True,
+        False,
+        2048,
+        "mla_bf16_splitkv_direct",
+    ),
+    "splitkv_direct_q1": (
+        torch.bfloat16,
+        47,
+        1,
+        32,
+        True,
+        False,
+        1024,
+        "mla_bf16_splitkv_direct",
+    ),
 }
 
 
@@ -3056,6 +3476,12 @@ def test_trtllm_mla_blackwell_padded_rows_output_zero(
             dead = torch.tensor([length <= 0 for _, length in rows], device="cuda")
             assert bool((lse[dead] == float("-inf")).all())
             assert bool(lse[~dead].isfinite().all())
+        if domain == "mla_bf16_splitkv_direct":
+            # The one-split direct program writes the bits of +0 (not -0).
+            dead = torch.tensor([length <= 0 for _, length in rows], device="cuda")
+            assert bool(dead.any())
+            bits = out.reshape(len(rows), 128, 512)[dead].view(torch.int16)
+            assert bool((bits == 0).all())
         if first is None:
             first = out.clone()
         else:
@@ -3076,6 +3502,8 @@ def test_trtllm_mla_blackwell_padded_rows_output_zero(
     )
     torch.cuda.synchronize()
     assert torch.equal(out, torch.zeros_like(out))
+    if domain == "mla_bf16_splitkv_direct":
+        assert bool((out.view(torch.int16) == 0).all())
     if return_lse:
         assert bool((result[1] == float("-inf")).all())
 
@@ -3614,6 +4042,131 @@ def test_trtllm_mla_blackwell_reads_rows_after_the_dependency_wait(
         _assert_rows(output, reference, rows, dtype)
     if max_len > 1024:
         assert set(blackwell_domains) == {"mla_bf16_splitkv"}
+
+
+_PDL_CONSUMER_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+
+// Launched with programmatic stream serialization: it may start while its
+// predecessor runs, and copies src only after its griddepcontrol.wait.
+__global__ void copy_after_wait(int4* dst, const int4* src, long long n) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n;
+       i += (long long)gridDim.x * blockDim.x)
+    dst[i] = src[i];
+}
+
+void copy_after_wait_launch(torch::Tensor dst, torch::Tensor src) {
+  cudaLaunchAttribute attrs[1]{};
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(264);
+  config.blockDim = dim3(256);
+  config.stream = at::cuda::getCurrentCUDAStream();
+  config.attrs = attrs;
+  config.numAttrs = 1;
+  long long n = src.numel() * src.element_size() / 16;
+  TORCH_CHECK(cudaLaunchKernelEx(&config, copy_after_wait,
+                                 reinterpret_cast<int4*>(dst.data_ptr()),
+                                 reinterpret_cast<const int4*>(src.data_ptr()),
+                                 n) == cudaSuccess);
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "batch,q_len,page_size,max_len",
+    [(64, 1, 32, 1024), (24, 2, 64, 2048)],
+    ids=["splitkv_direct", "splitkv_direct_page64_q_len2"],
+)
+def test_trtllm_mla_blackwell_splitkv_direct_follows_the_pdl_contract(
+    batch, q_len, page_size, max_len, blackwell_domains, monkeypatch
+) -> None:
+    """The one-split direct program reads seq_lens and the sinks only after its
+    programmatic dependency wait.
+
+    A predecessor that triggers its dependents at entry writes seq_lens, or in
+    the second round the sinks, 200 us later; reading seq_lens earlier gives
+    zeros, reading the sinks earlier gives the output of sinks 30 (close to
+    zero).  The program triggers its own dependents before it writes the
+    output; a consumer launched with programmatic stream serialization copies
+    the output after its griddepcontrol.wait.  That copy equals the output by
+    the semantics of griddepcontrol.wait (it waits for the whole preceding
+    grid), so it shows the contract callers keep, not a property of the program.
+    """
+    _skip_unless_blackwell()
+    _list_splitkv_device("mla_bf16_splitkv_direct", monkeypatch)
+    from torch.utils.cpp_extension import load_inline
+
+    predecessor = load_inline(
+        name="test_trtllm_mla_blackwell_pdl_predecessor",
+        cpp_sources=[
+            "void write_after_spin_launch(torch::Tensor dst, torch::Tensor src, int64_t spin_ns);"
+        ],
+        cuda_sources=[_PDL_PREDECESSOR_SOURCE],
+        functions=["write_after_spin_launch"],
+        verbose=False,
+    )
+    consumer = load_inline(
+        name="test_trtllm_mla_blackwell_pdl_consumer",
+        cpp_sources=[
+            "void copy_after_wait_launch(torch::Tensor dst, torch::Tensor src);"
+        ],
+        cuda_sources=[_PDL_CONSUMER_SOURCE],
+        functions=["copy_after_wait_launch"],
+        verbose=False,
+    )
+    kv_lens = _padded_kv_lens(batch, q_len, max_len)
+    query, kv_cache, block_tables, seq_lens = _blackwell_inputs(
+        kv_lens, q_len, page_size, torch.bfloat16
+    )
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    sinks = torch.randn(128, device="cuda", generator=generator) * 2.0
+    eager = _blackwell_decode(
+        query, kv_cache, block_tables, seq_lens.clone(), max_len, sinks=sinks
+    ).clone()
+    torch.cuda.synchronize()
+    rows = _query_rows(kv_lens, [q_len] * batch)
+    reference = _blackwell_rows_reference(
+        query.reshape(-1, 128, 576), kv_cache, block_tables, rows, page_size, sinks
+    )
+    _assert_rows(eager, reference, rows, torch.bfloat16)
+    for _ in range(4):
+        # Every buffer is written before the predecessor: the three launches are
+        # adjacent on the stream.
+        stale = torch.zeros_like(seq_lens)
+        output = torch.full_like(eager, float("nan"))
+        copy = torch.full_like(eager, float("nan"))
+        predecessor.write_after_spin_launch(stale, seq_lens, 200_000)
+        _blackwell_decode(
+            query, kv_cache, block_tables, stale, max_len, sinks=sinks, out=output
+        )
+        consumer.copy_after_wait_launch(copy, output)
+        torch.cuda.synchronize()
+        assert torch.equal(output.view(torch.int16), eager.view(torch.int16))
+        assert torch.equal(copy.view(torch.int16), eager.view(torch.int16))
+    for _ in range(4):
+        # The program loads each head's sink once, before its work loop; a sink
+        # read before the dependency wait would see 30.
+        stale_sinks = torch.full_like(sinks, 30.0)
+        output = torch.full_like(eager, float("nan"))
+        predecessor.write_after_spin_launch(
+            stale_sinks.view(torch.int32), sinks.view(torch.int32), 200_000
+        )
+        _blackwell_decode(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_len,
+            sinks=stale_sinks,
+            out=output,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(output.view(torch.int16), eager.view(torch.int16))
+    assert set(blackwell_domains) == {"mla_bf16_splitkv_direct"}
 
 
 def test_trtllm_mla_blackwell_tail_guards_lengths_beyond_4096() -> None:

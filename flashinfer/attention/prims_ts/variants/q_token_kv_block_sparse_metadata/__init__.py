@@ -172,6 +172,16 @@ class QTokenKvBlockSparsePagedTSWrapper:
         and default run values. Softmax scales are in natural units. Device
         values must remain finite and positive and may change during replay.
 
+        ``q_dtype``, ``kv_dtype`` and ``out_dtype`` select the kernel: matching
+        FP16 or BF16 with the same output dtype, FP8 E4M3 Q/K/V with FP16 or
+        BF16 output, BF16 or FP8 E4M3 Q over packed NVFP4 K/V (``torch.uint8``)
+        with BF16 output, or BF16 Q over FP8 E4M3 K/V with BF16 output, the
+        last two at ``head_dim=256`` only. NVFP4 and E4M3 K/V are converted
+        inside the kernel into Q's compute dtype: exactly into BF16 for BF16 Q,
+        rounded to E4M3 for FP8 Q over NVFP4. BF16 Q over FP8 E4M3 K/V is
+        admitted for fixed queries of at most 64 Q rows per KV head.
+        ``kv_dtype`` defaults to ``q_dtype`` and ``out_dtype`` to ``q_dtype``.
+
         ``enable_pdl`` launches the metadata kernel, attention and its reducer
         with programmatic dependent launch (PDL); each kernel waits in-kernel
         for the preceding grid before it reads its inputs. ``None`` (default)
@@ -330,6 +340,18 @@ class QTokenKvBlockSparsePagedTSWrapper:
         products are exact in BF16), FP8 Q runs FP8 MMA on K/V rounded to E4M3.
         The output is BF16 either way.
 
+        FP8 E4M3 K/V (``torch.float8_e4m3fn``, ``[pages, Hkv, page_size, D]``,
+        no ``kv_scale_factors``) with BF16 Q and BF16 output at ``head_dim=256``
+        is expanded exactly into BF16 inside the kernel, so QK and PV run BF16
+        MMAs with FP32 accumulation on the operands of the BF16 route over the
+        upcast cache (``k_cache.to(torch.bfloat16)``). The output matches that
+        route's to BF16 rounding: bit for bit where both launches take the
+        same kernel recipe, and otherwise, where the two recipes round
+        intermediate values differently, within two BF16 ulps of the largest
+        output value in the tested geometries; the two are about equally
+        close to the FP32 result. Its dequantization scales go to
+        ``sm_scale`` and ``v_scale`` as described there.
+
         The kernel transforms NVFP4 K/V once per KV tile of every route that
         loads it. Grouped routes overlap, so long packed query batches
         transform each selected token many times (about 90 times at 4K queries
@@ -338,7 +360,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         run this wrapper with BF16 K/V (``kv_dtype=torch.bfloat16`` and that
         cache's block table). Results are unchanged, since E2M1 x E4M3 products
         are exact in BF16. This does not apply to FP8 Q, which rounds K/V to
-        E4M3 and requires FP8 K/V otherwise. It needs no Prims-TS support; the
+        E4M3 and takes FP8 or NVFP4 K/V only. It needs no Prims-TS support; the
         trade-off is:
 
         - It pays only with TileQ128 groups (``group_size * Hq / Hkv > 64``,
@@ -431,7 +453,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         sm_scale : float or torch.Tensor, optional
             Softmax scale. Omitted values inherit ``plan()``'s scale, which
             defaults to ``head_dim**-0.5``. Include Q/K dequantization scales
-            here when using FP8 inputs.
+            here when using FP8 Q or an FP8 E4M3 K/V cache.
         v_scale : float or torch.Tensor, optional
             Value-cache dequantization scale applied to the output,
             inheriting ``plan()``'s scale when omitted. The plan defaults to one.

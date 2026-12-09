@@ -3284,14 +3284,15 @@ def _cake_mla_module():
 
 
 # Host facts of the Cake candidate that depend only on scalars, on the offer
-# table and on the split-KV device ranges: per (arch, SM count, dtype, page
-# size, q_len, max_seq_len bucket) the offered batch ranges, and per request
-# sizes and batch the launched families (keyed only by the parts of
-# max_seq_len they read, and by the device's split-KV range, which decides the
-# domain). They are derived from the objects ``_CAKE_MLA_TABLE_MEMO_OWNER``
-# holds (the offer table and the Cake module's ``_SPLITKV_RANGE``) and are
-# dropped when either name another object. Bounded: cleared when it grows past
-# ``_CAKE_MLA_MEMO_LIMIT`` entries.
+# table and on the split-KV device ranges and one-split direct starts: per
+# (arch, SM count, dtype, page size, q_len, max_seq_len bucket) the offered
+# batch ranges, and per request sizes and batch the launched families (keyed
+# only by the parts of max_seq_len they read, and by the device's split-KV
+# range and one-split direct start, which decide the domain). They are derived
+# from the objects ``_CAKE_MLA_TABLE_MEMO_OWNER`` holds (the offer table and
+# the Cake module's ``_SPLITKV_RANGE`` and ``_SPLITKV_DIRECT_FROM``) and are
+# dropped when one of them names another object. Bounded: cleared when it
+# grows past ``_CAKE_MLA_MEMO_LIMIT`` entries.
 _CAKE_MLA_TABLE_MEMO: Dict[Any, Any] = {}
 _CAKE_MLA_TABLE_MEMO_OWNER: List[Any] = [None]
 _CAKE_MLA_MEMO_LIMIT = 4096
@@ -3304,11 +3305,18 @@ _CAKE_MLA_NO_PROGRAM_DEVICES: Set[Tuple[Any, int]] = set()
 
 def _cake_mla_table_memo() -> Dict[Any, Any]:
     table = _CAKE_MLA_AUTO_OFFERS
-    split_ranges = _cake_mla_module()._SPLITKV_RANGE
+    cake = _cake_mla_module()
+    split_ranges = cake._SPLITKV_RANGE
+    direct_starts = cake._SPLITKV_DIRECT_FROM
     owner = _CAKE_MLA_TABLE_MEMO_OWNER[0]
-    if owner is None or owner[0] is not table or owner[1] is not split_ranges:
+    if (
+        owner is None
+        or owner[0] is not table
+        or owner[1] is not split_ranges
+        or owner[2] is not direct_starts
+    ):
         _CAKE_MLA_TABLE_MEMO.clear()
-        _CAKE_MLA_TABLE_MEMO_OWNER[0] = (table, split_ranges)
+        _CAKE_MLA_TABLE_MEMO_OWNER[0] = (table, split_ranges, direct_starts)
     elif len(_CAKE_MLA_TABLE_MEMO) > _CAKE_MLA_MEMO_LIMIT:
         _CAKE_MLA_TABLE_MEMO.clear()
     return _CAKE_MLA_TABLE_MEMO
@@ -3885,8 +3893,8 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         ``batch_size`` requests when given) on a device of ``arch`` with
         ``num_sms`` SMs, or ``None`` when it does not launch within the row cap
         or takes the generic tail program. Without ``arch`` the device-specific
-        split-KV domain is never selected (``_families`` and ``_launch_plan``
-        pass the device's)."""
+        split-KV and one-split direct domains are never selected (``_families``
+        and ``_launch_plan`` pass the device's)."""
         query, block_tables, seq_lens, out = inputs[:4]
         if not (
             query.is_contiguous()
@@ -3928,6 +3936,10 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         )
         if batch_size * q_len > max_rows:
             return None
+        # ``out_aligned_32`` stays at its default: the decision does not read
+        # the output's address, and the offer table lists no unit of the
+        # one-split direct domain, the only one that needs a 32-byte aligned
+        # output (its binding rejects another one).
         try:
             domain = cake.select_domain(
                 dtype=dtype,
@@ -3984,6 +3996,7 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         _, q_len, num_heads, qk_dim = query.shape
         table_width = int(block_tables.shape[-1])
         splitkv_range = cake._SPLITKV_RANGE.get((arch, num_sms))
+        direct = cake._SPLITKV_DIRECT_FROM.get((arch, num_sms))
         sizes = (
             "families",
             arch,
@@ -3999,13 +4012,18 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
             self.sinks is not None,
             self._bmm2_scale,
             # The families read max_seq_len only through its bucket (the offer
-            # table's units) and whether it reaches the device's split-KV range,
-            # which with the range decides whether the split-KV domain serves
+            # table's units), the split-KV row cap active at max_seq_len, and
+            # whether it reaches the device's one-split direct start, which
+            # decide whether the split-KV or the one-split direct domain serves
             # these sizes; the domain reads it otherwise only to reject the
             # generic tail, which launches nothing here either way.
             _round_to_seq_len_bucket(self._max_seq_len),
             splitkv_range,
-            None if splitkv_range is None else self._max_seq_len >= splitkv_range[0],
+            None
+            if splitkv_range is None
+            else cake._splitkv_max_rows(splitkv_range, self._max_seq_len),
+            direct,
+            None if direct is None else self._max_seq_len >= direct.max_seq_len,
         )
         memo = _cake_mla_table_memo()
         families = None
@@ -4537,14 +4555,15 @@ def _mla_cake_margin_tuning_config(
 # caller's) holds every argument and tensor size, dtype and device the two
 # stages' lookups and the Cake checks read. A value is ``(weak reference
 # to the tuner, tuner state, offer table, families, launch plan, FP8 decode
-# table, copy of the split-KV device ranges)``; ``families`` is ``None`` for a
-# decision to run the first stage's selection. The offer table and the Cake
-# module's ``_SPLITKV_RANGE`` decide the launched domain with the memo key (its
+# table, copy of the split-KV device ranges, copy of the one-split direct
+# starts)``; ``families`` is ``None`` for a decision to run the first stage's
+# selection. The offer table and the Cake module's ``_SPLITKV_RANGE`` and
+# ``_SPLITKV_DIRECT_FROM`` decide the launched domain with the memo key (its
 # device and max_seq_len), so an entry is reused only while the offer table is
-# the object and the ranges equal the values it was decided with (also after an
-# in-place change of a range). The weak reference keeps an entry from holding a
-# discarded tuner alive. See ``_mla_cake_stage_two``. Bounded like
-# ``_CAKE_MLA_TABLE_MEMO``.
+# the object and the ranges and starts equal the values it was decided with
+# (also after an in-place change of one). The weak reference keeps an entry
+# from holding a discarded tuner alive. See ``_mla_cake_stage_two``. Bounded
+# like ``_CAKE_MLA_TABLE_MEMO``.
 # The dispatcher memoizes whole decisions in ``_CAKE_MLA_AUTO_MEMO`` instead;
 # this memo serves callers of ``_mla_cake_stage_two`` without one.
 _CAKE_MLA_STAGE_TWO_MEMO: Dict[Any, Any] = {}
@@ -4891,7 +4910,8 @@ def _mla_cake_stage_two(
     when the call needs it). With a ``memo_key`` (the dispatcher's), a
     lookup-only decision is memoized per ``(memo_key, batch_ranges, first-stage
     selection)`` and reused while ``_mla_cake_memo_state``, the offer table
-    and the values of the split-KV device ranges are unchanged: a decision to
+    and the values of the split-KV device ranges and one-split direct starts
+    are unchanged: a decision to
     run Cake while its families stay loaded and available (else the call
     looks up again), a decision to run the first stage's selection only when
     no readiness check decided it (a Cake choice that does not launch for
@@ -4907,7 +4927,7 @@ def _mla_cake_stage_two(
     (and of one no second-stage bucket covers): ``None`` for running
     ``selected``, else ``(Cake tactic, families, launch plan, FP8 decode
     table)``; the dispatcher keys the decision on the split-KV device ranges
-    as this memo does.
+    and one-split direct starts as this memo does.
     """
     skip_ops = tuner._effective_skip_ops
     if skip_ops and (_MLA_DECODE_OP in skip_ops or _MLA_CAKE_MARGIN_OP in skip_ops):
@@ -4935,6 +4955,7 @@ def _mla_cake_stage_two(
             and entry[1] == state
             and entry[2] is _CAKE_MLA_AUTO_OFFERS
             and entry[6] == _cake_mla_module()._SPLITKV_RANGE
+            and entry[7] == _cake_mla_module()._SPLITKV_DIRECT_FROM
         ):
             families = entry[3]
             if families is None:
@@ -5040,6 +5061,7 @@ def _mla_cake_stage_two(
                 plan,
                 lut,
                 dict(_cake_mla_module()._SPLITKV_RANGE),
+                dict(_cake_mla_module()._SPLITKV_DIRECT_FROM),
             )
     return (cake, tactic) if cake_ok else selected
 
@@ -5047,7 +5069,8 @@ def _mla_cake_stage_two(
 # Whole ``backend="auto"`` decisions (both stages) of lookup-only calls of
 # listed batches, keyed by the dispatcher's ``memo_key``. A value is ``(weak
 # reference to the tuner, tuner state, offer table, decision, copy of the
-# split-KV device ranges)``, reused while the ranges equal the copy (as in
+# split-KV device ranges, copy of the one-split direct starts)``, reused while
+# the ranges and starts equal the copies (as in
 # ``_CAKE_MLA_STAGE_TWO_MEMO``); ``decision``
 # is ``(index of the first stage's runner in the call's runner names,
 # first-stage tactic, cake)``, ``cake`` as ``_mla_cake_stage_two`` reports it
@@ -5070,7 +5093,7 @@ def _mla_cake_stage_two(
 # KV tile count, the tuning config its KV tile count, for the CuTe DSL batch
 # cap, and its exact value only for the profiling initializers, which a
 # lookup does not run; the Cake domain reads whether it reaches the device's
-# split-KV range); and the stored-tactic
+# split-KV range and one-split direct start); and the stored-tactic
 # revalidation (``AutoTuner._tactic_still_valid``), which calls no validator
 # for TRTLLM-GEN, modular CuTe DSL or the incumbent, accepts only tactic -1 for
 # functional monolithic CuTe DSL, and for Cake reads the sizes, the contiguity
@@ -5081,8 +5104,9 @@ def _mla_cake_stage_two(
 # eligibility check requires (else the call runs the first stage's selection,
 # as that check makes it) and the families' readiness (else it selects).
 # The launch plan of a Cake decision reads ``max_seq_len`` only through the
-# key's field (its domain through the split-KV side, its split counts through
-# the KV tile count), so it is the plan of every ``max_seq_len`` of the key; a
+# key's field (its domain through the split-KV and one-split direct sides, its
+# split counts through the KV tile count), so it is the plan of every
+# ``max_seq_len`` of the key; a
 # reused decision builds the selected runner with the call's exact
 # ``max_seq_len``, which the kernels of the first stage (and a Cake decision
 # without a plan) read.
@@ -5091,25 +5115,33 @@ _CAKE_MLA_AUTO_MEMO: Dict[Any, Any] = {}
 
 def _mla_auto_memo_seq_len(
     max_seq_len: int, device_index: int
-) -> Tuple[int, int, Optional[bool]]:
+) -> Tuple[int, int, Optional[int], Optional[bool]]:
     """What a ``backend="auto"`` decision on the device of ``device_index``
     (one with Cake programs) reads of ``max_seq_len``, the field of the
     dispatcher's memo key that stands for it: its power-of-two bucket (the
     offer table and the TRTLLM-GEN, modular CuTe DSL and Cake cache keys), its
     128-token KV tile count (the monolithic CuTe DSL cache key and batch cap,
-    and the split counts of a resolved Cake launch) and whether it reaches the
-    device's split-KV range (the Cake domain; ``None`` for a device
-    ``_SPLITKV_RANGE`` does not list). The comparison is kept apart from the
-    bucket: a range need not start at a bucket edge. Calls whose
-    ``max_seq_len`` gives the same value select the same runner and tactic and
-    resolve the same Cake launch, so a caller that varies ``max_seq_len``
-    selects once per bucket, KV tile count and side of the range."""
+    and the split counts of a resolved Cake launch), the active split-KV row
+    cap at ``max_seq_len`` (the Cake domain; ``None`` for a device
+    ``_SPLITKV_RANGE`` does not list), and whether it reaches the device's
+    one-split direct start (the Cake domain of a request with sinks; ``None``
+    for a device ``_SPLITKV_DIRECT_FROM`` does not list). The lookups are kept
+    apart from the bucket: a range band or start need not be a bucket edge.
+    Calls whose ``max_seq_len`` gives the same value select the same runner
+    and tactic and resolve the same Cake launch, so a caller that varies
+    ``max_seq_len`` selects once per bucket, KV tile count, split-KV band, and
+    side of the direct start."""
     cake = _cake_mla_module()
-    splitkv_range = cake._SPLITKV_RANGE.get(cake._device_facts(device_index))
+    facts = cake._device_facts(device_index)
+    splitkv_range = cake._SPLITKV_RANGE.get(facts)
+    direct = cake._SPLITKV_DIRECT_FROM.get(facts)
     return (
         _round_to_seq_len_bucket(max_seq_len),
         (max_seq_len + 127) // 128,
-        None if splitkv_range is None else max_seq_len >= splitkv_range[0],
+        None
+        if splitkv_range is None
+        else cake._splitkv_max_rows(splitkv_range, max_seq_len),
+        None if direct is None else max_seq_len >= direct.max_seq_len,
     )
 
 
@@ -5126,7 +5158,8 @@ def _mla_cake_auto_memo_get(
 ) -> Optional[tuple]:
     """The memoized decision of this call, ``(first-stage runner index,
     first-stage tactic, cake)``, or ``None`` when the call selects: no entry,
-    another tuner, offer table, split-KV device ranges or ``state`` (the call's
+    another tuner, offer table, split-KV device ranges, one-split direct
+    starts or ``state`` (the call's
     ``_mla_cake_memo_state``, not ``None``), or a Cake decision whose families
     are not ready. A Cake decision for tensors that are not all contiguous, or
     for sinks that are not one contiguous FP32 value per head on the query's
@@ -5139,6 +5172,7 @@ def _mla_cake_auto_memo_get(
         or entry[2] is not _CAKE_MLA_AUTO_OFFERS
         or entry[1] != state
         or entry[4] != _cake_mla_module()._SPLITKV_RANGE
+        or entry[5] != _cake_mla_module()._SPLITKV_DIRECT_FROM
     ):
         return None
     decision = entry[3]
@@ -5193,6 +5227,7 @@ def _mla_cake_auto_memo_put(
         offers,
         (index, selected[1], cake),
         dict(_cake_mla_module()._SPLITKV_RANGE),
+        dict(_cake_mla_module()._SPLITKV_DIRECT_FROM),
     )
 
 
@@ -6168,7 +6203,8 @@ def _mla_with_kv_cache_impl(
     tensors and that its programs are loaded, and launches the programs it
     resolved for those sizes. A ``max_seq_len`` counts as the same argument
     while its power-of-two bucket, its 128-token KV tile count and whether it
-    reaches the device's split-KV range are the same (the decision reads
+    reaches the device's split-KV range and one-split direct start are the
+    same (the decision reads
     nothing else of it). A call with new arguments
     under the same tuner state (such as a ``max_seq_len`` of another bucket)
     selects, but reuses the last check of whether Cake joins.
@@ -6583,7 +6619,8 @@ def _mla_with_kv_cache_impl(
                             # ``_CAKE_MLA_AUTO_MEMO``. Of ``max_seq_len`` only
                             # what the decision reads, so a caller varying it
                             # selects once per bucket, KV tile count and side
-                            # of the split-KV range. The
+                            # of the split-KV range and of the one-split
+                            # direct start. The
                             # sign of ``bmm2_scale`` keeps -0.0 and 0.0 apart
                             # (the launch plan holds it).
                             cake_memo_key = (

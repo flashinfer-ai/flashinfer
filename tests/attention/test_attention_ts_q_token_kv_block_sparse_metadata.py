@@ -5867,13 +5867,19 @@ def _check_current_block_budget_case(
     split_kv,
     dtype,
     output_dtype=torch.bfloat16,
+    kv_dtype=None,
 ):
     torch.manual_seed(19)
     device = "cuda"
     heads, kv_heads, page_size, block_size = 32, 2, 16, 8
     tokens = max(4, group_size)
+    kv_dtype = dtype if kv_dtype is None else kv_dtype
+    # FP8 Q quantizes the query and the probabilities; an FP8 cache under BF16
+    # Q is expanded exactly, so only its K/V dequantization scales apply.
     fp8 = dtype == torch.float8_e4m3fn
-    q_scale, k_scale, v_scale = (0.5, 0.25, 2.0) if fp8 else (1.0, 1.0, 1.0)
+    fp8_kv = kv_dtype == torch.float8_e4m3fn
+    q_scale = 0.5 if fp8 else 1.0
+    k_scale, v_scale = (0.25, 2.0) if fp8_kv else (1.0, 1.0)
     # FP8 also quantizes probabilities; bound local errors and global L2.
     atol, rtol = (0.05, 0.05) if fp8 else (0.003, 0.02)
     start = 22 if context == 32 else 4102
@@ -5884,7 +5890,7 @@ def _check_current_block_budget_case(
     storage = torch.randn(pages, page_size, kv_heads, 2 * dim, device=device).bfloat16()
     storage[..., :dim].div_(k_scale)
     storage[..., dim:].div_(v_scale)
-    cache = storage.to(dtype).transpose(1, 2)
+    cache = storage.to(kv_dtype).transpose(1, 2)
     key, value = cache[..., :dim], cache[..., dim:]
     q = torch.randn(tokens, heads, dim, device=device).bfloat16()
     q = (q / q_scale).to(dtype)
@@ -5942,6 +5948,7 @@ def _check_current_block_budget_case(
         device=device,
         workspace_buffer=workspace,
         q_dtype=dtype,
+        kv_dtype=kv_dtype,
         out_dtype=output_dtype,
         split_kv=split_kv,
         share_pattern_across_kv_heads=False,
@@ -6132,6 +6139,391 @@ def test_sparse_d192_fp16_output(dtype):
     _check_current_block_budget_case(
         4, 192, False, 4128, 512, True, dtype, output_dtype=torch.float16
     )
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("group_size", "count_current_block_in_topk", "split_kv"),
+    ((1, True, True), (1, False, False), (4, True, True)),
+)
+def test_bf16_q_fp8_kv_follows_the_current_block_budget(
+    group_size, count_current_block_in_topk, split_kv
+):
+    """BF16 Q over E4M3 K/V on the shared budget grid: explicit metadata and views.
+
+    Sliced K/V views of one storage tensor, per-head block patterns, request
+    and position metadata instead of ``seq_lens``, 8-token fragments, both
+    current-block modes and the K/V dequantization scales, as the FP8 Q/K/V
+    grid runs them; the BF16 tolerances apply because the cache is expanded
+    exactly. G4 over 16 heads per KV head fills the Q64 tile with grouped
+    tokens.
+    """
+    _check_current_block_budget_case(
+        group_size,
+        256,
+        count_current_block_in_topk,
+        4128,
+        512,
+        split_kv,
+        torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+
+
+def _bf16_q_fp8_kv_case(
+    *,
+    heads_q: int,
+    heads_kv: int,
+    seq_lens: list[int],
+    k_scale: float,
+    v_scale: float,
+    seed: int,
+    block_size: int = 4,
+    block_topk: int = 512,
+    page_size: int = 64,
+    head_dim: int = 256,
+    context: int = 8192,
+):
+    """BF16 queries over an E4M3 HND cache with shuffled physical pages.
+
+    Stored values are ``real / scale`` rounded to E4M3, so the kernel's
+    ``sm_scale = head_dim**-0.5 * k_scale`` and ``v_scale`` reproduce the real
+    attention. Each request selects ``min(block_topk, visible)`` distinct
+    completed blocks in random order, ``-1`` padded, plus the causal tail.
+    """
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(seed)
+    rows = len(seq_lens)
+    pages_per_request = context // page_size
+    total_pages = rows * pages_per_request
+    fp8 = torch.float8_e4m3fn
+
+    def stored(shape, scale):
+        # Generated in BF16: the 64-request cases would otherwise hold two
+        # 1 GB FP32 temporaries per tensor.
+        real = torch.randn(
+            shape, device=device, generator=generator, dtype=torch.bfloat16
+        )
+        return (real * (0.5 / scale)).to(fp8)
+
+    k_logical = stored((rows, context, heads_kv, head_dim), k_scale)
+    v_logical = stored((rows, context, heads_kv, head_dim), v_scale)
+    query = (
+        torch.randn((rows, heads_q, head_dim), device=device, generator=generator) * 0.5
+    ).to(torch.bfloat16)
+    page_of = torch.randperm(total_pages, device=device, generator=generator).view(
+        rows, pages_per_request
+    )
+
+    def paged(logical):
+        cache = torch.empty(
+            (total_pages, heads_kv, page_size, head_dim), dtype=fp8, device=device
+        )
+        cache[page_of.reshape(-1)] = (
+            logical.view(rows, pages_per_request, page_size, heads_kv, head_dim)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(total_pages, heads_kv, page_size, head_dim)
+        )
+        return cache
+
+    lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    ids = torch.full((rows, block_topk), -1, dtype=torch.int32, device=device)
+    for row, length in enumerate(seq_lens):
+        chosen = torch.randperm(
+            length // block_size, device=device, generator=generator
+        )
+        chosen = chosen[:block_topk]
+        ids[row, : chosen.numel()] = chosen.int()
+    return dict(
+        heads_q=heads_q,
+        heads_kv=heads_kv,
+        head_dim=head_dim,
+        block_size=block_size,
+        block_topk=block_topk,
+        page_size=page_size,
+        context=context,
+        k_logical=k_logical,
+        v_logical=v_logical,
+        query=query,
+        k_cache=paged(k_logical),
+        v_cache=paged(v_logical),
+        block_table=page_of.to(torch.int32),
+        seq_lens=lengths,
+        ids=ids,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+
+
+def _bf16_q_fp8_kv_reference(case) -> torch.Tensor:
+    """FP32 attention of every query head over its selected blocks and tail."""
+    heads_q, heads_kv = case["heads_q"], case["heads_kv"]
+    ratio = heads_q // heads_kv
+    block_size, head_dim = case["block_size"], case["head_dim"]
+    rows = case["query"].shape[0]
+    expected = torch.zeros(
+        (rows, heads_q, head_dim), dtype=torch.float32, device=case["query"].device
+    )
+    for row in range(rows):
+        length = int(case["seq_lens"][row])
+        if length <= 0:
+            continue
+        selected = case["ids"][row]
+        selected = selected[selected >= 0].long()
+        tokens = (
+            selected[:, None] * block_size
+            + torch.arange(block_size, device=selected.device)
+        ).reshape(-1)
+        tail = torch.arange(
+            (length // block_size) * block_size, length, device=tokens.device
+        )
+        tokens = torch.cat((tokens, tail))
+        for head in range(heads_kv):
+            keys = case["k_logical"][row, tokens, head].float() * case["k_scale"]
+            values = case["v_logical"][row, tokens, head].float() * case["v_scale"]
+            queries = case["query"][row, head * ratio : (head + 1) * ratio].float()
+            scores = queries @ keys.T * head_dim**-0.5
+            expected[row, head * ratio : (head + 1) * ratio] = (
+                scores.softmax(-1) @ values
+            )
+    return expected
+
+
+def _plan_bf16_q_fp8_kv_wrapper(case, *, kv_dtype, k_cache, split_kv):
+    rows = case["query"].shape[0]
+    query = case["query"].view(rows, 1, 1, case["heads_q"], case["head_dim"])
+    workspace = torch.empty(
+        get_q_token_kv_block_sparse_workspace_size(
+            query,
+            k_cache,
+            case["block_table"],
+            block_topk=case["block_topk"],
+            max_seq_len_kv=case["context"],
+            out_dtype=torch.bfloat16,
+            group_size=1,
+            kv_block_size=case["block_size"],
+            split_kv=split_kv,
+        ),
+        dtype=torch.uint8,
+        device=query.device,
+    )
+    wrapper = QTokenKvBlockSparsePagedTSWrapper()
+    wrapper.plan(
+        rows,
+        case["heads_q"],
+        case["heads_kv"],
+        case["head_dim"],
+        case["block_size"],
+        case["page_size"],
+        case["block_topk"],
+        case["context"],
+        device=query.device,
+        workspace_buffer=workspace,
+        group_size=1,
+        packed_query=False,
+        split_kv=split_kv,
+        q_dtype=torch.bfloat16,
+        kv_dtype=kv_dtype,
+        out_dtype=torch.bfloat16,
+    )
+    out = torch.empty_like(query, dtype=torch.bfloat16)
+    return wrapper, workspace, query, out
+
+
+_BF16_Q_FP8_KV_LENGTHS = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    63,
+    64,
+    65,
+    127,
+    128,
+    2047,
+    2048,
+    2049,
+    2052,
+    4096,
+    8191,
+    8192,
+    3000,
+]
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("heads_q", "heads_kv", "rows", "split_kv", "k_scale", "v_scale", "block_size"),
+    (
+        (3, 1, 4, True, 1.0, 1.0, 4),
+        (3, 1, 18, True, 0.25, 2.0, 4),
+        (3, 1, 18, False, 1.0, 1.0, 64),
+        (3, 1, 64, False, 1.0, 1.0, 4),
+        (6, 1, 18, True, 0.25, 2.0, 4),
+        (12, 1, 18, True, 1.0, 1.0, 4),
+        (24, 2, 18, True, 0.25, 2.0, 4),
+        (24, 2, 64, False, 1.0, 1.0, 4),
+        (64, 1, 8, True, 0.25, 2.0, 4),
+    ),
+)
+def test_q_token_kv_block_sparse_bf16_q_fp8_kv_matches_upcast_reference(
+    heads_q, heads_kv, rows, split_kv, k_scale, v_scale, block_size
+):
+    """BF16 Q over E4M3 K/V matches the BF16 route over the upcast cache.
+
+    The kernel expands each raw E4M3 band exactly into BF16 (KeepsMmaAb band
+    transform), so against the FP32 reference it carries the BF16 route's
+    error. Against the BF16 route planned on ``k_cache.to(bfloat16)`` it is
+    bit-identical where that route also takes Keeps (more than 16 Q rows per
+    KV head) and otherwise, where that route takes Swaps, differs by BF16
+    rounding of intermediate values, with or without split-KV. The head
+    ratios run from 3 to 64 Q rows per KV head (the full Q64 tile) and the
+    K/V fragments are 4 or 64 tokens (the latter leaves loader warps idle).
+    Rows cover tail-only requests, exact block multiples, fewer blocks than
+    the top-k budget (``-1`` padded ids) and full budgets; a CUDA graph
+    replays the route on new queries, lengths and ids, and an inactive
+    request (length 0) publishes a zero output like every inert QToken route.
+    """
+    lengths = [
+        _BF16_Q_FP8_KV_LENGTHS[i % len(_BF16_Q_FP8_KV_LENGTHS)] for i in range(rows)
+    ]
+    if rows >= 64:
+        lengths = [8191 - (i % 7) for i in range(rows)]
+        lengths[: len(_BF16_Q_FP8_KV_LENGTHS)] = _BF16_Q_FP8_KV_LENGTHS
+    case = _bf16_q_fp8_kv_case(
+        heads_q=heads_q,
+        heads_kv=heads_kv,
+        seq_lens=lengths,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        seed=rows * 131 + heads_q,
+        block_size=block_size,
+    )
+    head_dim = case["head_dim"]
+    sm_scale = head_dim**-0.5 * k_scale
+    expected = _bf16_q_fp8_kv_reference(case)
+
+    wrapper, _, query, out = _plan_bf16_q_fp8_kv_wrapper(
+        case, kv_dtype=torch.float8_e4m3fn, k_cache=case["k_cache"], split_kv=split_kv
+    )
+    caches = (case["k_cache"], case["v_cache"])
+    args = (query, caches, case["block_table"], case["ids"])
+    wrapper.run(
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        seq_lens=case["seq_lens"],
+        sm_scale=sm_scale,
+        v_scale=v_scale,
+        out=out,
+    )
+    torch.cuda.synchronize()
+    actual = out.view(rows, heads_q, head_dim).float()
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+    # The BF16 route over the exactly upcast cache is the numerics contract.
+    k_up, v_up = case["k_cache"].to(torch.bfloat16), case["v_cache"].to(torch.bfloat16)
+    bf16_wrapper, _, bf16_query, bf16_out = _plan_bf16_q_fp8_kv_wrapper(
+        case, kv_dtype=torch.bfloat16, k_cache=k_up, split_kv=split_kv
+    )
+    bf16_wrapper.run(
+        bf16_query,
+        (k_up, v_up),
+        case["block_table"],
+        case["ids"],
+        seq_lens=case["seq_lens"],
+        sm_scale=sm_scale,
+        out=bf16_out,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        actual,
+        bf16_out.view(rows, heads_q, head_dim).float() * v_scale,
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+    # Graph replay follows new queries, lengths and ids; an inactive request
+    # publishes a zero output.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            seq_lens=case["seq_lens"],
+            sm_scale=sm_scale,
+            v_scale=v_scale,
+            out=out,
+        )
+    generator = torch.Generator(device="cuda").manual_seed(rows + 7)
+    case["query"].copy_(
+        (torch.randn(case["query"].shape, device="cuda", generator=generator) * 0.5).to(
+            torch.bfloat16
+        )
+    )
+    new_lengths = [min(length + 1, case["context"]) for length in lengths]
+    new_lengths[0] = 0
+    case["seq_lens"].copy_(torch.tensor(new_lengths, dtype=torch.int32, device="cuda"))
+    case["ids"].fill_(-1)
+    for row, length in enumerate(new_lengths):
+        # Only completed blocks are selectable; a request shorter than one
+        # block (or inactive) keeps every id at -1 and is tail-only.
+        chosen = torch.randperm(
+            length // case["block_size"], device="cuda", generator=generator
+        )
+        chosen = chosen[: case["block_topk"]]
+        case["ids"][row, : chosen.numel()] = chosen.int()
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    replayed = out.view(rows, heads_q, head_dim).float()
+    expected = _bf16_q_fp8_kv_reference(case)
+    assert torch.count_nonzero(replayed[0]).item() == 0
+    torch.testing.assert_close(replayed[1:], expected[1:], atol=2e-2, rtol=2e-2)
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_q_token_kv_block_sparse_fp8_kv_rejects_scale_factors_and_fp16_query():
+    """E4M3 K/V carry per-tensor scales through sm_scale/v_scale only, with BF16 Q."""
+    case = _bf16_q_fp8_kv_case(
+        heads_q=3, heads_kv=1, seq_lens=[2051, 35], k_scale=1.0, v_scale=1.0, seed=3
+    )
+    wrapper, _, query, out = _plan_bf16_q_fp8_kv_wrapper(
+        case, kv_dtype=torch.float8_e4m3fn, k_cache=case["k_cache"], split_kv=True
+    )
+    scales = torch.ones(
+        (*case["k_cache"].shape[:3], case["head_dim"] // 16),
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    with pytest.raises(
+        ValueError, match="kv_scale_factors are accepted only with packed NVFP4"
+    ):
+        wrapper.run(
+            query,
+            (case["k_cache"], case["v_cache"]),
+            case["block_table"],
+            case["ids"],
+            seq_lens=case["seq_lens"],
+            out=out,
+            kv_scale_factors=(scales, scales),
+        )
+    with pytest.raises(ValueError, match="BF16 Q with FP8 E4M3 K/V"):
+        get_q_token_kv_block_sparse_workspace_size(
+            query.to(torch.float16),
+            case["k_cache"],
+            case["block_table"],
+            block_topk=case["block_topk"],
+            max_seq_len_kv=case["context"],
+            out_dtype=torch.float16,
+            group_size=1,
+            kv_block_size=case["block_size"],
+            split_kv=True,
+        )
 
 
 def _global_scale_qtoken_case(

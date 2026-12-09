@@ -965,6 +965,7 @@ def _cft_endpoints_worker(rank: int, world: int, out_dir: str) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_cft_endpoints() -> None:
     """Every rank sees the same logical-endpoint ID per rank, a rebind after a
     release keeps the IDs, a process holds one binding, and the endpoints keep
