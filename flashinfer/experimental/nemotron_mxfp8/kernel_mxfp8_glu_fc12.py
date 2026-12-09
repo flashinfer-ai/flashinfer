@@ -75,7 +75,12 @@ class Sm100ClampedRelu2Mxfp8Fc12Kernel(_BaseFc12Kernel):
     GateUpInterleave: int = 32
 
     def __init__(
-        self, group_hint: int, *, hidden: int = 768, intermediate: int = 4096
+        self,
+        group_hint: int,
+        *,
+        local_experts: int,
+        hidden: int = 768,
+        intermediate: int = 4096,
     ) -> None:
         # Fixed Nemotron geometry; the public plan validates the device and tensors.
         self.ab_dtype = cutlass.Float8E4M3FN
@@ -85,7 +90,7 @@ class Sm100ClampedRelu2Mxfp8Fc12Kernel(_BaseFc12Kernel):
         self.cluster_shape_mn = (1, 1)
         self.use_2cta_instrs = False
         self.cta_group = tcgen05.CtaGroup.ONE
-        self.static_expert_shape = (128, intermediate, hidden)
+        self.static_expert_shape = (local_experts, intermediate, hidden)
         self.force_static_sched = True
         self.clc_bundle_size = None
         self.num_sched_stages: Optional[int] = None

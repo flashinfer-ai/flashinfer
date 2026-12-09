@@ -49,9 +49,13 @@ class PackedWeights:
 
 
 def _expert_shape(shape):
-    if tuple(shape) not in ((128, 4096, 768), (128, 7168, 1536)):
+    if (
+        len(shape) != 3
+        or shape[0] not in (16, 64, 128)
+        or tuple(shape[1:]) not in ((4096, 768), (7168, 1536))
+    ):
         raise ValueError(
-            "expected 128 experts with (intermediate, hidden) = (4096, 768) or (7168, 1536)"
+            "expected 16, 64 or 128 experts with (intermediate, hidden) = (4096, 768) or (7168, 1536)"
         )
     return shape[2], shape[1]
 
@@ -59,16 +63,17 @@ def _expert_shape(shape):
 def pack_weights(fc1, fc1_scale, fc2, fc2_scale):
     """Pack canonical E4M3 weights and raw E8M0 scales without requantization."""
     hidden, intermediate = _expert_shape(fc1.shape)
+    local_experts = fc1.shape[0]
     device = fc1.device
     _check_device(device)
     for tensor, shape, name in (
-        (fc1, (128, intermediate, hidden), "fc1"),
-        (fc2, (128, hidden, intermediate), "fc2"),
+        (fc1, (local_experts, intermediate, hidden), "fc1"),
+        (fc2, (local_experts, hidden, intermediate), "fc2"),
     ):
         _tensor(tensor, shape, torch.float8_e4m3fn, device, name)
     for tensor, shape, name in (
-        (fc1_scale, (128, intermediate, hidden // 32), "fc1_scale"),
-        (fc2_scale, (128, hidden, intermediate // 32), "fc2_scale"),
+        (fc1_scale, (local_experts, intermediate, hidden // 32), "fc1_scale"),
+        (fc2_scale, (local_experts, hidden, intermediate // 32), "fc2_scale"),
     ):
         if tensor.dtype not in (torch.uint8, torch.float8_e8m0fnu):
             raise ValueError(f"{name} must contain E8M0 bytes")
@@ -127,13 +132,6 @@ class LocalExpertPlan:
             raise ValueError(
                 "max_tokens must be positive and fit int32 contribution addressing"
             )
-        if type(local_expert_offset) is not int or local_expert_offset not in (
-            0,
-            128,
-            256,
-            384,
-        ):
-            raise ValueError("Nemotron EP4 requires expert offset 0, 128, 256, or 384")
         if (
             type(workers) is not int
             or workers <= 0
@@ -152,6 +150,14 @@ class LocalExpertPlan:
         hidden, intermediate = _expert_shape(
             (weights.fc1.shape[0], weights.fc1.shape[2], weights.fc1.shape[1])
         )
+        local_experts = weights.fc1.shape[0]
+        if type(local_expert_offset) is not int or local_expert_offset not in range(
+            0, 512, local_experts
+        ):
+            raise ValueError(
+                "expert offset must start an aligned local shard within 512 global experts"
+            )
+        self.local_experts = local_experts
         if max_tokens > (2**31 - 1) // (10 * hidden):
             raise ValueError("max_tokens must fit int32 contribution addressing")
         self.hidden = hidden
@@ -164,25 +170,25 @@ class LocalExpertPlan:
         for tensor, shape, dtype, name in (
             (
                 weights.fc1,
-                (128, hidden, intermediate),
+                (local_experts, hidden, intermediate),
                 torch.float8_e4m3fn,
                 "packed fc1",
             ),
             (
                 weights.fc2,
-                (128, intermediate, hidden),
+                (local_experts, intermediate, hidden),
                 torch.float8_e4m3fn,
                 "packed fc2",
             ),
             (
                 weights.fc1_scale,
-                (128, intermediate * (hidden // 32)),
+                (local_experts, intermediate * (hidden // 32)),
                 torch.float8_e8m0fnu,
                 "packed fc1 scale",
             ),
             (
                 weights.fc2_scale,
-                (128, hidden * (intermediate // 32)),
+                (local_experts, hidden * (intermediate // 32)),
                 torch.float8_e8m0fnu,
                 "packed fc2 scale",
             ),
@@ -221,6 +227,7 @@ class LocalExpertPlan:
             group_hint=group_hint,
             max_tokens_per_rank=max_tokens,
             hardware_tanh=hardware_tanh,
+            local_experts=local_experts,
             hidden=hidden,
             intermediate=intermediate,
         )
@@ -245,7 +252,11 @@ class LocalExpertPlan:
             fc2_weight=_cute(weights.fc2),
             fc2_weight_sf=_cute(weights.fc2_scale),
             local_workspace=_cute(self._local, static=True),
-            shared_workspace=_cute(self._shared),
+            # The kernel derives its typed regions from the base pointer. A
+            # dynamic byte extent above INT32_MAX cannot be marshalled by CuTe.
+            shared_workspace=_cute(
+                self._shared if shared_bytes < 2**31 else self._shared[:16]
+            ),
             peer_rank_ptr_mapper_host=SymBufferHost(
                 base_addr=self._shared.data_ptr(),
                 offsets=(0,),
@@ -287,7 +298,8 @@ class LocalExpertPlan:
             self._probs,
             self._local_ids,
             self._local_probs,
-            local_expert_offset // 128,
+            local_expert_offset,
+            local_experts,
         )
         weighted_partial(
             self._terms,
@@ -342,7 +354,8 @@ class LocalExpertPlan:
             routing_weights,
             self._local_ids,
             self._local_probs,
-            self.local_expert_offset // 128,
+            self.local_expert_offset,
+            self.local_experts,
         )
         self._stage(entry[1], *self._stage_tail, stream)
         self._compiled(**self._args, stream=stream)
