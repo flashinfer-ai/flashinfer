@@ -11725,12 +11725,12 @@ def trtllm_batch_context_with_kv_cache(
         o_sf_start_index = 0
         if out_dtype is None:
             out_dtype = out.dtype if out is not None else query.dtype
-        # Compact even for a permuted query: the trtllm-gen kernels write O packed.
-        out = (
-            out
-            if out is not None
-            else torch.empty(query.shape, dtype=out_dtype, device=query.device)
-        )
+        if out is None:
+            if backend == "cake":
+                out = torch.empty_like(query, dtype=out_dtype)
+            else:
+                # The kernel writes a packed output even for a permuted query.
+                out = torch.empty(query.shape, dtype=out_dtype, device=query.device)
         if out_dtype not in (query.dtype, torch.float16, torch.bfloat16):
             raise ValueError(f"Unsupported out_dtype: {out_dtype}")
         check_shape_dtype_device(out, query.shape, out_dtype, query.device, "out")
