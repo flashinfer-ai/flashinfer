@@ -86,6 +86,15 @@ def _b12x_gemm_mxfp8_requirement(
             "b12x mm_mxfp8 requires nvidia-cutlass-dsl >= 4.6.0 "
             "(cute.nvgpu.warp.MmaMXF8Op)."
         )
+    # The kernel writes out as a packed (m, n) matrix from its base pointer.
+    if out is not None and not out.is_contiguous():
+        if backend != "b12x":
+            return False
+        raise ValueError(
+            "b12x mm_mxfp8 requires a contiguous out tensor, got strides "
+            f"{tuple(out.stride())} for shape {tuple(out.shape)}. Pass a "
+            'contiguous out, or use backend="cudnn", which honors the strides of out.'
+        )
     return True
 
 
