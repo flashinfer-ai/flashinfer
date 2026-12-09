@@ -22,6 +22,246 @@ from .api_logging import flashinfer_api
 from .trace.templates.gdp import gdp_prefill_trace
 
 _CU_SEQLENS_DTYPES = (torch.int32, torch.int64)
+_CAKE_AUTO_CAPABILITIES = ((10, 0), (10, 3))
+_CAKE_AUTO_NUM_HOUSEHOLDER = 3
+_CAKE_AUTO_HEAD_SIZE_K = 128
+_CAKE_AUTO_HEAD_SIZE_V = 64
+_CAKE_AUTO_STATE_ELEMENTS = _CAKE_AUTO_HEAD_SIZE_V * _CAKE_AUTO_HEAD_SIZE_K
+_CAKE_AUTO_STATE_STRIDE_ELEMENTS = 4
+_CAKE_AUTO_GATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_CAKE_AUTO_BETA_DTYPES = (torch.float32, torch.bfloat16)
+_CAKE_AUTO_STATE_DTYPES = (torch.float32, torch.bfloat16)
+
+
+def _is_writable_in_place(tensor: torch.Tensor) -> bool:
+    if torch.is_grad_enabled() and tensor.requires_grad:
+        return False
+    if torch.is_inference(tensor) and not torch.is_inference_mode_enabled():
+        return False
+    return True
+
+
+def _is_cake_pool_layout(tensor: torch.Tensor, heads: int, dtype: torch.dtype) -> bool:
+    strides = tensor.stride()
+    dense_rows = (
+        strides[3] == 1
+        and strides[2] == _CAKE_AUTO_HEAD_SIZE_K
+        and (heads == 1 or strides[1] == _CAKE_AUTO_STATE_ELEMENTS)
+    )
+    slot_stride = tensor.shape[0] <= 1 or (
+        strides[0] % _CAKE_AUTO_STATE_STRIDE_ELEMENTS == 0
+        and strides[0] >= heads * _CAKE_AUTO_STATE_ELEMENTS
+    )
+    alignment = 16 if dtype == torch.float32 else 8
+    return dense_rows and slot_stride and tensor.data_ptr() % alignment == 0
+
+
+def _pool_span_overlaps(a: torch.Tensor, b: torch.Tensor, heads: int) -> bool:
+    if a.shape == b.shape and a.data_ptr() == b.data_ptr() and a.stride() == b.stride():
+        return False
+
+    def byte_span(pool: torch.Tensor) -> Tuple[int, int]:
+        begin = pool.data_ptr()
+        elements = (pool.shape[0] - 1) * pool.stride(0) + (
+            heads * _CAKE_AUTO_STATE_ELEMENTS
+        )
+        return begin, begin + elements * pool.element_size()
+
+    a_begin, a_end = byte_span(a)
+    b_begin, b_end = byte_span(b)
+    return a_begin < b_end and b_begin < a_end
+
+
+def _is_cake_gdp_prefill_auto_eligible(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: Optional[torch.Tensor],
+    beta: Optional[torch.Tensor],
+    num_householder: int,
+    scale: Optional[float],
+    initial_state: Optional[torch.Tensor],
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor,
+    output: Optional[torch.Tensor],
+    output_state: Optional[torch.Tensor],
+    state_indices: Optional[torch.Tensor],
+    cu_seqlens_cpu: Optional[torch.Tensor],
+) -> bool:
+    """Whether ``backend="auto"`` routes this call to the SM100 / SM103 Cake GDP prefill.
+
+    Requires ``cu_seqlens_cpu`` so automatic dispatch never issues a hidden
+    device-to-host synchronization and keeps eager warm-up and CUDA graph
+    capture on the same backend.
+    """
+    if cu_seqlens_cpu is None:
+        return False
+    if (
+        isinstance(num_householder, bool)
+        or int(num_householder) != _CAKE_AUTO_NUM_HOUSEHOLDER
+    ):
+        return False
+    if not isinstance(q, torch.Tensor) or q.ndim != 3 or q.device.type != "cuda":
+        return False
+    if (
+        q.dtype != torch.bfloat16
+        or q.shape[2] != _CAKE_AUTO_HEAD_SIZE_K
+        or q.shape[1] < 1
+    ):
+        return False
+    device = q.device
+    capability = tuple(torch.cuda.get_device_capability(device))
+    if capability not in _CAKE_AUTO_CAPABILITIES:
+        return False
+
+    T, H = int(q.shape[0]), int(q.shape[1])
+    expanded = T * _CAKE_AUTO_NUM_HOUSEHOLDER
+    if (
+        not isinstance(k, torch.Tensor)
+        or k.device != device
+        or k.dtype != torch.bfloat16
+        or k.shape != (expanded, H, _CAKE_AUTO_HEAD_SIZE_K)
+    ):
+        return False
+    if (
+        not isinstance(v, torch.Tensor)
+        or v.device != device
+        or v.dtype != torch.bfloat16
+        or v.shape != (expanded, H, _CAKE_AUTO_HEAD_SIZE_V)
+    ):
+        return False
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 1 or cu_seqlens.device != device:
+        return False
+    N = int(cu_seqlens.numel()) - 1
+    if (
+        not isinstance(cu_seqlens_cpu, torch.Tensor)
+        or cu_seqlens_cpu.device.type != "cpu"
+        or cu_seqlens_cpu.ndim != 1
+        or cu_seqlens_cpu.dtype not in _CU_SEQLENS_DTYPES
+        or cu_seqlens_cpu.numel() != N + 1
+    ):
+        return False
+    if scale is not None and (
+        isinstance(scale, bool) or not isinstance(scale, (int, float))
+    ):
+        return False
+
+    if g is None and beta is None and N > 0 and T > 0:
+        return False
+    if g is not None and (
+        not isinstance(g, torch.Tensor)
+        or g.device != device
+        or g.dtype not in _CAKE_AUTO_GATE_DTYPES
+        or g.shape != (T, H)
+    ):
+        return False
+    if beta is not None and (
+        not isinstance(beta, torch.Tensor)
+        or beta.device != device
+        or beta.dtype not in _CAKE_AUTO_BETA_DTYPES
+        or beta.shape != (expanded, H)
+    ):
+        return False
+    if output is not None and (
+        not isinstance(output, torch.Tensor)
+        or output.device != device
+        or output.dtype != torch.bfloat16
+        or output.shape != (T, H, _CAKE_AUTO_HEAD_SIZE_V)
+        or not _is_writable_in_place(output)
+    ):
+        return False
+
+    stored = output_state if output_final_state else None
+    pool_mode = state_indices is not None
+    if pool_mode:
+        if (
+            not isinstance(state_indices, torch.Tensor)
+            or state_indices.device != device
+            or state_indices.ndim != 1
+            or state_indices.shape != (N,)
+            or state_indices.dtype not in _CU_SEQLENS_DTYPES
+        ):
+            return False
+        if output_final_state and stored is None:
+            return False
+        for tensor in (initial_state, stored):
+            if tensor is None:
+                continue
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.device != device
+                or tensor.ndim != 4
+                or tensor.shape[0] < 1
+                or tensor.shape[1:]
+                != (H, _CAKE_AUTO_HEAD_SIZE_V, _CAKE_AUTO_HEAD_SIZE_K)
+                or tensor.dtype not in _CAKE_AUTO_STATE_DTYPES
+                or not _is_cake_pool_layout(tensor, H, tensor.dtype)
+            ):
+                return False
+        if initial_state is not None and stored is not None:
+            if initial_state.dtype != stored.dtype or _pool_span_overlaps(
+                initial_state, stored, H
+            ):
+                return False
+        if stored is not None and not _is_writable_in_place(stored):
+            return False
+        state_dtype = (
+            stored.dtype
+            if stored is not None
+            else (initial_state.dtype if initial_state is not None else torch.float32)
+        )
+    else:
+        for tensor in (initial_state, stored):
+            if tensor is None:
+                continue
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.device != device
+                or tensor.dtype not in _CAKE_AUTO_STATE_DTYPES
+                or tensor.shape
+                != (N, H, _CAKE_AUTO_HEAD_SIZE_V, _CAKE_AUTO_HEAD_SIZE_K)
+            ):
+                return False
+        if (
+            initial_state is not None
+            and stored is not None
+            and initial_state.dtype != stored.dtype
+        ):
+            return False
+        # Preserve cuDNN's return dtype when a dense bfloat16 initial_state has
+        # no explicit output_state (cuDNN allocates bfloat16, Cake allocates float32).
+        if (
+            initial_state is not None
+            and initial_state.dtype == torch.bfloat16
+            and output_final_state
+            and stored is None
+        ):
+            return False
+        if stored is not None:
+            if not _is_writable_in_place(stored):
+                return False
+            if stored.dtype == torch.float32:
+                if not stored.is_contiguous():
+                    return False
+            elif not _is_cake_pool_layout(stored, H, stored.dtype):
+                return False
+        state_dtype = (
+            stored.dtype
+            if stored is not None
+            else (initial_state.dtype if initial_state is not None else torch.float32)
+        )
+
+    from .cake_gdp_backend import cake_jit as _cake_loader
+    from .cake_gdp_backend import is_cake_gdp_prefill_supported
+
+    if not is_cake_gdp_prefill_supported(device, _CAKE_AUTO_NUM_HOUSEHOLDER):
+        return False
+    arch = _cake_loader.arch_for_capability(capability)
+    if arch is None:
+        return False
+    state_key = _cake_loader.PREFILL_STATE_DTYPES[state_dtype]
+    use_pool_program = pool_mode or state_dtype != torch.float32
+    return (state_key, use_pool_program) in _cake_loader.v6_state_forms(arch)
 
 
 @flashinfer_api(trace=gdp_prefill_trace)
@@ -121,8 +361,19 @@ def chunk_gated_delta_product(
         ``initial_state`` with a float32 ``output_state`` (or one allocated
         internally, always float32) is accepted and converted.
     backend : Literal["auto", "cudnn", "cake"], optional
-        ``"auto"`` (default) and ``"cudnn"`` run cuDNN's fused SM100
-        linear-attention engine through
+        ``"auto"`` (default) selects the Cake backend on SM100 (B200 / GB200)
+        and SM103 (B300 / GB300) when ``cu_seqlens_cpu`` is provided and the
+        call matches Cake's qualified Blackwell contract: ``num_householder ==
+        3``, bfloat16 ``q`` / ``k`` / ``v`` / ``output`` with ``head_size ==
+        128``, 64-wide ``v`` / state rows, one head count for q, k and v, not
+        both ``g`` and ``beta`` omitted on a non-empty batch, and a matching
+        float32 or bfloat16 state (dense per-sequence tensors or a
+        ``state_indices`` pool; a dense bfloat16 ``initial_state`` with
+        ``output_final_state=True`` and ``output_state=None`` stays on cuDNN to
+        preserve its bfloat16 return dtype), with or without
+        ``use_qk_l2norm_in_kernel``.  All other ``"auto"`` calls (including
+        calls without ``cu_seqlens_cpu``) and ``"cudnn"`` run cuDNN's fused
+        SM100 linear-attention engine through
         :func:`flashinfer.cudnn.cudnn_chunk_gated_delta_product`.  ``"cake"``
         runs the Cake GDP prefill kernel
         (:func:`flashinfer.cake_gdp_backend.cake_chunk_gated_delta_product`):
@@ -275,7 +526,26 @@ def chunk_gated_delta_product(
             f'needs backend="cake"; the {backend!r} backend does not take it'
         )
 
-    if backend == "cake":
+    use_cake = backend == "cake" or (
+        backend == "auto"
+        and _is_cake_gdp_prefill_auto_eligible(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            num_householder,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            output,
+            output_state,
+            state_indices,
+            cu_seqlens_cpu,
+        )
+    )
+    if use_cake:
         from .cake_gdp_backend import cake_chunk_gated_delta_product
 
         return cake_chunk_gated_delta_product(
