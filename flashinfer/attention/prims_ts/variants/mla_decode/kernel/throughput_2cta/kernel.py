@@ -57,6 +57,7 @@ from .config import (
     REDUCTION_THREADS_PER_ROW,
     V_TMA_LATENT_ELEMENTS,
     MlaDecodeConfig,
+    SparseSchedule,
     make_mla_decode_config,
 )
 from ..device.constants import LOG2_E, TMEM_DEALLOC_MBAR_THREADS
@@ -173,6 +174,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         zero_empty_rows: bool = True,
         softmax_rescale_threshold_log2: float = 0.0,
         fixed_seqlen: bool = False,
+        sparse_schedule: SparseSchedule | None = None,
     ):
         """
         Parameters
@@ -226,6 +228,9 @@ class MlaDecodeTs(Nvfp4KVConfig):
         fixed_seqlen : bool, optional
             ``False`` (default) makes the query lengths runtime launch
             operands; ``True`` compiles for the exact static ``seq_len_q``.
+        sparse_schedule : SparseSchedule, optional
+            Sparse-plan loader, pipeline and epilogue choices (default: the
+            loaders' defaults).
         """
 
         if acc_dtype is None:
@@ -286,14 +291,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         # Sparse attention binds separate source lists; dense attention uses
         # the ordinary page table. Both reuse the staged KV loaders.
         self.direct_sparse = False
-        self.sparse_gather_warps = 1
-        self.sparse_kv_stages = 0
-        self.sparse_split_dv = False
-        self.sparse_k_stages = 0
-        self.sparse_quantized_output_from_registers = False
-        self.sparse_fold_output_norm = False
-        self.sparse_uniform_pages = False
-        self.sparse_balanced_registers = False
+        self.sparse_schedule = sparse_schedule or SparseSchedule()
         self.kv_cache_format = "native"
         self.extra_kv_cache_format = "native"
         self.assume_valid_prefix = False
@@ -1039,14 +1037,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             self.direct_sparse,
             self.assume_valid_prefix,
             tuple(int(x > 0) for x in self.direct_sparse_capacities),
-            self.sparse_gather_warps,
-            self.sparse_kv_stages,
-            self.sparse_split_dv,
-            self.sparse_k_stages,
-            self.sparse_quantized_output_from_registers,
-            self.sparse_fold_output_norm,
-            self.sparse_uniform_pages,
-            self.sparse_balanced_registers,
+            self.sparse_schedule,
             self.kv_cache_format,
             self.extra_kv_cache_format,
         )
@@ -1161,9 +1152,11 @@ class MlaDecodeTs(Nvfp4KVConfig):
 
     def make_config(self):
         """Share geometry and resource settings between launch and device code."""
-        if self.sparse_split_dv and (self.static_split_kv != 1 or self.is_var_split_kv):
+        if self.sparse_schedule.dv_panels != 1 and (
+            self.static_split_kv != 1 or self.is_var_split_kv
+        ):
             # Grid Z names the Dv panel, so it cannot also index KV splits.
-            raise ValueError("split_dv requires static_split_kv == 1")
+            raise ValueError("Dv panels require static_split_kv == 1")
         cfg = make_mla_decode_config(
             mma_qk_tiler_mn=self.mma_qk_tiler_mn,
             mma_pv_tiler_mn=self.mma_pv_tiler_mn,
@@ -1179,13 +1172,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             cp_world=self.cp_world,
             cp_interleave_size=self.cp_interleave_size,
             lse_base_on_e=self.lse_base_on_e,
-            sparse_gather_warps=self.sparse_gather_warps,
-            sparse_kv_stages=self.sparse_kv_stages,
-            sparse_k_stages=self.sparse_k_stages,
-            split_dv=self.sparse_split_dv,
-            quantized_output_from_registers=self.sparse_quantized_output_from_registers,
-            cache_uniform_sparse_pages=self.sparse_uniform_pages,
-            balance_sparse_registers=self.sparse_balanced_registers,
+            sparse_schedule=self.sparse_schedule,
             fuse_output_quant=self.output_quant is not None
             and self.fuse_sparse_epilogue,
             softmax_rescale_threshold_log2=self.softmax_rescale_threshold_log2,
@@ -1209,13 +1196,13 @@ class MlaDecodeTs(Nvfp4KVConfig):
             and self.num_heads == 128
             and self.seq_len_q == 1
             and cfg.mma_pv_tiler_mn == (128, 256)
-            and not self.sparse_quantized_output_from_registers
+            and not self.sparse_schedule.quantized_output_from_registers
         )
         # Only the FP8 split schedule's slice epilogue applies the folded
         # scales; the BF16-Q epilogue shares load_rotary_slice and must not fold.
         cfg.fold_output_norm = bool(
             self.output_quant is not None
-            and self.sparse_fold_output_norm
+            and self.sparse_schedule.fold_output_norm
             and cfg.use_fp8_split_mma_schedule
         )
         # The same whole-tile geometry stores BF16 rows from the correction

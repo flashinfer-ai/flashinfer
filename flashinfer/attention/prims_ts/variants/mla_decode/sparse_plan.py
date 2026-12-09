@@ -361,6 +361,7 @@ def resolve_sparse_mla_plan(
         ThroughputLatencyMlaDecodeTs,
     )
     from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
+        SparseSchedule,
         compute_workspace_size as workspace_2cta,
     )
     from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
@@ -506,11 +507,6 @@ def resolve_sparse_mla_plan(
     splits, head_dim_ctas = profile.split_kv, profile.head_dim_ctas
     dtype_name = "bf16" if q_dtype == torch.bfloat16 else "e4m3"
     if family == "2cta":
-        if head_dim_ctas not in (0, 1, 2):
-            # 2CTA Dv panels are D256 halves of the output row.
-            raise ValueError(
-                f"2CTA sparse MLA supports one or two D256 Dv panels, got {head_dim_ctas}"
-            )
         active_clusters = sm_count // 2
         kernel = MlaDecodeTs(
             page_size=1,
@@ -530,19 +526,20 @@ def resolve_sparse_mla_plan(
             # Sparse MLA flattens Q rows into virtual batch items, so the
             # physical Q length stays compile-time.
             fixed_seqlen=True,
+            sparse_schedule=SparseSchedule(
+                gather_warps=profile.gather_issue_warps,
+                kv_stages=profile.kv_pipeline_stages,
+                k_stages=profile.k_pipeline_stages,
+                # The 2CTA profile leaves head_dim_ctas at 1 unless it splits Dv.
+                dv_panels=max(head_dim_ctas, 1),
+                quantized_output_from_registers=profile.quantized_output_from_registers,
+                fold_output_norm=profile.fold_output_norm,
+                uniform_pages=profile.uniform_offset_cache,
+                balanced_registers=profile.balanced_registers,
+            ),
         )
         kernel.kv_cache_format = kv_cache_format
         kernel.extra_kv_cache_format = extra_kv_cache_format
-        kernel.sparse_gather_warps = profile.gather_issue_warps
-        kernel.sparse_kv_stages = profile.kv_pipeline_stages
-        kernel.sparse_k_stages = profile.k_pipeline_stages
-        kernel.sparse_split_dv = head_dim_ctas == 2
-        kernel.sparse_quantized_output_from_registers = (
-            profile.quantized_output_from_registers
-        )
-        kernel.sparse_fold_output_norm = profile.fold_output_norm
-        kernel.sparse_uniform_pages = profile.uniform_offset_cache
-        kernel.sparse_balanced_registers = profile.balanced_registers
         core_bytes = workspace_2cta(
             tile_size_q=128,
             num_q_tiles=1,

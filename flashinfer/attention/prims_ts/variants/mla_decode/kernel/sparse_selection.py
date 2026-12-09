@@ -51,8 +51,8 @@ class SparseMlaProfile:
     defer_max_update: bool = False
     uniform_offset_cache: bool = False
     kv_pipeline_stages: int = 0
-    # Native FP8 2CTA split K/V: K stages within kv_pipeline_stages (0 = two).
-    k_pipeline_stages: int = 0
+    # Native FP8 2CTA split K/V: K stages within kv_pipeline_stages.
+    k_pipeline_stages: int = 2
     # Native FP8 2CTA fused quantized output: store rows from registers
     # instead of the staged output tile, whose SMEM then holds a V stage.
     quantized_output_from_registers: bool = False

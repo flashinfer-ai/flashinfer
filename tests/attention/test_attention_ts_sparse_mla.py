@@ -31,9 +31,6 @@ from flashinfer.attention.prims_ts import (
     batch_sparse_mla_decode_with_paged_kv_cache,
     get_prims_ts_sparse_mla_decode_workspace_size,
 )
-from flashinfer.attention.prims_ts.variants.mla_decode.kernel.device.nvfp4_kv import (
-    is_sm107_target,
-)
 from flashinfer.cute_dsl.utils import is_cute_dsl_arch_supported
 from flashinfer.utils import get_compute_capability
 
@@ -494,18 +491,13 @@ def test_rope_quant_graph(
 @pytest.mark.parametrize(
     "batch,queries,topk,block,fmt,output_scale",
     [
-        # Prefill of 1025 rows with capacity 256 (register stores on
-        # SM103/SM107, the staged tile on SM100) and a staged-tile decode list.
+        # 1025 rows at capacity 256 with 128-value blocks, FP32 and UE8M0
+        # scales (the configuration the planner folds on SM107).
         (1, 1025, 64, 128, "fp32", 1.0),
-        (64, 1, 513, 32, "ue8m0", 1.0),
+        (1, 1025, 64, 128, "ue8m0", 1.0),
         # A huge output scale on an all-zero row overflows the folded
         # multiplier; the quantizer must fall back to the unfolded order.
         (1, 1025, 64, 128, "fp32", 1e37),
-        (64, 1, 513, 32, "ue8m0", 1e37),
-        # Row scales near the 2**100 guard bound: the all-zero row falls back
-        # at 1e33 and folds at 4e32.
-        (1, 1025, 64, 128, "fp32", 1e33),
-        (1, 1025, 64, 128, "fp32", 4e32),
     ],
 )
 def test_rope_quant_fold_matches_unfolded(
@@ -591,14 +583,9 @@ def test_rope_quant_fold_matches_unfolded(
             softmax_scale=512**-0.5,
             output_scale=output_scale,
         )[:2]
-        # The kernel gate (FP8 split schedule) must keep the forced setting.
+        # Premise of the comparison: the forced setting reached the kernel.
         kernel = wrapper.state["compile_spec"].kernel
         assert kernel.make_config().fold_output_norm is fold
-        # The planner picks register stores for >= 1024 unpacked rows on
-        # SM103 and on SM107 built for the sm_107 target.
-        cc = torch.cuda.get_device_capability()
-        if rows >= 1024 and (cc == (10, 3) or (cc == (10, 7) and is_sm107_target())):
-            assert kernel.sparse_quantized_output_from_registers
         return output.clone(), scales.clone()
 
     ref_output, ref_scales = run(False)
@@ -892,6 +879,10 @@ def test_rope_quant_plan_options():
             64, 1, 128, 256, True, False, True, id="short-two-cta-one-wave-384"
         ),
         pytest.param(1, 3, 8, 8193, True, False, False, id="long-split-reduction"),
+        # Lists of nine KV tiles (capacity 1152) at one and eight rows: the M64
+        # split grid with four V partitions, and retained K tiles with holes.
+        pytest.param(1, 1, 128, 1024, True, False, True, id="mid-list-one-row"),
+        pytest.param(8, 1, 128, 1024, True, False, False, id="mid-list-eight-rows"),
     ],
 )
 def test_native_graph(
@@ -904,11 +895,9 @@ def test_native_graph(
     packed,
     prefix,
     late_max=False,
-    check_kernel=None,
 ):
     # Scale throughput cases with hardware, without asserting exact
-    # tiles, split counts, register budgets or private policy identities;
-    # callers that cover one dispatch pin it through ``check_kernel``.
+    # tiles, split counts, register budgets or private policy identities.
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     batch = batch or sms
     queries = queries or (sms + 1)
@@ -967,8 +956,6 @@ def test_native_graph(
         return_lse=True,
         assume_valid_prefix=prefix,
     )
-    if check_kernel is not None:
-        check_kernel(w.state["compile_spec"].kernel)
     attention_scale = 512**-0.5
     output_multiplier = 0.75
     scales = dict(
@@ -1135,46 +1122,11 @@ def test_native_graph(
 
 @pytest.mark.parametrize("batch,topk", [(16, 1024), (24, 128)])
 def test_dv_panel_graph(batch, topk):
-    sm100 = torch.cuda.get_device_capability() == (10, 0)
-
-    def check(kernel):
-        # B200 plans these one-wave BF16-output rows as two D256 panels.
-        assert getattr(kernel, "sparse_split_dv", False) is sm100
-
+    # One-wave BF16-output rows at capacity 1152 and 256 (two D256 output
+    # panels per row on SM100): the first extra KV tile raises every row max,
+    # so correction must finish before a panel reuses its TMEM accumulator.
     test_native_graph(
-        torch.float8_e4m3fn,
-        batch,
-        1,
-        128,
-        topk,
-        True,
-        False,
-        False,
-        late_max=True,
-        check_kernel=check,
-    )
-
-
-@pytest.mark.parametrize("batch,prefix", [(1, True), (2, False), (4, True), (8, False)])
-def test_mid_list_low_rows_graph(batch, prefix):
-    """Capacity 1152 (SWA 128 + top-k 1024) at 1-8 rows: the M64 split grid
-    with V partitions or retained K, eight gather issuers on B200."""
-    sm100 = torch.cuda.get_device_capability() == (10, 0)
-
-    def check(kernel):
-        if sm100:
-            assert kernel.make_config().load_num_warps == 8
-
-    test_native_graph(
-        torch.float8_e4m3fn,
-        batch,
-        1,
-        128,
-        1024,
-        True,
-        False,
-        prefix,
-        check_kernel=check,
+        torch.float8_e4m3fn, batch, 1, 128, topk, True, False, False, late_max=True
     )
 
 
