@@ -710,23 +710,53 @@ _ORDER_ROWS_PER_CTA = 64
 # Split-KV partials, KV-length reads and the row plans of recent request identities.
 _WORKSPACE_CACHE_CAPACITY = 32
 # Devices on which the split-KV program serves aligned BF16 decode, keyed by
-# (arch, SM count): the smallest max_seq_len and the largest query-row count
-# (batch * q_len) at which it measured faster than the value-split program it
-# replaces on that device.  The smallest max_seq_len is a tuning-bucket edge
-# (``_round_to_seq_len_bucket``), so every max_seq_len of a bucket selects one
-# domain.  A device that is not listed never selects it.  Change a range by
-# editing its entry below (the auto offer table's units must keep their domain;
-# its consistency test checks both edges of every listed max_seq_len bucket).
-_SPLITKV_RANGE: dict[tuple[str, int], tuple[int, int]] = {
-    # B200 and GB300: every measured cell of max_seq_len buckets 4096 to 16384
-    # (1 to 18 query rows, page 32 and 64, uniform, varied, padded and sink
-    # lengths) ran faster than the value-split program beyond noise; bucket 2048
-    # had slower cells up to its upper edge, so the range starts at bucket 4096.
-    # Measured with q_len 1 and 2 and KV lengths 4096, 8192 and 16384 only: other
-    # q_len values and KV lengths 2049 to 4095 are not measured yet.
-    ("sm_100a", 148): (2049, 18),
-    ("sm_103a", 152): (2049, 18),
+# (arch, SM count): a sequence of ``(min_seq_len, max_rows)`` bands (or a
+# single ``(min_seq_len, max_rows)`` pair), each giving the largest query-row
+# count (batch * q_len) served from ``min_seq_len`` on where split-KV measured
+# faster than the value-split program it replaces with no regression on short
+# mixed-length requests.  A device that is not listed never selects it.  Change
+# a range by editing its entry below (the auto offer table's units must keep
+# their domain; its consistency test checks both edges of every listed
+# max_seq_len bucket).
+_SPLITKV_RANGE: dict[
+    tuple[str, int],
+    tuple[int, int] | tuple[tuple[int, int], ...],
+] = {
+    # B200 (148 SMs, 74 resident clusters): 1 to 18 rows (>= 4 splits) from
+    # 2049 (bucket 4096); 19 to 24 rows (3 splits) from 8192; 25 to 37 rows
+    # (2 splits) from 16384.  Below 8192 (19-24 rows) and below 16384 (25-37
+    # rows), requests with short actual KV lengths at max_seq_len 4096/8192
+    # measured slower than value-split.
+    ("sm_100a", 148): ((2049, 18), (8192, 24), (16384, 37)),
+    # GB300 (152 SMs, 76 resident clusters): 1 to 18 rows (>= 4 splits) from
+    # 2049; 19 to 24 rows (3 splits) from 8192; 25 to 38 rows (2 splits, plus
+    # 25 rows where short actual lengths at max_seq_len 8192 measured slower
+    # than value-split) from 16384.
+    ("sm_103a", 152): ((2049, 18), (8192, 24), (16384, 38)),
 }
+
+
+def _splitkv_max_rows(
+    limits: tuple[int, int] | tuple[tuple[int, int], ...],
+    max_seq_len: int,
+) -> int:
+    """Largest query-row count served by split-KV at ``max_seq_len`` (0 if none)."""
+    if not limits:
+        return 0
+    first = limits[0]
+    if isinstance(first, int):
+        second = limits[1]
+        assert isinstance(second, int)
+        return second if max_seq_len >= first else 0
+    cap = 0
+    for band in limits:
+        assert isinstance(band, tuple)
+        min_seq, max_rows = band
+        if max_seq_len >= min_seq and max_rows > cap:
+            cap = max_rows
+    return cap
+
+
 # Most KV splits the split-KV reducers merge (the binding's CAKE_SPLITKV_MAX_SPLIT).
 _SPLITKV_MAX_SPLIT = 64
 # Most KV splits of a launch the wide rule below does not cover (the binding's
@@ -972,12 +1002,12 @@ def select_domain(
             # Long KV with few query rows: one wave of clusters splits each row's
             # KV tiles.  Sinks, page 64, bmm2_scale != 1 and any q_len included.
             limits = _SPLITKV_RANGE.get((arch, num_sms))
-            if limits is not None and max_seq_len >= limits[0] and total_q <= limits[1]:
+            if limits is not None and total_q <= _splitkv_max_rows(limits, max_seq_len):
                 return DOMAIN_BF16_SPLITKV
         resident = max(1, num_sms // _CLUSTER_SIZE)
-        if enable_sink or total_q * 4 <= resident:
+        if total_q * 4 <= resident:
             return DOMAIN_BF16_VQUARTER
-        if total_q * 2 <= resident:
+        if enable_sink or total_q * 2 <= resident:
             return DOMAIN_BF16_VHALF
         if (
             page_size == 32

@@ -91,6 +91,7 @@ from .backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl import (
     preprocess_mega_weights as preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights,
 )
 from .backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync import (
+    Nvfp4MoEWeights,
     Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
     preprocess_mega_weights as preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights,
 )
@@ -356,6 +357,7 @@ __all__ = [
     "Sm103_Mxfp8_Mxfp8_Bf16_Cake_MegaMoeConfig",
     "Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig",
     "Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
+    "Nvfp4MoEWeights",
     "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig",
     "NosyncOptions",
     "Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",

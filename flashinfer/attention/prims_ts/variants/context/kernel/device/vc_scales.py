@@ -28,7 +28,9 @@ loop of a work tile: the group fills it with one coalesced pass before the
 loop (published by a named barrier that also keeps a fast warp from refilling
 while a peer still reads the previous work tile's words) and every softmax
 step reads the next tile's word one iteration ahead. The words live behind the
-group's SMEM P tile (``SmemPResource.kscale_table_offset``).
+group's SMEM P tile (``SmemPResource.kscale_table_offset``). The table holds
+at most ``VC_KSCALE_WINDOW_TILES`` words. A longer K/V loop refills it with the
+same pass each time the next tile starts a new window.
 """
 
 from __future__ import annotations
@@ -41,6 +43,9 @@ from cutlass.experimental.task_scheduling.resources import StageInfo
 # First of the two named barrier ids, one per softmax group, that publish a
 # refilled K-scale table.
 VC_KSCALE_BARRIER_ID = 8
+
+# Most K/V tiles one K-scale table holds, a power of two.
+VC_KSCALE_WINDOW_TILES = 2048
 
 
 class VCKScaleTable:
@@ -63,9 +68,11 @@ class VCKScaleTable:
         kv_head: Int32,
         k_base: Int32,
         num_tiles: cutlass.Constexpr[int],
+        first_tile: Int32,
     ) -> Float32:
-        """Gather this work tile's ``sfK`` words from the flat layout and publish
-        the table to the group's four warps; returns tile 0's scale."""
+        """Gather the window of this work tile's ``sfK`` words that starts at
+        ``first_tile`` from the flat layout and publish it to the group's four
+        warps; returns ``first_tile``'s scale."""
         cfg = self.cfg
         num_threads = len(cfg.softmax0_warp_ids) * cute.arch.WARP_SIZE
         barrier_id = VC_KSCALE_BARRIER_ID + self.q_half
@@ -77,17 +84,27 @@ class VCKScaleTable:
         for pass_idx in cutlass.range_constexpr(
             (self.words + num_threads - 1) // num_threads
         ):
-            tile_idx = Int32(pass_idx * num_threads) + thread
+            tile_idx = first_tile + Int32(pass_idx * num_threads) + thread
             if tile_idx < num_tiles:
-                table[tile_idx] = Float32(vc_k_scale[(kv_head, k_base + tile_idx)])
+                table[tile_idx - first_tile] = Float32(
+                    vc_k_scale[(kv_head, k_base + tile_idx)]
+                )
         cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
         return Float32(table[Int32(0)])
 
     @cute.jit
-    def next_scale(self, stage_info: StageInfo, tile_idx: Int32) -> Float32:
-        """``sfK`` of tile ``tile_idx + 1`` (clamped to the table), read one tile ahead."""
+    def next_scale(
+        self,
+        stage_info: StageInfo,
+        tile_idx: Int32,
+        num_tiles: cutlass.Constexpr[int],
+    ) -> Float32:
+        """``sfK`` of tile ``tile_idx + 1`` (clamped to the table, or wrapped into the
+        window when the loop has more tiles than the table), read one tile ahead."""
         table = self.view(stage_info)
         next_idx = cute.math.min(tile_idx + Int32(1), Int32(self.words) - Int32(1))
+        if cutlass.const_expr(num_tiles > self.words):
+            next_idx = (tile_idx + Int32(1)) & Int32(self.words - 1)
         return Float32(table[next_idx])
 
     @cute.jit

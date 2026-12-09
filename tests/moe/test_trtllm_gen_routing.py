@@ -1155,40 +1155,72 @@ def test_ep_shard_deepseekv3(
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
 @pytest.mark.parametrize(
-    "num_tokens,num_experts,top_k,tile_tokens_dim,routing_method,local_offset,local_count",
+    "num_tokens,num_experts,top_k,tile_tokens_dim,routing_method,local_offset,local_count,coop_block_override",
     [
-        pytest.param(1, 16, 2, 8, RoutingMethodType.Renormalize, 0, 16, id="block"),
         pytest.param(
-            9, 128, 4, 32, RoutingMethodType.Renormalize, 32, 64, id="dynblock"
+            1, 16, 2, 8, RoutingMethodType.Renormalize, 0, 16, None, id="block"
         ),
         pytest.param(
-            65, 128, 4, 64, RoutingMethodType.Renormalize, 32, 64, id="cluster"
+            2,
+            896,
+            16,
+            8,
+            RoutingMethodType.Renormalize,
+            256,
+            256,
+            "1",
+            id="coop-block",
         ),
         pytest.param(
-            8193, 128, 8, 128, RoutingMethodType.Renormalize, 32, 64, id="coop"
+            9, 128, 4, 32, RoutingMethodType.Renormalize, 32, 64, None, id="dynblock"
         ),
         pytest.param(
-            1025, 2048, 8, 128, RoutingMethodType.Renormalize, 512, 256, id="offsets"
-        ),
-        pytest.param(1, 128, 1, 32, RoutingMethodType.Llama4, 0, 128, id="llama4-warp"),
-        pytest.param(
-            3, 128, 1, 32, RoutingMethodType.Llama4, 32, 64, id="llama4-warp-ep"
+            65, 128, 4, 64, RoutingMethodType.Renormalize, 32, 64, None, id="cluster"
         ),
         pytest.param(
-            65, 128, 1, 64, RoutingMethodType.Llama4, 32, 64, id="llama4-cluster"
+            8193, 128, 8, 128, RoutingMethodType.Renormalize, 32, 64, None, id="coop"
         ),
         pytest.param(
-            1025, 128, 1, 128, RoutingMethodType.Llama4, 32, 64, id="llama4-offsets"
+            1025,
+            2048,
+            8,
+            128,
+            RoutingMethodType.Renormalize,
+            512,
+            256,
+            None,
+            id="offsets",
         ),
         pytest.param(
-            128, 16, 4, 32, RoutingMethodType.Renormalize, 0, 16, id="aligned"
+            1, 128, 1, 32, RoutingMethodType.Llama4, 0, 128, None, id="llama4-warp"
         ),
         pytest.param(
-            4, 16, 2, 32, RoutingMethodType.Renormalize, 8, 8, id="empty-local"
+            3, 128, 1, 32, RoutingMethodType.Llama4, 32, 64, None, id="llama4-warp-ep"
+        ),
+        pytest.param(
+            65, 128, 1, 64, RoutingMethodType.Llama4, 32, 64, None, id="llama4-cluster"
+        ),
+        pytest.param(
+            1025,
+            128,
+            1,
+            128,
+            RoutingMethodType.Llama4,
+            32,
+            64,
+            None,
+            id="llama4-offsets",
+        ),
+        pytest.param(
+            128, 16, 4, 32, RoutingMethodType.Renormalize, 0, 16, None, id="aligned"
+        ),
+        pytest.param(
+            4, 16, 2, 32, RoutingMethodType.Renormalize, 8, 8, None, id="empty-local"
         ),
     ],
 )
 def test_routing_tile_padding(
+    monkeypatch,
     num_tokens,
     num_experts,
     top_k,
@@ -1196,9 +1228,12 @@ def test_routing_tile_padding(
     routing_method,
     local_offset,
     local_count,
+    coop_block_override,
     enable_pdl,
 ):
     """Routing owns padding inside active tiles, including on graph replay."""
+    if coop_block_override is not None:
+        monkeypatch.setenv("FLASHINFER_ROUTING_COOP_BLOCK_KERNEL", coop_block_override)
     device = torch.device("cuda")
     max_ctas = _max_num_ctas_in_batch_dim(
         num_tokens, top_k, num_experts, tile_tokens_dim
@@ -1312,3 +1347,165 @@ def test_routing_tile_padding(
             assert (route[count:] == poison).all()
             assert backing[0].item() == 123456789
             assert backing[-1].item() == 123456789
+
+
+@pytest.mark.parametrize(
+    "routing_method,num_experts,top_k,dtype,n_group,topk_group,scale,local_offset,local_count",
+    [
+        (RoutingMethodType.Renormalize, 576, 8, torch.float32, 0, 0, 1.0, 0, 576),
+        (RoutingMethodType.Renormalize, 896, 16, torch.float32, 0, 0, 1.0, 0, 896),
+        (RoutingMethodType.Renormalize, 896, 16, torch.bfloat16, 0, 0, 1.0, 0, 896),
+        (RoutingMethodType.Renormalize, 1024, 32, torch.float32, 0, 0, 1.0, 0, 1024),
+        (RoutingMethodType.DeepSeekV3, 512, 22, torch.float32, 1, 1, 2.5, 0, 512),
+        (RoutingMethodType.DeepSeekV3, 896, 16, torch.float32, 1, 1, 2.5, 0, 896),
+        (RoutingMethodType.DeepSeekV3, 896, 16, torch.bfloat16, 1, 1, 2.5, 0, 896),
+        (RoutingMethodType.DeepSeekV3, 896, 16, torch.float32, 1, 1, 2.5, 112, 112),
+        (RoutingMethodType.DeepSeekV3, 1024, 22, torch.bfloat16, 1, 1, 2.5, 0, 1024),
+        (RoutingMethodType.MiniMax2, 1024, 32, torch.float32, 0, 0, 1.0, 0, 1024),
+        (
+            RoutingMethodType.LogitBiasSigmoidRenorm,
+            1024,
+            22,
+            torch.bfloat16,
+            0,
+            0,
+            2.5,
+            0,
+            1024,
+        ),
+        (
+            RoutingMethodType.LogitBiasSigmoid,
+            896,
+            16,
+            torch.float32,
+            0,
+            0,
+            2.5,
+            0,
+            896,
+        ),
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4])
+def test_coop_block_bit_exact(
+    monkeypatch,
+    routing_method,
+    num_experts,
+    top_k,
+    dtype,
+    n_group,
+    topk_group,
+    scale,
+    local_offset,
+    local_count,
+    num_tokens,
+):
+    """routingIndicesCoopBlockKernel matches default non-cooperative routing bit-for-bit."""
+    seed = stable_seed(
+        "coop_block", int(routing_method), num_experts, top_k, str(dtype), num_tokens
+    )
+    gen = torch.Generator().manual_seed(seed)
+    logits = (
+        torch.randn((num_tokens, num_experts), generator=gen, dtype=torch.float32)
+        .to(dtype)
+        .cuda()
+    )
+    needs_bias = routing_method in (
+        RoutingMethodType.DeepSeekV3,
+        RoutingMethodType.MiniMax2,
+        RoutingMethodType.LogitBiasSigmoidRenorm,
+        RoutingMethodType.LogitBiasSigmoid,
+    )
+    bias = (
+        torch.randn((num_experts,), generator=gen, dtype=torch.float32).to(dtype).cuda()
+        if needs_bias
+        else None
+    )
+
+    monkeypatch.setenv("FLASHINFER_ROUTING_COOP_BLOCK_KERNEL", "0")
+    ref = trtllm_gen_routing(
+        logits,
+        bias,
+        routing_method,
+        top_k,
+        n_group=n_group,
+        topk_group=topk_group,
+        local_expert_offset=local_offset,
+        local_num_experts=local_count,
+        routed_scaling_factor=scale,
+        tile_tokens_dim=8,
+    )
+
+    monkeypatch.setenv("FLASHINFER_ROUTING_COOP_BLOCK_KERNEL", "1")
+    got = trtllm_gen_routing(
+        logits,
+        bias,
+        routing_method,
+        top_k,
+        n_group=n_group,
+        topk_group=topk_group,
+        local_expert_offset=local_offset,
+        local_num_experts=local_count,
+        routed_scaling_factor=scale,
+        tile_tokens_dim=8,
+    )
+
+    padded = int(ref.total_num_padded_tokens.item())
+    n_ctas = int(ref.num_non_exiting_ctas.item())
+    assert int(got.total_num_padded_tokens.item()) == padded
+    assert int(got.num_non_exiting_ctas.item()) == n_ctas
+    assert torch.equal(got.topk_ids, ref.topk_ids)
+    assert torch.equal(got.topk_weights, ref.topk_weights)
+    assert torch.equal(
+        got.expanded_idx_to_permuted_idx, ref.expanded_idx_to_permuted_idx
+    )
+    assert torch.equal(
+        got.permuted_idx_to_token_idx[:padded], ref.permuted_idx_to_token_idx[:padded]
+    )
+    assert torch.equal(
+        got.cta_idx_xy_to_batch_idx[:n_ctas], ref.cta_idx_xy_to_batch_idx[:n_ctas]
+    )
+    assert torch.equal(
+        got.cta_idx_xy_to_mn_limit[:n_ctas], ref.cta_idx_xy_to_mn_limit[:n_ctas]
+    )
+
+    # Also verify active tile padding is overwritten to -1 on a poisoned buffer (CUDA-graph contract).
+    if num_tokens == 1 and local_offset == 0:
+        mod = get_trtllm_gen_routing_module()
+        tile = 8
+        max_ctas = _max_num_ctas_in_batch_dim(num_tokens, top_k, num_experts, tile)
+        max_padded = max_ctas * tile
+        route = torch.full((max_padded,), 999, dtype=torch.int32, device="cuda")
+        expanded = torch.empty(num_tokens * top_k, dtype=torch.int32, device="cuda")
+        padded_t = torch.empty(1, dtype=torch.int32, device="cuda")
+        n_ctas_t = torch.empty(1, dtype=torch.int32, device="cuda")
+        mod.trtllm_gen_routing(
+            logits,
+            bias,
+            torch.empty(num_tokens * top_k, dtype=torch.int32, device="cuda"),
+            torch.empty((num_tokens, top_k), dtype=torch.bfloat16, device="cuda"),
+            torch.empty(2 * max(num_experts, 256), dtype=torch.int32, device="cuda"),
+            padded_t,
+            expanded,
+            route,
+            torch.empty(max_ctas, dtype=torch.int32, device="cuda"),
+            torch.empty(max_ctas, dtype=torch.int32, device="cuda"),
+            n_ctas_t,
+            top_k,
+            0,
+            n_group,
+            topk_group,
+            local_offset,
+            local_count,
+            scale,
+            tile,
+            int(routing_method),
+            True,
+            True,
+        )
+        torch.cuda.synchronize()
+        p = int(padded_t.item())
+        live = expanded[expanded >= 0].long()
+        unused = torch.ones(p, dtype=torch.bool, device="cuda")
+        unused[live] = False
+        assert (route[:p][unused] == -1).all(), "padded slots must be initialized to -1"

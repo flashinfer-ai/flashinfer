@@ -94,6 +94,22 @@ has one query head and no head weights.
     quantize_write_index_qk_nvfp4
 
 
+SDSA Core Attention
+-------------------
+
+Attend each query row to its selected keys in an NVFP4 KV cache, computing in
+FP8, on Cake kernels tuned for nemotron-shortcut on SM100 and SM103 (CUDA 13.4
+or newer); other calls convert the selected keys to FP8 once per request, then
+run trtllm-gen token-sparse attention.
+
+.. currentmodule:: flashinfer.sdsa
+
+.. autosummary::
+    :toctree: ../generated
+
+    core_attention_nvfp4
+
+
 .. currentmodule:: flashinfer.sparse
 
 

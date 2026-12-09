@@ -1,0 +1,29 @@
+{
+  "op": "mamba2_ssd_combined_prefill",
+  "backend": "specialized",
+  "min_compute_capability": [12, 0],
+  "max_compute_capability": [12, 0],
+  "geometry": {
+    "chunk_size": 128,
+    "headdim": 64,
+    "dstate": 128,
+    "ngroups": 8,
+    "nheads_allowlist": [64, 128]
+  },
+  "call_form": {
+    "batch": 1,
+    "num_seqs": ">= 1 (packed, cu_seqlens int32 on the device; boundaries need not be chunk-aligned)",
+    "initial_states": [null, "dense [num_seqs, nheads, headdim, dstate]"],
+    "return_final_states": [false, true],
+    "state_dtype": ["bfloat16", "float32"],
+    "z": null,
+    "dt_softplus": true,
+    "dt_limit": [0.0, "inf"],
+    "d_has_hdim": false,
+    "dt_bias_dtype": ["bfloat16", "float32"],
+    "io_dtype": "bfloat16",
+    "not_served": ["caller-owned final_states", "state slots and flags", "null_slot_id", "seq_idx / chunk_indices / chunk_offsets", "seq_chunk_cumsum", "checkpoints", "batch > 1", "float16 state"]
+  },
+  "measured_seqlen_range": [120, 32768],
+  "notes": "Dispatch surface for the agent-generated SM120 SSD chunk-scan prefill kernel. Geometry and call-form relations are the kernel's own guard relations; seqlen and the sequence count are runtime values (any packed length T >= 1), not an exact-shape list."
+}

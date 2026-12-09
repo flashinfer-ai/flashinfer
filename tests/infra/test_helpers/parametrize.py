@@ -175,19 +175,9 @@ def parametrize_product(
 
 
 def pytest_addoption(parser):
-    import argparse
-    import contextlib
+    from scripts.infra.test_sharding.pytest_options import register_full_option
 
-    with contextlib.suppress(argparse.ArgumentError):
-        parser.getgroup("flashinfer").addoption(
-            "--full",
-            # The sharding plugin also registers --full; pytest>=9.2 rejects a
-            # second option mapping to the same dest unless it is explicit.
-            dest="full",
-            action="store_true",
-            default=False,
-            help="run full parameter matrices instead of regular subsets",
-        )
+    register_full_option(parser)
 
 
 def pytest_generate_tests(metafunc):

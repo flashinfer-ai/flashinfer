@@ -171,6 +171,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return require(bootstrap)
 
     def validate_init(self, bootstrap, fleet_params):
+        self._validate_init_local(bootstrap, fleet_params)
+        self._workspace_config(fleet_params)
+
+    def _validate_init_local(self, bootstrap, fleet_params):
         validate_mega_arch()
         if getattr(self._config, "batch_invariant", False):
             from .common.block_scaled_batch_invariant import (
@@ -191,7 +195,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             top_k=self._config.top_k,
             alignment=64,
         )
-        self._workspace_config(fleet_params)
 
     def _gather_workspace_proposals(self, error, proposal=None):
         """Share preparation errors before returning the ranks' proposals."""
@@ -210,8 +213,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
         return [proposal for _, proposal in reports]
 
-    def _workspace_proposal(self, fleet_params):
-        config = self._workspace_config(fleet_params)
+    def _workspace_proposal(self, fleet_params, *, config=None):
+        if config is None:
+            config = self._workspace_config(fleet_params)
         return dataclasses.replace(config, rank=0)
 
     def _workspace_pool_request(self, fleet_params):
@@ -251,11 +255,15 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         )
 
     def _workspace_config(self, fleet):
-        """Resolve a fixed profile or the initial geometry for automatic tuning."""
+        config = self._resolve_workspace_config(fleet)
         if self._config.kernel_variant == "genphase":
-            config = self._genphase_config(fleet)
             self._check_genphase_selection(config)
-            return config
+        return config
+
+    def _resolve_workspace_config(self, fleet):
+        """Resolve a profile without communication so a group can agree on it."""
+        if self._config.kernel_variant == "genphase":
+            return self._genphase_config(fleet)
         config = self._standard_base_config(fleet)
         if self._config.knobs != "cache" or not torch.cuda.is_available():
             return config
@@ -509,6 +517,12 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 ),
             )
 
+        self._prepare_workspace_outputs(workspace, process_group)
+        return workspace
+
+    def _prepare_workspace_outputs(self, workspace, process_group) -> None:
+        cfg = workspace.config
+
         def prepare_outputs():
             if self.supports_unfinalized_output:
                 workspace._unfinalized_route_map = torch.arange(
@@ -533,29 +547,26 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             process_group,
             phase="backend output preparation",
         )
-        return workspace
 
-    def _workspace_pool_key(self, fleet_params):
+    def _workspace_pool_key(self, fleet_params, *, config=None):
         """Key fixed workspaces by geometry, finalization and borrowed tensors."""
         if self._config.knobs == "auto":
             return None
         from .....core.kernel.workspace_pool import epilogue_pool_key
 
+        if config is None:
+            config = self._workspace_config(fleet_params)
         return (
             self.kernel_name(),
             torch.cuda.current_device(),
             self.ep_rank,
             id(self._ep_comm_group),
-            self._workspace_config(fleet_params),
-            self.batch_invariant_fingerprint(fleet_params),
+            config,
+            self.batch_invariant_fingerprint(fleet_params, config=config),
             self._finalize_mode(fleet_params),
             (
                 epilogue_pool_key(self._config.num_valid_tokens_tensor)
-                if getattr(
-                    self._workspace_config(fleet_params),
-                    "use_persistent_finalize_kernel",
-                    False,
-                )
+                if getattr(config, "use_persistent_finalize_kernel", False)
                 else None
             ),
             tuple(
@@ -564,7 +575,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             ),
         )
 
-    def batch_invariant_fingerprint(self, fleet_params):
+    def batch_invariant_fingerprint(self, fleet_params, *, config=None):
         if not getattr(self._config, "batch_invariant", False):
             return None
         from .common.block_scaled_batch_invariant import (
@@ -572,8 +583,11 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         )
 
         # Resolve and validate the actual pinned/cached plan before issuing a receipt.
-        cfg = self._workspace_config(fleet_params)
-        return block_scaled_batch_invariant_fingerprint(cfg, arch=self._arithmetic_arch)
+        if config is None:
+            config = self._workspace_config(fleet_params)
+        return block_scaled_batch_invariant_fingerprint(
+            config, arch=self._arithmetic_arch
+        )
 
     def _staging(self):
         if self._kind() == "nvfp4":
@@ -1032,8 +1046,8 @@ class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
             error = f"{type(exc).__name__}: {exc}"
         self._gather_workspace_proposals(error)
 
-    def _workspace_proposal(self, fleet_params):
-        config = super()._workspace_proposal(fleet_params)
+    def _workspace_proposal(self, fleet_params, *, config=None):
+        config = super()._workspace_proposal(fleet_params, config=config)
         m, n = config.cluster_shape_mn
         return config, self._active_clusters(m * n)
 

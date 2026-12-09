@@ -14,14 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import multiprocessing as mp
 import os
-import socket
-import time
 import warnings
 from typing import Any
 
 import pytest
+from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 import torch
 import torch.distributed as dist
 
@@ -29,7 +28,7 @@ import flashinfer.comm as comm
 from flashinfer.comm.pcie_ipc_policy import IpcLaunchConfig, IpcVariant
 from flashinfer.comm.pcie_ipc_topology import PCIE_IPC_PROFILES
 
-pytestmark = pytest.mark.node_exclusive
+pytestmark = [pytest.mark.node_exclusive, pytest.mark.gpu_resources(count=4)]
 
 # (world_size, hidden, batch, blocks, threads, variant)
 #
@@ -56,22 +55,11 @@ _CASES = [
 ]
 
 
-def get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("", 0))
-            return s.getsockname()[1]
-
-
-def _init_process_group(world_size: int, rank: int, port: int) -> None:
+def _init_process_group(world_size: int, rank: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -83,54 +71,21 @@ def multi_process_parallel(
     args: tuple = (),
     timeout_s: float = _JOIN_TIMEOUT_S,
 ) -> None:
-    """Run ``target`` on ``world_size`` ranks, or fail with a bounded wait.
-
-    ``timeout_s`` is lowered by the negative-control tests, which *expect* the
-    deadlock and would otherwise pay the full timeout to observe it.
-    """
-    mp.set_start_method("spawn", force=True)
-    port = get_open_port()
-    procs = []
-    for rank in range(world_size):
-        p = mp.Process(
-            target=target, args=(world_size, rank, port) + args, name=f"Worker-{rank}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            target,
+            [(world_size, rank, init_method) + args for rank in range(world_size)],
+            timeout=timeout_s,
         )
-        p.start()
-        procs.append(p)
-    # A bounded join is essential here: the failure mode this suite is built to
-    # catch is a spin-wait deadlock, and an unbounded join would hang CI rather
-    # than report it.
-    #
-    # Every exit runs the reaper, not just the timeout one. When one rank dies
-    # the others are left spinning inside a collective their peer will never
-    # reach, so returning without them would leak processes that hold a GPU
-    # context for the rest of the session -- and the next test in the file
-    # would then fail for reasons that have nothing to do with it.
-    deadline = time.monotonic() + timeout_s
-    try:
-        for rank, p in enumerate(procs):
-            p.join(timeout=max(1.0, deadline - time.monotonic()))
-            if p.is_alive():
-                raise AssertionError(
-                    f"rank {rank} did not finish within {timeout_s}s; "
-                    "the collective most likely deadlocked"
-                )
-            assert p.exitcode == 0, f"rank {rank} failed with exit code {p.exitcode}"
-    finally:
-        for p in procs:
-            if p.is_alive():
-                p.kill()
-        for p in procs:
-            p.join(timeout=30.0)
 
 
 def _correctness_worker(
-    world_size: int, rank: int, port: int, dtype: torch.dtype
+    world_size: int, rank: int, init_method: str, dtype: torch.dtype
 ) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         cases = [c for c in _CASES if c[0] == world_size]
@@ -181,11 +136,11 @@ def _correctness_worker(
             dist.destroy_process_group(group)
 
 
-def _unsupported_shape_worker(world_size: int, rank: int, port: int) -> None:
+def _unsupported_shape_worker(world_size: int, rank: int, init_method: str) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         ws = comm.PcieIpcAllReduceWorkspace(
@@ -223,11 +178,11 @@ def _unsupported_shape_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-def _cuda_graph_worker(world_size: int, rank: int, port: int) -> None:
+def _cuda_graph_worker(world_size: int, rank: int, init_method: str) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = {2: 2048, 4: 4096, 8: 6144}[world_size]
@@ -273,7 +228,7 @@ def _cuda_graph_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-def _shape_change_worker(world_size: int, rank: int, port: int) -> None:
+def _shape_change_worker(world_size: int, rank: int, init_method: str) -> None:
     """Interleave shapes with no intervening synchronisation.
 
     The epoch double buffer lets a rank start the next collective before its
@@ -289,7 +244,7 @@ def _shape_change_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = {2: 2048, 4: 4096, 8: 6144}[world_size]
@@ -335,14 +290,14 @@ def _shape_change_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_pcie_ipc_cuda_graph(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
     multi_process_parallel(world_size, _cuda_graph_worker)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_pcie_ipc_shape_change(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -356,7 +311,7 @@ def test_pcie_ipc_shape_change(world_size: int) -> None:
 _GRID_CHANGE_BATCHES = [32, 64, 32, 70, 32, 80, 70]
 
 
-def _grid_change_worker(world_size: int, rank: int, port: int) -> None:
+def _grid_change_worker(world_size: int, rank: int, init_method: str) -> None:
     """Change the grid size between calls, which used to be an instant hang.
 
     The epoch used to be per block: each block flipped its own parity on exit,
@@ -377,7 +332,7 @@ def _grid_change_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = 4096
@@ -426,14 +381,14 @@ def _grid_change_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [4])
+@pytest.mark.parametrize("world_size", gpu_cases([4]))
 def test_pcie_ipc_grid_change(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
     multi_process_parallel(world_size, _grid_change_worker)
 
 
-def _single_block_epoch_worker(world_size: int, rank: int, port: int) -> None:
+def _single_block_epoch_worker(world_size: int, rank: int, init_method: str) -> None:
     """A one-block launch must leave the epoch exactly where a larger one would.
 
     ``gridDim.x == 1`` skips the arrival atomic -- the sole CTA is trivially the
@@ -446,7 +401,7 @@ def _single_block_epoch_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = 4096
@@ -485,7 +440,7 @@ def _single_block_epoch_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [4])
+@pytest.mark.parametrize("world_size", gpu_cases([4]))
 def test_pcie_ipc_single_block_epoch_matches(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -506,7 +461,7 @@ _REGION_ALTERNATION = [
 ]
 
 
-def _region_alternation_worker(world_size: int, rank: int, port: int) -> None:
+def _region_alternation_worker(world_size: int, rank: int, init_method: str) -> None:
     """Alternate the two scratch regions on one workspace.
 
     Each region carries its own call-level epoch counter, so only an
@@ -520,7 +475,7 @@ def _region_alternation_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = 4096
@@ -562,7 +517,7 @@ def _region_alternation_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [4])
+@pytest.mark.parametrize("world_size", gpu_cases([4]))
 def test_pcie_ipc_scratch_region_alternation(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -592,7 +547,7 @@ _MIXED_TP8 = [
 _MIXED_TP8_BATCHES = [1, 2, 3, 5, 8]
 
 
-def _mixed_variant_worker(world_size: int, rank: int, port: int) -> None:
+def _mixed_variant_worker(world_size: int, rank: int, init_method: str) -> None:
     """Every TP8 variant interleaved on one workspace, across several shapes.
 
     Sentinel kernels and barrier kernels cannot share a scratch region (see
@@ -606,7 +561,7 @@ def _mixed_variant_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = 6144
@@ -643,7 +598,7 @@ def _mixed_variant_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_mixed_variants_share_no_scratch(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -672,7 +627,7 @@ _TINY_CONFIGS = {
 }
 
 
-def _tiny_payload_worker(world_size: int, rank: int, port: int) -> None:
+def _tiny_payload_worker(world_size: int, rank: int, init_method: str) -> None:
     """Payloads with fewer 16-byte packs than ranks, on every variant.
 
     The reduce-scatter split gives each rank ``num_packs // world_size`` packs,
@@ -688,7 +643,7 @@ def _tiny_payload_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         pack_elems = 8  # 16 bytes / bfloat16
@@ -721,14 +676,14 @@ def _tiny_payload_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_pcie_ipc_tiny_payload_every_variant(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
     multi_process_parallel(world_size, _tiny_payload_worker)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_pcie_ipc_all_reduce(world_size: int, dtype: torch.dtype) -> None:
     if world_size > torch.cuda.device_count():
@@ -738,7 +693,7 @@ def test_pcie_ipc_all_reduce(world_size: int, dtype: torch.dtype) -> None:
     multi_process_parallel(world_size, _correctness_worker, (dtype,))
 
 
-def _second_stream_worker(world_size: int, rank: int, port: int) -> None:
+def _second_stream_worker(world_size: int, rank: int, init_method: str) -> None:
     """A workspace is bound to one stream; the second one must be rejected.
 
     The epoch and arrival counters that drive the scratch double buffer are
@@ -748,7 +703,7 @@ def _second_stream_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         hidden = {2: 2048, 4: 4096, 8: 6144}[world_size]
@@ -787,14 +742,14 @@ def _second_stream_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("world_size", gpu_cases([2]))
 def test_pcie_ipc_second_stream_rejected(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
     multi_process_parallel(world_size, _second_stream_worker)
 
 
-@pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("world_size", gpu_cases([2]))
 def test_pcie_ipc_unsupported_shapes(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -809,7 +764,7 @@ def _tune_cache_path(tmpdir: str) -> str:
     return os.path.join(tmpdir, "pcie_ipc_tune.json")
 
 
-def _tune_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
+def _tune_worker(world_size: int, rank: int, init_method: str, tmpdir: str) -> None:
     """Tune, then check the group agrees, the answer is right, and it persists.
 
     Autotuning a collective is only safe if every rank ends up on the same
@@ -819,7 +774,7 @@ def _tune_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         path = _tune_cache_path(tmpdir)
@@ -878,7 +833,9 @@ def _tune_input(batch: int, device: torch.device) -> torch.Tensor:
     ).to(torch.bfloat16)
 
 
-def _tune_reuse_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
+def _tune_reuse_worker(
+    world_size: int, rank: int, init_method: str, tmpdir: str
+) -> None:
     """A second process must reuse the persisted cache without re-tuning.
 
     Loading has to be eager and identical on every rank. A rank that picked up
@@ -888,7 +845,7 @@ def _tune_reuse_worker(world_size: int, rank: int, port: int, tmpdir: str) -> No
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         from flashinfer.autotuner import AutoTuner
@@ -938,7 +895,7 @@ def _tune_reuse_worker(world_size: int, rank: int, port: int, tmpdir: str) -> No
 
 
 def _tune_cardinality_worker(
-    world_size: int, rank: int, port: int, tmpdir: str
+    world_size: int, rank: int, init_method: str, tmpdir: str
 ) -> None:
     """Every rank must issue the identical number of launches while tuning.
 
@@ -950,7 +907,7 @@ def _tune_cardinality_worker(
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         ws = comm.PcieIpcAllReduceWorkspace(
             group=group,
@@ -987,7 +944,9 @@ def _tune_cardinality_worker(
             dist.destroy_process_group(group)
 
 
-def _tune_gate_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
+def _tune_gate_worker(
+    world_size: int, rank: int, init_method: str, tmpdir: str
+) -> None:
     """A candidate that computes the wrong answer must not survive screening.
 
     The autotuner ranks purely on time, and this protocol's failure mode is a
@@ -999,7 +958,7 @@ def _tune_gate_worker(world_size: int, rank: int, port: int, tmpdir: str) -> Non
     group = None
     tune_group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         from flashinfer.autotuner import set_autotune_process_group
@@ -1049,7 +1008,7 @@ def _tune_gate_worker(world_size: int, rank: int, port: int, tmpdir: str) -> Non
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_tune_cardinality(world_size: int, tmp_path) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -1058,7 +1017,7 @@ def test_pcie_ipc_tune_cardinality(world_size: int, tmp_path) -> None:
     )
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_tune_gate_excludes_wrong_candidates(
     world_size: int, tmp_path
 ) -> None:
@@ -1070,13 +1029,13 @@ def test_pcie_ipc_tune_gate_excludes_wrong_candidates(
 
 
 def _small_max_blocks_tune_worker(
-    world_size: int, rank: int, port: int, tmpdir: str, max_blocks: int
+    world_size: int, rank: int, init_method: str, tmpdir: str, max_blocks: int
 ) -> None:
     """A workspace with fewer blocks than the copy-engine depths still tunes."""
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         ws = comm.PcieIpcAllReduceWorkspace(
@@ -1125,7 +1084,7 @@ def _small_max_blocks_tune_worker(
 
 
 # (8, 1) drops ring and island depths 2 and 4; (4, 3) drops depth 4 but keeps 2.
-@pytest.mark.parametrize("world_size,max_blocks", [(4, 3), (8, 1)])
+@pytest.mark.parametrize("world_size,max_blocks", gpu_cases([(4, 3), (8, 1)], index=0))
 def test_pcie_ipc_tune_respects_a_small_max_blocks(
     world_size: int, max_blocks: int, tmp_path
 ) -> None:
@@ -1139,7 +1098,9 @@ def test_pcie_ipc_tune_respects_a_small_max_blocks(
     )
 
 
-def _untuned_warning_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
+def _untuned_warning_worker(
+    world_size: int, rank: int, init_method: str, tmpdir: str
+) -> None:
     """The untuned warning fires once, and only when the machine is untuned.
 
     Three ways to get this wrong, all user-visible. Warning per call turns a
@@ -1151,7 +1112,7 @@ def _untuned_warning_worker(world_size: int, rank: int, port: int, tmpdir: str) 
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         from flashinfer.autotuner import AutoTuner, autotune
@@ -1228,14 +1189,14 @@ def _untuned_warning_worker(world_size: int, rank: int, port: int, tmpdir: str) 
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_untuned_warning(world_size: int, tmp_path) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
     multi_process_parallel(world_size, _untuned_warning_worker, (str(tmp_path),))
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_tune_end_to_end(world_size: int, tmp_path) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -1244,7 +1205,9 @@ def test_pcie_ipc_tune_end_to_end(world_size: int, tmp_path) -> None:
     multi_process_parallel(world_size, _tune_reuse_worker, (tmpdir,), timeout_s=600)
 
 
-def _standard_idiom_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
+def _standard_idiom_worker(
+    world_size: int, rank: int, init_method: str, tmpdir: str
+) -> None:
     """The library's usual ``with autotune(True)`` idiom must work here too.
 
     ``tune()`` is a convenience, not the only entry point -- a caller who knows
@@ -1254,7 +1217,7 @@ def _standard_idiom_worker(world_size: int, rank: int, port: int, tmpdir: str) -
     group = None
     tune_group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         from flashinfer.autotuner import (
@@ -1308,7 +1271,9 @@ def _standard_idiom_worker(world_size: int, rank: int, port: int, tmpdir: str) -
             dist.destroy_process_group(group)
 
 
-def _stray_tuning_worker(world_size: int, rank: int, port: int, tmpdir: str) -> None:
+def _stray_tuning_worker(
+    world_size: int, rank: int, init_method: str, tmpdir: str
+) -> None:
     """A tuning session that forgot the reduction group must degrade, not hang.
 
     Tuning mode is process-global, so a caller tuning its GEMMs sweeps this
@@ -1319,7 +1284,7 @@ def _stray_tuning_worker(world_size: int, rank: int, port: int, tmpdir: str) -> 
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         from flashinfer.autotuner import autotune, get_autotune_process_group
@@ -1352,7 +1317,7 @@ def _stray_tuning_worker(world_size: int, rank: int, port: int, tmpdir: str) -> 
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_tune_via_standard_idiom(world_size: int, tmp_path) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -1361,7 +1326,7 @@ def test_pcie_ipc_tune_via_standard_idiom(world_size: int, tmp_path) -> None:
     )
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_pcie_ipc_stray_tuning_session_degrades(world_size: int, tmp_path) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
@@ -1370,7 +1335,7 @@ def test_pcie_ipc_stray_tuning_session_degrades(world_size: int, tmp_path) -> No
     )
 
 
-def _graph_capture_worker(world_size: int, rank: int, port: int) -> None:
+def _graph_capture_worker(world_size: int, rank: int, init_method: str) -> None:
     """A shape must be prepared before it can be captured, and say so if not.
 
     Resolving a launch configuration makes the group agree on it with a
@@ -1382,7 +1347,7 @@ def _graph_capture_worker(world_size: int, rank: int, port: int) -> None:
     ws = None
     group = None
     try:
-        _init_process_group(world_size, rank, port)
+        _init_process_group(world_size, rank, init_method)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         dtype = torch.bfloat16
@@ -1441,7 +1406,7 @@ def _graph_capture_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_pcie_ipc_prepare_makes_a_shape_capturable(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")

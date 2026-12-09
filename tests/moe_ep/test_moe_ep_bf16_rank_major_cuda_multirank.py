@@ -50,7 +50,7 @@ from flashinfer.moe_ep.kernels.flashinfer.bf16_rank_major.session import (
     BlackwellBf16RankMajorSession,
 )
 
-pytestmark = [pytest.mark.gpu_8]
+pytestmark = [pytest.mark.gpu_resources(count=8, launcher="torchrun", ranks=8)]
 
 _WORLD = 8
 _CAPACITY = 128

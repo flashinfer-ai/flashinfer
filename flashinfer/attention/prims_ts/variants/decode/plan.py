@@ -109,6 +109,8 @@ class DecodePlanState:
     lse_mode: str = "none"
     use_attention_sinks: bool = False
     requested_splits: int = 1
+    # Block-scale dtype of a quantized output, or None.
+    out_scale_dtype: Optional[torch.dtype] = None
     planned_seq_lens_kv_host: Optional[tuple[int, ...]] = None
     planned_seq_lens_kv_device: Optional[torch.Tensor] = None
     fixed_q_offsets: Optional[torch.Tensor] = None
@@ -369,6 +371,8 @@ def prepare_batch_decode_plan(
         )
         if enable:
             spec = replace(spec, config=replace(spec.config, balanced_scheduler=True))
+    # Also True for the E4M3 Keeps band transform; only the interleaved-NVFP4
+    # branch below reads it.
     nvfp4_keeps = spec.config.uses_keeps_transformed_kv
     policy_config = replace(spec.config, fixed_seqlen=True)
     if query_major_memberships:

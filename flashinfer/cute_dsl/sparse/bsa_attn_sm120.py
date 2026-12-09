@@ -176,11 +176,14 @@ def bsa_attn_sm120_blk64_fwd(
         out: Pre-allocated output tensor (batch, seqlen_q, num_heads, head_dim).
         lse: Pre-allocated LSE tensor (batch, num_heads, seqlen_q).
     """
-    from .sm120_blk64.flash_fwd_sm120 import BlockSparseAttnForwardSm120Blk64  # noqa: PLC0415
+    from .sm120_blk64.flash_fwd_sm120 import (
+        BlockSparseAttnForwardSm120Blk64,
+    )  # noqa: PLC0415
 
-    assert q.dtype in (torch.float16, torch.bfloat16), (
-        "bsa_attn_sm120_blk64_fwd only supports fp16/bf16"
-    )
+    assert q.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ), "bsa_attn_sm120_blk64_fwd only supports fp16/bf16"
     assert q.dtype == k.dtype == v.dtype, "q, k, v must have the same dtype"
     assert q.is_cuda and k.is_cuda and v.is_cuda, "inputs must be on CUDA device"
     assert q.dim() == 4 and k.dim() == 4 and v.dim() == 4
@@ -378,7 +381,9 @@ def bsa_attn_sm120_blk64_sage_fwd(
     uniform_block_count: bool = False,
     contiguous_block_indices: bool = False,
     backend: str = "cake",
-) -> torch.Tensor:
+    return_lse: bool = False,
+    lse: Optional[torch.Tensor] = None,
+) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
     """Run prequantized SM120 Sage block-sparse attention.
 
     Supports two backends selected via ``backend``:
@@ -394,8 +399,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
     ``"cute_dsl"``
         CuTe-DSL port of upstream Block-Sparse-Attention. Uses BHSD tensor
         layout throughout and allocates ``out`` internally when not provided. Supports SM120
-        only (exact compute capability 12.0), MHA only, head dimension 128,
-        non-causal forward without LSE. ``uniform_block_count`` and
+        only (exact compute capability 12.0), MHA/GQA, head dimension 128,
+        non-causal forward with optional natural-log LSE. ``uniform_block_count`` and
         ``contiguous_block_indices`` are silently ignored by this backend.
 
     Q/K use contiguous INT8 BHSD, V uses contiguous FP8 E4M3 HDS.
@@ -405,17 +410,18 @@ def bsa_attn_sm120_blk64_sage_fwd(
     q_int8 : torch.Tensor
         Contiguous INT8 queries with shape ``[B, H, Sq, 128]``.
     k_int8 : torch.Tensor
-        Contiguous INT8 keys with shape ``[B, H, Sk, 128]``.
+        Contiguous INT8 keys with shape ``[B, Hkv, Sk, 128]``.
+        cute_dsl permits Hq to be any positive multiple of Hkv; cake remains MHA.
     v_fp8 : torch.Tensor
         Contiguous FP8 E4M3 values in HDS layout with shape
-        ``[B, H, 128, ceil(Sk / 64) * 64]``.
+        ``[B, Hkv, 128, ceil(Sk / 64) * 64]``.
     q_scale : torch.Tensor
         Contiguous FP32 query scales with shape
         ``[B, H, ceil(Sq / 128) * 4]``.
     k_scale : torch.Tensor
-        Contiguous FP32 key scales with shape ``[B, H, ceil(Sk / 64)]``.
+        Contiguous FP32 key scales with shape ``[B, Hkv, ceil(Sk / 64)]``.
     v_scale : torch.Tensor
-        Contiguous FP32 value scales with shape ``[B, H, 128]``.
+        Contiguous FP32 value scales with shape ``[B, Hkv, 128]``.
     q2k_block_index : torch.Tensor
         Contiguous INT32 selected KV block indices with shape
         ``[B, H, ceil(Sq / 64), capacity]``.
@@ -455,13 +461,24 @@ def bsa_attn_sm120_blk64_sage_fwd(
     backend : str
         Backend name. ``"cake"`` (default) or ``"cute_dsl"``.
 
+    return_lse : bool
+        For cute_dsl only, return (out, lse). LSE is FP32 [B,H,Sq] for
+        the prequantized centered-QK scores; callers using K centering must
+        add the corresponding per-query score offset before sink correction.
+        Rows with no valid selected keys have LSE equal to negative infinity.
+    lse : torch.Tensor, optional
+        Caller-owned contiguous FP32 [B,H,Sq] LSE buffer for cute_dsl.
+        When supplied without return_lse, filled while the return stays out.
+
     Returns
     -------
-    torch.Tensor
-        The output tensor after attention output is written. For
-        ``backend="cake"`` this is always the caller-owned ``out``. For
-        ``backend="cute_dsl"``, ``out`` is returned directly when provided;
-        otherwise a newly allocated tensor is returned.
+    torch.Tensor or tuple[torch.Tensor, torch.Tensor]
+        Returns the attention output ``out`` by default. If ``return_lse=True``,
+        returns ``(out, lse)``. Supplying ``lse`` with ``return_lse=False``
+        fills that buffer and returns ``out``.
+
+        The output is the caller-owned ``out`` when provided. The CuTe DSL
+        backend allocates it otherwise. The CAKE backend requires ``out``.
 
     Notes
     -----
@@ -480,6 +497,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
     retains its own tensor-map descriptors, so launches with different tensor
     bindings can be interleaved without shared descriptor storage.
     """
+    if backend == "cake" and (return_lse or lse is not None):
+        raise ValueError("SM120 Sage LSE is supported only by backend=cute_dsl")
     if backend == "cake":
         if out is None:
             raise ValueError("backend='cake' requires a caller-owned out tensor")
@@ -554,21 +573,24 @@ def bsa_attn_sm120_blk64_sage_fwd(
 
     batch, num_heads, seqlen_q, head_dim = q_int8.shape
     seqlen_k = k_int8.shape[2]
+    num_kv_heads = k_int8.shape[1]
+    if num_heads < 1 or num_kv_heads < 1 or num_heads % num_kv_heads:
+        raise ValueError("num_heads must be a positive multiple of num_kv_heads")
+    gqa_ratio = num_heads // num_kv_heads
 
     if head_dim != 128:
         raise ValueError(f"sm120_blk64 Sage requires head_dim=128, got {head_dim}")
-    if k_int8.shape != (batch, num_heads, seqlen_k, head_dim):
+    if k_int8.shape != (batch, num_kv_heads, seqlen_k, head_dim):
         raise ValueError(
             f"k_int8.shape {tuple(k_int8.shape)} must be "
-            f"(batch={batch}, num_heads={num_heads}, seqlen_k={seqlen_k}, head_dim={head_dim}) "
-            "(only MHA is supported: num_kv_heads must equal num_heads)"
+            f"(batch={batch}, num_kv_heads={num_kv_heads}, seqlen_k={seqlen_k}, head_dim={head_dim})"
         )
 
     padded_k = _ceil_div(seqlen_k, _BLOCK_SIZE) * _BLOCK_SIZE
-    if v_fp8.shape != (batch, num_heads, head_dim, padded_k):
+    if v_fp8.shape != (batch, num_kv_heads, head_dim, padded_k):
         raise ValueError(
             f"v_fp8.shape {tuple(v_fp8.shape)} must be "
-            f"(batch={batch}, num_heads={num_heads}, head_dim={head_dim}, "
+            f"(batch={batch}, num_kv_heads={num_kv_heads}, head_dim={head_dim}, "
             f"padded_seqlen_k={padded_k})"
         )
 
@@ -578,8 +600,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
     num_q_scale_groups = _ceil_div(seqlen_q, 128) * 4
     for name, tensor, expected_shape in (
         ("q_scale", q_scale, (batch, num_heads, num_q_scale_groups)),
-        ("k_scale", k_scale, (batch, num_heads, num_kv_blocks)),
-        ("v_scale", v_scale, (batch, num_heads, head_dim)),
+        ("k_scale", k_scale, (batch, num_kv_heads, num_kv_blocks)),
+        ("v_scale", v_scale, (batch, num_kv_heads, head_dim)),
     ):
         if tuple(tensor.shape) != expected_shape:
             raise ValueError(
@@ -617,6 +639,28 @@ def bsa_attn_sm120_blk64_sage_fwd(
             dtype=torch.bfloat16,
             device=q_int8.device,
         )
+
+    write_lse = return_lse or lse is not None
+    if lse is not None:
+        if (
+            lse.dtype != torch.float32
+            or tuple(lse.shape) != (batch, num_heads, seqlen_q)
+            or lse.device != q_int8.device
+            or not lse.is_contiguous()
+        ):
+            raise ValueError(
+                "lse must be contiguous CUDA FP32 [B,H,Sq] on the input device"
+            )
+    elif write_lse:
+        lse = torch.empty(
+            (batch, num_heads, seqlen_q), dtype=torch.float32, device=q_int8.device
+        )
+    lse_t = lse.permute(2, 1, 0) if write_lse else None
+    lse_cute = (
+        to_cute_tensor(lse_t, assumed_align=4, leading_dim=0, enable_tvm_ffi=False)
+        if write_lse
+        else None
+    )
 
     (
         has_block_nums,
@@ -680,7 +724,7 @@ def bsa_attn_sm120_blk64_sage_fwd(
     )
 
     fwd_kernel = BlockSparseAttnForwardSageSm120Blk64(
-        gqa_ratio=1,
+        gqa_ratio=gqa_ratio,
         head_dim=head_dim,
         value_dim=head_dim,
         blocksparse_blocksize_q=_BLOCK_SIZE,
@@ -694,6 +738,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
         "sm120_blk64_sage_fwd",
         int(arch),
         int(head_dim),
+        int(gqa_ratio),
+        bool(write_lse),
         bool(has_block_nums),
         bool(has_block_sizes),
         int(block_sizes_mode),
@@ -701,6 +747,7 @@ def bsa_attn_sm120_blk64_sage_fwd(
         k_t.stride(),
         v_t.stride(),
         out_t.stride(),
+        lse_t.stride() if write_lse else None,
         q_scale_t.stride(),
         k_scale_t.stride(),
         v_scale_t.stride(),
@@ -714,6 +761,7 @@ def bsa_attn_sm120_blk64_sage_fwd(
         k_cute,
         v_cute,
         out_cute,
+        lse_cute,
         q_scale_cute,
         k_scale_cute,
         v_scale_cute,
@@ -732,4 +780,4 @@ def bsa_attn_sm120_blk64_sage_fwd(
         with torch.cuda.nvtx.range("bsa_attn_sm120_blk64_sage_fwd_kernel"):
             _sm120_sage_compile_cache[compile_key](*args)
 
-    return out
+    return (out, lse) if return_lse else out

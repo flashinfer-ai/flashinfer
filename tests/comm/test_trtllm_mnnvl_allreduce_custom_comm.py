@@ -1,9 +1,10 @@
 # Check torch version:
 from typing import Any, Tuple
 
-import multiprocessing as mp
-import socket
 import pytest
+
+from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 import torch
 import torch.distributed as dist
 
@@ -12,6 +13,9 @@ from flashinfer.comm.mapping import Mapping
 from flashinfer.comm.mnnvl import CommBackend as CommBackend
 
 import pynvml
+
+pytestmark = pytest.mark.gpu_resources(count=4)
+
 
 pynvml.nvmlInit()
 
@@ -54,45 +58,26 @@ class CustomCommunicator(CommBackend):
         return self
 
 
-def get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
 def multi_process_parallel(
     world_size: int, dtype: torch.dtype, test_target: Any, target_args: tuple = ()
 ) -> None:
-    mp.set_start_method("spawn", force=True)
-
-    procs = []
-    distributed_init_port = get_open_port()
-    for i in range(world_size):
-        proc_args = (world_size, i, dtype, distributed_init_port) + target_args
-        proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
-        proc.start()
-        procs.append(proc)
-
-    for i in range(world_size):
-        procs[i].join()
-        assert procs[i].exitcode == 0, (
-            f"Process {i} failed with exit code {procs[i].exitcode}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            test_target,
+            [
+                (world_size, rank, dtype, init_method) + target_args
+                for rank in range(world_size)
+            ],
         )
 
 
-def _run_mnnvl_ar(world_size, rank, dtype, distributed_init_port, seq_len, hidden_size):
+def _run_mnnvl_ar(world_size, rank, dtype, init_method, seq_len, hidden_size):
     # Set CUDA device based on rank
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    distributed_init_method = f"tcp://localhost:{distributed_init_port}"
     dist.init_process_group(
         backend="nccl",
-        init_method=distributed_init_method,
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -212,7 +197,7 @@ def _run_mnnvl_ar(world_size, rank, dtype, distributed_init_port, seq_len, hidde
 """Main test function that runs on each MPI rank"""
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_mnnvl_allreduce_custom_communicator(
     monkeypatch,
     world_size,

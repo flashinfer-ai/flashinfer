@@ -31,6 +31,7 @@ import torch.distributed._symmetric_memory as symm_mem
 
 from flashinfer.cute_dsl.gemm_allreduce_two_shot import PersistentDenseGemmKernel
 from flashinfer.utils import get_compute_capability
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 logger = logging.getLogger(__name__)
@@ -479,7 +480,7 @@ def multi_process_parallel(
         )
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_cute_dsl_gemm_allreduce_two_shot(world_size):
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:

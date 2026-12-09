@@ -399,6 +399,7 @@ def test_execution_storage_allocation_preserves_staged_state(
     workspace.device = torch.device("cpu")
     workspace.kernel = SimpleNamespace(
         _device_workspace=SimpleNamespace(total_bytes=lambda kind: 128),
+        separate_tmp_buffer=variant == "inference",
         get_tmp_buffer_bytes=Mock(return_value=512),
     )
     workspace._routing_checks = {"routing": object()}
@@ -413,7 +414,8 @@ def test_execution_storage_allocation_preserves_staged_state(
     allocate_scratch = Mock(return_value=scratch)
     monkeypatch.setattr(torch, "empty", allocate_scratch)
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: storage)
-    monkeypatch.setattr(comm, "sym_zeros", lambda *a, **k: storage)
+    monkeypatch.setattr(comm, "sym_empty_bytes", lambda *_: storage)
+    monkeypatch.setattr(comm, "zero_sym_view", lambda root, *_: root)
     monkeypatch.setattr(comm, "compute_peer_offsets", lambda *a: (0, [0]))
     workspace._allocate_execution_state()
     assert workspace._scalar_tensor("fc1_alpha") is scalar

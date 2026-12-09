@@ -80,7 +80,8 @@ def test_rejected_query_mask_preserves_accepted_plan(
             **extra,
         )
 
-    valid_q = 1 if backend == "auto" else 128
+    # Keep the independent-query baseline above the cuDNN auto rule's work floor.
+    valid_q = 64 if backend == "auto" else 128
     plan(torch.tensor([valid_q], dtype=torch.int32))
     assert w._backend == ("cudnn" if backend == "auto" else "fa2")
     for _ in range(3):
@@ -93,7 +94,10 @@ def test_rejected_query_mask_preserves_accepted_plan(
             out, lse = w.run(q, kv, return_lse=True, lse_base="ln")
         graph.replay()
         torch.cuda.synchronize()
-    expected_first = 2.0 if valid_q == 1 else 128 / 8065
+    # Bottom-right causality exposes only this prefix to the first valid query.
+    attended_keys = 8192 - valid_q + 1
+    nonzero_keys = 128 - valid_q + 1
+    expected_first = 128 * nonzero_keys / attended_keys
     torch.testing.assert_close(
         out[0], torch.full_like(out[0], expected_first), rtol=0, atol=0
     )

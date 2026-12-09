@@ -8,7 +8,7 @@ import torch
 from flashinfer.moe_ep.core import bf16_stage
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
 def test_staging_uses_tensor_device(ids_dtype):
     if torch.cuda.device_count() < 2:

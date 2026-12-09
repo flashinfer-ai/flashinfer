@@ -6,7 +6,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
-pytestmark = [pytest.mark.gpu_4, pytest.mark.arch_rubin]
+pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107),
+    pytest.mark.arch_rubin,
+]
 
 
 @pytest.mark.parametrize("decode", [False, True], ids=["grouped-n64", "decode-n128"])

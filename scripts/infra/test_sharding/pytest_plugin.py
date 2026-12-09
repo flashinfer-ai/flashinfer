@@ -7,6 +7,7 @@ command line.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import os
 import sys
@@ -16,12 +17,15 @@ from typing import Any
 
 import pytest
 
+from .gpu_resources import RESOURCE_SKIP_PREFIX, resources_for_item as _gpu_resources
 from .io import atomic_write_json
 from .models import CollectedNode
 from .progress import encode_pytest_event
 
 
 def _emit_progress(event: str, **fields: Any) -> None:
+    if os.environ.get("FLASHINFER_TEST_RANK", "0") != "0":
+        return
     stream = sys.__stdout__
     stream.write(encode_pytest_event(event, **fields) + "\n")
     stream.flush()
@@ -33,25 +37,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--flashinfer-node-file", metavar="PATH")
     group.addoption("--flashinfer-result-json", metavar="PATH")
     group.addoption("--flashinfer-telemetry-json", metavar="PATH")
-    # Accept --full so that PYTEST_ADDOPTS="--full" (injected by nightly
-    # builds via task_test_nightly_build.sh) does not cause an unrecognized-
-    # argument error in collection or execution subprocesses where
-    # tests/conftest.py may not be on the conftest discovery path.
-    # When conftest discovery also loads tests/infra/test_helpers/parametrize.py,
-    # --full is already registered — silently skip the duplicate.
-    import argparse
-    import contextlib
+    # Native subprocesses need --full even when their scope has no root conftest.
+    from .pytest_options import register_full_option
 
-    with contextlib.suppress(argparse.ArgumentError):
-        group.addoption(
-            "--full",
-            # tests/infra/test_helpers/parametrize.py also registers --full; pytest>=9.2
-            # rejects a second option mapping to the same dest unless it is explicit.
-            dest="full",
-            action="store_true",
-            default=False,
-            help="run full parameter matrices instead of regular subsets",
-        )
+    register_full_option(parser)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -62,7 +51,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
         "node_exclusive: run this whole file alone across the allocation, after "
-        "parallel work, with all GPUs visible; use only for allocation-wide "
+        "parallel work; GPU visibility is declared separately; use for allocation-wide "
         "requirements such as multi-GPU execution or host-memory OOM risk",
     )
     config.addinivalue_line(
@@ -75,6 +64,10 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
         "host_memory_heavy: serialize this source with other host-heavy sources",
+    )
+    config.addinivalue_line(
+        "markers",
+        "gpu_resources(count, launcher='self', ranks=None): physical GPUs and process launcher",
     )
     session_start = time.time()
     state = {
@@ -98,9 +91,38 @@ def _marker_name(item: pytest.Item) -> str | None:
     return marker.args[0]
 
 
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
-) -> None:
+) -> Iterator[None]:
+    selection_path = config.getoption("--flashinfer-node-file")
+    if selection_path:
+        try:
+            selected_data = json.loads(Path(selection_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise pytest.UsageError(
+                f"cannot read node selection {selection_path}: {error}"
+            ) from error
+        if not isinstance(selected_data, list) or not all(
+            isinstance(nodeid, str) for nodeid in selected_data
+        ):
+            raise pytest.UsageError("node selection must be a JSON array of node IDs")
+        selected = set(selected_data)
+        available = {item.nodeid for item in items}
+        missing = sorted(selected - available)
+        if missing:
+            raise pytest.UsageError(
+                "selected node IDs were not collected: " + ", ".join(missing[:5])
+            )
+        keep = [item for item in items if item.nodeid in selected]
+        deselected = [item for item in items if item.nodeid not in selected]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+        items[:] = keep
+
+    # Batch selection must precede the root conftest's strict launcher checks.
+    # Record the collection after its GPU-mode filtering has also completed.
+    yield
     # Resolve each source file once. A full suite has ~200k items but ~1k files,
     # and on Lustre the per-item resolve() calls alone took ~40s.
     resolved_paths: dict[str, Path] = {}
@@ -152,6 +174,7 @@ def pytest_collection_modifyitems(
                 long_running=item_path in long_running_sources,
                 gpu_exclusive=item_path in gpu_exclusive_sources,
                 host_memory_heavy=item_path in host_memory_heavy_sources,
+                gpu_resources=_gpu_resources(item),
             )
         )
     collection_path = config.getoption("--flashinfer-collection-json")
@@ -160,31 +183,6 @@ def pytest_collection_modifyitems(
             Path(collection_path),
             {"schema_version": 1, "nodes": [node.to_dict() for node in collected]},
         )
-
-    selection_path = config.getoption("--flashinfer-node-file")
-    if selection_path:
-        try:
-            selected_data = json.loads(Path(selection_path).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise pytest.UsageError(
-                f"cannot read node selection {selection_path}: {error}"
-            ) from error
-        if not isinstance(selected_data, list) or not all(
-            isinstance(nodeid, str) for nodeid in selected_data
-        ):
-            raise pytest.UsageError("node selection must be a JSON array of node IDs")
-        selected = set(selected_data)
-        available = {item.nodeid for item in items}
-        missing = sorted(selected - available)
-        if missing:
-            raise pytest.UsageError(
-                "selected node IDs were not collected: " + ", ".join(missing[:5])
-            )
-        keep = [item for item in items if item.nodeid in selected]
-        deselected = [item for item in items if item.nodeid not in selected]
-        if deselected:
-            config.hook.pytest_deselected(items=deselected)
-        items[:] = keep
 
     for item in items:
         item.user_properties.append(("pytest_nodeid", item.nodeid))
@@ -228,8 +226,38 @@ def pytest_runtest_logfinish(
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
     state = item.config._flashinfer_sharding  # type: ignore[attr-defined]
+    resources = _gpu_resources(item)
+    if resources is not None and resources.architecture is not None:
+        import torch
+
+        expected = divmod(resources.architecture, 10)
+        if (
+            not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() != expected
+        ):
+            pytest.skip(f"requires compute capability {expected}")
+        if (
+            resources.architecture == 107
+            and int((torch.version.cuda or "0").split(".")[0]) < 13
+        ):
+            pytest.skip("requires CUDA 13+ on Rubin")
     if state["first_case_start"] is None:
         state["first_case_start"] = time.time()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if (
+        report.skipped
+        and _gpu_resources(item) is not None
+        and "FLASHINFER_GPU_CAPACITY" in os.environ
+    ):
+        reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else ""
+        if reason.startswith("Skipped: " + RESOURCE_SKIP_PREFIX):
+            report.outcome = "failed"
+            report.longrepr = f"Declared GPU test did not execute despite its reserved resources: {report.longrepr}"
+    return report
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:

@@ -380,14 +380,15 @@ def select_schedule(
 class Rules:
     """The schedule rules by decision, as ``CuteMoE`` takes them (``CuteMoE.rules``): those of SM100 / SM103 here, and
     ``schedule_sm107.Rules`` overrides them on sm_107a. The decisions sm_107a alone makes (weight pairs, K-128 MMAs,
-    by die, ...) are off here; their parameters only exist on sm_107a's side."""
+    ...) are off here; their parameters only exist on sm_107a's side. The GEMMs by die over weights split on the dies'
+    memory follow ``schedule_die.DieRules`` (``CuteMoE.die_rules``)."""
 
     @staticmethod
     def claim_words(sms):
-        """The grouped GEMMs' tile counters (Int32): the gate/up's and the down's."""
+        """The grouped GEMMs' tile counters (Int32): the gate/up's and the down's (by die ``schedule_die.DieRules``)."""
         return 2
 
-    def direct_ok(self, split):
+    def direct_ok(self):
         """``select_schedule(direct_ok=)``: no limit beyond ``direct_unit_stages``."""
         return None
 
@@ -399,12 +400,12 @@ class Rules:
         """Long batches: the down GEMM as token-major CTA pairs (``down_pairs``)."""
         return down_pairs(m, topk, i, total_experts, fused)
 
-    def by_die(self, m, topk, experts, total_experts, n1, h, i, long, bm, fused, split):
-        """Whether a GEMM over weights split on their dies' memory runs by die: no locality domains here."""
-        return False
-
     def k128(self, long):
         """MMAs of K 128 (``GroupedGemm(k128)``): none."""
+        return False
+
+    def long_pdl(self, h):
+        """The long batches' gate/up -> down boundary with PDL (``schedule_sm107.long_pdl``): no."""
         return False
 
     def gate_up_w_l2_256(self, h, long, two):

@@ -86,11 +86,13 @@ def _require_blackwell() -> None:
 @pytest.fixture
 def splitkv_device(monkeypatch):
     """List the current device in ``_SPLITKV_RANGE`` from max_seq_len 1025, up
-    to 18 query rows, so these tests reach the split-KV program from max_seq_len
-    1025 as well (the listed ranges of B200 and GB300 start at 2049)."""
+    to the device's 2-split cap (37 on 148 SMs, 38 on 152), so these tests
+    reach the split-KV program from max_seq_len 1025 across all supported row
+    counts."""
     _require_blackwell()
     arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
-    monkeypatch.setattr(cake_module, "_SPLITKV_RANGE", {(arch, num_sms): (1025, 18)})
+    cap = max(1, (num_sms // 2) // 2)
+    monkeypatch.setattr(cake_module, "_SPLITKV_RANGE", {(arch, num_sms): (1025, cap)})
     return arch, num_sms
 
 
@@ -282,7 +284,7 @@ _VARIANTS = {
 }
 
 
-@pytest.mark.parametrize("rows", [1, 4, 9, 18])
+@pytest.mark.parametrize("rows", [1, 4, 9, 18, 24, 30, 37])
 @pytest.mark.parametrize("max_seq_len", [2048, 4096, 16384])
 @pytest.mark.parametrize("variant", sorted(_VARIANTS))
 def test_splitkv_matches_trtllm_gen_and_fp64(
@@ -375,6 +377,8 @@ _DETERMINISM_CASES = {
     "rows1_kv16384": (1, 1, 32, 16384, False),
     "rows8_q_len2_page64_sink_kv4096": (4, 2, 64, 4096, True),
     "rows18_kv2048": (18, 1, 32, 2048, False),
+    "rows24_q_len2_sink_kv8192": (12, 2, 32, 8192, True),
+    "rows37_page64_sink_kv16384": (37, 1, 64, 16384, True),
 }
 
 
@@ -435,8 +439,20 @@ def test_splitkv_is_deterministic(splitkv_device, splitkv_domains, case):
 @pytest.mark.parametrize("stateless", [False, True])
 @pytest.mark.parametrize(
     "batch,q_len,page_size,max_seq_len",
-    [(2, 2, 32, 16384), (3, 1, 64, 4096), (9, 2, 32, 2048)],
-    ids=["rows4_kv16384", "rows3_page64_kv4096", "rows18_q_len2_kv2048"],
+    [
+        (2, 2, 32, 16384),
+        (3, 1, 64, 4096),
+        (9, 2, 32, 2048),
+        (12, 2, 32, 8192),
+        (37, 1, 64, 16384),
+    ],
+    ids=[
+        "rows4_kv16384",
+        "rows3_page64_kv4096",
+        "rows18_q_len2_kv2048",
+        "rows24_q_len2_kv8192",
+        "rows37_page64_kv16384",
+    ],
 )
 def test_splitkv_graph_replay_with_updated_inputs(
     splitkv_device, splitkv_domains, batch, q_len, page_size, max_seq_len, stateless
@@ -630,7 +646,7 @@ def test_auto_memo_seq_len_follows_the_splitkv_range(monkeypatch, start):
     domains = {}
     for max_seq_len in range(1, 8193):
         field = core._mla_auto_memo_seq_len(max_seq_len, 0)
-        assert field[2] == (max_seq_len >= start), max_seq_len
+        assert field[2] == (18 if max_seq_len >= start else 0), max_seq_len
         domain = cake_module.select_domain(
             dtype=torch.bfloat16,
             num_heads=NUM_HEADS,

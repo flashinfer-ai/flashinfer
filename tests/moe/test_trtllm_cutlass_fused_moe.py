@@ -5371,6 +5371,7 @@ def test_workspace_cpu_tensor_rejected():
     reason="workspace device-guard test requires two CUDA devices",
 )
 @_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.gpu_resources(count=2)
 def test_workspace_device_tracks_input_not_current_device():
     with torch.cuda.device(1):
         inputs = _make_ws_inputs(64)

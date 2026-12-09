@@ -199,6 +199,9 @@ def test_independent_pair_actual_tasks_and_release_counts(
 
 
 def test_independent_member_try_acquire_work_and_tail_are_gated(monkeypatch):
+    from types import SimpleNamespace
+
+    from cutlass.experimental.task_scheduling.enums import ScheduleStage
     from cutlass.experimental.task_scheduling.task import Task
     from flashinfer.prims_ts.batched_gemm import mixed_cga_ts as ts
 
@@ -208,28 +211,31 @@ def test_independent_member_try_acquire_work_and_tail_are_gated(monkeypatch):
     assert isinstance(task, ts.InputTmaTask)
     b, sb = task.dst_resources[:2]
     calls = []
-    for hook in (
-        "_producer_try_acquire",
-        "_producer_acquire",
-        "_producer_work",
-        "_producer_tail",
+    # Newer TS hooks take a schedule step and run payload work via _run_work.
+    work_hook = "_run_work" if ts._TS_LOWERS_STEPS else "_producer_work"
+    for hook, label in (
+        ("_producer_try_acquire", "_producer_try_acquire"),
+        ("_producer_acquire", "_producer_acquire"),
+        (work_hook, "_producer_work"),
+        ("_producer_tail", "_producer_tail"),
     ):
         monkeypatch.setattr(
             Task,
             hook,
-            lambda self, resource, *args, hook=hook: calls.append(
-                (hook, resource.name)
+            lambda self, target, *args, label=label: calls.append(
+                (label, getattr(target, "memory_resource", target).name)
             ),
         )
-    monkeypatch.setattr(
-        Task,
-        "_producer_try_acquire_if",
-        lambda self, resource, selected: calls.append(
-            ("_producer_try_acquire", resource.name)
+    if not ts._TS_LOWERS_STEPS:
+        monkeypatch.setattr(
+            Task,
+            "_producer_try_acquire_if",
+            lambda self, resource, selected: calls.append(
+                ("_producer_try_acquire", resource.name)
+            )
+            if selected
+            else None,
         )
-        if selected
-        else None,
-    )
     for rank in (0, 1, 4, 5):
         calls.clear()
         monkeypatch.setattr(
@@ -240,9 +246,18 @@ def test_independent_member_try_acquire_work_and_tail_are_gated(monkeypatch):
             ),
         )
         for resource in (b, sb):
-            python_body(ts.InputTmaTask._producer_try_acquire)(task, resource, None)
-            python_body(ts.InputTmaTask._producer_acquire)(task, resource, None)
-            python_body(ts.InputTmaTask._producer_work)(task, resource, None, None)
+            if ts._TS_LOWERS_STEPS:
+                step = SimpleNamespace(
+                    memory_resource=resource,
+                    schedule_stage=ScheduleStage.ProducerWork,
+                )
+                python_body(ts.InputTmaTask._producer_try_acquire)(task, step)
+                python_body(ts.InputTmaTask._producer_acquire)(task, step)
+                python_body(ts.InputTmaTask._run_work)(task, step, None)
+            else:
+                python_body(ts.InputTmaTask._producer_try_acquire)(task, resource, None)
+                python_body(ts.InputTmaTask._producer_acquire)(task, resource, None)
+                python_body(ts.InputTmaTask._producer_work)(task, resource, None, None)
             python_body(ts.InputTmaTask._producer_tail)(task, resource)
         assert Counter(calls) == Counter(
             (hook, resource.name)
@@ -546,6 +561,7 @@ def test_clc_verifier_rejects_participation_mismatch(mismatch):
     manager = object.__new__(_BatchedGemmTaskManager)
     manager.tasks = tasks
     manager.resources = resources
+    manager._exhaustive_deadlock_race_check = False
     manager._verify_pipeline_thread_counts()
     queue = next(r for r in resources if isinstance(r, BatchedGemmWorkQueue))
     assert queue.pipeline_config.consumer_group.size == 672

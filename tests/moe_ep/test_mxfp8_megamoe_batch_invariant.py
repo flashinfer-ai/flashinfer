@@ -472,7 +472,7 @@ def test_mxfp8_batch_invariant_independent_reference(
         assert error.item() < 0.02
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("early", (False, True))

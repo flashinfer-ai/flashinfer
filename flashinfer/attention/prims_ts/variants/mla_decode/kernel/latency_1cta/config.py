@@ -234,9 +234,11 @@ class MlaConfig(Nvfp4KVConfig):
     coalesce_keeps_output: bool = False
     # Programmatic dependent launch for the attention kernel itself: it waits
     # for the preceding grid before any input read and releases dependents.
+    # The kernel sets it from its ``enable_pdl``.
     use_pdl: bool = False
-    # Grids of at most this many CTAs release PDL dependents right after the
-    # entry wait instead of at exit (0: never). Dependents always wait for the
+    # Grids of at most this many CTAs release PDL dependents right after their
+    # PDL wait (at entry, or after the prologue below) instead of at exit
+    # (0: never). Dependents always wait for the
     # whole grid; an early release only moves their launch and prologue onto
     # SMs this grid leaves idle, which crowds them once the grid is large.
     pdl_entry_trigger_max_ctas: int = 0
@@ -247,11 +249,10 @@ class MlaConfig(Nvfp4KVConfig):
     # preceding grid. It still waits before allocating TMEM, which a
     # co-resident predecessor that releases its dependents early may yet
     # need. Other grids keep the entry wait
-    # (ThroughputLatencyMlaDecodeTs.waits_after_prologue). Like use_pdl, it is
-    # set on the kernel object by callers that launch it directly with PDL,
+    # (ThroughputLatencyMlaDecodeTs.waits_after_prologue). Like enable_pdl, it
+    # is set on the kernel object by callers that launch it directly with PDL,
     # such as TensorRT-LLM's DeepSeek-V4.1 CSA2 decode. No FlashInfer entry
-    # point enables it: the sparse MLA wrapper launches without PDL, and the
-    # DeepSeek-V4.1 backend binds a KV producer, which keeps the entry wait.
+    # point sets it, so their PDL launches keep the entry wait.
     pdl_wait_after_prologue: bool = False
     sparse_valid_prefix: bool = False
     sparse_direct_capacities: tuple[int, int] = (0, 0)

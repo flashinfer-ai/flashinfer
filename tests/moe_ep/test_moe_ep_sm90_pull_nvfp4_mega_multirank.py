@@ -20,7 +20,10 @@ import os
 import pytest
 
 
-pytestmark = [pytest.mark.gpu_4, pytest.mark.arch_hopper]
+pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+    pytest.mark.arch_hopper,
+]
 
 WORLD_SIZE = 4
 LOCAL_EXPERTS = 4

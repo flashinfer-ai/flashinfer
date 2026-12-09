@@ -27,7 +27,7 @@ copier CTA.  Whenever the topology offers GIN and at least one load/store pair
 same launch -- must run.  ``-rA`` prints the tables that ran.  Run in its own torchrun session:
 
     torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_w4a8_cake_tables.py \
-        -m "gpu_4 and arch_sm120" -v
+        -m "gpu_resources and arch_sm120" -v
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ def _run_table(rank, world_size, weights, variant, table):
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize(
     "variant",
     [

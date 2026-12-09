@@ -7,6 +7,8 @@ import os
 import pytest
 import torch
 
+from ._sm120_prerequisites import runtime_prerequisite_reason
+
 
 def _packed_e2m1(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
     return torch.randint(
@@ -128,6 +130,10 @@ def test_sm120_nvfp4_single_rank_replay_and_outer_cuda_graph(monkeypatch) -> Non
     # MegaMoE reads MEGA_NO_DIST when called, not at import.
     monkeypatch.setenv("MEGA_NO_DIST", "1")
 
+    reason = runtime_prerequisite_reason(torch.cuda.current_device())
+    if reason:
+        pytest.skip("Unsupported MegaMoE integration environment: " + reason)
+
     problem = _problem(0, 1, tokens=16, capacity=16)
     layer = _make_layer(0, 1, problem)
     try:
@@ -178,7 +184,7 @@ def _owner_grouped_reference(routes, ids, *, world_size, local_experts):
     return total.bfloat16()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize("rank_local_combine", (False, True))
 def test_sm120_nvfp4_rank_cache_and_combine_graph_epochs(rank_local_combine) -> None:
@@ -265,7 +271,7 @@ def test_sm120_nvfp4_rank_cache_and_combine_graph_epochs(rank_local_combine) -> 
         baseline.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 def test_sm120_nvfp4_four_rank_imbalanced_second_epoch() -> None:
     import torch.distributed as dist
@@ -342,7 +348,7 @@ def _assert_green_context_bindings(layer, bucket):
     assert bound == set(contexts)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 def test_sm120_nvfp4_model_shape_shared_workspace_graph_replay():
     """DSv4-sized persistent grids must retain both Green Context bindings."""
@@ -427,7 +433,7 @@ def test_sm120_nvfp4_model_shape_shared_workspace_graph_replay():
         assert all(pair._closed for pair in resources)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 def test_sm120_nvfp4_fused_stage_matches_cuda_prequantized():
     """Layer calibration and bucket shrink/grow must preserve the old path."""
@@ -605,7 +611,7 @@ def test_sm120_nvfp4_cuda_quantizer_boundary_parity(hidden, offset):
         graph.reset()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 def test_sm120_nvfp4_lazy_bucket_after_inflight_outer_graph() -> None:
     """Cold symmetric allocation must not race queued peer-dependent graphs."""
@@ -709,6 +715,10 @@ def test_sm120_nvfp4_explicit_workspace_handles_and_output_view(monkeypatch):
     # MegaMoE reads MEGA_NO_DIST when called, not at import.
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     from flashinfer.moe_ep import MoEEpConfigError
+
+    reason = runtime_prerequisite_reason(torch.cuda.current_device())
+    if reason:
+        pytest.skip("Unsupported MegaMoE integration environment: " + reason)
 
     problem = _problem(0, 1, tokens=16, capacity=16)
     layer = _make_layer(0, 1, problem)

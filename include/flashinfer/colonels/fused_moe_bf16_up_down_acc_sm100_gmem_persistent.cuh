@@ -201,10 +201,7 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
                               LOCAL_UP_TILES * sizeof(uint64_t) + 1023) &
                              ~size_t(1023);
   const int total_tokens = num_tokens_post_padded[0];
-  const int total_blocks = const_ceil(total_tokens / float(C::BM));
-  // Keep the same wave count while avoiding a sparsely populated final wave.
-  // const int waves = const_ceil(total_blocks / float(max_workers));
-  // const int persistent_stride = const_ceil(total_blocks / float(waves));
+  const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
   const uint32_t block_start = blockIdx.x / C::CLUSTERS;
   if (block_start >= total_blocks) return;
   int cta_rank = 0;

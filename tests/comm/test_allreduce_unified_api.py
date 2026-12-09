@@ -4,6 +4,7 @@ import traceback
 from typing import Optional, Tuple
 
 import pytest
+
 import torch
 from mpi4py import MPI
 
@@ -27,6 +28,8 @@ from tests.comm.test_helpers.comm import (
     init_torch_distributed_from_mpi,
     cleanup_torch_distributed,
 )
+
+pytestmark = pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4)
 
 
 @torch.inference_mode()

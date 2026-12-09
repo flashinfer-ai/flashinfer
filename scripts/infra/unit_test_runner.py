@@ -210,6 +210,19 @@ def _auto_timing_profile() -> str:
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--exclude-test-path",
+        type=Path,
+        action="append",
+        default=[],
+        help="exclude a file or directory from test discovery",
+    )
+    parser.add_argument(
+        "--gpu-mode",
+        choices=("all", "single", "multi"),
+        default=os.environ.get("UNIT_TEST_GPU_MODE", "all"),
+        help="partition declared multi-GPU/distributed cases from ordinary work",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="used by task_run_unit_tests.sh to select plan-only mode",
@@ -450,6 +463,8 @@ def _execute_command(args: argparse.Namespace, operation_started_at: float) -> i
         sanity_test=args.sanity_test,
         sample_rate=sample_rate,
         sample_offset=sample_offset,
+        gpu_mode=args.gpu_mode,
+        excluded_test_paths=tuple(args.exclude_test_path),
     )
     collection_timeout = (
         max(0.001, args.deadline_seconds - (time.time() - operation_started_at))

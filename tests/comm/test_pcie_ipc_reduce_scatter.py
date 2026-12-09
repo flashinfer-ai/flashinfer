@@ -17,6 +17,7 @@
 import os
 
 import pytest
+from tests.comm.test_helpers.distributed import gpu_cases
 import torch
 import torch.distributed as dist
 
@@ -30,7 +31,7 @@ from tests.comm.test_pcie_ipc_all_reduce import (
     multi_process_parallel,
 )
 
-pytestmark = pytest.mark.node_exclusive
+pytestmark = [pytest.mark.node_exclusive, pytest.mark.gpu_resources(count=4)]
 
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _TOLERANCE = {
@@ -252,7 +253,7 @@ def _worker(world_size: int, rank: int, port: int, cache_path: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_pcie_ipc_reduce_scatter(world_size: int, tmp_path) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")

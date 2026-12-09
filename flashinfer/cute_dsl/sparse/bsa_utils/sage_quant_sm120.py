@@ -107,6 +107,7 @@ def _sage_kv_stats_partial_kernel(
     v_ptr,
     k_partial_ptr,
     v_partial_ptr,
+    block_sizes_ptr,
     k_stride_b,
     k_stride_h,
     k_stride_s,
@@ -119,6 +120,7 @@ def _sage_kv_stats_partial_kernel(
     seqlen_k,
     heads,
     batch_size,
+    HAS_BLOCK_SIZES: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     DIM_TILE: tl.constexpr,
@@ -132,6 +134,9 @@ def _sage_kv_stats_partial_kernel(
     row_idx = chunk_idx * CHUNK_SIZE + tl.arange(0, CHUNK_SIZE)
     dim_idx = dim_tile_idx * DIM_TILE + tl.arange(0, DIM_TILE)
     valid = row_idx < seqlen_k
+    if HAS_BLOCK_SIZES:
+        sizes = tl.load(block_sizes_ptr + row_idx // 64, valid, 0)
+        valid = valid & (row_idx % 64 < sizes)
     k = tl.load(
         k_ptr
         + batch_idx * k_stride_b
@@ -167,6 +172,7 @@ def _sage_kv_stats_finalize_kernel(
     v_partial_ptr,
     k_mean_ptr,
     v_scale_ptr,
+    valid_count_ptr,
     partial_stride_b,
     partial_stride_h,
     partial_stride_c,
@@ -178,6 +184,7 @@ def _sage_kv_stats_finalize_kernel(
     seqlen_k,
     heads,
     batch_size,
+    HAS_BLOCK_SIZES: tl.constexpr,
     DIM_TILE: tl.constexpr,
     REDUCE_TILE: tl.constexpr,
     SCALE_MAX: tl.constexpr,
@@ -214,7 +221,10 @@ def _sage_kv_stats_finalize_kernel(
         max_acc = tl.maximum(max_acc, tl.max(partial_max, axis=0))
         chunk_base += REDUCE_TILE
 
-    mean = sum_acc / seqlen_k
+    denominator = seqlen_k
+    if HAS_BLOCK_SIZES:
+        denominator = tl.maximum(tl.load(valid_count_ptr), 1)
+    mean = sum_acc / denominator
     scale = tl.maximum(max_acc, 1.0e-7) / SCALE_MAX
     tl.store(
         k_mean_ptr + batch_idx * mean_stride_b + head_idx * mean_stride_h + dim_idx,
@@ -235,6 +245,7 @@ def _quantize_sage_kv_kernel(
     k8_ptr,
     v8_ptr,
     k_scale_ptr,
+    block_sizes_ptr,
     k_stride_b,
     k_stride_h,
     k_stride_s,
@@ -255,6 +266,7 @@ def _quantize_sage_kv_kernel(
     k_scale_stride_h,
     seqlen_k,
     batch_size,
+    HAS_BLOCK_SIZES: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -265,6 +277,9 @@ def _quantize_sage_kv_kernel(
     row_idx = block_idx * BLOCK_SIZE + local_row
     dim_idx = tl.arange(0, HEAD_DIM)
     valid = row_idx < seqlen_k
+    if HAS_BLOCK_SIZES:
+        count = tl.load(block_sizes_ptr + block_idx)
+        valid = valid & (local_row < count)
 
     mean = tl.load(
         k_mean_ptr + batch_idx * mean_stride_b + head_idx * mean_stride_h + dim_idx
@@ -309,7 +324,7 @@ def _quantize_sage_kv_kernel(
         + row_idx[:, None] * k8_stride_s
         + dim_idx[None, :],
         k_quant.to(tl.int8),
-        mask=valid[:, None],
+        mask=(row_idx < seqlen_k)[:, None],
     )
     tl.store(
         k_scale_ptr
@@ -454,6 +469,8 @@ def quantize_sage_kv_sm120(
     v: torch.Tensor,
     *,
     out: Optional[Sequence[torch.Tensor]] = None,
+    return_k_mean: bool = False,
+    block_sizes: Optional[torch.Tensor] = None,
 ):
     """Quantize BF16 BHSD K/V to Sage K64 INT8 and per-channel FP8 on SM120.
 
@@ -468,9 +485,13 @@ def quantize_sage_kv_sm120(
         v: Value tensor, same shape/dtype/layout as ``k``.
         out: Optional pre-allocated ``(k_int8, v_fp8, k_scale, v_scale)``
             output tensors.
+        block_sizes: Optional CUDA int32 [ceil(Sk/64)] valid-prefix lengths.
+            Invalid rows are excluded from K mean, K scales, and V scales.
+            Values must be in [0,64], bounded by the physical final block.
 
     Returns:
-        ``(k_int8, v_fp8, k_scale, v_scale)``.
+        ``(k_int8, v_fp8, k_scale, v_scale)``. If return_k_mean is True,
+        append the BF16 [B,H,D] mean actually subtracted by the quantizer.
     """
     _require_sm120_bf16_bhsd("K", k)
     _require_sm120_bf16_bhsd("V", v)
@@ -482,6 +503,17 @@ def quantize_sage_kv_sm120(
     batch, heads, seqlen_k, head_dim = k.shape
     padded_len = triton.cdiv(seqlen_k, SAGE_K_BLOCK_SIZE) * SAGE_K_BLOCK_SIZE
     num_blocks = padded_len // SAGE_K_BLOCK_SIZE
+    if block_sizes is not None:
+        if (
+            block_sizes.dtype != torch.int32
+            or block_sizes.device != k.device
+            or tuple(block_sizes.shape) != (num_blocks,)
+            or not block_sizes.is_contiguous()
+        ):
+            raise ValueError("block_sizes must be contiguous CUDA int32 [ceil(Sk/64)]")
+        valid_count = block_sizes.sum(dtype=torch.int32)
+    else:
+        valid_count = None
     specs = (
         ("k_int8", tuple(k.shape), torch.int8),
         ("v_fp8", (batch, heads, head_dim, padded_len), torch.float8_e4m3fn),
@@ -505,6 +537,7 @@ def quantize_sage_kv_sm120(
         v,
         k_partial,
         v_partial,
+        block_sizes,
         k.stride(0),
         k.stride(1),
         k.stride(2),
@@ -517,6 +550,7 @@ def quantize_sage_kv_sm120(
         seqlen_k,
         heads,
         batch,
+        HAS_BLOCK_SIZES=block_sizes is not None,
         HEAD_DIM=head_dim,
         CHUNK_SIZE=SAGE_KV_STATS_CHUNK,
         DIM_TILE=dim_tile,
@@ -527,6 +561,7 @@ def quantize_sage_kv_sm120(
         v_partial,
         k_mean,
         v_scale,
+        valid_count,
         k_partial.stride(0),
         k_partial.stride(1),
         k_partial.stride(2),
@@ -538,6 +573,7 @@ def quantize_sage_kv_sm120(
         seqlen_k,
         heads,
         batch,
+        HAS_BLOCK_SIZES=block_sizes is not None,
         DIM_TILE=dim_tile,
         REDUCE_TILE=16,
         SCALE_MAX=SAGE_V_SCALE_MAX,
@@ -551,6 +587,7 @@ def quantize_sage_kv_sm120(
         k_int8,
         v_fp8,
         k_scale,
+        block_sizes,
         k.stride(0),
         k.stride(1),
         k.stride(2),
@@ -571,11 +608,13 @@ def quantize_sage_kv_sm120(
         k_scale.stride(1),
         seqlen_k,
         batch,
+        HAS_BLOCK_SIZES=block_sizes is not None,
         HEAD_DIM=head_dim,
         BLOCK_SIZE=SAGE_K_BLOCK_SIZE,
         num_warps=8,
     )
-    return k_int8, v_fp8, k_scale, v_scale
+    result = (k_int8, v_fp8, k_scale, v_scale)
+    return (*result, k_mean) if return_k_mean else result
 
 
 def quantize_sage_qkv_sm120(
@@ -584,6 +623,7 @@ def quantize_sage_qkv_sm120(
     v: torch.Tensor,
     *,
     out: Optional[Sequence[torch.Tensor]] = None,
+    return_k_mean: bool = False,
 ):
     """Quantize BF16 BHSD Q/K/V using the native Sage SM120 contract.
 
@@ -592,6 +632,7 @@ def quantize_sage_qkv_sm120(
 
     Returns:
         ``(q_int8, k_int8, v_fp8, q_scale, k_scale, v_scale)``.
+        With return_k_mean=True, append the BF16 [B,H,D] K mean for LSE correction.
     """
     if q.shape[:2] != k.shape[:2] or k.shape != v.shape:
         raise ValueError("Q, K, and V must use matching batch/head dimensions")
@@ -605,8 +646,9 @@ def quantize_sage_qkv_sm120(
         kv_out = (out[1], out[2], out[4], out[5])
 
     q_int8, q_scale = quantize_sage_q_sm120(q, out=q_out)
-    k_int8, v_fp8, k_scale, v_scale = quantize_sage_kv_sm120(k, v, out=kv_out)
-    return q_int8, k_int8, v_fp8, q_scale, k_scale, v_scale
+    kv = quantize_sage_kv_sm120(k, v, out=kv_out, return_k_mean=return_k_mean)
+    result = (q_int8, kv[0], kv[1], q_scale, kv[2], kv[3])
+    return (*result, kv[4]) if return_k_mean else result
 
 
 __all__ = [

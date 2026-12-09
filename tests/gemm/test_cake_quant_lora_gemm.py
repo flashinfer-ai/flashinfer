@@ -3707,7 +3707,7 @@ def nccl_group():
     dist.destroy_process_group()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.skipif(
     "RANK" not in os.environ, reason="multi-GPU TP needs a torchrun launch"
 )

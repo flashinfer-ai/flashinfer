@@ -39,6 +39,7 @@ from .weights import (
     preprocess_mega_weights,
     validate_transformed_mega_weights,
 )
+from .quant import quantize_activations_mxfp4, quantize_activations_nvfp4
 from .workspace import NosyncWorkspace, wide_build
 
 if TYPE_CHECKING:
@@ -123,6 +124,9 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             weights,
             hidden_size=fleet_params.token_hidden_size,
             intermediate_size=self._kernel_config.intermediate_size,
+            activation=self._kernel_config.activation,
+            input_scale=self._kernel_config.input_scale,
+            inter_scale=self._kernel_config.inter_scale,
         )
 
     def validate_transformed_weights(
@@ -136,6 +140,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             hidden_size=fleet_params.token_hidden_size,
             intermediate_size=self._kernel_config.intermediate_size,
             local_experts=fleet_params.num_experts // bootstrap.world_size,
+            activation=self._kernel_config.activation,
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> NosyncWorkspace:
@@ -151,6 +156,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             intermediate=config.intermediate_size,
             transport=config.transport,
             fast_math=config.fast_math,
+            activation=config.activation,
         )
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
@@ -169,11 +175,17 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             config.intermediate_size,
             config.transport,
             config.fast_math,
+            config.activation,
         )
 
     def validate_forward(
         self, t: "MoEEpTensors", fleet_params: FleetParams, *, quantize_input: bool
     ) -> None:
+        if not quantize_input and self._kernel_config.activation != "mxfp8":
+            raise MoEEpConfigError(
+                f"{KERNEL_NAME}: pre-quantized inputs are the MXFP8 contract; "
+                f"activation={self._kernel_config.activation!r} quantizes the BF16 inputs itself"
+            )
         validate_forward_inputs(
             t.hidden_states,
             t.topk_ids,
@@ -214,7 +226,15 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
                 f"{rows} tokens"
             )
         if quantize_input:
-            codes, exponents = quantize_activations_k32(t.hidden_states)
+            activation = self._kernel_config.activation
+            if activation == "nvfp4":
+                codes, exponents = quantize_activations_nvfp4(
+                    t.hidden_states, self._kernel_config.input_scale
+                )
+            elif activation == "mxfp4":
+                codes, exponents = quantize_activations_mxfp4(t.hidden_states)
+            else:
+                codes, exponents = quantize_activations_k32(t.hidden_states)
         else:
             codes, exponents = (
                 t.hidden_states.view(torch.uint8),
@@ -256,6 +276,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             launch_rows,
             config.swiglu_limit,
             config.tokens_per_item,
+            config.inter_scale,
         )
         if output is not None and not direct:
             output[:rows].copy_(ws.output[:rows])

@@ -1227,7 +1227,7 @@ class _PrimsTsMoERunnerMixin:
             # The join above fully orders both partition outputs eagerly.
             # Under graph capture, a PDL finalize launch instead receives one
             # programmatic parent from each FC2 grid and waits before reading
-            # either output.
+            # either output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -1654,6 +1654,8 @@ class PrimsTsBf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -2075,6 +2077,8 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         if fuse_finalize:
             return []
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -2606,6 +2610,8 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             )
             return []
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -2881,6 +2887,8 @@ class PrimsTsMxfp4Bf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -3250,6 +3258,8 @@ class PrimsTsFp8PerTensorMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -3574,6 +3584,9 @@ class PrimsTsFp8BlockScaleMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc1_fn(*self._launch_args(fc1_io, stream))
 
         if self.fp8_quantization_type == Fp8QuantizationType.DeepSeekFp8:
+            # This kernel triggers before its own PDL wait, so FC2's pre-wait
+            # routing reads rely on FC1 having waited on routing before it
+            # triggered (see config_mapper._with_pdl_pair).
             self.moe_op.trtllm_moe_run_deepseek_fp8_activation(
                 gemm1_output,
                 gemm1_output_scale,
@@ -3597,6 +3610,8 @@ class PrimsTsFp8BlockScaleMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,

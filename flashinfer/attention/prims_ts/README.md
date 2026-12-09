@@ -158,8 +158,8 @@ and CUDA-graph obligations.
 | Path | Contents |
 | --- | --- |
 | [`variants/`](variants) | One package per feature (`context`, `decode`, `mla_decode`, `block_sparse`, `q_token_kv_block_sparse_metadata`, `sage`, `vc_attention`) with its public API in `__init__.py`; context, decode, MLA decode and block sparse keep their CuTe DSL kernels in `kernel/`. Each package is also importable under its public path, `flashinfer.attention.prims_ts.<feature>` |
-| [`common/`](common) | Host-only helpers: argument validation, global scales, paged K/V views, workspace sections, split-KV mode ordering |
-| [`device/`](device) | Shared CuTe DSL helpers: LSE merge, masks, packing, pipelines, schedule steps, softmax row max, task and stage support, TMA descriptors |
+| [`common/`](common) | Host-only helpers: argument validation, global scales, paged K/V views, quantized-output formats, workspace sections, split-KV mode ordering |
+| [`device/`](device) | Shared CuTe DSL helpers: LSE merge, masks, packing, pipelines, quantized-output stores, schedule steps, softmax row max, task and stage support, TMA descriptors |
 | [`compile_cache.py`](compile_cache.py) | Persistent compile cache for all families |
 
 Where new code goes, the dependency and naming rules, and the checks that

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from flashinfer.gemm import fp8_linear, fp8_linear_swiglu, fp8_qkv_qknorm_rope
 from flashinfer.prims_ts.gemm import PrimsTsGemmConfig
+from flashinfer.prims_ts.gemm.api import _load_kernel
 from flashinfer.utils import get_compute_capability
 
 
@@ -26,11 +27,12 @@ def _fp8_problem(m=128, n=512, k=128):
     return a, w, a_scale, w_scale
 
 
-def test_fp8_linear_per_token_per_channel_and_bias():
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_fp8_linear_per_token_per_channel_and_bias(enable_pdl):
     _require_gemm_gpu()
     a, w, a_scale, w_scale = _fp8_problem()
     bias = torch.randn((w.shape[0],), device="cuda", dtype=torch.bfloat16)
-    actual = fp8_linear(a, w, a_scale, w_scale, bias)
+    actual = fp8_linear(a, w, a_scale, w_scale, bias, enable_pdl=enable_pdl)
     expected = (
         F.linear(a.float(), w.float()) * a_scale[:, None] * w_scale[None, :]
         + bias.float()
@@ -38,8 +40,13 @@ def test_fp8_linear_per_token_per_channel_and_bias():
     torch.testing.assert_close(actual.float(), expected, atol=0.2, rtol=2e-2)
 
 
-def test_fp8_linear_qkv_scale_matches_three_scaled_output_groups():
+# "1" traces and launches the CLC exit barrier on DSLs whose gate is off.
+@pytest.mark.parametrize("clc_exit_barrier", ["auto", "1"])
+def test_fp8_linear_qkv_scale_matches_three_scaled_output_groups(
+    clc_exit_barrier, monkeypatch
+):
     _require_gemm_gpu()
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER", clc_exit_barrier)
     m, n, k = 128, 1536, 128
     a, w, a_scale, w_scale = _fp8_problem(m, n, k)
     qkv_scale = torch.tensor((0.5, 1.25, 2.0), device="cuda", dtype=torch.float32)
@@ -59,6 +66,8 @@ def test_fp8_linear_qkv_scale_matches_three_scaled_output_groups():
         scheduler="clc_dynamic",
         has_qkv_scale=True,
     )
+    if clc_exit_barrier == "1":
+        assert _load_kernel(config).use_clc_exit_cluster_barrier
     actual = fp8_linear(a, w, a_scale, w_scale, qkv_scale=qkv_scale, config=config)
     expected = F.linear(a.float(), w.float()) * a_scale[:, None] * w_scale[None, :]
     expected = expected.view(m, 3, n // 3) * qkv_scale.view(1, 3, 1)
@@ -67,10 +76,11 @@ def test_fp8_linear_qkv_scale_matches_three_scaled_output_groups():
     )
 
 
-def test_fp8_swiglu_interleaved_gate_activation():
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_fp8_swiglu_interleaved_gate_activation(enable_pdl):
     _require_gemm_gpu()
     a, w, a_scale, w_scale = _fp8_problem()
-    actual = fp8_linear_swiglu(a, w, a_scale, w_scale)
+    actual = fp8_linear_swiglu(a, w, a_scale, w_scale, enable_pdl=enable_pdl)
     linear = F.linear(a.float(), w.float()) * a_scale[:, None] * w_scale[None, :]
     expected = linear[:, 0::2] * F.silu(linear[:, 1::2])
     torch.testing.assert_close(actual.float(), expected, atol=0.3, rtol=3e-2)
@@ -100,7 +110,8 @@ def test_fp8_output_scale_ownership_and_preallocated_payload():
     assert actual is supplied_payload
 
 
-def test_fp8_qkv_qknorm_rope_matches_torch_oracle():
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_fp8_qkv_qknorm_rope_matches_torch_oracle(enable_pdl):
     _require_gemm_gpu()
     m, n, k, head_dim = 128, 1536, 128, 128
     a, w, a_scale, w_scale = _fp8_problem(m, n, k)
@@ -121,6 +132,7 @@ def test_fp8_qkv_qknorm_rope_matches_torch_oracle():
         num_q_heads=4,
         num_kv_heads=4,
         head_dim=head_dim,
+        enable_pdl=enable_pdl,
     )
     base = (
         (F.linear(a.float(), w.float()) * a_scale[:, None] * w_scale[None, :])

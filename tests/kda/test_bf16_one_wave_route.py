@@ -37,8 +37,12 @@ def _prepare(lengths, heads, *, active_beta):
     return _launch(lengths, heads, active_beta=active_beta)[0]
 
 
-def _launch(lengths, heads, *, active_beta):
-    """The schedule and the outputs (out, final pool rows, checkpoint rows) of one launch."""
+def _launch(lengths, heads, *, active_beta, beta_start=None):
+    """The schedule and the outputs (out, final pool rows, checkpoint rows) of one launch.
+
+    With ``beta_start``, beta holds the same values in the slice at that
+    element of a 32-element row, as serving allocators hand beta over.
+    """
     torch.manual_seed(7)
     tokens = sum(lengths)
     shape = (1, tokens, heads, 128)
@@ -49,6 +53,9 @@ def _launch(lengths, heads, *, active_beta):
         beta = torch.rand(shape[:-1], device="cuda", dtype=torch.float32)
     else:
         beta = torch.randn(shape[:-1], device="cuda", dtype=torch.bfloat16)
+    if beta_start is not None:
+        wide = beta.new_zeros((*shape[:2], 32))
+        beta = wide[..., beta_start : beta_start + heads].copy_(beta)
     pool = torch.randn((len(lengths) + 2, heads, 128, 128), device="cuda") * 0.1
     indices = torch.arange(len(lengths), device="cuda", dtype=torch.int32) + 1
     offsets, cp_offsets = [0], [0]
@@ -156,6 +163,20 @@ def test_short_h12_logit_beta_keeps_direct_n16_tile():
     assert (
         _prepare((64,), 12, active_beta=False) == "fused_checkpoint_tma_direct_m128_n16"
     )
+
+
+def test_short_h12_logit_beta_off_the_tma_address_grid_keeps_direct_n16_tile():
+    """A logit beta slice whose token pitch the TMA box encodes but whose base
+    is off its 16-byte grid (element 7 of a 32-element row) needs that refresh
+    too: it keeps the direct tile of the contiguous beta and gives its bits."""
+    schedule, *got = _launch((64,), 12, active_beta=False, beta_start=7)
+    stock, *want = _launch((64,), 12, active_beta=False)
+    assert stock == "fused_checkpoint_tma_direct_m128_n16", stock
+    assert schedule == stock, schedule
+    for name, a, b in zip(
+        ("out", "final state", "checkpoint rows"), got, want, strict=True
+    ):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), name
 
 
 def test_multi_wave_grid_keeps_direct_tile():

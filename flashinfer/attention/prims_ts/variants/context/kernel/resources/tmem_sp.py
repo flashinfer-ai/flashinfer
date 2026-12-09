@@ -3432,12 +3432,33 @@ class TmemSPResource(MemoryResource):
     ) -> tuple[SoftmaxScalar, SoftmaxScalar, Float32]:
         """VC-Attention K-loop row max in log2 units. Under QK8 the tile maximum is
         scaled by ``vc_row_scale * sfK[tile]`` (prefetched) and the next tile's
-        ``sfK`` is read."""
+        ``sfK`` is read. A K/V loop longer than the sfK table refills the table
+        when the next tile starts a new window. The group's four warps reach
+        that step at the same loop iteration, as the fill barriers need."""
         tile_scale = vc_row_scale
         k_scale_after = vc_k_scale_next
         if cutlass.const_expr(self.cfg.vc_qk8):
+            num_tiles = (
+                self.cfg.uniform_seq_len_k + self.cfg.kv_tile_n - 1
+            ) // self.cfg.kv_tile_n
+            if cutlass.const_expr(num_tiles > self.vc_k_scales.words):
+                next_tile = Int32(stage_info.loop_offset) + Int32(1)
+                wraps = (next_tile & Int32(self.vc_k_scales.words - 1)) == Int32(0)
+                if wraps and next_tile < Int32(num_tiles):
+                    batch_coord, head, _ = self.vc_coords(stage_info)
+                    k_base = vc_flat_k_base(
+                        batch_coord, self.cfg.uniform_seq_len_k, self.cfg.kv_tile_n
+                    )
+                    self.vc_k_scales.fill(
+                        stage_info,
+                        self.vc_k_scale,
+                        head // self.cfg.h_r,
+                        k_base,
+                        num_tiles,
+                        next_tile,
+                    )
             k_scale_after = self.vc_k_scales.next_scale(
-                stage_info, Int32(stage_info.loop_offset)
+                stage_info, Int32(stage_info.loop_offset), num_tiles
             )
             tile_scale = vc_row_scale * vc_k_scale_next
         if cutlass.const_expr(self.cfg.uses_ldtm_stat):
@@ -3541,7 +3562,7 @@ class TmemSPResource(MemoryResource):
                 self.cfg.uniform_seq_len_k + self.cfg.kv_tile_n - 1
             ) // self.cfg.kv_tile_n
             k_scale_next = self.vc_k_scales.fill(
-                stage_info, self.vc_k_scale, kv_head, k_base, num_tiles
+                stage_info, self.vc_k_scale, kv_head, k_base, num_tiles, Int32(0)
             )
         sums = cutlass.Array(
             Float32, VC_MEAN_GROUP_TILES, space=cutlass.AddressSpace.rmem

@@ -1389,3 +1389,79 @@ def test_autotuner_queries_global_expert_count(monkeypatch: pytest.MonkeyPatch):
     # 256 rows of top-8 are 64 per local expert (candidates from tile 16 up), but
     # about 8 per expert when they carry ids of all 256 experts.
     assert all(8 in tiles for tiles in offered)
+
+
+@pytest.mark.parametrize(
+    ("label", "dtype_act", "dtype_weights", "fp8_quant_type"),
+    [
+        pytest.param(
+            "NvFP4xNvFP4",
+            DtypeTrtllmGen.E2m1,
+            DtypeTrtllmGen.E2m1,
+            Fp8QuantizationType.NoneFp8,
+            id="NvFP4xNvFP4",
+        ),
+        pytest.param(
+            "MxFP4xMxFP8",
+            DtypeTrtllmGen.MxE4m3,
+            DtypeTrtllmGen.MxE2m1,
+            Fp8QuantizationType.NoneFp8,
+            id="MxFP4xMxFP8",
+        ),
+        pytest.param(
+            "MxFP4xBf16",
+            DtypeTrtllmGen.Bfloat16,
+            DtypeTrtllmGen.MxE2m1,
+            Fp8QuantizationType.NoneFp8,
+            id="MxFP4xBf16",
+        ),
+        pytest.param(
+            "DeepSeekFp8",
+            DtypeTrtllmGen.E4m3,
+            DtypeTrtllmGen.E4m3,
+            Fp8QuantizationType.DeepSeekFp8,
+            id="DeepSeekFp8",
+        ),
+        pytest.param(
+            "MxInt4xBf16",
+            DtypeTrtllmGen.Bfloat16,
+            DtypeTrtllmGen.MxInt4,
+            Fp8QuantizationType.NoneFp8,
+            id="MxInt4xBf16",
+        ),
+    ],
+)
+def test_skip_quirks_keeps_tile64_tactics_available(
+    label: str,
+    dtype_act: DtypeTrtllmGen,
+    dtype_weights: DtypeTrtllmGen,
+    fp8_quant_type: Fp8QuantizationType,
+):
+    """Skipping known-hanging Static+TmaOobOpt+TileN=64 cubins in
+    TrtllmGenBatchedGemmRunner must still leave valid tile-64 tactics for every
+    affected SM100 MoE dtype family."""
+    if get_compute_capability(torch.device(device="cuda"))[0] not in [10]:
+        pytest.skip("Only work on SM100 / SM103.")
+
+    moe_op = get_trtllm_moe_sm100_module().moe_op
+    tactics = list(
+        moe_op.trtllm_get_valid_moe_configs(
+            int(dtype_act),
+            int(dtype_weights),
+            fp8_quant_type,
+            4,  # top_k
+            4096,  # hidden_size
+            4096,  # hidden_size_output
+            2048,  # intermediate_size
+            16,  # num_local_experts
+            16,  # num_experts
+            ActivationType.Swiglu.value,
+            True,  # use_shuffled_weight
+            WeightLayout.MajorK.value,
+            False,  # use_per_token_scaling
+            512,  # num_tokens -> ~128 tokens/expert, covers tile 64
+            False,  # has_gemm1_lora_delta
+        )
+    )
+    tile64 = [t for t in tactics if int(t[0]) == 64]
+    assert tile64, f"{label}: expected non-empty tile-64 tactics after skipQuirks"

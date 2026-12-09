@@ -5,7 +5,7 @@ single-process dense MoE reference via the same ``MoELayer`` kernel.
 
 Launch (4 GPU):
     torchrun --nproc_per_node=4 -m pytest \\
-        tests/moe_ep/test_moe_ep_compute_correctness.py -v -s -m "nvep and gpu_4"
+        tests/moe_ep/test_moe_ep_compute_correctness.py -v -s -m "nvep and gpu_resources"
 """
 
 from __future__ import annotations
@@ -274,7 +274,7 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_compute_matches_dense_reference(layout):
     import torch.distributed as dist
@@ -401,7 +401,7 @@ def _run_w4a8_dispatch(layout_str, *, mxfp8_dispatch):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_w4a8_packed_dispatch_matches_bf16_dispatch(layout):
     import torch

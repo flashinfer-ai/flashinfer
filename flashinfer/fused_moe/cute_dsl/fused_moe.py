@@ -2483,7 +2483,8 @@ def cute_dsl_fused_moe(
         on A and activations on B; False handles the original 64-row
         layout with an in-kernel transpose.
     autotune_use_cuda_graph : bool
-        Profile tactics through CUDA Graph replay.
+        Profile tactics through CUDA Graph replay. Always enabled when
+        ``swap_ab=True``.
 
     routing_weights_before_fc2 : bool
         Apply routing weights after ClampedRelu2 and before NVFP4
@@ -2584,7 +2585,7 @@ def cute_dsl_fused_moe(
             routing_weights_before_fc2=routing_weights_before_fc2,
             use_per_token_activation=use_per_token_activation,
             quant_mode=quant_mode,
-            use_cuda_graph=autotune_use_cuda_graph,
+            use_cuda_graph=autotune_use_cuda_graph or swap_ab,
             swap_ab=swap_ab,
         )
         if localized_weights is None:

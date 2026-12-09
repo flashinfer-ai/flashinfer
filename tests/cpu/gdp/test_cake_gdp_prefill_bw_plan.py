@@ -31,6 +31,7 @@ for any cut: ``tests/gdp/test_cake_gdp_prefill_bw.py``).
 from __future__ import annotations
 
 import array
+import collections
 import functools
 import itertools
 import random
@@ -93,6 +94,12 @@ def _kw(H, arch, sm_count=None):
         sm_count=SMS[arch] if sm_count is None else sm_count,
         arch=arch,
     )
+
+
+def _seq_slots(cu, H, arch, sm_count=None):
+    """Whether the batch's launch runs the SEQUENCE SLOTS layout instead of the pick's plan."""
+    sm = SMS[arch] if sm_count is None else sm_count
+    return loader._v6_reference_sq(*loader._v6_batch(cu, H, N_HH, sm, arch, cu[-1]))[2]
 
 
 def _plan(lengths, H, arch, sm_count=None):
@@ -394,6 +401,7 @@ def test_every_plan_names_a_shipped_program(arch):
     assert alt not in shipped and loader.MODULES[alt]["build"] == {
         **loader.MODULES[loader.v6_route_builds(arch)[True]]["build"],
         "alt": loader.E2_ALT,
+        "alt_grid": True,
     }
     assert shipped | {alt} == names
     for name in names:
@@ -713,9 +721,10 @@ def test_the_chooser_takes_the_least_modeled_robust_candidate(arch):
         )
         got = loader.prefill_v6_plan_choice(cu, **_kw(H, arch))
         assert got == want, (H, lengths, choices)
-        assert loader.prefill_v6_plan_reference(
-            cu, **_kw(H, arch)
-        ) == loader.prefill_v6_candidate_plan(got, cu, **_kw(H, arch))
+        if not _seq_slots(cu, H, arch):
+            assert loader.prefill_v6_plan_reference(
+                cu, **_kw(H, arch)
+            ) == loader.prefill_v6_candidate_plan(got, cu, **_kw(H, arch))
         picks.add(got)
     assert {"main", "f12", "f18", "f24", "f36"} <= picks, picks
 
@@ -794,7 +803,10 @@ def test_the_plan_is_a_pure_function_of_the_batch(arch):
         assert loader.prefill_v6_plan(torch.tensor(cu), **_kw(H, arch)) == first[i]
         assert loader.prefill_v6_plan_reference(cu, **_kw(H, arch)) == first[i]
         name = loader.prefill_v6_plan_choice(cu, **_kw(H, arch))
-        assert loader.prefill_v6_candidate_plan(name, cu, **_kw(H, arch)) == first[i]
+        if not _seq_slots(cu, H, arch):
+            assert (
+                loader.prefill_v6_candidate_plan(name, cu, **_kw(H, arch)) == first[i]
+            )
 
 
 @pytest.mark.cpu_only
@@ -1010,6 +1022,15 @@ def plan_alone(monkeypatch):
     loader.clear_plan_caches()
 
 
+@pytest.fixture
+def seq_slots_off(monkeypatch):
+    """The chooser's launches without the SEQUENCE SLOTS (cake_jit, a rule after the chooser)."""
+    monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "off")
+    loader.clear_plan_caches()
+    yield
+    loader.clear_plan_caches()
+
+
 def _native_launch(cu, H, arch, sm, total, state_dtype="f32", pool=False):
     return loader.prefill_v6_launch(
         cu,
@@ -1045,10 +1066,11 @@ def test_the_native_chooser_is_the_python_chooser(arch):
         )
         ref = loader.prefill_v6_plan_reference(cu, **kw)
         pick = loader.prefill_v6_plan_choice(cu, **kw)
+        sq = loader._v6_reference_sq(*loader._v6_batch(cu, H, N_HH, sm, arch, total))[2]
         assert loader.prefill_v6_plan(cu, **kw) == ref, (cu, total, H, sm)
         launch = _native_launch(cu, H, arch, sm, total)
         assert (launch.candidate, launch.split, launch.grid, launch.num_items) == (
-            pick,
+            pick + ("/sq" if sq else ""),
             ref.split,
             ref.grid,
             len(ref.rows),
@@ -1218,7 +1240,7 @@ def test_the_native_hybrid_chooser_is_the_python_hybrid_chooser(
         assert items == list(loader.v6_item_words(arch, plan, cu)), where
         # the prefill launch's cut rules, over the call's batch (its rows name the call's sequences)
         bt = loader._V6Batch(tuple(cu), H, N_HH, sm, arch, total)
-        record = loader._v6_record_cuts(plan, bt)
+        record = not candidate.endswith("/sq") and loader._v6_record_cuts(plan, bt)
         assert launch.flags == (loader.V6_FLAG_RECORD_CUTS if record else 0), where
 
 
@@ -1320,7 +1342,12 @@ def test_the_hybrid_is_taken_only_when_modeled_faster_under_every_gate(arch):
         expected = _hybrid_expected(cu, total, H, arch, sm)
         if expected is None:
             whole_only += bool(expect_ones)
-            assert (candidate, ones) == (whole.name, ()) and plan == whole.plan()
+            name, launched, sq = loader._v6_reference_sq(
+                *loader._v6_batch(cu, H, N_HH, sm, arch, total)
+            )
+            assert name == whole.name
+            assert (candidate, ones) == (name + ("/sq" if sq else ""), ())
+            assert plan == launched and (sq or plan == whole.plan())
             continue
         taken += 1
         alone, keep = expected
@@ -1443,14 +1470,87 @@ def _e2_lists(launch):
     return [rows[offsets[b] : offsets[b + 1]] for b in range(grid)], w
 
 
-@pytest.mark.usefixtures("plan_alone")
+def _e2_wsw_at(w, count, grid):
+    """The index of ``wsw`` in a dual table's words ``w`` (``count`` rows, ``grid`` CTAs): after the rows, the csr
+    offsets and the plan guard (its count word, the planned offsets and one more word)."""
+    guard_at = 4 * count + grid + 1
+    return guard_at + w[guard_at] + 2
+
+
+def _e2_window_of(cu, wsw):
+    """The SLOW-GATE PROBE's window of the offsets ``cu`` under the switch need ``wsw``: the first token of the
+    longest sequence (the first of them) and the tokens of its mode window (min(wsw, E2_PROBE_CHUNKS) chunks within
+    the sequence)."""
+    lens = [b - a for a, b in itertools.pairwise(cu)]
+    q = lens.index(max(lens))
+    pm = min(wsw, loader.E2_PROBE_CHUNKS)
+    return [cu[q], min((pm * 64 + N_HH - 1) // N_HH, lens[q])]
+
+
+def _e2_loads_of(w, count, grid, bt):
+    """The probe words a dual table (words ``w``, ``count`` rows, ``grid`` CTAs) should hold after its ``wsw``, but for
+    the window (words 3 - 4, zero here): K (the most ALT_FAST / ALT_SLOW rows of a CTA), the forced layout's time (per
+    CTA its ALT_ANY and ALT_SLOW rows) times (100 + E2_FORCE_PERCENT) / 100, then per CTA the cost of its ALT_ANY rows,
+    then per CTA K entries (``cost << 8 | slow << 7 | head`` in row order, then 0)."""
+    shift, c = loader.E2_KIND_SHIFT, bt.costs
+    offsets = w[4 * count : 4 * count + grid + 1]
+    bases, ents, top = [], [], 0
+    for b in range(grid):
+        base = forced = 0
+        mine = []
+        for i in range(offsets[b], offsets[b + 1]):
+            q, hw, cut, span = w[4 * i : 4 * i + 4]
+            kind = (hw & 0xFFFFFFFF) >> shift
+            if kind == loader.E2_KIND_SLOW:
+                x = loader._e2_row_cost(c, bt.chunks[q], cut, span, loader.E2_W_SLOW)
+                forced += x
+                mine.append(x << 8 | 128 | (hw & 0xFFFF))
+            else:
+                x = loader._v6_split_row_cost(
+                    (q, hw & 0xFFFF, cut, span), bt.chunks[q], bt.lens[q], N_HH, c
+                )
+                if kind == loader.E2_KIND_ANY:
+                    base += x
+                else:
+                    mine.append(x << 8 | (hw & 0xFFFF))
+        bases.append(base)
+        ents.append(mine)
+        top = max(top, base + forced)
+    K = max(len(e) for e in ents)
+    return (
+        [K, top * (100 + loader.E2_FORCE_PERCENT) // 100, 0, 0]
+        + bases
+        + [x for e in ents for x in e + [0] * (K - len(e))]
+    )
+
+
+def _e2_forces_of(loads, grid):
+    """Whether the probe words ``loads`` (``_e2_loads_of``) let the probe's load model force: some CTA's ALT_ANY cost
+    plus, per head, the larger of the summed costs of its ALT_FAST and its ALT_SLOW entries there (the most loaded
+    per-head layout of that CTA over every slow-head set) above the forced time ``loads[1]``."""
+    K, top = loads[0], loads[1]
+    for b in range(grid):
+        fast, slow = collections.Counter(), collections.Counter()
+        for e in loads[4 + grid + b * K : 4 + grid + (b + 1) * K]:
+            if e:
+                (slow if e & 128 else fast)[e & 127] += e >> 8
+        if (
+            loads[4 + b] + sum(max(fast[h], slow[h]) for h in set(fast) | set(slow))
+            > top
+        ):
+            return True
+    return False
+
+
+@pytest.mark.usefixtures("plan_alone", "seq_slots_off")
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", sorted(SMS))
 def test_the_native_slow_gate_layout_is_the_python_one(arch, monkeypatch):
     """The native chooser's slow-gate pass (``prefill_v6_launch`` with V6_NATIVE_E2) gives ``_e2_apply``'s table of
     the chooser's launch bit for bit (or both stay outside the band), modes auto and force, plain and hybrid calls,
     on the union set and the request's batches and on random batches of long sequences of any H and SM count, with
-    the band of record and a band of 0 % (more batches in it)."""
+    the band of record and a band of 0 % (more batches in it).  Without the SEQUENCE SLOTS, which replace the
+    pass on the batches they take."""
     _native()
     alt = loader.e2_alt_program(arch)
     batches = [
@@ -1521,12 +1621,14 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
     arch, monkeypatch
 ):
     """A launch in the slow-gate band (cake_jit SLOW-GATE LAYOUT) runs the alt program on a dual table: the plan's
-    rows in their CTA order (a long sequence's tagged ALT_FAST), then one ALT_SLOW row per CTA at most; the slow rows
-    of each (long sequence, head) cover its chunks once from cut 0; the table ends with the plan guard and the
-    switch need (at least E2_WSW_MIN). Outside the band the launch is the plan's, untagged. A batch of a
-    whole-sequence class (E2_WHOLE) holds both layouts of its multi-token sequence the same way."""
+    rows (a long sequence's tagged ALT_FAST), then one ALT_SLOW row per CTA at most; the slow rows of each (long
+    sequence, head) cover its chunks once from cut 0; the table ends with the plan guard and the switch need (at least
+    E2_WSW_MIN) and THE TABLE'S TAIL (the probe's words and flag where every slow row starts its sequence, else four
+    zero words and no flag). The plan's rows keep the plan's CTA order. Outside the band the launch is the plan's,
+    untagged. A batch of a whole-sequence class (E2_WHOLE) holds both layouts of its
+    multi-token sequence the same way."""
     shift, mask = loader.E2_KIND_SHIFT, (1 << 16) - 1
-    seen = 0
+    seen = probed = unprobed = 0
     for name, H, lengths in WORKLOADS:
         off = _e2_launch(lengths, H, arch, "off", monkeypatch)
         auto = _e2_launch(lengths, H, arch, "auto", monkeypatch)
@@ -1540,9 +1642,44 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
         )
         plain, w_off = _e2_lists(off)
         dual, w = _e2_lists(auto)
-        assert w[-1] >= loader.E2_WSW_MIN and auto.grid >= off.grid, name
+        at = _e2_wsw_at(w, auto.num_items, auto.grid)
+        cu = _cu(lengths)
+        bt = loader._V6Batch(
+            tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
+        )
+        if w[at] == 0:
+            # Plain-alt fast-scan route for long non-E2 split launches (max_chunks >= E2_PLAIN_ALT_MIN_CHUNKS):
+            # same rows and grid as off, wsw = 0, four zero tail words, no probe flag
+            assert max(bt.chunks) >= loader.E2_PLAIN_ALT_MIN_CHUNKS, name
+            assert auto.grid == off.grid and dual == plain, name
+            assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD, name
+            assert not auto.flags & loader.V6_FLAG_E2_PROBE, name
+            assert list(
+                w[at - (len(w_off) - 4 * off.num_items - off.grid - 1) : at]
+            ) == list(w_off[4 * off.num_items + off.grid + 1 :]), name
+            continue
+        assert w[at] >= loader.E2_WSW_MIN and auto.grid >= off.grid, name
+        # THE TABLE'S TAIL after the switch need: a whole-sequence dual table, or a split dual table with at least
+        # E2_SPLIT_PROBE_MIN_ROWS slow-gate rows, whose load model can force (``_e2_forces_of``) carries the probe's
+        # words (K, the forced time, the mode window of the longest sequence, the rows' load words: the table's last
+        # words) and its launch the probe flag; any other table four zero words (no window), no flag
+        slow_rows = [r for x in dual for r in x if r[1] >> shift == loader.E2_KIND_SLOW]
+        can_probe = all(r[2] == 0 for r in slow_rows) or (
+            len(slow_rows) >= loader.E2_SPLIT_PROBE_MIN_ROWS
+        )
+        loads = _e2_loads_of(w, auto.num_items, auto.grid, bt)
+        if can_probe and _e2_forces_of(loads, auto.grid):
+            probed += 1
+            loads[2:4] = _e2_window_of(cu, w[at])
+            assert list(w[at + 1 :]) == loads, name
+            assert len(w) == at + 5 + auto.grid * (w[at + 1] + 1), name
+            assert auto.flags & loader.V6_FLAG_E2_PROBE, name
+        else:
+            unprobed += 1
+            assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD, name
+            assert not auto.flags & loader.V6_FLAG_E2_PROBE, name
         assert list(
-            w[-1 - (len(w_off) - 4 * off.num_items - off.grid - 1) : -1]
+            w[at - (len(w_off) - 4 * off.num_items - off.grid - 1) : at]
         ) == list(w_off[4 * off.num_items + off.grid + 1 :]), name
         bt = loader._V6Batch(
             tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
@@ -1587,6 +1724,7 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
             ), name
             assert cuts[-1][0] + cuts[-1][1] >= bt.chunks[q], name
     assert seen, "no workload in the slow-gate band"
+    assert probed, (probed, unprobed)
 
 
 @pytest.mark.cpu_only
@@ -1647,7 +1785,24 @@ def test_the_whole_sequence_layout_of_its_classes(arch, monkeypatch):
                 )
                 assert launch.name == loader.e2_alt_program(arch)
                 dual, w = _e2_lists(launch)
-                assert w[-1] == (loader.E2_WHOLE_WSW if mode == "auto" else 0)
+                at = _e2_wsw_at(w, launch.num_items, launch.grid)
+                assert w[at] == (loader.E2_WHOLE_WSW if mode == "auto" else 0)
+                # the probe's words and flag where its load model can force: every class of H 80 (some CTA holds a
+                # slow-gate row beside another head's plan rows), not the class of H 24 (its slow-gate rows' CTAs hold
+                # no other head's rows: only a call whose every head is slow would force); the force table runs its
+                # slow rows whatever the gates: no probe, four zero words
+                loads = _e2_loads_of(w, launch.num_items, launch.grid, bt)
+                if mode == "auto" and heads == 80:
+                    assert _e2_forces_of(loads, launch.grid)
+                    assert list(w[at + 3 : at + 5]) == _e2_window_of(cu, w[at])
+                    assert launch.flags & loader.V6_FLAG_E2_PROBE
+                elif mode == "auto":
+                    assert heads == 24 and not _e2_forces_of(loads, launch.grid)
+                    assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD
+                    assert not launch.flags & loader.V6_FLAG_E2_PROBE
+                else:
+                    assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD
+                    assert not launch.flags & loader.V6_FLAG_E2_PROBE
                 slow = {}
                 for b, mine in enumerate(dual):
                     kept = [
@@ -1683,3 +1838,104 @@ def _e2_launch_h(lengths, H, arch, mode, hybrid, monkeypatch):
     return loader.prefill_v6_launch(
         cu, total_tokens=cu[-1], hybrid=hybrid, **_kw(H, arch)
     )
+
+
+# SEQUENCE SLOTS: batches of several cut sequences (the union's C rows and nearby shapes)
+SEQ_SLOT_BATCHES = [
+    (80, [36864, 28672]),
+    (10, [36864, 28672]),
+    (20, [36864, 28672]),
+    (40, [36864, 28672]),
+    (80, [28672, 36864]),
+    (80, [32768, 32768]),
+    (96, [24576, 24576]),
+    (64, [36864, 16384, 12288]),
+    (80, [20000, 20000, 20000]),
+]
+
+
+def _seq_slot_cases(arch):
+    for H, lengths in SEQ_SLOT_BATCHES:
+        yield H, lengths, SMS[arch]
+    rng = random.Random(31 + len(arch))
+    for _ in range(60):
+        N = rng.choice((2, 2, 3, 4))
+        H = rng.choice((8, 10, 20, 40, 64, 80, 96, 128))
+        sm = rng.choice((SMS[arch], 132, 148, 152))
+        yield H, [rng.randrange(4096, 40000) for _ in range(N)], sm
+
+
+@pytest.mark.usefixtures("plan_alone")
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_cut_batches_take_the_sequence_slots(arch, monkeypatch):
+    """SEQUENCE SLOTS: a pick that cuts every sequence of a batch of two or more (V8-BAL slots or spans) runs one slot size for all
+    sequences, one full slot of one sequence per CTA (its cut-0 pieces
+    first) and the remainders on the last CTA: every chunk of every (sequence, head) exactly once, at most one cut
+    piece per CTA but the last, the grid within the SM count, the near-start rule; the native chooser launches the
+    Python plan bit for bit, and SEQ_SLOTS_MODE "off" keeps the pick's plan."""
+    native = loader._v6_native_module()
+    taken = 0
+    for H, lengths, sm in _seq_slot_cases(arch):
+        cu = _cu(lengths)
+        batch = loader._v6_batch(cu, H, N_HH, sm, arch, None)
+        bt = loader._V6Batch(*batch)
+        pick = loader._v6_choose(bt)
+        name, plan, sq = loader._v6_reference_sq(*batch)
+        wide = len(lengths) > 1 and all(
+            isinstance(pick, loader._V6Split) and pick.dec[c][0] != 1 for c in bt.chunks
+        )
+        if (H, lengths) in SEQ_SLOT_BATCHES and sm == SMS[arch]:
+            assert sq, (H, lengths, sm)
+        if not sq:
+            assert plan == pick.plan(), (H, lengths, sm)
+            continue
+        assert wide, (H, lengths, sm)
+        taken += 1
+        assert plan.split and 1 <= plan.grid <= sm
+        ctas = _cta_lists(plan)
+        covered = {}
+        slot = -plan.rows[0][3]
+        for b, rows in enumerate(ctas):
+            kinds = [r[2] != 0 for r in rows]
+            assert kinds == sorted(kinds), (H, lengths, b)
+            if b < plan.grid - 1:
+                assert sum(kinds) <= 1 and len({r[0] for r in rows}) == 1, (
+                    H,
+                    lengths,
+                    b,
+                )
+            for q, h, cut, span in rows:
+                assert span == -slot and 0 <= cut < bt.chunks[q]
+                covered.setdefault((q, h), []).append(cut)
+        for q, chunks in enumerate(bt.chunks):
+            pad = loader.split_align(N_HH) * (-(-chunks // loader.split_align(N_HH)))
+            for h in range(H):
+                # the pieces of (q, h) start at 0 and at the slot boundaries inside the head
+                want = [0] + [
+                    k * slot - h * pad
+                    for k in range(1, (H * pad) // slot + 1)
+                    if h * pad < k * slot < h * pad + chunks
+                ]
+                assert sorted(covered[(q, h)]) == want, (H, lengths, q, h)
+        assert not loader.prefill_v6_record_cuts(cu, **_kw(H, arch, sm))
+        if native is not None:
+            loader.clear_plan_caches()
+            assert loader.prefill_v6_plan(cu, **_kw(H, arch, sm)) == plan
+            launch = _native_launch(cu, H, arch, sm, cu[-1])
+            assert launch.candidate == name + "/sq" and launch.flags == 0
+            words = array.array("i", launch.words).tolist()
+            assert words == list(loader.v6_item_words(arch, plan, cu))
+            hybrid = loader.prefill_v6_launch(
+                cu, total_tokens=cu[-1], hybrid=True, **_kw(H, arch, sm)
+            )
+            assert hybrid[:6] == launch[:6] and hybrid.flags == 0
+        monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "off")
+        loader.clear_plan_caches()
+        assert loader._v6_reference_sq(*batch)[1:] == (pick.plan(), False)
+        if native is not None:
+            assert loader.prefill_v6_plan(cu, **_kw(H, arch, sm)) == pick.plan()
+            assert not _native_launch(cu, H, arch, sm, cu[-1]).candidate.endswith("/sq")
+        monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "auto")
+        loader.clear_plan_caches()
+    assert taken >= len(SEQ_SLOT_BATCHES), taken

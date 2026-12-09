@@ -1,0 +1,164 @@
+# Copyright (c) 2026 by FlashInfer team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The bounded FP32-pool fit of the BF16 affine split cost model (CPU; no GPU needed).
+
+A bounded call on an FP32 state pool without checkpoint rows takes the
+``lower_bound_fp32_pool`` model (``_affine_bf16_model_kind``). Its composite
+estimate adds the scan of ``AFFINE_SCAN_MODEL_US``: one window per window of
+the sequence with the most windows, on the scan body with the cheapest
+modelled window at the call's load (``_affine_scan_body``). The rows below are
+measured: CUDA-graph replays of the forced composite on each scan body, and of
+the composite against the sequential body, in microseconds on B200 and GB300.
+"""
+
+import pytest
+
+import flashinfer.cake_kda_tf32_runtime as runtime
+
+PARTS = [
+    pytest.param("sm_100a", 148, id="sm_100a-148"),
+    pytest.param("sm_103a", 152, id="sm_103a-152"),
+]
+
+# (sequences, heads, scan route): the body the scan takes at a load. None is
+# the row-per-warp body (32 CTAs of 4 state rows per sequence-head); 12 and 16
+# route the banded bodies (11 CTAs of 12 rows, 8 CTAs of 16 rows). Measured
+# scan kernel us of the forced composite, row-per-warp / route 12 / route 16:
+#
+#   shape        B200                  GB300
+#   1x8192 H4    41.2 / 49.7 / 56.4    38.0 / 47.1 / 53.1
+#   1x8192 H8    37.0 / 29.1 / 32.5    35.3 / 29.0 / 31.9
+#   2x4096 H8    36.3 / 22.6 / 17.1    35.2 / 21.9 / 17.3
+#   1x8192 H24   33.2 / 14.2 / 16.9    30.4 / 13.4 / 15.8
+#   1x8192 H32   27.6 / 11.6 / 10.4    24.6 / 11.0 / 9.9
+BODIES = [
+    pytest.param(1, 4, None, id="1x-h4"),
+    pytest.param(1, 8, 12, id="1x-h8"),
+    pytest.param(2, 8, 16, id="2x-h8"),
+    pytest.param(1, 24, 12, id="1x-h24"),
+    pytest.param(1, 32, 16, id="1x-h32"),
+]
+
+# (lengths, heads, composite is faster). Measured composite / sequential, us:
+#
+#   shape        B200              GB300
+#   1x2048 H1    67.1 / 78.4       64.2 / 74.6
+#   1x2304 H4    69.9 / 83.0       67.4 / 84.0
+#   1x2048 H8    67.0 / 74.7       63.3 / 71.5
+#   2x2048 H8    72.3 / 75.0       67.0 / 71.9
+#   4x3072 H4    90.1 / 112.4      83.2 / 107.9
+#   1x2560 H16   76.0 / 91.1       70.2 / 87.4
+#   1x8192 H24   207.9 / 277.2     194.3 / 264.6
+#   1x1536 H8    63.4 / 58.6       60.3 / 56.2
+#   2x1024 H8    63.9 / 43.4       60.2 / 41.3
+#   1x2048 H32   100.1 / 77.0      93.2 / 73.7
+DECISIONS = [
+    pytest.param((2048,), 1, True, id="1x2048-h1"),
+    pytest.param((2304,), 4, True, id="1x2304-h4"),
+    pytest.param((2048,), 8, True, id="1x2048-h8"),
+    pytest.param((2048,) * 2, 8, True, id="2x2048-h8"),
+    pytest.param((3072,) * 4, 4, True, id="4x3072-h4"),
+    pytest.param((2560,), 16, True, id="1x2560-h16"),
+    pytest.param((8192,), 24, True, id="1x8192-h24"),
+    pytest.param((1536,), 8, False, id="1x1536-h8"),
+    pytest.param((1024,) * 2, 8, False, id="2x1024-h8"),
+    pytest.param((2048,), 32, False, id="1x2048-h32"),
+]
+
+
+def test_model_kind_follows_the_gate_state_and_rows() -> None:
+    kind = runtime._affine_bf16_model_kind
+    assert (
+        kind(unbounded_softplus=False, fp32_indexed_state=True, checkpoints=False)
+        == "lower_bound_fp32_pool"
+    )
+    assert (
+        kind(unbounded_softplus=False, fp32_indexed_state=True, checkpoints=True)
+        == "lower_bound"
+    )
+    assert (
+        kind(unbounded_softplus=False, fp32_indexed_state=False, checkpoints=False)
+        == "lower_bound"
+    )
+    assert (
+        kind(unbounded_softplus=True, fp32_indexed_state=True, checkpoints=False)
+        == "unbounded_softplus"
+    )
+
+
+def test_scan_model_prices_the_routed_bodies() -> None:
+    # The row-per-warp body and every banded body of the head-count routes.
+    for arch, (_, windows) in runtime.AFFINE_SCAN_MODEL_US.items():
+        routed = {
+            ctas
+            for by_heads in runtime._kda_registry._RENDERED_HEAD_ROUTES[arch].values()
+            for _, ctas in by_heads.values()
+        }
+        assert set(windows) == routed | {32}, arch
+
+
+@pytest.mark.parametrize(("arch", "sm_count"), PARTS)
+@pytest.mark.parametrize(("sequences", "heads", "route_heads"), BODIES)
+def test_scan_takes_the_measured_fastest_body(
+    arch, sm_count, sequences, heads, route_heads
+) -> None:
+    body, window_us = runtime._affine_scan_body(
+        arch, num_sequences=sequences, num_heads=heads, sm_count=sm_count
+    )
+    assert body == route_heads
+    assert window_us is not None and window_us > 0
+
+
+def test_scan_without_a_model_keeps_the_head_count() -> None:
+    body = runtime._affine_scan_body
+    assert body(None, num_sequences=2, num_heads=8, sm_count=148) == (8, None)
+    assert body("sm_90a", num_sequences=1, num_heads=16, sm_count=132) == (16, None)
+
+
+@pytest.mark.parametrize(("arch", "sm_count"), PARTS)
+@pytest.mark.parametrize(("lengths", "heads", "composite"), DECISIONS)
+def test_fp32_pool_model_picks_the_measured_faster_schedule(
+    arch, sm_count, lengths, heads, composite
+) -> None:
+    estimate = runtime._affine_bf16_split_estimate_us(
+        sequence_lengths=lengths,
+        num_heads=heads,
+        sm_count=sm_count,
+        checkpoints=False,
+        gate_kind="lower_bound_fp32_pool",
+        gpu_arch=arch,
+    )
+    assert estimate is not None
+    composite_us, sequential_us = estimate
+    assert (composite_us < sequential_us) == composite, estimate
+
+
+@pytest.mark.parametrize(("arch", "sm_count"), PARTS)
+def test_unscanned_kinds_keep_their_estimates(arch, sm_count) -> None:
+    # The fixed part of the other kinds covers their scan: one wave of 8-chunk
+    # windows costs the fixed part plus eight window chunks.
+    for kind in ("lower_bound", "unbounded_softplus"):
+        assert kind not in runtime.AFFINE_SCANNED_MODEL_KINDS
+        fixed, per_chunk, _, _ = runtime.AFFINE_BF16_COST_MODEL_US[(arch, kind)]
+        estimate = runtime._affine_bf16_split_estimate_us(
+            sequence_lengths=(2048,),
+            num_heads=8,
+            sm_count=sm_count,
+            checkpoints=False,
+            gate_kind=kind,
+            gpu_arch=arch,
+        )
+        assert estimate is not None
+        assert estimate[0] == pytest.approx(fixed + 8 * per_chunk)

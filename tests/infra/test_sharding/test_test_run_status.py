@@ -100,10 +100,6 @@ def test_worker_missing_before_python_starts_prevents_publication(
         ("torchrun", "crash"),
         ("torchrun", "skip"),
         ("mpi", "assertion"),
-        ("multi_node", "passed"),
-        ("multi_node", "assertion"),
-        ("multi_node", "collection"),
-        ("multi_node", "crash"),
     ],
 )
 def test_communication_wrappers_report_execution_outcomes(
@@ -122,10 +118,6 @@ def test_communication_wrappers_report_execution_outcomes(
             "task_test_multi_gpu_comm_kernels.sh",
             "tests/comm/test_allreduce_unified_api.py",
         ),
-        "multi_node": (
-            "task_test_multi_node_comm_kernels.sh",
-            "tests/comm/test_mnnvl_memory.py",
-        ),
     }[route]
     # Run the production wrappers and shared launcher, replacing only GPU setup
     # and distributed executables. The fake launchers run real pytest workers
@@ -140,6 +132,9 @@ def test_communication_wrappers_report_execution_outcomes(
         "test_run_status.py",
     ]:
         shutil.copy(ROOT / "scripts" / "infra" / name, scripts / name)
+    (scripts / "task_run_unit_tests.sh").write_text(
+        f'#!/bin/bash\nexec "{sys.executable}" "{ROOT}/scripts/infra/unit_test_runner.py" run "$@"\n'
+    )
     (scripts / "setup_test_env.sh").write_text(
         "install_and_verify() { :; }\nsetup_moe_ep_test_env() { :; }\n"
     )
@@ -218,14 +213,40 @@ def test_communication_wrappers_report_execution_outcomes(
             stream.write(
                 '\nimport os\nassert "FAIL_ON_DISTRIBUTED_SKIP" not in os.environ\n'
             )
+    if (tmp_path / "conftest.py").exists():
+        shutil.move(tmp_path / "conftest.py", test_file.parent / "conftest.py")
+    launcher = "mpi" if route == "mpi" else "torchrun"
+    architecture = ", architecture=107" if route == "mega" else ""
+    with test_file.open("a") as stream:
+        stream.write(
+            f"\nimport pytest\npytestmark = pytest.mark.gpu_resources(count=4, launcher={launcher!r}, ranks=4{architecture})\n"
+        )
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     for name in ["mpirun", "torchrun"]:
         executable = fake_bin / name
         executable.write_text(
-            "#!/bin/sh\n"
-            + ('shift\npython "$@"\n' if name == "torchrun" else 'shift 2\n"$@"\n')
-            + 'status=$?\n[ "$status" -eq 0 ] && exit 0\nexit 1\n'
+            f"#!{sys.executable}\n"
+            + r"""
+import os, subprocess, sys
+args = sys.argv[1:]
+if args[0] == "-np":
+    count = int(args[1]); command = args[2:]; mpi = True
+else:
+    flag = next(arg for arg in args if arg.startswith("--nproc-per-node="))
+    count = int(flag.split("=")[1]); position = args.index("--module")
+    command = [sys.executable, "-m", *args[position + 1:]]; mpi = False
+children = []
+for rank in range(count):
+    env = dict(os.environ, LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(count))
+    if mpi:
+        env.update(OMPI_COMM_WORLD_RANK=str(rank), OMPI_COMM_WORLD_SIZE=str(count))
+    else:
+        env.update(RANK=str(rank), WORLD_SIZE=str(count))
+    children.append(subprocess.Popen(command, env=env))
+statuses = [child.wait() for child in children]
+raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
+"""
         )
         executable.chmod(0o755)
     env = dict(os.environ)
@@ -240,6 +261,8 @@ def test_communication_wrappers_report_execution_outcomes(
         JUNIT_DIR=str(tmp_path / "junit"),
         UNIT_TEST_RUN_STATUS_DIR=str(tmp_path / "status"),
         TEST_PATH=test_path,
+        CUDA_VISIBLE_DEVICES="0,1,2,3",
+        PYTHONPATH=str(ROOT) + os.pathsep + str(tmp_path),
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         PYTEST_ADDOPTS="",
     )
@@ -263,13 +286,17 @@ def test_communication_wrappers_report_execution_outcomes(
         assert report["complete"] is True
         assert report["tests_executed"] == 0
     elif outcome in ("oom", "missing_jit_cache"):
-        assert (tmp_path / "runtime-error-reached").exists()
+        assert list(tmp_path.rglob("runtime-error-reached"))
         assert report["complete"] is True
         assert report["infrastructure_errors"] == []
         strict = route == "mega"
         assert result.returncode == int(strict), result.stdout + result.stderr
         assert report["tests_executed"] == int(strict)
-        [junit] = (tmp_path / "junit").glob("*.xml")
+        [junit] = [
+            path
+            for path in (tmp_path / "junit").rglob("*.xml")
+            if path.with_suffix(".meta.json").exists()
+        ]
         [case] = ET.parse(junit).iter("testcase")
         assert case.find("failure" if strict else "skipped") is not None
     else:
@@ -358,3 +385,89 @@ def test_setup_failure_leaves_wrapper_report_incomplete(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stdout + result.stderr
     report = json.loads((tmp_path / "status/script-result.json").read_text())
     assert report["complete"] is False
+
+
+@pytest.mark.parametrize("state", ["passed", "incomplete", "missing"])
+def test_native_wrapper_receipt_retains_coordinator_completeness(tmp_path, state):
+    assert command(tmp_path, "begin").returncode == 0
+    receipt = command(tmp_path, "start").stdout.strip()
+    summary = tmp_path / "run-summary.json"
+    if state != "missing":
+        summary.write_text(
+            json.dumps(
+                dict(
+                    complete=state == "passed",
+                    synthetic=0,
+                    infrastructure_errors=[],
+                    outcomes=dict(passed=2, failed=0),
+                )
+            )
+        )
+    result = command(
+        tmp_path,
+        "native",
+        "--receipt",
+        receipt,
+        "--summary",
+        str(summary),
+        "--status",
+        "0",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        command(tmp_path, "finish", "--receipt", receipt, "--status", "0").returncode
+        == 0
+    )
+    assert command(tmp_path, "complete", "--status", "0").returncode == 0
+    report = json.loads((tmp_path / "script-result.json").read_text())
+    assert report["complete"] is (state == "passed")
+    assert report["tests_executed"] == (0 if state == "missing" else 2)
+
+
+@pytest.mark.parametrize(
+    "outcomes,synthetic,failures,executed",
+    [
+        (None, 0, [], 0),
+        (
+            {"passed": 2, "failed": 3, "skipped": 4},
+            6,
+            [{"synthetic": True}, {"synthetic": True}, {"synthetic": False}],
+            3,
+        ),
+    ],
+)
+def test_native_receipt_rejects_malformed_outcomes_and_counts_only_execution(
+    tmp_path, outcomes, synthetic, failures, executed
+):
+    command(tmp_path, "begin")
+    receipt = command(tmp_path, "start").stdout.strip()
+    summary = tmp_path / "summary.json"
+    summary.write_text(
+        json.dumps(
+            dict(
+                complete=False,
+                synthetic=synthetic,
+                infrastructure_errors=[],
+                outcomes=outcomes,
+                failed_nodes=failures,
+            )
+        )
+    )
+    result = command(
+        tmp_path,
+        "native",
+        "--receipt",
+        receipt,
+        "--summary",
+        str(summary),
+        "--status",
+        "1",
+    )
+    assert result.returncode == 0, result.stderr
+    worker = json.loads(
+        (Path(receipt).with_suffix("") / "worker-native.json").read_text()
+    )
+    assert worker["tests_executed"] == executed
+    if outcomes is None:
+        assert worker["complete"] is False
+        assert worker["infrastructure_errors"] == ["missing or invalid native summary"]

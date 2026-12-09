@@ -518,7 +518,9 @@ class CuteDslFusedMoERunner(TunableRunner):
         output_dtype: Output data type (default: torch.bfloat16).
         use_per_token_activation: Whether inputs include per-token row scales
             for GEMM1.
-        use_cuda_graph: Whether autotuning profiles CUDA Graph replay.
+        use_cuda_graph: Whether autotuning profiles CUDA Graph replay. When
+            ``None`` (default), enables CUDA Graph replay for ``swap_ab=True``
+            and keeps eager profiling otherwise.
         localized_weights: Optional per-locality-domain weight shards.
         localized_streams: One green-context stream per localized shard.
         localized_sm_count: SM count assigned to each localized shard.
@@ -554,7 +556,7 @@ class CuteDslFusedMoERunner(TunableRunner):
         clamped_relu2_limit: Optional[torch.Tensor] = None,
         use_per_token_activation: bool = False,
         quant_mode: str = "w4a4",
-        use_cuda_graph: bool = False,
+        use_cuda_graph: Optional[bool] = None,
         localized_weights: Optional[list] = None,
         localized_streams: Optional[list] = None,
         localized_sm_count: Optional[int] = None,
@@ -606,7 +608,9 @@ class CuteDslFusedMoERunner(TunableRunner):
         self.use_per_token_activation = use_per_token_activation
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
-        self.use_cuda_graph = use_cuda_graph
+        self.use_cuda_graph = (
+            bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
+        )
         self.localized_weights = localized_weights
         self.localized_streams = localized_streams
         self.localized_sm_count = localized_sm_count
@@ -733,8 +737,11 @@ class CuteDslFusedMoERunner(TunableRunner):
             # CuteDslFusedMoERunner.tuning_config; flushing L2
             # between profile iterations yields autotune timings
             # representative of production cold-cache conditions.
+            # SwapAB defaults to CUDA-graph replay so eager host-enqueue
+            # latency cannot exhaust delay_kernel(5000 us) mid-loop and
+            # flatten tactic timings across routing tile sizes.
             use_cold_l2_cache=True,
-            use_cuda_graph=use_cuda_graph,
+            use_cuda_graph=self.use_cuda_graph,
         )
 
     def _localization_signature(self) -> tuple:

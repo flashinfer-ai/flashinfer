@@ -20,6 +20,8 @@ import warnings
 from types import SimpleNamespace
 
 import pytest
+
+from tests.comm.test_helpers.distributed import gpu_cases
 import torch
 import torch.distributed as dist
 
@@ -2964,59 +2966,68 @@ def _run_multi_rank(body_name, world_size, arg, timeout=300, allow_skip=False):
 # ---- multi-rank tests ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 6, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 6, 8]))
 def test_correctness_forced_nvlink(world_size):
     # forced NVLink: skips (not silently passes via NCCL) on non-NVLink boxes
     _run_multi_rank("_correctness_body", world_size, "nvlink", allow_skip=True)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_forced_portable_nvlink_kernel():
     _run_multi_rank("_portable_kernel_body", 2, None, allow_skip=True)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_portable_nvlink_mixed_rank_alignment():
     _run_multi_rank("_mixed_alignment_body", 2, None, allow_skip=True)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("shape", [(1, 11, 24, 16), (1, 19, 6, 7)])
 def test_portable_nvlink_mixed_rank_capacity(shape):
     _run_multi_rank("_mixed_capacity_body", 2, shape, allow_skip=True)
 
 
-@pytest.mark.parametrize("world_size", [2, 3])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 3]))
 def test_correctness_forced_nccl(world_size):
     # W=3 also proves the NCCL backend covers world sizes the fused kernel
     # does not support.
     _run_multi_rank("_correctness_body", world_size, "nccl")
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_destination_passing_forced_nccl():
     _run_multi_rank("_destination_passing_body", 2, "nccl")
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_destination_passing_forced_nvlink():
     _run_multi_rank("_destination_passing_body", 2, "nvlink", allow_skip=True)
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_head_chunk_forced_nccl(world_size, dtype_name):
     _run_multi_rank("_head_chunk_body", world_size, ("nccl", dtype_name))
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_head_chunk_forced_nvlink():
     _run_multi_rank("_head_chunk_body", 2, ("nvlink", "bfloat16"), allow_skip=True)
 
 
 @pytest.mark.parametrize(
     ("world_size", "dtype_name"),
-    [
-        (2, "float16"),
-        (2, "bfloat16"),
-        (4, "bfloat16"),
-        (4, "float32"),
-        (8, "bfloat16"),
-    ],
+    gpu_cases(
+        [
+            (2, "float16"),
+            (2, "bfloat16"),
+            (4, "bfloat16"),
+            (4, "float32"),
+            (8, "bfloat16"),
+        ],
+        index=0,
+    ),
 )
 def test_correctness_forced_pcie(world_size, dtype_name):
     _run_multi_rank(
@@ -3233,7 +3244,7 @@ def _pcie_exchange_chunks_body(rank, world_size, group, route):
 
 
 @pytest.mark.parametrize("route", ["rdma", "p2p"])
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_correctness_forced_pcie_exchange_chunks(world_size, route):
     """A packed payload past the stride limit crosses both routes unchanged."""
     _run_multi_rank(
@@ -3245,7 +3256,7 @@ def test_correctness_forced_pcie_exchange_chunks(world_size, route):
     )
 
 
-@pytest.mark.parametrize("world_size", [2, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 8]))
 def test_correctness_forced_pcie_input_landing(world_size):
     """Direct-written input is bit-identical to the staged path it replaces."""
     _run_multi_rank(
@@ -3257,6 +3268,7 @@ def test_correctness_forced_pcie_input_landing(world_size):
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("bad_kind", ["noncontiguous", "indivisible_heads"])
 def test_pcie_p2p_validation_fail_stop_two_ranks(bad_kind):
     """The shared validators reject bad operands on the pcie path too, and the
@@ -3319,6 +3331,7 @@ def _pcie_native_validation_breaks_group_body(rank, world_size, group, _arg):
     return ("ok", world_size)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_pcie_native_validation_failure_breaks_group_rdma():
     _run_multi_rank(
         "_pcie_native_validation_breaks_group_body", 2, None, allow_skip=True
@@ -3371,7 +3384,7 @@ def _pcie_mixed_dtype_body(rank, world_size, group, _arg):
     return ("ok", world_size)
 
 
-@pytest.mark.parametrize("world_size", [2, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 8]))
 def test_correctness_forced_pcie_mixed_dtypes(world_size):
     """A BF16 communicator carrying a uint8 payload alongside its BF16 one."""
     _run_multi_rank(
@@ -3385,12 +3398,15 @@ def test_correctness_forced_pcie_mixed_dtypes(world_size):
 
 @pytest.mark.parametrize(
     ("world_size", "dtype_name"),
-    [
-        (2, "uint8"),
-        (4, "int8"),
-        (4, "float8_e4m3fn"),
-        (8, "float8_e5m2"),
-    ],
+    gpu_cases(
+        [
+            (2, "uint8"),
+            (4, "int8"),
+            (4, "float8_e4m3fn"),
+            (8, "float8_e5m2"),
+        ],
+        index=0,
+    ),
 )
 def test_correctness_forced_pcie_dtypes(world_size, dtype_name):
     """1-byte element types ride the byte-exact round trip; float32 runs the
@@ -3404,7 +3420,7 @@ def test_correctness_forced_pcie_dtypes(world_size, dtype_name):
     )
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_correctness_forced_pcie_rdma(world_size):
     """All-RDMA route forced by FLASHINFER_ULYSSES_PCIE_ROUTE=rdma."""
     _run_multi_rank(
@@ -3416,6 +3432,7 @@ def test_correctness_forced_pcie_rdma(world_size):
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 @pytest.mark.parametrize("seq", _LAYER_SEQ_LENS)
 def test_correctness_forced_pcie_layer_shapes(seq):
     """Layer-scale operands on the eight-rank preferred (all-RDMA) route."""
@@ -3428,6 +3445,7 @@ def test_correctness_forced_pcie_layer_shapes(seq):
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_correctness_forced_pcie_ws8_all_p2p():
     _run_multi_rank(
         "_pcie_correctness_body",
@@ -3438,6 +3456,7 @@ def test_correctness_forced_pcie_ws8_all_p2p():
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_correctness_forced_pcie_ws8_hybrid():
     _run_multi_rank(
         "_pcie_correctness_body",
@@ -3448,6 +3467,7 @@ def test_correctness_forced_pcie_ws8_hybrid():
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_pcie_explicit_device_does_not_depend_on_current_device():
     _run_multi_rank(
         "_pcie_correctness_body",
@@ -3458,6 +3478,7 @@ def test_pcie_explicit_device_does_not_depend_on_current_device():
     )
 
 
+@pytest.mark.gpu_resources(count=3)
 def test_api_auto_ws3_falls_back_to_nccl():
     # 3 is not a fused-kernel world size: auto must fall back and say why.
     results = _run_multi_rank("_api_body", 3, "auto")
@@ -3466,6 +3487,7 @@ def test_api_auto_ws3_falls_back_to_nccl():
         assert reason is not None and "world size 3" in reason
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_api_forced_nccl_reason_is_none():
     results = _run_multi_rank("_api_body", 2, "nccl")
     for _rank, (_kind, (backend, reason)) in results.items():
@@ -3473,18 +3495,22 @@ def test_api_forced_nccl_reason_is_none():
         assert reason is None
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_nondefault_stream_forced_nvlink():
     _run_multi_rank("_stream_body", 2, "nvlink", allow_skip=True)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_nondefault_stream_forced_nccl():
     _run_multi_rank("_stream_body", 2, "nccl")
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_op_divisibility_enforced_two_ranks():
     _run_multi_rank("_divisibility_body", 2, None)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("kind", ["missing_nvlink", "probe_error"])
 def test_topology_fallback_supported_ws_never_touches_ipc_jit(kind):
     # fallback driven by *topology* (not an unsupported world size) at W=2,
@@ -3492,6 +3518,7 @@ def test_topology_fallback_supported_ws_never_touches_ipc_jit(kind):
     _run_multi_rank("_topology_fallback_body", 2, kind)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "fault", ["malloc", "get_handle", "open", "init", "jit", "sync_after_init"]
 )
@@ -3503,6 +3530,7 @@ def test_init_fault_one_rank(fault, requested):
     _run_multi_rank("_init_fault_body", 2, (fault, requested))
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -3524,6 +3552,7 @@ def test_close_fault_scenarios(scenario):
     _run_multi_rank("_close_fault_body", 2, scenario, allow_skip=True)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("requested", ["nvlink", "auto"])
 @pytest.mark.parametrize(
     "cleanup_fault", ["oneshot_close_rank1", "persistent_free_rank1"]
@@ -3536,6 +3565,7 @@ def test_init_cleanup_fault(cleanup_fault, requested):
     _run_multi_rank("_init_cleanup_fault_body", 2, (cleanup_fault, requested))
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "scenario",
     ["ctx_exit", "ctx_body_raises", "repeat", "double_close", "raw_shape_reject"],
@@ -3568,11 +3598,13 @@ def _gloo_group_body(rank, world_size, group, backend):
         return ("ok", backend)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("backend", ["nvlink", "nccl"])
 def test_gloo_group_rejected_before_ipc(backend):
     _run_multi_rank("_gloo_group_body", 2, backend)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "kind", ["invalid_one_rank", "inconsistent", "kernel_mismatch"]
 )
@@ -3580,6 +3612,7 @@ def test_config_fault_collective_safe(kind):
     _run_multi_rank("_config_fault_body", 2, kind)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("mode", ["explicit", "bare", "switch", "unset_current"])
 def test_device_contract(mode):
     # per-rank cuda:rank devices are legitimate and must not be rejected by
@@ -3595,6 +3628,7 @@ def test_device_contract(mode):
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_group_backend_none_supports_cuda_alltoall():
     # init_process_group(backend=None) reports "undefined" from get_backend
     # but carries a ProcessGroupNCCL for CUDA: the capability check must
@@ -3625,5 +3659,6 @@ def _ipc_gather_count_body(rank, world_size, group, _arg):
     return ("ok", n_after_create)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_ipc_create_gathers_once():
     _run_multi_rank("_ipc_gather_count_body", 2, None)

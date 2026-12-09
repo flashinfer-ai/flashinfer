@@ -257,7 +257,7 @@ def test_a16_batch_invariant_batches_plans_and_graphs(
                     graph.reset()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind,early", CLASSES)
 def test_a16_batch_invariant_expert_parallel(kind, early):
     from flashinfer import moe_ep

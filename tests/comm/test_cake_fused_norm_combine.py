@@ -436,6 +436,7 @@ def _exported_eight_gpu_node() -> bool:
     return len(capabilities) == 1 and capabilities.issubset(api.SUPPORTED_CAPABILITIES)
 
 
+@pytest.mark.gpu_resources(count=8)
 @pytest.mark.skipif(
     not _exported_eight_gpu_node(),
     reason="requires eight SM100 or eight SM103 GPUs on one node",

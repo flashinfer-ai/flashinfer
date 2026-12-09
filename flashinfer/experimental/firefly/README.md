@@ -59,7 +59,7 @@ H / 2 output columns) in die 0's memory and the second half in die 1's, as
 `[2, E, N / 2, ...]` tensors in one virtual address range
 (`weights.localize_weights`; N a multiple of 512, else that GEMM keeps the
 ordinary layout): `"split"` (or `True`) as their only copy, `"copy"` next to
-the ordinary weights. Where `schedule_sm107.die_schedule` holds, the grouped
+the ordinary weights. Where `schedule_die.die_schedule` holds, the grouped
 GEMMs read that layout and run each half's tiles on the SMs of the die that holds
 it (the die of each SM is probed once per device, `locality.sm_table`), with
 the same output bits: on short batches whose expected weight bytes reach
@@ -71,9 +71,9 @@ The short batches' GEMMs by die take one 128-row weight block per tile, not
 the weight pairs of the ordinary weights (`schedule_sm107.weight_pair_gate_up`,
 `weight_pair_down`: 0.92-1.01x the time of the pairs at M = 1-2048, geometric
 mean 0.98), and at H >= 4096 size their stages for the 327 KB
-of shared memory a CTA can use on SM107 (`schedule_sm107.die_cta_smem`; with
+of shared memory a CTA can use on SM107 (`schedule_die.die_cta_smem`; with
 the fused finalize only the gate/up, from H 5120): up to 0.94x the time. So
-do the long batches' 1-CTA down GEMMs by die (`schedule_sm107.die_long_down_smem`;
+do the long batches' 1-CTA down GEMMs by die (`schedule_die.die_long_down_smem`;
 fused at bn 256), and at H >= 4096 after a 1-CTA gate/up the down runs 1-CTA
 rather than as CTA pairs (`die_long_down`): 0.95-0.985x at M = 1024-8192.
 With `"copy"` every other kernel reads the ordinary weights, so no batch size
@@ -81,7 +81,7 @@ is slower; the cost is twice the weight memory. With `"split"` (one copy) the
 other kernels read the split layout, each tile from one die's memory, half the
 CTAs from the other die's: so the short batches always run by die
 (`die_schedule(split)`), the unit direct path keeps only about one wave of CTAs
-(`schedule_sm107.split_direct`, else the grouped path; the per-token direct
+(`schedule_die.split_direct`, else the grouped path; the per-token direct
 path of 512 <= I <= 768 has no such limit: with split weights, H >= 3840 at
 I = 768, it stays direct through M = 4 whatever its CTA count), and experts
 under 4 MiB keep the ordinary layout (`split_layout`; theirs would be 2-19%
@@ -89,6 +89,41 @@ slower at M = 4-32). On the test set's six shapes with experts of at least 4 MiB
 is 0.894-0.896x the time of the ordinary weights (geometric mean over M = 1-16384;
 per-token and per-tensor, both finalize settings), at most 1.021x. Elsewhere
 `localize` is ignored; the default is `False`.
+
+On SM100 / SM103 GPUs whose driver reports two locality domains (GB200 and
+GB300 do; reading them needs cuda-bindings 13.4 or later) `localize` takes the
+same layouts. There a die's own memory answers sooner but streams no faster, so
+only the long batches of experts of at least 4 MiB run by die
+(`schedule_die.long_by_die`: the token-major GEMMs, the CTA pairs and the
+weight-major down, with the tiles of the ordinary weights; the gate/up of a
+non-gated activation from 128 routes per expert reads the split layout
+off-die). The traffic between the dies' L2 caches then
+nearly vanishes and at the power limit the SM clock runs higher (8-27% at the
+same power). With `"split"`, on the test set's six shapes with experts of at
+least 4 MiB at M = 2048-16384, the time against the ordinary weights
+(per-token and per-tensor, both finalize settings):
+
+| GPU | short bursts | at the power limit |
+|---|---|---|
+| GB300 | 0.94-0.995x (Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x) | 0.93-0.999x |
+| GB200 | 0.90-1.00x | 0.90-1.00x |
+
+The short batches and the direct path read the split layout off-die (the
+direct path's CTAs alternate between the two halves): 0.99-1.01x at
+M = 8-1024, at M <= 4 up to 1.025x (Nemotron 3 Ultra at M = 1; Qwen3.8-2.4T
+at M = 4 1.01x); `"copy"` leaves them on the ordinary weights, for twice the
+weight memory.
+
+So on SM100 / SM103 `localize` pays where the long batches carry the time:
+experts of at least 4 MiB (`DIE_LARGE_EXPERT`; smaller ones keep the ordinary
+layout and gain nothing), batches long enough for the long-batch path
+(`schedule.select_schedule`: M x topk >= 8192 and enough routes per expert;
+M >= 2048 on the test shapes), and most where the GPU runs at its power
+limit (sustained large batches, as in prefill; geometric mean 0.955-0.97x
+over the cells that reach the power limit, M >= 2048 and a few at 1024;
+over all M = 1-16384 in short bursts 0.993-0.997x). A workload that is
+mostly M <= 4 (decode) gains nothing and pays up to 2.5% with `"split"`;
+`"copy"` avoids that if the memory is there.
 
 A requested layout is not guaranteed on SM107 either: where the SM-to-die
 probe fails (`locality.sm_table` returns None) the view keeps the ordinary
@@ -155,7 +190,8 @@ before any capture, or it raises `RuntimeError`.
 | --- | --- |
 | `moe.py` | `CuteMoE`: plans, workspace and launch sequence |
 | `schedule.py` | the schedule rules (tuned on SM100): path and tiles per batch size (`select_schedule`), CTA pairs, L2 hints, tile claiming |
-| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits, the die schedule |
+| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits |
+| `schedule_die.py` | the die schedule over weights split on the dies' memory (`DieRules`: SM107's and SM100 / SM103's decisions) |
 | `router.py` | `SelectExperts`: reads the routing, counts and ranks the routes per expert |
 | `placement.py` | `ScanCounts` (long batches), L2 prefetch |
 | `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies |
@@ -164,8 +200,8 @@ before any capture, or it raises `RuntimeError`.
 | `quantize.py` | `RouteInput` (M <= 4) |
 | `reduce.py` | `ReduceRoutes`: the unfused finalize |
 | `activation.py` | the activations, accepting FlashInfer's `ActivationConfig` objects |
-| `weights.py` | weight quantization and the weight view (`localize_weights`: SM107 split copies) |
-| `locality.py`, `probe.py` | SM107 locality domains: the split allocation, its placement check, the SM-to-die probe |
+| `weights.py` | weight quantization and the weight view (`localize_weights`: split copies on two-domain GPUs) |
+| `locality.py`, `probe.py` | locality domains (SM107; SM100 / SM103 where the driver reports two): the split allocation, its placement check, the SM-to-die probe |
 | `HANDWRITTEN_PTX.md` | where the kernels use inline PTX and why |
 
 `gemm.py` sets `.maxnreg` on the grouped GEMM through CuTe DSL's private

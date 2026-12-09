@@ -209,6 +209,7 @@ def _assert_dequant_close(
         (True, 1, 32808, 24, "no exact CTA partition"),
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_group_fp8_quant(
     use_oneshot: bool,
     token_num: int,
@@ -313,6 +314,7 @@ def test_mnnvl_allreduce_group_fp8_quant(
 
 @pytest.mark.parametrize("use_oneshot", [True, False])
 @pytest.mark.parametrize("launch_with_pdl", [False, True])
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_group_fp8_cuda_graph_replay(
     use_oneshot: bool, launch_with_pdl: bool
 ) -> None:

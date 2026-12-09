@@ -790,7 +790,20 @@ CASES += [
 ]
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            *case.values,
+            marks=[
+                *case.marks,
+                pytest.mark.gpu_resources(count=case.values[0].ep_size),
+            ],
+            id=case.id,
+        )
+        for case in CASES
+    ],
+)
 def test_nvlink_one_sided(case: Case) -> None:
     _assert_results(case, _run(case))
 

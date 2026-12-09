@@ -147,17 +147,22 @@ def _cga_policy_predicate(policy, dim_x, dim_y, x, y):
 
 def union_cga_policies(*policies):
     """Union task owners without counting a CTA once per logical operand."""
-    members = set()
-    for policy in policies:
-        members.update(policy if isinstance(policy, tuple) else (policy,))
+    # Kernel tracing reaches this under trace-time conditions inside runtime
+    # loops, where newer DSLs reject container mutation; build new sets instead.
+    members = frozenset(
+        member
+        for policy in policies
+        for member in (policy if isinstance(policy, tuple) else (policy,))
+    )
     if CgaPolicy.ALL in members:
         return CgaPolicy.ALL
     # These subsets are independent of the active preferred/fallback shape.
     if CgaPolicy.MCAST_B in members:
-        members.discard(CgaPolicy.MCAST_SFB)
+        members = members - {CgaPolicy.MCAST_SFB}
     if CgaPolicy.MCAST_B in members and CgaPolicy.ATOM_LEADER in members:
-        members.difference_update((CgaPolicy.MCAST_B, CgaPolicy.ATOM_LEADER))
-        members.add(CgaPolicy.TMA_B_OR_FULL_OWNER)
+        members = (members - {CgaPolicy.MCAST_B, CgaPolicy.ATOM_LEADER}) | {
+            CgaPolicy.TMA_B_OR_FULL_OWNER
+        }
     if not members:
         return ()
     if len(members) == 1:

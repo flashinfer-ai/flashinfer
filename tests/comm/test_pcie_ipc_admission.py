@@ -25,10 +25,12 @@ from flashinfer.comm.pcie_ipc_ar import PcieIpcAllReduceWorkspace
 from tests.comm.test_pcie_ipc_all_reduce import multi_process_parallel
 
 
-def _admission_worker(world_size: int, rank: int, port: int, scenario: str) -> None:
+def _admission_worker(
+    world_size: int, rank: int, init_method: str, scenario: str
+) -> None:
     dist.init_process_group(
         backend="gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=20),

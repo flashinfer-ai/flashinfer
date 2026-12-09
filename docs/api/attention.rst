@@ -145,6 +145,7 @@ Batch Prefill/Append Attention
     :toctree: ../generated
 
     cudnn_batch_prefill_with_kv_cache
+    deco_fp8_attention
     trtllm_batch_context_with_kv_cache
     trtllm_ragged_attention_deepseek
     fmha_v2_prefill_deepseek

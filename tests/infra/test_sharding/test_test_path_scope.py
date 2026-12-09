@@ -1,7 +1,6 @@
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -82,105 +81,97 @@ def test_prefix_does_not_match_sibling_name() -> None:
     assert _filter("tests/comm", files) == "tests/comm/foo.py"
 
 
-def test_task_scripts_source_setup_after_scope_skip() -> None:
-    for name in (
-        "task_test_multi_gpu_comm_kernels.sh",
-        "task_test_multi_node_comm_kernels.sh",
-    ):
-        text = (REPO_ROOT / "scripts" / "infra" / name).read_text()
-        skip = text.index("skipping.")
-        setup = text.index('source "${SCRIPT_DIR}/setup_test_env.sh"')
-        assert setup > skip, name
-        assert text.count("setup_test_env.sh") == 1, name
-
-
-def test_megamoe_distributed_files_are_registered() -> None:
-    text = (REPO_ROOT / "scripts/infra/task_test_multi_gpu_comm_kernels.sh").read_text()
-    for name in (
-        "test_moe_ep_sm107_block_scaled_mega_multirank.py",
-        "test_sm107_routing_graph_multirank.py",
-        "test_sm107_auto_multirank.py",
-        "test_sm107_variant_selection_multirank.py",
-        "test_sm107_shared_expert.py",
-        "test_sm107_clamped_relu2_multirank.py",
-    ):
-        assert (REPO_ROOT / "tests/moe_ep" / name).is_file()
-        assert "tests/moe_ep/" + name in text
-
-
 @pytest.mark.parametrize(
-    "cuda,capability,test_path,expected_count",
-    [
-        ("13.4", (10, 7), "", 6),
-        ("13.4", (10, 7), "tests/moe_ep", 6),
-        ("13.4", (10, 7), "tests/moe_ep/test_sm107_clamped_relu2_multirank.py", 1),
-        ("12.9", (10, 7), "tests/moe_ep", 0),
-        ("13.4", (10, 0), "tests/moe_ep", 0),
-        ("13.4", (10, 3), "tests/moe_ep", 0),
-        ("13.4", (9, 0), "tests/moe_ep", 0),
-        (None, None, "tests/moe_ep", 0),
-        ("13.4", (10, 7), "tests/cli", 0),
-        ("13.4", (10, 7), "tests/attention", 0),
-        ("12.9", (10, 3), "tests/attention tests/moe_ep", 0),
-    ],
+    "wrapper",
+    ["task_test_multi_gpu_comm_kernels.sh", "task_test_multi_node_comm_kernels.sh"],
 )
-def test_sm107_runner_selects_supported_lanes(
-    tmp_path, cuda, capability, test_path, expected_count
-):
+def test_unmatched_scope_does_not_prepare_gpu_dependencies(tmp_path, wrapper):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("task_test_multi_gpu_comm_kernels.sh", "test_path_scope.sh"):
-        shutil.copy(REPO_ROOT / "scripts" / "infra" / name, scripts)
-    # Exercise selection through the real wrapper before package setup or launch.
-    # Directory scopes also select the BI qualifier; keep this fixture GPU-free.
-    qualifier = tmp_path / "tests/moe_ep/qualify_batch_invariant.py"
-    qualifier.parent.mkdir(parents=True)
-    qualifier.write_text("import sys\nassert '--plan' in sys.argv\n")
-    (scripts / "test_utils.sh").write_text(
-        'source "${SCRIPT_DIR}/test_path_scope.sh"\n'
-        "test_status_begin() { :; }\n"
-        "test_status_complete() { :; }\n"
-        "parse_args() { DRY_RUN=true; EXIT_CODE=0; }\n"
-        "print_test_mode_banner() { :; }\n"
-        "execute_dry_run() { :; }\n"
-        "junit_file_for_test() { printf '%s.xml' \"$1\"; }\n"
-    )
-    (scripts / "setup_test_env.sh").write_text(
-        "install_and_verify() { :; }\n"
-        'setup_moe_ep_test_env() { printf "%s" "$1" > "$EP_SETUP_LOG"; }\n'
-    )
-    (tmp_path / "torch.py").write_text(
-        "from types import SimpleNamespace\n"
-        f"version = SimpleNamespace(cuda={cuda!r})\n"
-        f"cuda = SimpleNamespace(is_available=lambda: {capability is not None}, "
-        f"get_device_capability=lambda: {capability!r})\n"
-    )
-    setup_log = tmp_path / "ep-setup"
-    env = os.environ.copy()
-    env.update(
-        PATH=f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}",
-        TEST_PATH=test_path,
-        EP_SETUP_LOG=str(setup_log),
+    for name in (
+        wrapper,
+        "test_utils.sh",
+        "test_path_scope.sh",
+        "test_run_status.sh",
+        "test_run_status.py",
+    ):
+        shutil.copy(REPO_ROOT / "scripts/infra" / name, scripts / name)
+    marker = tmp_path / "setup-called"
+    (scripts / "setup_test_env.sh").write_text(f'touch "{marker}"\nexit 77\n')
+    scope = tmp_path / "tests/cli"
+    scope.mkdir(parents=True)
+    (scope / "test_plain.py").write_text("def test_plain(): pass\n")
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(REPO_ROOT),
+        TEST_PATH="tests/cli",
+        PIP_CONSTRAINT=os.devnull,
+        JUNIT_DIR=str(tmp_path / "junit"),
     )
     result = subprocess.run(
-        ["bash", str(scripts / "task_test_multi_gpu_comm_kernels.sh")],
+        ["bash", str(scripts / wrapper)],
         cwd=tmp_path,
         env=env,
         text=True,
         capture_output=True,
-        check=True,
+        timeout=10,
     )
-    launched = [
-        line for line in result.stdout.splitlines() if line.startswith("Running:")
-    ]
-    assert sum("tests/moe_ep/" in line for line in launched) == expected_count
-    assert setup_log.exists() is (expected_count > 0)
-    if expected_count:
-        assert len(setup_log.read_text().split()) == expected_count
-    if "tests/attention" in test_path:
-        assert any(
-            "tests/attention/test_parallel_attention.py" in line for line in launched
-        )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("dry_run,absolute", [(False, False), (True, True)])
+def test_bi_only_scope_runs_qualifier_instead_of_claiming_an_empty_pass(
+    tmp_path, dry_run, absolute
+):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in (
+        "task_test_multi_gpu_comm_kernels.sh",
+        "test_utils.sh",
+        "test_path_scope.sh",
+        "test_run_status.sh",
+        "test_run_status.py",
+    ):
+        shutil.copy(REPO_ROOT / "scripts/infra" / name, scripts / name)
+    marker = tmp_path / "setup-called"
+    (scripts / "setup_test_env.sh").write_text(
+        f'install_and_verify() {{ touch "{marker}"; }}\n'
+    )
+    scope = tmp_path / "tests/moe_ep"
+    scope.mkdir(parents=True)
+    (scope / "test_bf16_megamoe_batch_invariant.py").write_text(
+        "import pytest\n@pytest.mark.gpu_resources(count=2, launcher='torchrun', ranks=2)\ndef test_placeholder(): raise AssertionError('qualifier owns this case')\n"
+    )
+    output = tmp_path / "qualifier-args"
+    (scope / "qualify_batch_invariant.py").write_text(
+        f'import sys\nfrom pathlib import Path\nPath({str(output)!r}).write_text(" ".join(sys.argv[1:]))\n'
+    )
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(REPO_ROOT),
+        TEST_PATH=str(scope / "test_bf16_megamoe_batch_invariant.py")
+        if absolute
+        else "tests/moe_ep/test_bf16_megamoe_batch_invariant.py",
+        PIP_CONSTRAINT=os.devnull,
+        JUNIT_DIR=str(tmp_path / "junit"),
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            str(scripts / "task_test_multi_gpu_comm_kernels.sh"),
+            *(["--dry-run"] if dry_run else []),
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    arguments = output.read_text().split()
+    assert ("--plan" in arguments) is dry_run
+    assert marker.exists() is not dry_run
 
 
 @pytest.mark.parametrize(
@@ -238,3 +229,105 @@ printf '%s\n' "$LD_LIBRARY_PATH"
     assert result.stdout.strip() == (
         "/wheel/nccl/lib:/existing" if installed else "/existing"
     )
+
+
+def test_directory_handoff_preserves_scope_exclusions_and_python_encodings(tmp_path):
+    import json
+    import shlex
+    import sys
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(
+        REPO_ROOT / "scripts/infra/task_test_multi_gpu_comm_kernels.sh", scripts
+    )
+    (scripts / "test_utils.sh").write_text("""
+test_status_begin() { :; }
+test_status_complete() { :; }
+parse_args() { DRY_RUN=true; EXIT_CODE=0; }
+print_test_mode_banner() { :; }
+""")
+    (scripts / "task_run_unit_tests.sh").write_text(
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(REPO_ROOT / "scripts/infra/unit_test_runner.py"))} plan "$@"\n'
+    )
+    scope = tmp_path / "tests/moe_ep"
+    scope.mkdir(parents=True)
+    for index in range(17):
+        source = "import pytest\n@pytest.mark.gpu_resources(count=2)\ndef test_case(): pass\n"
+        if index == 0:
+            content = source.encode("utf-8-sig")
+        elif index == 1:
+            content = ("# coding: latin-1\n# café\n" + source).encode("latin-1")
+        else:
+            content = source.encode()
+        (scope / f"test_case_{index}.py").write_bytes(content)
+    (scope / "test_bf16_megamoe_batch_invariant.py").write_text(
+        "import pytest\n@pytest.mark.gpu_resources(count=4)\ndef test_owned(): pass\nraise AssertionError('qualifier owns collection')\n"
+    )
+    qualifier = tmp_path / "qualified"
+    (scope / "qualify_batch_invariant.py").write_text(
+        f"from pathlib import Path\nPath({str(qualifier)!r}).touch()\n"
+    )
+    result = subprocess.run(
+        ["bash", str(scripts / "task_test_multi_gpu_comm_kernels.sh")],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            TEST_PATH=str(scope),
+            JUNIT_DIR=str(tmp_path / "junit"),
+            PYTHONPATH=str(REPO_ROOT),
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+            PYTEST_ADDOPTS="",
+            MONITOR_TEST_MEMORY="false",
+            CUDA_VISIBLE_DEVICES="0,1",
+        ),
+        text=True,
+        capture_output=True,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((tmp_path / "junit/multi-gpu/manifest.json").read_text())
+    assert len(manifest["plan"]["nodeids"]) == 17
+    assert qualifier.exists()
+
+
+def test_multi_node_dry_run_preserves_execution_reports(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in (
+        "task_test_multi_node_comm_kernels.sh",
+        "test_utils.sh",
+        "test_path_scope.sh",
+        "test_run_status.sh",
+        "test_run_status.py",
+    ):
+        shutil.copy(REPO_ROOT / "scripts/infra" / name, scripts)
+    suite = tmp_path / "tests/new_backend"
+    suite.mkdir(parents=True)
+    (suite / "test_group.py").write_text(
+        'import pytest\n@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(4,))\ndef test_group(): pass\n'
+    )
+    report = tmp_path / "junit"
+    report.mkdir()
+    originals = {
+        name: name.encode()
+        for name in ("run-summary.json", "multi-node.xml", "multi-node.checkpoint.json")
+    }
+    for name, content in originals.items():
+        (report / name).write_bytes(content)
+    result = subprocess.run(
+        ["bash", str(scripts / "task_test_multi_node_comm_kernels.sh"), "--dry-run"],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            TEST_PATH=str(suite),
+            JUNIT_DIR=str(report),
+            PYTHONPATH=str(REPO_ROOT),
+            PIP_CONSTRAINT=os.devnull,
+        ),
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {name: (report / name).read_bytes() for name in originals} == originals

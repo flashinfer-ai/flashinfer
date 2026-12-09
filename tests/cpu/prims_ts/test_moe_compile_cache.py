@@ -465,3 +465,20 @@ def test_descriptor_preparation_reuses_code_without_retaining_bindings(
     compile_cache.clear_compiled_gemm_cache()
     gc.collect()
     assert compilations[0]() is None
+
+
+@pytest.mark.cpu_only
+def test_stable_config_hash_separates_pdl_modes():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
+
+    # use_pdl decides the launch attribute and the griddepcontrol instructions,
+    # skip_early_exit_pdl where the wait goes, so each is a different kernel.
+    hashes = [
+        compile_cache.stable_config_hash(make_config(use_early_exit=1, **pdl))
+        for pdl in (
+            dict(use_pdl=0),
+            dict(use_pdl=1),
+            dict(use_pdl=1, skip_early_exit_pdl=1),
+        )
+    ]
+    assert len(set(hashes)) == len(hashes)

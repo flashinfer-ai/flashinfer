@@ -758,6 +758,11 @@ def test_bt16_indexed_fp32_state_matches_fp64_recurrence(monkeypatch):
     lengths, heads = (512,), 12
     inp = trained_gate_inputs(lengths=lengths, heads=heads, seed=4416)
     expected_out, expected_final = fp64_reference(inp)
+    # The prepared launch takes a bounded pool only with an explicit workspace;
+    # the pin keeps this eager call on the BT16 route if that changes.
+    monkeypatch.setattr(
+        kda_prefill_api, "_prepared_kda_bridge_compute_dtype", lambda **kwargs: None
+    )
     launches = []
     launch = kda_prefill_api._run_generated_bt16_prepare_chain
 

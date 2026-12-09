@@ -1328,7 +1328,7 @@ def test_completed_node_progress_observes_finalized_batches_from_every_shard(
     assert runner._completed_node_count(tmp_path / "junit", plan) == 2
 
 
-def test_node_exclusive_source_runs_exclusively_with_full_gpu_visibility(
+def test_node_exclusive_source_runs_exclusively_with_one_gpu(
     tmp_path: Path,
 ) -> None:
     suite = tmp_path / "suite"
@@ -1406,7 +1406,7 @@ def test_regular():
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (state / "node_exclusive-devices").read_text(encoding="utf-8") == "0,1"
+    assert (state / "node_exclusive-devices").read_text(encoding="utf-8") == "0"
     assert (state / "regular-devices").read_text(encoding="utf-8") in {"0", "1"}
 
 
@@ -1492,7 +1492,7 @@ def test_case():
     assert result.returncode == 0, result.stdout + result.stderr
     records = [json.loads(path.read_text()) for path in state.glob("*.json")]
     assert len(records) == len(modes)
-    assert {record[1] for record in records if record[0] == "node_exclusive"} == {"4,6"}
+    assert {record[1] for record in records if record[0] == "node_exclusive"} == {"4"}
     assert {record[1] for record in records if record[0] != "node_exclusive"} == {
         "4",
         "6",

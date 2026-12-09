@@ -145,6 +145,7 @@ flowchart TB
 | `packing.py` | Register packing (FP8/BF16/FP16, NVFP4 → E4M3), SMEM descriptor freezing, the packed E4M3 × E2M1 capability probe | context, decode, MLA decode, VC |
 | `pipeline.py` | `StructuredWaitPipelineAsync`, a pipeline with an explicit retry wait | context, MLA decode |
 | `placeholders.py` | Trace-time SMEM and register placeholders | context, decode |
+| `quant_output.py` | Block-scaled (MXFP8) output quantization: block maxima, scale recipes, swizzled scale stores | context, decode |
 | `schedule.py` | Schedule steps: page-offset produce/release, token-throttle head/tail | decode, MLA decode |
 | `softmax.py` | Row-max sentinel and the unsigned atomic-max encoding | decode, MLA decode |
 | `stage.py` | `WorkStage`, the schedule-section tag | context, decode, MLA decode |

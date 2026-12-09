@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 
 import flashinfer.comm as comm
+from tests.comm.test_helpers.distributed import gpu_cases
 
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/cuda_wrapper.py
 
@@ -225,7 +226,7 @@ def multi_process_parallel(
         )
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_vllm_custom_allreduce(world_size):
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:
@@ -241,7 +242,7 @@ def test_vllm_custom_allreduce(world_size):
     print(f"custom allreduce tp = {world_size}: OK")
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_get_graph_buffer_ipc_meta(world_size: int):
     """Test get_graph_buffer_ipc_meta function with CUDA graph capture."""
     available_gpus = torch.cuda.device_count()
