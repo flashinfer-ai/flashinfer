@@ -324,7 +324,7 @@ def test_collective_cache_hits_reconcile_different_winners(protocol, monkeypatch
     [
         pytest.param(6, {"inference": [{}]}, id="candidates"),
         pytest.param(8, 11, id="timed_iters"),
-        pytest.param(10, 1.5, id="input_norm_const"),
+        pytest.param(11, 1.5, id="input_norm_const"),
     ],
 )
 def test_collective_variant_controls_must_agree(protocol, monkeypatch, index, value):

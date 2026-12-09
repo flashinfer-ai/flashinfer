@@ -148,12 +148,19 @@ def test_workspace_tuning_reads_existing_variant_record(
     cache_write.assert_not_called()
 
 
-def test_workspace_tuning_preserves_blackwell_genphase_schedule(monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_knobs", [False, True], ids=["config", "knobs"])
+def test_workspace_tuning_preserves_blackwell_genphase_schedule(
+    use_knobs, monkeypatch, tmp_path
+):
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
 
     schedule = ("grouped", None)
+    schedule_override = {"schedule_policy": schedule}
     config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-        256, 2, kernel_variant="genphase", schedule_policy=schedule
+        256,
+        2,
+        kernel_variant="genphase",
+        **({"knobs": schedule_override} if use_knobs else schedule_override),
     )
     bootstrap = moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
     fleet = moe_ep.FleetParams(
@@ -230,3 +237,13 @@ def test_workspace_tuning_preserves_blackwell_genphase_schedule(monkeypatch, tmp
         monkeypatch.setattr(tuner, "get_protocol_record", mismatched_schedule)
         assert layer.tune_workspace(tensors, 128, kernel_variant="genphase") is None
     allocate.assert_called_once()
+
+    layer._workspaces = {}
+    layer._workspace = layer._default_workspace_handle = None
+    monkeypatch.setattr(backend_type, "validate_init", Mock())
+    monkeypatch.setattr(backend_type, "prepare_workspace", Mock(return_value=object()))
+    workspace = layer.create_workspace(
+        128, kernel_variant=winner.kernel_variant, knobs=winner.knobs
+    )
+    assert workspace._kernel._config.kernel_variant == "genphase"
+    assert workspace._kernel._genphase_constraints()["schedule_policy"] == schedule

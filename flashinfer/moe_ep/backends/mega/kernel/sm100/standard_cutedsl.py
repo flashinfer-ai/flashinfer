@@ -66,6 +66,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return cls(config)
 
     def workspace_tuning_backend(self, config, kernel_variant):
+        if config.kernel_variant == "genphase":
+            constraints = self._genphase_constraints()
+            if constraints:
+                config = dataclasses.replace(config, **constraints)
         if kernel_variant != "genphase":
             return super().workspace_tuning_backend(config, kernel_variant)
 

@@ -259,8 +259,9 @@ class MoEEpMegaLayer(nn.Module):
         Returns None if the backend has no variant tuner, the operation is
         skipped, or replay has no matching result.
 
-        Pass the returned config's variant and knobs when creating the
-        serving workspace, then warm the workspace before capturing it.
+        For a returned config ``winner``, allocate the serving workspace with
+        ``create_workspace(max_tokens_per_rank, kernel_variant=winner.kernel_variant,
+        knobs=winner.knobs)`` and warm it before capture.
         """
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
