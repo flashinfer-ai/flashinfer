@@ -21,6 +21,8 @@ from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 H_Q, H_KV = 8, 2
 # low-bit KV caches, custom masks and D256 are SM100 / SM103 members (SM107's and SM12x's rows serve fp16 / bf16 at D64 / D128)
 _SM100_SM103 = ((10, 0), (10, 3))
+# per-tensor fp8 KV also on SM107 (cuDNN-FE #3336)
+_FP8_KV = _SM100_SM103 + ((10, 7),)
 _HALF_ONLY = ((10, 7), (12, 0), (12, 1))
 # where ``backend="auto"`` runs cuDNN's class: FlashInfer's has no kernel there
 _CUDNN_ROUTED = ((9, 0), (12, 0), (12, 1))
@@ -338,9 +340,10 @@ def test_small_page_decode_matches_prefill(page, q_len, d):
 def test_fp8_kv_phases_agree_and_match_reference(d, kv_dtype, dtype):
     """An fp8 cache with per-tensor scales: one class over every wrapper, page size and batch, close to the reference on
     the dequantized cache. ``k_scale`` enters the score scale; ``v_scale`` multiplies the output and not the LSE."""
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("cuDNN's class takes an fp8 KV cache on SM100 / SM103")
-    if not cudnn_class.sm100_fp8_kv():
+    cc = torch.cuda.get_device_capability()
+    if cc not in _FP8_KV:
+        pytest.skip("cuDNN's class takes an fp8 KV cache on SM100 / SM103 / SM107")
+    if not cudnn_class.sm100_fp8_kv(cc):
         pytest.skip("this cuDNN-FE has no fp8-KV batch-invariant SDPA")
     reqs = _problem(d, dtype, kv_dtype=kv_dtype)
     sc = dict(k_scale=0.75, v_scale=1.25)
@@ -1409,7 +1412,7 @@ def test_fingerprint_names_the_class_the_wrappers_run():
 @pytest.mark.parametrize("cc", _HALF_ONLY)
 def test_half_only_members(cc, monkeypatch):
     """SM107 (cuDNN-FE #3030) and SM120 / SM121 (cuDNN-FE #3337) run cuDNN's class at fp16 / bf16 D64 / D128 under their
-    own receipts, and refuse what their rows lack (D256, a low-bit KV cache, a custom mask) and an FE without the row;
+    own receipts, and refuse what their rows lack (D256, NVFP4 or per-(token, head) scales, fp8 except per-tensor on SM107, a custom mask) and an FE without the row;
     checked on any device by naming the architecture. The member's own plans run only with an FE carrying the row."""
     sm = f"SM{cc[0]}{cc[1]}"
     monkeypatch.setattr(cudnn_class, "compute_capability", lambda device: cc)
@@ -1417,12 +1420,20 @@ def test_half_only_members(cc, monkeypatch):
     assert f"-{sm.lower()}-" in fp and fp != cudnn_class.fingerprint(
         64, device=torch.device("cuda")
     )
-    for kw in (
+    fp8 = cc in _FP8_KV
+    refused = [
         dict(head_dim=256),
-        dict(head_dim=128, kv_dtype=torch.float8_e4m3fn),
         dict(head_dim=128, kv_dtype=torch.uint8),
+        dict(head_dim=128, kv_dtype="e4m3th"),
         dict(head_dim=128, custom_mask=True),
-    ):
+    ]
+    if fp8:
+        assert "-kv-e4m3-" in cudnn_class.fingerprint(
+            128, kv_dtype=torch.float8_e4m3fn, device=torch.device("cuda")
+        )
+    else:
+        refused.append(dict(head_dim=128, kv_dtype=torch.float8_e4m3fn))
+    for kw in refused:
         with pytest.raises(BatchInvariantUnsupportedError):
             cudnn_class.fingerprint(device=torch.device("cuda"), **kw)
     row = cudnn_class._bi_capabilities(cc)
@@ -1432,7 +1443,11 @@ def test_half_only_members(cc, monkeypatch):
                 _ws(), "NHD", "decode", "auto", None
             )
         return
-    assert not row.mixed_fp8_kv_d_shapes and not getattr(row, "key_mask", False)
+    assert not getattr(row, "nvfp4_kv_d_shapes", None) and not getattr(
+        row, "key_mask", False
+    )
+    assert "token_head" not in getattr(row, "kv_descales", ())
+    assert fp8 or not row.mixed_fp8_kv_d_shapes
     w = cudnn_class.CudnnBatchInvariantAttention(_ws(), "NHD", "prefill", "auto", None)
     qo = torch.tensor([0, 4], dtype=torch.int32)
     base = dict(
@@ -1452,15 +1467,18 @@ def test_half_only_members(cc, monkeypatch):
         o_data_type=None,
         sm_scale=None,
     )
-    for kw in (
+    planned = [
         dict(head_dim_qk=256, kv_data_type=None),
-        dict(head_dim_qk=128, kv_data_type=torch.float8_e4m3fn),
+        dict(head_dim_qk=128, kv_data_type=torch.uint8),
         dict(
             head_dim_qk=128,
             kv_data_type=None,
             custom_mask=torch.ones(16, dtype=torch.bool),
         ),
-    ):
+    ]
+    if not cudnn_class.sm100_fp8_kv(cc):
+        planned.append(dict(head_dim_qk=128, kv_data_type=torch.float8_e4m3fn))
+    for kw in planned:
         with pytest.raises(BatchInvariantUnsupportedError):
             w.plan(**base, **kw)
     monkeypatch.setattr(cudnn_class, "_bi_capabilities", lambda cc=(10, 0): None)
@@ -1632,8 +1650,8 @@ def test_outside_the_class_raises(case):
 
 def test_fp8_kv_on_an_older_frontend_raises(monkeypatch):
     """A cuDNN-FE without the fp8-KV member refuses an fp8 cache at plan time, naming what to install."""
-    if torch.cuda.get_device_capability() not in _SM100_SM103:
-        pytest.skip("the fp8-KV member is SM100 / SM103 only")
+    if torch.cuda.get_device_capability() not in _FP8_KV:
+        pytest.skip("the fp8-KV member is SM100 / SM103 / SM107 only")
     monkeypatch.setattr(cudnn_class, "sm100_fp8_kv", lambda *cc: False)
     i32 = dict(dtype=torch.int32, device="cuda")
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(

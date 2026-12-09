@@ -17,7 +17,7 @@ since a fallback would mix two classes in one model.
 Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
 left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
 cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103 (prefill from cuDNN-FE 1.35); SM107, SM120 and SM121 serve
-fp16 / bf16 at 64 and 128 without custom masks. On SM100 / SM103 at head dims 64 and 128, also low-bit KV
+64 and 128 without custom masks, over fp16 / bf16 KV caches (SM107 also the per-tensor fp8 cache below). On SM100 / SM103 at head dims 64 and 128, also low-bit KV
 caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
 (``kv_data_type=torch.uint8``, paged wrappers) with the per-tensor scales and the ``kv_cache_sf`` e4m3 block scales, V scales
 linear or ``plan(v_sf_swizzled=True)``; fp8 with ``plan(use_token_head_sf=True)`` and ``kv_cache_sf`` float32 per-(token, KV
@@ -49,6 +49,8 @@ _BI_ROWS = {
     (12, 1): "sdpa_fwd_sm120_bi",
 }
 _LOW_BIT_ARCHS = ((10, 0), (10, 3))
+# per-tensor fp8 KV also on SM107 (cuDNN-FE #3336); NVFP4, per-(token, KV head) scales and key_mask stay SM100 / SM103
+_FP8_KV_ARCHS = _LOW_BIT_ARCHS + ((10, 7),)
 # rows serving fp16 / bf16 at D64 / D128 only
 _HALF_ONLY_ARCHS = ((10, 7), (12, 0), (12, 1))
 _ARCH_NAMES = "SM90, SM100, SM103, SM107, SM120 or SM121"
@@ -353,13 +355,17 @@ def fingerprint(
             f"a custom mask at head_dim {D} on SM{major}{minor} with kv_dtype {kv_dt}",
             "a custom mask (cuDNN-FE's key_mask) at head dims 64 or 128 on SM100 / SM103 over an fp16 / bf16 KV cache",
         )
+    per_tensor_fp8 = (
+        kv_dt in (torch.float8_e4m3fn, torch.float8_e5m2) and not use_token_head_sf
+    )
     if kv_dt != dt and (
-        D not in _FP8_HEAD_DIMS or (major, minor) not in _LOW_BIT_ARCHS
+        D not in _FP8_HEAD_DIMS
+        or (major, minor) not in (_FP8_KV_ARCHS if per_tensor_fp8 else _LOW_BIT_ARCHS)
     ):
         raise unsupported(
             CLASS,
             f"a low-bit KV cache at head_dim {D} on SM{major}{minor}",
-            "a low-bit KV cache at head dims 64 or 128 on SM100 / SM103",
+            "a low-bit KV cache at head dims 64 or 128 on SM100 / SM103 (per-tensor fp8 also on SM107)",
         )
     name = "bf16" if dt == torch.bfloat16 else "fp16"
     kv_tag = {
@@ -594,15 +600,19 @@ class CudnnBatchInvariantAttention:
 
     # ------------------------------------------------------------------ plan
     def _check_low_bit(self, kv_fmt, D, masked, v_sf_swizzled, page_size) -> None:
-        """Plan-time declines of a low-bit KV cache: SM100 / SM103 at D64 / D128, a cuDNN-FE whose batch-invariant row
+        """Plan-time declines of a low-bit KV cache: SM100 / SM103 at D64 / D128 (per-tensor fp8 also SM107), a cuDNN-FE whose batch-invariant row
         carries the format, no custom mask, and paged K / V for the formats with scale tensors."""
         name = {
             "fp8": "an fp8 KV cache",
             "nvfp4": "an NVFP4 KV cache",
             "th": "an fp8 KV cache with per-(token, KV head) scales",
         }[kv_fmt]
-        if self.cc not in _LOW_BIT_ARCHS:
-            raise unsupported(CLASS, f"{name} on this architecture", "SM100 / SM103")
+        if self.cc not in (_FP8_KV_ARCHS if kv_fmt == "fp8" else _LOW_BIT_ARCHS):
+            raise unsupported(
+                CLASS,
+                f"{name} on this architecture",
+                "SM100 / SM103 (per-tensor fp8 also on SM107)",
+            )
         if D not in _FP8_HEAD_DIMS:
             raise unsupported(CLASS, f"head_dim {D} with {name}", "head dims 64 or 128")
         probe, pr = {
