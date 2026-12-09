@@ -5812,9 +5812,10 @@ def trtllm_bf16_moe(
     num_active_tokens : Optional[torch.Tensor]
         Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
         tokens. The routing and finalize kernels skip the rows at or beyond it (their
-        routing logits may be stale) and leave them untouched in ``output``, and the
-        finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
-        captured over a fixed-size buffer whose live prefix changes from step to step.
+        routing logits may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
         ``None`` treats every row as live. A bounded call takes the ordinary path: the
         distribution-aware mode counts every row and stays off.
 
@@ -6081,9 +6082,10 @@ def trtllm_bf16_routed_moe(
     num_active_tokens : Optional[torch.Tensor]
         Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
         tokens. The routing and finalize kernels skip the rows at or beyond it (their
-        routing ids may be stale) and leave them untouched in ``output``, and the
-        finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
-        captured over a fixed-size buffer whose live prefix changes from step to step.
+        routing ids may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
         ``None`` treats every row as live. A bounded call takes the ordinary path: the
         distribution-aware mode counts every row and stays off.
 
@@ -7028,9 +7030,10 @@ def trtllm_fp8_block_scale_moe(
     num_active_tokens : Optional[torch.Tensor]
         Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
         tokens. The routing, activation and finalize kernels skip the rows at or beyond it
-        (their routing ids may be stale) and leave them untouched in ``output``, and the
-        finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
-        captured over a fixed-size buffer whose live prefix changes from step to step.
+        (their routing ids may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
         ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
         finalize write fp32 directly. A bounded call takes the ordinary path: the
         distribution-aware mode counts every row and stays off.
@@ -7342,9 +7345,10 @@ def trtllm_fp8_block_scale_routed_moe(
     num_active_tokens : Optional[torch.Tensor]
         Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
         tokens. The routing, activation and finalize kernels skip the rows at or beyond it
-        (their routing ids may be stale) and leave them untouched in ``output``, and the
-        finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
-        captured over a fixed-size buffer whose live prefix changes from step to step.
+        (their routing ids may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
         ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
         finalize write fp32 directly. A bounded call takes the ordinary path: the
         distribution-aware mode counts every row and stays off.

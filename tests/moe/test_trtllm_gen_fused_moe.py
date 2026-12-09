@@ -4585,7 +4585,7 @@ def test_moe_situ_lora_large_token_bucket(cache_permute_indices, activation_type
 
 
 # ---------------------------------------------------------------------------
-# Device-side token count (num_active_tokens) on the routed MXFP8 and BF16 MoE
+# Device-side token count (num_active_tokens) on the FP8 block-scale and BF16 MoE
 # ---------------------------------------------------------------------------
 _NAT_FILL = 7.0
 _NAT_QUANTS = ["mxfp8", "bf16"]
@@ -4598,13 +4598,15 @@ def _skip_unless_sm100_family():
 
 
 def _routed_num_active_tokens_case(
-    quant, num_tokens, num_active, *, num_experts=64, top_k=8, seed=0
+    quant, num_tokens, num_active, *, num_experts=64, top_k=8, seed=0, routing="ids"
 ):
-    """A routed case for the device token count on the MXFP8 op (ReLU²) or the BF16 op (SwiGLU):
-    ``num_experts`` experts with 16 local on this rank. Rows at or beyond ``num_active`` carry
-    stale routing ids that name a local expert, so a kernel that reads them does extra work and
-    writes their rows. The last live row routes only to remote experts, so the finalize has to
-    produce the zero row of a live token without a local expert."""
+    """A case for the device token count on the MXFP8 op (ReLU²), the DeepSeek FP8 op (SwiGLU)
+    or the BF16 op (SwiGLU): ``num_experts`` experts with 16 local on this rank. ``routing`` is
+    "ids" for the routed entries; "renormalize", "deepseek" or "deepseek_grouped" for the
+    entries that route from logits. Rows at or beyond ``num_active`` carry stale routing that
+    names a local expert, so a kernel that reads them does extra work and writes their rows. The
+    last live row routes only to remote experts, so the finalize has to produce the zero row of
+    a live token without a local expert."""
     torch.manual_seed(seed)
     device = torch.device("cuda:0")
     hidden_size, intermediate_size = 512, 512
@@ -4630,9 +4632,16 @@ def _routed_num_active_tokens_case(
         use_shuffled_weight=True,
         enable_pdl=True,
     )
-    if quant == "mxfp8":
+    columnar = {}  # tensors whose tokens run along dim 1
+    if quant in ("mxfp8", "deepseek_fp8"):
+        mxfp8 = quant == "mxfp8"
+        # FC1 is [E, I, H] for ReLU² and [E, 2I, H] for the DeepSeek op's SwiGLU.
         gemm1_weights = torch.randn(
-            (num_experts, intermediate_size, hidden_size),
+            (
+                num_experts,
+                intermediate_size if mxfp8 else 2 * intermediate_size,
+                hidden_size,
+            ),
             device=device,
             dtype=torch.bfloat16,
         )
@@ -4643,6 +4652,8 @@ def _routed_num_active_tokens_case(
         )
         quant_impl = FP8BlockScaleMoe(
             fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8
+            if mxfp8
+            else QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
         )
         quant_weights = quant_impl.quantize_weights(
             gemm1_weights, gemm2_weights, hidden_states
@@ -4651,11 +4662,12 @@ def _routed_num_active_tokens_case(
         local_slice = slice(
             local_expert_offset, local_expert_offset + local_num_experts
         )
-        op = trtllm_fp8_block_scale_routed_moe
-        rows = dict(
-            hidden_states=quant_inputs["hidden_states"],
-            hidden_states_scale=quant_inputs["hidden_states_scale"],
-        )
+        ops = (trtllm_fp8_block_scale_routed_moe, trtllm_fp8_block_scale_moe)
+        rows = dict(hidden_states=quant_inputs["hidden_states"])
+        # MXFP8 scales are [tokens, hidden / 32], DeepSeek FP8 scales [hidden / 128, tokens].
+        (rows if mxfp8 else columnar)["hidden_states_scale"] = quant_inputs[
+            "hidden_states_scale"
+        ]
         common.update(
             routing_bias=None,
             gemm1_weights=quant_weights["gemm1_weights"][local_slice].contiguous(),
@@ -4663,9 +4675,17 @@ def _routed_num_active_tokens_case(
             gemm2_weights=quant_weights["gemm2_weights"][local_slice].contiguous(),
             gemm2_weights_scale=quant_weights["gemm2_scales"][local_slice].contiguous(),
             weight_layout=WeightLayout.MajorK.value,
-            fp8_quantization_type=Fp8QuantizationType.MxFp8,
-            activation_type=ActivationType.Relu2.value,
         )
+        if mxfp8:
+            common.update(
+                fp8_quantization_type=Fp8QuantizationType.MxFp8,
+                activation_type=ActivationType.Relu2.value,
+            )
+        else:
+            common.update(
+                fp8_quantization_type=Fp8QuantizationType.DeepSeekFp8,
+                use_shuffled_weight=False,
+            )
     else:
         # The BF16 kernels take the block layout (128-byte blocks along K). The weight values are
         # arbitrary: every check below compares the op with itself.
@@ -4677,29 +4697,59 @@ def _routed_num_active_tokens_case(
                 [convert_to_block_layout(w.view(torch.uint8), 128) for w in weights]
             ).view(torch.bfloat16)
 
-        op = trtllm_bf16_routed_moe
+        ops = (trtllm_bf16_routed_moe, trtllm_bf16_moe)
         rows = dict(hidden_states=hidden_states)
         common.update(
             gemm1_weights=block_layout_weights(2 * intermediate_size, hidden_size),
             gemm2_weights=block_layout_weights(hidden_size, intermediate_size),
         )
 
-    permute_info, expert_weights_full = routing_reference_renormalize(
-        routing_logits, top_k, num_experts, 8
-    )
-    topk_ids = permute_info["topKIndices"].to(torch.int32)
-    expert_weights = expert_weights_full.view(num_tokens, num_experts)[
-        torch.arange(num_tokens, device=device).unsqueeze(1), topk_ids
-    ].to(torch.bfloat16)
-    # The last live row routes to experts 0 .. top_k-1, all on another rank.
-    topk_ids[num_active - 1] = torch.arange(top_k, device=device, dtype=torch.int32)
-    # Stale rows beyond the live prefix route to a local expert; they must not be read.
-    topk_ids[num_active:] = local_expert_offset
-    rows["topk_ids"] = pack_topk_for_routed_moe(topk_ids, expert_weights)
+    if routing == "ids":
+        op = ops[0]
+        permute_info, expert_weights_full = routing_reference_renormalize(
+            routing_logits, top_k, num_experts, 8
+        )
+        topk_ids = permute_info["topKIndices"].to(torch.int32)
+        expert_weights = expert_weights_full.view(num_tokens, num_experts)[
+            torch.arange(num_tokens, device=device).unsqueeze(1), topk_ids
+        ].to(torch.bfloat16)
+        # The last live row routes to experts 0 .. top_k-1, all on another rank.
+        topk_ids[num_active - 1] = torch.arange(top_k, device=device, dtype=torch.int32)
+        # Stale rows beyond the live prefix route to a local expert; they must not be read.
+        topk_ids[num_active:] = local_expert_offset
+        rows["topk_ids"] = pack_topk_for_routed_moe(topk_ids, expert_weights)
+    else:
+        op = ops[1]
+        common.setdefault("routing_bias", None)
+        if routing != "renormalize":
+            # DeepSeek-V3 routing: without groups it is the sigmoid-and-bias policy of the
+            # custom routing kernels, with 8 groups the DeepSeek routing kernel. A zero bias
+            # keeps the scores the logits' sigmoid.
+            grouped = routing == "deepseek_grouped"
+            routing_logits = routing_logits.float()
+            common.update(
+                routing_method_type=RoutingMethodType.DeepSeekV3.value,
+                n_group=8 if grouped else 1,
+                topk_group=4 if grouped else 1,
+                routed_scaling_factor=2.5,
+                routing_bias=torch.zeros(
+                    num_experts, device=device, dtype=torch.bfloat16
+                ),
+            )
+        # The same two rows as with ids, stated in logits: the last live row prefers experts
+        # 0 .. top_k-1, the stale rows the first top_k local experts.
+        routing_logits[num_active - 1] = -50.0
+        routing_logits[num_active - 1, :top_k] = 50.0
+        routing_logits[num_active:] = -50.0
+        routing_logits[
+            num_active:, local_expert_offset : local_expert_offset + top_k
+        ] = 50.0
+        rows["routing_logits"] = routing_logits
 
     return dict(
         op=op,
         rows=rows,
+        columnar=columnar,
         num_tokens=num_tokens,
         num_active=num_active,
         hidden_size=hidden_size,
@@ -4710,14 +4760,18 @@ def _routed_num_active_tokens_case(
 
 
 def _routed_call(case, output_dtype, rows=None, **overrides):
-    """Run the routed kernel on the first ``rows`` rows of the case (all when None) into a
-    pre-filled output of ``output_dtype``."""
+    """Run the case's kernel on its first ``rows`` rows (all when None) into a pre-filled output
+    of ``output_dtype``."""
     n = case["num_tokens"] if rows is None else rows
     out = torch.full(
         (n, case["hidden_size"]), _NAT_FILL, dtype=output_dtype, device=case["device"]
     )
     result = case["op"](
         **{name: tensor[:n].contiguous() for name, tensor in case["rows"].items()},
+        **{
+            name: tensor[:, :n].contiguous()
+            for name, tensor in case["columnar"].items()
+        },
         output=out,
         **dict(case["common"], **overrides),
     )
@@ -4788,6 +4842,40 @@ def test_routed_moe_num_active_tokens(
     _routed_check(case, out_bf16, ref)
     _routed_check(case, out_fp32, ref)
     assert torch.equal(out_fp32[:n].to(torch.bfloat16), out_bf16[:n])
+
+
+@pytest.mark.parametrize(
+    "quant,routing,num_tokens,num_active,num_experts",
+    [
+        ("mxfp8", "renormalize", 64, 40, 64),
+        ("bf16", "renormalize", 1024, 700, 64),
+        ("mxfp8", "deepseek", 40, 30, 256),
+        ("bf16", "deepseek", 12, 7, 256),
+        ("bf16", "deepseek_grouped", 40, 30, 256),
+        ("deepseek_fp8", "ids", 64, 40, 64),
+    ],
+)
+def test_moe_num_active_tokens_from_logits_and_deepseek_fp8(
+    quant, routing, num_tokens, num_active, num_experts
+):
+    """The same contract on the entries that route from logits and on the DeepSeek FP8 op.
+
+    From logits the routing kernels score the live rows only: Renormalize at 64 and at 1024
+    rows; DeepSeek-V3 routing without groups at the 256-expert, top-8 shape of the single-launch
+    small-batch kernels (40 rows the 2-CTA kernel, 12 rows the single-CTA one) and with 8
+    groups, which runs the DeepSeek routing kernel. The routed DeepSeek FP8 case runs the
+    activation kernel that requantizes the live rows between the two GEMMs."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(
+        quant, num_tokens, num_active, num_experts=num_experts, routing=routing
+    )
+    ref = _routed_call(case, torch.bfloat16, rows=num_active)
+    out_bf16 = _routed_call(case, torch.bfloat16, num_active_tokens=case["count"])
+    out_fp32 = _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    torch.cuda.synchronize()
+    _routed_check(case, out_bf16, ref)
+    _routed_check(case, out_fp32, ref)
+    assert torch.equal(out_fp32[:num_active].to(torch.bfloat16), out_bf16[:num_active])
 
 
 @pytest.mark.parametrize("quant", _NAT_QUANTS)
