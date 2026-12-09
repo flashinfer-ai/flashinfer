@@ -246,11 +246,6 @@ _KNOWN_RACES = {
     ("mm_fp4", "cutlass", "alpha"): "NVIDIA/cutlass#3786",
 }
 
-# Calls whose CUDA graph capture fails on one GPU: (SM, api, backend) -> why.
-_CAPTURE_FAILURES = {
-    (107, "mm_bf16", "tinygemm"): "capture invalidated on the SM107 CI lane, #10527",
-}
-
 # Calls that fail when the optional operands are left out: (api, backend) -> why.
 _FAILS_WITHOUT_OPTIONAL = {
     ("mm_fp4", "cutlass"): "the fp4_gemm binding requires alpha (default None)",
@@ -358,18 +353,6 @@ def _expect_known_race(request, case, operand):
         )
 
 
-def _capture(case, mode, fn):
-    try:
-        return pdl_launcher(mode, fn)
-    except RuntimeError as exc:
-        major, minor = torch.cuda.get_device_capability()
-        key = (major * 10 + minor, case.spec.name, case.backend)
-        reason = _CAPTURE_FAILURES.get(key)
-        if reason is None or "during capture" not in str(exc):
-            raise
-        pytest.xfail(reason)
-
-
 def _read_cases():
     for case in _CASES:
         optional = case.spec.optional_operands()
@@ -426,17 +409,19 @@ def test_pdl_contract_waits_before_reading(request, case, operand, mode):
         module.pdl_trigger_spin_copy([dst], [src], PDL_SPIN_CYCLES)
         call()
 
-    run = _capture(case, mode, fn)
-    _expect_known_race(request, case, operand)
-    for rep in range(PDL_REPEATS):
-        call.reset()
-        # 0xFF bytes are NaN in every floating-point and scale format.
-        dst.fill_(0xFF)
-        torch.cuda.synchronize()
-        run()
-        torch.cuda.synchronize()
-        for actual, want in zip(call.outputs(), expected, strict=True):
-            assert_bitwise(actual, want, f"{case.id} {operand} read early, run {rep}")
+    with pdl_launcher(mode, fn) as run:
+        _expect_known_race(request, case, operand)
+        for rep in range(PDL_REPEATS):
+            call.reset()
+            # 0xFF bytes are NaN in every floating-point and scale format.
+            dst.fill_(0xFF)
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            for actual, want in zip(call.outputs(), expected, strict=True):
+                assert_bitwise(
+                    actual, want, f"{case.id} {operand} read early, run {rep}"
+                )
 
 
 @pytest.mark.parametrize("case", _CASES, ids=lambda c: c.id)
@@ -457,14 +442,16 @@ def test_pdl_contract_waits_before_writing(case, mode):
         module.pdl_trigger_spin_copy(snapshots, buffers, PDL_SPIN_CYCLES)
         call()
 
-    run = _capture(case, mode, fn)
-    for rep in range(PDL_REPEATS):
-        call.reset()
-        before = [b.clone() for b in buffers]
-        for snapshot in snapshots:
-            snapshot.zero_()
-        torch.cuda.synchronize()
-        run()
-        torch.cuda.synchronize()
-        for snapshot, want in zip(snapshots, before, strict=True):
-            assert_bitwise(snapshot, want, f"{case.id} overwritten early, run {rep}")
+    with pdl_launcher(mode, fn) as run:
+        for rep in range(PDL_REPEATS):
+            call.reset()
+            before = [b.clone() for b in buffers]
+            for snapshot in snapshots:
+                snapshot.zero_()
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            for snapshot, want in zip(snapshots, before, strict=True):
+                assert_bitwise(
+                    snapshot, want, f"{case.id} overwritten early, run {rep}"
+                )

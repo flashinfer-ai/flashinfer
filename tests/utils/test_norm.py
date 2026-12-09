@@ -359,21 +359,21 @@ def test_norm_pdl_waits_before_reading(case, dtype, mode):
         module.pdl_trigger_spin_copy(dsts, srcs, PDL_SPIN_CYCLES)
         c.call(enable_pdl=True)
 
-    run = pdl_launcher(mode, fn)
-    for rep in range(PDL_REPEATS):
-        c.reset()
-        for t in dsts:
-            t.fill_(float("nan"))
-        torch.cuda.synchronize()
-        run()
-        torch.cuda.synchronize()
-        for name, value in c.results().items():
-            assert_bitwise(
-                value,
-                expected[name],
-                f"{_pdl_case_id(case)} {dtype} {mode} "
-                f"seed={_PDL_SEED} repeat={rep} {name}",
-            )
+    with pdl_launcher(mode, fn) as run:
+        for rep in range(PDL_REPEATS):
+            c.reset()
+            for t in dsts:
+                t.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            for name, value in c.results().items():
+                assert_bitwise(
+                    value,
+                    expected[name],
+                    f"{_pdl_case_id(case)} {dtype} {mode} "
+                    f"seed={_PDL_SEED} repeat={rep} {name}",
+                )
 
 
 @pytest.mark.parametrize("case", _PDL_RACE_CASES, ids=_pdl_case_id)
@@ -399,22 +399,22 @@ def test_norm_pdl_waits_before_writing(case, dtype, mode):
         )
         c.call(enable_pdl=True)
 
-    run = pdl_launcher(mode, fn)
-    for rep in range(PDL_REPEATS):
-        c.reset()
-        before = {name: t.clone() for name, t in watched.items()}
-        for s in snapshots.values():
-            s.fill_(-1.0)
-        torch.cuda.synchronize()
-        run()
-        torch.cuda.synchronize()
-        tag = f"{_pdl_case_id(case)} {dtype} {mode} seed={_PDL_SEED} repeat={rep}"
-        for name in watched:
-            assert_bitwise(
-                snapshots[name], before[name], f"{tag} {name} overwritten early"
-            )
-        for name, value in c.results().items():
-            assert_bitwise(value, expected[name], f"{tag} {name}")
+    with pdl_launcher(mode, fn) as run:
+        for rep in range(PDL_REPEATS):
+            c.reset()
+            before = {name: t.clone() for name, t in watched.items()}
+            for s in snapshots.values():
+                s.fill_(-1.0)
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            tag = f"{_pdl_case_id(case)} {dtype} {mode} seed={_PDL_SEED} repeat={rep}"
+            for name in watched:
+                assert_bitwise(
+                    snapshots[name], before[name], f"{tag} {name} overwritten early"
+                )
+            for name, value in c.results().items():
+                assert_bitwise(value, expected[name], f"{tag} {name}")
 
 
 @pytest.mark.parametrize("case", _PDL_RACE_CASES, ids=_pdl_case_id)

@@ -8,6 +8,7 @@ overlapped the producer at all, so the race tests skip instead of passing
 vacuously where it never does.
 """
 
+import contextlib
 import os
 
 import pytest
@@ -165,17 +166,17 @@ def _pdl_overlap_runs(mode):
             module.pdl_trigger_spin_copy([flag], [one], PDL_SPIN_CYCLES)
             module.pdl_probe(flag, observed)
 
-        run = pdl_launcher(mode, fn)
-        stale = 0
-        for _ in range(PDL_REPEATS):
-            flag.zero_()
-            observed.fill_(-1)
-            torch.cuda.synchronize()
-            run()
-            torch.cuda.synchronize()
-            assert int(flag.item()) == 1
-            assert int(observed.item()) in (0, 1)
-            stale += int(observed.item()) == 0
+        with pdl_launcher(mode, fn) as run:
+            stale = 0
+            for _ in range(PDL_REPEATS):
+                flag.zero_()
+                observed.fill_(-1)
+                torch.cuda.synchronize()
+                run()
+                torch.cuda.synchronize()
+                assert int(flag.item()) == 1
+                assert int(observed.item()) in (0, 1)
+                stale += int(observed.item()) == 0
         _pdl_overlap_cache[key] = stale
     return _pdl_overlap_cache[key]
 
@@ -212,11 +213,21 @@ def assert_bitwise(actual, expected, what):
         )
 
 
+@contextlib.contextmanager
 def pdl_launcher(mode, fn):
-    """Return a callable that runs ``fn`` eagerly or replays it from a CUDA graph."""
+    """Yield a callable that runs ``fn`` eagerly or replays it from a CUDA graph.
+
+    The graph is destroyed on exit. Left to the garbage collector, as when a
+    test raises while holding it, it can be destroyed inside a later capture,
+    which invalidates that capture.
+    """
     if mode == "eager":
-        return fn
+        yield fn
+        return
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fn()
-    return graph.replay
+    try:
+        with torch.cuda.graph(graph):
+            fn()
+        yield graph.replay
+    finally:
+        graph.reset()
