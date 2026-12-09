@@ -4823,7 +4823,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         token_pos_in_items_ptr : Optional[torch.Tensor]
             A uint16 1D tensor indicating the token position of each item within its item.
         token_pos_in_items_len : int
-            Zero-padding length for ``token_pos_in_items_ptr``. Defaults to ``0``.
+            Padded length per prompt in ``token_pos_in_items_ptr``. Defaults to ``0``.
         max_item_len_ptr : Optional[torch.Tensor]
             A uint16 vector containing the max token length of all items for each prompt.
         seq_lens : Optional[torch.Tensor]
@@ -5318,7 +5318,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             we will concat them as 1D with zero paddings to make sure each has the same length, the padding length is defined by
             `token_pos_in_items_len` - length of the raw `token_pos_in_items_ptr` for each prompt.
         token_pos_in_items_len : int
-            zero padding length for `token_pos_in_items_ptr` to better handle the bsz > 1 case. Still using the above 3,2,4 example.
+            Padded length per prompt in `token_pos_in_items_ptr`. Still using the above 3,2,4 example.
             If we set `token_pos_in_items_len` to be 20, it will be  `[0, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]`
             with 7 padded zeros. (note there're 8 zeros in the end where the first one is the delimiter token 0 in the end of the prompt)
         max_item_len_ptr : Optional[torch.Tensor]
@@ -7710,6 +7710,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
     ...     v = v_at_layer[i]
     ...     # compute batch prefill attention, reuse auxiliary data structures
     ...     o_custom = prefill_wrapper.run(q, k, v)
+    ...     outputs_custom_mask.append(o_custom)
     ...     assert torch.allclose(o_custom, outputs[i], rtol=1e-3, atol=1e-3)
     ...
     >>> outputs_custom_mask[0].shape
@@ -8217,7 +8218,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         kv_data_type : Optional[Union[str, torch.dtype]]
             The data type of the key/value tensor. If None, will be set to :attr:`q_data_type`.
         o_data_type : Optional[Union[str, torch.dtype]]
-            The data type of the output tensor. If None, will be set to :attr:`q_data_type`.
+            The data type of the output tensor. Defaults to :attr:`q_data_type` unless specified below.
             For FP8 inputs, this should typically be set to torch.float16 or torch.bfloat16.
             ``cute-dsl-rubin`` defaults to torch.bfloat16 and requires torch.bfloat16
             when this argument is provided explicitly.
@@ -8232,7 +8233,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             we will concat them as 1D with zero paddings to make sure each has the same length, the padding length is defined by
             `token_pos_in_items_len` - length of the raw `token_pos_in_items_ptr` for each prompt.
         token_pos_in_items_len : int
-            zero padding length for `token_pos_in_items_ptr` to better handle the bsz > 1 case. Still using the above 3,2,4 example.
+            Padded length per prompt in `token_pos_in_items_ptr`. Still using the above 3,2,4 example.
             If we set `token_pos_in_items_len` to be 20, it will be  `[0, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]`
             with 7 padded zeros. (note there're 8 zeros in the end where the first one is the delimiter token 0 in the end of the prompt)
         max_item_len_ptr : Optional[torch.Tensor]
