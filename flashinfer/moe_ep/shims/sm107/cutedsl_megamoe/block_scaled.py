@@ -27,13 +27,16 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Tuple
 
 import torch
 
 from flashinfer.moe_ep._compat import deprecated_aliases
-
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.activation import (
+    fc1_rows_per_intermediate,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.dependencies import require_sm107_dsl
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.kernel_helpers import (
     Mxfp8BlockSize,
@@ -52,7 +55,7 @@ if TYPE_CHECKING:
 Sm107QuantKind = Literal["nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"]
 Sm107TokenBackMode = Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"]
 Sm107WorkIdMode = Literal["grid_stride", "atomic_counter"]
-Sm107ScheduleMode = Literal["grouped", "phase_interleave"]
+Sm107ScheduleMode = Literal["grouped", "phase_interleave", "decode"]
 
 # (act data dtype, act SF dtype, sf_vec_size, 2x-mode instruction K) per kind.
 # The mxf8f6f4 UMMA path has instruction K 32 (64 in 2x mode); the fp4 pair
@@ -141,7 +144,7 @@ class Sm107BlockScaledMoeConfig:
     max_tokens_per_rank: int
     num_topk: int
     hidden: int
-    intermediate: int  # width after activation; the FC1 GEMM N is 2*intermediate
+    intermediate: int  # FC1 N is I for clamped_relu2, otherwise 2*I
     rank: int
     world_size: int
     quant_kind: Sm107QuantKind = "mxfp8_e4m3"
@@ -150,7 +153,7 @@ class Sm107BlockScaledMoeConfig:
     # Mixed-CGA launch: alongside the preferred clusters, fill leftover SMs with
     # smaller fallback clusters. None = uniform launch.
     fallback_cluster_shape_mn: Optional[Tuple[int, int]] = None
-    # ("grouped" | "phase_interleave", optional hint); typed loosely so backend
+    # ("grouped" | "phase_interleave" | "decode", optional hint/lead); typed loosely so backend
     # configs can carry it as a plain (str, int|None) tuple.
     schedule_policy: Tuple[str, Optional[int]] = ("grouped", None)
     work_id_mode: Sm107WorkIdMode = "grid_stride"
@@ -165,7 +168,7 @@ class Sm107BlockScaledMoeConfig:
     token_back_mode: Sm107TokenBackMode = "epi_warps"
     apply_routing_weights_before_fc2: bool = True
     max_sm_count: Optional[int] = None
-    activation: Literal["swiglu", "situ"] = "swiglu"
+    activation: Literal["swiglu", "situ", "clamped_relu2"] = "swiglu"
     situ_beta: Optional[float] = None
     situ_linear_beta: Optional[float] = None
     swiglu_alpha: Optional[float] = dataclasses.field(default=None, kw_only=True)
@@ -247,8 +250,8 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(
                 "Two epilogue warpgroups require standard inference with BF16 bulk combine and epi_warps."
             )
-        if self.activation not in ("swiglu", "situ"):
-            raise ValueError("activation must be 'swiglu' or 'situ'.")
+        if self.activation not in ("swiglu", "situ", "clamped_relu2"):
+            raise ValueError("activation must be 'swiglu', 'situ', or 'clamped_relu2'.")
         if self.activation == "situ" and not self.batch_invariant:
             for name in ("situ_beta", "situ_linear_beta"):
                 value = getattr(self, name)
@@ -294,6 +297,10 @@ class Sm107BlockScaledMoeConfig:
                 f"across world_size ({self.world_size})."
             )
         vec = self.sf_vec_size
+        if fc1_rows_per_intermediate(self.activation) == 1 and self.intermediate % (
+            4 * vec
+        ):
+            raise ValueError("clamped_relu2 intermediate must be a multiple of 128.")
         if self.hidden % (4 * vec) != 0:
             raise ValueError(
                 f"hidden ({self.hidden}) must be a multiple of {4 * vec} "
@@ -392,7 +399,7 @@ class Sm107BlockScaledMoeConfig:
         if len(self.schedule_policy) != 2:
             raise ValueError("schedule_policy requires (mode, hint).")
         mode, hint = self.schedule_policy
-        if mode not in ("grouped", "phase_interleave"):
+        if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
         if hint is not None and (type(hint) is not int or hint <= 0):
             raise ValueError("schedule hint must be a positive Python integer or None.")
@@ -404,10 +411,21 @@ class Sm107BlockScaledMoeConfig:
             "reuse_dispatch_warps",
         ):
             raise ValueError(f"unknown token_back_mode {self.token_back_mode!r}.")
-        if mode == "phase_interleave" and self.work_id_mode != "atomic_counter":
+        if (
+            mode in ("phase_interleave", "decode")
+            and self.work_id_mode != "atomic_counter"
+        ):
             raise ValueError(
-                "schedule_policy 'phase_interleave' requires "
-                "work_id_mode='atomic_counter'."
+                f"schedule_policy {mode!r} requires work_id_mode='atomic_counter'."
+            )
+        if mode == "decode" and (
+            self.kernel_variant != "genphase"
+            or self.shared_expert is not None
+            or self.batch_invariant
+        ):
+            raise ValueError(
+                "schedule_policy 'decode' requires GenPhase, no shared expert, "
+                "and batch_invariant=False."
             )
         if len(self.epi_flag_batches) != 2:
             raise ValueError("epi_flag_batches requires (FC1, FC2) values.")
@@ -472,14 +490,14 @@ class Sm107BlockScaledMoeConfig:
                 raise ValueError(
                     "GenPhase requires tile N 128 or 256, or an admitted N64 decode geometry."
                 )
-            if n64_decode and self.world_size > 1 and mode == "phase_interleave":
+            if n64_decode and self.world_size > 1 and mode != "grouped":
                 # EP1 phase-interleave coverage does not establish multirank
                 # liveness: an EP2 dense/replay case stalls with this geometry.
                 # Reject before allocation or compilation; autotune applies
                 # this same config validation through is_valid_sm107.
                 raise ValueError(
                     "GenPhase N64 with world_size > 1 requires grouped scheduling; "
-                    "multirank phase_interleave is not qualified."
+                    "multirank phase_interleave/decode is not qualified."
                 )
             if tiler[2] != 2 * instruction_k:
                 raise ValueError(
@@ -559,42 +577,40 @@ class Sm107BlockScaledSymmBuffer:
     Create via :func:`get_symm_buffer_for_sm107_block_scaled_mega_moe`.
     """
 
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    topk_weights: torch.Tensor
+    shared_workspace: torch.Tensor
+    _pre_reduced_activation: Optional[torch.Tensor]
+    _pre_reduced_activation_sf: Optional[torch.Tensor]
     shared_x: torch.Tensor
     shared_x_sf: torch.Tensor
     shared_x_sf_linear: torch.Tensor
 
     def __init__(
-        self, config: Sm107BlockScaledMoeConfig, *, process_group=None
+        self,
+        config: Sm107BlockScaledMoeConfig,
+        *,
+        process_group=None,
+        _prepared=None,
     ) -> None:
         """Allocate session buffers, including independent NVFP4 default scalars."""
         self.config = config
         self._process_group = process_group
-        prepared = comm.prepare_local(
-            self._prepare_session_local,
-            config.world_size,
-            process_group,
-            phase="session local allocation",
-        )
+        prepared = _prepared
+        if prepared is None:
+            prepared = comm.prepare_local(
+                lambda: self._prepare_session_local(config),
+                config.world_size,
+                process_group,
+                phase="session local allocation",
+            )
         execution = prepared.pop("execution")
         self.device = prepared.pop("device")
         self.kernel = prepared.pop("kernel")
         self.sf_cols = prepared.pop("sf_cols")
         self.topk_idx = prepared.pop("topk_idx")
         self.__dict__.update(prepared)
-        cfg = config
-        tokens = cfg.padded_tokens_per_rank
-
-        # Staging tensors. Activation / SF / scores are pulled by peer dispatch
-        # warps, so they live on the symmetric heap; the routing indices are a
-        # local (16B-aligned) int32 tensor read by this rank's router only.
-        if cfg.quant_kind in ("nvfp4", "mxfp4"):
-            self.x = comm.sym_zeros((tokens, cfg.hidden // 2), cfg.torch_act_data_dtype)
-        else:
-            self.x = comm.sym_zeros((tokens, cfg.hidden), cfg.torch_act_data_dtype)
-        self.x_sf = comm.sym_zeros((tokens, self.sf_cols), cfg.torch_act_sf_dtype)
-        self.topk_weights = comm.sym_zeros((tokens, cfg.num_topk), torch.float32)
-
-        self._allocate_execution_state(prepared=execution)
         self._staged_tokens: Optional[int] = None
         self._destroyed = False
         self._tuning_state = AutoTuningState()
@@ -606,16 +622,21 @@ class Sm107BlockScaledSymmBuffer:
             tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights] | None
         ) = None
 
-        self._validate_batch_invariant_scalars()
+        self._allocate_execution_state(prepared=execution, allocate_staging=True)
 
-    def _prepare_session_local(self) -> dict:
-        """Finish every local allocation before entering the symmetric heap."""
+    @staticmethod
+    def _prepare_device() -> None:
         comm.ensure_not_capturing("SM107 mega workspace allocation")
         _require_sm107()
         _configure_dsl_arch()
-        cfg = self.config
+
+    @classmethod
+    def _prepare_session_local(cls, cfg, kernel=None, scratch=None) -> dict:
+        """Finish every local allocation before entering the symmetric heap."""
+        if kernel is None:
+            cls._prepare_device()
+            kernel = cls._build_kernel(cfg)
         device = torch.device("cuda", torch.cuda.current_device())
-        kernel = self._build_kernel(cfg)
         prepared = dict(
             device=device,
             kernel=kernel,
@@ -630,7 +651,7 @@ class Sm107BlockScaledSymmBuffer:
                 dtype=torch.int32,
                 device=device,
             ),
-            execution=self._prepare_execution_local(cfg, kernel),
+            execution=cls._prepare_execution_local(cfg, kernel, scratch),
         )
         if cfg.shared_expert is not None:
             kind = cfg.shared_expert.kind
@@ -689,12 +710,23 @@ class Sm107BlockScaledSymmBuffer:
         self._validate_batch_invariant_scalars()
         return block_scaled_batch_invariant_fingerprint(self.config, arch="sm_107")
 
-    def _prepare_execution_local(self, cfg, kernel) -> dict:
+    @staticmethod
+    def _prepare_execution_local(cfg, kernel, scratch=None) -> dict:
         workspace = kernel._device_workspace
-        local_bytes = int(workspace.total_bytes("local"))
-        local = torch.zeros((max(local_bytes, 1),), dtype=torch.uint8, device="cuda")
+        local = torch.zeros(
+            (max(int(workspace.total_bytes("local")), 1),),
+            dtype=torch.uint8,
+            device="cuda",
+        )
         if local.data_ptr() % 128:
             raise RuntimeError("SM107 mega workspaces must be 128-byte aligned.")
+        tmp = scratch
+        if tmp is None and kernel.separate_tmp_buffer:
+            tmp = torch.empty(
+                (max(int(kernel.get_tmp_buffer_bytes()), 1),),
+                dtype=torch.uint8,
+                device=local.device,
+            )
         return dict(
             local_workspace=local,
             shared_output=(
@@ -706,15 +738,7 @@ class Sm107BlockScaledSymmBuffer:
                 if cfg.shared_expert is not None
                 else None
             ),
-            tmp_workspace=(
-                torch.empty(
-                    (max(int(kernel.get_tmp_buffer_bytes()), 1),),
-                    dtype=torch.uint8,
-                    device=local.device,
-                )
-                if cfg.kernel_variant == "inference"
-                else None
-            ),
+            tmp_workspace=tmp,
             output_activation=(
                 None
                 if cfg.reduce_topk_in_kernel
@@ -726,7 +750,38 @@ class Sm107BlockScaledSymmBuffer:
             ),
         )
 
-    def _allocate_execution_state(self, *, prepared=None) -> None:
+    @classmethod
+    def _allocate_shared_scratch_group(
+        cls, configs: tuple[Sm107BlockScaledMoeConfig, ...], group
+    ) -> tuple[Sm107BlockScaledSymmBuffer, ...]:
+        def prepare():
+            cls._prepare_device()
+            kernels = tuple(
+                cls._build_kernel(config, separate_tmp=True) for config in configs
+            )
+            sizes = tuple(max(kernel.get_tmp_buffer_bytes(), 1) for kernel in kernels)
+            scratch = torch.empty((max(sizes),), dtype=torch.uint8, device="cuda")
+            return tuple(
+                cls._prepare_session_local(config, kernel, scratch[:size])
+                for config, kernel, size in zip(configs, kernels, sizes, strict=True)
+            )
+
+        prepared = comm.prepare_local(
+            prepare, configs[0].world_size, group, phase="shared scratch allocation"
+        )
+        workspaces = []
+        try:
+            for config, local in zip(configs, prepared, strict=True):
+                workspaces.append(cls(config, process_group=group, _prepared=local))
+        except Exception:
+            for workspace in reversed(workspaces):
+                workspace.destroy()
+            raise
+        return tuple(workspaces)
+
+    def _allocate_execution_state(
+        self, *, prepared=None, allocate_staging=False
+    ) -> None:
         """Allocate reduction buffers and scratch, then reset cached bindings.
 
         Peer-written buffers use symmetric allocations; separate-reduce output
@@ -741,29 +796,65 @@ class Sm107BlockScaledSymmBuffer:
                 getattr(self, "_process_group", None),
                 phase="kernel local allocation",
             )
-        # In-kernel reduce: the combine peer-writes (red.add) each topk term
-        # straight into the output, so it must live on the SYMMETRIC heap and
-        # start zeroed; the separate-reduce path only sees local stores.
-        if cfg.reduce_topk_in_kernel:
-            self.output_activation = comm.sym_zeros(
-                (tokens, cfg.hidden), torch.bfloat16
+        specs: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+        if allocate_staging:
+            columns = (
+                cfg.hidden // 2 if cfg.quant_kind in ("nvfp4", "mxfp4") else cfg.hidden
             )
+            specs["x"] = ((tokens, columns), cfg.torch_act_data_dtype)
+            specs["x_sf"] = ((tokens, self.sf_cols), cfg.torch_act_sf_dtype)
+            specs["topk_weights"] = ((tokens, cfg.num_topk), torch.float32)
+        # In-kernel reduction adds directly to the peer's output.
+        if cfg.reduce_topk_in_kernel:
+            specs["output_activation"] = ((tokens, cfg.hidden), torch.bfloat16)
         else:
             self.output_activation = prepared["output_activation"]
 
-        workspace = kernel._device_workspace
-        shared_bytes = int(workspace.total_bytes("shared"))
-        # Allocated fully zeroed, which covers require_zero_workspace_leading_bytes.
+        shared_bytes = int(kernel._device_workspace.total_bytes("shared"))
+        specs["shared_workspace"] = ((max(shared_bytes, 1),), torch.uint8)
         self.local_workspace = prepared["local_workspace"]
         self.tmp_workspace = prepared["tmp_workspace"]
         self.shared_output = prepared["shared_output"]
-        self.shared_workspace = comm.sym_zeros((max(shared_bytes, 1),), torch.uint8)
-        comm.prepare_local(
-            self._bind_execution_state,
-            cfg.world_size,
-            getattr(self, "_process_group", None),
-            phase="symmetric workspace binding",
-        )
+        sizes = {
+            name: math.prod(shape) * dtype.itemsize
+            for name, (shape, dtype) in specs.items()
+        }
+        roots: dict[str, Any] = {}
+        group = getattr(self, "_process_group", None)
+
+        def bind():
+            for name, (shape, dtype) in specs.items():
+                setattr(
+                    self,
+                    name,
+                    comm.zero_sym_view(roots[name], shape, dtype, sizes[name]),
+                )
+            self._bind_execution_state()
+
+        try:
+            # Only retain roots allocated successfully on every rank. DLPack
+            # conversion can fail locally after the raw allocation succeeded.
+            for name, nbytes in sizes.items():
+                roots[name] = comm.prepare_local(
+                    partial(comm.sym_empty_bytes, nbytes),
+                    cfg.world_size,
+                    group,
+                    phase=f"symmetric workspace allocation ({name})",
+                )
+            comm.prepare_local(
+                bind,
+                cfg.world_size,
+                group,
+                phase="symmetric workspace binding",
+            )
+        except Exception:
+            torch.cuda.synchronize()
+            self._pre_reduced_activation = None
+            self._pre_reduced_activation_sf = None
+            for name, root in reversed(roots.items()):
+                setattr(self, name, None)
+                comm.free_sym_root(root)
+            raise
 
     def _bind_execution_state(self) -> None:
         cfg, kernel = self.config, self.kernel
@@ -816,9 +907,13 @@ class Sm107BlockScaledSymmBuffer:
         self._launch_output: Optional[torch.Tensor] = None
 
     @staticmethod
-    def _build_kernel(cfg: Sm107BlockScaledMoeConfig):
+    def _build_kernel(cfg: Sm107BlockScaledMoeConfig, *, separate_tmp: bool = False):
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
+
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
+            validate_block_scaled_batch_invariant,
+        )
         from flashinfer.moe_ep.kernels.cutedsl_megamoe import (
             RubinInferenceGenphaseMegaMoE,
             RubinInferenceMegaMoE,
@@ -829,10 +924,6 @@ class Sm107BlockScaledSymmBuffer:
         )
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
             CombineFormat,
-        )
-
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            validate_block_scaled_batch_invariant,
         )
 
         validate_block_scaled_batch_invariant(cfg, arch="sm_107")
@@ -894,7 +985,9 @@ class Sm107BlockScaledSymmBuffer:
                     if activation_variant is not None
                     else {}
                 ),
-                "intermediate_gateup_size": 2 * cfg.intermediate,
+                "intermediate_gateup_size": (
+                    fc1_rows_per_intermediate(cfg.activation) * cfg.intermediate
+                ),
                 "hidden_size": cfg.hidden,
                 "quant_kind": cfg.quant_kind,
                 "a_major_mode": OperandMajorMode.K,
@@ -914,6 +1007,11 @@ class Sm107BlockScaledSymmBuffer:
                 if activation_variant is not None
                 else cfg.situ_linear_beta,
                 "use_tanh_sigmoid": cfg.use_tanh_sigmoid,
+                **(
+                    {"gate_activation": "clamped_relu2"}
+                    if cfg.activation == "clamped_relu2"
+                    else {}
+                ),
                 "world_size": cfg.world_size,
                 "topk": cfg.num_topk,
                 "topk_index_dtype": cutlass.Int32,
@@ -970,12 +1068,12 @@ class Sm107BlockScaledSymmBuffer:
             )
             impl_fields["preferred_cluster_count"] = preferred_count
             impl_fields["fallback_cluster_count"] = fallback_count
-        kernel_cls = (
-            RubinInferenceGenphaseMegaMoE
-            if cfg.kernel_variant == "genphase"
-            else RubinInferenceMegaMoE
-        )
-        return kernel_cls(problem_desc, ImplDesc(impl_fields))
+        impl_desc = ImplDesc(impl_fields)
+        if cfg.kernel_variant == "genphase":
+            return RubinInferenceGenphaseMegaMoE(
+                problem_desc, impl_desc, separate_tmp_buffer=separate_tmp
+            )
+        return RubinInferenceMegaMoE(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1102,7 +1200,7 @@ class Sm107BlockScaledSymmBuffer:
             "shared_workspace": _to_cute_ptr(self.shared_workspace),
             **(
                 {"tmp_buffer": _to_cute_ptr(self.tmp_workspace)}
-                if self.config.kernel_variant == "inference"
+                if self.tmp_workspace is not None
                 else {}
             ),
             "peer_rank_ptr_mapper_host": self._peer_mapper(),
@@ -1343,7 +1441,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
     token_back_mode: Sm107TokenBackMode = "epi_warps",
     apply_routing_weights_before_fc2: bool = True,
     max_sm_count: Optional[int] = None,
-    activation: Literal["swiglu", "situ"] = "swiglu",
+    activation: Literal["swiglu", "situ", "clamped_relu2"] = "swiglu",
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
     swiglu_alpha: Optional[float] = None,
@@ -1415,7 +1513,7 @@ def _expected_weight_shapes(
 ) -> Tuple[Tuple[int, ...], Tuple[int, ...], int, int]:
     """(fc1 shape, fc2 shape, fc1 SF numel/expert, fc2 SF numel/expert)."""
     experts = cfg.experts_per_rank
-    fc1_out = 2 * cfg.intermediate
+    fc1_out = fc1_rows_per_intermediate(cfg.activation) * cfg.intermediate
     vec = cfg.sf_vec_size
     if cfg.quant_kind in ("nvfp4", "mxfp4", "mxfp4_mxfp8"):
         fc1_shape = (experts, cfg.hidden // 2, fc1_out)

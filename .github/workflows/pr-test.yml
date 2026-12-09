@@ -81,10 +81,12 @@ jobs:
           if repository == trusted_repo:
               if event_name == "pull_request":
                   base = event.get("pull_request", {}).get("base", {})
+                  stack = event.get("pull_request", {}).get("stack") or {}
                   authorized = (
                       event.get("action") == "labeled"
                       and event.get("label", {}).get("name") in {"run-ci", "run-ci-focused"}
-                      and base.get("ref") == "main"
+                      # Upper PRs target another branch within the stack.
+                      and (base.get("ref") == "main" or stack.get("base", {}).get("ref") == "main")
                       and base.get("repo", {}).get("full_name") == trusted_repo
                   )
               elif event_name in {"schedule", "workflow_dispatch"}:

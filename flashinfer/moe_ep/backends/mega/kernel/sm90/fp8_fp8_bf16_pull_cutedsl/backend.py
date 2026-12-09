@@ -138,6 +138,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             fp8_scale_mode=k.fp8_scale_mode,
             fc1_activation_dequant_scale=k.fc1_activation_dequant_scale,
             fc2_activation_dequant_scale=k.fc2_activation_dequant_scale,
+            fc1_weight_layout=k.fc1_weight_layout,
         )
 
     def validate_transformed_weights(
@@ -219,6 +220,13 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             "dedup_dispatch": k.dedup_dispatch,
             "grouped_token_back": k.grouped_token_back,
             "combine_format": k.combine_format,
+            "rank_dedup": k.rank_dedup,
+            "rank_return_dtype": k.rank_return_dtype,
+            "rank_combine_min_copies": k.rank_combine_min_copies,
+            "rank_ragged_stripe_rows": k.rank_ragged_stripe_rows,
+            "whole_token_inference": k.whole_token_inference,
+            "balanced_rank_routes": k.balanced_rank_routes,
+            "fc1_weight_layout": k.fc1_weight_layout,
             "active_dispatch_warps": k.active_dispatch_warps,
             "compact_pull_buffer": k.compact_pull_buffer,
             "dispatch_pull_batch": k.dispatch_pull_batch,
@@ -228,6 +236,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             "fold_producer_warps": k.fold_producer_warps,
             "generate_c": k.generate_c,
             "tail_split_pairs": k.tail_split_pairs,
+            "deterministic": k.deterministic,
         }
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:

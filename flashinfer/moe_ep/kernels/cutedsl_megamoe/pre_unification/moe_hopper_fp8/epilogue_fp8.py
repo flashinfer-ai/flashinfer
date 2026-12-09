@@ -4,9 +4,9 @@
 
 from typing import Optional, Tuple, Type, Union
 
-import os
 import cutlass
 import cutlass.cute as cute
+
 try:
     from cutlass.cute import iket  # type: ignore
 except ImportError:  # pragma: no cover -- fallback for wheels without cute.iket
@@ -15,10 +15,7 @@ import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.hopper_helpers as sm90_utils
 
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import arith as _arith
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
+from cutlass.cutlass_dsl import Int64
 
 from ..comm.flag_batch import GpuReleaseFlagBatchTracker
 from ..comm.ptx_helpers import red_add_release_gpu_s32
@@ -26,7 +23,7 @@ from cutlass.cute.typing import AddressSpace as _OffloadAddressSpace
 from ..moe_nvfp4_swapab.moe_utils import _nanosleep as _offload_nanosleep
 from ..comm.ptx_helpers import red_add_relaxed_sys_v2_bf16x2
 from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import BlockPhase
-from ..common.megamoe_constants import Fp8E4M3RcpLimit, Fp8Fc2ActivationScaleK, Fp8GateUpInterleave
+from ..common.megamoe_constants import Fp8E4M3RcpLimit, Fp8Fc2ActivationScaleK, fp8_fc2_activation_scale_k, Fp8GateUpInterleave
 
 from ..common.moe_utils import fmax
 from cutlass.cute.typing import Float32
@@ -43,6 +40,9 @@ from .epilogue_fp8_common import (
     tma_store_fc1_output,
     tma_store_fc2_output,
 )
+
+from ..common.megamoe_constants import Log2E
+from ..common.moe_utils import fmin
 
 Fc1EpilogueOutputTileN = 128
 Fc1EpilogueStoreTileN = 64
@@ -67,12 +67,12 @@ NonSwapTileNChoices = (128, 256)
 # Fp8GluEpilogue
 # =============================================================================
 
+
 class Fp8GluEpilogue:
     # The FC1 output (h) scale block is formed from the 64-channel slices of
     # the epilogue warpgroups of one task tile; the backward dGLU epilogue
     # overrides this (its grad_y1 block lies inside one warpgroup's slice).
     _h_scale_block_spans_wgs = True
-
 
     def __init__(
         self,
@@ -101,15 +101,23 @@ class Fp8GluEpilogue:
         fc2_store_pipeline_stages: int = 1,
         fc1_store_offload: bool = False,
         fc1_early_done_publish: bool = False,
+        seg1_done_signals: int = 0,
         epi_flag_batch: Union[int, Tuple[int, int]] = 1,
         pingpong: bool = False,
         generate_c: bool = False,
         c_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
         fc2_activation_scale_k: int = Fp8Fc2ActivationScaleK,
+        m_warpgroups: int = 1,
+        inline_legacy_h=False,
+        inline_h_beta=1.0,
+        inline_h_live_rows=0,
     ) -> None:
         if fc2_activation_scale_k not in (64, 128):
             raise ValueError("fc2_activation_scale_k must be 64 or 128")
         self.fc2_activation_scale_k = fc2_activation_scale_k
+        self.inline_legacy_h = inline_legacy_h
+        self.inline_h_beta = inline_h_beta
+        self.inline_h_live_rows = inline_h_live_rows
         self.fc1_output_dtype = fc1_output_dtype
         self.fc1_output_layout = fc1_output_layout
         self.acc_dtype = acc_dtype
@@ -127,17 +135,19 @@ class Fp8GluEpilogue:
         self._fc1_amax_sync_bar_id = fc1_amax_sync_bar_id
         self._epilogue_warp_ids = epilogue_warp_ids
         self._pingpong = pingpong
-        # generate_c (training forward): also write the raw pre-SwiGLU fc1
-        # gate+up accumulator to ``fc1_c`` (BF16, kernel column order) --
-        # same contract as the Blackwell MXFP8 kernel's generate_c.
         self._generate_c = generate_c
         self._c_dtype = c_dtype
         self._pingpong_order = pingpong
         self._use_2cta_instrs = use_2cta_instrs
         self._cluster_m = cluster_shape_mn[0]
-
         self._atom_thr_size = 2 if use_2cta_instrs else 1
         self._cta_tile_m = mma_tiler_mnk[0] // self._atom_thr_size
+        self._m_warpgroups = int(m_warpgroups)
+        if self._m_warpgroups not in (1, 2) or (
+            self._m_warpgroups == 2 and (self._cta_tile_m != 128 or pingpong)
+        ):
+            raise ValueError("M-split epilogue requires an M128 CTA without ping-pong")
+        self._wg_tile_m = self._cta_tile_m // self._m_warpgroups
         self._cta_tile_n = mma_tiler_mnk[1]
         self._mma_tiler_k = mma_tiler_mnk[2]
         self._cta_tile_n_sfb = ((mma_tiler_mnk[1] + 127) // 128) * 128
@@ -151,8 +161,7 @@ class Fp8GluEpilogue:
             self._fc2_stg_needs_predicate: bool = False
         else:
             self._fc2_stg_needs_predicate: bool = True
-
-        self._fc1_token_tile_m = self._cta_tile_m // EpiWarpCount
+        self._fc1_token_tile_m = self._wg_tile_m // EpiWarpCount
         if self._fc1_token_tile_m not in (16, 32):
             raise ValueError(
                 "Hopper FP8 epilogue expects each epilogue warp to own 16 or "
@@ -161,12 +170,11 @@ class Fp8GluEpilogue:
             )
         self._accum_fragment_tile_m = 64
         self._m64_fragment_count = (
-            self._cta_tile_m // self._accum_fragment_tile_m
+            self._wg_tile_m // self._accum_fragment_tile_m
         )
         self._accum_regs_per_m64 = (
             Fc1EpilogueOutputTileN // 2  # n // 8 * 4 = n // 2
         )
-
         if len(self._epilogue_warp_ids) % EpiWarpCount != 0:
             raise ValueError(
                 "Hopper FP8 epilogue warp count must be a multiple of "
@@ -175,10 +183,6 @@ class Fp8GluEpilogue:
         self._epilogue_warpgroup_count = (
             len(self._epilogue_warp_ids) // EpiWarpCount
         )
-
-        # Each WGMMA/epilogue warpgroup owns one raw N=128 slice, which folds
-        # to one N=64 FC1 output stage. N=128/N=256 therefore use one/two
-        # WG-private stages respectively.
         self._fc1_output_tile_n = self._cta_tile_n // 2
         if self._fc1_output_tile_n % Fc1EpilogueStoreTileN != 0:
             raise ValueError(
@@ -187,9 +191,6 @@ class Fp8GluEpilogue:
                 f"fc1_output_tile_n={self._fc1_output_tile_n}."
             )
         self._fc1_store_n_splits = self._fc1_output_tile_n // Fc1EpilogueStoreTileN
-        # Blockwise h scale block (Fp8Fc2ActivationScaleK channels) must be
-        # formed from the channels of one task tile; it spans this many
-        # epilogue warpgroups (each owns Fc1EpilogueStoreTileN channels).
         self._fc1_scale_block_wgs = 1
         if self.fp8_scale_mode == "blockwise" and self._h_scale_block_spans_wgs:
             if self._fc1_output_tile_n % self.fc2_activation_scale_k != 0:
@@ -207,7 +208,7 @@ class Fp8GluEpilogue:
                 f"N slices, got {self._fc1_store_n_splits}."
             )
         expected_warpgroup_count = (
-            2 if self._pingpong else self._fc1_store_n_splits
+            2 if self._pingpong else self._m_warpgroups * self._fc1_store_n_splits
         )
         if expected_warpgroup_count != self._epilogue_warpgroup_count:
             raise ValueError(
@@ -215,16 +216,12 @@ class Fp8GluEpilogue:
                 f"selected scheduling mode; got {self._epilogue_warpgroup_count}, "
                 f"expected {expected_warpgroup_count}."
             )
-        self._epi_tile = (self._cta_tile_m, Fc1EpilogueStoreTileN)
+        self._epi_tile = (self._wg_tile_m, Fc1EpilogueStoreTileN)
         self._fc2_epi_tile = (self._accum_fragment_tile_m, Fc2SubtileN)
         self._subtile_cnt = self._epilogue_warpgroup_count
-
-        # SM90 WGMMA keeps accumulators in RMEM; no external accumulator handoff.
         self._num_acc_stage = 1
         self._num_acc_pipeline_stages = 1
-
         self._iter_acc_early_release = 0
-
         self._fc2_in_kernel_topk_reduce = fc2_in_kernel_topk_reduce
         self._apply_topk_in_fc1 = apply_topk_in_fc1
         self._token_back_by_dispatch = token_back_by_dispatch
@@ -240,14 +237,17 @@ class Fp8GluEpilogue:
                 )
         self._fc1_store_pipeline_stages = fc1_store_pipeline_stages
         self._fc2_store_pipeline_stages = fc2_store_pipeline_stages
-        # Empty-warp FC1 store offload: the epilogue only R2S-stages FC1
-        # output and hands (slot, dest coords, done-flag addr) to a store
-        # server on the empty warp via smem mailbox + mbarrier pair; the
-        # server issues the TMA store, waits FULL completion (non-.read),
-        # and release-publishes fc1_done.  The epilogue ring then spans
-        # _store_buffer_stages slots (its per-WG smem share).
         self._fc1_store_offload = fc1_store_offload
         self._early_fc1_pub = fc1_early_done_publish
+        # Internode early return (deferred local FC2): every epilogue warp
+        # counts itself in ``gin_seg1_done`` once per return phase, as soon
+        # as all FC2 rows it stored for the segments of that phase (the
+        # remote origins' rows among them) are system-visible.
+        if not 0 <= seg1_done_signals <= 2:
+            raise ValueError(
+                f"seg1_done_signals must be 0, 1 or 2, got {seg1_done_signals}."
+            )
+        self._seg1_done_signals = int(seg1_done_signals)
         self._store_buffer_stages = max(
             fc1_store_pipeline_stages, fc2_store_pipeline_stages,
         )
@@ -257,7 +257,6 @@ class Fp8GluEpilogue:
         else:
             self._epi_fc1_batch = max(1, epi_flag_batch)
             self._epi_fc2_batch = max(1, epi_flag_batch)
-
         self.glu_clamp = (
             cutlass.Float32(glu_clamp) if glu_clamp is not None else None
         )
@@ -339,7 +338,6 @@ class Fp8GluEpilogue:
         return cute.size_in_bytes(
             cutlass.BFloat16, self.fc2_smem_layout_one_stage,
         )
-
 
     # -- FC1 epilogue consuming SM90 WGMMA accumulators --
     @cute.jit
@@ -697,7 +695,6 @@ class Fp8GluEpilogue:
                 swiglu[base + 2] = swiglu[base + 2] * topk_score1
                 swiglu[base + 3] = swiglu[base + 3] * topk_score1
 
-
     @cute.jit
     def _store_fc1_swiglu_subtile_m64(
         self,
@@ -772,14 +769,6 @@ class Fp8GluEpilogue:
         Fp8Fc2ActivationScaleK output channels + FP8 store.  A block wider
         than this WG's 64 channels takes its amax from both warpgroups of the
         cooperative tile (SMEM exchange, named barrier)."""
-        # Inner epilogue IKET range for non-swap-AB, DeepGEMM-style blockwise
-        # FC1. WGMMA and blockwise accumulator scaling have already finished.
-        # This covers gate/up fold, SwiGLU, per-token amax reduction, scale
-        # publication, blockwise requantization, and RMEM-to-SMEM stores.
-        # The final SMEM-to-GMEM TMA store is measured by the enclosing
-        # nswap_fc1_task_bw range.
-        # It deliberately surrounds the m_sub loop so one event is this
-        # n_half epilogue-WG tile, rather than one individual subtile.
         if _iket_active:
             iket.range_push("nswap_fc1_epi_m64n64_bw")
         real_topk_scores, _ = sched_ext.get_gmem_tensor(
@@ -789,7 +778,6 @@ class Fp8GluEpilogue:
             real_fc1_c, _ = sched_ext.get_gmem_tensor(
                 "c", gmem_fc1_c, work_tile_info,
             )
-
         r_layout = cute.make_layout(
             (((Fc1BlockwiseSubtileRegs,), 1),), stride=(((1,), 0),)
         )
@@ -827,7 +815,6 @@ class Fp8GluEpilogue:
             self.fc1_output_dtype,
             num_bits_per_copy=16,
         )
-
         for m_sub in cutlass.range_constexpr(self._m64_fragment_count):
             token_row0 = (
                 cutlass.Int32(
@@ -863,9 +850,7 @@ class Fp8GluEpilogue:
                 if _iket_active:
                     iket.range_pop()
             swiglu = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
-            for subtile_idx in cutlass.range_constexpr(
-                subtile_begin, subtile_end, 1
-            ):
+            for subtile_idx in cutlass.range_constexpr(subtile_begin, subtile_end, 1):
                 local_subtile_idx = subtile_idx - subtile_begin
                 swiglu_subtile = cute.make_tensor(
                     swiglu.iterator + local_subtile_idx * Fc1SubtileRegs,
@@ -878,11 +863,24 @@ class Fp8GluEpilogue:
                     accumulators=accumulators,
                     swiglu=swiglu_subtile,
                 )
-
+                if cutlass.const_expr(self.inline_legacy_h):
+                    self._store_inline_legacy_h(
+                        work_tile_info,
+                        accumulators,
+                        n_half,
+                        m_sub,
+                        subtile_idx,
+                        real_fc1_c,
+                        token_tile_base,
+                        token_row0,
+                        token_row1,
+                        tidx,
+                        topk_score0,
+                        topk_score1,
+                    )
             self._apply_fc1_topk_nonswap(
                 swiglu, topk_score0, topk_score1,
             )
-
             row0_absmax = Float32(0.0)
             row1_absmax = Float32(0.0)
             row0_absmax, row1_absmax = self._accum_fc1_swiglu_absmax_blockwise(
@@ -910,8 +908,6 @@ class Fp8GluEpilogue:
             row1_scale = fmax(
                 row1_absmax * self.fp8_output_rcp_limit, scale_epsilon
             )
-
-            # One scale per block: warpgroup 0 writes it for a two-WG block.
             if cutlass.const_expr(self._fc1_scale_block_wgs == 1 or n_half == 0):
                 if lane_mod == cutlass.Int32(0):
                     if token_row0 < work_tile_info.valid_tokens_in_cta_tile:
@@ -928,7 +924,6 @@ class Fp8GluEpilogue:
                             global_token_base + token_row1,
                             row1_scale,
                         )
-
             self._scale_fc1_swiglu_for_fp8_blockwise(
                 swiglu, row0_scale, row1_scale
             )
@@ -951,7 +946,6 @@ class Fp8GluEpilogue:
                     tidx=tidx,
                     store_stage_idx=store_stage_idx,
                 )
-
         if _iket_active:
             iket.range_pop()  # nswap_fc1_epi_m64n64_bw
 
@@ -1186,6 +1180,8 @@ class Fp8GluEpilogue:
             )
             + lane_group
         )
+        if cutlass.const_expr(self._m_warpgroups > 1):
+            token_row0 += (tidx // cutlass.Int32(128)) * cutlass.Int32(64)
         token_row1 = token_row0 + cutlass.Int32(8)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
         stg_atom = cute.make_copy_atom(
@@ -1193,7 +1189,8 @@ class Fp8GluEpilogue:
         )
 
         use_mega_dest = cutlass.const_expr(
-            token_comm_args is not None and not self._token_back_by_dispatch
+            token_comm_args is not None and (not self._token_back_by_dispatch
+                                             or getattr(token_comm_args, "rank_row_addresses", None) is not None)
         )
         # Quad lane transpose (lane xor 2 / 1): lane q gets hidden columns [8q, 8q+8)
         # of one row, so each row is one 16-byte STG and one destination lookup.
@@ -1266,6 +1263,7 @@ class Fp8GluEpilogue:
                 metadata=metadata_u32,
                 peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
                 reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
             )
             r_bf16_u32 = cute.recast_tensor(r_bf16, cutlass.Uint32)
             for row in cutlass.range_constexpr(2):
@@ -1345,7 +1343,6 @@ class Fp8GluEpilogue:
 
         if _iket_active:
             iket.range_pop()  # nswap_fc2_epi_m64n32
-
 
     @cute.jit
     def _run_fc2_epilogue(
@@ -1449,7 +1446,6 @@ class Fp8GluEpilogue:
 
         if _iket_active:
             iket.range_pop()  # nswap_fc2_epi_m64n128
-
 
     @cute.jit
     def _run_fc1_half_tile(
@@ -1924,8 +1920,16 @@ class Fp8GluEpilogue:
         else:
             math_wg_order_state = ab_consumer_state.clone()
             epi_wg_order_state = ab_consumer_state.clone()
+        seg1_signaled = cutlass.Int32(0)
 
         while work_tile_info.is_valid_tile:
+            if cutlass.const_expr(self._seg1_done_signals > 0):
+                # Tiles arrive in schedule order: before the first tile of
+                # signal level L, every tile of a lower level is done.
+                level = work_tile_info.segment_level
+                if level > seg1_signaled:
+                    self._signal_seg1_done(token_comm_args, seg1_signaled, level)
+                    seg1_signaled = level
             # Outer task-tile range, emitted by local warp 0 of each epilogue
             # warpgroup. It starts
             # before expert-scale setup and contains the representative WGMMA
@@ -2480,3 +2484,116 @@ class Fp8GluEpilogue:
         flag_tracker.fire()
         if _iket_active:
             iket.range_pop()
+        if cutlass.const_expr(self._seg1_done_signals > 0):
+            # The phases whose later-level tiles never reached this warp.
+            if seg1_signaled < cutlass.Int32(self._seg1_done_signals):
+                self._signal_seg1_done(
+                    token_comm_args,
+                    seg1_signaled,
+                    cutlass.Int32(self._seg1_done_signals),
+                )
+
+    @cute.jit
+    def _signal_seg1_done(self, token_comm_args, from_level, to_level):
+        """Count this warp as past return phases ``[from_level, to_level)`` in
+        ``gin_seg1_done`` after its stores are system-visible.
+
+        ``gin_seg1_done`` keeps one 16-bit count per return phase (phase p in
+        bits 16p..16p+15; ``_gin_early_return`` waits on each field), so a
+        warp that skips a level still counts in every phase it passed.  With
+        at most two phases, ``x + (x >> 1) * 0xFFFF`` sets fields ``[0, x)``.
+        """
+        cute.arch.fence_acq_rel_sys()
+        cute.arch.sync_warp()
+        if cute.arch.lane_idx() == cutlass.Int32(0):
+            delta = (
+                to_level + (to_level >> cutlass.Int32(1)) * cutlass.Int32(0xFFFF)
+            ) - (
+                from_level + (from_level >> cutlass.Int32(1)) * cutlass.Int32(0xFFFF)
+            )
+            cute.arch.atomic_add(
+                token_comm_args.gin_seg1_done.iterator,
+                delta,
+                sem="relaxed",
+                scope="gpu",
+            )
+
+    @cute.jit
+    def _store_inline_legacy_h(
+        self,
+        work_tile_info,
+        accumulators,
+        n_half: cutlass.Constexpr,
+        m_sub: cutlass.Constexpr,
+        subtile_idx: cutlass.Constexpr,
+        real_fc1_c,
+        token_tile_base,
+        token_row0,
+        token_row1,
+        tidx,
+        prob0,
+        prob1,
+    ):
+        local_subtile = subtile_idx - n_half * Fc1SubtilesPerHalf
+        h = cute.make_rmem_tensor((Fc1SubtileRegs,), cutlass.BFloat16)
+        for rep in cutlass.range_constexpr(Fc1GroupsPerSubtile):
+            group = local_subtile * Fc1GroupsPerSubtile + rep
+            base = m_sub * self._accum_regs_per_m64 + group * 8
+            for j in cutlass.range_constexpr(4):
+                gate = Float32(cutlass.BFloat16(accumulators[base + j])) * Float32(
+                    self.inline_h_beta
+                )
+                up = Float32(cutlass.BFloat16(accumulators[base + 4 + j])) * Float32(
+                    self.inline_h_beta
+                )
+                if cutlass.const_expr(self.glu_clamp is not None):
+                    gate = fmin(gate, self.glu_clamp)
+                    up = fmax(fmin(up, self.glu_clamp), -self.glu_clamp)
+                sig = cute.arch.rcp_approx(
+                    cute.math.exp2(gate * -Log2E, fastmath=True) + Float32(1.0)
+                )
+                swish = gate * sig
+                if cutlass.const_expr(j & 2 == 0):
+                    h[rep * 4 + j] = cutlass.BFloat16(swish * up * prob0)
+                else:
+                    h[rep * 4 + j] = cutlass.BFloat16(swish * up * prob1)
+        hu = cute.recast_tensor(h, cutlass.Uint32)
+        inter = real_fc1_c.shape[1] // 2
+        if cutlass.const_expr(self.inline_h_live_rows > 0):
+            # The live H rows follow the full C pool. The C iterator is already
+            # offset by this expert's base row, so account for its wider stride.
+            expert_base = work_tile_info.cumulative_data_physical_row
+            offset = Int64(real_fc1_c.shape[0]) * Int64(real_fc1_c.shape[1]) - Int64(expert_base) * Int64(inter)
+            gh = cute.make_tensor(
+                real_fc1_c.iterator + offset,
+                cute.make_layout((cutlass.Int32(self.inline_h_live_rows) - expert_base, inter), stride=(inter, 1)),
+            )
+        else:
+            gh = cute.make_tensor(
+                real_fc1_c.iterator + real_fc1_c.shape[1],
+                cute.make_layout(
+                    (real_fc1_c.shape[0], inter), stride=(real_fc1_c.stride[0], real_fc1_c.stride[1])
+                ),
+            )
+        lm = tidx % cutlass.Int32(32) % cutlass.Int32(4)
+        col = (
+            work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n // 2)
+            + cutlass.Int32(n_half * Fc1EpilogueStoreTileN + local_subtile * Fc1SubtileN)
+            + lm * cutlass.Int32(8)
+        )
+        for row in cutlass.range_constexpr(2):
+            o0, o1, o2, o3 = bfly_transpose4_u32(
+                cutlass.Uint32(hu[row]),
+                cutlass.Uint32(hu[2 + row]),
+                cutlass.Uint32(hu[4 + row]),
+                cutlass.Uint32(hu[6 + row]),
+                lm & cutlass.Int32(2) != cutlass.Int32(0),
+                lm & cutlass.Int32(1) != cutlass.Int32(0),
+                2,
+                1,
+            )
+            tr = token_row0
+            if cutlass.const_expr(row == 1):
+                tr = token_row1
+            if tr < work_tile_info.valid_tokens_in_cta_tile and col < cutlass.Int32(inter):
+                stg_128b_bf16x8(gh, o0, o1, o2, o3, token_tile_base + tr, col)

@@ -170,9 +170,9 @@ or NIXL-only, directly:
 
 ```shell
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_layer_multirank.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 ```
 
 **4. Host-only mock tests** (no GPU fabric / no NIXL build needed) are part of
@@ -241,6 +241,12 @@ twin (`sm90_bf16_bf16_bf16_pull_cutedsl`) shares both targets, and its token
 sweep has its own bench script,
 `benchmarks/moe_ep/backends/mega/kernel/sm90/bench_moe_ep_sm90_bf16_pull_mega.py`
 (same CLI minus the FP8-only axes; see that tree's `TUNING.md`).
+
+The [SM90 WINT4 x AFP8 backend](../../flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/INT4.md)
+uses `bash tests/moe_ep/run_tests.sh oracle_sm90_int4` for single-GPU conversion
+and correctness, and `bash tests/moe_ep/run_tests.sh mega_sm90_int4` for public
+API multi-rank correctness and Graph replay. The latter defaults to 4 Hopper
+GPUs; set `NPROC_MULTIRANK=2` or `8` for the other supported EP sizes.
 
 The SM120 MXFP4 x MXFP8 MegaMoE backend (`sm120_mxfp4_mxfp8_bf16_cake`: one
 Cake-generated parametric persistent kernel per deployment, JIT-compiled from
@@ -592,30 +598,43 @@ Unsupported layouts or `FLASHINFER_MEGA_FUSED_STAGE=0` use Torch staging.
 As on the other Blackwell paths, callers supply valid routing values.
 This configuration supports default/fixed knobs and `knobs="auto"` below;
 offline tuning uses `--arch sm100 --dtype mxfp4_mxfp8`.
-For GenPhase, use `Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig`
-with `kind="mxfp4_mxfp8"` and `kernel_variant="genphase"`.
+Set `kernel_variant="genphase"` on the same config to use GenPhase.
 
 Run `tests/moe_ep/test_sm100_mxfp4_mxfp8.py` under `torchrun` for multirank
 weight, staging and shared-workspace graph-replay checks.
 
 The `sm100_nvfp4_nvfp4_bf16_cutedsl` and
 `sm100_mxfp8_mxfp8_bf16_cutedsl` selectors support `knobs="auto"` through
-`autotune_v2()`. The retained NVFP4 `_legacy` selector keeps its existing tuner. Standard
-`knobs=None` still uses built-in defaults; explicit dictionaries retain the
-legacy spelling and also accept the native dictionaries returned by
-`get_tuned_knobs()`. Pass those results to `create_workspace(..., knobs=knobs)`
-to prepare fixed handles without a file handoff.
+`autotune_v2()`. With `knobs="cache"`, standard inference uses a compatible
+saved profile, then falls back to heuristics. To pin
+a result, pass the dictionary returned by `get_tuned_knobs()` to
+`create_workspace(..., knobs=knobs)`. Retained NVFP4, BF16, BF16/MXFP8 and
+BF16/NVFP4 use the same v2 controls with their native candidate grids and timing.
+Retained `knobs="auto"` no longer starts an unconditional first-forward search;
+call `warmup()` inside `autotune_v2()` to tune. Replay uses compatible managed
+records, then the MegaMoE file, then the existing defaults. The offline CLI
+searches afresh and writes managed results and the compatibility file by default.
+Candidate-limited CLI runs do not save results.
+
+Blackwell CuTeDSL configs now use `knobs=None` for configured fields and built-in
+defaults, without reading tuning caches or searching. This matches Rubin.
+Callers that previously relied on Blackwell's default `None` to load offline
+results must set `knobs="cache"`. That mode retains cache lookup and heuristic
+fallback without searching. GenPhase dictionaries no longer fill unspecified
+knobs from a cached profile; those knobs use defaults. Automatic tuning retains
+its existing behavior. `create_workspace(..., knobs=None)` still inherits the
+layer's configuration; it does not reset the layer's mode.
 
 The standard search varies tile N, uniform or mixed-cluster launch, epilogue
 flag batches and FC2 bulk stores. In-kernel reduction is considered only with
 `enable_in_kernel_fc2_reduce=True` and a compatible finalization mode. Numerical
 attributes, input scalars and per-token scales retain their configured values.
-The measured boundary is the native collective kernel; a separate terminal
-reducer, staging and weight preparation are outside it.
+Finalized trials time staging, the collective kernel, and any separate
+terminal reducer. Weight preparation happens before timing. Enabling
+in-kernel reduction uses a separate tuning cache entry so the expanded
+search gets measured.
 
-If your offline tuner defaults to the legacy NVFP4 kernel, pass
-`--implementation next` with the following options to select Standard.
-With a tuner that defaults to Standard, run:
+The offline CLI tunes standard inference by default on SM100:
 
 ```bash
 torchrun --standalone --nproc_per_node=2 -m flashinfer.moe_ep.tune \
@@ -624,8 +643,16 @@ torchrun --standalone --nproc_per_node=2 -m flashinfer.moe_ep.tune \
   --max-tokens 128 --live-tokens 65
 ```
 
-Both new Blackwell paths use exact capacity/live-token matching. Managed cache
-hits also write the configured MegaMoE file. `persistent_cache=False` disables
+Use `--implementation legacy` to tune the retained SM100 NVFP4 inference
+kernel. Its cache entries are separate from standard's.
+
+For a fixed Standard or GenPhase variant, replay prefers an exact live-token
+profile, then the smallest compatible saved count above the request at the
+same capacity. If there is no upper profile, it uses the largest compatible
+count below the request. With no compatible profile, it uses the heuristic.
+An unspecified live count uses workspace capacity. Searches and
+`kernel_variant="auto"` still use exact live-token profiles. Managed replay
+can restore a missing MegaMoE file entry. `persistent_cache=False` disables
 both disk paths and uses the tuner's memory partition. Cache placement and
 invalidation follow v2. Records without measurement provenance can be replayed;
 a tune context searches again. `tuning_buckets` and `round_up=True` are rejected
@@ -651,7 +678,7 @@ backend = MegaConfig(
         top_k=6,
         gate_up_clamp=10.0,
         kernel_variant="genphase",
-        knobs=None,  # cached winner, otherwise geometry-based heuristics
+        knobs="cache",  # cached winner, otherwise geometry-based heuristics
     ),
     quantize_input=True,
     preprocess_weights=True,
@@ -682,8 +709,8 @@ per-token FC1 scales, SiTU and custom finalization remain unsupported.
 finalization and is rejected. Explicit `finalize_mode=DEFAULT` remains a
 static-capacity path, even when a live-token count tensor is supplied.
 
-With `knobs=None` (the default), GenPhase uses an exact cache match, otherwise a
-host-side estimate based on EP size, expert count, top-k, intermediate width,
+With `knobs="cache"`, GenPhase uses the same fixed-variant replay
+rule. Its fallback estimate uses EP size, expert count, top-k, intermediate width,
 SM count and the planned live-token bucket (capacity when no bucket is known).
 The estimate favors N64 for sparse expert batches and CGA2 when estimated FC1
 work underfills a CGA4 wave; the grouped hint starts at four resident-cluster
@@ -708,12 +735,20 @@ with autotune_v2():
 knobs = layer.get_tuned_knobs()
 ```
 
+To tune both variants, set `kernel_variant="auto"` with `knobs="auto"`.
+This applies to SM100 NVFP4/NVFP4, MXFP8/MXFP8 (E4M3 or E5M2), and
+MXFP8 activations with MXFP4 weights. Warm up as above, then call
+`layer.get_tuned_config()` to get the selected variant and its knobs.
+GenPhase participates when its existing feature and geometry checks pass.
+Batch-invariant and unfinalized execution require an explicit variant.
+
 The search retains the three admitted geometries and original/two/four/eight-wave
 grouped hints. It checks a sampled Torch oracle before and after timing, then
 selects the median of per-sample maximum-rank durations. Native timing uses a
 warm CUDA graph with eight calls, eight warmup replays and 32 samples. Explicit
 v2 measurement policies select eager or graph execution, event or CUPTI timing,
-and hot or cold L2. Staging and weight preparation remain outside measurement.
+and hot or cold L2. Finalized forward timing includes staging and output
+handling. Weight preparation stays outside measurement.
 
 Automatic handles created by `create_workspace()` have independent selection
 state. Tune before capture in the normal flow. If later selection needs to change
@@ -734,9 +769,13 @@ torchrun --standalone --nproc_per_node=2 -m flashinfer.moe_ep.tune \
   --max-tokens 1024 --live-tokens 65
 ```
 
-Use `knobs="auto"` with `autotune_v2(mode="replay")` to consume the managed
-results. The existing file-based lookup also remains available: construct a
-layer with `knobs=None` and prepare the matching profile before capture:
+Use `--kernel-variant auto` to compare the eligible variants and save the choice.
+Runs with `--max-candidates` are smoke tests and keep their results in memory.
+To replay the overall choice, set both `kernel_variant="auto"` and
+`knobs="auto"`, then warm up under `autotune_v2(mode="replay")` with the same
+per-rank live-token counts. An explicit variant replays only that variant's
+tactics. Fixed-variant file lookup also remains available: construct a layer
+with `knobs="cache"` and prepare the profile before capture:
 
 ```python
 workspace = layer.create_workspace(1024, live_tokens=65)
@@ -750,8 +789,10 @@ workspace handle use the layer's default capacity profile; they do not select
 a live-token profile from the incoming batch automatically.
 `FLASHINFER_MOE_EP_KNOB_CACHE` controls the cache path (`off` disables it).
 Entries require matching GPU/SM count, CUDA/Torch/DSL compiler stack, compiler
-options, implementation
-revision, operation attributes, EP geometry, capacity and live-token bucket.
+options, implementation revision, operation attributes and EP geometry.
+Enabled tuning requires exact capacity and live-token coverage. Fixed-variant
+replay prefers a live-token bucket at the requested capacity, then a compatible
+full-capacity record from the smallest upper capacity or largest lower capacity.
 The native compiler target has the same cache identity before and after the
 first workspace configures CuTe DSL, including its bare architecture alias.
 Collective tuning waits for rank 0 to finish the cache write before returning.
@@ -789,6 +830,36 @@ Native dtype and layer coverage is in `test_sm100_genphase_dtypes.py`.
 Distributed route changes and graph replay are covered by
 `test_mega_cuda_graph_multirank.py::test_blackwell_genphase_dtype_graph`,
 runnable with `torchrun --nproc_per_node=<2|4> -m pytest`.
+
+## SM120 NVFP4 Split MegaMoE
+
+`Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig` selects the same-NUMA
+`p2p_direct` SM120/SM121 backend. `intermediate_size` is the post-SwiGLU
+width; the kernel receives twice that width for gate/up. BF16 inputs can be
+quantized during staging, or callers can supply packed E2M1 activations with
+block-16 E4M3 scales.
+
+The default `numerical_contract="owner_bf16"` permits rank-local combine and
+the p2p_split owner combine, which round each owner partial to BF16 before
+final FP32 accumulation (deterministic, not bit-identical to direct top-k
+reduction). Set `numerical_contract="ordinary_topk"` to keep direct top-k
+reduction. An explicit `knobs={"rank_local_combine": True}` requires
+`owner_bf16`.
+The numerical contract is part of the workspace sharing key.
+
+Warm up each compile bucket collectively before outer CUDA Graph capture.
+Layers of matching geometry can share workspace storage and Green Context
+resources while retaining per-layer weight/output graph bindings. Independent
+capacity handles use the public `create_workspace()` API; cold allocation
+must happen outside capture. The finalizer and K3 run on the caller stream
+after the K1/K2 Green Context graph. See the backend's `VENDOR.md` for source
+provenance and lifecycle details.
+
+Host contracts: `tests/moe_ep/test_sm120_nvfp4_cutedsl_host.py`.
+GPU replay, bucket and resource-lifetime tests:
+`tests/moe_ep/test_moe_ep_sm120_nvfp4_cutedsl_mega.py` (run `-m "not gpu_4"`
+on one GPU, and `torchrun --standalone --nproc_per_node=4 -m pytest ... -m gpu_4`
+on four same-NUMA GPUs).
 
 ## Adding a new mega-kernel backend
 
@@ -952,6 +1023,27 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Sharing scratch between MegaMoE workspaces
+
+Create a group to share scratch between fixed CuTe DSL plans on one layer.
+Each entry takes the same arguments as `create_workspace()`. Blackwell unified
+inference and GenPhase require an EP group within one NVLink domain and the
+default separate output reduction. Rubin also supports inference and GenPhase.
+
+```python
+small, full = layer.create_workspace_group([
+    dict(max_tokens_per_rank=256, kernel_variant="genphase", knobs=small_knobs),
+    dict(max_tokens_per_rank=max_capacity, kernel_variant="inference", knobs=full_knobs),
+])
+layer.warmup(tensors, workspace=small)
+output = layer.forward(tensors, workspace=small)
+```
+
+Use the same profile order on every EP rank. The handles keep separate output,
+communication and persistent buffers. Run forwards and graph replays in order
+on one stream and retire graphs before destroying the handles they use.
+Use individual `create_workspace()` calls for independent allocations.
+
 ## Logical routes for block-scaled MegaMoE
 
 On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
@@ -961,9 +1053,9 @@ inputs, the route-staging kernel maps the IDs as it writes them.
 
 This is available for native NVFP4, MXFP4 weights with MXFP8 activations,
 and MXFP8 E4M3/E5M2. SM107 also supports MXFP4 activations with MXFP4
-weights. Use fixed knobs with fused staging enabled and batch invariance
-disabled. On SM107, disable route-value checks. Set the recording flag to
-false during warmup to leave expert loads alone.
+weights. Use finalized output and fixed knobs with fused staging enabled
+and batch invariance disabled. On SM107, disable route-value checks. Warm
+each staging path with a nonempty batch and disable recording during warmup.
 
 The caller owns the replica tables and load counters. Keep their allocations
 alive across graph replay. Copy weights into their prepared physical slots
@@ -1162,7 +1254,7 @@ To run just the layer graph tests (`--backend=nixl_ep` selects NIXL instead):
 ```bash
 torchrun --nproc_per_node=4 -m pytest \
     tests/moe_ep/test_split_layer_cudagraph_multirank.py \
-    -v -m "nvep and gpu_4" --backend=nccl_ep
+    -v -m "nvep and gpu_resources" --backend=nccl_ep
 ```
 
 ## Fault tolerance
@@ -1325,7 +1417,7 @@ Or directly (needs ≥4 GPUs):
 # stalled-rank pytest half — every process survives
 torchrun --nproc_per_node=4 -m pytest \
   tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \
-  -m "nvep and gpu_4" --backend=nccl_ep      # then --backend=nixl_ep
+  -m "nvep and gpu_resources" --backend=nccl_ep      # then --backend=nixl_ep
 
 # hard-kill half — a rank really dies, so judge by SMOKE_RESULT count, not exit code
 torchrun --nproc_per_node=4 --max-restarts=0 \

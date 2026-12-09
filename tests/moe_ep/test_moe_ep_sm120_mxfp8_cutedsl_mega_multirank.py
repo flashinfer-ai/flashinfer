@@ -2,8 +2,8 @@
 
 Launched via torchrun (multi-rank) or directly with ``MEGA_NO_DIST=1`` (single-rank):
     MEGA_NO_DIST=1 pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_4 and arch_sm120"
-    torchrun --nproc_per_node=8 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_8 and arch_sm120"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_resources and arch_sm120"
+    torchrun --nproc_per_node=8 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_resources and arch_sm120"
 
 Uses the SM120 split CuTeDSL W8A8 backend (``flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl``)
 with NCCL 2.30.7 symmetric memory (``p2p_direct`` same-NUMA, ``p2p_split`` cross-NUMA);
@@ -233,7 +233,7 @@ def test_sm120_w8a8_single_rank_accuracy_and_graph_replay(
         layer.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 def test_sm120_w8a8_four_rank_torch_oracle_and_graph_replay() -> None:
     _require_sm120_w8a8_green_context()
@@ -288,7 +288,7 @@ def test_sm120_w8a8_four_rank_torch_oracle_and_graph_replay() -> None:
         layer.destroy()
 
 
-@pytest.mark.gpu_8
+@pytest.mark.gpu_resources(count=8, launcher="torchrun", ranks=8)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,topk,tokens,knobs",

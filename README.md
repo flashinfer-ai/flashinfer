@@ -79,6 +79,7 @@ High-Performance GPU Kernels for Inference
 Latest: [![GitHub Release](https://img.shields.io/github/v/release/flashinfer-ai/flashinfer)](https://github.com/flashinfer-ai/flashinfer/releases/latest)
 
 Notable updates:
+- [2026-11-24] FlashInfer reached [10,000 issues and PRs](https://github.com/flashinfer-ai/flashinfer/pull/10000) 🎉
 - [2025-10-08] Blackwell support added in [v0.4.0](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.4.0)
 - [2025-03-10] [Blog Post](https://flashinfer.ai/2025/03/10/sampling.html) Sorting-Free GPU Kernels for LLM Sampling, which explains the design of sampling kernels in FlashInfer.
 
@@ -235,10 +236,10 @@ Users can customize their own attention variants with additional parameters. For
 
 ## CUDA Support
 
-**Supported CUDA Versions:** 12.9, 13.0, and 13.4 (PyTorch nightly)
+**Supported CUDA Versions:** 12.9, 13.0, 13.4, and 13.5 (PyTorch nightly)
 
 > **Note:** FlashInfer strives to follow PyTorch's supported CUDA versions plus the latest CUDA release.
-> CUDA 13.4 wheels are built with the preview toolkit and PyTorch nightly; runtime CI currently covers CUDA 12.9 and 13.0.
+> CUDA 13.4 and 13.5 wheels are built with the preview toolkit and PyTorch nightly; runtime CI currently covers CUDA 12.9 and 13.0.
 
 ## Adoption
 

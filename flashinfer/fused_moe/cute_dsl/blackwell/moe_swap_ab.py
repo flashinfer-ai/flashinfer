@@ -276,9 +276,9 @@ def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
     assert a.device.type == "cuda", "Input tensors must be on CUDA device"
     assert b.device.type == "cuda", "Input tensors must be on CUDA device"
     arch = get_compute_capability(a.device)
-    if arch not in ((10, 0), (10, 3)):
+    if arch not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
-            f"Swap-AB block-scaled MoE requires SM100 or SM103, got SM{arch[0]}{arch[1]}"
+            f"Swap-AB block-scaled MoE requires SM100, SM103 or SM107, got SM{arch[0]}{arch[1]}"
         )
     k = a.shape[1] * (2 if a_dtype == "float4_e2m1fn" else 1)
     b_k = b.shape[2] * (2 if b_dtype == "float4_e2m1fn" else 1)

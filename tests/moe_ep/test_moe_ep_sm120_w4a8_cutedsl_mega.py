@@ -628,7 +628,7 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
 
 
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
     "tokens_by_rank",
@@ -788,7 +788,7 @@ def _power_law_problem(
 
 
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 def test_sm120_w4a8_four_rank_hot_expert_k2_n32_under_k1_n64() -> None:
     """8-warp K2 N32 token tiles under 64-row K1 ready blocks (the DSv4.1 EP4
@@ -856,7 +856,7 @@ def test_sm120_w4a8_four_rank_hot_expert_k2_n32_under_k1_n64() -> None:
 
 
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")
-@pytest.mark.gpu_8
+@pytest.mark.gpu_resources(count=8, launcher="torchrun", ranks=8)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
     "tokens_by_rank,skewed_routing,knobs,owner_combine",

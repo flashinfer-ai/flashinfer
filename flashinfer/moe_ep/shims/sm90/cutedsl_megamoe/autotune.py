@@ -37,16 +37,23 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.tuner import default_knobs, is
 
 def _sweep_geometries() -> List[Dict[str, Any]]:
     """Every geometry that wins at least one bucket of the kernel drop's
-    four-rank sweep: ``heuristic_config.HEURISTIC_CONFIGS``, both scale
-    modes, deduplicated.  Derived from the table so a
-    future table refresh updates the candidate set automatically."""
+    four-rank sweep (``heuristic_config.HEURISTIC_CONFIGS``) or of the
+    eight- / sixteen-rank overrides (``EP8_OVERRIDES`` / ``EP16_OVERRIDES``),
+    both scale modes, deduplicated.  Derived from the tables so a future
+    refresh updates the candidate set automatically."""
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+        EP8_OVERRIDES,
+        EP16_OVERRIDES,
         HEURISTIC_CONFIGS,
     )
 
     out: List[Dict[str, Any]] = []
     seen = set()
-    for table in HEURISTIC_CONFIGS.values():
+    for table in (
+        *HEURISTIC_CONFIGS.values(),
+        *EP8_OVERRIDES.values(),
+        *EP16_OVERRIDES.values(),
+    ):
         for c in table.values():
             # The scheduler companions (group_hint / tail_split_pairs) were
             # tuned with the geometry, so they travel with it.
@@ -113,15 +120,18 @@ def hopper_fp8_candidates(
     *,
     fp8_scale_mode: str = "per_tensor",
     max_tokens: int = 0,
+    world_size: int = 4,
+    num_experts: int = 384,
+    num_topk: int = 6,
     active_dispatch_warps: int = 1,
     dedup_dispatch: bool = False,
 ) -> List[Dict[str, Any]]:
     """Default candidate knob dicts: heuristic winner first, then every
-    geometry that wins some bucket of the drop's sweep (blockwise also the
-    swap-AB M256 N72/N80 tiles), then (for large buffers with one active
-    dispatch warp and no dispatch dedup) the dispatch-pull variants of the
-    ``epi_warps`` candidates.  The heuristic winner leads so a tie keeps the
-    established default."""
+    geometry that wins some bucket of the drop's sweep and is legal for
+    ``fp8_scale_mode`` (blockwise also the swap-AB M256 N72/N80 tiles), then
+    (for large buffers with one active dispatch warp and no dispatch dedup)
+    the dispatch-pull variants of the ``epi_warps`` candidates.  The
+    heuristic winner leads so a tie keeps the established default."""
     out: List[Dict[str, Any]] = []
     seen = set()
 
@@ -135,7 +145,15 @@ def hopper_fp8_candidates(
             seen.add(key)
             out.append(knobs)
 
-    _add(default_knobs(max_tokens, fp8_scale_mode=fp8_scale_mode))
+    _add(
+        default_knobs(
+            max_tokens,
+            fp8_scale_mode=fp8_scale_mode,
+            world_size=world_size,
+            num_experts=num_experts,
+            num_topk=num_topk,
+        )
+    )
     # Each geometry is swept under both validated token-back modes (the
     # epi/reuse crossover is bucket-dependent; ``standalone_warps`` stays
     # out of the perf candidates until it has measured numbers).
@@ -466,6 +484,9 @@ def autotune_hopper_fp8_mega_moe(
         candidates = hopper_fp8_candidates(
             fp8_scale_mode=cfg.fp8_scale_mode,
             max_tokens=cfg.num_tokens_per_rank,
+            world_size=cfg.world_size,
+            num_experts=cfg.num_total_experts,
+            num_topk=cfg.num_topk,
             active_dispatch_warps=cfg.active_dispatch_warps,
             dedup_dispatch=cfg.dedup_dispatch,
         )
@@ -555,6 +576,7 @@ def autotune_hopper_mxfp4_mega_moe(
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner import (
         hopper_mxfp4_cache_provenance_sha256,
         _base_candidates,
+        is_hopper_mxfp4_tactic_h_block_compatible,
         is_hopper_mxfp4_tactic_shape_compatible,
         require_hopper_mxfp4_fused_tuning_device,
     )
@@ -567,14 +589,22 @@ def autotune_hopper_mxfp4_mega_moe(
 
     cfg = symm_buffer._frontend.config
     require_hopper_mxfp4_fused_tuning_device()
-    full_candidates = hopper_mxfp4_candidates(
-        cfg.num_tokens_per_rank,
-        hidden=cfg.hidden,
-        intermediate=cfg.intermediate,
-        num_experts=cfg.num_total_experts,
-        world_size=cfg.world_size,
-        routing_profile=cfg.routing_profile,
-    )
+    # A 1x128 h block admits only M=256 cooperative tactics; the winner is
+    # recorded under the h block's own cache identity.
+    full_candidates = [
+        candidate
+        for candidate in hopper_mxfp4_candidates(
+            cfg.num_tokens_per_rank,
+            hidden=cfg.hidden,
+            intermediate=cfg.intermediate,
+            num_experts=cfg.num_total_experts,
+            world_size=cfg.world_size,
+            routing_profile=cfg.routing_profile,
+        )
+        if is_hopper_mxfp4_tactic_h_block_compatible(
+            candidate, fc2_act_scale_k=cfg.fc2_act_scale_k
+        )
+    ]
     if candidates is None:
         candidates = full_candidates
     else:
@@ -656,6 +686,7 @@ def autotune_hopper_mxfp4_mega_moe(
                 routing_profile=record_cfg.routing_profile,
                 tuning_provenance_sha256=hopper_mxfp4_cache_provenance_sha256(
                     routing_profile=record_cfg.routing_profile,
+                    fc2_act_scale_k=record_cfg.fc2_act_scale_k,
                 ),
                 p50_us=p50_s * 1e6,
                 source=(

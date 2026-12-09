@@ -4,6 +4,7 @@ import os
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.distributed_c10d as c10d
 
 
 def _get_rank_info_from_env():
@@ -146,4 +147,8 @@ def cleanup_torch_distributed():
     Safe to call even if torch.distributed was not initialized.
     """
     if dist.is_initialized():
+        # Symmetric-memory registrations can keep the TCP store alive across
+        # tests. Keep group names unique so re-init cannot reuse stale records.
+        group_count = c10d._world.group_count
         dist.destroy_process_group()
+        c10d._world.group_count = group_count

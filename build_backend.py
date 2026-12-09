@@ -30,7 +30,6 @@ from pathlib import Path
 
 from setuptools import build_meta as orig
 from build_utils import (
-    apply_cutlass_patches,
     get_cuda_tile_compile_dependency_requirements,
     get_git_version,
 )
@@ -1128,9 +1127,6 @@ def write_if_different(path: Path, content: str) -> None:
 
 
 def _create_data_dir(use_symlinks=True):
-    # Both source packaging and AOT use this populated CUTLASS checkout.
-    if os.name == "nt":
-        apply_cutlass_patches(_root / "3rdparty" / "cutlass")
     _data_dir.mkdir(parents=True, exist_ok=True)
 
     def ln(source: str, target: str) -> None:
@@ -1223,8 +1219,16 @@ def prepare_metadata_for_build_editable(metadata_directory, config_settings=None
     return orig.prepare_metadata_for_build_editable(metadata_directory, config_settings)
 
 
+def _install_guardword_hooks():
+    # Does nothing outside NVIDIA; see "Guardword Hooks" in CONTRIBUTING.md.
+    script = _root / "scripts" / "infra" / "guardword_hooks.py"
+    if script.is_file():
+        subprocess.run([sys.executable, str(script), "ensure"], cwd=_root, check=False)
+
+
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
     _prepare_for_editable()
+    _install_guardword_hooks()
     return orig.build_editable(wheel_directory, config_settings, metadata_directory)
 
 

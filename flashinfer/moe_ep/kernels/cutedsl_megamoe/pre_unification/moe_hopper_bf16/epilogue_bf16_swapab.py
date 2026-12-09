@@ -396,6 +396,7 @@ class SwapABBf16GluEpilogue:
             r_up[dst + 0] = accumulators[src + 2]
             r_up[dst + 1] = accumulators[src + 3]
 
+
         # ── generate_c: raw gate+up snapshot, before clamp and SwiGLU and
         # before any topk scaling. ──
         if cutlass.const_expr(self._generate_c):
@@ -728,6 +729,7 @@ class SwapABBf16GluEpilogue:
                 metadata=metadata_u32,
                 peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
                 reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
             )
             pair_layout = cute.make_layout(4)
             for m_sub in cutlass.range_constexpr(2):

@@ -252,7 +252,15 @@ class TestKnobCache:
         monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
         knobs, source = pkg.bf16_resolve_knobs(**self._KEY, max_tokens=4096)
         assert source == "heuristic"
-        assert knobs == pkg.bf16_default_knobs(4096)
+        # The fallback is the shape-aware heuristic for the cache key.
+        assert knobs == pkg.bf16_default_knobs(
+            4096,
+            world_size=self._KEY["world_size"],
+            num_experts=self._KEY["num_experts"],
+            num_topk=self._KEY["topk"],
+            hidden=self._KEY["hidden"],
+            intermediate=self._KEY["intermediate"],
+        )
 
     def test_disabled_cache(self, monkeypatch):
         pkg = _pkg()

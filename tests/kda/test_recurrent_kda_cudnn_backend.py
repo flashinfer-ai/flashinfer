@@ -880,6 +880,35 @@ def test_cudnn_backend_requires_both_safe_gate_parameters():
         )
 
 
+@pytest.mark.parametrize("state_dtype", [None, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("entry", ["recurrent_kda", "cudnn_recurrent_kda"])
+def test_cudnn_backend_refuses_the_unbounded_in_kernel_gate(entry, state_dtype):
+    """cuDNN has no softplus KDA gate; it must not run ``None`` as ``-5``."""
+    inputs = _make_inputs(
+        [128],
+        4,
+        initial_state=state_dtype is not None,
+        seed=3,
+        state_dtype=state_dtype or torch.bfloat16,
+    )
+    state = inputs["initial_state"]
+    state_seed = None if state is None else state.clone()
+    output = torch.zeros_like(inputs["v"])
+    run = _run if entry == "recurrent_kda" else _run_direct
+    with pytest.raises(ValueError, match="lower_bound"):
+        run(
+            inputs,
+            **_gate_kwargs(inputs, lower_bound=None),
+            initial_state=state,
+            output_final_state=True,
+            output=output,
+        )
+    torch.cuda.synchronize()
+    assert not torch.count_nonzero(output).item()
+    if state is not None:
+        assert torch.equal(state, state_seed)
+
+
 def test_cudnn_entry_point_requires_cu_seqlens():
     inputs = _make_inputs([128], 4, seed=4)
     with pytest.raises(ValueError, match="cu_seqlens"):

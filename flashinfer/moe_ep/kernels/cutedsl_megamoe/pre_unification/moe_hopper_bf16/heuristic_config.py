@@ -1,10 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Token-bucket launch heuristics for Hopper BF16 MegaMoE.
+"""Workload-based Hopper BF16 launch selection.
 
-The table is derived from a four-rank H200 DeepSeek-V4 P03
-sweep. Each entry maximizes the slowest-rank effective TFLOPS over operand
-order, tile shape, CGA shape, and legacy/ping-pong scheduling.
+Automatic selection requires complete shape/EP context. Explicit manual
+geometry remains supported; there is no token-only table or fallback path.
 """
 
 from __future__ import annotations
@@ -13,17 +12,21 @@ import os
 from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
-TOKEN_BUCKETS = tuple(1 << power for power in range(3, 16))
+from ..hopper.workload import (
+    select_bf16_forward_geometry, workload_from_forward_context,
+)
+
 DEFAULT_MMA_TILER_MNK = (64, 128, 64)
 DEFAULT_CLUSTER_SHAPE_MNK = (1, 1, 1)
 
 
 DEFAULT_TOKEN_BACK_MODE = "epi_warps"
+# BF16_TAIL_SPLIT=1 turns tail-split pair tasks on for every selected config
+# with a 2-CTA token cluster; other geometries keep the workload policy value.
+TAIL_SPLIT_ENV = "BF16_TAIL_SPLIT"
 # group_hint that puts every expert into one scheduler group.
 ALL_EXPERTS_GROUP = 1 << 20
-# BF16_TAIL_SPLIT=1 turns tail-split pair tasks on for every selected config
-# with a 2-CTA token cluster; other geometries keep the table value.
-TAIL_SPLIT_ENV = "BF16_TAIL_SPLIT"
+TOKEN_BUCKETS = tuple(1 << power for power in range(3, 16))
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,9 @@ class HopperBf16Config:
     # Tail-split pair tasks (see fc1_fc2_fuse_sched); legal only with a 2-CTA
     # token cluster: swap-AB cga (1,2,1) or non-swap cga (2,1,1).
     tail_split_pairs: bool = False
+    epi_flag_batch: Tuple[int, int] = (2, 4)
+    cluster_scale: float = 1.0
+    inference_dispatch_stripe_rows: int = 0
 
     @property
     def token_cluster(self) -> int:
@@ -77,6 +83,32 @@ class HopperBf16ConfigSelection:
     config: HopperBf16Config
     source: str
     token_bucket: Optional[int]
+    tokens_per_expert: Optional[float] = None
+
+
+def tail_split_env_enabled() -> bool:
+    """Parse ``BF16_TAIL_SPLIT``; unset / ``0`` is off, ``1`` is on."""
+    value = os.environ.get(TAIL_SPLIT_ENV, "0").strip()
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"{TAIL_SPLIT_ENV} must be 0 or 1, got {value!r}.")
+
+
+def _apply_tail_split_env_override(config: HopperBf16Config) -> HopperBf16Config:
+    """Turn the split on when the env asks for it and the geometry allows it.
+
+    Configs without exactly two CTAs along the tokens and one along the
+    weights are returned unchanged (the kernel validator would reject the
+    flag there), so a token sweep that crosses cga(1,1,1), cga(2,2,1) or swap
+    cga(2,1,1) buckets keeps running.
+    """
+    if not tail_split_env_enabled() or config.tail_split_pairs:
+        return config
+    if not config.tail_split_geometry:
+        return config
+    return replace(config, tail_split_pairs=True)
 
 
 def _config(
@@ -186,37 +218,46 @@ def token_bucket(tokens_per_rank: int) -> int:
     return TOKEN_BUCKETS[-1]
 
 
-def tail_split_env_enabled() -> bool:
-    """Parse ``BF16_TAIL_SPLIT``; unset / ``0`` is off, ``1`` is on."""
-    value = os.environ.get(TAIL_SPLIT_ENV, "0").strip()
-    if value in ("", "0"):
-        return False
-    if value == "1":
-        return True
-    raise ValueError(f"{TAIL_SPLIT_ENV} must be 0 or 1, got {value!r}.")
 
+def select_heuristic_config(
+    tokens_per_rank: int, *, hidden: Optional[int] = None,
+    intermediate: Optional[int] = None, world_size: Optional[int] = None,
+    num_total_experts: Optional[int] = None, num_topk: Optional[int] = None,
+    generate_c: bool = False, deterministic: bool = False,
+) -> HopperBf16ConfigSelection:
+    """Select a launch; intermediate is the forward gate/up width.
 
-def _apply_tail_split_env_override(config: HopperBf16Config) -> HopperBf16Config:
-    """Turn the split on when the env asks for it and the geometry allows it.
-
-    Configs without exactly two CTAs along the tokens and one along the
-    weights are returned unchanged (the kernel validator would reject the
-    flag there), so a token sweep that crosses cga(1,1,1), cga(2,2,1) or swap
-    cga(2,1,1) buckets keeps running.
+    Full shape / EP context selects through the workload policy; partial
+    context takes the four-rank token-bucket table.
     """
-    if not tail_split_env_enabled() or config.tail_split_pairs:
-        return config
-    if not config.tail_split_geometry:
-        return config
-    return replace(config, tail_split_pairs=True)
+    workload = workload_from_forward_context(
+        tokens_per_rank, num_topk=num_topk, world_size=world_size,
+        num_total_experts=num_total_experts, hidden=hidden,
+        intermediate_gateup=intermediate,
+    )
+    if workload is None:
+        bucket = token_bucket(tokens_per_rank)
+        return HopperBf16ConfigSelection(
+            config=_apply_tail_split_env_override(HEURISTIC_CONFIGS[bucket]),
+            source="heuristic",
+            token_bucket=bucket,
+        )
+    config = HopperBf16Config(**select_bf16_forward_geometry(workload).config_kwargs())
+    # Interleave balanced source segments for narrow-intermediate H100 inference.
+    # The runner enables this candidate only for opt-in automatic rank dedup.
+    if (
+        not generate_c and not deterministic and workload.world_size in (4, 8)
+        and workload.world_size <= workload.num_topk <= 2 * workload.world_size
+        and 2560 <= workload.hidden <= 3072
+        and 2 * workload.intermediate <= workload.hidden <= 3 * workload.intermediate
+        and 128 * workload.num_total_experts <= workload.routed_tokens_per_rank <= 512 * workload.num_total_experts
+    ):
+        config = replace(config, inference_dispatch_stripe_rows=1)
 
-
-def select_heuristic_config(tokens_per_rank: int) -> HopperBf16ConfigSelection:
-    bucket = token_bucket(tokens_per_rank)
     return HopperBf16ConfigSelection(
-        config=_apply_tail_split_env_override(HEURISTIC_CONFIGS[bucket]),
-        source="heuristic",
-        token_bucket=bucket,
+        config=_apply_tail_split_env_override(config),
+        source="workload_heuristic", token_bucket=None,
+        tokens_per_expert=workload.mean_tokens_per_expert,
     )
 
 
@@ -227,6 +268,10 @@ def resolve_hopper_bf16_config(
     pingpong: Optional[bool] = None,
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None,
     cluster_shape_mnk: Optional[Tuple[int, int, int]] = None,
+    hidden: Optional[int] = None, intermediate: Optional[int] = None,
+    world_size: Optional[int] = None, num_total_experts: Optional[int] = None,
+    num_topk: Optional[int] = None, generate_c: bool = False,
+    deterministic: bool = False,
 ) -> HopperBf16ConfigSelection:
     """Select the heuristic unless geometry or scheduling was set manually."""
     manual = any(
@@ -234,7 +279,11 @@ def resolve_hopper_bf16_config(
         for value in (swap_ab, pingpong, mma_tiler_mnk, cluster_shape_mnk)
     )
     if not manual:
-        return select_heuristic_config(tokens_per_rank)
+        return select_heuristic_config(
+            tokens_per_rank, hidden=hidden, intermediate=intermediate,
+            world_size=world_size, num_total_experts=num_total_experts,
+            num_topk=num_topk, generate_c=generate_c, deterministic=deterministic,
+        )
 
     resolved_swap_ab = bool(swap_ab)
     resolved_pingpong = bool(pingpong)

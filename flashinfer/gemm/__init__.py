@@ -32,6 +32,10 @@ from .gemm_base import (
     group_gemm_fp8_nt_groupwise_contiguous as group_gemm_fp8_nt_groupwise_contiguous,
 )
 from .gemm_base import fp8_blockscale_gemm_sm90 as fp8_blockscale_gemm_sm90
+from .fp8_blockscale_front import (
+    FP8_BLOCKSCALE_GEMM_BACKENDS as FP8_BLOCKSCALE_GEMM_BACKENDS,
+)
+from .fp8_blockscale_front import fp8_blockscale_gemm as fp8_blockscale_gemm
 from .gemm_bf16_fp8 import mm_bf16_fp8 as mm_bf16_fp8
 from .gemm_bf16_fp8 import (
     mm_bf16_fp8_workspace_bytes as mm_bf16_fp8_workspace_bytes,
@@ -174,16 +178,25 @@ from ..cutile import (
     is_cuda_tile_available as is_cuda_tile_available,
 )
 
+# Do not probe/import cuTile at import time — can create a CUDA context
+# (#4889); make_bmm_bf16_tune_cache is resolved lazily below. It stays out of
+# __all__ because __getattr__ raises AttributeError when cuTile is missing,
+# which would break ``from flashinfer.gemm import *``.
 _cuda_tile_kernels = ["is_cuda_tile_available"]
-try:
-    if is_cuda_tile_available():
-        from .kernels.cutile.bmm_bf16_cutile import (
-            make_bmm_bf16_tune_cache as make_bmm_bf16_tune_cache,
-        )
 
-        _cuda_tile_kernels.append("make_bmm_bf16_tune_cache")
-except ImportError:
-    pass
+
+def __getattr__(name: str):
+    if name == "make_bmm_bf16_tune_cache":
+        try:
+            from .kernels.cutile.bmm_bf16_cutile import make_bmm_bf16_tune_cache
+        except ImportError as e:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r}"
+            ) from e
+        globals()[name] = make_bmm_bf16_tune_cache
+        return make_bmm_bf16_tune_cache
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = (
     [
@@ -218,6 +231,8 @@ __all__ = (
         "prepare_kimi_k3_fp8_projection",
         "prepare_kimi_k3_fp8_projection_weights",
         "fp8_blockscale_gemm_sm90",
+        "fp8_blockscale_gemm",
+        "FP8_BLOCKSCALE_GEMM_BACKENDS",
         "PreparedNvFp4LoraAdapter",
         "StaleAdapterError",
         "mm_fp8_lora",

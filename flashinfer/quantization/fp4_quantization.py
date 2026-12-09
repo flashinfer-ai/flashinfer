@@ -1172,9 +1172,15 @@ def fp4_quantize(
         ``is_global_scale_inversed`` gives it ``1 / global_scale`` by one
         correctly rounded fp32 division) and ``mxfp4.quant`` for
         ``sf_vec_size=32, sf_use_ue8m0=True``; the same classes
-        :func:`nvfp4_quantize` and :func:`mxfp4_quantize` run. Other
-        recipes, fp8 input and an NVFP4 4over6 recipe (explicit, or enabled
-        through the ``FLASHINFER_NVFP4_4OVER6`` environment) raise
+        :func:`nvfp4_quantize` and :func:`mxfp4_quantize` run. An explicit
+        ``nvfp4_4over6=NVFP44Over6Config(...)`` with
+        ``err_use_fast_math=False`` runs the per-tensor 4over6 class of its
+        error mode instead (``nvfp4.quant.4over6.mae`` / ``.mse``;
+        ``fingerprint("nvfp4_quantize_4over6", err_mode=)``). Other recipes,
+        fp8 input, a 4over6 recipe with ``err_use_fast_math=True`` and a
+        4over6 recipe enabled only through the ``FLASHINFER_NVFP4_4OVER6``
+        environment (``nvfp4_4over6`` omitted: the class is selected by the
+        call's arguments, never by the environment) raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back; an explicit recipe with MXFP4 parameters is
         the operator's own ``ValueError``, raised before the class is reached.
@@ -1240,6 +1246,7 @@ def fp4_quantize(
             is_global_scale_inversed,
             enable_pdl,
             nvfp4_4over6_config,
+            nvfp4_4over6 is not _UNSET,
         )
     if backend == "auto":
         backend = "cuda"
@@ -1736,12 +1743,24 @@ def nvfp4_quantize(
         ``flashinfer.batch_invariant.fingerprint("nvfp4_quantize")``) and
         per-token (``nvfp4.quant.pertoken``: the row's scale is derived from
         its amax; ``fingerprint("nvfp4_quantize_per_token", K=)``), all three
-        scale-factor layouts and ``do_shuffle``. A 4over6 recipe (explicit, or enabled through
-        the ``FLASHINFER_NVFP4_4OVER6`` environment when ``nvfp4_4over6`` is omitted),
+        scale-factor layouts and ``do_shuffle``. An explicit
+        ``nvfp4_4over6=NVFP44Over6Config(...)`` with
+        ``err_use_fast_math=False`` runs the 4over6 class of that recipe
+        instead: per tensor ``nvfp4.quant.4over6.mae`` / ``.mse``
+        (``fingerprint("nvfp4_quantize_4over6", err_mode=)``), per token
+        ``nvfp4.quant.4over6.<mode>.pertoken.e4m3max448`` / ``256``
+        (``fingerprint("nvfp4_quantize_4over6_per_token", err_mode=,
+        e4m3_max=, K=)``). The class is selected by the call's arguments,
+        never by the environment: a 4over6 recipe enabled only through the
+        ``FLASHINFER_NVFP4_4OVER6`` environment (``nvfp4_4over6`` omitted)
+        raises, as do a recipe with ``err_use_fast_math=True``,
         ``sf_vec_size != 16``, an fp8 input, ``expanded_idx_to_permuted_idx``
-        and ``out_scale`` raise
-        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
-        instead of falling back. See ``flashinfer/batch_invariant/README.md``.
+        and ``out_scale``
+        (:class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`;
+        nothing falls back). Per token a host ``a_global_sf`` that
+        contradicts the recipe's ``e4m3_max`` raises ``ValueError``; a device
+        tensor is not read and is taken as given. See
+        ``flashinfer/batch_invariant/README.md``.
 
     Returns
     -------
@@ -1789,6 +1808,7 @@ def nvfp4_quantize(
             expanded_idx_to_permuted_idx,
             out_scale,
             nvfp4_4over6_config,
+            nvfp4_4over6_is_explicit=nvfp4_4over6_is_explicit,
         )
     if backend == "auto":
         backend = "cuda"

@@ -1512,13 +1512,20 @@ def functional_run(
 
 
 def _arena(
-    wrapper, name: str, numel: int, dtype: torch.dtype, device: torch.device
+    wrapper,
+    name: str,
+    numel: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    capturing: bool,
 ) -> torch.Tensor:
+    if capturing:
+        # The graph's private pool keeps this address valid across eager arena growth.
+        return torch.empty(max(numel, 1), dtype=dtype, device=device)
     arenas: Dict[str, torch.Tensor] = wrapper.__dict__.setdefault("_cake_arenas", {})
     current = arenas.get(name)
     if current is None or current.numel() < numel or current.device != device:
-        if torch.cuda.is_current_stream_capturing():
-            raise ValueError("warm up this attention shape before CUDA graph capture")
         current = torch.empty(max(numel, 1), dtype=dtype, device=device)
         arenas[name] = current
     return current
@@ -1544,7 +1551,7 @@ def wrapper_run(
     return_lse: bool = False,
     lse_scale: float = 1.0,
 ) -> Optional[torch.Tensor]:
-    """``SparseMLASm120Wrapper.run`` for ``backend="cake"``: decode / prefill crossover, wrapper-owned grow-only scratch.
+    """``SparseMLASm120Wrapper.run`` for the ``backend="cake"`` decode / prefill crossover.
 
     ``prefill_impl`` keeps the SM120 NVFP4 contract (``None`` / ``"auto"`` /
     ``"mg"`` accepted); the Cake route always selects its own kernel through
@@ -1573,10 +1580,19 @@ def wrapper_run(
     extra_topk = int(extra_indices.shape[1]) if extra_indices is not None else 0
     if (mid_out is None) != (mid_lse is None):
         raise ValueError("mid_out and mid_lse must be provided together")
+    capturing = False
+    if out_lse is None or mid_out is None:
+        with torch.cuda.device(q.device):
+            capturing = torch.cuda.is_current_stream_capturing()
     if out_lse is None:
-        lse = _arena(wrapper, "lse", num_tokens * num_heads, torch.float32, q.device)[
-            : num_tokens * num_heads
-        ].view(num_tokens, num_heads)
+        lse = _arena(
+            wrapper,
+            "lse",
+            num_tokens * num_heads,
+            torch.float32,
+            q.device,
+            capturing=capturing,
+        )[: num_tokens * num_heads].view(num_tokens, num_heads)
     else:
         lse = out_lse[:num_tokens, :num_heads]
         if not lse.is_contiguous():
@@ -1618,12 +1634,17 @@ def wrapper_run(
     )
     if splits > 1 and mid_out is None:
         rows = num_tokens * num_heads * splits
-        mid_out = _arena(wrapper, "mid_out", rows * _D_V, torch.bfloat16, q.device)[
-            : rows * _D_V
-        ].view(num_tokens, num_heads, splits, _D_V)
-        mid_lse = _arena(wrapper, "mid_lse", rows, torch.float32, q.device)[:rows].view(
-            num_tokens, num_heads, splits
-        )
+        mid_out = _arena(
+            wrapper,
+            "mid_out",
+            rows * _D_V,
+            torch.bfloat16,
+            q.device,
+            capturing=capturing,
+        )[: rows * _D_V].view(num_tokens, num_heads, splits, _D_V)
+        mid_lse = _arena(
+            wrapper, "mid_lse", rows, torch.float32, q.device, capturing=capturing
+        )[:rows].view(num_tokens, num_heads, splits)
     cake_sparse_mla_sm120_dsv4_nvfp4_decode(
         q,
         kv_cache,

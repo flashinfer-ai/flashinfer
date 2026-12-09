@@ -766,9 +766,15 @@ def _register_roles(cfg) -> list[tuple[str, int, int, int, str | None]]:
                 ),
             )
         )
-    if cfg.has_gather and cfg.uses_two_cta_mma and layout.num_sync_warps > 0:
+    if cfg.uses_ldgsts_relay:
         roles.append(
-            ("sync", layout.sync_warp_idx, layout.num_sync_warps, cfg.sync_regs, None)
+            (
+                "sync",
+                layout.sync_warp_idx,
+                layout.num_sync_warps,
+                cfg.sync_task_regs,
+                None,
+            )
         )
     if cfg.use_deepseek_fp8:
         roles.append(

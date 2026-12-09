@@ -4,6 +4,7 @@ import traceback
 from typing import Optional, Tuple
 
 import pytest
+
 import torch
 from mpi4py import MPI
 
@@ -27,6 +28,8 @@ from tests.comm.test_helpers.comm import (
     init_torch_distributed_from_mpi,
     cleanup_torch_distributed,
 )
+
+pytestmark = pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4)
 
 
 @torch.inference_mode()
@@ -351,6 +354,25 @@ def test_allreduce_trtllm_multicast_free(
             backend="trtllm",
             use_oneshot=use_oneshot,
         )
+    finally:
+        is_confidential_compute.cache_clear()
+
+
+def test_allreduce_trtllm_multicast_free_recreated_world(monkeypatch):
+    """Changing workspace sizes after WORLD teardown must use fresh handles."""
+    monkeypatch.setenv("FLASHINFER_CONFIDENTIAL_COMPUTE", "1")
+    is_confidential_compute.cache_clear()
+    try:
+        for seq_len in (64, 256, 64):
+            run_allreduce_test(
+                monkeypatch,
+                [seq_len],
+                fusion=False,
+                dtype=torch.float16,
+                hidden_size=4096,
+                backend="trtllm",
+                use_oneshot=True,
+            )
     finally:
         is_confidential_compute.cache_clear()
 
