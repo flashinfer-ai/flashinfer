@@ -139,6 +139,21 @@ def commit_nbi_block(obj, dst, src, peer):
 
 
 @cute.jit
+def put_commit_nbi_thread0(obj, dst, src, signal_dst, signal_src, peer):
+    """GIN-only fused payload+commit put issued by thread 0 with NO CTA barrier."""
+    nbytes = Int64(cute.size(src)) * Int64(src.element_type.width // 8)
+    if cute.arch.thread_idx()[0] == Int32(0):
+        _put_commit(Int64(obj.gin_state_ptr), _context(obj), _slot(obj), peer, dst.iterator.toint(),
+                    src.iterator.toint(), nbytes, signal_dst.iterator.toint(), signal_src.iterator.toint())
+
+
+@cute.jit
+def quiet_thread0(obj):
+    if cute.arch.thread_idx()[0] == Int32(0):
+        _flush(Int64(obj.gin_state_ptr), _context(obj), _slot(obj))
+
+
+@cute.jit
 def put_commit_nbi_block(obj, dst, src, signal_dst, signal_src, peer):
     """GIN payload put fused with the strong VA commit of the 8-byte record at
     ``signal_src`` (NCCL delivers the signal after the payload); GIN peers only."""
@@ -175,6 +190,6 @@ def wait_owner_signal(obj, ptr, epoch):
 
 __all__ = [
     "bind", "commit_block", "commit_nbi_block", "fence", "link_libraries", "put_block", "put_commit_nbi_block",
-    "put_nbi_block", "put_nbi_thread0",
+    "put_commit_nbi_thread0", "put_nbi_block", "put_nbi_thread0", "quiet_thread0",
     "quiet", "read_signal32", "required_gin_contexts", "wait_owner_signal", "wait_signal32",
 ]

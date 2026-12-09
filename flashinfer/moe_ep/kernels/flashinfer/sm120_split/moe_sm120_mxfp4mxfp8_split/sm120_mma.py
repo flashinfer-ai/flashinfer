@@ -132,13 +132,8 @@ def shift_fp4_fragment_for_mxf8f6f4(fragment: cute.Tensor) -> None:
     """
 
     fragment_i32 = cute.recast_tensor(fragment, cutlass.Int32)
-    mask = cutlass.Int32(
-        _FP4_SHIFT_BYTE_MASK - (1 << 32)
-        if _FP4_SHIFT_BYTE_MASK >= (1 << 31)
-        else _FP4_SHIFT_BYTE_MASK
-    )
     for i in cutlass.range_constexpr(cute.size(fragment_i32)):
-        fragment_i32[i] = (fragment_i32[i] << cutlass.Int32(FP4_SHIFT_BITS)) & mask
+        fragment_i32[i] = fragment_i32[i] << cutlass.Int32(FP4_SHIFT_BITS)
 
 
 @dsl_user_op
@@ -317,14 +312,19 @@ def issue_m64n8k32_mxfp8(
     a_dtype: Type[cutlass.Numeric],
     b_dtype: Type[cutlass.Numeric],
     sf_dtype: Type[cutlass.Numeric],
+    a_m_group: int = 0,
+    k_inner_a: int = -1,
+    k_inner_b: int = -1,
 ) -> None:
     """Issue one SM120 MXFP8 ``M64 x N8 x K32`` warp-MMA slice."""
 
     if cutlass.const_expr(n_group >= active_n_groups):
         return
 
-    a_reg = a_frag[(None, 0, k_inner)]
-    b_reg = b_frag[(None, n_group, k_inner)]
+    ka = k_inner if k_inner_a < 0 else k_inner_a
+    kb = k_inner if k_inner_b < 0 else k_inner_b
+    a_reg = a_frag[(None, a_m_group, ka)]
+    b_reg = b_frag[(None, n_group, kb)]
 
     sfa_scalar = sfa_frag[((0, 0), sfa_m_group, k_inner)]
     if cutlass.const_expr(sfb_n_group < 0):
@@ -368,16 +368,122 @@ def issue_m64n8k32_mxfp8_packed_sfb(
     a_dtype: Type[cutlass.Numeric],
     b_dtype: Type[cutlass.Numeric],
     sf_dtype: Type[cutlass.Numeric],
+    a_m_group: int = 0,
+    k_inner_a: int = -1,
+    k_inner_b: int = -1,
 ) -> None:
     """Issue one QMMA using byte-id selection from packed SFB."""
 
     if cutlass.const_expr(n_group >= active_n_groups):
         return
+    ka = k_inner if k_inner_a < 0 else k_inner_a
+    kb = k_inner if k_inner_b < 0 else k_inner_b
     _arch_mma_m16n8k32_mxfp8_packed_sfb(
         acc,
-        a_frag[(None, 0, k_inner)],
-        b_frag[(None, n_group, k_inner)],
+        a_frag[(None, a_m_group, ka)],
+        b_frag[(None, n_group, kb)],
         sfa_frag[((0, 0), sfa_m_group, k_inner)],
         sfb_packed,
+        byte_id_b=k_inner,
+    )
+
+
+@dsl_user_op
+def _arch_mma_m16n8k32_mxfp8_packed_sfab(
+    acc: cute.Tensor,
+    a_reg: cute.Tensor,
+    b_reg: cute.Tensor,
+    sfa_packed,
+    sfb_packed,
+    *,
+    byte_id_a: int,
+    byte_id_b: int,
+    loc=None,
+    ip=None,
+) -> None:
+    """Issue mixed W4A8 QMMA using packed SFA and SFB 32-bit registers."""
+
+    a_i32 = a_reg.load(loc=loc, ip=ip).bitcast(cutlass.Int32, loc=loc, ip=ip)
+    b_i32 = b_reg.load(loc=loc, ip=ip).bitcast(cutlass.Int32, loc=loc, ip=ip)
+    bid_a = cutlass.Int16(byte_id_a).ir_value(loc=loc, ip=ip)
+    tid_a = cutlass.Int16(0).ir_value(loc=loc, ip=ip)
+    bid_b = cutlass.Int16(byte_id_b).ir_value(loc=loc, ip=ip)
+    tid_b = cutlass.Int16(0).ir_value(loc=loc, ip=ip)
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [
+            Uint32(a_i32[0]).ir_value(loc=loc, ip=ip),
+            Uint32(a_i32[1]).ir_value(loc=loc, ip=ip),
+            Uint32(a_i32[2]).ir_value(loc=loc, ip=ip),
+            Uint32(a_i32[3]).ir_value(loc=loc, ip=ip),
+            Uint32(b_i32[0]).ir_value(loc=loc, ip=ip),
+            Uint32(b_i32[1]).ir_value(loc=loc, ip=ip),
+            Uint32(sfa_packed).ir_value(loc=loc, ip=ip),
+            bid_a,
+            tid_a,
+            Uint32(sfb_packed).ir_value(loc=loc, ip=ip),
+            bid_b,
+            tid_b,
+            Float32(acc[0]).ir_value(loc=loc, ip=ip),
+            Float32(acc[1]).ir_value(loc=loc, ip=ip),
+            Float32(acc[2]).ir_value(loc=loc, ip=ip),
+            Float32(acc[3]).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0
+        {$0, $1, $2, $3},
+        {$4, $5, $6, $7},
+        {$8, $9},
+        {$0, $1, $2, $3},
+        {$10},
+        {$11, $12},
+        {$13},
+        {$14, $15};
+        """,
+        "=f,=f,=f,=f,r,r,r,r,r,r,r,h,h,r,h,h,0,1,2,3",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    acc[0] = Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip))
+    acc[1] = Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip))
+    acc[2] = Float32(llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip))
+    acc[3] = Float32(llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip))
+
+
+@cute.jit
+def issue_m64n8k32_mxfp8_packed_sfab(
+    tiled_mma: cute.TiledMma,
+    acc: cute.Tensor,
+    a_frag,
+    b_frag,
+    sfa_packed,
+    sfb_packed,
+    *,
+    n_group: int,
+    active_n_groups: int,
+    k_inner: int,
+    a_dtype: Type[cutlass.Numeric],
+    b_dtype: Type[cutlass.Numeric],
+    sf_dtype: Type[cutlass.Numeric],
+    a_m_group: int = 0,
+    k_inner_a: int = -1,
+    k_inner_b: int = -1,
+) -> None:
+    """Issue one QMMA using byte-id selection from packed SFA and SFB."""
+
+    if cutlass.const_expr(n_group >= active_n_groups):
+        return
+    ka = k_inner if k_inner_a < 0 else k_inner_a
+    kb = k_inner if k_inner_b < 0 else k_inner_b
+    _arch_mma_m16n8k32_mxfp8_packed_sfab(
+        acc,
+        a_frag[(None, a_m_group, ka)],
+        b_frag[(None, n_group, kb)],
+        sfa_packed,
+        sfb_packed,
+        byte_id_a=k_inner,
         byte_id_b=k_inner,
     )

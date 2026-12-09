@@ -483,3 +483,9 @@ kernel source.
   1. `K1 -> K2_drain` inside `NativeGreenContextGraph` (default ON when `k2_tail_reclaim=True` and non-fused K1/K2; `MEGAMOE_PDL_K1_DRAIN=auto|0|1`).
   2. `K1 -> forwarder` inside `NativeGreenContextGraph` (default ON when `k2_tail_reclaim=True`, `!early_forwarder`, `T >= 128`; `MEGAMOE_PDL_K1_FWD=auto|0|1`).
   3. `scatter_index -> scatter_k3` during outer CUDA Graph capture via O(1) `cuStreamUpdateCaptureDependencies` in `XnumaTransport.before_k3` (default ON when `fused_k3_enabled`; `MEGAMOE_PDL_SCATTER_K3=auto|0|1`).
+
+### 2026-12-09 Sync (`971d60b0`, ABI 59)
+- Synced standalone `194099d0..971d60b0`:
+  - `b2536ac1` / `a8a446b6` / `80b9a932`: EP8 & EP4 large-T prefill optimizations (`T=512..8192`), `CHUNK_PACE` / `SMEM_CHUNK_REC` / `COALESCED_AUX` / `compact_rec`, `overlap_sender`, K2 M128 tiler support, `fsplit=1` for `T>=512`, and updated `tuned_table.json`.
+  - `971d60b0`: VRAM reduction — P0 `-DNDEBUG` device bitcode + stack-limit fix (`src/ptx_helpers.py` + rebuilt `prebuilt/megamoe_nccl_device_23203.{bc,json}`), P1 `ret` & `stage` compaction (`XnumaLayout.ret_cta_slots` / `ret_stride` with `tile_fwd`), and opt-in P1-b direct RDMA return (`MEGAMOE_XNUMA_DIRECT_RET=1`).
+- Wired `tile_fwd`, `direct_ret`, `compact_rec`, and prefill `fsplit=1` into `shims/sm120/split_cutedsl/runtime.py`; ordered `tile_fwd` before `ocomb`/`rlc` in `XnumaLayout.ret_cta_slots` for mixed-bucket shared regions.

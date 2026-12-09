@@ -72,7 +72,8 @@ from .jit_config import Sm120JitConfig
 # w12_n16 xnuma epilogue support, and p2p_split T<=16 160-CTA reset-barrier elision.
 # ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
 # and pure-ratio L2 prefetch scaling.
-KERNEL_CACHE_ABI = 57
+# ABI59: EP8/EP4 large-T prefill optimizations + VRAM P0/P1 & opt-in direct RDMA return.
+KERNEL_CACHE_ABI = 59
 
 
 @dataclass(frozen=True)

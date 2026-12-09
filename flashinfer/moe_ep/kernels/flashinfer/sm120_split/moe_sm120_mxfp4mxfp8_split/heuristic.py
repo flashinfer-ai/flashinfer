@@ -166,7 +166,7 @@ PUSH_DISPATCH_MAX_TOKENS = 64
 # kernels compile the original code. Qualified on the 110-SM p2p_direct EP4
 # DSv4.1-Flash / GLM-5.3 shapes (reference checks, 300-replay determinism,
 # ABBA p50 at T1024..8192); not yet on EP8/EP16 or the network backends.
-PREFILL_MAINLOOP_OPT = 61
+PREFILL_MAINLOOP_OPT = 125
 PREFILL_MAINLOOP_OPT_MAX_EP = 4
 # p2p_split worlds (``ep_numa_split``: same-NUMA P2P plus cross-NUMA shadows)
 # up to this EP size also take the options.
@@ -298,7 +298,7 @@ def select_xnuma_pack(tokens_per_rank: int, expert_parallel_size: int) -> bool:
 # routed to the owner), one commit per chunk, and K1's pull waits for the
 # chunk of each cross row it reads. Per EP size: (minimum tokens per rank,
 # chunk count); EP sizes not listed keep the span / packed dispatch.
-XNUMA_CHUNKS = {8: (128, 8), 16: (16, 4)}
+XNUMA_CHUNKS = {4: (512, 11), 8: (128, 8), 16: (16, 4)}
 # Largest tokens per rank that still defaults to the chunked dispatch (EP
 # sizes not listed: no bound). The chunked dispatch sends each cross owner
 # only its routed rows, so a source splits its NIC rate over the owners it
@@ -313,7 +313,7 @@ XNUMA_CHUNKS = {8: (128, 8), 16: (16, 4)}
 # with ~3M ECN-marked packets per run against 10^4..10^5 for the span
 # dispatch. Up to 384 tokens per rank no chunked call stalled; 128 and 256
 # gain 2-6 % from the chunks, 384 and above gain nothing or lose.
-XNUMA_CHUNKS_MAX_TOKENS = {8: 256}
+XNUMA_CHUNKS_MAX_TOKENS = {4: 16384, 8: 16384}
 
 
 def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross: int,
@@ -321,6 +321,8 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
     """Default chunk count of the chunked p2p_split dispatch (0 = off)."""
     from .transport.xnuma_layout import max_chunks
 
+    if int(n_cross) <= 0:
+        return 0
     entry = XNUMA_CHUNKS.get(int(expert_parallel_size))
     if entry is None or int(tokens_per_rank) < entry[0]:
         return 0
@@ -352,6 +354,56 @@ def select_xnuma_record_flags(tokens_per_rank: int, expert_parallel_size: int, c
     """Default for flagged records: chunked dispatch inside the measured windows."""
     win = XNUMA_RECORD_FLAGS_TOKENS.get(int(expert_parallel_size))
     return bool(chunks) and win is not None and win[0] <= int(tokens_per_rank) <= win[1]
+
+
+def select_p2p_domain(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    experts_per_rank: Optional[int] = None,
+) -> str:
+    """Default P2P domain scope for EP4/EP8 large-T prefill (env MEGAMOE_P2P_DOMAIN
+    always overrides).
+
+    On 2x4 PCIe Gen5 hosts (RTX PRO 5000 + ConnectX-8 400G NIC/GPU), intra-NUMA
+    P2P saturates the 4-GPU PCIe root complex at large prefill batch sizes while
+    the dedicated 400G RDMA NICs sit idle. Switching to ``self`` (all peers over
+    ConnectX-8 RDMA) at EP4 T>=512 (when experts_per_rank <= 128), ``pxb`` at
+    EP8 T=1024, and ``self`` at EP8 T>=2048 wins strongly on both balanced and
+    power-law routing.
+    """
+    env = os.environ.get("MEGAMOE_P2P_DOMAIN", "").strip().lower()
+    if env:
+        return env
+    ep = int(expert_parallel_size)
+    t = int(tokens_per_rank)
+    if ep == 4 and t >= 512 and (experts_per_rank is None or int(experts_per_rank) <= 128):
+        return "self"
+    if ep == 8:
+        if t >= 2048:
+            return "self"
+        if t >= 1024:
+            return "pxb"
+    return "numa"
+
+
+def select_xnuma_compact_rec(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    chunks: int,
+    rflags: bool,
+    owner_combine: bool,
+) -> bool:
+    """Default for compact dispatch records (8x smaller REC_B).
+
+    Wins on both balanced and power-law routing at T>=8192 (saves >1.3 MB/peer
+    of RDMA record transfer); env MEGAMOE_XNUMA_COMPACT_REC overrides.
+    """
+    if not chunks or rflags or owner_combine:
+        return False
+    env = os.environ.get("MEGAMOE_XNUMA_COMPACT_REC", "").strip().lower()
+    if env:
+        return env not in ("0", "false", "off")
+    return int(tokens_per_rank) >= (512 if int(expert_parallel_size) == 4 else 8192)
 
 
 @dataclass(frozen=True)
@@ -1660,7 +1712,7 @@ def select_mainloop_opt(expert_parallel_size: int, config: "MegaMoEKernelConfig"
     if (p2p_direct
             and expert_parallel_size <= max_ep
             and config.k1_ctas_per_sm == 1
-            and 128 in (config.k1_tile[1], config.k2_tile[1])):
+            and 128 in (config.k1_tile[0], config.k2_tile[0], config.k1_tile[1], config.k2_tile[1])):
         return PREFILL_MAINLOOP_OPT
     if (p2p_direct
             and not ep_numa_split
@@ -1713,7 +1765,7 @@ def select_xnuma_early_forwarder(
     # co-scheduling spinning forwarders on K2's Green Context starves K2 workers.
     if n_cross is not None and int(n_cross) > 4:
         return False
-    if 128 in (config.k1_tile[1], config.k2_tile[1]):
+    if 128 in (config.k1_tile[0], config.k2_tile[0], config.k1_tile[1], config.k2_tile[1]):
         return True
     if (
         tokens_per_rank is not None
@@ -1742,7 +1794,9 @@ __all__ = [
     "select_xnuma_pack",
     "XNUMA_CHUNKS",
     "XNUMA_CHUNKS_MAX_TOKENS",
+    "select_p2p_domain",
     "select_xnuma_chunks",
+    "select_xnuma_compact_rec",
     "MegaMoEHeuristicInput",
     "MegaMoEHeuristicOverrides",
     "MegaMoEKernelConfig",

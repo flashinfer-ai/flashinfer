@@ -38,6 +38,7 @@ from .sm120_mma import (
     MMA_N,
     issue_m64n8k32_mxfp8,
     issue_m64n8k32_mxfp8_packed_sfb,
+    issue_m64n8k32_mxfp8_packed_sfab,
     make_sm120_ldmatrix_atom,
     shift_fp4_fragment_for_mxf8f6f4,
 )
@@ -338,7 +339,7 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                         lane_src_rank, offset=leader
                     )
                     if cutlass.const_expr(
-                        self.lc_vectorized and chunk_hidden % 1024 == 0
+                        self.lc_vectorized and chunk_hidden % 256 == 0
                     ):
                         # Keep two winners and the original lane0/16 publication.
                         # Only the data phase becomes warp-uniform, A then B.
@@ -1109,9 +1110,23 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                     4,
                 )
             sSFB_compute = sSFB
+            m_tiles = self.mma_tiler[0] // 64
             tCsB = thr_mma.partition_B(sB_compute)
-            tCrA = compute_tiled_mma.make_fragment_A(tCsA[None, None, None, 0])
-            tCrB = compute_tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
+            use_compact_m128_frags = (m_tiles == 2 and compute_n == 64)
+            if cutlass.const_expr(use_compact_m128_frags):
+                sA_1k = cute.local_tile(sA, (self.mma_tiler[0], 32, 1), (0, 0, 0))
+                sB_1k = cute.local_tile(sB_compute, (compute_n, 32, 1), (0, 0, 0))
+                tCsA_1k = thr_mma.partition_A(sA_1k)
+                tCsB_1k = thr_mma.partition_B(sB_1k)
+                tCrA = compute_tiled_mma.make_fragment_A(tCsA_1k[None, None, None, 0])
+                tCrA_alt = compute_tiled_mma.make_fragment_A(tCsA_1k[None, None, None, 0])
+                tCrB = compute_tiled_mma.make_fragment_B(tCsB_1k[None, None, None, 0])
+                tCrB_alt = compute_tiled_mma.make_fragment_B(tCsB_1k[None, None, None, 0])
+            else:
+                tCrA = compute_tiled_mma.make_fragment_A(tCsA[None, None, None, 0])
+                tCrA_alt = tCrA
+                tCrB = compute_tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
+                tCrB_alt = tCrB
             tCrSFA = sm100_utils.partition_fragment_SFA(
                 sSFA[None, None, 0], thr_mma, mma_tidx
             )
@@ -1120,7 +1135,7 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
             )
             # Packed per-group SFB words (N16/N32 tiles and the dual-N64
             # halves, which select their 64 SFB rows by n_half).
-            k2_packed_sfb = self.mma_tiler[1] in (16, 32) or k2_dual
+            k2_packed_sfb = self.mma_tiler[1] in (16, 32) or k2_dual or use_compact_m128_frags
             if cutlass.const_expr(k2_packed_sfb):
                 rSFBCompact = cute.make_rmem_tensor(
                     (n_groups * 4,), self.sf_dtype
@@ -1128,6 +1143,9 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                 rSFBCompactI32 = cute.recast_tensor(
                     rSFBCompact, cutlass.Int32
                 )
+            if cutlass.const_expr(use_compact_m128_frags):
+                rSFACompact = cute.make_rmem_tensor((m_tiles * 4,), self.sf_dtype)
+                rSFACompactI32 = cute.recast_tensor(rSFACompact, cutlass.Int32)
             atom_copy_ldmatrix_A = make_sm120_ldmatrix_atom(
                 self.a_dtype,
                 transpose=self.a_layout.is_m_major_a(),
@@ -1162,7 +1180,9 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
             tCsA_copy_view = thr_copy_ldmatrix_A.partition_S(sA)
             tCsB_copy_view = thr_copy_ldmatrix_B.partition_S(sB_compute)
             tCrA_copy_view = thr_copy_ldmatrix_A.retile(tCrA)
+            tCrA_alt_copy_view = thr_copy_ldmatrix_A.retile(tCrA_alt)
             tCrB_copy_view = thr_copy_ldmatrix_B.retile(tCrB)
+            tCrB_alt_copy_view = thr_copy_ldmatrix_B.retile(tCrB_alt)
             thr_copy_SFA = smem_tiled_copy_SFA.get_slice(mma_tidx)
             thr_copy_SFB = smem_tiled_copy_SFB.get_slice(mma_tidx)
             tCsSFA_copy_view = thr_copy_SFA.partition_S(sSFA)
@@ -1416,6 +1436,94 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                                 compute_tiled_mma,
                                 num_chunks=ml_variants[ml_v],
                             )
+                        elif cutlass.const_expr(use_compact_m128_frags and ml_variants[ml_v] != 0):
+                            cute.copy(smem_tiled_copy_A, tCsA_p[None, None, 0], tCrA_copy_view[None, None, 0])
+                            cute.copy(smem_tiled_copy_B, tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
+                            for m_idx in cutlass.range_constexpr(0, m_tiles):
+                                sfa_compact_addr = tCsSFA_p_filtered[None, m_idx, 0].iterator
+                                rSFACompactI32[m_idx] = lds_b32_raw(sfa_compact_addr)
+                            sfb_tile_slot = (
+                                n_half
+                                if cutlass.const_expr(k2_dual)
+                                else (
+                                    work_tile_info.tile_n_idx
+                                    % cutlass.Int32(128 // compute_n)
+                                )
+                            )
+                            for ng in cutlass.range_constexpr(0, n_groups):
+                                lane_scale_row = (
+                                    sfb_tile_slot * cutlass.Int32(compute_n)
+                                    + cutlass.Int32(ng * MMA_N)
+                                    + lane_idx // cutlass.Int32(4)
+                                )
+                                sfb_lane_byte_base = (
+                                    (lane_scale_row % cutlass.Int32(32)) * cutlass.Int32(16)
+                                    + (lane_scale_row // cutlass.Int32(32)) * cutlass.Int32(4)
+                                )
+                                sfb_compact_addr = (
+                                    sSFB.iterator
+                                    + sfb_lane_byte_base
+                                    + handle_b.index * cutlass.Int32(512)
+                                )
+                                rSFBCompactI32[ng] = lds_b32_raw(sfb_compact_addr)
+                            if cutlass.const_expr(self.mixed_mode):
+                                shift_fp4_fragment_for_mxf8f6f4(tCrA)
+                            for k_inner_mma in cutlass.range_constexpr(0, 4):
+                                cur_a = tCrA if (k_inner_mma % 2 == 0) else tCrA_alt
+                                nxt_a = tCrA_alt if (k_inner_mma % 2 == 0) else tCrA
+                                nxt_a_copy = tCrA_alt_copy_view if (k_inner_mma % 2 == 0) else tCrA_copy_view
+                                cur_b = tCrB if (k_inner_mma % 2 == 0) else tCrB_alt
+                                nxt_b_copy = tCrB_alt_copy_view if (k_inner_mma % 2 == 0) else tCrB_copy_view
+                                if cutlass.const_expr(k_inner_mma + 1 < 4):
+                                    k_inner_next = k_inner_mma + 1
+                                    cute.copy(
+                                        smem_tiled_copy_A,
+                                        tCsA_p[None, None, k_inner_next],
+                                        nxt_a_copy[None, None, 0],
+                                    )
+                                    cute.copy(
+                                        smem_tiled_copy_B,
+                                        tCsB_p[None, None, k_inner_next],
+                                        nxt_b_copy[None, None, 0],
+                                    )
+                                for ng in cutlass.range_constexpr(0, n_groups):
+                                    issue_m64n8k32_mxfp8_packed_sfab(
+                                        compute_tiled_mma,
+                                        accumulators[None, 0, ng],
+                                        cur_a,
+                                        cur_b,
+                                        rSFACompactI32[0],
+                                        rSFBCompactI32[ng],
+                                        n_group=ng,
+                                        active_n_groups=n_groups,
+                                        k_inner=k_inner_mma,
+                                        a_dtype=self.a_dtype,
+                                        b_dtype=self.b_dtype,
+                                        sf_dtype=self.sf_dtype,
+                                        a_m_group=0,
+                                        k_inner_a=0,
+                                        k_inner_b=0,
+                                    )
+                                if cutlass.const_expr(k_inner_mma + 1 < 4 and self.mixed_mode):
+                                    shift_fp4_fragment_for_mxf8f6f4(nxt_a)
+                                for ng in cutlass.range_constexpr(0, n_groups):
+                                    issue_m64n8k32_mxfp8_packed_sfab(
+                                        compute_tiled_mma,
+                                        accumulators[None, 1, ng],
+                                        cur_a,
+                                        cur_b,
+                                        rSFACompactI32[1],
+                                        rSFBCompactI32[ng],
+                                        n_group=ng,
+                                        active_n_groups=n_groups,
+                                        k_inner=k_inner_mma,
+                                        a_dtype=self.a_dtype,
+                                        b_dtype=self.b_dtype,
+                                        sf_dtype=self.sf_dtype,
+                                        a_m_group=1,
+                                        k_inner_a=0,
+                                        k_inner_b=0,
+                                    )
                         elif cutlass.const_expr(ml_variants[ml_v] != 0):
                             cute.copy(smem_tiled_copy_A, tCsA_p[None, None, 0], tCrA_copy_view[None, None, 0])
                             if cutlass.const_expr(self.mixed_mode):
@@ -1579,163 +1687,165 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                             k2_trace_store_start = read_globaltimer()
                 hidden_base = work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0])
                 tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(self.mma_tiler[1])
-                for ng in cutlass.range_constexpr(0, n_groups):
-                    acc = accumulators[None, None, ng]
-                    token0 = (
-                        cutlass.Int32(ng * MMA_N)
-                        + lane_t * cutlass.Int32(2)
-                        + half_token_base
-                    )
-                    token1 = token0 + cutlass.Int32(1)
-                    valid_token0 = token0
-                    valid_token1 = token1
-                    hidden0 = (
-                        hidden_base
-                        + compute_m_warp * cutlass.Int32(16)
-                        + lane_g
-                    )
-                    hidden1 = hidden0 + cutlass.Int32(8)
-                    pool_token0 = work_tile_info.cumulative_data_physical_row + tile_token_base + token0
-                    pool_token1 = work_tile_info.cumulative_data_physical_row + tile_token_base + token1
+                for m_idx in cutlass.range_constexpr(0, m_tiles):
+                    m_hidden_base = hidden_base + cutlass.Int32(m_idx * 64)
+                    for ng in cutlass.range_constexpr(0, n_groups):
+                        acc = accumulators[None, m_idx, ng]
+                        token0 = (
+                            cutlass.Int32(ng * MMA_N)
+                            + lane_t * cutlass.Int32(2)
+                            + half_token_base
+                        )
+                        token1 = token0 + cutlass.Int32(1)
+                        valid_token0 = token0
+                        valid_token1 = token1
+                        hidden0 = (
+                            m_hidden_base
+                            + compute_m_warp * cutlass.Int32(16)
+                            + lane_g
+                        )
+                        hidden1 = hidden0 + cutlass.Int32(8)
+                        pool_token0 = work_tile_info.cumulative_data_physical_row + tile_token_base + token0
+                        pool_token1 = work_tile_info.cumulative_data_physical_row + tile_token_base + token1
+                        if cutlass.const_expr(self.k2_staged_store):
+                            hl0 = compute_m_warp * cutlass.Int32(16) + lane_g
+                            hl1 = hl0 + cutlass.Int32(8)
+                            sOut[token0, hl0] = acc[0].to(cutlass.BFloat16)
+                            sOut[token0, hl1] = acc[2].to(cutlass.BFloat16)
+                            sOut[token1, hl0] = acc[1].to(cutlass.BFloat16)
+                            sOut[token1, hl1] = acc[3].to(cutlass.BFloat16)
+                        else:
+                            tile_pack_start = cutlass.Int64(0)
+                            if cutlass.const_expr(
+                                self.k2_tile_trace_enabled and green_trace is not None
+                            ):
+                                if compute_warp == cutlass.Int32(0):
+                                    if lane_idx == cutlass.Int32(0):
+                                        tile_pack_start = read_globaltimer()
+                            if cutlass.const_expr(self.fc2_packed_store):
+                                partner_lane = lane_idx ^ cutlass.Int32(4)
+                                rFc2Store[0] = acc[0].to(self.fc2_output_dtype)
+                                rFc2Store[1] = cute.arch.shuffle_sync(acc[0], partner_lane).to(self.fc2_output_dtype)
+                                rFc2Store[2] = acc[2].to(self.fc2_output_dtype)
+                                rFc2Store[3] = cute.arch.shuffle_sync(acc[2], partner_lane).to(self.fc2_output_dtype)
+                                rFc2Store[4] = acc[1].to(self.fc2_output_dtype)
+                                rFc2Store[5] = cute.arch.shuffle_sync(acc[1], partner_lane).to(self.fc2_output_dtype)
+                                rFc2Store[6] = acc[3].to(self.fc2_output_dtype)
+                                rFc2Store[7] = cute.arch.shuffle_sync(acc[3], partner_lane).to(self.fc2_output_dtype)
+                            if cutlass.const_expr(
+                                self.k2_tile_trace_enabled and green_trace is not None
+                            ):
+                                if compute_warp == cutlass.Int32(0):
+                                    if lane_idx == cutlass.Int32(0):
+                                        tile_bf16_pack_ns += (
+                                            read_globaltimer() - tile_pack_start
+                                        )
+                            tile_peer_store_start = cutlass.Int64(0)
+                            if cutlass.const_expr(
+                                self.k2_tile_trace_enabled and green_trace is not None
+                            ):
+                                if compute_warp == cutlass.Int32(0):
+                                    if lane_idx == cutlass.Int32(0):
+                                        tile_peer_store_start = read_globaltimer()
+                            if valid_token0 < work_tile_info.valid_tokens_in_tile:
+                                fc2_store_token0 = pool_token0
+                                if cutlass.const_expr(self.ibgda_k2_direct_staging):
+                                    fc2_store_token0 = cutlass.Int32(
+                                        token_comm_args.combine_sf[
+                                            cutlass.Int32(
+                                                self.ibgda_direct_stage_map_offset_i32
+                                            )
+                                            + pool_token0
+                                        ]
+                                    )
+                                # Widen after the optional pool-to-stage mapping: a
+                                # destination-rank segment can exceed 2**31 BF16
+                                # elements even when this rank receives few routes.
+                                # CuTe must multiply the row stride in 64 bits.
+                                if cutlass.const_expr(
+                                    (self.token_back_by_dispatch or self.rank_local_combine)
+                                    and self.pool_token_capacity * self.hidden >= (1 << 31)
+                                ):
+                                    fc2_store_token0 = cutlass.Int64(fc2_store_token0)
+                                if cutlass.const_expr(self.fc2_packed_store):
+                                    if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
+                                        if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
+                                            md0 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(TokenSrcMetadata.nbytes))
+                                            local_row0 = cute.slice_(fc2_output, (md0.src_token, md0.src_topk, None))
+                                            row0 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank), local_row0.layout)
+                                        else:
+                                            row0 = cute.slice_(fc2_output, (fc2_store_token0, 0, None))
+                                        row0_hidden0 = (row0.iterator + hidden0).align(4)
+                                        row0_hidden1 = (row0.iterator + hidden1).align(4)
+                                        row0_i32_0 = cute.make_tensor(cute.recast_ptr(row0_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
+                                        row0_i32_1 = cute.make_tensor(cute.recast_ptr(row0_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
+                                        row0_i32_0[0] = rFc2StoreI32[0]
+                                        row0_i32_1[0] = rFc2StoreI32[1]
+                                elif cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
+                                    md0 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(TokenSrcMetadata.nbytes))
+                                    local_row0 = cute.slice_(fc2_output, (md0.src_token, md0.src_topk, None))
+                                    peer_row0 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank), local_row0.layout)
+                                    peer_row0[hidden0] = acc[0].to(self.fc2_output_dtype)
+                                    peer_row0[hidden1] = acc[2].to(self.fc2_output_dtype)
+                                else:
+                                    fc2_output[fc2_store_token0, 0, hidden0] = acc[0].to(self.fc2_output_dtype)
+                                    fc2_output[fc2_store_token0, 0, hidden1] = acc[2].to(self.fc2_output_dtype)
+                            if valid_token1 < work_tile_info.valid_tokens_in_tile:
+                                fc2_store_token1 = pool_token1
+                                if cutlass.const_expr(self.ibgda_k2_direct_staging):
+                                    fc2_store_token1 = cutlass.Int32(
+                                        token_comm_args.combine_sf[
+                                            cutlass.Int32(
+                                                self.ibgda_direct_stage_map_offset_i32
+                                            )
+                                            + pool_token1
+                                        ]
+                                    )
+                                # Widen after the optional pool-to-stage mapping: a
+                                # destination-rank segment can exceed 2**31 BF16
+                                # elements even when this rank receives few routes.
+                                # CuTe must multiply the row stride in 64 bits.
+                                if cutlass.const_expr(
+                                    (self.token_back_by_dispatch or self.rank_local_combine)
+                                    and self.pool_token_capacity * self.hidden >= (1 << 31)
+                                ):
+                                    fc2_store_token1 = cutlass.Int64(fc2_store_token1)
+                                if cutlass.const_expr(self.fc2_packed_store):
+                                    if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
+                                        if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
+                                            md1 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(TokenSrcMetadata.nbytes))
+                                            local_row1 = cute.slice_(fc2_output, (md1.src_token, md1.src_topk, None))
+                                            row1 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank), local_row1.layout)
+                                        else:
+                                            row1 = cute.slice_(fc2_output, (fc2_store_token1, 0, None))
+                                        row1_hidden0 = (row1.iterator + hidden0).align(4)
+                                        row1_hidden1 = (row1.iterator + hidden1).align(4)
+                                        row1_i32_0 = cute.make_tensor(cute.recast_ptr(row1_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
+                                        row1_i32_1 = cute.make_tensor(cute.recast_ptr(row1_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
+                                        row1_i32_0[0] = rFc2StoreI32[2]
+                                        row1_i32_1[0] = rFc2StoreI32[3]
+                                elif cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
+                                    md1 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(TokenSrcMetadata.nbytes))
+                                    local_row1 = cute.slice_(fc2_output, (md1.src_token, md1.src_topk, None))
+                                    peer_row1 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank), local_row1.layout)
+                                    peer_row1[hidden0] = acc[1].to(self.fc2_output_dtype)
+                                    peer_row1[hidden1] = acc[3].to(self.fc2_output_dtype)
+                                else:
+                                    fc2_output[fc2_store_token1, 0, hidden0] = acc[1].to(self.fc2_output_dtype)
+                                    fc2_output[fc2_store_token1, 0, hidden1] = acc[3].to(self.fc2_output_dtype)
+                            if cutlass.const_expr(
+                                self.k2_tile_trace_enabled and green_trace is not None
+                            ):
+                                if compute_warp == cutlass.Int32(0):
+                                    if lane_idx == cutlass.Int32(0):
+                                        tile_peer_store_ns += (
+                                            read_globaltimer() - tile_peer_store_start
+                                        )
                     if cutlass.const_expr(self.k2_staged_store):
-                        hl0 = compute_m_warp * cutlass.Int32(16) + lane_g
-                        hl1 = hl0 + cutlass.Int32(8)
-                        sOut[token0, hl0] = acc[0].to(cutlass.BFloat16)
-                        sOut[token0, hl1] = acc[2].to(cutlass.BFloat16)
-                        sOut[token1, hl0] = acc[1].to(cutlass.BFloat16)
-                        sOut[token1, hl1] = acc[3].to(cutlass.BFloat16)
-                    else:
-                        tile_pack_start = cutlass.Int64(0)
-                        if cutlass.const_expr(
-                            self.k2_tile_trace_enabled and green_trace is not None
-                        ):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    tile_pack_start = read_globaltimer()
-                        if cutlass.const_expr(self.fc2_packed_store):
-                            partner_lane = lane_idx ^ cutlass.Int32(4)
-                            rFc2Store[0] = acc[0].to(self.fc2_output_dtype)
-                            rFc2Store[1] = cute.arch.shuffle_sync(acc[0], partner_lane).to(self.fc2_output_dtype)
-                            rFc2Store[2] = acc[2].to(self.fc2_output_dtype)
-                            rFc2Store[3] = cute.arch.shuffle_sync(acc[2], partner_lane).to(self.fc2_output_dtype)
-                            rFc2Store[4] = acc[1].to(self.fc2_output_dtype)
-                            rFc2Store[5] = cute.arch.shuffle_sync(acc[1], partner_lane).to(self.fc2_output_dtype)
-                            rFc2Store[6] = acc[3].to(self.fc2_output_dtype)
-                            rFc2Store[7] = cute.arch.shuffle_sync(acc[3], partner_lane).to(self.fc2_output_dtype)
-                        if cutlass.const_expr(
-                            self.k2_tile_trace_enabled and green_trace is not None
-                        ):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    tile_bf16_pack_ns += (
-                                        read_globaltimer() - tile_pack_start
-                                    )
-                        tile_peer_store_start = cutlass.Int64(0)
-                        if cutlass.const_expr(
-                            self.k2_tile_trace_enabled and green_trace is not None
-                        ):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    tile_peer_store_start = read_globaltimer()
-                        if valid_token0 < work_tile_info.valid_tokens_in_tile:
-                            fc2_store_token0 = pool_token0
-                            if cutlass.const_expr(self.ibgda_k2_direct_staging):
-                                fc2_store_token0 = cutlass.Int32(
-                                    token_comm_args.combine_sf[
-                                        cutlass.Int32(
-                                            self.ibgda_direct_stage_map_offset_i32
-                                        )
-                                        + pool_token0
-                                    ]
-                                )
-                            # Widen after the optional pool-to-stage mapping: a
-                            # destination-rank segment can exceed 2**31 BF16
-                            # elements even when this rank receives few routes.
-                            # CuTe must multiply the row stride in 64 bits.
-                            if cutlass.const_expr(
-                                (self.token_back_by_dispatch or self.rank_local_combine)
-                                and self.pool_token_capacity * self.hidden >= (1 << 31)
-                            ):
-                                fc2_store_token0 = cutlass.Int64(fc2_store_token0)
-                            if cutlass.const_expr(self.fc2_packed_store):
-                                if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
-                                    if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
-                                        md0 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(TokenSrcMetadata.nbytes))
-                                        local_row0 = cute.slice_(fc2_output, (md0.src_token, md0.src_topk, None))
-                                        row0 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank), local_row0.layout)
-                                    else:
-                                        row0 = cute.slice_(fc2_output, (fc2_store_token0, 0, None))
-                                    row0_hidden0 = (row0.iterator + hidden0).align(4)
-                                    row0_hidden1 = (row0.iterator + hidden1).align(4)
-                                    row0_i32_0 = cute.make_tensor(cute.recast_ptr(row0_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
-                                    row0_i32_1 = cute.make_tensor(cute.recast_ptr(row0_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
-                                    row0_i32_0[0] = rFc2StoreI32[0]
-                                    row0_i32_1[0] = rFc2StoreI32[1]
-                            elif cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
-                                md0 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(TokenSrcMetadata.nbytes))
-                                local_row0 = cute.slice_(fc2_output, (md0.src_token, md0.src_topk, None))
-                                peer_row0 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank), local_row0.layout)
-                                peer_row0[hidden0] = acc[0].to(self.fc2_output_dtype)
-                                peer_row0[hidden1] = acc[2].to(self.fc2_output_dtype)
-                            else:
-                                fc2_output[fc2_store_token0, 0, hidden0] = acc[0].to(self.fc2_output_dtype)
-                                fc2_output[fc2_store_token0, 0, hidden1] = acc[2].to(self.fc2_output_dtype)
-                        if valid_token1 < work_tile_info.valid_tokens_in_tile:
-                            fc2_store_token1 = pool_token1
-                            if cutlass.const_expr(self.ibgda_k2_direct_staging):
-                                fc2_store_token1 = cutlass.Int32(
-                                    token_comm_args.combine_sf[
-                                        cutlass.Int32(
-                                            self.ibgda_direct_stage_map_offset_i32
-                                        )
-                                        + pool_token1
-                                    ]
-                                )
-                            # Widen after the optional pool-to-stage mapping: a
-                            # destination-rank segment can exceed 2**31 BF16
-                            # elements even when this rank receives few routes.
-                            # CuTe must multiply the row stride in 64 bits.
-                            if cutlass.const_expr(
-                                (self.token_back_by_dispatch or self.rank_local_combine)
-                                and self.pool_token_capacity * self.hidden >= (1 << 31)
-                            ):
-                                fc2_store_token1 = cutlass.Int64(fc2_store_token1)
-                            if cutlass.const_expr(self.fc2_packed_store):
-                                if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
-                                    if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
-                                        md1 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(TokenSrcMetadata.nbytes))
-                                        local_row1 = cute.slice_(fc2_output, (md1.src_token, md1.src_topk, None))
-                                        row1 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank), local_row1.layout)
-                                    else:
-                                        row1 = cute.slice_(fc2_output, (fc2_store_token1, 0, None))
-                                    row1_hidden0 = (row1.iterator + hidden0).align(4)
-                                    row1_hidden1 = (row1.iterator + hidden1).align(4)
-                                    row1_i32_0 = cute.make_tensor(cute.recast_ptr(row1_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
-                                    row1_i32_1 = cute.make_tensor(cute.recast_ptr(row1_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
-                                    row1_i32_0[0] = rFc2StoreI32[2]
-                                    row1_i32_1[0] = rFc2StoreI32[3]
-                            elif cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
-                                md1 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(TokenSrcMetadata.nbytes))
-                                local_row1 = cute.slice_(fc2_output, (md1.src_token, md1.src_topk, None))
-                                peer_row1 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank), local_row1.layout)
-                                peer_row1[hidden0] = acc[1].to(self.fc2_output_dtype)
-                                peer_row1[hidden1] = acc[3].to(self.fc2_output_dtype)
-                            else:
-                                fc2_output[fc2_store_token1, 0, hidden0] = acc[1].to(self.fc2_output_dtype)
-                                fc2_output[fc2_store_token1, 0, hidden1] = acc[3].to(self.fc2_output_dtype)
-                        if cutlass.const_expr(
-                            self.k2_tile_trace_enabled and green_trace is not None
-                        ):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    tile_peer_store_ns += (
-                                        read_globaltimer() - tile_peer_store_start
-                                    )
-                if cutlass.const_expr(self.k2_staged_store):
-                    self._k2_staged_store_rows(
-                        sOut, fc2_output, token_comm_args, work_tile_info,
-                        hidden_base, tile_token_base, tidx,
-                    )
+                        self._k2_staged_store_rows(
+                            sOut, fc2_output, token_comm_args, work_tile_info,
+                            m_hidden_base, tile_token_base, tidx,
+                        )
                 tile_peer_finalize_start = cutlass.Int64(0)
                 if cutlass.const_expr(
                     self.k2_tile_trace_enabled and green_trace is not None

@@ -167,10 +167,10 @@ def test_comm_backend_rejects_unsupported_requests() -> None:
             ),
             ep8,
         )
-    # The forwarder tracks completed experts in a 64-bit mask.
+    # The forwarder tracks completed experts in a 128-bit mask.
     with pytest.raises(ValueError, match="experts per rank"):
         select_comm_backend(
-            _config(DSV41, rank=0, world_size=8, experts=1024),
+            _config(DSV41, rank=0, world_size=8, experts=1032),
             ep8,
         )
     # Shadow segments need the same cross-NUMA peer count on every rank.
@@ -244,17 +244,35 @@ def test_xnuma_region_covers_every_bucket() -> None:
     offsets = region.offsets
     assert offsets["stage"] - offsets["ret"] == 4 * 2 * 512 * topk * (16 + 2 * hidden)
 
-    # A region carrying the chunk and owner-combine regions covers span and
-    # chunked buckets alike (one inbox stride, one placement of every word).
-    full = dataclasses.replace(region, chunks=8, ocomb=True)
+    # P1 ret compaction: tile_fwd stripes routes across fsplit CTAs (2x smaller
+    # ret & stage when fsplit=2), and direct_ret eliminates ret/stage completely.
+    tf_region = dataclasses.replace(region, tile_fwd=True)
+    assert tf_region.ret_cta_slots == (512 * topk + 1) // 2
+    assert (
+        tf_region.offsets["stage"] - tf_region.offsets["ret"]
+        == 4 * 2 * tf_region.ret_cta_slots * (16 + 2 * hidden)
+    )
+    dr_region = dataclasses.replace(tf_region, direct_ret=True)
+    assert dr_region.ret_stride == 0
+    assert dr_region.offsets["stage"] == dr_region.offsets["ret"]
+
+    # A region carrying the chunk, owner-combine, and tile_fwd regions covers
+    # span/chunked and ocomb/tile_fwd buckets alike (one inbox stride, one
+    # placement of every word).
+    full = dataclasses.replace(region, chunks=8, ocomb=True, tile_fwd=True)
     assert {"csig", "txc", "cstage", "oslot", "ostate"} <= set(full.offsets)
     for bucket in buckets:
         for chunks in (0, 8):
-            for ocomb in (False, True):
+            for ocomb, tile_fwd in ((False, True), (True, False)):
                 layout = dataclasses.replace(
-                    full, tokens_per_rank=bucket, chunks=chunks, ocomb=ocomb
+                    full,
+                    tokens_per_rank=bucket,
+                    chunks=chunks,
+                    ocomb=ocomb,
+                    tile_fwd=tile_fwd,
                 )
                 assert layout.record_stride <= full.record_stride
+                assert layout.ret_stride <= full.ret_stride
                 assert layout.reserved_bytes <= full.reserved_bytes
                 if chunks:
                     # Record | map | aux rows fit the region's inbox stride.
@@ -584,12 +602,12 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
-    assert KERNEL_CACHE_ABI == 57
+    assert KERNEL_CACHE_ABI == 59
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
         chunks, owner_combine = _xnuma_options(model, bucket)
-        assert chunks == (8 if 128 <= bucket <= 256 else 0), bucket
+        assert chunks == (8 if 128 <= bucket <= 16384 else 0), bucket
         assert owner_combine == (bucket in owner_combine_buckets), bucket
         # Measured on the 110-SM device only; the tile-cooperative pull has
         # no chunk wait, so it keeps the span dispatch.
@@ -609,25 +627,20 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
         _xnuma_options(model, 16)
 
 
-def test_p2p_split_prefill_buckets_keep_the_span_dispatch() -> None:
-    """Regression: the chunked p2p_split dispatch sends each cross-NUMA owner
-    only its routed rows, so skewed routes oversubscribe the hot owners' NICs
-    (2 x a line rate for DSv4.1 top-6 at EP8 with balanced routes, where two
-    owners get no routes); on RoCE the ECN / DCQCN rate cuts then stalled
-    single EP8 prefill calls for 10-100 ms. EP8 buckets above 256 tokens per
-    rank therefore default to the span dispatch; EP16 is unchanged."""
+def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
+    """With CHUNK_PACE + overlap_sender (standalone b2536ac1 / 80b9a932),
+    chunked p2p_split dispatch scales cleanly through T=16384 on EP4 & EP8."""
     from moe_sm120_mxfp4mxfp8_split.heuristic import (
         XNUMA_CHUNKS_MAX_TOKENS,
         select_xnuma_chunks,
     )
 
-    assert XNUMA_CHUNKS_MAX_TOKENS[8] == 256
+    assert XNUMA_CHUNKS_MAX_TOKENS[4] == 16384
+    assert XNUMA_CHUNKS_MAX_TOKENS[8] == 16384
     for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
         assert select_xnuma_chunks(64, 8, 4, experts) == 0
-        for tokens in (128, 168, 256):
+        for tokens in (128, 168, 256, 320, 384, 512, 1024, 2048, 4096, 8192):
             assert select_xnuma_chunks(tokens, 8, 4, experts) == 8, tokens
-        for tokens in (257, 320, 384, 512, 1024, 2048, 4096, 8192):
-            assert select_xnuma_chunks(tokens, 8, 4, experts) == 0, tokens
     assert select_xnuma_chunks(4096, 16, 12, 24) == 4
 
 

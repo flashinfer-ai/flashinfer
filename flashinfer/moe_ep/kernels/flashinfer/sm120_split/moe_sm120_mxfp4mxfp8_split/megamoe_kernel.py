@@ -486,10 +486,19 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             self.sm120_tma_a_warp_id = 8
             self.sm120_tma_b_warp_id = 9
             self.sm120_sched_warp_id = 10
-            self.sm120_aux_warp_id = 11
-            self.sm120_dispatch_warp_id = tuple(
-                range(12, 12 + dispatch_warp_count)
-            )
+            if mma_tiler_mnk[0] == 128:
+                # K1 has no aux-warp role when fc1_utility_postprocess=False.
+                # Reclaiming warp 11 for the dispatch warp keeps K1 at 12 warps
+                # (384 threads = 3 warps/SMSP -> 168 regs/thread instead of 128),
+                # completely eliminating M=128 register spills.
+                self.sm120_aux_warp_id = -1
+                dispatch_warp_count = 1
+                self.sm120_dispatch_warp_id = (11,)
+            else:
+                self.sm120_aux_warp_id = 11
+                self.sm120_dispatch_warp_id = tuple(
+                    range(12, 12 + dispatch_warp_count)
+                )
             self.tma_a_warp_id = 8
             self.tma_b_warp_id = 9
             self.sched_warp_id = 10
@@ -569,7 +578,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             + 1  # tma_a
             + 1  # tma_b
             + 1  # scheduler
-            + 1  # aux / reserved warp
+            + (0 if self.sm120_aux_warp_id < 0 else 1)  # aux / reserved warp
         )
         self.threads_per_cta = 32 * (
             base_warps
@@ -631,7 +640,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         self.k2_staged_store = (
             split_role == "k2"
             and (self.mainloop_opt & 32) != 0
-            and mma_tiler_mnk[0] == 64 and mma_tiler_mnk[1] in (16, 32, 64, 128)
+            and mma_tiler_mnk[0] in (64, 128) and mma_tiler_mnk[1] in (16, 32, 64, 128)
             and not self.ibgda_k2_direct_staging
             and fc2_output_dtype is cutlass.BFloat16
         )
@@ -718,7 +727,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             )
         else:
             token_comm_dispatch_warp_start = self.dispatch_warp_id[0]
-            num_other_warps = len(self.compute_warp_id) + 1 + 1 + 1 + 1
+            num_other_warps = len(self.compute_warp_id) + 1 + 1 + 1 + (0 if self.sm120_aux_warp_id < 0 else 1)
         # fc2 epi publishes once per CTA per work tile; edge hidden tiles
         # still publish (no in-bound gating), so ceil_div on the hidden axis.
         cluster_fc2_tile_hidden = (

@@ -115,7 +115,7 @@ def build(nccl_root: Path | None, cuda_headers: Path | None, output: Path | None
     command = [
         clang, "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_90", "-nocudainc", "-nocudalib",
         f"-I{headers}", "-include", "__clang_cuda_runtime_wrapper.h", *_gcc_install_dir(),
-        "-U__SIZEOF_FLOAT128__", *_fallback_cuda_include(), "-Wno-unknown-cuda-version", "-O2", "-std=gnu++17",
+        "-U__SIZEOF_FLOAT128__", *_fallback_cuda_include(), "-Wno-unknown-cuda-version", "-DNDEBUG", "-O2", "-std=gnu++17",
         "-c", "-emit-llvm",
         f"-I{HERE}", f"-I{nccl.include_dir}", str(DEVICE_SOURCE), "-o", str(output),
     ]

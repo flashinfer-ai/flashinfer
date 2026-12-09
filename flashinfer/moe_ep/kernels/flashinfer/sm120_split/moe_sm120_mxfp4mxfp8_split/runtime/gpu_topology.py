@@ -16,7 +16,7 @@ from typing import Sequence, Tuple
 #   Not auto-detected: NCCL maps cross-socket pairs on hosts where concurrent
 #   cross-switch stores collapse to ~1 GB/s, so mapping alone proves nothing.
 P2P_DOMAIN_ENV = "MEGAMOE_P2P_DOMAIN"
-P2P_SCOPES = ("numa", "host")
+P2P_SCOPES = ("numa", "host", "pxb", "self")
 
 
 def p2p_scope_from_env() -> str:
@@ -37,11 +37,16 @@ class GpuTopologyEntry:
     # (host,) with the ``host`` P2P scope.
     host: str = ""
     p2p_scope: str = "numa"
+    pci_switch: str = ""
 
     @property
     def p2p_domain(self) -> Tuple:
         if self.p2p_scope == "host":
             return (self.host,)
+        if self.p2p_scope == "self":
+            return (self.host, self.pci_bus_id)
+        if self.p2p_scope == "pxb":
+            return (self.host, self.numa_node, self.pci_switch or self.pci_bus_id)
         return (self.host, self.numa_node)
 
 
@@ -96,6 +101,15 @@ def discover_gpu_topology(local_rank: int, global_rank: int) -> GpuTopologyEntry
         )
     import socket
 
+    pci_switch = ""
+    try:
+        resolved = (Path("/sys/bus/pci/devices") / pci_bus_id).resolve()
+        parts = resolved.parts
+        # /sys/devices/pci0000:80/0000:80:01.1/0000:81:00.0/... -> root port parts[4]
+        if len(parts) >= 5 and parts[2] == "devices":
+            pci_switch = parts[4]
+    except OSError:
+        pci_switch = ""
     return GpuTopologyEntry(
         global_rank=global_rank,
         local_rank=local_rank,
@@ -103,6 +117,7 @@ def discover_gpu_topology(local_rank: int, global_rank: int) -> GpuTopologyEntry
         numa_node=numa_node,
         host=socket.gethostname(),
         p2p_scope=p2p_scope_from_env(),
+        pci_switch=pci_switch,
     )
 
 

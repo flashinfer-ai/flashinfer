@@ -63,6 +63,7 @@ receives at most ``tokens_per_rank * topk`` rows back per cross owner.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Dict
 
@@ -75,6 +76,35 @@ CSCR_SMALL = 128  # i32 words of per-CTA counters before the token list
 def max_chunks(n_cross: int, experts_per_rank: int) -> int:
     """Largest chunk count the K1 landed-chunk mask allows."""
     return max(1, min(MAX_CHUNKS, experts_per_rank, 64 // max(1, n_cross)))
+
+
+def select_xnuma_tile_fwd(
+    world: int, tokens_per_rank: int, rlc: bool = False, ocomb: bool = False
+) -> bool:
+    """Resolve whether per-tile streaming return (forwarder_tile_kernel) is active."""
+    env = os.environ.get("MEGAMOE_XNUMA_TILE_FWD")
+    if env is not None:
+        req = env != "0"
+    else:
+        req = (
+            (not rlc)
+            and (not ocomb)
+            and (
+                tokens_per_rank >= 64
+                or (world >= 16 and tokens_per_rank >= 16)
+                or (world <= 8 and tokens_per_rank >= 1)
+            )
+        )
+    return bool(req and not rlc and not ocomb)
+
+
+def select_xnuma_direct_ret(
+    tile_fwd: bool = False, rlc: bool = False, ocomb: bool = False, pack: bool = False
+) -> bool:
+    """Opt-in P1-b low-VRAM direct RDMA return (shadow combine_output -> remote CO)."""
+    env = os.environ.get("MEGAMOE_XNUMA_DIRECT_RET", "0").strip().lower()
+    req = env in ("1", "true", "yes", "on")
+    return bool(req and tile_fwd and not rlc and not ocomb and not pack)
 
 
 def _up(value: int, align: int) -> int:
@@ -106,6 +136,13 @@ class XnumaLayout:
     # Flagged records (chunked or span, not pack): the record put has no commit signal,
     # every 8 B word carries the epoch (see the module docstring).
     rflags: bool = False
+    # Compact record layout: counts[E] | offs[E] | packed_entries[<= T*min(topk,E)] (8x smaller REC_B).
+    compact_rec: bool = False
+    # Per-tile streaming return (forwarder_tile_kernel): stripes routes across fsplit CTAs.
+    tile_fwd: bool = False
+    # Opt-in P1-b low-VRAM direct RDMA return: puts rows directly into remote combine_output,
+    # eliminating both ret and stage buffers (ret_stride == 0).
+    direct_ret: bool = False
 
     def __post_init__(self):
         if self.fsplit not in (1, 2, 4):
@@ -114,8 +151,12 @@ class XnumaLayout:
             raise ValueError("xnuma needs 0 < n_cross < world")
         if self.rlc and self.ocomb:
             raise ValueError("rlc and ocomb are exclusive")
-        if self.experts_per_rank > 64:
-            raise ValueError("xnuma forwarder tracks completed experts in a 64-bit mask (experts_per_rank <= 64)")
+        if self.direct_ret and (not self.tile_fwd or self.rlc or self.ocomb or self.pack):
+            raise ValueError("xnuma direct_ret requires tile_fwd=True without rlc, ocomb, or pack")
+        if self.experts_per_rank > 128:
+            raise ValueError("xnuma forwarder tracks completed experts in up to 128 bits (experts_per_rank <= 128)")
+        if self.ocomb and self.experts_per_rank > 128:
+            raise ValueError("xnuma ocomb forwarder tracks completed experts in up to 128 bits (experts_per_rank <= 128)")
         if self.chunks:
             if self.pack:
                 raise ValueError("xnuma chunked dispatch replaces pack")
@@ -133,6 +174,8 @@ class XnumaLayout:
 
     @property
     def record_i32(self) -> int:
+        if self.compact_rec:
+            return 2 * self.experts_per_rank + self.fmax_routes
         return self.experts_per_rank * (1 + self.tokens_per_rank)
 
     @property
@@ -222,6 +265,22 @@ class XnumaLayout:
         return _up((self.experts_per_rank + 2) * 4, 256)
 
     @property
+    def ret_cta_slots(self) -> int:
+        """Worst-case return rows owned by one forwarder CTA."""
+        if self.direct_ret:
+            return 0
+        if self.tile_fwd:
+            return (self.max_routes + self.fsplit - 1) // self.fsplit
+        if self.ocomb or self.rlc:
+            return (self.tokens_per_rank + self.fsplit - 1) // self.fsplit
+        max_e_per_cta = (self.experts_per_rank + self.fsplit - 1) // self.fsplit
+        return self.tokens_per_rank * min(self.topk, max_e_per_cta)
+
+    @property
+    def ret_stride(self) -> int:
+        return self.ret_cta_slots * self.slot_bytes
+
+    @property
     def offsets(self) -> Dict[str, int]:
         o = {}
         o["inbox"] = 0
@@ -238,7 +297,7 @@ class XnumaLayout:
         o["pscr"] = o["sscr"] + self.n_cross * self.experts_per_rank * SENDER_THREADS * 4
         pscr_bytes = self.n_cross * (SENDER_THREADS + self.tokens_per_rank) * 4 if self.pack else 0
         o["ret"] = _up(o["pscr"] + pscr_bytes, 4096)
-        ret_bytes = self.n_cross * self.fsplit * self.max_routes * self.slot_bytes
+        ret_bytes = self.n_cross * self.fsplit * self.ret_stride
         o["stage"] = o["ret"] + _up(ret_bytes, 4096)
         o["pstage"] = o["stage"] + _up(ret_bytes, 4096)
         o["end"] = o["pstage"] + (self.n_cross * self.pack_stride if self.pack else 0)
@@ -280,4 +339,4 @@ class XnumaLayout:
         return _up(self.offsets["end"], 4096)
 
 
-__all__ = ["XnumaLayout"]
+__all__ = ["XnumaLayout", "select_xnuma_tile_fwd", "select_xnuma_direct_ret"]

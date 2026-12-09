@@ -1,0 +1,10 @@
+{
+ "nccl_version": 23203,
+ "nccl_header_version": 23203,
+ "sources": {
+  "megamoe_nccl_device.cu": "1675cd732759eb4b0dc0f0aa802e177ab54923000a76c54a060ebbfe2f80ce4d",
+  "megamoe_nccl_state.h": "7765c837288b0d81dbc2ded375d528b73f8c63e33fc9b930039fd64f48b90144"
+ },
+ "bitcode_sha256": "56fd43d1abdd3972531e8a0136ee8779c0acded426fad45095c07249e4cf1e5b",
+ "compiler": "Ubuntu clang version 18.1.3 (-DNDEBUG)"
+}

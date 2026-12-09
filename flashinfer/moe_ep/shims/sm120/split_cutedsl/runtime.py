@@ -807,13 +807,27 @@ class MegaMoESm120W4A8Frontend:
     def _create_xnuma(self, spec, bundle, combine_output: torch.Tensor):
         """Cross-NUMA transport of this bucket (shared by its layers)."""
 
+        from moe_sm120_mxfp4mxfp8_split.heuristic import select_xnuma_compact_rec
         from moe_sm120_mxfp4mxfp8_split.transport.xnuma import XnumaTransport
-        from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import XnumaLayout
+        from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import (
+            XnumaLayout,
+            select_xnuma_direct_ret,
+            select_xnuma_tile_fwd,
+        )
 
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
         chunks, owner_combine = workspace._xnuma_options.get(bucket, (0, False))
         rflags = workspace._xnuma_rflags.get(bucket, False)
+        tile_fwd = select_xnuma_tile_fwd(
+            cfg.world_size, bucket, rlc=False, ocomb=owner_combine
+        )
+        direct_ret = select_xnuma_direct_ret(
+            tile_fwd=tile_fwd, rlc=False, ocomb=owner_combine, pack=False
+        )
+        compact_rec = select_xnuma_compact_rec(
+            bucket, cfg.world_size, chunks, rflags, owner_combine
+        )
         layout = XnumaLayout(
             world=cfg.world_size,
             n_cross=region.n_cross,
@@ -825,6 +839,9 @@ class MegaMoESm120W4A8Frontend:
             chunks=chunks,
             ocomb=owner_combine,
             rflags=rflags,
+            compact_rec=compact_rec,
+            tile_fwd=tile_fwd,
+            direct_ret=direct_ret,
         )
         inputs = (
             workspace.x[:bucket],
@@ -1522,8 +1539,13 @@ def allocate_workspace(
         shadow = None
         reserved_bytes = 0
         if comm_backend == "p2p_split":
+            from moe_sm120_mxfp4mxfp8_split.heuristic import select_xnuma_compact_rec
             from moe_sm120_mxfp4mxfp8_split.transport.nccl.shadow import ShadowLayout
-            from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import XnumaLayout
+            from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import (
+                XnumaLayout,
+                select_xnuma_direct_ret,
+                select_xnuma_tile_fwd,
+            )
 
             from moe_sm120_mxfp4mxfp8_split.runtime.green_context import (
                 query_sm_resource_info,
@@ -1554,7 +1576,35 @@ def allocate_workspace(
                     "p2p_split cannot mix span rflags and chunked buckets on one workspace"
                 )
             fsplit_env = os.environ.get("MEGAMOE_XNUMA_FSPLIT", "").strip()
-            fsplit = int(fsplit_env) if fsplit_env else (1 if max(buckets) <= 4 else 2)
+            fsplit = (
+                int(fsplit_env)
+                if fsplit_env
+                else (1 if (max(buckets) <= 4 or min(buckets) >= 512) else 2)
+            )
+            tile_fwd_vals = [
+                select_xnuma_tile_fwd(
+                    config.world_size, bucket, rlc=False, ocomb=oc
+                )
+                for bucket, (_, oc) in workspace._xnuma_options.items()
+            ]
+            direct_ret_vals = [
+                select_xnuma_direct_ret(
+                    tile_fwd=tf, rlc=False, ocomb=oc, pack=False
+                )
+                for tf, (_, oc) in zip(
+                    tile_fwd_vals, workspace._xnuma_options.values()
+                )
+            ]
+            compact_rec_vals = [
+                select_xnuma_compact_rec(
+                    bucket,
+                    config.world_size,
+                    chunks,
+                    workspace._xnuma_rflags[bucket],
+                    oc,
+                )
+                for bucket, (chunks, oc) in workspace._xnuma_options.items()
+            ]
             # One control-region placement for every bucket: commit words are
             # cumulative signal-adds keyed by address (done[j] expects a uniform
             # fsplit across every bucket sharing this epoch). It carries the
@@ -1571,6 +1621,9 @@ def allocate_workspace(
                 chunks=max(chunk_counts, default=0),
                 ocomb=any(oc for _, oc in workspace._xnuma_options.values()),
                 rflags=any(workspace._xnuma_rflags.values()),
+                compact_rec=bool(compact_rec_vals) and all(compact_rec_vals),
+                tile_fwd=any(tile_fwd_vals),
+                direct_ret=bool(direct_ret_vals) and all(direct_ret_vals),
             )
             reserved_bytes = workspace._xnuma_region.reserved_bytes
             # When MEGAMOE_XNUMA_FUSE_BUMP is enabled (default), before_compute

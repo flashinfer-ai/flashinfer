@@ -181,10 +181,11 @@ class NcclSession:
             # mirror the peer's buffers (no reserved region), so the reserved
             # memory is not multiplied by the number of shadows.
             self.segment_bytes = capacity
-            self.segment0_bytes = segment_bytes(capacity, reserved_bytes, _ARENA_ALIGN)
+            self.segment0_bytes = segment_bytes(capacity, reserved_bytes, _ALIGN)
             self.reserved_offset = capacity
             self.reserved_bytes = self.segment0_bytes - capacity
-            self.p2p = self._new_arena(self.segment0_bytes + capacity * shadow.num_cross, "p2p")
+            total = _round_up(self.segment0_bytes + capacity * shadow.num_cross, _ARENA_ALIGN)
+            self.p2p = self._new_arena(total, "p2p")
             self.p2p.limit = capacity  # the allocator never enters the reserved region or shadows
             if lsa_required_mask is None:
                 lsa_required_mask = ((1 << self.world) - 1) & ~shadow.cross_mask

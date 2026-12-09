@@ -76,7 +76,10 @@ LEGACY_DEVICE = (110, 8, 8)  # tables without a ``device`` field
 # (EP size, same-domain peers, network peers) of the real (unfolded) layouts.
 _REAL_LAYOUTS = {
     (4, 3, 0): "ep4_1numa",
+    (4, 0, 3): "ep4_4x1",
     (8, 3, 4): "ep8_2numa",
+    (8, 1, 6): "ep8_2numa",
+    (8, 0, 7): "ep8_2numa",
     (8, 7, 0): "ep8_1domain",
     (16, 3, 12): "ep16_2x2numa",
     (16, 7, 8): "ep16_2x1domain",
@@ -85,7 +88,10 @@ _REAL_LAYOUTS = {
 # ep-1 same-domain / 0 network peers with ep_numa_split and the real domain
 # size in ep_split_domain_size): (EP size, domain size) -> topology.
 _SPLIT_LAYOUTS = {
+    (4, 1): "ep4_4x1",
     (8, 4): "ep8_2numa",
+    (8, 2): "ep8_2numa",
+    (8, 1): "ep8_2numa",
     (16, 4): "ep16_2x2numa",
     (16, 8): "ep16_2x1domain",
 }
@@ -145,7 +151,7 @@ def lookup(shape) -> Optional[dict]:
     return entry
 
 
-SPLIT_MAX_EXPERTS_PER_RANK = 64  # forwarder completion mask is 64-bit
+SPLIT_MAX_EXPERTS_PER_RANK = 128  # forwarder completion mask is up to 128-bit
 
 # Backend rule for a cross-NUMA EP world without an explicit backend and
 # without a table anchor: p2p_split (LSA + cross-NUMA shadow transport) up to
@@ -212,9 +218,9 @@ def overrides_for(knobs: dict) -> dict:
     if knobs.get("backend") == "hybrid":
         out.update(comm_backend="nvshmem_hybrid", token_back_mode="reuse_dispatch_warps")
     if knobs.get("k1_n") is not None:
-        out["k1_tile"] = (64, int(knobs["k1_n"]), 128)
+        out["k1_tile"] = (int(knobs.get("k1_m", 64)), int(knobs["k1_n"]), 128)
     if knobs.get("k2_n") is not None:
-        out["k2_tile"] = (64, int(knobs["k2_n"]), 128)
+        out["k2_tile"] = (int(knobs.get("k2_m", 64)), int(knobs["k2_n"]), 128)
     for key in ("k1_ctas_per_sm", "k2_launch_factor", "k1_stages", "k2_stages", "weight_prefetch_ahead",
                 "dispatch_chunk_tokens", "k1_t0_prefetch"):
         if knobs.get(key) is not None:
