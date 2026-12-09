@@ -16,7 +16,10 @@ from types import SimpleNamespace
 import pytest
 
 
-pytestmark = [pytest.mark.gpu_2, pytest.mark.arch_hopper]
+pytestmark = [
+    pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2),
+    pytest.mark.arch_hopper,
+]
 LOCAL_EXPERTS = 4
 CAPACITY = 129
 CLAMP = 4.0

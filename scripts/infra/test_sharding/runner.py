@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from .gpu_resources import GpuResources, architecture_environment
+from .discovery import discover, declared_architecture
 from .estimates import EstimateBook
 from .io import atomic_write_json
 from .junit import (
@@ -141,6 +143,8 @@ class SelectionSettings:
     sanity_test: bool
     sample_rate: int
     sample_offset: int
+    gpu_mode: str = "all"
+    excluded_test_paths: tuple[Path, ...] = ()
 
     @property
     def test_path(self) -> Path:
@@ -151,6 +155,10 @@ class SelectionSettings:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "gpu_mode": self.gpu_mode,
+            "excluded_test_paths": [
+                str(path.resolve()) for path in self.excluded_test_paths
+            ],
             "sanity_test": self.sanity_test,
             "sample_rate": self.sample_rate,
             "sample_offset": self.sample_offset,
@@ -360,6 +368,8 @@ def _collect_partition(
     log_path = (log_directory or directory) / f"collection-{partition_index:02d}.log"
     pytest_root = _pytest_root(repo_root, test_paths)
     env = os.environ.copy()
+    if len(targets) == 1 and targets[0].is_file():
+        env.update(architecture_environment(declared_architecture(targets[0])))
     pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = (
         f"{repo_root}{os.pathsep}{pythonpath}" if pythonpath else str(repo_root)
@@ -424,13 +434,35 @@ def _collect_nodes(
     grace_seconds: float,
     *,
     diagnostics_dir: Path | None = None,
+    excluded: tuple[Path, ...] = (),
 ) -> list[dict[str, Any]]:
     started_at = time.monotonic()
     test_paths = _as_test_paths(test_path)
     display_test_path = " ".join(str(path) for path in test_paths)
-    isolated_groups = _isolated_collection_groups(test_paths)
+    exclusions = {path.resolve() for path in excluded}
+
+    def included(path: Path) -> bool:
+        resolved = path.resolve()
+        return not any(
+            value == resolved or value in resolved.parents for value in exclusions
+        )
+
+    # pytest --ignore does not suppress explicitly named targets. Remove those
+    # first, then apply the same exclusions to directory scans and partitions.
+    collection_targets = tuple(path for path in test_paths if included(path))
+    isolated_groups = [
+        (name, retained)
+        for name, paths in _isolated_collection_groups(collection_targets)
+        if (retained := [path for path in paths if included(path)])
+    ]
+    already_isolated = {path for _, paths in isolated_groups for path in paths}
+    for path in discover(collection_targets, excluded=excluded):
+        if path not in already_isolated and declared_architecture(path) is not None:
+            isolated_groups.append((f"GPU architecture: {path.name}", [path]))
     isolated_paths = [path for _, paths in isolated_groups for path in paths]
-    primary_targets = [path for path in test_paths if path not in isolated_paths]
+    primary_targets = [
+        path for path in collection_targets if path not in isolated_paths
+    ]
     log_directory = None
     if diagnostics_dir is not None:
         # Keep prewarm warnings even when collection succeeds or is interrupted.
@@ -457,7 +489,7 @@ def _collect_nodes(
                         repo_root,
                         test_paths,
                         primary_targets,
-                        isolated_paths,
+                        [*isolated_paths, *sorted(exclusions)],
                         remaining_timeout(),
                         grace_seconds,
                         directory,
@@ -473,7 +505,7 @@ def _collect_nodes(
                         repo_root,
                         test_paths,
                         paths,
-                        [],
+                        sorted(exclusions),
                         remaining_timeout(),
                         grace_seconds,
                         directory,
@@ -506,6 +538,8 @@ def _collect_nodes(
 
 
 def _validate_selection(selection: SelectionSettings) -> None:
+    if selection.gpu_mode not in {"all", "single", "multi"}:
+        raise RunnerStateError(f"invalid GPU mode: {selection.gpu_mode!r}")
     missing = [path for path in selection.test_paths if not path.exists()]
     if missing:
         raise RunnerStateError(
@@ -521,6 +555,55 @@ def _selected_nodes(
     raw_nodes: list[dict[str, Any]],
     selection: SelectionSettings,
 ) -> list[CollectedNode]:
+    exclusions = {path.resolve() for path in selection.excluded_test_paths}
+    if exclusions:
+        excluded_sources = {
+            source
+            for source in {node["source_file"] for node in raw_nodes}
+            if any(
+                excluded == Path(source).resolve()
+                or excluded in Path(source).resolve().parents
+                for excluded in exclusions
+            )
+        }
+        raw_nodes = [
+            node for node in raw_nodes if node["source_file"] not in excluded_sources
+        ]
+    if selection.gpu_mode == "single":
+        discovered = {
+            path.resolve()
+            for path in discover(
+                selection.test_paths, excluded=selection.excluded_test_paths
+            )
+        }
+        for node in raw_nodes:
+            resources = GpuResources.from_dict(node.get("gpu_resources"))
+            path = Path(node["source_file"])
+            if (
+                resources is not None
+                and resources.serial
+                and path.exists()
+                and path.resolve() not in discovered
+            ):
+                raise RunnerStateError(
+                    f"{node['nodeid']}: dynamic gpu_resources declaration is not discoverable; use an explicit marker or gpu_cases import"
+                )
+    raw_nodes = [
+        node
+        for node in raw_nodes
+        if not node.get("gpu_resources")
+        or 1 in GpuResources.from_dict(node["gpu_resources"]).nodes
+    ]
+    if selection.gpu_mode != "all":
+        raw_nodes = [
+            node
+            for node in raw_nodes
+            if bool(
+                node.get("gpu_resources")
+                and GpuResources.from_dict(node["gpu_resources"]).serial
+            )
+            == (selection.gpu_mode == "multi")
+        ]
     if selection.sanity_test:
         raw_nodes = [
             node
@@ -540,6 +623,7 @@ def _selected_nodes(
             long_running=bool(node.get("long_running", False)),
             gpu_exclusive=bool(node.get("gpu_exclusive", False)),
             host_memory_heavy=bool(node.get("host_memory_heavy", False)),
+            gpu_resources=GpuResources.from_dict(node.get("gpu_resources")),
         )
         for node in raw_nodes
     ]
@@ -654,13 +738,23 @@ def prepare_manifest(
     if existing is not None:
         assert existing_plan is not None
         return existing, existing_plan, False
+    collection_paths = test_paths
+    if selection.gpu_mode == "multi":
+        collection_paths = tuple(
+            discover(test_paths, node_count=1, excluded=selection.excluded_test_paths)
+        )
     try:
-        raw_nodes = _collect_nodes(
-            repo_root,
-            test_paths,
-            collection_timeout_seconds,
-            request.collection_grace_seconds,
-            diagnostics_dir=junit_dir,
+        raw_nodes = (
+            _collect_nodes(
+                repo_root,
+                collection_paths,
+                collection_timeout_seconds,
+                request.collection_grace_seconds,
+                diagnostics_dir=junit_dir,
+                excluded=selection.excluded_test_paths,
+            )
+            if collection_paths
+            else []
         )
     except CollectionTimeoutError as error:
         if existing_plan is not None:
@@ -669,6 +763,8 @@ def prepare_manifest(
             error.record_deadline_clock(deadline_clock)
         raise
     nodes = _selected_nodes(raw_nodes, selection)
+    if not nodes and selection.gpu_mode == "all":
+        raise RunnerStateError(f"no tests selected for GPU mode {selection.gpu_mode}")
     estimate_files = _estimate_checksums(
         request.duration_estimates, request.overhead_estimates
     )
@@ -1091,6 +1187,7 @@ class _ShardExecutor:
     progress: _ShardProgress
     gpu_exclusive_sources: frozenset[str] = frozenset()
     host_memory_heavy_sources: frozenset[str] = frozenset()
+    allocation_devices: list[str | None] = field(default_factory=visible_devices)
     resource_queue: ResourceQueue = field(init=False)
     node_exclusive_units: list[Unit] = field(default_factory=list)
     all_parallel_units: list[Unit] = field(default_factory=list)
@@ -1207,7 +1304,7 @@ class _ShardExecutor:
         started = time.monotonic()
         stats: Counter[str] = Counter()
         write_console(
-            f"WORKER START worker=node_exclusive-0 time={_timestamp()} device=all-visible-gpus"
+            f"WORKER START worker=node_exclusive-0 time={_timestamp()} device=reserved-gpus"
         )
         try:
             for unit in self.node_exclusive_units:
@@ -1275,7 +1372,7 @@ class _ShardExecutor:
         return outcomes
 
     def _unit_is_node_exclusive(self, unit: Unit) -> bool:
-        return any(
+        return unit.requires_serial_gpu or any(
             batch.source_file in self.node_exclusive_sources for batch in unit.batches
         )
 
@@ -1325,6 +1422,16 @@ class _ShardExecutor:
             )
             self.heartbeat.remove(claim_path)
 
+    def _batch_devices(self, batch, worker_index: int) -> str | None:
+        resources = batch.gpu_resources
+        if resources is None or not resources.serial:
+            return self.devices[worker_index]
+        # Serial resource work runs only after the parallel pool is drained.
+        allocation = [
+            device for device in self.allocation_devices if device is not None
+        ]
+        return ",".join(allocation[: resources.count])
+
     def _execute_unit_batches(
         self,
         worker_index: int,
@@ -1353,7 +1460,14 @@ class _ShardExecutor:
                         timeout_reason=timeout_reason,
                         grace_seconds=self.execution.attempt.timeout_grace_seconds,
                         worker_index=worker_index,
-                        device=None if node_exclusive else self.devices[worker_index],
+                        device=self._batch_devices(batch, worker_index),
+                        gpu_capacity=len(
+                            [
+                                device
+                                for device in self.allocation_devices
+                                if device is not None
+                            ]
+                        ),
                         monitor_memory=self.execution.monitor_memory,
                         memory_interval=self.execution.memory_interval,
                         pytest_command_prefix=self.execution.pytest_command_prefix,
@@ -1677,7 +1791,10 @@ def execute_shard(
                 node.source_file for node in plan.nodes if node.long_running
             ),
             gpu_exclusive_sources=frozenset(
-                node.source_file for node in plan.nodes if node.gpu_exclusive
+                node.source_file
+                for node in plan.nodes
+                if node.gpu_exclusive
+                or (node.gpu_resources is not None and node.gpu_resources.count == 1)
             ),
             host_memory_heavy_sources=frozenset(
                 node.source_file for node in plan.nodes if node.host_memory_heavy

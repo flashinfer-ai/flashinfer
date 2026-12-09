@@ -17,6 +17,8 @@ from ......core.validation.common import (
 from .config import Sm100_KimiK3_MegaMoeConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
 
     from ......config import BootstrapConfig, FleetParams
@@ -249,6 +251,17 @@ class KimiK3MegaKernelBackend(MegaKernelBackend):
         return workspace.compute(transformed_weights, output=output)
 
     def _compute_prepared(
-        self, workspace: Any, transformed_weights: Any, *, output: torch.Tensor | None
+        self,
+        workspace: Any,
+        transformed_weights: Any,
+        *,
+        output: torch.Tensor | None,
+        direct_output: bool = False,
+        output_addend: torch.Tensor | None = None,
+        before_reduce: Callable[[], None] | None = None,
     ) -> torch.Tensor:
+        if direct_output:
+            raise MoEEpConfigError(
+                "This MegaMoE backend does not support direct output"
+            )
         return workspace._compute(transformed_weights, output=output)

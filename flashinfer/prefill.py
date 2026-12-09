@@ -3695,7 +3695,7 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3."""
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3710,7 +3710,8 @@ def _hopper_paged_auto_cudnn(
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
         and 65 <= max_q <= 16384
-        and max_q <= max_kv <= 32768
+        # Keys beyond 32768 and the H200 were qualified only for causal attention.
+        and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
         and kv_lens is not None
         and kv_lens.device.type == "cpu"
@@ -3739,11 +3740,14 @@ def _hopper_paged_auto_cudnn(
     if paired_work < 1 << 24:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
-    # H100 measurements to H20, PCIe H100, or other Hopper devices.
+    # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
     return (
         get_compute_capability(device) == (9, 0)
         and get_device_sm_count(device) == 132
-        and get_device_name(device) == "NVIDIA H100 80GB HBM3"
+        and (
+            get_device_name(device) == "NVIDIA H100 80GB HBM3"
+            or (causal and get_device_name(device) == "NVIDIA H200")
+        )
         and _cudnn_supports_paged_auto()
     )
 
@@ -13152,4 +13156,90 @@ def minimax_h3_varlen_nvfp4_attention(
         out=out,
         cu_seqlens_host=cu_seqlens_host,
         backend="cake",
+    )
+
+
+@flashinfer_api
+def deco_fp8_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    causal: bool = False,
+    kv_layout: Literal["NHD", "HND"] = "NHD",
+    softmax_scale: Optional[float] = None,
+    rank: Optional[int] = None,
+    v_smooth: Literal["head", "block"] = "head",
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_kv: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_kv: Optional[int] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    backend: Literal["auto", "cake"] = "auto",
+) -> torch.Tensor:
+    """Single-pass block-scaled FP8 DeCo-Attention forward pass.
+
+    Applies online Hadamard rotation, E4M3 quantization, and configurable
+    rank-``r`` principal residual compensation to BF16 ``q``, ``k``, ``v`` and
+    returns BF16 attention output.  Supports ``head_dim`` in ``{64, 128}``,
+    MHA/GQA, cross-attention (``S_q != S_kv``), bottom-right causal masking,
+    dense ``NHD``/``HND`` layouts, and ragged varlen (``cu_seqlens_q`` /
+    ``cu_seqlens_kv``) across SM90, SM100, SM103, and SM107.
+
+    Parameters
+    ----------
+    q, k, v : torch.Tensor
+        Contiguous BF16 CUDA tensors in ``NHD`` ``[B, S, H, D]``, ``HND``
+        ``[B, H, S, D]``, or varlen ``[total, H, D]``.
+    causal : bool
+        Apply bottom-right causal masking.
+    kv_layout : str
+        ``"NHD"`` (default) or ``"HND"`` for 4-D dense inputs.
+    softmax_scale : Optional[float]
+        Attention logit scale; defaults to ``1 / sqrt(head_dim)``.
+    rank : Optional[int]
+        DeCo compensation rank: ``0``, ``16``, or ``32`` on SM90/SM100/SM103
+        (default ``16``); ``0`` or ``32`` on SM107 (default ``32``).
+    v_smooth : str
+        Value smoothing granularity: ``"head"`` (all targets) or ``"block"``
+        (SM90 with ``rank in (16, 32)``).
+    cu_seqlens_q, cu_seqlens_kv : Optional[torch.Tensor]
+        Int32 ``[B + 1]`` cumulative sequence lengths for ragged varlen inputs.
+    max_seqlen_q, max_seqlen_kv : Optional[int]
+        Maximum sequence lengths across the batch for varlen inputs.
+    workspace_buffer : Optional[torch.Tensor]
+        Optional caller-owned 128-byte aligned uint8 CUDA workspace sized with
+        :func:`flashinfer.deco_fp8_attention_workspace_bytes`.
+    out : Optional[torch.Tensor]
+        Optional caller-owned BF16 output tensor matching ``q``.
+    backend : str
+        ``"auto"`` or ``"cake"``.
+
+    Returns
+    -------
+    torch.Tensor
+        BF16 attention output with the same shape and layout as ``q``.
+    """
+    if backend not in ("auto", "cake"):
+        raise ValueError(
+            f"deco_fp8_attention supports backend in ('auto', 'cake'), got {backend!r}"
+        )
+    from . import cake_deco_fp8_attention
+
+    return cake_deco_fp8_attention.deco_fp8_attention_launch(
+        q,
+        k,
+        v,
+        causal=causal,
+        kv_layout=kv_layout,
+        softmax_scale=softmax_scale,
+        rank=rank,
+        v_smooth=v_smooth,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_kv=cu_seqlens_kv,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+        workspace_buffer=workspace_buffer,
+        out=out,
     )

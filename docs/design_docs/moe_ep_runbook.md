@@ -170,9 +170,9 @@ or NIXL-only, directly:
 
 ```shell
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_layer_multirank.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 ```
 
 **4. Host-only mock tests** (no GPU fabric / no NIXL build needed) are part of
@@ -1023,6 +1023,27 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Sharing scratch between MegaMoE workspaces
+
+Create a group to share scratch between fixed CuTe DSL plans on one layer.
+Each entry takes the same arguments as `create_workspace()`. Blackwell unified
+inference and GenPhase require an EP group within one NVLink domain and the
+default separate output reduction. Rubin also supports inference and GenPhase.
+
+```python
+small, full = layer.create_workspace_group([
+    dict(max_tokens_per_rank=256, kernel_variant="genphase", knobs=small_knobs),
+    dict(max_tokens_per_rank=max_capacity, kernel_variant="inference", knobs=full_knobs),
+])
+layer.warmup(tensors, workspace=small)
+output = layer.forward(tensors, workspace=small)
+```
+
+Use the same profile order on every EP rank. The handles keep separate output,
+communication and persistent buffers. Run forwards and graph replays in order
+on one stream and retire graphs before destroying the handles they use.
+Use individual `create_workspace()` calls for independent allocations.
+
 ## Logical routes for block-scaled MegaMoE
 
 On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
@@ -1032,9 +1053,9 @@ inputs, the route-staging kernel maps the IDs as it writes them.
 
 This is available for native NVFP4, MXFP4 weights with MXFP8 activations,
 and MXFP8 E4M3/E5M2. SM107 also supports MXFP4 activations with MXFP4
-weights. Use fixed knobs with fused staging enabled and batch invariance
-disabled. On SM107, disable route-value checks. Set the recording flag to
-false during warmup to leave expert loads alone.
+weights. Use finalized output and fixed knobs with fused staging enabled
+and batch invariance disabled. On SM107, disable route-value checks. Warm
+each staging path with a nonempty batch and disable recording during warmup.
 
 The caller owns the replica tables and load counters. Keep their allocations
 alive across graph replay. Copy weights into their prepared physical slots
@@ -1233,7 +1254,7 @@ To run just the layer graph tests (`--backend=nixl_ep` selects NIXL instead):
 ```bash
 torchrun --nproc_per_node=4 -m pytest \
     tests/moe_ep/test_split_layer_cudagraph_multirank.py \
-    -v -m "nvep and gpu_4" --backend=nccl_ep
+    -v -m "nvep and gpu_resources" --backend=nccl_ep
 ```
 
 ## Fault tolerance
@@ -1396,7 +1417,7 @@ Or directly (needs ≥4 GPUs):
 # stalled-rank pytest half — every process survives
 torchrun --nproc_per_node=4 -m pytest \
   tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \
-  -m "nvep and gpu_4" --backend=nccl_ep      # then --backend=nixl_ep
+  -m "nvep and gpu_resources" --backend=nccl_ep      # then --backend=nixl_ep
 
 # hard-kill half — a rank really dies, so judge by SMOKE_RESULT count, not exit code
 torchrun --nproc_per_node=4 --max-restarts=0 \

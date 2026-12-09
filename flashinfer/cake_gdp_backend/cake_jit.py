@@ -159,7 +159,13 @@ split: a long sequence runs as ``p`` independent items per head over the
 host's item table -- formal 9, ``output_slot_indices``; ``total_tiles`` = items
 -- and ``selected_prefill_module(..., split_items=True)`` names them; the
 facade takes them for the merged-class sequences of a call, which the split
-rules of record below always cut).  Those are the SM90 programs.  On SM100 /
+rules of record below always cut).  Every V6 program has a ``long_seq`` twin
+(the select rule spells ``long_seq``; ``selected_prefill_module(...,
+long_seq=True)``): the same program but for the division of a chunk index by
+``num_householder``, exact for every int32 token count where the program's is
+exact for a sequence of at most ``SM90_V6_MAX_SEQ_LEN`` tokens; the facade
+runs a batch with a longer sequence on the twins.  Those are the SM90
+programs.  On SM100 /
 SM103 the route holds the programs of the Blackwell body (``body``
 ``prefill_bw_v6``): one launch serves every flag set (a ``flags`` word reads the
 initial state and stores the final state) over a host item table whose order
@@ -209,7 +215,8 @@ tokens, not their SM90-only siblings).  Prefill: the six flags
 ``use_initial_state``, ``use_state_indices``, ``store_final_state``,
 ``unit_gates``, ``unit_beta`` and ``segment_pass`` beside the defaults of the
 kernel's build signature (the I/O dtype ``bf16``, the WY solve arm, the O
-store, ...; the split programs spell ``split_items`` too).
+store, ...; the split programs spell ``split_items`` too, the long-sequence
+twins of the V6 programs ``long_seq``).
 """
 
 from __future__ import annotations
@@ -222,9 +229,12 @@ import functools
 import hashlib
 import heapq
 import itertools
+import math
 import operator
+import os
 import struct
 import warnings
+import zlib
 from pathlib import Path
 from typing import Any, NamedTuple, Sequence
 
@@ -312,6 +322,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -366,6 +380,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -465,6 +480,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -520,6 +539,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -647,6 +667,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -702,6 +726,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -809,6 +834,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -862,6 +891,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -966,6 +996,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -1019,6 +1053,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -1116,6 +1151,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -1168,6 +1207,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -1270,6 +1310,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -1323,6 +1367,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -1455,6 +1500,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -1509,6 +1558,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -1608,6 +1658,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -1660,6 +1714,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -1943,6 +1998,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -1995,6 +2054,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -2293,6 +2353,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -2345,6 +2409,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -2440,6 +2505,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -2492,6 +2561,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -2582,6 +2652,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -2634,6 +2708,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -2724,6 +2799,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -2776,6 +2855,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -2871,6 +2951,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -2923,6 +3007,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -3034,6 +3119,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -3086,6 +3175,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -3180,6 +3270,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -3232,6 +3326,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -3327,6 +3422,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -3379,6 +3478,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -3469,6 +3569,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -3521,6 +3625,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -3624,6 +3729,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -3677,6 +3786,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -3828,6 +3938,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -3882,6 +3996,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -4027,6 +4142,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -4080,6 +4199,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -4194,6 +4314,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -4247,6 +4371,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -4359,6 +4484,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -4413,6 +4542,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -4519,6 +4649,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -4572,6 +4706,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -4688,6 +4823,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -4740,6 +4879,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -4838,6 +4978,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -4891,6 +5035,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5013,6 +5158,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -5067,6 +5216,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5174,6 +5324,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -5227,6 +5381,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5342,6 +5497,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -5395,6 +5554,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5500,6 +5660,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -5553,6 +5717,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5669,6 +5834,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -5721,6 +5890,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5821,6 +5991,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -5875,6 +6049,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -5989,6 +6164,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -6043,6 +6222,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -6150,6 +6330,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -6204,6 +6388,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -6308,6 +6493,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -6362,6 +6551,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -6469,6 +6659,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -6524,6 +6718,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -6633,6 +6828,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -6687,6 +6886,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -6994,6 +7194,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -7047,6 +7251,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -7150,6 +7355,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -7202,6 +7411,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -7302,6 +7512,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -7355,6 +7569,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -7462,6 +7677,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -7515,6 +7734,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -7637,6 +7857,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -7691,6 +7915,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -7813,6 +8038,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -7868,6 +8097,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -7975,6 +8205,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -8028,6 +8262,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -8158,6 +8393,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -8213,6 +8452,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -8320,6 +8560,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -8373,6 +8617,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -8479,6 +8724,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -8531,6 +8780,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -8837,6 +9087,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -8890,6 +9144,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9004,6 +9259,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -9058,6 +9317,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9163,6 +9423,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -9216,6 +9480,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9322,6 +9587,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -9374,6 +9643,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9469,6 +9739,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -9521,6 +9795,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9623,6 +9898,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -9676,6 +9955,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9816,6 +10096,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -9871,6 +10155,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -9979,6 +10264,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -10033,6 +10322,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -10193,6 +10483,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -10245,6 +10539,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -10339,6 +10634,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -10392,6 +10691,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -10681,6 +10981,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -10734,6 +11038,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -10848,6 +11153,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -10901,6 +11210,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -11060,6 +11370,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -11112,6 +11426,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -11207,6 +11522,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "use_ssm_state_indices",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -11259,6 +11578,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -13491,6 +13811,2228 @@ MODULES: dict[str, dict[str, Any]] = {
             "use_state_indices": True,
         },
     },
+    "cake_gdp_211b8da4524ef7521831": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_232_208",
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": False,
+            "use_state_indices": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_211b8da4524ef7521831",
+        "kernel_symbol": "kernel_cake_gdp_211b8da4524ef7521831",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 197376,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_211b8da4524ef7521831",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": False,
+            "use_state_indices": False,
+        },
+    },
+    "cake_gdp_ed0fe549c29bfea0e630": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_232_208",
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_ed0fe549c29bfea0e630",
+        "kernel_symbol": "kernel_cake_gdp_ed0fe549c29bfea0e630",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 197376,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_ed0fe549c29bfea0e630",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": False,
+        },
+    },
+    "cake_gdp_71f8debab3ae18406d42": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_232_208",
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_71f8debab3ae18406d42",
+        "kernel_symbol": "kernel_cake_gdp_71f8debab3ae18406d42",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 197376,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_71f8debab3ae18406d42",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_37c6028c95caba45b1b7": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "csr": True,
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_240_232",
+            "plan_guard": True,
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": False,
+            "use_state_indices": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_37c6028c95caba45b1b7",
+        "kernel_symbol": "kernel_cake_gdp_37c6028c95caba45b1b7",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 198528,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_37c6028c95caba45b1b7",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": False,
+            "use_state_indices": False,
+        },
+    },
+    "cake_gdp_049e6951574f25e23970": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "csr": True,
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_240_232",
+            "plan_guard": True,
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_049e6951574f25e23970",
+        "kernel_symbol": "kernel_cake_gdp_049e6951574f25e23970",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 198528,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_049e6951574f25e23970",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": False,
+        },
+    },
+    "cake_gdp_7958bd9bd60ebbb84526": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "csr": True,
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_240_232",
+            "plan_guard": True,
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_7958bd9bd60ebbb84526",
+        "kernel_symbol": "kernel_cake_gdp_7958bd9bd60ebbb84526",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 198528,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_7958bd9bd60ebbb84526",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_476a8a776a1aee990a17": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_232_208",
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_476a8a776a1aee990a17",
+        "kernel_symbol": "kernel_cake_gdp_476a8a776a1aee990a17",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 197376,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_476a8a776a1aee990a17",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_62174fddd803bf9242d3": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_232_208",
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "state_dtype": "bf16",
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_62174fddd803bf9242d3",
+        "kernel_symbol": "kernel_cake_gdp_62174fddd803bf9242d3",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 197376,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_62174fddd803bf9242d3",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "philox_rounds": "philox_rounds",
+            "rand_seed": "rand_seed",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_560933fb0b3a7443d5f7": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_232_208",
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "state_dtype": "f16",
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_560933fb0b3a7443d5f7",
+        "kernel_symbol": "kernel_cake_gdp_560933fb0b3a7443d5f7",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 197376,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_560933fb0b3a7443d5f7",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "philox_rounds": "philox_rounds",
+            "rand_seed": "rand_seed",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_96833a5d77fc47949c3f": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "csr": True,
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_240_232",
+            "plan_guard": True,
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_96833a5d77fc47949c3f",
+        "kernel_symbol": "kernel_cake_gdp_96833a5d77fc47949c3f",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 198528,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_96833a5d77fc47949c3f",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_81b7da5769816dc00860": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "csr": True,
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_240_232",
+            "plan_guard": True,
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "split_items": True,
+            "state_dtype": "bf16",
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_81b7da5769816dc00860",
+        "kernel_symbol": "kernel_cake_gdp_81b7da5769816dc00860",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 198528,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_81b7da5769816dc00860",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "philox_rounds": "philox_rounds",
+            "rand_seed": "rand_seed",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+    },
+    "cake_gdp_d0e6f84f8cc635c32632": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "Q",
+            ],
+            [
+                "buffer",
+                "K",
+            ],
+            [
+                "buffer",
+                "V",
+            ],
+            [
+                "buffer",
+                "O",
+            ],
+            [
+                "buffer",
+                "gate",
+            ],
+            [
+                "buffer",
+                "beta",
+            ],
+            [
+                "buffer",
+                "cu_seqlens",
+            ],
+            [
+                "buffer",
+                "state_indices",
+            ],
+            [
+                "buffer",
+                "output_slot_indices",
+            ],
+            [
+                "buffer",
+                "initial_state",
+            ],
+            [
+                "buffer",
+                "output_state",
+            ],
+            [
+                "buffer",
+                "tensormap_workspace",
+            ],
+            [
+                "parameter",
+                "initial_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "output_state_stride_slot",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "num_seqs",
+            ],
+            [
+                "parameter",
+                "total_tokens",
+            ],
+            [
+                "parameter",
+                "num_heads",
+            ],
+            [
+                "parameter",
+                "num_householder",
+            ],
+            [
+                "parameter",
+                "total_tiles",
+            ],
+            [
+                "parameter",
+                "metadata_i64_mask",
+            ],
+            [
+                "buffer",
+                "ainv_workspace",
+            ],
+            [
+                "parameter",
+                "ainv_chunk_stride",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "prefill_sm90_v6",
+        "build": {
+            "arm": "fork_exact_serial_wl_abo_sl4p_fk_pb_ogu",
+            "csr": True,
+            "issue": "A3",
+            "kring": 3,
+            "long_seq": True,
+            "plan": "p32_240_232",
+            "plan_guard": True,
+            "ring": "qk3_o1",
+            "segment_pass": False,
+            "split_items": True,
+            "state_dtype": "f16",
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_d0e6f84f8cc635c32632",
+        "kernel_symbol": "kernel_cake_gdp_d0e6f84f8cc635c32632",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 198528,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_d0e6f84f8cc635c32632",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Q": "q",
+            "V": "v",
+            "ainv_chunk_stride": "ainv_chunk_stride",
+            "ainv_workspace": "ainv_workspace",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "initial_state_stride_slot": "initial_state_stride_slot",
+            "metadata_i64_mask": "metadata_i64_mask",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_seqs": "num_seqs",
+            "output_slot_indices": "output_slot_indices",
+            "output_state": "output_state",
+            "output_state_indices": "output_state_indices",
+            "output_state_stride_slot": "output_state_stride_slot",
+            "philox_rounds": "philox_rounds",
+            "rand_seed": "rand_seed",
+            "scale": "scale",
+            "state_indices": "state_indices",
+            "tensormap_workspace": "tensormap_workspace",
+            "total_tiles": "total_tiles",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "prefill_flags",
+            "long_seq": True,
+            "segment_pass": False,
+            "split_items": True,
+            "store_final_state": True,
+            "unit_beta": False,
+            "unit_gates": False,
+            "use_initial_state": True,
+            "use_output_state_indices": True,
+            "use_state_indices": True,
+        },
+    },
     "cake_gdp_ff55032bc5fdf2697d77": {
         "arches": [
             "sm_100a",
@@ -13575,6 +16117,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -13630,6 +16176,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -13732,6 +16279,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -13785,6 +16336,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -13887,6 +16439,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -13940,6 +16496,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -14042,6 +16599,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -14095,6 +16656,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -14214,6 +16776,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -14267,6 +16833,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -14386,6 +16953,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -14439,6 +17010,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -14550,6 +17122,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -14603,6 +17179,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -14714,6 +17291,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -14767,6 +17348,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -14878,6 +17460,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -14931,6 +17517,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -15042,6 +17629,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -15095,6 +17686,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -15197,6 +17789,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -15250,6 +17846,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -15352,6 +17949,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -15405,6 +18006,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -15507,6 +18109,10 @@ MODULES: dict[str, dict[str, Any]] = {
                 "philox_rounds",
             ],
             [
+                "parameter",
+                "lower_bound",
+            ],
+            [
                 "grid",
                 "grid_x",
             ],
@@ -15560,6 +18166,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "heads": "heads",
             "initial_state_indices": "initial_state_indices",
             "k": "k",
+            "lower_bound": "lower_bound",
             "num_tokens": "num_tokens",
             "out": "out",
             "output_state_indices": "output_state_indices",
@@ -15681,7 +18288,452 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_7e84494e4fcdb63173a1": {
+    "cake_gdp_fea6177f82937d647f00": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "pdl_wait": True,
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_fea6177f82937d647f00",
+        "kernel_symbol": "kernel_cake_gdp_fea6177f82937d647f00",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": True,
+        },
+        "library": "cake_gdp_fea6177f82937d647f00",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_670c41b3cce1445e0150": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["buffer", "tws"],
+            ["buffer", "cws"],
+            ["parameter", "tcap"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": [232, 232, 40],
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+            "zi": "exact",
+            "zx_cv": 3,
+            "zx_ns": 2,
+            "zx_pf": 1,
+            "zx_route": True,
+            "zx_z0": True,
+            "zx_z0s": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_670c41b3cce1445e0150",
+        "kernel_symbol": "kernel_cake_gdp_670c41b3cce1445e0150",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 232448,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_670c41b3cce1445e0150",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "cws": "zx_workspace",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tcap": "zx_tile_capacity",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+            "tws": "zx_tile_workspace",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_23c5a451c4db0d5dddff": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["buffer", "tws"],
+            ["buffer", "cws"],
+            ["parameter", "tcap"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": [232, 232, 40],
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+            "zi": "exact",
+            "zx_cv": 3,
+            "zx_mi": True,
+            "zx_ns": 2,
+            "zx_pf": 1,
+            "zx_route": True,
+            "zx_z0": True,
+            "zx_z0s": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_23c5a451c4db0d5dddff",
+        "kernel_symbol": "kernel_cake_gdp_23c5a451c4db0d5dddff",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 232448,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_23c5a451c4db0d5dddff",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "cws": "zx_workspace",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tcap": "zx_tile_capacity",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+            "tws": "zx_tile_workspace",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_bc0bb5892356c4610583": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["buffer", "tws"],
+            ["buffer", "cws"],
+            ["parameter", "tcap"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": [232, 232, 40],
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+            "zi": "exact",
+            "zx_cv": 3,
+            "zx_ns": 4,
+            "zx_pf": 1,
+            "zx_route": True,
+            "zx_z0": True,
+            "zx_z0s": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_bc0bb5892356c4610583",
+        "kernel_symbol": "kernel_cake_gdp_bc0bb5892356c4610583",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 232448,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_bc0bb5892356c4610583",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "cws": "zx_workspace",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tcap": "zx_tile_capacity",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+            "tws": "zx_tile_workspace",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_94a25162f6a0185a9748": {
         "arches": [
             "sm_100a",
         ],
@@ -15733,7 +18785,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "vsplit": False,
             "with_beta": True,
@@ -15743,8 +18795,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_7e84494e4fcdb63173a1",
-        "kernel_symbol": "kernel_cake_gdp_7e84494e4fcdb63173a1",
+        "kernel": "cake_gdp_94a25162f6a0185a9748",
+        "kernel_symbol": "kernel_cake_gdp_94a25162f6a0185a9748",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -15752,7 +18804,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_7e84494e4fcdb63173a1",
+        "library": "cake_gdp_94a25162f6a0185a9748",
         "logical": {
             "K": "k",
             "O": "o",
@@ -15778,6 +18830,212 @@ MODULES: dict[str, dict[str, Any]] = {
         },
         "role": "prefill",
         "select_rule": {
+            "kind": "v6_launch",
+            "split_items": True,
+        },
+    },
+    "cake_gdp_87b1bea659d4ad7966bc": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": True,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "pdl_wait": True,
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": True,
+            "split_thr": -14.43,
+            "split_warmup": 256,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_87b1bea659d4ad7966bc",
+        "kernel_symbol": "kernel_cake_gdp_87b1bea659d4ad7966bc",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": True,
+        },
+        "library": "cake_gdp_87b1bea659d4ad7966bc",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": True,
+        },
+    },
+    "cake_gdp_6c898d140623c154a030": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "alt": "warm",
+            "alt_grid": True,
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": True,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": True,
+            "split_thr": -14.43,
+            "split_warmup": 256,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_6c898d140623c154a030",
+        "kernel_symbol": "kernel_cake_gdp_6c898d140623c154a030",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_6c898d140623c154a030",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "alt": "warm",
             "kind": "v6_launch",
             "split_items": True,
         },
@@ -15883,7 +19141,337 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_7cddde0c2bebf016ec33": {
+    "cake_gdp_fb9786d340ef0ac460b2": {
+        "arches": [
+            "sm_103a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "pdl_wait": True,
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_fb9786d340ef0ac460b2",
+        "kernel_symbol": "kernel_cake_gdp_fb9786d340ef0ac460b2",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": True,
+        },
+        "library": "cake_gdp_fb9786d340ef0ac460b2",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_2e4d6ff04e091787f413": {
+        "arches": [
+            "sm_103a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["buffer", "tws"],
+            ["buffer", "cws"],
+            ["parameter", "tcap"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": [232, 232, 40],
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+            "zi": "exact",
+            "zx_cv": 3,
+            "zx_ns": 2,
+            "zx_pf": 1,
+            "zx_route": True,
+            "zx_z0": True,
+            "zx_z0s": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_2e4d6ff04e091787f413",
+        "kernel_symbol": "kernel_cake_gdp_2e4d6ff04e091787f413",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 232448,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_2e4d6ff04e091787f413",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "cws": "zx_workspace",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tcap": "zx_tile_capacity",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+            "tws": "zx_tile_workspace",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_c425c245188446df87f1": {
+        "arches": [
+            "sm_103a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["buffer", "tws"],
+            ["buffer", "cws"],
+            ["parameter", "tcap"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+tailc+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": False,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": [232, 232, 40],
+            "scan": "iii",
+            "split_du": False,
+            "split_items": False,
+            "split_thr": -48.0,
+            "split_warmup": 8,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+            "zi": "exact",
+            "zx_cv": 3,
+            "zx_ns": 4,
+            "zx_pf": 1,
+            "zx_route": True,
+            "zx_z0": True,
+            "zx_z0s": True,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_c425c245188446df87f1",
+        "kernel_symbol": "kernel_cake_gdp_c425c245188446df87f1",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 232448,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_c425c245188446df87f1",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "cws": "zx_workspace",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tcap": "zx_tile_capacity",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+            "tws": "zx_tile_workspace",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": False,
+        },
+    },
+    "cake_gdp_a818a34283442eaa4021": {
         "arches": [
             "sm_103a",
         ],
@@ -15935,7 +19523,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "vsplit": False,
             "with_beta": True,
@@ -15945,8 +19533,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_7cddde0c2bebf016ec33",
-        "kernel_symbol": "kernel_cake_gdp_7cddde0c2bebf016ec33",
+        "kernel": "cake_gdp_a818a34283442eaa4021",
+        "kernel_symbol": "kernel_cake_gdp_a818a34283442eaa4021",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -15954,7 +19542,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_7cddde0c2bebf016ec33",
+        "library": "cake_gdp_a818a34283442eaa4021",
         "logical": {
             "K": "k",
             "O": "o",
@@ -15980,6 +19568,212 @@ MODULES: dict[str, dict[str, Any]] = {
         },
         "role": "prefill",
         "select_rule": {
+            "kind": "v6_launch",
+            "split_items": True,
+        },
+    },
+    "cake_gdp_09bb00edd78db7943b84": {
+        "arches": [
+            "sm_103a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": True,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "pdl_wait": True,
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": True,
+            "split_thr": -14.43,
+            "split_warmup": 256,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_09bb00edd78db7943b84",
+        "kernel_symbol": "kernel_cake_gdp_09bb00edd78db7943b84",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": True,
+        },
+        "library": "cake_gdp_09bb00edd78db7943b84",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "kind": "v6_launch",
+            "split_items": True,
+        },
+    },
+    "cake_gdp_59c544fefc841e110b3f": {
+        "arches": [
+            "sm_103a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "alt": "warm",
+            "alt_grid": True,
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": True,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": True,
+            "split_thr": -14.43,
+            "split_warmup": 256,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_59c544fefc841e110b3f",
+        "kernel_symbol": "kernel_cake_gdp_59c544fefc841e110b3f",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_59c544fefc841e110b3f",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "alt": "warm",
             "kind": "v6_launch",
             "split_items": True,
         },
@@ -16095,7 +19889,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_9656dd41df5399137823": {
+    "cake_gdp_9b665179a68a6f820205": {
         "arches": [
             "sm_100a",
         ],
@@ -16151,7 +19945,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "use_output_state_indices": True,
             "use_state_indices": True,
@@ -16163,8 +19957,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_9656dd41df5399137823",
-        "kernel_symbol": "kernel_cake_gdp_9656dd41df5399137823",
+        "kernel": "cake_gdp_9b665179a68a6f820205",
+        "kernel_symbol": "kernel_cake_gdp_9b665179a68a6f820205",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -16172,7 +19966,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_9656dd41df5399137823",
+        "library": "cake_gdp_9b665179a68a6f820205",
         "logical": {
             "K": "k",
             "O": "o",
@@ -16317,7 +20111,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_618d21ca262040e71cf9": {
+    "cake_gdp_a6d92b02e9a84459679c": {
         "arches": [
             "sm_103a",
         ],
@@ -16373,7 +20167,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "use_output_state_indices": True,
             "use_state_indices": True,
@@ -16385,8 +20179,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_618d21ca262040e71cf9",
-        "kernel_symbol": "kernel_cake_gdp_618d21ca262040e71cf9",
+        "kernel": "cake_gdp_a6d92b02e9a84459679c",
+        "kernel_symbol": "kernel_cake_gdp_a6d92b02e9a84459679c",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -16394,7 +20188,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_618d21ca262040e71cf9",
+        "library": "cake_gdp_a6d92b02e9a84459679c",
         "logical": {
             "K": "k",
             "O": "o",
@@ -16544,7 +20338,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_3f2aaa1ac9d98f24285f": {
+    "cake_gdp_88158dcb4de4c98685ac": {
         "arches": [
             "sm_100a",
         ],
@@ -16602,7 +20396,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "bf16",
             "use_output_state_indices": True,
@@ -16615,8 +20409,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_3f2aaa1ac9d98f24285f",
-        "kernel_symbol": "kernel_cake_gdp_3f2aaa1ac9d98f24285f",
+        "kernel": "cake_gdp_88158dcb4de4c98685ac",
+        "kernel_symbol": "kernel_cake_gdp_88158dcb4de4c98685ac",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -16624,7 +20418,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_3f2aaa1ac9d98f24285f",
+        "library": "cake_gdp_88158dcb4de4c98685ac",
         "logical": {
             "K": "k",
             "O": "o",
@@ -16776,7 +20570,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_eceb677c467446a8ad81": {
+    "cake_gdp_6693e8af41c5607179c8": {
         "arches": [
             "sm_103a",
         ],
@@ -16834,7 +20628,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "bf16",
             "use_output_state_indices": True,
@@ -16847,8 +20641,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_eceb677c467446a8ad81",
-        "kernel_symbol": "kernel_cake_gdp_eceb677c467446a8ad81",
+        "kernel": "cake_gdp_6693e8af41c5607179c8",
+        "kernel_symbol": "kernel_cake_gdp_6693e8af41c5607179c8",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -16856,7 +20650,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_eceb677c467446a8ad81",
+        "library": "cake_gdp_6693e8af41c5607179c8",
         "logical": {
             "K": "k",
             "O": "o",
@@ -17008,7 +20802,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_2ad7254ca98acd1ccd56": {
+    "cake_gdp_ba36d48fad7bab1f4e83": {
         "arches": [
             "sm_100a",
         ],
@@ -17066,7 +20860,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "f16",
             "use_output_state_indices": True,
@@ -17079,8 +20873,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_2ad7254ca98acd1ccd56",
-        "kernel_symbol": "kernel_cake_gdp_2ad7254ca98acd1ccd56",
+        "kernel": "cake_gdp_ba36d48fad7bab1f4e83",
+        "kernel_symbol": "kernel_cake_gdp_ba36d48fad7bab1f4e83",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -17088,7 +20882,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_2ad7254ca98acd1ccd56",
+        "library": "cake_gdp_ba36d48fad7bab1f4e83",
         "logical": {
             "K": "k",
             "O": "o",
@@ -17240,7 +21034,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_2b47d8157fe4461253ee": {
+    "cake_gdp_32f15e1a1b2e2ffc9980": {
         "arches": [
             "sm_103a",
         ],
@@ -17298,7 +21092,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "f16",
             "use_output_state_indices": True,
@@ -17311,8 +21105,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_2b47d8157fe4461253ee",
-        "kernel_symbol": "kernel_cake_gdp_2b47d8157fe4461253ee",
+        "kernel": "cake_gdp_32f15e1a1b2e2ffc9980",
+        "kernel_symbol": "kernel_cake_gdp_32f15e1a1b2e2ffc9980",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -17320,7 +21114,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_2b47d8157fe4461253ee",
+        "library": "cake_gdp_32f15e1a1b2e2ffc9980",
         "logical": {
             "K": "k",
             "O": "o",
@@ -17888,6 +21682,18 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_d8969198c1f1eb037c80",
             "cake_gdp_334cfa42025043287dfa",
             "cake_gdp_1e2a7c403e001992a9ab",
+            "cake_gdp_211b8da4524ef7521831",
+            "cake_gdp_ed0fe549c29bfea0e630",
+            "cake_gdp_71f8debab3ae18406d42",
+            "cake_gdp_37c6028c95caba45b1b7",
+            "cake_gdp_049e6951574f25e23970",
+            "cake_gdp_7958bd9bd60ebbb84526",
+            "cake_gdp_476a8a776a1aee990a17",
+            "cake_gdp_62174fddd803bf9242d3",
+            "cake_gdp_560933fb0b3a7443d5f7",
+            "cake_gdp_96833a5d77fc47949c3f",
+            "cake_gdp_81b7da5769816dc00860",
+            "cake_gdp_d0e6f84f8cc635c32632",
         ],
     },
     "sm_100a": {
@@ -17946,13 +21752,14 @@ ROUTES: dict[str, dict[str, list[str]]] = {
         ],
         "prefill": [
             "cake_gdp_c78137b48d0016494dfd",
-            "cake_gdp_7e84494e4fcdb63173a1",
+            "cake_gdp_94a25162f6a0185a9748",
             "cake_gdp_e0a7267c8bcd1c548812",
-            "cake_gdp_9656dd41df5399137823",
+            "cake_gdp_9b665179a68a6f820205",
             "cake_gdp_9313b57d5eac044fcade",
-            "cake_gdp_3f2aaa1ac9d98f24285f",
+            "cake_gdp_88158dcb4de4c98685ac",
             "cake_gdp_8475e181158798c9d4a5",
-            "cake_gdp_2ad7254ca98acd1ccd56",
+            "cake_gdp_ba36d48fad7bab1f4e83",
+            "cake_gdp_6c898d140623c154a030",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -18016,13 +21823,14 @@ ROUTES: dict[str, dict[str, list[str]]] = {
         ],
         "prefill": [
             "cake_gdp_a8e76c613dc497836f81",
-            "cake_gdp_7cddde0c2bebf016ec33",
+            "cake_gdp_a818a34283442eaa4021",
             "cake_gdp_cbea7717b38cd025833f",
-            "cake_gdp_618d21ca262040e71cf9",
+            "cake_gdp_a6d92b02e9a84459679c",
             "cake_gdp_bfed78e24f9d4db261ba",
-            "cake_gdp_eceb677c467446a8ad81",
+            "cake_gdp_6693e8af41c5607179c8",
             "cake_gdp_93dcd8eaa220f747ea03",
-            "cake_gdp_2b47d8157fe4461253ee",
+            "cake_gdp_32f15e1a1b2e2ffc9980",
+            "cake_gdp_59c544fefc841e110b3f",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -18134,6 +21942,7 @@ LOGICAL_SCALARS = (
     "heads",
     "num_tokens",
     "scale",
+    "lower_bound",
     "disable_state_update",
     "use_ssm_state_indices",
     "philox_rounds",
@@ -18571,6 +22380,38 @@ def _prefill_flags(rule: Any) -> dict[str, bool]:
     return {flag: bool(value) for flag, value in rule.items() if flag != "kind"}
 
 
+# The prefill route's programs by what their rules select on, per arch: (the state dtype of the build, the flags the
+# rule spells on) -> the (body, name) of each such program in route order.  Built on first use from ROUTES / MODULES,
+# which never change, so a call looks its program up instead of walking the route (a rule matches a call iff the flags
+# it spells on are the call's flags that are on: a flag either does not spell is off).
+_PREFILL_SELECT_INDEX: dict[
+    str, dict[tuple[str, frozenset[str]], tuple[tuple[str, str], ...]]
+] = {}
+
+
+def _prefill_select_index(
+    arch: str,
+) -> dict[tuple[str, frozenset[str]], tuple[tuple[str, str], ...]]:
+    """The ``prefill`` route's programs on ``arch`` keyed by build state dtype and the flags their rule spells on."""
+
+    index = _PREFILL_SELECT_INDEX.get(arch)
+    if index is None:
+        built: dict[tuple[str, frozenset[str]], list[tuple[str, str]]] = {}
+        for name in prefill_route_modules(arch, PREFILL_ROUTE):
+            record = MODULES[name]
+            if record["select_rule"].get("kind") != "prefill_flags":
+                continue  # the Blackwell body's programs: ``selected_v6_module``
+            spelled = _prefill_flags(record["select_rule"])
+            key = (
+                str(record["build"].get("state_dtype", "f32")),
+                frozenset(flag for flag, value in spelled.items() if value),
+            )
+            built.setdefault(key, []).append((record["body"], name))
+        index = {key: tuple(found) for key, found in built.items()}
+        _PREFILL_SELECT_INDEX[arch] = index
+    return index
+
+
 def selected_prefill_module(
     arch: str,
     *,
@@ -18604,19 +22445,12 @@ def selected_prefill_module(
         "segment_pass": False,
         **{flag: bool(value) for flag, value in flags.items()},
     }
-    matches = []
-    for name in prefill_route_modules(arch, PREFILL_ROUTE):
-        if body is not None and MODULES[name]["body"] != body:
-            continue
-        if MODULES[name]["select_rule"].get("kind") != "prefill_flags":
-            continue  # the Blackwell body's programs: ``selected_v6_module``
-        if str(MODULES[name]["build"].get("state_dtype", "f32")) != state_dtype:
-            continue
-        spelled = _prefill_flags(MODULES[name]["select_rule"])
-        if all(
-            spelled.get(flag, False) == value for flag, value in wanted.items()
-        ) and not any(value for flag, value in spelled.items() if flag not in wanted):
-            matches.append(name)
+    on = frozenset(flag for flag, value in wanted.items() if value)
+    matches = [
+        name
+        for program_body, name in _prefill_select_index(arch).get((state_dtype, on), ())
+        if body is None or program_body == body
+    ]
     if len(matches) != 1:
         raise ValueError(
             f"{len(matches)} programs of the {PREFILL_ROUTE!r} route on {arch!r} of body {body!r} with a "
@@ -18631,6 +22465,12 @@ def selected_prefill_module(
 # words per item, ``total_tiles`` = items).  The rules below are the rules of
 # record the kernel is built and tested against: one text in every copy.
 PREFILL_SPLIT_FLAG = "split_items"
+# The long-sequence twins of the SM90 V6 programs: the further flag their select rule spells.  A V6 program divides a
+# chunk index of a sequence by ``num_householder`` with a 32-bit product exact for the sequences of at most
+# ``SM90_V6_MAX_SEQ_LEN`` tokens (4096 64-token blocks); its ``long_seq`` twin with the high word of a 32-bit product,
+# exact for every int32 token count, and otherwise runs the same instructions.
+PREFILL_LONG_FLAG = "long_seq"
+SM90_V6_MAX_SEQ_LEN = 4096 * 64
 
 # ---- SPLIT RULES OF RECORD (GDP prefill gate-saturation split, arch-keyed; one text in every copy) ----
 SPLIT_CHUNK_ROWS = 64  # expanded rows per chunk; chunks come in pairs of 128 rows
@@ -18642,10 +22482,17 @@ SPLIT_WARMUP_MAX = 8  # a cut's warm-up runs at most 8 chunks from a zero seed
 # the split on / off within 1e-6 rel-L2; -32 did not)
 SPLIT_LOG2_THRESHOLD_ARCH = {"sm_90a": -24.0, "sm_100a": -48.0, "sm_103a": -48.0}
 # A cut's warm-up is the fewest chunks before it whose log2 gate decay reaches the threshold, within the build's warm-up
-# cap (SPLIT_WARMUP_MAX, or an inference build's longer cap) and the sequence start; a cut with none is not saturated.
-# A later cut of a saturated item ends its window iff the decay total of its whole warm-up window reaches the threshold
-# (gates lie in (0, 1], so the total reaches it iff a warm-up does). An inference build sums each token's log2 decay in
-# integer units of 2^-16, rounded to nearest: a window's total, and so its cut's decision, is the same in every order.
+# cap and the sequence start; a cut with none is not saturated. The cap is SPLIT_WARMUP_MAX, or an inference split
+# build's: 256 chunks in a sequence longer than 256 chunks, else 128 chunks. In a sequence longer than 256 chunks an
+# inference split build also takes the near-start rule: a cut at most 256 chunks into the sequence that is not
+# saturated is taken all the same, its warm-up every chunk before it from the initial state (exact). A launch with the
+# record-cuts flag (flags bit 3) takes neither: every sequence gets the cap 128 and the saturation rule alone. A later
+# cut of a saturated item ends its window iff the near-start rule takes it or the decay total of its whole warm-up
+# window reaches the threshold (gates lie in (0, 1], so the total reaches it iff a warm-up does). An inference build
+# sums each token's log2 decay in integer units of 2^-16, rounded to nearest: a window's total, and so its cut's
+# decision, is the same in every order. In an inference build the cut-0 item reads the initial state, and so, under the
+# near-start rule, does every item whose window starts at chunk 0; the owner of the sequence's end stores the final
+# state only once all of them have (a count of these readers).
 # (H above, least span in chunks) per arch: sm_90a H > 24 -> 48, H > 12 -> 24, else 12; Blackwell (sm_100a / sm_103a)
 # H > 12 -> 48, else 12 (its chunk step is shorter, so an item needs more chunks to pay its fill and drain)
 SPLIT_SPAN_MIN_ARCH = {
@@ -19295,6 +23142,22 @@ V6_SPLIT_WS_PLACEHOLDER = (
 )
 V6_FLAG_INITIAL_STATE = 1
 V6_FLAG_FINAL_STATE = 2
+# the split launch takes the cuts of record in every sequence (no near-start rule; see CUT RULES OF A LAUNCH)
+V6_FLAG_RECORD_CUTS = 8
+# the alt program's slow-gate probe in its grid (SLOW-GATE PROBE): set on the launch of a dual table that carries the
+# probe's words (THE TABLE'S TAIL), unless E2_PROBE is False
+V6_FLAG_E2_PROBE = 16
+# a launch's split word -> (split, flags of its prefill launch, slow-gate launch): bit 0 the split program, bit 1 the
+# cuts of record, bit 2 the slow-gate launch of the native chooser (V6_NATIVE_E2_TAKEN, SLOW-GATE LAYOUT), bit 4 a
+# dual table with the probe's words (V6_FLAG_E2_PROBE); bit 3 (V6_NATIVE_SEQ_SLOTS_TAKEN) maps to nothing here
+_V6_SPLIT_WORD = tuple(
+    (
+        bool(w & 1),
+        (V6_FLAG_RECORD_CUTS if w & 2 else 0) | (V6_FLAG_E2_PROBE if w & 16 else 0),
+        bool(w & 4),
+    )
+    for w in range(32)
+)
 # The state forms of the Blackwell body's programs: the state dtype as the records' builds spell it (``state_dtype``;
 # an FP32 record spells none) and whether the program addresses slot pools (``use_state_indices``).
 PREFILL_STATE_DTYPES: dict[torch.dtype, str] = {
@@ -19669,14 +23532,18 @@ def prefill_v6_record_plan(
 # record up to the cap, and "no cut saturates" -- its modeled time is at most V6_PLAN_ROBUST_PERCENT above the plan
 # of record's (``prefill_v6_plan_scenarios``).  Under a need W a saturated cut's row runs ``max(warmup, W chunk)``
 # of warm-up and its chunks up to the next saturated cut of its (sequence, head), a cut-0 row runs up to the first
-# saturated cut, and an unsaturated cut's row costs ``item`` (its scan); the block build does not depend on W.
+# saturated cut, and an unsaturated cut's row costs ``item`` (its scan); the block build does not depend on W.  The
+# model is the cuts of record (the builds' cap in a sequence of at most 256 chunks, and in a longer one under
+# V6_FLAG_RECORD_CUTS): a candidate is weighed against the plan of record as both would run with the cuts of record,
+# and the launch of the plan picked then takes its cut rules (CUT RULES OF A LAUNCH).
 # Candidates are tried in order of modeled time (then the first in order) and the first robust one at least
 # V6_PLAN_MARGIN_PERCENT faster than the plan of record is the plan.
 V6_PLAN_FLOORS = (48, 36, 24, 18, 12)
 V6_PLAN_FLOORS_UNIFORM = (48, 24, 12)
 V6_PLAN_MARGIN_PERCENT = 3
 V6_PLAN_ROBUST_PERCENT = 5
-V6_PLAN_WARMUP_CAP = 128  # chunks: the ``split_warmup`` of the Blackwell split builds
+# chunks: the warm-up cap of the Blackwell split builds' cuts of record
+V6_PLAN_WARMUP_CAP = 128
 V6_PLAN_CACHE_SIZE = 256  # plans (and launches) kept per cache
 V6_PLAN_CACHE_ROWS = 1 << 20  # plan rows kept in the ``prefill_v6_plan`` cache
 V6_LAUNCH_CACHE_BYTES = (
@@ -20339,9 +24206,11 @@ def _v6_cut_map(plan, bt):
     return {key: sorted(v) for key, v in cuts.items() if len(v) > 1}
 
 
-def _v6_scenario_time(plan, bt, cut_map, W):
+def _v6_scenario_time(plan, bt, cut_map, W, near=False):
     """The modeled time of ``plan`` when a cut saturates iff it lies at least ``W`` chunks into its sequence and
-    ``W`` is at most V6_PLAN_WARMUP_CAP (``W`` None: no cut saturates); see the PLAN CHOOSER."""
+    ``W`` is at most V6_PLAN_WARMUP_CAP (``W`` None: no cut saturates); see the PLAN CHOOSER.  ``near``: a sequence
+    longer than V6_NEAR_START_CHUNKS takes the near-start rule (``W`` at most its cap): every cut is taken, its row
+    warming up ``max(warmup, min(cut, W) chunk)`` (see CUT RULES OF A LAUNCH)."""
     c = bt.costs
     if not plan.split:
         loads = [
@@ -20360,6 +24229,13 @@ def _v6_scenario_time(plan, bt, cut_map, W):
             chunks = bt.chunks[seq]
             if cuts is None or span == 0 or cut >= chunks:
                 load += _v6_split_row_cost(row, chunks, bt.lens[seq], bt.n, c)
+                continue
+            if near and chunks > V6_NEAR_START_CHUNKS:
+                at = bisect.bisect_right(cuts, cut)
+                end = cuts[at] if at < len(cuts) else chunks
+                load += (end - cut) * c["chunk"] + c["item"]
+                if cut:
+                    load += max(c["warmup"], min(cut, W) * c["chunk"])
                 continue
             if cut and not (live and cut >= W):
                 load += c["item"]  # an unsaturated cut: its scan
@@ -20440,6 +24316,207 @@ def _v6_batch(cu_seqlens, num_heads, num_householder, sm_count, arch, total_toke
     return cu, int(num_heads), int(num_householder), sm_count, arch, total
 
 
+# ---- CUT RULES OF A LAUNCH (sm_100a / sm_103a split launches) ----
+# The inference split programs cut a sequence longer than V6_NEAR_START_CHUNKS chunks by the near-start rule of the
+# split rules (their longer cap: a cut at most that far into the sequence is taken whatever its gates, its row warming
+# up from the sequence start) unless the launch's flags ask for the cuts of record (V6_FLAG_RECORD_CUTS: the cap
+# V6_PLAN_WARMUP_CAP and the saturation rule alone, as in a shorter sequence).  The near-start rule keeps a slow-gate
+# cut's row from running through to the next cut, but under a warm-up need past the cap of record every taken cut's row
+# warms up that need: where the per-CTA lists hold two such rows, their CTA can run longer than the unsplit sequence.
+# The host takes the rules of the lesser worst-case regret: for each warm-up need W of V6_NEAR_START_NEEDS it models
+# the plan's time under either rules (``_v6_scenario_time``, the PLAN CHOOSER's model) and, per rules, the largest
+# ratio of its time to the lesser of the two; the launch takes the cuts of record iff their largest ratio is the
+# smaller (ties: the near-start rule).  A pure function of the plan and the batch (no gate read), computed once per
+# launch in one pass over the plan's rows (``_v6_record_cuts``) and cached with it; a plan without such a sequence, or
+# the block build, takes no flag, and the plan alone (``prefill_v6_plan``) computes none.  A HYBRID ROWS launch takes
+# the rules of its prefill launch's plan (over the other sequences).
+V6_NEAR_START_CHUNKS = 256  # chunks: the split builds' longer cap, past which a sequence takes the near-start rule
+# 8, 16, ..., 256 chunks
+V6_NEAR_START_NEEDS = tuple(V6_NEAR_START_CHUNKS >> k for k in range(5, -1, -1))
+
+
+def _v6_record_cuts(plan: V6Plan, bt) -> bool:
+    """Whether the launch of ``plan`` (a candidate's plan, ``_V6Split.plan``) takes the cuts of record (see CUT RULES
+    OF A LAUNCH): the rule over ``_v6_scenario_time`` (``near`` and not) computed in one pass over the rows, CTA by
+    CTA, with no cut map.  A row of a cut (sequence, head) of such a plan finds its next cut and its (sequence,
+    head)'s first cut at or past W from its own span: a uniform cut every ``span`` chunks, a V8-BAL cut (``span =
+    -slot``) where ``head x padded + cut`` is a multiple of the slot.  The native chooser's ``RecordCuts`` takes
+    the same sums from the candidate's cut shapes (dealt round-robin as its plan deals them) and its plan's per-CTA
+    cost of the uncut sequences' rows, without reading the plan's rows."""
+    if not plan.split or max(bt.chunks, default=0) <= V6_NEAR_START_CHUNKS:
+        return False
+    c = bt.costs
+    chunk, item, warmup = c["chunk"], c["item"], c["warmup"]
+    needs = V6_NEAR_START_NEEDS
+    live = [W <= V6_PLAN_WARMUP_CAP for W in needs]
+    warm = [
+        max(warmup, W * chunk) if ok else 0 for W, ok in zip(needs, live, strict=True)
+    ]
+    K = len(needs)
+    lives = sum(live)  # the live needs (at most the cap) come first (W ascending)
+    # a cut at least ``sat`` chunks in saturates under every live need, where both rules give its row ``run + warm``:
+    # summed per CTA (``runs``, ``count``)
+    sat = needs[lives - 1] if lives else 0
+    near, record = [0] * K, [0] * K
+    align = split_align(bt.n)
+    o = plan.offsets
+    for b in range(plan.grid):
+        fixed = runs = count = 0
+        ln, lr = [0] * K, [0] * K
+        for row in plan.rows[o[b] : o[b + 1]]:
+            seq, head, cut, span = row
+            chunks = bt.chunks[seq]
+            if span == 0 or cut >= chunks or (cut == 0 and span >= chunks):
+                # an uncut sequence's row: its whole sequence (``_v6_split_row_cost``)
+                if span > 0 and cut == 0:
+                    fixed += c["decode"] if bt.lens[seq] == 1 else chunks * chunk + item
+                else:
+                    fixed += _v6_split_row_cost(row, chunks, bt.lens[seq], bt.n, c)
+                continue
+            # the (sequence, head)'s cuts past ``cut``: ``past``, ``past + step``, ... (below ``chunks``)
+            step, past = span, cut + span
+            if span < 0:
+                step = -span
+                base = head * align * (-(-chunks // align))
+                past = ((base + cut) // step + 1) * step - base
+            nxt = min(past, chunks)
+            longer = chunks > V6_NEAR_START_CHUNKS
+            if cut == 0:
+                for k in range(K):
+                    end = chunks  # the first cut at or past W
+                    if live[k]:
+                        while past < needs[k]:
+                            past += step
+                        end = min(past, chunks)
+                    lr[k] += end * chunk + item
+                    ln[k] += (nxt if longer else end) * chunk + item
+                continue
+            run = (nxt - cut) * chunk + item
+            if cut >= sat:
+                runs += run
+                count += 1
+                for k in range(lives, K):  # no cut saturates: its scan
+                    lr[k] += item
+                    ln[k] += (
+                        run + max(warmup, min(cut, needs[k]) * chunk)
+                        if longer
+                        else item
+                    )
+                continue
+            for k in range(K):
+                # else unsaturated: its scan
+                add = run + warm[k] if live[k] and cut >= needs[k] else item
+                lr[k] += add
+                ln[k] += (
+                    run + max(warmup, min(cut, needs[k]) * chunk) if longer else add
+                )
+        for k in range(K):
+            shared = fixed + (runs + count * warm[k] if k < lives else 0)
+            near[k] = max(near[k], shared + ln[k])
+            record[k] = max(record[k], shared + lr[k])
+    # each rules' largest ratio to the lesser time, as (numerator, denominator)
+    near_worst = record_worst = (1, 1)
+    for k in range(K):
+        n, r = near[k] + c["fixed"], record[k] + c["fixed"]
+        least = min(n, r)
+        if n * near_worst[1] > near_worst[0] * least:
+            near_worst = (n, least)
+        if r * record_worst[1] > record_worst[0] * least:
+            record_worst = (r, least)
+    return record_worst[0] * near_worst[1] < near_worst[0] * record_worst[1]
+
+
+def prefill_v6_record_cuts(
+    cu_seqlens: Sequence[int],
+    *,
+    num_heads: int,
+    num_householder: int,
+    sm_count: int,
+    arch: str,
+    total_tokens: int | None = None,
+) -> bool:
+    """Whether the launch of the PLAN CHOOSER's plan takes the cuts of record (V6_FLAG_RECORD_CUTS), computed in
+    Python (uncached): the reference of the native chooser's flag."""
+
+    batch = _v6_batch(
+        cu_seqlens, num_heads, num_householder, sm_count, arch, total_tokens
+    )
+    _name, plan, sq = _v6_reference_sq(*batch)
+    return not sq and _v6_record_cuts(plan, _V6Batch(*batch))
+
+
+# ---- SEQUENCE SLOTS (sm_100a / sm_103a split launches of several cut sequences) ----
+# The V8-BAL rows of a sequence cut its head-major chunk space into SPLIT_BAL_SLOTS slots, and the plan deals slot k of
+# every such sequence to CTA k: in a batch of several of them a CTA runs the same head range of each, so it holds one
+# cut piece per sequence.  Each cut piece warms up its gates' need (about 168 chunks for gates of
+# ``exp(-softplus(x / 2 - 6))``), so one head whose gates decay slowly makes its CTA run that many warm-ups and sets the
+# call's time: a call with one such head runs as long as a call where every head is (measured 1.20x the fast-gate time
+# at H 80 over 36864 + 28672 tokens on SM103a, for half of the heads or a single one), while the gates of most heads
+# decay fast (the span cuts of fewer heads deal pieces of both sequences to a CTA the same way).  When the pick cuts
+# every sequence of a batch of two or more (V8-BAL slots or spans), the launch takes the sequence slots instead: one slot size for all sequences (the least multiple of the alignment whose full slots, plus one CTA for
+# the slots' remainders, fit the SM count), CTA b runs one full slot of one sequence (its cut-0 pieces first), the
+# sequences in order, and the last CTA the remainders of every sequence.  A CTA then holds at most one cut piece (the
+# remainders' CTA one per sequence, over less than a slot), so a slow head costs its CTA one warm-up (H 80: 1.10x the
+# fast-gate time for any mix of slow heads, 9 % below the plan's), and the fast-gate time is the plan's or less
+# (measured at H 10 / 20 / 40 / 80 over the same tokens on SM100a and SM103a: every gate at most 0.5 % slower, most
+# 2-30 % faster, the slow-gate layout's dual table of H 10 / 20 included, which it replaces).  The launch takes the
+# near-start rule (no cuts of record; CUT RULES OF A LAUNCH) and no slow-gate pass.  A pure function of the plan's
+# batch (no gate read); SEQ_SLOTS_MODE "off" keeps the pick's plan.
+SEQ_SLOTS_MODE = "auto"
+
+
+def _v6_seq_slots(bt, cand) -> V6Plan | None:
+    """The SEQUENCE SLOTS plan of the pick ``cand`` of the batch ``bt``, or None when the rule does not apply."""
+    if SEQ_SLOTS_MODE != "auto" or not isinstance(cand, _V6Split):
+        return None
+    H, n, sm = bt.H, bt.n, bt.sm
+    N = len(bt.lens)
+    if N < 2 or bt.empty:
+        return None
+    if any(cand.dec[c][0] == 1 for c in bt.chunks):  # a sequence the pick does not cut
+        return None
+    align = split_align(n)
+    padded = [align * (-(-c // align)) for c in bt.chunks]
+    tops = [H * p for p in padded]
+    slot = align * (-(-(-(-sum(tops) // sm)) // align))  # noqa: B002
+    while True:
+        full = sum(t // slot for t in tops)
+        rem = sum(t % slot for t in tops)
+        if full + (1 if rem else 0) <= sm and rem <= slot:
+            break
+        slot += align
+    if slot < SPLIT_BAL_MIN_SLOT or max(padded) > (SPLIT_MAX - 1) * slot:
+        return None
+    lists, rest = [], []
+    for q, chunks in enumerate(bt.chunks):
+        top, pq = tops[q], padded[q]
+        for k in range(-(-top // slot)):
+            lo, hi = k * slot, min((k + 1) * slot, top)
+            pieces = []
+            while lo < hi:
+                head, cut = divmod(lo, pq)
+                end = min(hi, (head + 1) * pq)
+                if cut < chunks:
+                    pieces.append((q, head, cut, -slot))
+                lo = end
+            if hi - k * slot == slot:
+                lists.append(sorted(pieces, key=lambda r: (r[2] != 0, r[1])))
+            else:
+                rest.extend(pieces)
+    if rest:
+        lists.append(sorted(rest, key=lambda r: (r[2] != 0, r[0], r[1])))
+    offsets = (0, *itertools.accumulate(map(len, lists)))
+    return V6Plan(
+        rows=tuple(itertools.chain.from_iterable(lists)),
+        split=True,
+        grid=len(lists),
+        offsets=offsets,
+    )
+
+
+# ---- END SEQUENCE SLOTS ----
+
+
 def _v6_check_grid(grid: int, sm_count: int) -> None:
     # every CTA of the launch is resident at once (one CTA per SM): the seed-done wait of the split build needs it
     if not 1 <= grid <= sm_count:
@@ -20449,11 +24526,18 @@ def _v6_check_grid(grid: int, sm_count: int) -> None:
 
 
 def _v6_reference(cu, H, n, sm_count, arch, total):
-    """The PLAN CHOOSER's pick and its plan, in Python."""
-    cand = _v6_choose(_V6Batch(cu, H, n, sm_count, arch, total))
-    plan = cand.plan()
+    """The PLAN CHOOSER's pick and its plan (its SEQUENCE SLOTS plan when the rule applies), in Python."""
+    return _v6_reference_sq(cu, H, n, sm_count, arch, total)[:2]
+
+
+def _v6_reference_sq(cu, H, n, sm_count, arch, total):
+    """``(name, plan, sequence slots taken)`` of ``_v6_reference``."""
+    bt = _V6Batch(cu, H, n, sm_count, arch, total)
+    cand = _v6_choose(bt)
+    sq = _v6_seq_slots(bt, cand)
+    plan = cand.plan() if sq is None else sq
     _v6_check_grid(plan.grid, sm_count)
-    return cand.name, plan
+    return cand.name, plan, sq is not None
 
 
 def prefill_v6_plan_reference(
@@ -20528,8 +24612,16 @@ def prefill_v6_plan(
         cu = tuple(array.array("q" if width == 8 else "i", data))
         plan = _v6_reference(cu, H, n, sm, arch, total)[1]
     else:
+        # the csr words, and the plan alone: no launch's cut rules
         out = native.v6_launch(
-            data, width, H, n, sm, total, _v6_native_params(arch, H), 1
+            data,
+            width,
+            H,
+            n,
+            sm,
+            total,
+            _v6_native_params(arch, H),
+            1 | V6_NATIVE_PLAN_ONLY | _v6_seq_flag(),
         )
         _cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
         words = array.array("i", out[4 * V6_NATIVE_HEAD :])
@@ -20818,9 +24910,10 @@ def _v6_hybrid_reference(cu, H, n, sm_count, arch, total):
         _v6_check_grid(plan.grid, sm_count)
         rows = tuple((keep[seq], head, cut, span) for seq, head, cut, span in plan.rows)
         return f"{V6_HYBRID}/{alone.name}", plan._replace(rows=rows), ones
-    plan = whole.plan()
+    sq = _v6_seq_slots(bt, whole)
+    plan = whole.plan() if sq is None else sq
     _v6_check_grid(plan.grid, sm_count)
-    return whole.name, plan, ()
+    return whole.name + ("" if sq is None else "/sq"), plan, ()
 
 
 def prefill_v6_hybrid_reference(
@@ -20856,6 +24949,20 @@ def prefill_v6_hybrid_reference(
 # of the arguments as given (equal integer values find the same entry) and of the offsets a CPU tensor holds at the
 # call, read through a kept view of its memory (``_v6_offset_bytes``); a miss converts the arguments and looks again.
 V6_NATIVE_SOURCE = "cake_gdp_v6_plan.cpp"
+# The split word's bit 1 is V6_FLAG_RECORD_CUTS; the ``flags`` argument's bit 4 (V6_NATIVE_PLAN_ONLY) asks for the plan
+# alone, without the launch's cut rules (``prefill_v6_plan``).
+V6_NATIVE_PLAN_ONLY = 16
+# the ``flags`` argument's bit 7: the SEQUENCE SLOTS rule (SEQ_SLOTS_MODE "auto"); the result's split word bit 3: the
+# launch runs the sequence slots plan
+V6_NATIVE_SEQ_SLOTS = 128
+V6_NATIVE_SEQ_SLOTS_TAKEN = 8
+
+
+def _v6_seq_flag() -> int:
+    """The native ``flags`` bit of SEQ_SLOTS_MODE (read per call, like E2_MODE)."""
+    return V6_NATIVE_SEQ_SLOTS if SEQ_SLOTS_MODE == "auto" else 0
+
+
 V6_NATIVE_HEAD = (
     5  # header words of the native result: candidate, split, grid, rows, item words
 )
@@ -20903,10 +25010,12 @@ _V6_LAUNCHES = _V6Cache(V6_LAUNCH_CACHE_BYTES)
 
 class V6Launch(NamedTuple):
     """One launch of the Blackwell prefill body: the program ``name``, the chooser's candidate, the build (``split``),
-    the grid, the item-table row count and the int32 ``words`` of the ``items`` formal (``v6_item_words``).  A hybrid
-    launch (HYBRID ROWS) adds the prefill-rows program ``rows_name`` and its row count ``num_rows``: ``words`` holds
-    the call's one item table, the prefill launch's item words, then from word ``rows_at`` the ``row_seq`` table and
-    the ``row_tok`` table of the prefill-rows launch; its grid is 0 (no item words) when it runs no prefill launch."""
+    the grid, the item-table row count, the int32 ``words`` of the ``items`` formal (``v6_item_words``) and the
+    ``flags`` bits the prefill launch adds to the call's state bits (V6_FLAG_RECORD_CUTS: see CUT RULES OF A LAUNCH).
+    A hybrid launch (HYBRID ROWS) adds the prefill-rows program ``rows_name`` and its row count ``num_rows``:
+    ``words`` holds the call's one item table, the prefill launch's item words, then from word ``rows_at`` the
+    ``row_seq`` table and the ``row_tok`` table of the prefill-rows launch; its grid is 0 (no item words) when it runs
+    no prefill launch."""
 
     name: str
     candidate: str
@@ -20917,6 +25026,8 @@ class V6Launch(NamedTuple):
     rows_name: str | None = None
     num_rows: int = 0
     rows_at: int = 0
+    flags: int = 0
+    zx: Any = None  # a routed call's ZX program launch (ZX ROUTE), or None
 
 
 def clear_plan_caches() -> None:
@@ -20924,6 +25035,7 @@ def clear_plan_caches() -> None:
     native library and the programs of each state form, ``_v6_launch_builds``, stay)."""
     _V6_PLANS.clear()
     _V6_LAUNCHES.clear()
+    _ZX_TABLES.clear()
     for fn in (
         v6_split_count,
         v6_split_bal_slot,
@@ -20966,6 +25078,9 @@ def _v6_native_module():
 
         digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
         module = gen_jit_spec(f"cake_gdp_v6_plan_{digest}", [path]).build_and_load()
+        if hasattr(module, "zx_mi_schedule"):
+            for key, records in _zx_mi_schedule_records():
+                module.zx_mi_schedule(key, records)
     except Exception as exc:  # noqa: BLE001 -- any build failure keeps the (slower, equal) Python chooser
         warnings.warn(
             f"the native Cake GDP prefill planner is not available ({type(exc).__name__}: {exc}); "
@@ -20975,6 +25090,29 @@ def _v6_native_module():
         )
     _V6_NATIVE.append(module)
     return module
+
+
+def _zx_mi_schedule_records():
+    """The (key, records) of each ZX_MI_SCHEDULES class for the native ``zx_mi_schedule``: the key the class's 12 words,
+    the arch's 6 rate words, the SM count, the first block count and the block count count (int64); the records the
+    class's file, decompressed."""
+    out = []
+    for (arch, H, least, most, ones, sm), (b0, n, file) in ZX_MI_SCHEDULES.items():
+        cls = next(
+            c
+            for c in ZX_CLASSES.get(arch, ())
+            if c[:4] == (H, least, most, ones) and c[11] & ZX_MI
+        )
+        key = struct.pack(
+            "<21q", *cls, *ZX_RATES[arch], ZX_MLOAD_MILLI, ZX_PUB_MILLI, sm, b0, n
+        )
+        out.append(
+            (
+                key,
+                zlib.decompress((Path(__file__).resolve().parent / file).read_bytes()),
+            )
+        )
+    return out
 
 
 def _v6_native_param_parts(arch: str) -> tuple[bytes, bytes]:
@@ -20987,6 +25125,7 @@ def _v6_native_param_parts(arch: str) -> tuple[bytes, bytes]:
         V6_PLAN_MARGIN_PERCENT,
         V6_PLAN_ROBUST_PERCENT,
         V6_PLAN_WARMUP_CAP,
+        V6_NEAR_START_CHUNKS,
         SPLIT_MIN_CHUNKS,
         SPLIT_MAX,
         SPLIT_COST_CHUNK,
@@ -21051,9 +25190,11 @@ def v6_launch_of_plan(
     *,
     state_dtype: str = "f32",
     pool: bool = False,
+    record_cuts: bool = False,
 ) -> V6Launch:
     """The launch of a given ``plan`` (a candidate's, the plan of record) for the host offsets ``cu_seqlens``, on the
-    program of a state form: what ``prefill_v6_launch`` returns for the chooser's plan."""
+    program of a state form, with the cuts of record when ``record_cuts`` (V6_FLAG_RECORD_CUTS): what
+    ``prefill_v6_launch`` returns for the chooser's plan and its cut rules."""
 
     builds, flags, _rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     if plan.split not in builds:
@@ -21064,7 +25205,13 @@ def v6_launch_of_plan(
         "i", _v6_words(flags, plan, [int(c) for c in cu_seqlens])
     ).tobytes()
     return V6Launch(
-        builds[plan.split], "given", plan.split, plan.grid, len(plan.rows), words
+        builds[plan.split],
+        "given",
+        plan.split,
+        plan.grid,
+        len(plan.rows),
+        words,
+        flags=V6_FLAG_RECORD_CUTS if record_cuts and plan.split else 0,
     )
 
 
@@ -21112,6 +25259,489 @@ def _v6_hybrid_params(arch: str) -> bytes:
         c["row_heads"],
         c["share"],
     )
+
+
+# ---- SLOW-GATE LAYOUT (sm_100a / sm_103a dense FP32 split launches) ----
+# The plan chooser prices a cut's warm-up at a few chunks (the default gates saturate within a few), and a launch whose
+# gates decay slowly pays the warm-up of each cut in full: with about 168 chunks of warm-up per cut (gates of
+# ``exp(-softplus(x / 2 - 6))``) a CTA that holds two cut rows of a long sequence runs two warm-ups.  The slow-gate
+# layout of a batch cuts each long sequence (more than V6_NEAR_START_CHUNKS chunks) into rows of one CTA each (H p rows
+# in all, at most the SM count): a lead row ``[0, lead)`` and rows of a common span ``S`` from ``lead`` on, where
+# ``lead = min(S + E2_W_SLOW, the cap)`` (the lead row has no warm-up, so it takes the chunks the others spend warming
+# up) or ``lead = S`` (one span throughout).  Each layout is priced with the full warm-up ``min(W, cut)`` of every cut
+# over the needs E2_NEEDS; the launch takes the one of the least worst regret.  The launch then holds two layouts of
+# each long sequence in one table on the ``alt`` program: the plan's rows of a long sequence as kind ALT_FAST, the
+# slow-gate rows as kind ALT_SLOW with the lead in their head words (one per CTA, on the CTAs of least load of the
+# other rows), every other row as kind ALT_ANY; the device runs the slow-gate rows of a (sequence, head) iff its gates
+# decay slower than the split threshold per ``wsw`` chunks (the log2 decay of its first min(wsw, 12) chunks against the
+# threshold scaled to them, one scan batch), ``wsw`` the least need past which the slow-gate layout is modeled faster
+# (at least E2_WSW_MIN).  A launch takes it iff the slow-gate layout is modeled
+# E2_BAND_PERCENT faster than the plan at the need E2_W_SLOW (measured, a batch modeled less than about 15 % faster
+# gains nothing under slow gates and pays the mode probe under fast ones).
+# The WHOLE-SEQUENCE layout: a batch of one sequence of more than one token beside 1-token ones whose heads, length and
+# 1-token count fall in a class of E2_WHOLE takes, before any layout search, one slow-gate row per head over the whole
+# sequence (cut 0), on the CTAs of least load of the other rows, with the switch need E2_WHOLE_WSW.  In a sequence of at
+# most V6_NEAR_START_CHUNKS chunks the plan's cuts warm up over at most SPLIT_WARMUP_WITHIN chunks, so past that need no
+# cut of the plan saturates and its rows run the whole sequence on their own (measured: 12-14 % slower than one row per
+# head under ``exp(-softplus(x / 2 - 6))`` gates at H 80 and 4096 tokens).  The classes are the measured ones: the
+# layout's mode probe costs a launch with fast gates about 1 % at H 80 and 2-2.4 % at H 24, so H 24 keeps only the batch
+# of eight 1-token sequences beside 4096 tokens, whose plan alone is no faster than cuDNN under those slow gates (one
+# row per head: 7 % faster there, 1.6 % slower under ``exp(-softplus(x / 2 - 2))`` gates, measured on SM103a).
+# ``E2_MODE``: "auto" (the dual table where the band applies), "off" (the plan alone), "force" (the slow-gate rows
+# alone on the ``alt`` program with ``wsw`` 0, so they run whatever the gates: a measurement arm).
+# The SLOW-GATE PROBE (E2_PROBE): the alt program's CTAs read the mode windows of the batch's longest sequence (the
+# table's probe window, ``_e2_window``) of every head at their start, each CTA its own heads, and meet at a word of the
+# launch's split workspace (zero before and after every launch): every CTA then knows which heads are slow throughout
+# their windows. When some head is slow, every head runs its slow-gate rows (the "force" layout's work, bit for bit)
+# if every head is slow or the per-head layout of this call's heads is modeled slower than the forced one (THE PROBE'S
+# LOAD MODEL, ``_e2_loads``); else each head picks its rows as the dual table says.  A call whose heads mix slow and
+# fast gates otherwise runs the fast heads' plan rows beside the slow heads' rows on the same CTAs: measured 12-30 %
+# slower than every head on its slow-gate rows (one slow head is enough).  Exact either way: the probe only chooses
+# between the two layouts of the same table, from this call's gates.  The launch's grid is resident (at most one CTA
+# per SM, as the split's seed-done waits already need), so its CTAs may wait for each other.  Only a table whose
+# slow-gate rows all start their sequence (the WHOLE-SEQUENCE layout and the like) and whose load model can force for
+# some slow-head set (``_e2_can_force``: else the probe could only force a call whose every head is slow, where each
+# head's own window already picks its slow-gate rows, and costs a short call 2-5 %: measured at H 24 and 4096 tokens)
+# carries the probe's words and its launch flag (THE TABLE'S TAIL, ``_e2_emit``); any other table runs each head's
+# rows as the table says.
+# ``E2_PROBE`` False drops the flag from every launch (a measurement arm: each head picks its rows as the table says).
+E2_MODE = "auto"
+E2_PROBE = True
+# the mode window's most chunks (the alt program's ALT_PROBE_CHUNKS) and the probe's words of the split workspace (zero
+# words before the launch's seed-done words: the alt program's ``split_ws`` minus E2_PROBE_WORDS words)
+E2_PROBE_CHUNKS = 12
+E2_PROBE_WORDS = 32
+# the words of a dual table's tail without the probe (K, the forced time, the window: zero, so no window is probed)
+E2_PROBE_HEAD = 4
+E2_W_SLOW = 168
+E2_NEEDS = (128, 168, 192, 256)
+E2_SW_NEEDS = (
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    168,
+    192,
+    224,
+    256,
+)
+E2_BAND_PERCENT = 15
+E2_WSW_MIN = 48
+E2_LAYOUTS_KEPT = 4
+E2_KIND_SHIFT = 28
+E2_LEAD_SHIFT = 16
+E2_KIND_ANY, E2_KIND_FAST, E2_KIND_SLOW = 0, 1, 2
+E2_ALT = "warm"
+# (heads, length of the multi-token sequence, least and most 1-token sequences) of each whole-sequence class
+E2_WHOLE = ((80, 4096, 0, 32), (24, 4096, 8, 8))
+E2_WHOLE_WSW = 128
+
+
+def _e2_whole(bt):
+    """The sequence of the whole-sequence layout of the batch ``bt`` (one sequence of more than one token beside 1-token
+    ones, in a class of E2_WHOLE), or None."""
+    if bt.empty or len(bt.by_len) > 2:
+        return None
+    multi = [(length, seqs) for length, seqs in bt.by_len.items() if length != 1]
+    if len(multi) != 1 or len(multi[0][1]) != 1:
+        return None
+    length, (q,) = multi[0]
+    ones = len(bt.by_len.get(1, ()))
+    for heads, whole_len, least, most in E2_WHOLE:
+        if heads == bt.H and length == whole_len and least <= ones <= most:
+            return q
+    return None
+
+
+def _e2_row_cost(c, chunks: int, cut: int, span: int, W: int) -> int:
+    """The modeled cost of a slow-gate row under the warm-up need ``W``: its chunks, its item cost and, for a cut,
+    a warm-up of ``min(W, cut)`` chunks (the near-start rule below the cap, the saturated warm-up past it)."""
+    cost = (min(cut + span, chunks) - cut) * c["chunk"] + c["item"]
+    if cut:
+        cost += max(c["warmup"], min(W, cut) * c["chunk"])
+    return cost
+
+
+def _e2_cuts(chunks: int, S: int, lead: int) -> list[tuple[int, int]]:
+    """The (cut, span) rows of one (sequence, head) of ``chunks`` chunks: ``[0, lead)`` then span ``S`` from ``lead``."""
+    if lead >= chunks:
+        return [(0, chunks)]
+    return [(0, lead), *((cut, S) for cut in range(lead, chunks, S))]
+
+
+def _e2_layouts(bt, long):
+    """The candidate layouts ``(S, lead)`` of the long sequences ``long``: their rows at most the SM count, at most
+    SPLIT_MAX rows per (sequence, head), every cut aligned, the lead within the cap; of each form (one span, a lead
+    row) the E2_LAYOUTS_KEPT least spans (a longer span runs fewer rows of one CTA each)."""
+    align = split_align(bt.n)
+    cap = V6_NEAR_START_CHUNKS // align * align
+
+    def up(x):
+        return max(align, -(-x // align) * align)
+
+    spans = set()
+    for q in long:
+        chunks = bt.chunks[q]
+        for p in range(1, SPLIT_MAX + 1):
+            spans.add(up(-(-chunks // p)))
+            spans.add(up(-(-(chunks - E2_W_SLOW) // p)))
+            if p > 1:
+                spans.add(up(-(-(chunks - cap) // (p - 1))))
+    out = {False: [], True: []}
+    for S in sorted(spans):
+        for lead in sorted({S, min(cap, S + E2_W_SLOW // align * align)}):
+            kind = out[lead != S]
+            if len(kind) >= E2_LAYOUTS_KEPT:
+                continue
+            ps = [len(_e2_cuts(bt.chunks[q], S, lead)) for q in long]
+            if max(ps) <= SPLIT_MAX and bt.H * sum(ps) <= bt.sm:
+                kind.append((S, lead))
+    return out[False] + out[True]
+
+
+def _e2_alt_rows(bt, long, S, lead):
+    """The slow-gate rows of the long sequences at ``(S, lead)``: per sequence cut-major (seq, head, cut, span)."""
+    rows = []
+    for q in long:
+        rows.extend(
+            (q, head, cut, span)
+            for cut, span in _e2_cuts(bt.chunks[q], S, lead)
+            for head in range(bt.H)
+        )
+    return rows
+
+
+def _e2_place(load0, alt_costs):
+    """The CTA of each slow-gate row (``alt_costs``, its cost at E2_W_SLOW): the costliest row on the CTA of least
+    load ``load0`` of the other rows (then index), one row per CTA."""
+    ctas = sorted(range(len(load0)), key=lambda b: (load0[b], b))
+    order = sorted(range(len(alt_costs)), key=lambda i: (-alt_costs[i], i))
+    at = [0] * len(alt_costs)
+    for i, b in zip(order, ctas, strict=False):
+        at[i] = b
+    return at
+
+
+def _e2_alt_time(bt, load0, rows, at, W) -> int:
+    """The modeled time of the slow-gate layout under the need ``W``: per CTA its other rows' load ``load0`` and its
+    slow-gate row."""
+    c = bt.costs
+    loads = list(load0)
+    for (q, _head, cut, span), b in zip(rows, at, strict=True):
+        loads[b] += _e2_row_cost(c, bt.chunks[q], cut, span, W)
+    return c["fixed"] + max(loads)
+
+
+def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
+    """The slow-gate launch of a split launch of the plan (``grid``, ``count`` rows, its item ``words`` with the csr
+    offsets and the plan guard, its ``kflags``): ``(grid, rows, words, kflags)`` on the ``alt`` program, or None
+    outside the band (see SLOW-GATE LAYOUT; E2_MODE "force": always, the slow-gate rows alone, ``wsw`` 0)."""
+    bt = _V6Batch(cu, H, n, sm, arch, total)
+    whole = _e2_whole(bt)
+    if whole is None:
+        long = [
+            q for q, chunks in enumerate(bt.chunks) if chunks > V6_NEAR_START_CHUNKS
+        ]
+    else:
+        long = [whole]
+    force = E2_MODE == "force"
+
+    def plain_alt():
+        if not force and max(bt.chunks, default=0) >= E2_PLAIN_ALT_MIN_CHUNKS:
+            return (
+                grid,
+                count,
+                words + array.array("i", [0] * (1 + E2_PROBE_HEAD)).tobytes(),
+                kflags,
+            )
+        return None
+
+    if not long:
+        return plain_alt()
+    w = array.array("i", words)
+    rows = [tuple(w[4 * i : 4 * i + 4]) for i in range(count)]
+    offsets = list(w[4 * count : 4 * count + grid + 1])
+    guard = list(w[4 * count + grid + 1 :])
+    plan = V6Plan(rows=tuple(rows), split=True, grid=grid, offsets=tuple(offsets))
+    c = bt.costs
+    longset = set(long)
+    # the load of the rows of the other sequences (kind ALT_ANY) per CTA of the plan
+    load0 = [0] * sm
+    for b in range(grid):
+        for row in rows[offsets[b] : offsets[b + 1]]:
+            if row[0] not in longset:
+                load0[b] += _v6_split_row_cost(
+                    row, bt.chunks[row[0]], bt.lens[row[0]], n, c
+                )
+    if whole is not None:
+        # the whole-sequence layout: one row per head, no search, no band
+        S = bt.chunks[whole]
+        alt = _e2_alt_rows(bt, long, S, S)
+        at = _e2_place(load0, [0] * len(alt))
+        wsw = 0 if force else E2_WHOLE_WSW
+        return _e2_emit(
+            rows,
+            offsets,
+            guard,
+            longset,
+            alt,
+            at,
+            S,
+            S,
+            wsw,
+            force,
+            grid,
+            kflags,
+            n,
+            bt,
+        )
+    layouts = _e2_layouts(bt, long)
+    if not layouts:
+        return plain_alt()
+    cands = []
+    for S, lead in layouts:
+        alt = _e2_alt_rows(bt, long, S, lead)
+        costs = [
+            _e2_row_cost(c, bt.chunks[q], cut, span, E2_W_SLOW)
+            for q, _h, cut, span in alt
+        ]
+        at = _e2_place(load0, costs)
+        cands.append(
+            (S, lead, alt, at, [_e2_alt_time(bt, load0, alt, at, W) for W in E2_NEEDS])
+        )
+    least = [min(cand[4][k] for cand in cands) for k in range(len(E2_NEEDS))]
+    best = None
+    for S, lead, alt, at, times in cands:
+        worst = max(t * 1000 // m for t, m in zip(times, least, strict=True))
+        key = (worst, -S, -lead)
+        if best is None or key < best[0]:
+            best = (key, S, lead, alt, at)
+    _key, S, lead, alt, at = best
+    wsw = 0
+    if not force:
+        record = bool(kflags & V6_FLAG_RECORD_CUTS)
+        cut_map = _v6_cut_map(plan, bt)
+
+        def faster(W, percent=0):
+            t_plan = _v6_scenario_time(plan, bt, cut_map, W, near=not record)
+            return _e2_alt_time(bt, load0, alt, at, W) * (100 + percent) <= 100 * t_plan
+
+        if not faster(E2_W_SLOW, E2_BAND_PERCENT):
+            return plain_alt()
+        # the least need from which the slow-gate layout is modeled faster (the models' gap only grows with the need:
+        # the plan pays each warm-up past its few chunks at the cuts of a CTA's every row, the slow-gate layout once)
+        lo, hi = 0, E2_SW_NEEDS.index(E2_W_SLOW)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if faster(E2_SW_NEEDS[mid]):
+                hi = mid
+            else:
+                lo = mid + 1
+        wsw = max(E2_SW_NEEDS[lo], E2_WSW_MIN)
+    return _e2_emit(
+        rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags, n, bt
+    )
+
+
+def _e2_emit(
+    rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags, n, bt
+):
+    """The ``alt`` program's launch of a slow-gate layout: per CTA the plan's rows (those of the layout's sequences
+    ``longset`` kind ALT_FAST, or dropped under "force"), then the slow-gate rows ``alt`` on their CTAs ``at``; the
+    csr offsets, the plan guard, ``wsw`` and THE TABLE'S TAIL: the probe's words (``_e2_loads``, the launch flag
+    V6_FLAG_E2_PROBE) when every slow-gate row starts its sequence, the table is not forced, ``wsw`` is not 0 and the
+    probe's load model can force (``_e2_can_force``), else E2_PROBE_HEAD zero words."""
+    G2 = max(grid, 1, max(at) + 1)
+    lists = [[] for _ in range(G2)]
+    for b in range(grid):
+        for row in rows[offsets[b] : offsets[b + 1]]:
+            if row[0] in longset:
+                if force:
+                    continue
+                row = (row[0], row[1] | E2_KIND_FAST << E2_KIND_SHIFT, row[2], row[3])
+            lists[b].append(row)
+    tag = E2_KIND_SLOW << E2_KIND_SHIFT | (lead if lead != S else 0) << E2_LEAD_SHIFT
+    for row, b in zip(alt, at, strict=True):
+        lists[b].append((row[0], row[1] | tag, row[2], row[3]))
+    probe = (
+        not force
+        and wsw != 0
+        and (all(row[2] == 0 for row in alt) or len(alt) >= E2_SPLIT_PROBE_MIN_ROWS)
+    )
+    out_rows = [r for x in lists for r in x]
+    out_offsets = [0, *itertools.accumulate(len(x) for x in lists)]
+    tail = (
+        _e2_loads(bt, out_rows, out_offsets, _e2_window(guard[1:], n, wsw))
+        if probe
+        else [0] * E2_PROBE_HEAD
+    )
+    if probe and not _e2_can_force(tail, len(out_offsets) - 1):
+        probe, tail = False, [0] * E2_PROBE_HEAD
+    out = [w for r in out_rows for w in r] + out_offsets + guard + [wsw, *tail]
+    return (
+        G2,
+        len(out_rows),
+        array.array("i", out).tobytes(),
+        kflags | (V6_FLAG_E2_PROBE if probe else 0),
+    )
+
+
+# THE PROBE'S LOAD MODEL: the probe forces the slow-gate rows when every head is slow (the forced rows skip the rows' own
+# mode scans) or when the per-head layout of the call's heads is modeled more than E2_FORCE_PERCENT slower than the
+# forced one (measured: a call whose slow heads share the CTAs
+# evenly with the fast heads' rows, e.g. every other head slow, runs the per-head layout 2-4 % faster than the forced
+# one; a call whose slow heads crowd some CTAs runs it 12-30 % slower). The native plan's kE2ForcePercent.
+E2_FORCE_PERCENT = 5
+E2_SPLIT_PROBE_MIN_ROWS = 24
+E2_PLAIN_ALT_MIN_CHUNKS = 1024
+
+
+def _e2_loads(bt, rows, offsets, window) -> list[int]:
+    """The SLOW-GATE PROBE's words of a dual table, the words after its ``wsw`` (the native plan's ``E2Loads``), from
+    its CTAs' rows: K (the most layout rows of a CTA), the forced layout's modeled time (per CTA its ALT_ANY and
+    ALT_SLOW rows) times (100 + E2_FORCE_PERCENT) / 100, the probe's ``window`` (``_e2_window``), then per CTA the
+    modeled cost of its ALT_ANY rows (the plan's split-row cost), then per CTA ``K`` entries, one per ALT_FAST row (its
+    split-row cost, counted when its head is fast) or ALT_SLOW row (its cost at the need E2_W_SLOW, counted when its
+    head is slow): ``cost << 8 | slow << 7 | head``, 0 the padding."""
+    c = bt.costs
+    G2 = len(offsets) - 1
+    per = []
+    for b in range(G2):
+        base = forced = 0
+        ent = []
+        for q, hw, cut, span in rows[offsets[b] : offsets[b + 1]]:
+            kind = (hw & 0xFFFFFFFF) >> E2_KIND_SHIFT
+            head = hw & 0xFFFF
+            if kind == E2_KIND_SLOW:
+                x = _e2_row_cost(c, bt.chunks[q], cut, span, E2_W_SLOW)
+                forced += x
+            else:
+                x = _v6_split_row_cost(
+                    (q, head, cut, span), bt.chunks[q], bt.lens[q], bt.n, c
+                )
+            if kind == E2_KIND_ANY:
+                base += x
+            else:
+                ent.append(
+                    min(x, _E2_COST_MAX) << 8
+                    | (kind == E2_KIND_SLOW) << 7
+                    | (head & 127)
+                )
+        per.append((base, forced, ent))
+    K = max((len(e) for _b, _f, e in per), default=0)
+    top = max((b + f for b, f, _e in per), default=0)
+    return (
+        [K, min(top * (100 + E2_FORCE_PERCENT) // 100, 2**31 - 1), *window]
+        + [min(b, 2**31 - 1) for b, _f, _e in per]
+        + [x for _b, _f, e in per for x in e + [0] * (K - len(e))]
+    )
+
+
+_E2_COST_MAX = (1 << 23) - 1
+
+
+def _e2_can_force(tail, G2: int) -> bool:
+    """Whether the probe's LOAD MODEL can force the slow-gate rows of a table whose tail (``_e2_loads``, ``G2`` CTAs) is
+    ``tail`` (the native plan's ``E2CanForce``): some CTA's per-head load over some slow-head set, at most its ALT_ANY
+    cost plus, per head, the larger of the head's ALT_FAST and ALT_SLOW entries there, above the forced time
+    ``tail[1]`` (the alt program's own test).  Otherwise the probe forces only a call whose every head is slow, where
+    each head's own mode window already picks its slow-gate rows: no layout to gain, so the table keeps no probe."""
+    K, top = tail[0], tail[1]
+    for b in range(G2):
+        per: dict[int, tuple[int, int]] = {}
+        for e in tail[E2_PROBE_HEAD + G2 + b * K : E2_PROBE_HEAD + G2 + (b + 1) * K]:
+            if e:
+                f, s = per.get(e & 127, (0, 0))
+                per[e & 127] = (f, s + (e >> 8)) if e >> 7 & 1 else (f + (e >> 8), s)
+        if tail[E2_PROBE_HEAD + b] + sum(max(f, s) for f, s in per.values()) > top:
+            return True
+    return False
+
+
+def _e2_window(cu, n: int, wsw: int) -> tuple[int, int]:
+    """The SLOW-GATE PROBE's window, words 3 - 4 after ``wsw`` of a dual table: the first token of the batch's
+    longest sequence (the first of them) and the tokens of its mode window (min(wsw, E2_PROBE_CHUNKS) chunks, as the
+    alt program's rows scan theirs, within the sequence); ``cu`` the planned offsets."""
+    lens = [b - a for a, b in itertools.pairwise(cu)]
+    if not lens:
+        return 0, 0
+    best = max(lens)
+    pm = min(max(wsw, 0), E2_PROBE_CHUNKS)
+    return cu[lens.index(best)], max(min((pm * 64 + n - 1) // n, best), 0)
+
+
+def e2_alt_program(arch: str) -> str | None:
+    """The ``alt`` program of the dense FP32 split launch on ``arch`` (SLOW-GATE LAYOUT), or None."""
+    for name in ROUTES.get(arch, {}).get(PREFILL_ROUTE, ()):
+        build = MODULES[name]["build"]
+        if (
+            MODULES[name]["body"] == V6_BODY
+            and build.get("alt") == E2_ALT
+            and build.get("split_items")
+            and v6_state_form(name) == ("f32", False)
+        ):
+            return name
+    return None
+
+
+def _e2_native_params() -> bytes:
+    """The int64 slow-gate words of the native slow-gate pass (``E2Param`` in its source), from this file's constants
+    as they are now."""
+    return array.array(
+        "q",
+        (
+            E2_W_SLOW,
+            E2_BAND_PERCENT,
+            E2_WSW_MIN,
+            E2_LAYOUTS_KEPT,
+            E2_KIND_SHIFT,
+            E2_LEAD_SHIFT,
+            E2_KIND_FAST,
+            E2_KIND_SLOW,
+            len(E2_NEEDS),
+            *E2_NEEDS,
+            len(E2_SW_NEEDS),
+            *E2_SW_NEEDS,
+            E2_WHOLE_WSW,
+            len(E2_WHOLE),
+            *(k for c in E2_WHOLE for k in c),
+        ),
+    ).tobytes()
+
+
+# the native slow-gate words (the parts are computed once, at import, from this file's constants, as
+# ``_V6_NATIVE_PARAM_PARTS``) and the native flags of each E2_MODE: V6_NATIVE_E2 runs the slow-gate pass after the pick
+# of a split launch (``v6_launch`` / ``v6_hybrid_launch`` read its words after the parameter words), V6_NATIVE_E2_FORCE
+# is E2_MODE "force"; the result's split word bit 2 (V6_NATIVE_E2_TAKEN) is a slow-gate launch of the ``alt`` program.
+V6_NATIVE_E2 = 32
+V6_NATIVE_E2_FORCE = 64
+V6_NATIVE_E2_TAKEN = 4
+_E2_NATIVE_PARAMS = _e2_native_params()
+
+
+def _v6_native_param_parts_e2(e2_params: bytes) -> dict[str, tuple[bytes, bytes]]:
+    """The parts of ``_v6_native_params`` per arch with the slow-gate words ``e2_params`` after the tail, so a call
+    of the slow-gate pass joins its parameter words in one concatenation."""
+    return {
+        arch: (head, tail + e2_params)
+        for arch, (head, tail) in _V6_NATIVE_PARAM_PARTS.items()
+    }
+
+
+_V6_NATIVE_PARAM_PARTS_E2 = _v6_native_param_parts_e2(_E2_NATIVE_PARAMS)
+_E2_NATIVE_FLAGS = {"auto": V6_NATIVE_E2, "force": V6_NATIVE_E2 | V6_NATIVE_E2_FORCE}
+
+
+# ---- END SLOW-GATE LAYOUT ----
 
 
 def prefill_v6_launch(
@@ -21166,7 +25796,66 @@ def prefill_v6_launch(
         raise ValueError(f"sm_count must be positive, got {sm}")
     builds, flags, rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     native = _v6_native_module()
-    if hybrid and rows is not None and n in rows[1]:
+    # the slow-gate layout of a dense FP32 split launch (SLOW-GATE LAYOUT): a pass of the native chooser (its flags
+    # and words after the parameter words), else _e2_apply below
+    alt_name = _E2_ALT_PROGRAMS.get(arch) if state_dtype == "f32" and not pool else None
+    e2 = 0 if alt_name is None else _E2_NATIVE_FLAGS.get(E2_MODE, 0)
+    # ZX ROUTE: a batch of a class takes neither the slow-gate pass nor hybrid rows (closed form, before any search)
+    zx_hit = zx_out = None
+    if (
+        _ZX_ON
+        and state_dtype == "f32"
+        and not pool
+        and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
+        and _zx_may_match(data, width, H, arch, total)
+    ):
+        route, joint_fn = _zx_native_route(native)
+        if joint_fn is not None:
+            # the class, its ZX table and the C program's launch in one native call (bit for bit _zx_match,
+            # zx_launch and v6_launch without the slow-gate pass), its item table the call's one table
+            head, tail = _V6_NATIVE_PARAM_PARTS[arch]
+            out = joint_fn(
+                data,
+                width,
+                H,
+                n,
+                sm,
+                total,
+                head + _V6_INT64.pack(split_span_min(H, arch)) + tail,
+                flags,
+                _ZX_ROUTE_WORDS[arch],
+                _ZX_RATE_WORDS[arch],
+                ZX_TABLE_ALIGN_WORDS,
+            )
+            q, k = _ZX_ROUTE_HEAD.unpack_from(out)
+            if q >= 0:
+                cls = _ZX_ROUTE_CLASSES[arch][k]
+                if len(out) > _ZX_ROUTE_HEAD.size:
+                    launch = _zx_joint_launch(
+                        out, arch, cls, q, key, data, width, H, sm, builds
+                    )
+                    if launch is not None:
+                        _V6_LAUNCHES.put(key, launch, len(launch.words))
+                        return launch
+                zx_hit = (q, cls)
+                zx_out = out[: _ZX_ROUTE_HEAD.size]  # the C program alone (no ZX table)
+        elif route is not None:
+            # the class and its ZX table in one native call (bit for bit _zx_match and zx_launch)
+            zx_out = route(
+                data, width, H, sm, total, _ZX_ROUTE_WORDS[arch], _ZX_RATE_WORDS[arch]
+            )
+            q, k = _ZX_ROUTE_HEAD.unpack_from(zx_out)
+            if q >= 0:
+                zx_hit = (q, _ZX_ROUTE_CLASSES[arch][k])
+        else:
+            zx_hit = _zx_match(data, width, H, arch, total)
+        if zx_hit is not None:
+            e2 = 0
+    if native is not None:
+        # ``_v6_native_params``, with the slow-gate words after them when the pass runs
+        head, tail = (_V6_NATIVE_PARAM_PARTS_E2 if e2 else _V6_NATIVE_PARAM_PARTS)[arch]
+        params = head + _V6_INT64.pack(split_span_min(H, arch)) + tail
+    if hybrid and rows is not None and n in rows[1] and zx_hit is None:
         # HYBRID ROWS may take the call; without one-token rows it returns the whole batch's launch
         if native is not None:
             out = native.v6_hybrid_launch(
@@ -21176,8 +25865,8 @@ def prefill_v6_launch(
                 n,
                 sm,
                 total,
-                _v6_native_params(arch, H),
-                flags,
+                params,
+                flags | e2 | _v6_seq_flag(),
                 _v6_hybrid_params(arch),
             )
             cand, split, grid, count, nwords, ones = (
@@ -21189,7 +25878,10 @@ def prefill_v6_launch(
             name, split, grid, count, nwords, ones, words = _v6_hybrid_words(
                 data, width, flags, H, n, sm, arch, total
             )
-        split = bool(split)
+        # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH); bit 3: the
+        # whole batch's launch runs the SEQUENCE SLOTS plan
+        sq = bool(split & V6_NATIVE_SEQ_SLOTS_TAKEN)
+        split, kflags, taken = _V6_SPLIT_WORD[split & 23]
         if ones:
             launch = _v6_hybrid_launch(
                 arch,
@@ -21204,47 +25896,114 @@ def prefill_v6_launch(
                 words,
                 ones,
                 nwords,
+                kflags,
             )
             _V6_LAUNCHES.put(key, launch, len(words))
             return launch
         candidate = name
     elif native is not None:
         out = native.v6_launch(
-            data, width, H, n, sm, total, _v6_native_params(arch, H), flags
+            data, width, H, n, sm, total, params, flags | e2 | _v6_seq_flag()
         )
         cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
-        candidate, split, words = (
-            V6_PLAN_CANDIDATES[cand],
-            bool(split),
-            out[4 * V6_NATIVE_HEAD :],
-        )
+        candidate, words = V6_PLAN_CANDIDATES[cand], out[4 * V6_NATIVE_HEAD :]
+        sq = bool(split & V6_NATIVE_SEQ_SLOTS_TAKEN)
+        split, kflags, taken = _V6_SPLIT_WORD[split & 23]
     else:
         cu = array.array("q" if width == 8 else "i", data).tolist()
-        candidate, plan = _v6_reference(tuple(cu), H, n, sm, arch, total)
+        candidate, plan, sq = _v6_reference_sq(tuple(cu), H, n, sm, arch, total)
         split, grid, count = plan.split, plan.grid, len(plan.rows)
         words = array.array("i", _v6_words(flags, plan, cu)).tobytes()
+        kflags = (
+            V6_FLAG_RECORD_CUTS
+            if not sq
+            and _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
+            else 0
+        )
+        taken = False
+    if sq:
+        candidate += "/sq"
+    if native is None and split and e2 and not sq:
+        cu = array.array("q" if width == 8 else "i", data).tolist()
+        slow = _e2_apply(tuple(cu), H, n, sm, arch, total, grid, count, words, kflags)
+        if slow is not None:
+            grid, count, words, kflags = slow
+            taken = True
     _v6_check_grid(grid, sm)
     if split not in builds:
         raise ValueError(
             f"no Blackwell prefill program on {arch} with split_items={split}, state_dtype={state_dtype!r} and "
             f"pool={bool(pool)}; the route ships the forms {sorted(v6_state_forms(arch))}"
         )
-    launch = V6Launch(builds[split], candidate, split, grid, count, words)
+    program = builds[split]
+    if taken:
+        program = alt_name
+        candidate = candidate + ("/e2f" if e2 & V6_NATIVE_E2_FORCE else "/e2")
+    zx = None
+    # the routed call's C program: the plan's program built with the grid dependency wait (pdl_wait)
+    twin = _ZX_C_PROGRAMS.get(program) if zx_hit is not None and not taken else None
+    if twin is not None:
+        q, cls = zx_hit
+        if zx_out is not None:
+            if len(zx_out) > _ZX_ROUTE_HEAD.size:
+                zx = _zx_routed(
+                    _ZX_PROGRAMS[arch][_zx_key(cls)],
+                    H,
+                    q,
+                    zx_out,
+                    data,
+                    width,
+                    words,
+                    ("zx", *key, cls),
+                )
+        else:
+            zx = zx_launch(arch, H, sm, q, data, width, total, cls)
+            if zx is not None:
+                at = (
+                    -(-len(zx.words) // (4 * ZX_TABLE_ALIGN_WORDS))
+                    * ZX_TABLE_ALIGN_WORDS
+                )
+                zx = zx._replace(
+                    joint=zx.words + bytes(4 * at - len(zx.words)) + bytes(words),
+                    at=at,
+                    ident=("zx", *key, cls),
+                )
+        if zx is not None:
+            zx = zx._replace(bound=zx_probe_bound(arch, cls))
+            program = twin
+            candidate = candidate + "/zx"
+    # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
+    launch = V6Launch(
+        program, candidate, split, grid, count, words, None, 0, 0, kflags, zx
+    )
     _V6_LAUNCHES.put(key, launch, len(words))
     return launch
 
 
 def _v6_hybrid_words(data, width, flags, H, n, sm, arch, total):
     """What the native ``v6_hybrid_launch`` returns, from the Python reference (``_v6_hybrid_reference``):
-    ``(candidate of the prefill launch or None, split, grid, rows, item words, one-token rows, item table)``."""
+    ``(candidate of the prefill launch or None, split, grid, rows, item words, one-token rows, item table)``, the
+    split word's bit 1 the prefill launch's cut rules (``_v6_record_cuts``)."""
     cu = array.array("q" if width == 8 else "i", data).tolist()
     candidate, plan, picked = _v6_hybrid_reference(tuple(cu), H, n, sm, arch, total)
     items = [] if plan is None else _v6_words(flags, plan, cu)
     words = array.array("i", (*items, *picked, *(cu[s] for s in picked))).tobytes()
     if plan is None:
         return None, False, 0, 0, 0, len(picked), words
-    name = candidate.partition("/")[2] if picked else candidate
-    return name, plan.split, plan.grid, len(plan.rows), len(items), len(picked), words
+    # a whole-batch launch of SEQUENCE SLOTS ("<pick>/sq"): the near-start rule, split word bit 3
+    sq = not picked and candidate.endswith("/sq")
+    name = candidate.partition("/")[2] if picked else candidate.removesuffix("/sq")
+    # the plan's rows name the call's sequences: its cut rules over the whole batch are those over the other
+    # sequences (the one-token rows have no cut)
+    record = not sq and _v6_record_cuts(
+        plan, _V6Batch(tuple(cu), H, n, sm, arch, total)
+    )
+    split = (
+        int(plan.split)
+        | (2 if record else 0)
+        | (V6_NATIVE_SEQ_SLOTS_TAKEN if sq else 0)
+    )
+    return name, split, plan.grid, len(plan.rows), len(items), len(picked), words
 
 
 def _v6_hybrid_launch(
@@ -21260,11 +26019,12 @@ def _v6_hybrid_launch(
     words,
     ones,
     nwords,
+    kflags,
 ):
     """The HYBRID ROWS launch of a call the rule gives to the prefill-rows program ``rows_name``
     (``prefill_v6_launch(hybrid=True)``): ``name`` the candidate of its prefill launch (None without one, grid 0),
     ``words`` the call's item table: the prefill launch's ``nwords`` item words, then the tables of its ``ones``
-    one-token sequences."""
+    one-token sequences; ``kflags`` the prefill launch's cut rules (V6_FLAG_RECORD_CUTS)."""
     if grid:
         _v6_check_grid(grid, sm)
         if split not in builds:
@@ -21282,6 +26042,7 @@ def _v6_hybrid_launch(
         rows_name,
         ones,
         nwords,
+        kflags,
     )
 
 
@@ -21370,6 +26131,91 @@ def run_hybrid(
         pair(launch.rows_at, launch.num_rows, *[values[name] for name in names])
 
 
+# ZX ROUTE: per (C program, ZX program, arch) the native launcher of a routed call's three launches (the probe, the C
+# program, the ZX program) in one host call and the logical names of the arguments it takes after the probe's, or None
+# without the native chooser or the probe.  Like the loaded libraries, kept for the process (a few programs).
+_V6_ZX_LAUNCHERS: dict[tuple[str, str, str], tuple[Any, tuple[str, ...]] | None] = {}
+ZX_PROBE_ARGS = 19  # the probe entry's arguments (``_zx_probe.zx_probe``), the launcher's first ones
+# per program of a routed call (the C program, the ZX program): the names of the values of its own launch
+_ZX_LAUNCH_OWN = tuple(
+    {
+        **{
+            k: f"@{p}_{v}"
+            for k, v in (
+                ("items", "items"),
+                ("tensormap_workspace", "tmap"),
+                ("num_items", "num_items"),
+                ("flags", "flags"),
+                ("split_workspace", "split"),
+            )
+        },
+        "@grid": f"@{p}_grid",
+    }
+    for p in ("c", "zx")
+)
+
+
+def v6_zx_launcher(c_name: str, zx_name: str, arch: str, probe: Any):
+    """``(launcher, names)``: the native launcher of a routed call of the C program ``c_name`` and the ZX program
+    ``zx_name`` on ``arch`` (``probe``: the probe's entry), a function of the probe's ``ZX_PROBE_ARGS`` arguments
+    then the values of ``names``: the logical names of both programs' arguments, each program's own launch values
+    ``@c_*`` / ``@zx_*`` (items, tmap, num_items, flags, split, grid) and ``@one`` (a grid size 1).  None without
+    the native chooser or the probe (the caller launches the three itself)."""
+    key = (c_name, zx_name, arch)
+    found = _V6_ZX_LAUNCHERS.get(key, _V6_ZX_LAUNCHERS)
+    if found is not _V6_ZX_LAUNCHERS:
+        return found
+    native = _v6_native_module()
+    make = getattr(native, "v6_zx_launcher", None) if native is not None else None
+    if make is None or probe is None:
+        _V6_ZX_LAUNCHERS[key] = None
+        return None
+    names: list[str] = []
+    maps: list[bytes] = []
+    for name, own in zip((c_name, zx_name), _ZX_LAUNCH_OWN, strict=True):
+        record = MODULES[name]
+        if record["grid_rule"]["kind"] != "tiles":
+            raise ValueError(
+                f"a routed program runs persistent tiles, not {record['grid_rule']!r}"
+            )
+        codes = [0]  # no row table
+        for kind, param in record["arg_plan"]:
+            if kind == "grid":
+                logical = own["@grid"] if param == "grid_x" else "@one"
+            else:
+                logical = record["logical"][param]
+                logical = own.get(logical, logical)
+            if logical not in names:
+                names.append(logical)
+            codes.append(ZX_PROBE_ARGS + names.index(logical))
+        maps.append(array.array("i", codes).tobytes())
+    launcher = make(
+        probe,
+        array.array("i", [0, *range(ZX_PROBE_ARGS)]).tobytes(),
+        _entry(c_name, arch),
+        maps[0],
+        _entry(zx_name, arch),
+        maps[1],
+    )
+    found = _V6_ZX_LAUNCHERS[key] = (launcher, tuple(names))
+    return found
+
+
+def run_zx_launcher(
+    launcher: Any,
+    names: tuple[str, ...],
+    probe_args: Sequence[Any],
+    values: dict[str, Any],
+    *,
+    device_index: int,
+    stream: int,
+) -> None:
+    """The three launches of a routed call (``v6_zx_launcher``) on the raw CUDA stream ``stream`` of device
+    ``device_index``: the probe with ``probe_args``, then the C program and the ZX program with ``values``."""
+    with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
+        launcher(*probe_args, *[values[name] for name in names])
+
+
 # ---- END NATIVE PLAN CHOOSER ----
 
 
@@ -21405,7 +26251,20 @@ def v6_state_form(name: str) -> tuple[str, bool]:
     )
 
 
-def _v6_route_names(arch: str) -> tuple[str, ...]:
+# The Blackwell prefill programs of an arch: their names in route order, their state forms and their householder
+# counts.  Functions of ROUTES and MODULES, which never change, so each call reads them here instead of walking the
+# route; the entry of an arch is derived again when ROUTES is another object (a test that replaces the table).
+_V6_ROUTE_INFO: dict[
+    str, tuple[Any, tuple[str, ...], frozenset[tuple[str, bool]], frozenset[int]]
+] = {}
+
+
+def _v6_route_info(
+    arch: str,
+) -> tuple[Any, tuple[str, ...], frozenset[tuple[str, bool]], frozenset[int]]:
+    info = _V6_ROUTE_INFO.get(arch)
+    if info is not None and info[0] is ROUTES:
+        return info
     names = []
     for name in ROUTES.get(arch, {}).get(PREFILL_ROUTE, ()):
         record = MODULES[name]
@@ -21417,7 +26276,18 @@ def _v6_route_names(arch: str) -> tuple[str, ...]:
                 f"not a Cake GDP Blackwell prefill selection rule: {rule!r}"
             )
         names.append(name)
-    return tuple(names)
+    info = (
+        ROUTES,
+        tuple(names),
+        frozenset(v6_state_form(name) for name in names),
+        frozenset(int(MODULES[name]["build"]["householders"]) for name in names),
+    )
+    _V6_ROUTE_INFO[arch] = info
+    return info
+
+
+def _v6_route_names(arch: str) -> tuple[str, ...]:
+    return _v6_route_info(arch)[1]
 
 
 def v6_route_builds(
@@ -21430,6 +26300,10 @@ def v6_route_builds(
     for name in _v6_route_names(arch):
         if v6_state_form(name) != (state_dtype, bool(pool)):
             continue
+        if MODULES[name]["build"].get("alt", "none") != "none":
+            continue  # the dual-layout program (SLOW-GATE LAYOUT), launched by prefill_v6_launch only
+        if MODULES[name]["build"].get("zi", "none") != "none":
+            continue  # a routed ZX program (ZX ROUTE), launched beside the plan's program only
         split = bool(MODULES[name]["select_rule"]["split_items"])
         if split in builds:
             raise ValueError(
@@ -21440,19 +26314,1228 @@ def v6_route_builds(
     return builds
 
 
-def v6_state_forms(arch: str) -> set[tuple[str, bool]]:
+def v6_state_forms(arch: str) -> frozenset[tuple[str, bool]]:
     """The state forms ``(state_dtype, pool)`` the Blackwell prefill programs of ``arch`` ship."""
 
-    return {v6_state_form(name) for name in _v6_route_names(arch)}
+    return _v6_route_info(arch)[2]
 
 
-def v6_householders(arch: str) -> set[int]:
+# the ``alt`` program per arch (SLOW-GATE LAYOUT): a constant of the route tables
+_E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
+
+
+# ---- ZX ROUTE (sm_100a / sm_103a dense FP32 calls of one long slow-gate-prone sequence) ----
+# A call of one multi-token sequence q beside 1-token ones whose heads, length and 1-token count fall in a ZX_CLASSES
+# class of its arch launches three programs in one host call, each choice made on the device for this call alone:
+# the probe (cake_gdp_zx_probe.cu: one cluster, a CTA per window, reads q's gates over ZX_PROBE_WINDOWS windows of
+# ZX_PROBE_CHUNKS chunks spread evenly over q, for every head, and decides the mode: slow when some head's log2 decay
+# reaches the class's bound (ZX_PROBE_BOUNDS: where its two programs' times cross) in none of its windows, so a call
+# takes the ZX program as soon as one head is slow throughout: such a head sets the plan's time, measured slower than
+# the ZX program for any count of slow heads, and a sequence whose heads all have a fast part anywhere probed takes the
+# C program), the plan's C program
+# (the plan's pick without the slow-gate pass or hybrid rows, unchanged; its item table
+# is the probe's copy, which on a slow call gives every CTA an empty item list: it runs no item and writes nothing;
+# the stale-plan guard reads the copy's planned offsets as the plan's), then the ZX program (the exact [Z|I] split of
+# q on the block build, zi exact: seg0 rows, ZI segment items, the tcgen05 chain and correction tail), which returns
+# at once on a fast call (its mode word after the grid's tensormap slots). Both programs are exact for any gates; the
+# mode only picks the faster one, from the call's own gates (no state across calls, no early stop of either program).
+# The route is closed-form: no slow-gate search runs for a class batch. A call whose output state shares memory with
+# its initial state is not routed (a stale plan's marker of the C program would reach the ZX program's initial state).
+# The route is on unless FLASHINFER_CAKE_GDP_ZX_ROUTE is "0" when the registry loads (``set_zx_route`` switches it).
+ZX_ROUTE_ENV = "FLASHINFER_CAKE_GDP_ZX_ROUTE"  # "0": no call is routed; otherwise calls of a class are
+ZX_PROBE_CHUNKS = 3  # one probe window (chunks of 64 rows of n tokens)
+# windows per call (at most 8: a CTA each in one cluster), spread evenly over q
+ZX_PROBE_WINDOWS = 8
+ZX_PROBE_WSW = 48  # the window the threshold is scaled from (chunks)
+# the threshold: the inference split builds' (INFERENCE_SPLIT_THR log2, fixed point 65536) scaled by the window
+_ZX_THR_Q = round(-14.43 * 65536)
+ZX_PROBE_BOUND = _ZX_THR_Q - (
+    0 - (0 - _ZX_THR_Q) * (ZX_PROBE_WSW - ZX_PROBE_CHUNKS) // ZX_PROBE_WSW
+)
+# the probe bound of each class (fixed point, as ZX_PROBE_BOUND; a class without an entry takes ZX_PROBE_BOUND): the
+# C program's time grows with the gates' decay span, the ZX program's does not, and where the two cross depends on the
+# class (a short sequence's C program is already slower at gates the threshold calls fast, a long one's still faster
+# at gates it calls slow). (heads, least length, most length, least / most 1-token count) of a ZX_CLASSES class of the
+# arch -> the probe statistic (the slowest head's fastest window) at which the two programs' times cross, measured on
+# the class's longest sequence under uniform gates exp(-softplus(x / 2 - s)), s from 2.2 to 6.0
+ZX_PROBE_BOUNDS: dict[str, dict[tuple[int, int, int, int, int], int]] = {
+    "sm_103a": {
+        (10, 6145, 8192, 0, 0): -73000,
+        (10, 6145, 8192, 1, 1): -76000,
+        (10, 6145, 8192, 4, 4): -68000,
+        (10, 12289, 16384, 0, 0): -44000,
+        (10, 12289, 16384, 1, 1): -42500,
+        (10, 12289, 16384, 4, 4): -37000,
+        (10, 24577, 32768, 0, 0): -28000,
+        (10, 24577, 32768, 1, 1): -27000,
+        (20, 769, 1024, 0, 0): -184500,
+        (20, 1537, 2048, 0, 0): -138000,
+        (20, 1537, 2048, 1, 1): -143000,
+        (20, 3073, 4096, 0, 0): -78500,
+        (20, 3073, 4096, 1, 1): -83000,
+        (20, 6145, 8192, 0, 0): -51500,
+        (20, 6145, 8192, 1, 1): -51500,
+        (20, 12289, 16384, 0, 0): -50500,
+        (24, 769, 1024, 0, 0): -178500,
+        (24, 1537, 2048, 0, 0): -114500,
+        (24, 1537, 2048, 1, 1): -113000,
+        (24, 3073, 4096, 0, 0): -74500,
+        (24, 3073, 4096, 1, 1): -74000,
+        (24, 6145, 8192, 0, 0): -46000,
+        (24, 12289, 16384, 0, 0): -26000,
+        (40, 1537, 2048, 0, 0): -105000,
+        (40, 3073, 4096, 0, 0): -60000,
+    },
+    "sm_100a": {
+        (10, 6145, 8192, 0, 0): -63000,
+        (10, 6145, 8192, 1, 1): -66000,
+        (10, 6145, 8192, 4, 4): -63000,
+        (10, 12289, 16384, 0, 0): -44000,
+        (10, 12289, 16384, 1, 1): -44500,
+        (10, 12289, 16384, 4, 4): -41500,
+        (10, 24577, 32768, 0, 0): -50000,
+        (10, 24577, 32768, 1, 1): -46500,
+        (20, 769, 1024, 0, 0): -202000,
+        (20, 1537, 2048, 0, 0): -133000,
+        (20, 1537, 2048, 1, 1): -135500,
+        (20, 3073, 4096, 0, 0): -80000,
+        (20, 3073, 4096, 1, 1): -82000,
+        (20, 6145, 8192, 0, 0): -52000,
+        (20, 6145, 8192, 1, 1): -50500,
+        (20, 12289, 16384, 0, 0): -29500,
+        (24, 769, 1024, 0, 0): -165000,
+        (24, 1537, 2048, 0, 0): -116500,
+        (24, 1537, 2048, 1, 1): -114000,
+        (24, 3073, 4096, 0, 0): -79000,
+        (24, 3073, 4096, 1, 1): -79000,
+        (24, 6145, 8192, 0, 0): -42000,
+        (24, 12289, 16384, 0, 0): -26000,
+        (40, 1537, 2048, 0, 0): -110500,
+        (40, 3073, 4096, 0, 0): -60000,
+    },
+}
+
+
+def zx_probe_bound(arch: str, cls) -> int:
+    """The probe bound of a routed call of class ``cls`` on ``arch``: its ZX_PROBE_BOUNDS entry, else ZX_PROBE_BOUND."""
+    return ZX_PROBE_BOUNDS.get(arch, {}).get(tuple(cls[:5]), ZX_PROBE_BOUND)
+
+
+# the correction tile schedules of a class: round robin over the CTAs without a chain role (rr), the list schedule in
+# segment order (ls: X_p ready p sigma after the chain starts) and the list schedule over the staggered layout's model
+# (sg: tiles in readiness order)
+ZX_SCHED_RR, ZX_SCHED_LS, ZX_SCHED_SG = 0, 1, 2
+# the multi-item layout flag of a class's run word (``_zx_table_mi``): a call of one sequence (no 1-token rows) spreads
+# it over every SM: K = SM - H ZI CTAs give each unit m = K // H single ZI segments, and the D = K - H m CTAs left run
+# two ZI rows each (rows c and grid + c), the units' remaining blocks filled around them in unit order
+ZX_MI = 256
+ZX_MI_MIN_SPAN = 4  # the least blocks of a multi-item layout's ZI segment
+ZX_MI_PHI = 0.45  # the model's share of a double CTA's second row before its first row is done (pass 0 of both first)
+ZX_MI_BRACKET = 32.0  # the end time search's bracket (us) below the end time of the layout without double CTAs
+ZX_MI_BISECT = 16  # its bisection steps (the end time within 32 / 2^16 us)
+# the multi-item end time of each block count of a ZX_MI class at one SM count, (arch, heads, least / most length,
+# least 1-token count, SM count) -> (first block count, end times): ``_zx_mi_end`` of the class, kept here so that a
+# call reads its end time instead of searching it (a call of another SM count searches; test_cake_gdp_zx_route checks
+# every entry against the search)
+ZX_MI_ENDS: dict[tuple, tuple[int, tuple[float, ...]]] = {
+    ("sm_100a", 10, 24577, 32768, 0, 148): (
+        385,
+        (
+            282.0674415808575,
+            282.7052102172885,
+            283.34297885371944,
+            283.98074749015035,
+            284.6190044078313,
+            285.2567730442623,
+            285.8945416806932,
+            286.53231031712414,
+            287.17007895355505,
+            287.808335871236,
+            288.446104507667,
+            289.0838731440979,
+            289.72164178052884,
+            290.3594104169598,
+            290.9976673346407,
+            291.6354359710717,
+            292.27320460750263,
+            292.91097324393354,
+            293.5487418803645,
+            294.1869987980454,
+            294.82476743447637,
+            295.46253607090733,
+            296.10030470733824,
+            296.7380733437692,
+            297.37584198020016,
+            298.01409889788107,
+            298.65186753431203,
+            299.28963617074294,
+            299.9274048071739,
+            300.56517344360486,
+            301.20343036128577,
+            301.84119899771673,
+            302.4789676341477,
+            303.1167362705786,
+            303.75450490700956,
+            304.3927618246905,
+            305.03053046112143,
+            305.6682990975524,
+            306.3060677339833,
+            306.94383637041426,
+            307.5820932880952,
+            308.2198619245261,
+            308.8576305609571,
+            309.49539919738805,
+            310.13316783381896,
+            310.7714247514999,
+            311.4091933879308,
+            312.0469620243618,
+            312.68473066079275,
+            313.32249929722366,
+            313.9607562149046,
+            314.5985248513356,
+            315.2362934877665,
+            315.87406212419745,
+            316.5118307606284,
+            317.1500876783093,
+            317.7878563147403,
+            318.4256249511712,
+            319.06339358760215,
+            319.7011622240331,
+            320.339419141714,
+            320.977187778145,
+            321.61495641457594,
+            322.25272505100685,
+            322.8904936874378,
+            323.5282623238688,
+            324.1665192415497,
+            324.80428787798064,
+            325.44205651441155,
+            326.0798251508425,
+            326.7175937872735,
+            327.3558507049544,
+            327.99361934138534,
+            328.6313879778163,
+            329.2691566142472,
+            329.90692525067817,
+            330.54518216835913,
+            331.1829508047901,
+            331.82071944122094,
+            332.4584880776519,
+            333.0962567140828,
+            333.7345136317638,
+            334.37228226819474,
+            335.01005090462576,
+            335.64781954105666,
+            336.2855881774876,
+            336.92384509516853,
+            337.5616137315995,
+            338.19938236803046,
+            338.83715100446136,
+            339.4749196408923,
+            340.1131765585733,
+            340.7509451950042,
+            341.38871383143515,
+            342.02648246786606,
+            342.664251104297,
+            343.302508021978,
+            343.9402766584089,
+            344.57804529483985,
+            345.2158139312708,
+            345.8535825677017,
+            346.4918394853827,
+            347.12960812181365,
+            347.76737675824455,
+            348.4051453946755,
+            349.0429140311064,
+            349.6806826675374,
+            350.31893958521835,
+            350.95670822164925,
+            351.5944768580802,
+            352.2322454945112,
+            352.8700141309421,
+            353.50827104862304,
+            354.146039685054,
+            354.7838083214849,
+            355.4215769579159,
+            356.0593455943468,
+            356.69760251202774,
+            357.3353711484587,
+            357.9731397848896,
+            358.6109084213206,
+            359.24867705775154,
+            359.88693397543244,
+            360.5247026118634,
+            361.1624712482943,
+            361.8002398847253,
+            362.43800852115623,
+            363.07626543883714,
+        ),
+    ),
+}
+# the multi-item list schedules of the ZX_MI_ENDS classes, (arch, heads, least / most length, least 1-token count, SM
+# count) -> (first block count, block counts, file): the file (next to this one) holds the zlib-compressed records, per
+# block count the ZI segments' readiness order (flat segment numbers) and each tile group's CTA of ``_zx_table_mi``'s
+# schedule, [u16 order length, u16 groups, order bytes, CTA bytes]. The native planner reads them (``zx_mi_schedule``,
+# given once when it loads) instead of running the model, the sort and the schedule; ``_zx_table_mi`` computes them
+# (test_cake_gdp_zx_route checks every block count)
+ZX_MI_SCHEDULES: dict[tuple, tuple[int, int, str]] = {
+    ("sm_100a", 10, 24577, 32768, 0, 148): (385, 128, "zx_mi_schedule_sm_100a_h10.bin"),
+}
+# the layout of a class without a stagger (sg 0): seg0 and ZI segment costs of one chunk (us), seg0's scaled by bal
+ZX_K_T0, ZX_K_T1 = 1.408, 3.39
+# per arch: the classes, each (heads, least length, most length, least / most 1-token sequences, zx_ns, bal (milli),
+# sg (milli: the stagger of the segment ends; 0 the even layout), schedule, tau (milli), sigma (milli), run, plus
+# ZX_MI (256) in the run word for the multi-item layout). A class is one row of the slow-gate set, its length range
+# the quarter below the row's length.
+_RR, _LS, _SG = ZX_SCHED_RR, ZX_SCHED_LS, ZX_SCHED_SG
+_ZX_CLASSES_SM103 = (
+    (10, 6145, 8192, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 6145, 8192, 1, 1, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 6145, 8192, 4, 4, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 12289, 16384, 0, 0, 4, 1020, 2000, _SG, 2200, 2200, 4),
+    (10, 12289, 16384, 1, 1, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 12289, 16384, 4, 4, 2, 1100, 3000, _SG, 2200, 2200, 4),
+    (10, 24577, 32768, 0, 0, 2, 1065, 2500, _SG, 2200, 2200, 2),
+    (10, 24577, 32768, 1, 1, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (20, 769, 1024, 0, 0, 4, 900, 0, _RR, 0, 0, 1),
+    (20, 1537, 2048, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
+    (20, 1537, 2048, 1, 1, 4, 1000, 2000, _RR, 0, 0, 1),
+    (20, 3073, 4096, 0, 0, 2, 1100, 3000, _LS, 1000, 1300, 4),
+    (20, 3073, 4096, 1, 1, 2, 1000, 3000, _RR, 0, 0, 1),
+    (20, 6145, 8192, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (20, 6145, 8192, 1, 1, 2, 1100, 2000, _LS, 1000, 1300, 4),
+    (20, 12289, 16384, 0, 0, 2, 1050, 4000, _SG, 2200, 2200, 4),
+    (24, 769, 1024, 0, 0, 2, 1000, 3000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 0, 0, 2, 1000, 3000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 1, 1, 2, 1100, 2000, _RR, 0, 0, 1),
+    (24, 3073, 4096, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (24, 3073, 4096, 1, 1, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (24, 6145, 8192, 0, 0, 4, 1000, 3000, _SG, 2200, 2200, 4),
+    (24, 12289, 16384, 0, 0, 2, 1070, 3000, _SG, 2000, 2000, 4),
+    (40, 1537, 2048, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (40, 3073, 4096, 0, 0, 2, 1000, 3000, _SG, 2200, 2200, 4),
+)
+# the SM100a classes (B200): each row's best layout and schedule on SM100a
+_ZX_CLASSES_SM100 = (
+    (10, 6145, 8192, 0, 0, 4, 1150, 2500, _SG, 2200, 2200, 2),
+    (10, 6145, 8192, 1, 1, 4, 1150, 2500, _SG, 2200, 2200, 2),
+    (10, 6145, 8192, 4, 4, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 12289, 16384, 0, 0, 2, 1050, 3000, _SG, 2200, 2200, 2),
+    (10, 12289, 16384, 1, 1, 2, 1050, 3000, _SG, 2200, 2200, 2),
+    (10, 12289, 16384, 4, 4, 2, 1000, 2000, _RR, 0, 0, 1),
+    (10, 24577, 32768, 0, 0, 2, 1050, 2000, _SG, 2200, 2200, 2 | ZX_MI),
+    (10, 24577, 32768, 1, 1, 2, 1050, 3000, _SG, 2000, 2000, 4),
+    (20, 769, 1024, 0, 0, 4, 1100, 0, _RR, 0, 0, 1),
+    (20, 1537, 2048, 0, 0, 4, 1100, 2000, _RR, 0, 0, 1),
+    (20, 1537, 2048, 1, 1, 4, 1100, 2000, _RR, 0, 0, 1),
+    (20, 3073, 4096, 0, 0, 2, 1100, 3000, _RR, 0, 0, 1),
+    (20, 3073, 4096, 1, 1, 2, 1000, 2000, _RR, 0, 0, 1),
+    (20, 6145, 8192, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (20, 6145, 8192, 1, 1, 2, 1100, 3000, _SG, 2200, 2200, 4),
+    (20, 12289, 16384, 0, 0, 2, 1050, 2500, _SG, 2200, 2200, 2),
+    (24, 769, 1024, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 0, 0, 2, 1100, 3000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 1, 1, 2, 1100, 3000, _RR, 0, 0, 1),
+    (24, 3073, 4096, 0, 0, 2, 1000, 2000, _RR, 0, 0, 1),
+    (24, 3073, 4096, 1, 1, 2, 1000, 2000, _RR, 0, 0, 1),
+    (24, 6145, 8192, 0, 0, 4, 1000, 0, _SG, 2200, 2200, 4),
+    (24, 12289, 16384, 0, 0, 2, 1050, 3000, _SG, 2200, 2200, 2),
+    (40, 1537, 2048, 0, 0, 2, 1100, 2000, _LS, 1000, 1300, 4),
+    (40, 3073, 4096, 0, 0, 2, 1000, 3000, _LS, 1000, 1300, 4),
+)
+ZX_CLASSES: dict[str, tuple[tuple[int, ...], ...]] = {
+    "sm_103a": _ZX_CLASSES_SM103,
+    "sm_100a": _ZX_CLASSES_SM100,
+}
+# per arch: the block costs (milli-us per 64-token block) and intercepts of a ZI segment (B1, C1) and of a seg0 row (B0,
+# C0), and the chain model's M load and X publication (milli-us)
+ZX_RATES = {
+    "sm_103a": (9540, 15600, 4560, 5000),
+    "sm_100a": (10060, 21400, 4860, 6000),
+}
+ZX_MLOAD_MILLI = ZX_PUB_MILLI = 1500
+ZX_S0_BIT = 1 << 29
+ZX_ZI_BIT = 1 << 30
+ZX_T_TILE_BYTES = (
+    2 * 64 * 64 * 2
+)  # one chunk's T tiles (tile workspace, per item and chunk of tcap)
+ZX_C_TILE_BYTES = (
+    2 * 64 * 64 * 2
+)  # one block's c tile (workspace, per item and block of tcap)
+ZX_STATE_BYTES = 3 * 64 * 128 * 4  # one item's end states
+ZX_XSLOT_BYTES = 2 * 64 * 128 * 2  # one X image slot
+ZX_TMAP_SLOT_BYTES = (
+    128  # a CTA's tensormap slot in tmap_ws (the mode word follows the grid's)
+)
+ZX_TABLE_ALIGN_WORDS = 32  # the C program's items start this many words aligned after the ZX program's in one table
+
+
+def _zx_programs(arch: str) -> dict[int, str]:
+    """``key -> program`` of the routed ZX programs of ``arch`` (dense FP32 block builds with zi exact, zx_route): the
+    key zx_ns, plus ZX_MI for a program of the multi-item layout (zx_mi: a ZI CTA may run two ZI rows; the chain reads
+    the item list), the program of a class whose run word has ZX_MI (``_zx_key``)."""
+    out = {}
+    # the records (the route tables list the programs a select rule reaches; a ZX program is reached by ZX ROUTE)
+    for name, record in MODULES.items():
+        build = record["build"]
+        if (
+            arch in record.get("arches", ())
+            and record.get("body") == V6_BODY
+            and build.get("zi") == "exact"
+            and build.get("zx_route")
+            and v6_state_form(name) == ("f32", False)
+        ):
+            out[int(build.get("zx_ns", 1)) | (ZX_MI if build.get("zx_mi") else 0)] = (
+                name
+            )
+    return out
+
+
+def _zx_key(cls) -> int:
+    """The ``_ZX_PROGRAMS`` key of a class: its zx_ns, plus ZX_MI when it takes the multi-item layout."""
+    return cls[5] | (cls[11] & ZX_MI)
+
+
+_ZX_PROGRAMS = {arch: _zx_programs(arch) for arch in V6_ARCHES}
+
+
+def _zx_c_programs() -> dict[str, str]:
+    """``program -> its routed twin``: a routed call launches the probe, its C program and its ZX program, each the
+    programmatic dependent of the launch before it, so its C program is the plan's program built with the grid
+    dependency wait (``pdl_wait``: the same build otherwise, its record's launch programmatic)."""
+    by_build: dict[tuple[str, tuple[str, ...]], dict[bool, str]] = {}
+    for name, record in MODULES.items():
+        if record.get("body") != V6_BODY:
+            continue
+        build = dict(record["build"])
+        twin = bool(build.pop("pdl_wait", False))
+        if twin and not record["launch"]["use_pdl"]:
+            continue
+        key = (repr(sorted(build.items())), tuple(record.get("arches", ())))
+        by_build.setdefault(key, {})[twin] = name
+    return {
+        names[False]: names[True]
+        for names in by_build.values()
+        if False in names and True in names
+    }
+
+
+_ZX_C_PROGRAMS = _zx_c_programs()
+_ZX_ON = os.environ.get(ZX_ROUTE_ENV, "1") != "0"
+_ZX_TABLES: dict[tuple, Any] = {}
+
+
+def _zx_index(classes: dict[str, tuple[tuple[int, ...], ...]]):
+    """Per arch: the most 1-token sequences of any class, ``(heads, 1-token count) -> classes`` (those whose
+    program ships), and those classes in table order (the native zx_route's words and tuples)."""
+    most, by, shipped = {}, {}, {}
+    for arch, cls in classes.items():
+        progs = _ZX_PROGRAMS.get(arch, {})
+        most[arch] = max((c[4] for c in cls), default=-1)
+        table: dict[tuple[int, int], list] = {}
+        for c in cls:
+            if _zx_key(c) not in progs:
+                continue
+            for d in range(c[3], c[4] + 1):
+                table.setdefault((c[0], d), []).append(c)
+        by[arch] = {k: tuple(v) for k, v in table.items()}
+        shipped[arch] = tuple(c for c in cls if _zx_key(c) in progs)
+    return most, by, shipped
+
+
+def _zx_route_words(
+    shipped: dict[str, tuple[tuple[int, ...], ...]],
+) -> dict[str, bytes]:
+    return {
+        arch: b"".join(struct.pack("<12q", *c) for c in cls)
+        for arch, cls in shipped.items()
+    }
+
+
+_ZX_MAX_ONES, _ZX_BY_KEY, _ZX_ROUTE_CLASSES = _zx_index(ZX_CLASSES)
+_ZX_ROUTE_WORDS = _zx_route_words(_ZX_ROUTE_CLASSES)
+
+
+def set_zx_route(
+    on: bool, classes: dict[str, tuple[tuple[int, ...], ...]] | None = None
+) -> None:
+    """Switch ZX ROUTE on or off for later launches (and replace the class table when ``classes`` is given); the
+    cached launches are dropped."""
+    global _ZX_ON, _ZX_MAX_ONES, _ZX_BY_KEY, _ZX_ROUTE_CLASSES, _ZX_ROUTE_WORDS
+    _ZX_ON = bool(on)
+    if classes is not None:
+        _ZX_MAX_ONES, _ZX_BY_KEY, _ZX_ROUTE_CLASSES = _zx_index(classes)
+        _ZX_ROUTE_WORDS = _zx_route_words(_ZX_ROUTE_CLASSES)
+    clear_plan_caches()
+
+
+class ZxLaunch(NamedTuple):
+    """The ZX program's launch of a routed call: the program, its grid, row count and item words, its tile capacity
+    (``tcap``), the bytes of its tile workspace and workspace, the byte offset and count of the workspace's flag words
+    (zero at launch, left zero by the device), the call's long sequence ``q`` (the probe's), the call's one item
+    table (the ZX program's words, then from word ``at`` the C program's: one upload for both), ``q``'s tokens
+    ``q_start .. q_end`` (the host offsets: the probe's window bounds), the joint table's cache identity (the
+    call's plan key: the table is a function of it) and the probe bound of the call's class (``zx_probe_bound``)."""
+
+    name: str
+    grid: int
+    num_items: int
+    words: bytes
+    tcap: int
+    tws_bytes: int
+    cws_bytes: int
+    flag_at: int
+    flag_bytes: int
+    q: int
+    joint: bytes = b""
+    at: int = 0
+    q_start: int = 0
+    q_end: int = 0
+    ident: tuple = ()
+    bound: int = 0
+
+
+def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
+    """``(q, class)`` of a call in a ZX_CLASSES class of ``arch`` (one sequence of more than one token beside
+    1-token ones), or None. The lengths are clamped as ``_V6Batch`` clamps them; an empty sequence or a second sequence
+    of more than one token is no class."""
+    cu = array.array("q" if width == 8 else "i", data)
+    start = min(max(cu[0], 0), total)
+    q, length, ones = -1, 0, 0
+    for i in range(1, len(cu)):
+        raw = cu[i]
+        ln = min(max(raw, start), total) - start
+        start = min(max(raw, 0), total)
+        if ln == 1:
+            ones += 1
+        elif q >= 0 or ln == 0:
+            return None
+        else:
+            q, length = i - 1, ln
+    if q < 0:
+        return None
+    for c in _ZX_BY_KEY.get(arch, {}).get((H, ones), ()):
+        if c[1] <= length <= c[2]:
+            return q, c
+    return None
+
+
+def _zx_may_match(data: bytes, width: int, H: int, arch: str, total: int) -> bool:
+    """Whether some ZX_CLASSES class of ``arch`` may hold the call (False: ``_zx_match`` and the native route find
+    none, so the call skips them).  A class holds one sequence of more than one token beside ``N - 1`` 1-token ones;
+    every sequence then has a length of at least 1, so the clamped offsets rise at each sequence and the long one's
+    length is the clamped span of the offsets less ``N - 1``."""
+    ones = len(data) // width - 2
+    cls = _ZX_BY_KEY.get(arch, {}).get((H, ones))
+    if not cls:
+        return False
+    lo = min(max(int.from_bytes(data[:width], "little", signed=True), 0), total)
+    hi = min(max(int.from_bytes(data[-width:], "little", signed=True), 0), total)
+    length = hi - lo - ones
+    return any(c[1] <= length <= c[2] for c in cls)
+
+
+def _zx_layout(blocks: int, P: int, cls, arch: str):
+    """The seg0 span and the ZI segments ``[(cut, span)]`` (blocks) of class ``cls``: the staggered layout (segment p
+    ends sg (P - 1 - p) us before the last, seg0 with the first), or with sg 0 the even layout (ZI segments of one
+    span, seg0 the rest, the spans from the chunk costs); None when no layout of P segments fits."""
+    if P < 2 or blocks < P:
+        return None
+    if cls[7] == 0:
+        t0 = ZX_K_T0 * (cls[6] / 1000)
+        s = 3 * blocks / (ZX_K_T1 / t0 + P - 1)
+        sb = max(1, math.ceil(s / 3))
+        ab = blocks - sb * (P - 1)
+        while ab < 1 and sb > 1:
+            sb -= 1
+            ab = blocks - sb * (P - 1)
+        if ab < 1:
+            return None
+        segs = [
+            (ab + p * sb, min(sb, blocks - ab - p * sb))
+            for p in range(P - 1)
+            if ab + p * sb < blocks
+        ]
+        return ab, segs
+    bal, sg = cls[6] / 1000, cls[7] / 1000
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * bal
+    m = P - 1
+    a = m / B1 + 1.0 / B0
+    acc = 0.0
+    for p in range(1, m + 1):
+        acc += (m - p) * sg
+    b = (acc + m * C1) / B1 + ((m - 1) * sg + C0) / B0
+    E = (blocks + b) / a
+    n = [max(0.5, (E - (m - 1) * sg - C0) / B0)]
+    for p in range(1, m + 1):
+        n.append(max(0.5, (E - (m - p) * sg - C1) / B1))
+    tot = 0.0
+    for v in n:
+        tot += v
+    n = [v * blocks / tot for v in n]
+    cuts, acc = [0], 0.0
+    for v in n[:-1]:
+        acc += v
+        cuts.append(min(blocks - (len(n) - len(cuts)), max(cuts[-1] + 1, round(acc))))
+    cuts.append(blocks)
+    spans = [cuts[i + 1] - cuts[i] for i in range(len(n))]
+    if min(spans) < 1:
+        return None
+    return spans[0], [(cuts[i], spans[i]) for i in range(1, len(n))]
+
+
+def _zx_sg_model(ab: int, segs, cls, arch: str):
+    """Model end times (us) of the staggered layout: the seg0 / ZI CTAs' ends, X_p ready, the tiles' readiness."""
+    bal, sig = cls[6] / 1000, cls[10] / 1000
+    ml, pub = ZX_MLOAD_MILLI / 1000, ZX_PUB_MILLI / 1000
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * bal
+    f = [C0 + ab * B0] + [C1 + sp * B1 for _, sp in segs]
+    m = len(segs)
+    a = [0.0] * (m + 2)
+    a[1] = max(f[0], f[1]) + ml
+    for p in range(1, m + 1):
+        a[p + 1] = max(a[p], f[p + 1] if p + 1 <= m else 0.0) + sig
+    r = [0.0] * (m + 1)
+    for p in range(1, m + 1):
+        r[p] = max(a[p], f[p + 1] if p < m else 0.0) + pub
+    return f, a, r
+
+
+def _zx_result(
+    name: str, H: int, q: int, grid: int, n_items: int, tcap: int, P: int, words: bytes
+) -> ZxLaunch:
+    """The ZxLaunch of a table: its workspaces' sizes from the rows, the tile capacity and the segment count."""
+    tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
+    nflag = n_items + H * P + 1
+    xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
+    return ZxLaunch(
+        name,
+        grid,
+        n_items,
+        words,
+        tcap,
+        max(16, n_items * tcap * ZX_T_TILE_BYTES),
+        xs + H * P * ZX_XSLOT_BYTES,
+        tw0,
+        4 * nflag,
+        q,
+    )
+
+
+_ZX_NATIVE_HEADER = struct.Struct("<5i")
+_ZX_ROUTE_HEAD = struct.Struct(
+    "<2i"
+)  # the native zx_route's q (-1: no class) and class index
+
+
+def _zx_routed(
+    name: str,
+    H: int,
+    q: int,
+    out: bytes,
+    data: bytes,
+    width: int,
+    words: bytes,
+    ident: tuple,
+) -> ZxLaunch:
+    """The ZxLaunch of a routed call from the native ``zx_route`` result ``out`` (its class's table), with the call's
+    one item table (the ZX program's words, then from word ``at`` the C program's ``words``: the probe's source; the
+    ZX launch reads the table from its start), ``q``'s host token range and the table's cache identity ``ident`` (the
+    call's plan key and class: the table is a function of them). The sizes are ``_zx_result``'s."""
+    head = _ZX_ROUTE_HEAD.size
+    grid, n_items, tcap, P, _n = _ZX_NATIVE_HEADER.unpack_from(out, head)
+    zw = bytes(out[head + _ZX_NATIVE_HEADER.size :])
+    at = -(-len(zw) // (4 * ZX_TABLE_ALIGN_WORDS)) * ZX_TABLE_ALIGN_WORDS
+    tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
+    nflag = n_items + H * P + 1
+    xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
+    q_start, q_end = struct.unpack_from("<2q" if width == 8 else "<2i", data, q * width)
+    return ZxLaunch(
+        name,
+        grid,
+        n_items,
+        zw,
+        tcap,
+        max(16, n_items * tcap * ZX_T_TILE_BYTES),
+        xs + H * P * ZX_XSLOT_BYTES,
+        tw0,
+        4 * nflag,
+        q,
+        zw + bytes(4 * at - len(zw)) + bytes(words),
+        at,
+        q_start,
+        q_end,
+        ident,
+    )
+
+
+# the native zx_route and v6_zx_launch of the loaded chooser (resolved once; None without it)
+_ZX_NATIVE_ROUTE: list = []
+
+
+def _zx_native_route(native):
+    """``(zx_route, v6_zx_launch)`` of the native chooser ``native`` (each None where it has none)."""
+    if native is None:
+        return None, None
+    if not _ZX_NATIVE_ROUTE or _ZX_NATIVE_ROUTE[0] is not native:
+        _ZX_NATIVE_ROUTE[:] = [
+            native,
+            (getattr(native, "zx_route", None), getattr(native, "v6_zx_launch", None)),
+        ]
+    return _ZX_NATIVE_ROUTE[1]
+
+
+# the item table's first byte in v6_zx_launch's result, and the size of its last words (the C program's launch header)
+_ZX_JOINT_AT = _ZX_ROUTE_HEAD.size + _ZX_NATIVE_HEADER.size
+_V6_NATIVE_TAIL = _V6_NATIVE_HEADER.size
+# the first byte of a routed launch's joint table (``ZxLaunch.joint``, a view) in the bytes it views (its ``obj``)
+ZX_JOINT_BYTE = _ZX_JOINT_AT
+
+# the native upload of an item table (``v6_upload``: one host call for the copy and its wait), resolved once
+_V6_UPLOAD: list = []
+
+
+def v6_upload():
+    """The native chooser's ``v6_upload(dst, src, offset, nbytes, device, stream)``, or None without it."""
+    native = _v6_native_module()
+    if not _V6_UPLOAD or _V6_UPLOAD[0] is not native:
+        _V6_UPLOAD[:] = [
+            native,
+            getattr(native, "v6_upload", None) if native is not None else None,
+        ]
+    return _V6_UPLOAD[1]
+
+
+def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):
+    """The V6Launch of a routed call from the native ``v6_zx_launch`` result ``out`` (a class whose ZX table fits):
+    the plan's program built with the grid dependency wait, the C program's item words and the ZX launch over the
+    call's one item table (copied once out of ``out``: the ZX table's words, zeros, the C program's words from word
+    ``at``; the ZxLaunch's ``words`` a view of its first words); None when the plan's program has no routed twin
+    (then the caller plans the C program alone)."""
+    end = len(out) - _V6_NATIVE_TAIL
+    cand, split, grid, count, ncw = _V6_NATIVE_HEADER.unpack_from(out, end)
+    split, kflags, _taken = _V6_SPLIT_WORD[split]
+    _v6_check_grid(grid, sm)
+    program = builds.get(split)
+    twin = _ZX_C_PROGRAMS.get(program) if program is not None else None
+    if twin is None:
+        return None
+    zgrid, n_items, tcap, P, nzx = _ZX_NATIVE_HEADER.unpack_from(
+        out, _ZX_ROUTE_HEAD.size
+    )
+    # the item table: a view of the result (no copy; the ZX table's words and the C program's words views of it)
+    joint = memoryview(out)[_ZX_JOINT_AT:end]
+    at = (len(joint) - 4 * ncw) // 4
+    words = joint[4 * at :]
+    tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
+    nflag = n_items + H * P + 1
+    xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
+    q_start, q_end = struct.unpack_from("<2q" if width == 8 else "<2i", data, q * width)
+    zx = ZxLaunch(
+        _ZX_PROGRAMS[arch][_zx_key(cls)],
+        zgrid,
+        n_items,
+        joint[: 4 * nzx],
+        tcap,
+        max(16, n_items * tcap * ZX_T_TILE_BYTES),
+        xs + H * P * ZX_XSLOT_BYTES,
+        tw0,
+        4 * nflag,
+        q,
+        joint,
+        at,
+        q_start,
+        q_end,
+        ("zx", *key, cls),
+        zx_probe_bound(arch, cls),
+    )
+    return V6Launch(
+        twin,
+        V6_PLAN_CANDIDATES[cand] + "/zx",
+        split,
+        grid,
+        count,
+        words,
+        None,
+        0,
+        0,
+        kflags,
+        zx,
+    )
+
+
+def zx_launch(
+    arch: str, H: int, sm: int, q: int, data: bytes, width: int, total: int, cls
+) -> ZxLaunch | None:
+    """The ZX program's launch of a routed call (``data``: the host offsets, ``width`` bytes each; cached; None when
+    the class's layout does not fit): the seg0 rows and 1-token rows on the first NB CTAs (at most two rows each),
+    then one ZI row per CTA; the chain splits on each unit's first ZI CTAs; the correction tiles of the class's
+    schedule. The native chooser's ``zx_table`` builds the table when it is loaded (bit for bit ``_zx_table``)."""
+    key = (arch, H, sm, q, data, width, total, cls)
+    hit = _ZX_TABLES.get(key, _ZX_TABLES)
+    if hit is not _ZX_TABLES:
+        return hit
+    res = None
+    name = _ZX_PROGRAMS.get(arch, {}).get(_zx_key(cls))
+    native = _v6_native_module()
+    if name is not None and native is not None and hasattr(native, "zx_table"):
+        out = native.zx_table(
+            data,
+            width,
+            q,
+            H,
+            sm,
+            total,
+            _ZX_CLASS_WORDS.pack(*cls),
+            _ZX_RATE_WORDS[arch],
+        )
+        if len(out):
+            grid, n_items, tcap, P, nwords = _ZX_NATIVE_HEADER.unpack_from(out)
+            res = _zx_result(name, H, q, grid, n_items, tcap, P, bytes(out[4 * 5 :]))
+    elif name is not None:
+        cu = tuple(array.array("q" if width == 8 else "i", data))
+        res = _zx_table(name, arch, H, sm, q, cu, total, cls)
+    if res is not None:
+        q_start, q_end = struct.unpack_from(
+            "<2q" if width == 8 else "<2i", data, q * width
+        )
+        res = res._replace(q_start=q_start, q_end=q_end)
+    if len(_ZX_TABLES) >= 256:
+        _ZX_TABLES.pop(next(iter(_ZX_TABLES)))
+    _ZX_TABLES[key] = res
+    return res
+
+
+_ZX_CLASS_WORDS = struct.Struct("<12q")
+
+
+def _zx_rate_words(arch: str) -> bytes:
+    """The native zx words of ``arch``: the 6 rate words, then per ZX_MI_ENDS entry of the arch [heads, least length,
+    most length, least 1-token count, SM count, first block count, n, the n end times' float64 bits]."""
+    words = struct.pack("<6q", *ZX_RATES[arch], ZX_MLOAD_MILLI, ZX_PUB_MILLI)
+    for (a, *key), (b0, ends) in ZX_MI_ENDS.items():
+        if a == arch:
+            words += struct.pack(f"<7q{len(ends)}d", *key, b0, len(ends), *ends)
+    return words
+
+
+_ZX_RATE_WORDS = {arch: _zx_rate_words(arch) for arch in ZX_RATES}
+
+
+def _zx_tiles(ub, grid: int, roles, P: int, cls, sg_free=None, ready=None):
+    """Each CTA's correction tile words (u << 21 | (nb - 1) << 20 | p << 12 | b: nb = 1 or 2 blocks of segment p from
+    block b) of the class's schedule; ``ub`` the (p, u, blocks) of every unit's ZI segments in (p, u) order."""
+    sched, tau, sigma, run = (
+        cls[8],
+        cls[9] / 1000,
+        cls[10] / 1000,
+        max(1, cls[11] % ZX_MI),
+    )
+    per: list[list[int]] = [[] for _ in range(grid)]
+    if sched == ZX_SCHED_RR:
+        ctas = [c for c in range(grid) if roles[c] < 0] or list(range(grid))
+        i = 0
+        for p, u, nblk in ub:
+            for b in range(0, nblk, 2):
+                per[ctas[(i // run) % len(ctas)]].append(
+                    (u << 21) | ((min(2, nblk - b) - 1) << 20) | (p << 12) | b
+                )
+                i += 1
+        return per
+    groups = []
+    for p, u, nblk in ub:
+        g = []
+        for b in range(0, nblk, 2):
+            g.append((u << 21) | ((min(2, nblk - b) - 1) << 20) | (p << 12) | b)
+            if len(g) == run:
+                groups.append(
+                    (p * sigma if sched == ZX_SCHED_LS else ready[p], p, u, g)
+                )
+                g = []
+        if g:
+            groups.append((p * sigma if sched == ZX_SCHED_LS else ready[p], p, u, g))
+    if sched == ZX_SCHED_LS:
+        free = [((P - 1) * sigma if roles[c] >= 0 else 0.0) for c in range(grid)]
+    else:
+        groups.sort(key=lambda x: (x[0], x[1], x[2]))
+        free = list(sg_free)
+    # each group to the CTA that can start it first (least max(free, ready), then the lowest index)
+    for rd, _p, _u, g in groups:
+        best, c = None, 0
+        for k in range(grid):
+            v = free[k] if free[k] > rd else rd
+            if best is None or v < best:
+                best, c = v, k
+        free[c] = best + tau * len(g)
+        per[c] += g
+    return per
+
+
+def _zx_mi_fill(E: float, D: int, H: int, m: int, blocks: int, cls, arch: str):
+    """The multi-item layout at end time ``E`` (us): per unit its seg0 span and single segments' spans (real), and its
+    pieces [cta, start, end, blocks] in the D double CTAs (each [0, E], at most two rows: a fill moves on after a
+    CTA's second piece), units in order, each unit's remaining blocks after its seg0 and m staggered single segments;
+    None when the pieces do not fit in D CTAs. The pieces' count per unit sets its segment count (m + pieces) and so
+    its stagger: up to four passes until the counts repeat."""
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * (cls[6] / 1000)
+    sg = cls[7] / 1000
+    npieces = [1] * H
+    for _ in range(4):
+        out: list[tuple[float, list[float]]] = []
+        need: list[float] = []
+        for h in range(H):
+            mh = m + npieces[h]
+            s0 = max(0.0, (E - (mh - 1) * sg - C0) / B0)
+            singles = [max(0.0, (E - (mh - p) * sg - C1) / B1) for p in range(1, m + 1)]
+            tot = s0
+            for v in singles:
+                tot += v
+            need.append(blocks - tot)
+            out.append((s0, singles))
+        pieces: list[list[list[float]]] = [[] for _ in range(H)]
+        j, t = 0, 0.0
+        for h in range(H):
+            rem = need[h]
+            while rem > 1e-9:
+                if j >= D:
+                    return None
+                avail = E - t - C1
+                if avail <= 0:
+                    j, t = j + 1, 0.0
+                    continue
+                take = min(rem, avail / B1)
+                end = t + C1 + take * B1
+                pieces[h].append([j, t, end, take])
+                rem -= take
+                second = t > 0
+                t = end
+                if second or E - t - C1 <= 1e-6:
+                    j, t = j + 1, 0.0
+        counts = [max(1, len(pc)) for pc in pieces]
+        if counts == npieces:
+            break
+        npieces = counts
+    return out, pieces
+
+
+def _zx_mi_end(D: int, H: int, m: int, blocks: int, cls, arch: str) -> float | None:
+    """The least end time (us) whose multi-item fill fits, within ZX_MI_BRACKET / 2^ZX_MI_BISECT: from hi, the end time
+    of seg0 and m single segments without double CTAs plus 1 us (raised by the bracket until the fill fits), lo a
+    bracket below it (lowered by the bracket while the fill fits), then ZX_MI_BISECT bisection steps; None when no
+    end time up to 64 brackets above fits."""
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * (cls[6] / 1000)
+    sg = cls[7] / 1000
+    num = blocks + (m * sg + C0) / B0
+    for p in range(1, m + 1):
+        num += ((m + 1 - p) * sg + C1) / B1
+    hi = num / (1.0 / B0 + m / B1) + 1.0
+    k = 0
+    while _zx_mi_fill(hi, D, H, m, blocks, cls, arch) is None:
+        hi += ZX_MI_BRACKET
+        k += 1
+        if k > 64:
+            return None
+    lo = hi - ZX_MI_BRACKET
+    while lo > 1.0 and _zx_mi_fill(lo, D, H, m, blocks, cls, arch) is not None:
+        hi, lo = lo, lo - ZX_MI_BRACKET
+    for _ in range(ZX_MI_BISECT):
+        mid = (lo + hi) / 2
+        if _zx_mi_fill(mid, D, H, m, blocks, cls, arch) is None:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _zx_table_mi(
+    name: str, arch: str, H: int, sm: int, q: int, cu: Sequence[int], total: int, cls
+) -> ZxLaunch | None:
+    """The multi-item layout (ZX_MI) of a call of one sequence: grid = SM count, CTAs 0 .. D-1 the doubles (rows c
+    and grid + c), then the seg0 rows, then each unit's m single ZI rows; unit u's segments: seg0, its singles
+    (staggered ends), then its pieces (first rows before second rows). The least end time E whose fill fits
+    (``_zx_mi_end``), spans rounded half to even (at least ZX_MI_MIN_SPAN blocks a ZI segment; the
+    rounding absorbed by the singles in turn), the correction tiles of each (unit, segment) in groups of ``run``
+    tiles in readiness order (the item done times and the chain's model), each to the CTA that can start it first.
+    None when the layout does not fit (the caller takes the one-row layout)."""
+    ns = cls[5]
+    clamp = [min(max(int(c), 0), total) for c in cu]
+    s0tok = clamp[q]
+    length = max(clamp[q + 1], s0tok) - s0tok
+    blocks = -(-length // 64)
+    K = sm - H
+    m = K // H
+    D = K - H * m
+    if D == 0 or m < ns + 1:
+        return None
+    b0, ends = ZX_MI_ENDS.get((arch, *cls[:4], sm), (0, ()))
+    if b0 <= blocks < b0 + len(ends):
+        hi = ends[blocks - b0]
+    else:
+        hi = _zx_mi_end(D, H, m, blocks, cls, arch)
+    if hi is None:
+        return None
+    fill = _zx_mi_fill(hi, D, H, m, blocks, cls, arch)
+    if fill is None:
+        return None
+    out, pieces = fill
+    used = [pc[0] for ph in pieces for pc in ph]
+    if not used:
+        return None
+    D = 1 + max(used)
+    grid = D + H + H * m
+    if grid > sm:
+        return None
+    # integer spans per unit: seg0, the singles, the pieces (first pieces, then second pieces)
+    spans_u: list[list[int]] = []
+    cuts_u: list[list[int]] = []
+    pcs_u: list[list[list[float]]] = []
+    for h in range(H):
+        s0, singles = out[h]
+        pcs = sorted(pieces[h], key=lambda x: (x[1] > 0, x[0]))
+        spans = (
+            [max(1, round(s0))]
+            + [max(ZX_MI_MIN_SPAN, round(v)) for v in singles]
+            + [max(ZX_MI_MIN_SPAN, round(pc[3])) for pc in pcs]
+        )
+        diff = blocks - sum(spans)
+        k = 1
+        while diff != 0:
+            i = 1 + (k % m)
+            step = 1 if diff > 0 else -1
+            if spans[i] + step >= ZX_MI_MIN_SPAN:
+                spans[i] += step
+                diff -= step
+            k += 1
+            if k > 64 * blocks:
+                return None
+        cuts = [0]
+        for v in spans[:-1]:
+            cuts.append(cuts[-1] + v)
+        spans_u.append(spans)
+        cuts_u.append(cuts)
+        pcs_u.append(pcs)
+    # rows and each (unit, segment)'s row
+    rows: list[tuple[int, int, int, int] | None] = [None] * grid
+    extra: list[tuple[int, int, int, int] | None] = [None] * D
+    seg_row: dict[tuple[int, int], int] = {}
+    for h in range(H):
+        spans, cuts, pcs = spans_u[h], cuts_u[h], pcs_u[h]
+        rows[D + h] = (q, h | ZX_S0_BIT, 0, spans[0])
+        seg_row[(h, 0)] = D + h
+        for p in range(1, m + 1):
+            r = D + H + h * m + p - 1
+            rows[r] = (q, h | ZX_ZI_BIT, cuts[p], spans[p])
+            seg_row[(h, p)] = r
+        for k, pc in enumerate(pcs):
+            p = m + 1 + k
+            j = int(pc[0])
+            row = (q, h | ZX_ZI_BIT, cuts[p], spans[p])
+            if pc[1] <= 0:
+                if rows[j] is not None:
+                    return None
+                rows[j] = row
+                seg_row[(h, p)] = j
+            else:
+                if extra[j] is not None:
+                    return None
+                extra[j] = row
+                seg_row[(h, p)] = grid + j
+    if any(r is None for r in rows):
+        return None
+    nd = 0
+    while nd < D and extra[nd] is not None:
+        nd += 1
+    if any(extra[i] is not None for i in range(nd, D)):
+        return None
+    allrows = [r for r in rows + extra[:nd] if r is not None]  # all set (checked above)
+    n_items = len(allrows)
+    P = 1 + m + max(len(pc) for pc in pcs_u)
+    Ps = [1 + m + len(pcs_u[h]) for h in range(H)]
+    roles = [-1] * grid
+    for h in range(H):
+        for js in range(ns):
+            roles[seg_row[(h, 1 + js)]] = (h << 8) | js
+    # the model: item done times (a double CTA's first row: its own time and phi of the second's), the chain, X_p ready
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * (cls[6] / 1000)
+    done: dict[tuple[int, int], float] = {}
+    for h in range(H):
+        done[(h, 0)] = C0 + spans_u[h][0] * B0
+        for p in range(1, Ps[h]):
+            done[(h, p)] = C1 + spans_u[h][p] * B1
+    by_row = {r: k for k, r in seg_row.items()}
+    for j in range(nd):
+        ka, kb = by_row[j], by_row[grid + j]
+        da, db = done[ka], done[kb]
+        done[ka] = da + ZX_MI_PHI * db
+        done[kb] = da + db
+    ml, pub = ZX_MLOAD_MILLI / 1000, ZX_PUB_MILLI / 1000
+    sig = cls[10] / 1000
+    ready: dict[tuple[int, int], float] = {}
+    chain_end: list[float] = []
+    for h in range(H):
+        a = max(done[(h, 0)], done[(h, 1)]) + ml
+        for p in range(1, Ps[h]):
+            nxt = done[(h, p + 1)] if p + 1 < Ps[h] else 0.0
+            ready[(h, p)] = max(a, nxt) + pub
+            a = max(a, nxt) + sig
+        chain_end.append(a)
+    free = [0.0] * grid
+    for (h, p), r in seg_row.items():
+        c = r % grid
+        free[c] = max(free[c], done[(h, p)])
+    for c in range(grid):
+        if roles[c] >= 0:
+            free[c] = max(free[c], chain_end[roles[c] >> 8] + 1.0)
+    tau, run = cls[9] / 1000, max(1, cls[11] % ZX_MI)
+    groups = []
+    for h in range(H):
+        for p in range(1, Ps[h]):
+            nblk = spans_u[h][p]
+            ntile = (nblk + 1) // 2
+            for t0 in range(0, ntile, run):
+                g = [
+                    (h << 21) | ((min(2, nblk - 2 * t) - 1) << 20) | (p << 12) | (2 * t)
+                    for t in range(t0, min(ntile, t0 + run))
+                ]
+                groups.append((ready[(h, p)], p, h, g))
+    groups.sort(key=lambda x: (x[0], x[1], x[2]))
+    per: list[list[int]] = [[] for _ in range(grid)]
+    for rd, _p, _u, g in groups:
+        best, c = None, 0
+        for k in range(grid):
+            v = free[k] if free[k] > rd else rd
+            if best is None or v < best:
+                best, c = v, k
+        free[c] = best + tau * len(g)
+        per[c] += g
+    tcap = 3 * max(max(spans_u[h][1:]) for h in range(H))
+    tiles, toffs = [], [0]
+    for c in range(grid):
+        for w in per[c]:
+            u, nb, p, b = w >> 21, ((w >> 20) & 1) + 1, (w >> 12) & 255, w & 4095
+            it = seg_row[(u, p)]
+            tok = (cuts_u[u][p] + b) * 64
+            nv = max(0, min(nb * 64, length - tok))
+            tiles += [w, it * tcap + b, s0tok + tok, (nv << 8) | u]
+        toffs.append(len(tiles) // 4)
+    tail = [H, ns, len(tiles) // 4, P]
+    for h in range(H):
+        tail += [seg_row[(h, 0)], seg_row[(h, 1)], Ps[h]]
+    tail += tiles + toffs + roles
+    for h in range(H):
+        tail += [seg_row[(h, p)] if p < Ps[h] else 0 for p in range(1, P + 1)]
+    words = (
+        [x for row in allrows for x in row]
+        + [len(cu) - 1, *(int(c) for c in cu)]
+        + tail
+    )
+    return _zx_result(
+        name, H, q, grid, n_items, tcap, P, array.array("i", words).tobytes()
+    )
+
+
+def _zx_table(
+    name: str, arch: str, H: int, sm: int, q: int, cu: Sequence[int], total: int, cls
+) -> ZxLaunch | None:
+    """``zx_launch`` in Python (the reference of the native ``zx_table``)."""
+    if cls[11] & ZX_MI and len(cu) == 2:
+        res = _zx_table_mi(name, arch, H, sm, q, cu, total, cls)
+        if res is not None:
+            return res
+    ns = cls[5]
+    N = len(cu) - 1
+    clamp = [min(max(int(c), 0), total) for c in cu]
+    s0 = clamp[q]
+    length = max(clamp[q + 1], s0) - s0
+    ones_seqs = [s for s in range(N) if s != q]
+    d = len(ones_seqs)
+    nbase = H * (1 + d)
+    NB = max(H, (nbase + 1) // 2)
+    P = 1 + (sm - NB) // H
+    blocks = -(-length // 64)
+    lay = _zx_layout(blocks, P, cls, arch)
+    if lay is None:
+        return None
+    ab, segs = lay
+    P = 1 + len(segs)
+    if P < 2 or ns > P - 1:
+        return None
+    S = NB - H
+    ones = [(s, h, 0, 1) for s in ones_seqs for h in range(H)]
+    first = [(q, h | ZX_S0_BIT, 0, ab) for h in range(H)] + ones[:S]
+    rest = ones[S:]
+    zi = [(q, h | ZX_ZI_BIT, cut, span) for h in range(H) for (cut, span) in segs]
+    rows = first + zi
+    grid = len(rows)
+    if grid > sm or len(rest) > NB:
+        return None
+    rows = rows + rest
+    roles = [-1] * grid
+    units = []
+    for h in range(H):
+        z0 = NB + h * (P - 1)
+        units.append((h, z0, P))
+        for js in range(ns):
+            roles[z0 + js] = (h << 8) | js
+    ub = [(p, u, segs[p - 1][1]) for p in range(1, P) for u in range(H)]
+    if cls[8] == ZX_SCHED_SG:
+        f, a, r = _zx_sg_model(ab, segs, cls, arch)
+        free = [5.0] * grid
+        for h in range(H):
+            free[h] = f[0]
+            for p in range(1, P):
+                free[NB + h * (P - 1) + p - 1] = f[p]
+        for c in range(grid):
+            if roles[c] >= 0:
+                free[c] = a[P] + 1.0
+        per = _zx_tiles(ub, grid, roles, P, cls, free, r)
+    else:
+        per = _zx_tiles(ub, grid, roles, P, cls)
+    tcap = 3 * max(sp for _, sp in segs)
+    tiles, toffs = [], [0]
+    for c in range(grid):
+        for w in per[c]:
+            u, nb, p, b = w >> 21, ((w >> 20) & 1) + 1, (w >> 12) & 255, w & 4095
+            it = units[u][1] + p - 1
+            tok = (segs[p - 1][0] + b) * 64
+            nv = max(0, min(nb * 64, length - tok))
+            tiles += [w, it * tcap + b, s0 + tok, (nv << 8) | u]
+        toffs.append(len(tiles) // 4)
+    tail = [
+        H,
+        ns,
+        len(tiles) // 4,
+        P,
+        *(x for un in units for x in un),
+        *tiles,
+        *toffs,
+        *roles,
+        # the item list: unit u's segment p item at u P + p - 1 (consecutive rows here)
+        *(
+            z0 + p - 1 if p < P else 0
+            for (_h, z0, _P) in units
+            for p in range(1, P + 1)
+        ),
+    ]
+    words = [x for row in rows for x in row] + [N, *(int(c) for c in cu)] + tail
+    return _zx_result(
+        name, H, q, grid, len(rows), tcap, P, array.array("i", words).tobytes()
+    )
+
+
+# ---- END ZX ROUTE ----
+
+
+def v6_householders(arch: str) -> frozenset[int]:
     """The ``num_householder`` values the Blackwell prefill programs of ``arch`` build for (the body reads ``n`` as
     a build constant)."""
 
-    return {
-        int(MODULES[name]["build"]["householders"]) for name in _v6_route_names(arch)
-    }
+    return _v6_route_info(arch)[3]
 
 
 def selected_v6_module(
@@ -21595,6 +27678,8 @@ def run_module(
     device_index: int,
     tiles: int | None = None,
     sm_count: int | None = None,
+    arch: str | None = None,
+    stream: int | None = None,
 ) -> None:
     """Launch one exported module with logical argument ``values``.
 
@@ -21602,27 +27687,70 @@ def run_module(
     ``PREFILL_LOGICAL_TENSORS`` / ``PREFILL_LOGICAL_SCALARS`` (prefill) to tensors and Python scalars; the module
     record maps its kernel parameter names onto that vocabulary.  The launch grid follows the module's recorded
     grid rule (``launch_grid``: ``batch`` rows of ``heads`` state heads, or ``tiles`` persistent tiles on a device of
-    ``sm_count`` SMs) and the kernel runs on the current torch stream.
+    ``sm_count`` SMs) and the kernel runs on the current torch stream.  ``arch``: the device's exported architecture
+    when the caller has it (else ``device_arch``); ``stream``: the raw handle of the current torch stream of the
+    device when the caller has it (else read from torch).
     """
 
     record = MODULES[name]
-    logical = record["logical"]
     grid = launch_grid(record, batch, heads, tiles=tiles, sm_count=sm_count)
-    grid_values = {"grid_x": grid[0], "grid_y": grid[1], "grid_z": grid[2]}
     args = []
-    for kind, key in record["arg_plan"]:
-        if kind == "grid":
-            args.append(grid_values[key])
-            continue
-        logical_name = logical[key]
-        if logical_name not in values:
-            raise ValueError(
-                f"module {name} needs {logical_name!r} (kernel parameter {key!r})"
-            )
-        args.append(values[logical_name])
-    module = load(name, device_arch(device_index))
-    with tvm_ffi.use_torch_stream():
-        getattr(module, record["ffi_entry"])(*args)
+    for at, key in _arg_plan(name):
+        if at >= 0:
+            args.append(grid[at])
+        elif key in values:
+            args.append(values[key])
+        else:
+            raise ValueError(f"module {name} needs {key!r}")
+    entry = _entry(name, arch if arch is not None else device_arch(device_index))
+    if stream is None:
+        with tvm_ffi.use_torch_stream():
+            entry(*args)
+        return
+    with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
+        entry(*args)
+
+
+# per record: its arguments in kernel order, each (grid axis, "") or (-1, logical name); and the loaded entry of each
+# (record, arch). Constants of the records and of the loaded libraries (as ``load``), not of any call.
+_ARG_PLANS: dict[str, tuple[tuple[int, str], ...]] = {}
+_ENTRIES: dict[tuple[str, str], Any] = {}
+_GRID_AXES = {"grid_x": 0, "grid_y": 1, "grid_z": 2}
+
+
+def _arg_plan(name: str) -> tuple[tuple[int, str], ...]:
+    plan = _ARG_PLANS.get(name)
+    if plan is None:
+        record = MODULES[name]
+        logical = record["logical"]
+        plan = _ARG_PLANS[name] = tuple(
+            (_GRID_AXES[key], "") if kind == "grid" else (-1, logical[key])
+            for kind, key in record["arg_plan"]
+        )
+    return plan
+
+
+def _entry(name: str, arch: str) -> Any:
+    entry = _ENTRIES.get((name, arch))
+    if entry is None:
+        entry = _ENTRIES[(name, arch)] = getattr(
+            load(name, arch), MODULES[name]["ffi_entry"]
+        )
+    return entry
+
+
+# the tvm-ffi device of each CUDA device index (a per-process constant)
+_FFI_CUDA_DEVICES: dict[int, Any] = {}
+
+
+def ffi_cuda_device(device_index: int) -> Any:
+    """The tvm-ffi device of CUDA device ``device_index`` (cached)."""
+    ffi_device = _FFI_CUDA_DEVICES.get(device_index)
+    if ffi_device is None:
+        ffi_device = _FFI_CUDA_DEVICES[device_index] = tvm_ffi.device(
+            f"cuda:{device_index}"
+        )
+    return ffi_device
 
 
 __all__ = [
@@ -21639,6 +27767,7 @@ __all__ = [
     "PREFILL_FLAGS",
     "PREFILL_LOGICAL_SCALARS",
     "PREFILL_LOGICAL_TENSORS",
+    "PREFILL_LONG_FLAG",
     "PREFILL_ROUTE",
     "PREFILL_SPLIT_FLAG",
     "PREFILL_STATE_DTYPES",
@@ -21646,6 +27775,7 @@ __all__ = [
     "ROUTE_BODIES",
     "ROUTE_BODY_P3",
     "ROUTE_BODY_V6",
+    "SM90_V6_MAX_SEQ_LEN",
     "STATE_ALIGNMENT_BYTES",
     "STATE_DTYPES",
     "STATE_STRIDE_ELEMENTS",
@@ -21691,6 +27821,7 @@ __all__ = [
     "prefill_v6_plan_choice",
     "prefill_v6_plan_reference",
     "prefill_v6_plan_scenarios",
+    "prefill_v6_record_cuts",
     "prefill_v6_record_plan",
     "prefill_v6_sm90_plan",
     "route_applies",

@@ -785,6 +785,31 @@ def run_pr(client, number):
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(summary)
+        if result.reason in {"unknown", "evidence_error"}:
+            # The details check can be overwritten by a later evaluation. Keep
+            # bounded, credential-redacted diagnostics with this run's logs.
+            secrets = (
+                os.getenv("GH_TOKEN"),
+                os.getenv("GITHUB_TOKEN"),
+                os.getenv("INFERENCE_API_KEY"),
+            )
+            diagnostic = {
+                "pr": number,
+                "verdict": result.reason,
+                "reason": _public_prose(result.summary, secrets, limit=800),
+                "attempts": [
+                    {
+                        "effort": _public_prose(
+                            item.get("effort", ""), secrets, limit=30
+                        ),
+                        "error": _public_prose(
+                            item.get("error", ""), secrets, limit=300
+                        ),
+                    }
+                    for item in (result.analysis or {}).get("analysis_attempts", [])[:2]
+                ],
+            }
+            print("Bot gate diagnostic: " + json.dumps(diagnostic, ensure_ascii=True))
         print(f"PR #{number}: {result.reason} ({result.conclusion})")
         if not retry or attempt == 1:
             return result

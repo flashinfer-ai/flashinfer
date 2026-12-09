@@ -703,7 +703,7 @@ def test_nvfp4_batch_invariant_independent_reference(
         assert error.item() < 0.02
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("provider", ("legacy", "standard", "genphase"))
 @pytest.mark.parametrize("early", (False, True))
 def test_nvfp4_batch_invariant_expert_parallel(provider, early, request, _ieee_matmul):

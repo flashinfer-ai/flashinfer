@@ -222,7 +222,8 @@ def recurrent_kda(
     kernel. The Cake backend includes a generated two-stage BT=16
     prepare/chain portfolio with device- and shape-specific S7/S8/S9 pipeline
     selection. ``backend="auto"`` selects between CuTe DSL and cuDNN for supported
-    plain prefill contracts and keeps Cake as the feature-complete fallback; use
+    plain prefill contracts, keeps Cake as the feature-complete fallback, and
+    raises ``ValueError`` for a plain prefill that no backend supports; use
     ``backend="cake"`` to select and benchmark the generated portfolio
     explicitly, and ``backend="cudnn"`` to run cuDNN's fused SM100 engine.
     Automatic cuDNN selection preserves the native route's Q/K normalization
@@ -440,7 +441,9 @@ def recurrent_kda(
             selects other architecture-appropriate CuTe DSL kernels for
             supported ordinary multi-token prefill, including the SM120
             backend and SM100-family state checkpoints, and otherwise falls
-            back to an exported frozen Cake specialization.
+            back to an exported frozen Cake specialization. A multi-token
+            prefill that none of these backends supports raises
+            ``ValueError``; it does not reach the one-token decode kernels.
             ``"cake"``, ``"small-bh"``, and ``"cute-dsl"`` select those backends
             strictly. The Cake prefill path chooses among direct, persistent,
             small-BH, and two-stage BT16 schedules from the input shape and
@@ -453,7 +456,9 @@ def recurrent_kda(
             ``"cudnn"`` runs cuDNN's fused SM100 linear-attention engine
             through :func:`flashinfer.cudnn.cudnn_recurrent_kda`, and raises
             ``NotImplementedError`` carrying the reason when that engine cannot
-            serve the call. It covers
+            serve the call. Its in-kernel gate has the bounded sigmoid form
+            only, so ``use_gate_in_kernel=True`` with ``lower_bound=None``
+            raises ``ValueError``. It covers
             ordinary multi-token prefill only: no speculative decode, no
             ``initial_state_source``, no state checkpoints. With a cuDNN frontend
             supporting state pools, ``ssm_state_indices`` reads and updates the
@@ -870,6 +875,10 @@ def recurrent_kda(
     )
     cudnn_auto = (
         auto_prefill
+        # The substitution runs cuDNN's in-kernel bounded gate only
+        # (lower_bound * sigmoid(...)); it has no unbounded softplus form.
+        and use_gate_in_kernel
+        and lower_bound is not None
         and _prefer_cudnn_kda_prefill(q, initial_state, cu_seqlens)
         and _cudnn_kda_prefill_available()
     )
@@ -1054,6 +1063,30 @@ def recurrent_kda(
                 **sm120_prefill_kwargs
             )
 
+    flash_kda_eligibility_kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=initial_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=use_gate_in_kernel,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=ssm_state_indices,
+        num_spec_tokens=num_spec_tokens,
+        num_accepted_tokens=num_accepted_tokens,
+        output=output,
+        initial_state_source=initial_state_source,
+        initial_state_indices=initial_state_indices,
+        beta_is_logit=beta_is_logit,
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+    )
     try_cute_dsl_prefill = backend in ("auto", "cute-dsl")
     if try_cute_dsl_prefill and is_plain_prefill:
         cute_dsl_eligible = _kda_prefill_cute._is_cute_dsl_kda_prefill_eligible(
@@ -1129,6 +1162,14 @@ def recurrent_kda(
                 and kg_cache is None
                 else None
             )
+            if native_backend == "cake" and not (
+                _kda_prefill._flash_kda_prefill_is_eligible(
+                    **flash_kda_eligibility_kwargs
+                )
+            ):
+                # Cake does not read every layout CuTe DSL does (for example a
+                # token-strided V), so keep the eligible CuTe DSL launch.
+                native_backend = None
             if (
                 native_backend == "cute-dsl-persistent"
                 and -5.0 <= float(lower_bound) < 0.0
@@ -1199,30 +1240,7 @@ def recurrent_kda(
         )
         and backend != "cute-dsl"
         and checkpoint_state_indices is None
-        and _kda_prefill._flash_kda_prefill_is_eligible(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            initial_state=initial_state,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            use_gate_in_kernel=use_gate_in_kernel,
-            lower_bound=lower_bound,
-            cu_seqlens=cu_seqlens,
-            ssm_state_indices=ssm_state_indices,
-            num_spec_tokens=num_spec_tokens,
-            num_accepted_tokens=num_accepted_tokens,
-            output=output,
-            initial_state_source=initial_state_source,
-            initial_state_indices=initial_state_indices,
-            beta_is_logit=beta_is_logit,
-            state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=checkpoint_cu_starts,
-            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
-        )
+        and _kda_prefill._flash_kda_prefill_is_eligible(**flash_kda_eligibility_kwargs)
     )
     if (
         backend in ("auto", "cake")
@@ -1289,6 +1307,18 @@ def recurrent_kda(
         )
     # An explicit small-BH request either returned or raised in prefill dispatch.
     assert backend != "small-bh"
+    if is_plain_prefill:
+        # The decode kernels advance one token per sequence, so a packed
+        # multi-token call would return wrong outputs instead of failing.
+        raise ValueError(
+            f"backend={backend!r} found no prefill backend for this "
+            "recurrent_kda multi-token prefill contract "
+            f"(initial_state dtype {getattr(initial_state, 'dtype', None)}, "
+            f"lower_bound={lower_bound!r}, "
+            f"use_gate_in_kernel={use_gate_in_kernel}, "
+            f"beta_is_logit={beta_is_logit}, "
+            f"use_qk_l2norm_in_kernel={use_qk_l2norm_in_kernel})"
+        )
     return _kda_decode._dispatch_recurrent_kda_decode(
         q=original_q,
         k=original_k,

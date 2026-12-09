@@ -49,6 +49,38 @@ class Sm90PullNvfp4MegaKernelBackend(Sm90PullMxfp4MegaKernelBackend):
     def kernel_name(cls) -> str:
         return "sm90_fp8_nvfp4_bf16_pull_cutedsl"
 
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> tuple[int, ...] | None:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.nvfp4_candidate_data import (
+            NVFP4_EP8_OVERRIDES,
+        )
+
+        k = self._kernel_config
+        shape = (
+            fleet_params.token_hidden_size,
+            k.intermediate_size,
+            fleet_params.num_experts,
+            k.top_k,
+        )
+        if k.nvfp4_kperm != 64 or shape not in NVFP4_EP8_OVERRIDES:
+            return None
+        return super().default_workspace_capacities(fleet_params)
+
+    def _eager_flat_builder(self, frontend: Any, transformed_weights: Any) -> Any:
+        """Only with one FC1 schedule for every launch and weights whose
+        K-permutation is the configured one."""
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_nvfp4
+
+        if (
+            not frontend._nvfp4_schedule_is_fixed()
+            or type(transformed_weights) is not TransformedMegaWeights
+            or type(transformed_weights.nvfp4_kperm) is not int
+            or transformed_weights.nvfp4_kperm != self._kernel_config.nvfp4_kperm
+        ):
+            return None
+        return hopper_nvfp4._build_nvfp4_inputs
+
     def _knob_resolver_kwargs(self) -> dict[str, Any]:
         k = self._kernel_config
         return {

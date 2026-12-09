@@ -1568,6 +1568,12 @@ __host__ __device__ constexpr static U arrayConvert(T const& input) {
 
 constexpr static int EXPAND_THREADS_PER_BLOCK = 256;
 
+// Pre-quantized NVFP4 row expansion: FP4 values in one 16-byte vector, and the scale factors (SFs)
+// of one K group of the 128x4 swizzled SF atom (these 4 SFs are contiguous, so one 4-byte access
+// moves a group).
+constexpr static int kFp4ElemsPerVec = 32;
+constexpr static int kSfsPerGroup = 4;
+
 template <class InputActivationsType, class ExpandedActivationsType,
           TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType BlockScalingType,
           bool PRE_QUANT_AWQ, bool DISABLE_FP4_QUANT_FAST_MATH = false,
@@ -1603,11 +1609,11 @@ __global__ void expandInputRowsKernel(
       std::is_same_v<ExpandedActivationsType, Fp4Type> &&
       BlockScalingType == TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4 &&
       !PRE_QUANT_AWQ;
-  constexpr bool is_nvfp4_input = is_nvfp4 && std::is_same_v<InputActivationsType, Fp4Type>;
-  constexpr bool need_nvfp4_quant = is_nvfp4 && !is_nvfp4_input;
+  static_assert(!std::is_same_v<InputActivationsType, Fp4Type>,
+                "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernel");
+  constexpr bool need_nvfp4_quant = is_nvfp4;
 #else
   constexpr bool is_nvfp4 = false;
-  constexpr bool is_nvfp4_input = false;
   constexpr bool need_nvfp4_quant = false;
 #endif
 
@@ -1654,11 +1660,8 @@ __global__ void expandInputRowsKernel(
 
     // Load 128-bits per thread
 
-    constexpr int64_t ELEM_PER_BYTE = is_nvfp4_input ? 2 : 1;
-    using DataElem = std::conditional_t<
-        is_nvfp4_input, uint32_t,
-        std::conditional_t<is_mxfp8_input, uint64_t,
-                           cutlass::Array<InputActivationsType, ELEM_PER_THREAD>>>;
+    using DataElem = std::conditional_t<is_mxfp8_input, uint64_t,
+                                        cutlass::Array<InputActivationsType, ELEM_PER_THREAD>>;
     using OutputElem = std::conditional_t<
         is_nvfp4, uint32_t,
         std::conditional_t<is_mxfp8, uint64_t,
@@ -1668,8 +1671,8 @@ __global__ void expandInputRowsKernel(
     int64_t const source_k_rank = unpermuted_row / num_tokens;
     int64_t const source_row = unpermuted_row % num_tokens;
 
-    auto const* source_row_ptr = reinterpret_cast<DataElem const*>(
-        unpermuted_input + source_row * hidden_size / ELEM_PER_BYTE);
+    auto const* source_row_ptr =
+        reinterpret_cast<DataElem const*>(unpermuted_input + source_row * hidden_size);
     // Cast first to handle when this is FP4
     auto* dest_row_ptr = reinterpret_cast<OutputElem*>(permuted_output) +
                          permuted_row * hidden_size / ELEM_PER_THREAD;
@@ -1818,6 +1821,198 @@ __global__ void expandInputRowsKernel(
   // straddle the inter_size boundary within valid rows.
 }
 
+#ifdef ENABLE_FP4
+static_assert(kFp4ElemsPerVec * sizeof_bits<Fp4Type>::value == 8 * static_cast<int>(sizeof(uint4)));
+static_assert(kSfsPerGroup * sizeof(TmaWarpSpecializedGroupedGemmInput::ElementSF) ==
+              sizeof(uint32_t));
+static_assert(TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4 /
+                      TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize %
+                      kSfsPerGroup ==
+                  0,
+              "The K padding of the SF rows must hold whole groups");
+
+// Row expansion for NVFP4 input that is already quantized. The expansion is a pure gather of the
+// FP4 rows and their scale factors (SFs), so it copies with few and wide accesses:
+// - Each CTA copies a contiguous run of permuted rows. All threads share the run's 16-byte vectors.
+// - Each row's source row, expert, and SF offsets are looked up once and shared via shared memory.
+// - SFs are copied a K group (4 SFs) at a time, since the SFs of one K group of the 128x4 swizzled
+//   atom are contiguous.
+// expandPrequantizedFp4RowsKernelLauncher checks the alignment this needs.
+__global__ void expandPrequantizedFp4RowsKernel(
+    Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
+    float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_tokens,
+    int64_t const hidden_size, int64_t const k, int64_t const* expert_first_token_offset,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
+    int64_t const num_experts_per_node) {
+  using ElementSF = TmaWarpSpecializedGroupedGemmInput::ElementSF;
+  constexpr int VecSize = TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize;
+  constexpr int rows_per_step = EXPAND_THREADS_PER_BLOCK;
+
+  __shared__ int64_t step_source_row[rows_per_step];
+  __shared__ int64_t step_sf_expert_offset[rows_per_step];
+  __shared__ int step_row_in_expert[rows_per_step];
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
+  int64_t const padded_hidden_size = TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
+      hidden_size, TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4);
+  int const num_sf_cols = static_cast<int>(hidden_size / VecSize);
+  int const num_padded_sf_cols = static_cast<int>(padded_hidden_size / VecSize);
+  int const sf_groups_per_row = num_padded_sf_cols / kSfsPerGroup;
+  int const vecs_per_row = static_cast<int>(hidden_size / kFp4ElemsPerVec);
+  auto const* input_vecs = reinterpret_cast<uint4 const*>(unpermuted_input);
+  auto* output_vecs = reinterpret_cast<uint4*>(permuted_output);
+  auto const input_sf_layout =
+      swizzled_input_sf ? QuantizationSFLayout::SWIZZLED_128x4 : QuantizationSFLayout::LINEAR;
+  // A LINEAR input SF row holds num_sf_cols SFs, so its groups are 4-byte aligned only if
+  // num_sf_cols is a multiple of the group size. SWIZZLED_128x4 groups always are.
+  bool const input_sf_groups_aligned = swizzled_input_sf || num_sf_cols % kSfsPerGroup == 0;
+  auto const sf_scaling_type = TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4;
+
+  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
+  int64_t const rows_per_block =
+      tensorrt_llm::common::ceilDiv(num_valid_tokens, static_cast<int64_t>(gridDim.x));
+  int64_t const row_begin = std::min(blockIdx.x * rows_per_block, num_valid_tokens);
+  int64_t const row_end = std::min(row_begin + rows_per_block, num_valid_tokens);
+
+  for (int64_t step_begin = row_begin; step_begin < row_end; step_begin += rows_per_step) {
+    int const step_rows =
+        static_cast<int>(std::min(static_cast<int64_t>(rows_per_step), row_end - step_begin));
+    __syncthreads();  // The previous step is done with the shared row tables
+    if (threadIdx.x < step_rows) {
+      int64_t const permuted_row = step_begin + threadIdx.x;
+      int64_t const unpermuted_row = permuted_row_to_unpermuted_row[permuted_row];
+      int64_t const source_row = unpermuted_row % num_tokens;
+      int64_t const expert = findTotalEltsLessThanTarget(expert_first_token_offset,
+                                                         num_experts_per_node, permuted_row + 1) -
+                             1;
+      int64_t const num_tokens_before_expert = expert_first_token_offset[expert];
+      step_source_row[threadIdx.x] = source_row;
+      step_sf_expert_offset[threadIdx.x] = getOffsetActivationSF(
+          expert, num_tokens_before_expert, padded_hidden_size, sf_scaling_type);
+      step_row_in_expert[threadIdx.x] = static_cast<int>(permuted_row - num_tokens_before_expert);
+      if (permuted_scales) {
+        int64_t const source_k_idx = source_row * k + unpermuted_row / num_tokens;
+        permuted_scales[permuted_row] = unpermuted_scales ? unpermuted_scales[source_k_idx] : 1.0f;
+      }
+    }
+    __syncthreads();
+
+    // Consecutive threads copy consecutive 16-byte vectors of the run
+    int const step_vecs = step_rows * vecs_per_row;
+    for (int index = threadIdx.x; index < step_vecs; index += EXPAND_THREADS_PER_BLOCK) {
+      int const row = index / vecs_per_row;
+      int const vec = index - row * vecs_per_row;
+      output_vecs[(step_begin + row) * vecs_per_row + vec] =
+          input_vecs[step_source_row[row] * vecs_per_row + vec];
+    }
+
+    // Consecutive threads copy the same SF group of consecutive rows, which are adjacent in the
+    // swizzled atom. SFs past hidden_size are the zero padding along K.
+    int const step_sf_groups = step_rows * sf_groups_per_row;
+    for (int index = threadIdx.x; index < step_sf_groups; index += EXPAND_THREADS_PER_BLOCK) {
+      int const sf_col = index / step_rows * kSfsPerGroup;
+      int const row = index % step_rows;
+      auto* sf_out = cvt_quant_get_sf_out_offset<ElementSF, 1>(
+          std::nullopt /* batchIdx */, step_row_in_expert[row], sf_col, std::nullopt /* numRows */,
+          num_padded_sf_cols, fc1_act_sf_flat + step_sf_expert_offset[row],
+          QuantizationSFLayout::SWIZZLED_128x4);
+      if (!sf_out) {
+        continue;
+      }
+      uint32_t sf_group = 0;
+      if (input_sf && sf_col < num_sf_cols) {
+        // num_sf_cols is the row stride of a LINEAR input SF (no K padding); SWIZZLED_128x4 rounds
+        // it up itself.
+        auto const* sf_in = cvt_quant_get_sf_out_offset<ElementSF, 1>(
+            std::nullopt /* batchIdx */, step_source_row[row], sf_col, std::nullopt /* numRows */,
+            num_sf_cols, const_cast<ElementSF*>(input_sf), input_sf_layout);
+        int const num_sfs = std::min(static_cast<int>(kSfsPerGroup), num_sf_cols - sf_col);
+        if (num_sfs == kSfsPerGroup && input_sf_groups_aligned) {
+          sf_group = *reinterpret_cast<uint32_t const*>(sf_in);
+        } else {
+          for (int i = 0; i < num_sfs; i++) {
+            sf_group |= static_cast<uint32_t>(sf_in[i]) << (8 * i);
+          }
+        }
+      }
+      *reinterpret_cast<uint32_t*>(sf_out) = sf_group;
+    }
+  }
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
+  // N-dim SF padding is intentionally omitted here as well; see expandInputRowsKernel above.
+}
+
+inline void expandPrequantizedFp4RowsKernelLauncher(
+    Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
+    float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_rows,
+    int64_t const hidden_size, int const k, int const num_experts_per_node,
+    QuantParams const& quant_params, bool const use_per_expert_act_scale,
+    int64_t* expert_first_token_offset,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
+    bool enable_pdl, cudaStream_t stream) {
+  using ElementSF = TmaWarpSpecializedGroupedGemmInput::ElementSF;
+  auto const is_aligned = [](void const* ptr, size_t alignment) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+  };
+  size_t const sf_group_bytes = kSfsPerGroup * sizeof(ElementSF);
+  TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
+                       "NVFP4 block scaling is expected for FP4xFP4");
+  // The rows were quantized before routing, so they cannot follow a per-expert scale. With one
+  // local expert, the per-expert scale is the same as a scalar one.
+  TLLM_CHECK_WITH_INFO(
+      !use_per_expert_act_scale || num_experts_per_node == 1,
+      "Pre-quantized NVFP4 MoE input cannot use a per-expert FC1 activation scale");
+  TLLM_CHECK_WITH_INFO(
+      hidden_size % kFp4ElemsPerVec == 0,
+      "Pre-quantized NVFP4 MoE input needs hidden_size to be a multiple of %d, got %lld",
+      kFp4ElemsPerVec, static_cast<long long>(hidden_size));
+  TLLM_CHECK_WITH_INFO(
+      is_aligned(unpermuted_input, sizeof(uint4)) && is_aligned(permuted_output, sizeof(uint4)),
+      "Pre-quantized NVFP4 MoE input and permuted rows must be %zu-byte aligned", sizeof(uint4));
+  TLLM_CHECK_WITH_INFO(
+      fc1_act_sf_flat && is_aligned(fc1_act_sf_flat, sf_group_bytes) &&
+          is_aligned(input_sf, sf_group_bytes),
+      "Pre-quantized NVFP4 MoE input and FC1 scale factors must be %zu-byte aligned",
+      sf_group_bytes);
+
+  auto* func = &expandPrequantizedFp4RowsKernel;
+  static int64_t const smCount = tensorrt_llm::common::getMultiProcessorCount();
+  static int32_t const maxBlocksPerSM = [&]() {
+    int numBlocks = 0;
+    check_cuda_error(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&numBlocks, func,
+                                                                   EXPAND_THREADS_PER_BLOCK, 0));
+    return numBlocks;
+  }();
+  int64_t const blocks =
+      std::min<int64_t>(smCount * maxBlocksPerSM, std::max<int64_t>(num_rows * k, 1));
+  int32_t const threads = EXPAND_THREADS_PER_BLOCK;
+
+  cudaLaunchConfig_t config;
+  config.gridDim = static_cast<unsigned int>(blocks);
+  config.blockDim = threads;
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
+  config.numAttrs = 1;
+  config.attrs = attrs;
+  cudaLaunchKernelEx(&config, func, unpermuted_input, permuted_output, unpermuted_scales,
+                     permuted_scales, permuted_row_to_unpermuted_row, num_rows, hidden_size,
+                     static_cast<int64_t>(k), expert_first_token_offset, fc1_act_sf_flat, input_sf,
+                     swizzled_input_sf, static_cast<int64_t>(num_experts_per_node));
+}
+#endif
+
 // Named functors instead of generic lambdas: the MSVC host compiler of the Windows port
 // fails on the nested generic lambdas of the original dispatch (Windows ARM64 port).
 template <class InputActivationsType, class ExpandedActivationsType>
@@ -1908,6 +2103,9 @@ void expandInputRowsKernelLauncher(
       TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
                            "NVFP4 block scaling is expected for FP4xFP4");
       TLLM_CHECK_WITH_INFO(!prequant_scales, "NVFP4 is not supported for AWQ");
+      static_assert(
+          !std::is_same_v<InputActivationsType, Fp4Type>,
+          "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernelLauncher");
       return dispatchNVFP44Over6Config(
           quant_params.fp4.nvfp4_4over6_code,
           NVFP4ExpandInputRowsKernelSelector<InputActivationsType, ExpandedActivationsType>{});
@@ -4479,15 +4677,29 @@ void CutlassMoeFCRunner<
       humming_permuted_token_selected_experts = permuted_token_selected_experts_;
       act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
     }
-    expandInputRowsKernelLauncher(
-        input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
-        permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
-        humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
-        num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
-        fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
-        (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
-        fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
-        enable_pdl, stream);
+#ifdef ENABLE_FP4
+    if constexpr (std::is_same_v<InputType, Fp4Type>) {
+      static_assert(std::is_same_v<T, Fp4Type>, "Pre-quantized NVFP4 input expands to NVFP4");
+      // Already quantized NVFP4 input: the expansion only gathers the FP4 rows and their SFs
+      expandPrequantizedFp4RowsKernelLauncher(
+          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+          permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows, hidden_size,
+          experts_per_token, num_experts_per_node, quant_params, use_per_expert_act_scale,
+          expert_first_token_offset_, fc1_fp4_act_scale_, input_sf, swizzled_input_sf, enable_pdl,
+          stream);
+    } else
+#endif
+    {
+      expandInputRowsKernelLauncher(
+          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+          permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
+          humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
+          num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
+          fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
+          (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
+          fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
+          enable_pdl, stream);
+    }
 
     int64_t* gemm_expert_first_token_offset = expert_first_token_offset_;
     // Grouped FP8 block-scale GEMMs need at least one local row. For an empty EP

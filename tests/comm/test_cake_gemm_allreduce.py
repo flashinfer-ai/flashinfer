@@ -35,6 +35,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from flashinfer.jit import cake_gemm_allreduce as loader
+from tests.comm.test_helpers.distributed import gpu_cases
 
 HIDDEN = 7168
 K_SHARD = 1536
@@ -270,7 +271,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_fused_gemm_allreduce_matches_the_all_reduced_partials(
     world_size: int, monkeypatch
 ) -> None:

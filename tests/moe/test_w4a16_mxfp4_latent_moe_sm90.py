@@ -677,15 +677,22 @@ def test_green_stream_decode_capacity_and_replay():
     inputs = (args[0][:8], *args[1:5], args[5][:8], args[6][:8])
     dst = out[:8]
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=reduced):
-        w4a16_mxfp4_latent_routed_moe(*inputs, out=dst, backend="specialized")
-    with torch.cuda.stream(reduced):
-        for sign in (-1, 1):
-            inputs[-1].neg_()
-            dst.fill_(float("nan"))
-            graph.replay()
-            torch.testing.assert_close(dst, sign * expected[:8], atol=0, rtol=0)
-    reduced.synchronize()
+    try:
+        with torch.cuda.graph(graph, stream=reduced):
+            w4a16_mxfp4_latent_routed_moe(*inputs, out=dst, backend="specialized")
+        with torch.cuda.stream(reduced):
+            for sign in (-1, 1):
+                inputs[-1].neg_()
+                dst.fill_(float("nan"))
+                graph.replay()
+                torch.testing.assert_close(dst, sign * expected[:8], atol=0, rtol=0)
+    finally:
+        # Destroy the graph exec while its green context is still alive;
+        # Python's local teardown order does not express that native lifetime.
+        try:
+            reduced.synchronize()
+        finally:
+            graph.reset()
 
 
 def _fresh_stream():

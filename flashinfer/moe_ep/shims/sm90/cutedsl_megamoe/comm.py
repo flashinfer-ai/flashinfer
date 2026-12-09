@@ -193,6 +193,11 @@ class _CompiledMega:
     # time ahead of the launch.  Built on the first launch of a key; the
     # adapted args own what ``exe_args`` points at.
     launch_exe: Optional[tuple] = None
+    # MXFP4 split reduce tail: the reducer without / with an output addend.
+    reduce_tail: Optional[Any] = None
+    reduce_tail_addend: Optional[Any] = None
+    # Kept direct-output launches (mxfp4_launch_cache.py).
+    direct_launches: Optional[dict] = None
 
 
 # Local-workspace counters that pair with persistent shared state: the NVLink

@@ -19,6 +19,7 @@ import cutlass
 import math
 from cutlass import Int32
 from dataclasses import dataclass
+from ....device.quant_output import QuantOutputFormat, quant_output_format
 from .device.sage_scales import (
     SAGE_SCORE_BLOCK_COLS,
     sage_k_tile_bytes,
@@ -30,6 +31,7 @@ from ...sage.kernel.int32_scores import sage_score_seed_tile_bytes
 from ...sage.layout import SageScaleLayout
 from ...sage.modes import SageKTransport, SageScoreScaling
 from ...vc_attention import VC_MEAN_MMA_K, VC_MEAN_OPERANDS
+from .device.vc_scales import VC_KSCALE_WINDOW_TILES
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +167,9 @@ class FmhaConfig:
     # Misc
     buffer_align_bytes: int = 1024
     tmem_bar_id: int = 2
+    # Launch with PDL: wait for the preceding grid before the first global
+    # read and release the dependent grid once the CTA's TMEM is deallocated.
+    enable_pdl: bool = False
     cluster_shape_mn: tuple[int, int] = (1, 1)
     block_warps: int = 16
 
@@ -211,6 +216,16 @@ class FmhaConfig:
     # operands. The scale atoms ride the Q and K loads and the MMA warp copies
     # them into tensor memory before each QK step.
     use_mxfp8_qk: bool = False
+    # Quantized (block-scaled) output: the dtype of O's block scales, or None.
+    # With ``o_dtype`` it selects the format (``device/quant_output.py``);
+    # the correction warps then write one scale per ``sf_vec_size`` output
+    # channels next to the staged O tile.
+    out_sf_dtype: type | None = None
+
+    @property
+    def quant_output(self) -> QuantOutputFormat | None:
+        """The quantized output format, or None for a plain output."""
+        return quant_output_format(self.o_dtype, self.out_sf_dtype)
 
     # Variable sequence length mode stores Q/K/V/O as flattened
     # [sum_seqlen, head, dim] tensors and uses cum_seqlen_* for per-batch
@@ -720,10 +735,11 @@ class FmhaConfig:
         """Bytes of one softmax group's fp32 K-scale table, one word per K/V
         tile of the K/V length the kernel was built with, 16-byte padded. The
         table is sized at construction from ``max_kv_len``, before the fixed
-        plan lengths reach ``cfg``."""
+        plan lengths reach ``cfg``. A longer K/V length reuses one window of
+        ``VC_KSCALE_WINDOW_TILES`` words."""
         max_kv_len = self.max_num_pages_per_seq_kv * self.num_tokens_per_page
         entries = max((max_kv_len + self.kv_tile_n - 1) // self.kv_tile_n, 1)
-        return (entries * 4 + 15) // 16 * 16
+        return (min(entries, VC_KSCALE_WINDOW_TILES) * 4 + 15) // 16 * 16
 
     @property
     def vc_mean_operand_bytes(self) -> int:

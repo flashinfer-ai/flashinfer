@@ -211,6 +211,139 @@ def test_sigmoid_routing(
     )
 
 
+# Test: logit-space bias routing (TopK(logits + bias) -> Sigmoid(logits)), with and
+# without renormalization. One routing config per method across the quant matrix;
+# kernel-path and shape breadth live in tests/moe/test_trtllm_gen_routing.py.
+@pytest.mark.parametrize("num_tokens", [8, 3072])
+@pytest.mark.parametrize("hidden_size", [1024])
+@pytest.mark.parametrize("intermediate_size", [768])
+@pytest.mark.parametrize(
+    "moe_impl",
+    [
+        pytest.param(BF16Moe(), id="BF16xBF16"),
+        pytest.param(
+            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
+            id="FP8_Block_DeepSeek",
+        ),
+        pytest.param(
+            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
+            id="FP8_Block_MxFp8",
+        ),
+        pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
+        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"),
+        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"),
+        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
+        pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
+    ],
+)
+@pytest.mark.parametrize(
+    "routing_config",
+    [
+        pytest.param(
+            {
+                "num_experts": 128,
+                "top_k": 8,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 2.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.LogitBiasSigmoidRenorm,
+                "compatible_moe_impls": [
+                    FP8PerTensorMoe,
+                    FP8BlockScaleMoe,
+                    FP4Moe,
+                    BF16Moe,
+                    MxInt4BlockScaleMoe,
+                ],
+                "compatible_intermediate_size": [768],
+                "enable_autotune": True,
+            },
+            id="LogitBiasSigmoidRenorm_128e_top8",
+        ),
+        pytest.param(
+            {
+                "num_experts": 128,
+                "top_k": 6,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 2.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
+                "compatible_moe_impls": [
+                    FP8PerTensorMoe,
+                    FP8BlockScaleMoe,
+                    FP4Moe,
+                    BF16Moe,
+                    MxInt4BlockScaleMoe,
+                ],
+                "compatible_intermediate_size": [768],
+                "enable_autotune": True,
+            },
+            id="LogitBiasSigmoid_128e_top6",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "weight_processing",
+    [
+        pytest.param(
+            {
+                "use_shuffled_weight": True,
+                "layout": WeightLayout.MajorK,
+                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
+                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+            },
+            id="Shuffled_MajorK",
+        ),
+        pytest.param(
+            {
+                "use_shuffled_weight": True,
+                "layout": WeightLayout.BlockMajorK,
+                "compatible_moe_impls": [
+                    FP8BlockScaleMoe,
+                    BF16Moe,
+                    MxInt4BlockScaleMoe,
+                ],
+                "compatible_gemm_backends": [
+                    MoeGemmBackend.TRTLLM,
+                    MoeGemmBackend.PRIMS_TS,
+                ],
+            },
+            id="Shuffled_BlockMajorK",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "activation_type", [pytest.param(ActivationType.Swiglu, id="Swiglu")]
+)
+def test_logit_bias_sigmoid_routing(
+    num_tokens,
+    hidden_size,
+    intermediate_size,
+    moe_impl,
+    routing_config,
+    weight_processing,
+    activation_type,
+    moe_gemm_backend,
+    cache_permute_indices,
+):
+    """Test logit-space bias routing (bias added to the logits for selection only),
+    with and without renormalization, across the quantization formats."""
+    run_moe_test(
+        num_tokens,
+        hidden_size,
+        intermediate_size,
+        moe_impl,
+        routing_config,
+        weight_processing,
+        activation_type,
+        cache_permute_indices,
+        moe_gemm_backend=moe_gemm_backend,
+    )
+
+
 # Test: DeepSeekV3 routing
 # Shape fan-out kept minimal: intermediate values form a hitting set of every
 # routing config's compatible_intermediate_size (so each config still runs), and
@@ -2540,6 +2673,38 @@ def test_topk_sigmoid_weights_are_unnormalized(num_tokens):
             },
             id="MiniMax2_256e",
         ),
+        pytest.param(
+            {
+                "num_experts": 512,
+                "top_k": 22,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 2.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.LogitBiasSigmoidRenorm,
+                "compatible_moe_impls": [FP8BlockScaleMoe],
+                "compatible_intermediate_size": [512],
+                "enable_autotune": False,
+            },
+            id="LogitBiasSigmoidRenorm_512e",
+        ),
+        pytest.param(
+            {
+                "num_experts": 128,
+                "top_k": 6,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 2.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
+                "compatible_moe_impls": [FP8BlockScaleMoe],
+                "compatible_intermediate_size": [512],
+                "enable_autotune": False,
+            },
+            id="LogitBiasSigmoid_128e",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -3565,7 +3730,12 @@ def test_fused_shared_experts_reject_non_deepseek_routing():
         (trtllm_fp4_block_scale_moe, fp4_kwargs),
     ):
         # Only DeepSeekV3 routing implements the fused shared-expert slots.
-        for method in (RoutingMethodType.MiniMax2, RoutingMethodType.Renormalize):
+        for method in (
+            RoutingMethodType.MiniMax2,
+            RoutingMethodType.Renormalize,
+            RoutingMethodType.LogitBiasSigmoidRenorm,
+            RoutingMethodType.LogitBiasSigmoid,
+        ):
             with pytest.raises(ValueError, match=r"only supported .* DeepSeekV3"):
                 op(
                     **op_kwargs,

@@ -10,7 +10,9 @@ FlashInfer's per-tensor convention: the caller's ``hidden_states_scale_global`` 
 multipliers (``q = cvt(mul(x, m))``), the expert weights are quantized here with one multiplier per expert and GEMM
 (``448 / amax``, as :func:`flashinfer.fused_moe.prepare.prepare_trtllm_fp8_per_tensor_weights` forms it), and the class's
 dequantization scales are the correctly rounded reciprocals of the multipliers, formed once here
-(:mod:`.spec_fp8`). Every output bit is a function of the token's own e4m3 row, its ``k`` experts and routing weights, the
+(:mod:`.spec_fp8`). Experts that arrive quantized (:meth:`MoEWeightsE4M3.from_quantized`: a checkpoint's e4m3 bytes and
+dequantization scales) keep their bytes and scales as given, and the multipliers are the reciprocals of the scales. Every
+output bit is a function of the token's own e4m3 row, its ``k`` experts and routing weights, the
 expert bytes and the scales: batch size and composition, row position, expert load and the grouped records never enter
 the dataflow.
 """
@@ -31,6 +33,8 @@ from .api import (
     _check_grouped_chain,
     _check_grouped_operands,
     _grouped_out,
+    _indexed_device,
+    check_weight_base,
     combine_rows,
     gather_rows,
     interleave_fc1,
@@ -61,10 +65,12 @@ def weight_multipliers(w: torch.Tensor) -> torch.Tensor:
     ).to(torch.float32)
 
 
-def _scale_tensor(m, name: str, device: torch.device) -> torch.Tensor:
-    """A per-tensor multiplier as a 1-element fp32 tensor on ``device``: one finite, positive, normal value (its reciprocal is a
-    dequantization scale of the class, so a zero, subnormal, infinite or NaN multiplier is refused here instead of reaching the
-    kernels as an infinite or NaN scale)."""
+def _scale_tensor(
+    m, name: str, device: torch.device, kind: str = "multiplier"
+) -> torch.Tensor:
+    """A per-tensor multiplier (or, ``kind="dequantization scale"``, a dequantization scale) as a 1-element fp32 tensor on
+    ``device``: one finite, positive, normal value (its reciprocal is a scale of the class, so a zero, subnormal, infinite or
+    NaN value is refused here instead of reaching the kernels as an infinite or NaN scale)."""
     t = torch.as_tensor(m, dtype=torch.float32, device=device)
     if t.numel() != 1:
         raise ValueError(
@@ -74,9 +80,37 @@ def _scale_tensor(m, name: str, device: torch.device) -> torch.Tensor:
     tiny = torch.finfo(torch.float32).tiny
     if not (v >= tiny and v != float("inf")):
         raise ValueError(
-            f"{CLASS}: {name} must be a finite positive normal fp32 multiplier (at least {tiny:.4g}), got {v}"
+            f"{CLASS}: {name} must be a finite positive normal fp32 {kind} (at least {tiny:.4g}), got {v}"
         )
     return t.reshape(1).contiguous()
+
+
+def _expert_scales(s, name: str, E: int, device: torch.device) -> torch.Tensor:
+    """Per-expert dequantization scales as a contiguous fp32 ``[E]`` on ``device``, the caller's values as given (a copy;
+    one element broadcasts to the experts): every value finite, positive and normal. A ``[E, 2]`` pair of gate / up scales
+    is refused: the class carries one scale per expert and GEMM."""
+    if isinstance(s, torch.Tensor) and not s.is_floating_point():
+        raise TypeError(
+            f"{CLASS}: {name} must be floating dequantization scales, got {s.dtype}"
+        )
+    v = torch.as_tensor(s, dtype=torch.float32)
+    if tuple(v.shape) not in ((), (1,), (E,)):
+        hint = (
+            ": the gate and up rows of an expert share one scale (requantize the two halves to one scale per "
+            "expert first)"
+            if tuple(v.shape) == (E, 2)
+            else ""
+        )
+        raise ValueError(
+            f"{CLASS}: {name} must have shape [{E}] (one dequantization scale per expert), got {tuple(v.shape)}{hint}"
+        )
+    v = v.reshape(-1).expand(E).to(device).clone(memory_format=torch.contiguous_format)
+    tiny = torch.finfo(torch.float32).tiny
+    if not bool(torch.isfinite(v).all()) or not bool((v >= tiny).all()):
+        raise ValueError(
+            f"{CLASS}: {name} must be finite positive normal fp32 dequantization scales (at least {tiny:.4g})"
+        )
+    return v
 
 
 @dataclass
@@ -169,6 +203,98 @@ class MoEWeightsE4M3:
             m_x,
             m_w1.contiguous(),
             m_w2.contiguous(),
+        )
+
+    @staticmethod
+    def from_quantized(
+        w1q: torch.Tensor,
+        w1_scale,
+        w2q: torch.Tensor,
+        w2_scale,
+        w1_input_scale,
+        w2_input_scale,
+        gated: bool = True,
+        act: Optional[str] = None,
+        params: Sequence[Optional[float]] = (),
+        interleaved: bool = False,
+        device: Optional[torch.device] = None,
+        inplace: bool = False,
+    ) -> "MoEWeightsE4M3":
+        """The view of experts that are already e4m3 (a checkpoint's bytes): ``w1q [E, 2I, H]`` (rows ``[up, gate]``;
+        ``[E, I, H]`` ungated) and ``w2q [E, H, I]``, ``float8_e4m3fn``, kept byte for byte (the gate / up interleave is a
+        row permutation); ``w1_scale`` / ``w2_scale`` ``[E]`` the per-expert dequantization scales (``w = q * scale``) and
+        ``w1_input_scale`` / ``w2_input_scale`` the static dequantization scales of GEMM1's input and of the intermediate,
+        all taken as given as the class's ``s_w1``, ``s_w2``, ``s_x``, ``s_inter``. The one constant the class needs that a
+        checkpoint does not store, GEMM1's requantization multiplier, is ``m_inter = div(1, s_inter)`` (and ``m_x =
+        div(1, s_x)``, the input quantization's multiplier). Nothing is quantized again and no scale is rounded again; the
+        view on ``device`` (the weights' by default). ``inplace=True`` permutes ``w1q``'s rows in its own storage (one
+        expert's temporary at a time; ``w1q`` contiguous on ``device``), so the view holds no second copy of the
+        experts; a second call on the same ``w1q`` permutes it again."""
+        act = act if act is not None else ("silu" if gated else "relu2")
+        if act not in (S.ACTS if gated else S.UNGATED_ACTS):
+            raise ValueError(f"no {'gated' if gated else 'ungated'} chain {act!r}")
+        key: Tuple[Optional[float], ...] = S.params_key(params)
+        if len(key) != len(S.ACT_PARAMS.get(act, ())):
+            raise ValueError(
+                f"chain {act!r} takes parameters {S.ACT_PARAMS.get(act, ())}, got {key!r}"
+            )
+        e4m3 = torch.float8_e4m3fn
+        if w1q.dtype != e4m3 or w2q.dtype != e4m3 or w1q.dim() != 3 or w2q.dim() != 3:
+            raise TypeError(
+                f"{CLASS}: the pre-quantized experts are float8_e4m3fn w1 [E, N1, H] and w2 [E, H, I], got w1 "
+                f"{w1q.dtype} {tuple(w1q.shape)}, w2 {w2q.dtype} {tuple(w2q.shape)} (bf16 experts: prepare)"
+            )
+        E, N1, H = w1q.shape
+        I = N1 // 2 if gated else N1
+        if tuple(w2q.shape) != (E, H, I) or (gated and N1 % 2):
+            raise ValueError(
+                f"fc2 {tuple(w2q.shape)} does not match fc1 {tuple(w1q.shape)} (gated={gated})"
+            )
+        check_shape_e4m3(H, I, E)
+        dev = w1q.device if device is None else torch.device(device)
+        s_w1 = _expert_scales(w1_scale, "w1_scale", E, dev)
+        s_w2 = _expert_scales(w2_scale, "w2_scale", E, dev)
+        kind = "dequantization scale"
+        # copies: the view's scales never alias the caller's tensors (the expert bytes may: w2 is used in place)
+        s_x = _scale_tensor(w1_input_scale, "w1_input_scale", dev, kind).clone()
+        s_inter = _scale_tensor(w2_input_scale, "w2_input_scale", dev, kind).clone()
+        # the multipliers: div.rn of the scales as given, normal too (a scale above 1 / FLT_MIN has none)
+        m_x = _scale_tensor(dequant_scale(s_x), "1 / w1_input_scale", dev)
+        m_inter = _scale_tensor(dequant_scale(s_inter), "1 / w2_input_scale", dev)
+        # checked before any weight is moved: an off-device w1 is refused without a device copy of it
+        if inplace and (w1q.device != _indexed_device(dev) or not w1q.is_contiguous()):
+            raise ValueError(
+                f"{CLASS}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
+                f"{w1q.device}, contiguous={w1q.is_contiguous()}"
+            )
+        # the interleave on the bytes: a row permutation of the e4m3 codes, no conversion
+        w1b = (w1q if inplace else w1q.to(dev)).view(torch.uint8)
+        w2v = w2q.to(dev).contiguous()
+        # w2 (and w1 used in place) keep the caller's storage: their base alignment is checked before w1 is written
+        check_weight_base(CLASS, "w2", w2v)
+        if inplace:
+            check_weight_base(CLASS, "w1", w1b)
+            if gated and not interleaved:
+                for e in range(E):
+                    w1b[e].copy_(interleave_fc1(w1b[e : e + 1])[0])
+            w1i = w1b
+        else:
+            w1i = (
+                w1b if (interleaved or not gated) else interleave_fc1(w1b)
+            ).contiguous()
+            check_weight_base(CLASS, "w1", w1i)
+        return MoEWeightsE4M3(
+            w1i.view(e4m3),
+            w2v,
+            s_w1,
+            s_w2,
+            s_x,
+            s_inter,
+            m_inter,
+            gated,
+            act,
+            key,
+            m_x,
         )
 
     @property

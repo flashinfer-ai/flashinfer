@@ -24,6 +24,7 @@ from .validation import (
     CONTEXT_KV_TILE_N,
     CONTEXT_TILE_SIZE_Q,
     CUDA_GRID_YZ_MAX,
+    kernel_out_scale_dtype,
     read_indptr,
     read_int32_values,
     resolve_context_device,
@@ -120,6 +121,8 @@ class ContextPlanGeometry:
     # The plan's Sage recipe, part of the compile identity; ``None`` without
     # Sage attention.
     sage: SageAttentionConfig | None = None
+    # Block-scale dtype of a quantized output (``common/quant_output.py``), or None.
+    out_scale_dtype: Optional[torch.dtype] = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +157,8 @@ class PagedContextPlanGeometry:
     has_q_offset: bool
     paged_v_tail_is_zero: bool
     packed_dense_k_mask: bool
+    # Block-scale dtype of a quantized output (``common/quant_output.py``), or None.
+    out_scale_dtype: Optional[torch.dtype] = None
 
 
 def contiguous_context_uses_clc_scheduler(
@@ -382,6 +387,8 @@ def make_context_kernel(
     max_kv_len: int | None = None,
     vc_attention: str | None = None,
     sage_scale_layout: SageScaleLayout | None = None,
+    out_sf_dtype=None,
+    enable_pdl: bool = False,
 ):
     """Build one context kernel from its batch-independent static topology."""
 
@@ -438,6 +445,8 @@ def make_context_kernel(
             torch.cuda.get_device_capability(device_index) in ((10, 0), (10, 3))
         ),
         sage_scale_layout=sage_scale_layout,
+        out_sf_dtype=out_sf_dtype,
+        enable_pdl=enable_pdl,
         **paged_kwargs,
     )
     return fmha
@@ -460,12 +469,14 @@ def make_context_scheduler_probe(
         torch.float8_e4m3fn: cutlass.Float8E4M3FN,
         torch.float8_e8m0fnu: cutlass.Float8E8M0FNU,
         torch.int8: cutlass.Int8,
+        None: None,
     }
     probe = make_context_kernel(
         device_index=geometry.device_index,
         input_qk_dtype=dtype_map[geometry.qk_dtype],
         input_pv_dtype=dtype_map[geometry.pv_dtype],
         out_dtype=dtype_map[geometry.out_dtype],
+        out_sf_dtype=dtype_map[kernel_out_scale_dtype(geometry)],
         head_dim=geometry.head_dim,
         head_dim_vo=getattr(geometry, "head_dim_vo", None),
         mask_type=geometry.mask_type,

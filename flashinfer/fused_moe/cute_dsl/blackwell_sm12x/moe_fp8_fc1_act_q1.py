@@ -160,12 +160,22 @@ def epi_tactics(tile):
     return (EpiMethod.WG_QUANT_SWAP,) if is_swapab(tile) else EPIS
 
 
-TACTICS = tuple(
-    (bm, bn, e)
-    for bm, bn in CuteDslSm120GroupedFp8Fc1ActQ1Op.TILES
-    for e in epi_tactics((bm, bn, BK))
-    if CuteDslSm120GroupedFp8Fc1ActQ1Op.is_constructible((bm, bn, BK), e)
-)
+# Built on first use: the entries instantiate kernels, which ask CuTe DSL for the
+# target arch through cuInit and would break fork() after import (#4889).
+@functools.cache
+def _tactics():
+    return tuple(
+        (bm, bn, e)
+        for bm, bn in CuteDslSm120GroupedFp8Fc1ActQ1Op.TILES
+        for e in epi_tactics((bm, bn, BK))
+        if CuteDslSm120GroupedFp8Fc1ActQ1Op.is_constructible((bm, bn, BK), e)
+    )
+
+
+def __getattr__(name):
+    if name == "TACTICS":
+        return _tactics()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def split_tactic(tactic):

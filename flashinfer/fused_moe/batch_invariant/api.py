@@ -86,6 +86,40 @@ def interleave_fc1(w1: torch.Tensor) -> torch.Tensor:
     )
 
 
+#: bytes: the base alignment of a weight operand -- the TMA alignment the grouped GEMMs' bindings check (a smaller offset is
+#: refused at the first forward: ``Misaligned Tensor data``), and 32 for the e2m1 weight the SM100 / SM103 mixed class's
+#: TMA reads through its unpacking format (a ``16U4_ALIGN16B`` tensor map needs a 32-byte-aligned global address,
+#: ``cuTensorMapEncodeTiled``; 16-byte offsets pass the binding and fault on a B200: misaligned address)
+WEIGHT_BASE_ALIGN = 16
+UNPACKED_E2M1_BASE_ALIGN = 32
+
+
+def check_weight_base(
+    cls: str, name: str, w: torch.Tensor, align: int = WEIGHT_BASE_ALIGN
+) -> None:
+    """A CUDA weight the view keeps in the caller's storage starts at an ``align``-byte-aligned address: refused at
+    preparation, naming the tensor, instead of at the first forward. A fresh tensor of the caching allocator always is; a
+    view at an offset inside a larger buffer may not be. A host tensor is not checked: no TMA reads it, and its move to
+    the device is a fresh allocation."""
+    if w.device.type != "cuda":
+        return
+    off = w.data_ptr() % align
+    if off:
+        raise ValueError(
+            f"{cls}: {name} must start at a {align}-byte-aligned address (the kernels' TMA alignment), got "
+            f"data_ptr() % {align} == {off}; pass a copy ({name}.clone())"
+        )
+
+
+def _indexed_device(device) -> torch.device:
+    """``device`` with its index: ``"cuda"`` is the current CUDA device, so it compares equal to that device's ``"cuda:N"``
+    (a ``torch.device("cuda")`` does not)."""
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is None:
+        d = torch.device("cuda", torch.cuda.current_device())
+    return d
+
+
 @dataclass
 class MoEWeights:
     """The expert weights as the kernels consume them: ``w1i [E, 2I, H]`` interleaved (gated: the (gate, up) pair in one

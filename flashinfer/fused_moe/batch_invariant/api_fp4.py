@@ -34,7 +34,16 @@ from ...gemm.batch_invariant.generator import Knobs
 from ...gemm.batch_invariant.schedule import chunks_for, fp4_class_for
 from ...gemm.batch_invariant.spec import MX_MIXED_FMTS
 from . import spec as S
-from .api import interleave_fc1, padded_rows_bound, permute_plan, route
+from .api import (
+    UNPACKED_E2M1_BASE_ALIGN,
+    WEIGHT_BASE_ALIGN,
+    _indexed_device,
+    check_weight_base,
+    interleave_fc1,
+    padded_rows_bound,
+    permute_plan,
+    route,
+)
 from .blocks.epilogue import (
     MXFP4_GEMM2_CHAIN,
     GroupedEpilogueBlock,
@@ -185,7 +194,7 @@ def _scale_vector(t, name: str, E: int, device: torch.device) -> torch.Tensor:
     if isinstance(t, torch.Tensor):
         if not t.is_floating_point():
             raise unsupported(NV_CLASS, f"{name} of dtype {t.dtype}", limit)
-        if t.device.type != "cpu" and t.device != torch.device(device):
+        if t.device.type != "cpu" and t.device != _indexed_device(device):
             raise unsupported(
                 NV_CLASS, f"{name} on {t.device} with weights on {device}", limit
             )
@@ -428,6 +437,200 @@ class MoEWeightsFp4:
             w1,
             w1_sf,
             w2,
+            w2_sf,
+            H,
+            I,
+            gated,
+            act,
+            key,
+            alpha1,
+            alpha2,
+            intermediate,
+            gs_inter,
+            inv_inter,
+        )
+
+    @staticmethod
+    def from_quantized(
+        pair: Fp4Pair,
+        w1: torch.Tensor,
+        w1_block_scale: torch.Tensor,
+        w2: torch.Tensor,
+        w2_block_scale: torch.Tensor,
+        global_scales: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        interleaved: bool = False,
+        gated: bool = True,
+        act: Optional[str] = None,
+        params: Sequence[Optional[float]] = (),
+        intermediate: str = "per_token",
+        intermediate_scales: Optional[torch.Tensor] = None,
+        device: Optional[torch.device] = None,
+        inplace: bool = False,
+    ) -> "MoEWeightsFp4":
+        """The view of experts that are already in the pair's format (a checkpoint's tensors): ``w1 [E, N1, H/2]`` packed
+        e2m1 (two codes per byte along K; ``N1 = 2I`` rows ``[up, gate]`` gated, ``I`` ungated), ``w2 [E, H, I/2]``, and
+        their block scales in the linear row-major layout a checkpoint stores, ``[E, N1, H/block]`` / ``[E, H, I/block]``
+        (NVFP4: e4m3 per 16 elements; the MX pairs' MXFP4 experts: UE8M0 per 32, ``uint8`` or ``float8_e8m0fnu``). NVFP4
+        also takes ``global_scales = (w1_global_scale [E], w2_global_scale [E])``, the per-expert fp32 dequantization
+        global scales (ModelOpt's ``weight_scale_2``, ``amax / (448 * 6)``): the class's alphas, as given; the MX pairs
+        have none. These are the reciprocals of the ``448 * 6 / amax`` multipliers :meth:`prepare` takes under the same
+        name, and a value in that convention passes validation and gives wrong outputs. The codes and scales are kept
+        byte for byte: the gate / up interleave is the row permutation :meth:`prepare` applies, and the scales are moved
+        into the 128x4 swizzled layout the kernels read (padding zero, as the quantizers write it); ``w2`` (and an
+        ungated ``w1``) is used in place when it is contiguous on ``device``, and ``inplace=True`` permutes ``w1``'s
+        rows in its own storage (``w1`` contiguous on ``device``; a second call on ``w1`` permutes it again; the
+        scales always move into a new 128x4 buffer). The intermediate's class is :meth:`prepare`'s. A scale buffer of
+        another shape (flattened, or swizzled with padding) is refused, never reshaped; a swizzled buffer without
+        padding (``rows`` a multiple of 128, ``K / block`` of 4) has the linear shape and is read as linear, so the
+        caller must pass linear scales."""
+        from ...batch_invariant.quantization.layout import _offsets, num_blocks
+
+        if intermediate not in INTERMEDIATES:
+            raise ValueError(
+                f"intermediate must be one of {INTERMEDIATES}, not {intermediate!r}"
+            )
+        if not pair.scaled and (
+            intermediate != "per_token" or intermediate_scales is not None
+        ):
+            raise unsupported(
+                pair.cls,
+                f"intermediate={intermediate!r}",
+                "the intermediate quantized per 32-element block by the class itself (the static class is the NVFP4 pair's)",
+            )
+        if intermediate_scales is not None and intermediate != "static":
+            raise unsupported(
+                pair.cls,
+                f"intermediate_scales with intermediate={intermediate!r}",
+                "intermediate scales with intermediate='static' alone (the per-token class derives its scales from the rows)",
+            )
+        act = act if act is not None else ("silu" if gated else "relu2")
+        if act not in (S.ACTS if gated else S.UNGATED_ACTS):
+            raise ValueError(f"no {'gated' if gated else 'ungated'} chain {act!r}")
+        key: Tuple[Optional[float], ...] = S.params_key(params)
+        if len(key) != len(S.ACT_PARAMS.get(act, ())):
+            raise ValueError(
+                f"chain {act!r} takes parameters {S.ACT_PARAMS.get(act, ())}, got {key!r}"
+            )
+        if (
+            w1.dtype != torch.uint8
+            or w2.dtype != torch.uint8
+            or w1.dim() != 3
+            or w2.dim() != 3
+        ):
+            raise TypeError(
+                f"the pre-quantized {pair.name} experts are packed uint8 w1 [E, N1, H/2] and w2 [E, H, I/2] (two e2m1 "
+                f"codes per byte), got w1 {w1.dtype} {tuple(w1.shape)}, w2 {w2.dtype} {tuple(w2.shape)} "
+                "(floating experts: prepare)"
+            )
+        E, N1, H2 = w1.shape
+        H = 2 * H2
+        I = N1 // 2 if gated else N1
+        if tuple(w2.shape) != (E, H, I // 2) or (gated and N1 % 2):
+            raise ValueError(
+                f"w2 {tuple(w2.shape)} does not match w1 {tuple(w1.shape)} (packed fp4, gated={gated}: "
+                f"expected w2 {(E, H, I // 2)})"
+            )
+        dev = w1.device if device is None else torch.device(device)
+        in_fmt = None
+        if pair.mixed and dev.type == "cuda":
+            from .api_mxfp4w8a import mx_class_of
+
+            in_fmt = mx_class_of(
+                dev
+            )  # the pack's part names the mixed class, hence the granule (as prepare)
+        check_shape_fp4(pair, H, I, E, gated=gated, in_fmt=in_fmt)
+        sf_dtypes = (
+            (torch.float8_e4m3fn, torch.uint8)
+            if pair.scaled
+            else tuple(
+                d
+                for d in (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
+                if d is not None
+            )
+        )
+        for name, sf, rows, K in (
+            ("w1_block_scale", w1_block_scale, N1, H),
+            ("w2_block_scale", w2_block_scale, H, I),
+        ):
+            want = (E, rows, num_blocks(K, pair.block))
+            if sf.dtype not in sf_dtypes or tuple(sf.shape) != want:
+                raise unsupported(
+                    pair.cls,
+                    f"{name} {sf.dtype} {tuple(sf.shape)}",
+                    f"the linear block scales {list(want)} of dtype "
+                    + " / ".join(str(d).replace("torch.", "") for d in sf_dtypes)
+                    + f" (one scale per {pair.block} elements of a row, row-major; a swizzled or flattened buffer "
+                    "is not taken)",
+                )
+        if pair.scaled and global_scales is None:
+            raise unsupported(
+                pair.cls,
+                "pre-quantized experts without their global scales",
+                "w1_global_scale and w2_global_scale [E], the per-expert dequantization global scales",
+            )
+        if not pair.scaled and global_scales is not None:
+            raise unsupported(
+                pair.cls,
+                "global scales",
+                "the block scales alone (the MX pairs have no global scale)",
+            )
+        alpha1 = alpha2 = gs_inter = inv_inter = None
+        if pair.scaled:
+            # the alphas are the caller's dequantization global scales as given (copies; no reciprocal is formed),
+            # checked before any expert is moved
+            alpha1 = _scale_vector(global_scales[0], "w1_global_scale", E, dev)
+            alpha2 = _scale_vector(global_scales[1], "w2_global_scale", E, dev)
+            if intermediate == "static":
+                gs_inter = (
+                    torch.ones(E, dtype=torch.float32, device=dev)
+                    if intermediate_scales is None
+                    else _scale_vector(
+                        intermediate_scales, "intermediate_scales", E, dev
+                    )
+                )
+                inv_inter = torch.reciprocal(
+                    gs_inter
+                ).contiguous()  # div.rn, as prepare
+        permute = gated and not interleaved
+        # checked before any weight is moved: an off-device w1 is refused without a device copy of it
+        if inplace and (w1.device != _indexed_device(dev) or not w1.is_contiguous()):
+            raise ValueError(
+                f"{pair.cls}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
+                f"{w1.device}, contiguous={w1.is_contiguous()}"
+            )
+        w2p = w2.to(dev).contiguous()
+        # w2 (and w1 used in place) keep the caller's storage: their base alignment is checked before w1 is written
+        align = UNPACKED_E2M1_BASE_ALIGN if in_fmt == "mxfp4w8a" else WEIGHT_BASE_ALIGN
+        check_weight_base(pair.cls, "w2", w2p, align)
+        # the scale rows take the codes' row permutation, then every expert's bytes go to the offsets swizzle_sf
+        # writes, in one scatter per GEMM (padding zero); built before w1 is written, so a failed allocation here
+        # leaves an inplace=True w1 untouched
+        s1 = w1_block_scale.to(dev).view(torch.uint8)
+        if permute:
+            s1 = interleave_fc1(s1)
+        s2 = w2_block_scale.to(dev).view(torch.uint8)
+        idx1 = _offsets(N1, H, pair.block, "128x4", dev).reshape(-1)
+        idx2 = _offsets(H, I, pair.block, "128x4", dev).reshape(-1)
+        w1_sf = torch.zeros(E, pair.sf_numel(N1, H), dtype=torch.uint8, device=dev)
+        w2_sf = torch.zeros(E, pair.sf_numel(H, I), dtype=torch.uint8, device=dev)
+        w1_sf[:, idx1] = s1.reshape(E, -1)
+        w2_sf[:, idx2] = s2.reshape(E, -1)
+        del s1, s2, idx1, idx2  # freed before the copying path below builds its w1
+        if inplace:
+            w1p = w1
+            check_weight_base(pair.cls, "w1", w1p, align)
+            # one expert's temporary at a time, written back into w1's own rows
+            if permute:
+                for e in range(E):
+                    w1p[e].copy_(interleave_fc1(w1p[e : e + 1])[0])
+        else:
+            w1p = interleave_fc1(w1.to(dev)) if permute else w1.to(dev).contiguous()
+            check_weight_base(pair.cls, "w1", w1p, align)
+        return MoEWeightsFp4(
+            pair,
+            w1p,
+            w1_sf,
+            w2p,
             w2_sf,
             H,
             I,
@@ -971,10 +1174,7 @@ _UNIT: Dict[str, torch.Tensor] = {}
 def _device_key(device) -> str:
     """The constant caches' key for a device: its indexed form, so ``"cuda"`` and the current device's ``"cuda:N"`` share one
     entry."""
-    d = torch.device(device)
-    if d.type == "cuda" and d.index is None:
-        d = torch.device("cuda", torch.cuda.current_device())
-    return str(d)
+    return str(_indexed_device(device))
 
 
 def _const(cache: Dict, key, fill, device: torch.device) -> torch.Tensor:

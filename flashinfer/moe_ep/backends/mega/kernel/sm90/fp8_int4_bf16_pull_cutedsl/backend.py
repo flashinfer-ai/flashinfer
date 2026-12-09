@@ -33,9 +33,21 @@ class Sm90PullInt4MegaKernelBackend(Sm90PullMxfp4MegaKernelBackend):
         "knobs=None reads the INT4 cache with heuristic fallback."
     )
 
+    # The INT4 launcher has no direct-output form, and INT4 has no 8-rank
+    # default tactics.
+    supports_direct_output = False
+
     @classmethod
     def kernel_name(cls) -> str:
         return "sm90_fp8_int4_bf16_pull_cutedsl"
+
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> tuple[int, ...] | None:
+        return None
+
+    def _eager_flat_builder(self, frontend: Any, transformed_weights: Any) -> Any:
+        return None
 
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
