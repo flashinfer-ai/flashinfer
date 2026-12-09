@@ -29,6 +29,10 @@ except ImportError:
     sp = None
     HAVE_SCIPY = False
 
+from tests.infra.test_helpers.parametrize import (
+    parametrize_product,
+    valid_pairwise_product_cases,
+)
 from tests.jit.test_helpers.jit_utils import (
     gen_decode_attention_modules,
     gen_prefill_attention_modules,
@@ -252,14 +256,33 @@ def _run_block_sparse_attention_case(
         ),
     ],
 )
-@pytest.mark.parametrize("R", [1, 4, 16, 128])
-@pytest.mark.parametrize("C", [1, 4, 16, 128])
-@pytest.mark.parametrize("M", [64, 128, 256])
-@pytest.mark.parametrize("N", [64, 128, 256])
-@pytest.mark.parametrize("num_qo_heads", [1, 4, 16])
-@pytest.mark.parametrize("num_kv_heads", [1, 4, 16])
-@pytest.mark.parametrize("head_dim", [128, 256])
-@pytest.mark.parametrize("mask_inside_block", [True, False])
+@parametrize_product(
+    {
+        "R": [1, 4, 16, 128],
+        "C": [1, 4, 16, 128],
+        "M": [64, 128, 256],
+        "N": [64, 128, 256],
+        "num_qo_heads": [1, 4, 16],
+        "num_kv_heads": [1, 4, 16],
+        "head_dim": [128, 256],
+        "mask_inside_block": [True, False],
+    },
+    regular=valid_pairwise_product_cases(
+        lambda row: row[2] % row[0] == 0
+        and row[3] % row[1] == 0
+        and row[4] % row[5] == 0,
+        required=[
+            # R * group_size < 4 without a mask plans the CUDA-core decode kernel.
+            (1, 1, 64, 64, 1, 1, 128, False),
+            (1, 16, 128, 256, 4, 4, 256, False),
+            # vsa_blackwell runs only for R == C == 128, head_dim 128, no mask;
+            # group size > 1 takes its pack_gqa path.
+            (128, 128, 256, 256, 4, 4, 128, False),
+            (128, 128, 128, 256, 16, 4, 128, False),
+            (128, 128, 256, 128, 16, 1, 128, False),
+        ],
+    ),
+)
 def test_block_sparse_attention(
     backend, R, C, M, N, num_qo_heads, num_kv_heads, head_dim, mask_inside_block
 ):
@@ -313,13 +336,18 @@ def _ref_attention(
     return o
 
 
-@pytest.mark.parametrize("num_qo_heads", [1, 4, 16])
-@pytest.mark.parametrize("num_kv_heads", [1, 4, 16])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("seq_len", [256, 4096, 8192])
-@pytest.mark.parametrize("num_blocks_row", [10, 20])
-@pytest.mark.parametrize("num_blocks_col", [50, 100])
-@pytest.mark.parametrize("block_density", [0.2, 0.7, 0.9])
+@parametrize_product(
+    {
+        "num_qo_heads": [1, 4, 16],
+        "num_kv_heads": [1, 4, 16],
+        "head_dim": [64, 128],
+        "seq_len": [256, 4096, 8192],
+        "num_blocks_row": [10, 20],
+        "num_blocks_col": [50, 100],
+        "block_density": [0.2, 0.7, 0.9],
+    },
+    regular=valid_pairwise_product_cases(lambda row: row[0] % row[1] == 0),
+)
 def test_variable_block_sparse_attention_wrapper(
     num_qo_heads: int,
     num_kv_heads: int,

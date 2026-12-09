@@ -108,6 +108,53 @@ def pairwise_product_cases(
     )
 
 
+def valid_pairwise_product_cases(
+    is_valid: Callable[[tuple[Any, ...]], bool],
+    required: Sequence[Sequence[Any]] = (),
+) -> Callable[[Sequence[Iterable[Any]]], tuple[tuple[Any, ...], ...]]:
+    """Pairwise cases restricted to rows ``is_valid`` accepts, plus ``required``.
+
+    Rows the test would skip are dropped. Every value pair that some valid row
+    contains is still covered, by adding the first valid row with that pair.
+    """
+
+    def select(axes: Sequence[Iterable[Any]]) -> tuple[tuple[Any, ...], ...]:
+        axis_values = tuple(tuple(axis) for axis in axes)
+        rows = [row for row in pairwise_product_cases(axis_values) if is_valid(row)]
+        for case in map(tuple, required):
+            if not is_valid(case):
+                raise ValueError(f"required case {case!r} is not valid")
+            if case not in rows:
+                rows.append(case)
+
+        num_axes = len(axis_values)
+
+        def pairs(row):
+            return {
+                (i, row[i], j, row[j])
+                for i in range(num_axes)
+                for j in range(i + 1, num_axes)
+            }
+
+        covered = set().union(*map(pairs, rows))
+        for i in range(num_axes):
+            for j in range(i + 1, num_axes):
+                for left, right in product(axis_values[i], axis_values[j]):
+                    if (i, left, j, right) in covered:
+                        continue
+                    others = [
+                        (left,) if k == i else (right,) if k == j else axis
+                        for k, axis in enumerate(axis_values)
+                    ]
+                    row = next((row for row in product(*others) if is_valid(row)), None)
+                    if row is not None:
+                        rows.append(row)
+                        covered |= pairs(row)
+        return tuple(rows)
+
+    return select
+
+
 def parametrize_product(
     parameters: dict[str, Iterable[Any]],
     *,
