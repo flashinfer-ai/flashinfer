@@ -48,7 +48,8 @@ out = wrapper.run(q, (k, v), block_table, indexer_block_ids, seq_lens=seq_lens)
 | API | Use |
 | --- | --- |
 | `QTokenKvBlockSparsePagedTSWrapper` | `plan()` fixes capacity outside capture; `run()` rebuilds routes from live indexer output |
-| `get_q_token_kv_block_sparse_workspace_size` | Bytes for route metadata plus disjoint attention scratch |
+| `get_q_token_kv_block_sparse_workspace_size` | Bytes for one plan's route metadata plus disjoint attention scratch (tensor or scalar form) |
+| `get_q_token_kv_block_sparse_max_workspace_size` | Upper-bound shared workspace bytes across group sizes, route counts, and split-KV regimes |
 | `q_token_kv_block_sparse_attention_with_paged_kv_cache` | Eager plan-plus-run; not capturable; infers `page_size` from the cache |
 | `suggest_q_token_kv_block_sparse_group_size`, `validate_q_token_kv_block_sparse_group_size`, `make_q_token_kv_block_sparse_qo_indptr` | Group-size helpers, exported from `prims_ts.decode` |
 
@@ -124,8 +125,10 @@ launch arguments, so one preparation serves every layer. Pass the same
 - Request-aligned fixed Q may pass `seq_lens` (`[B]`, including the `Nq * G`
   queries) instead of `token_to_request` and `query_positions`. Nonpositive
   lengths mark inactive requests.
-- `split_kv=False` forces one KV partition and omits reduction scratch
-  (typical for prefill); True permits automatic splits (typical for decode).
+- `split_kv=False` forces one KV partition and omits ordinary split-KV reduction
+  scratch (typical for prefill; NVFP4 persistent Tail-64 wave balancing still
+  reserves its bounded 64-route tail scratch); True permits automatic splits
+  (typical for decode).
 - `run(validate=False)` skips the checks on runs that reuse the prepared plan;
   preparing a plan (e.g. the first run after `plan()`) always validates. Shapes, strides,
   dtypes and alignment must not change (K/V may change page count and

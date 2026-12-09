@@ -45,6 +45,7 @@ from .launch import (
     DecodeWorkspaceViews,
     DirectQ1CompileSpec,
     bind_decode_workspace,
+    decode_workspace_state_slice,
     get_compiled_decode,
     make_decode_compile_spec,
     make_decode_workspace_layout,
@@ -597,14 +598,17 @@ def prepare_batch_decode_plan(
                 )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)
     workspace = bind_decode_workspace(workspace_buffer, layout)
-    # The split-KV and route counters are zero at rest (the last CTA of each
-    # launch restores them), so an eager preparation initializes them once.
+    # The tail control state (Q offsets, sinks, full split-KV counter reserve,
+    # route counter) is zero at rest (the last CTA of each launch restores the
+    # counters), so an eager preparation initializes the whole tail block once.
     # Preparing inside CUDA graph capture leaves the shared state alone: it
     # relies on an earlier eager run on this workspace, such as the capture warmup.
-    if not torch.cuda.is_current_stream_capturing():
-        if layout.uses_split_kv or workspace.split_kv_counter.numel() >= 64:
-            workspace.split_kv_counter.zero_()
-        workspace.route_order_counter.zero_()
+    if query.device.type == "cuda":
+        with torch.cuda.device(device_index):
+            if not torch.cuda.is_current_stream_capturing():
+                decode_workspace_state_slice(workspace_buffer, layout).zero_()
+    else:
+        decode_workspace_state_slice(workspace_buffer, layout).zero_()
     from . import PrimsTSBatchDecodePlan
 
     plan = PrimsTSBatchDecodePlan(

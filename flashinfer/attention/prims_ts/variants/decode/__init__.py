@@ -43,6 +43,7 @@ from ...common.tensors import (
     validate_runtime_device,
 )
 from ...common.workspace import (
+    is_cuda_stream_capturing,
     validate_workspace_buffer,
 )
 from ...common.attention_args import (
@@ -86,6 +87,7 @@ from .launch import (
     DecodeWorkspaceViews,
     bind_decode_workspace,
     decode_scratch_shapes,
+    decode_workspace_state_slice,
     get_compiled_decode,
     launch_decode,
     make_decode_compile_spec,
@@ -103,6 +105,116 @@ if TYPE_CHECKING:
     pass
 
 
+@flashinfer_experimental_api
+def get_prims_ts_batch_decode_max_workspace_size(
+    max_batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    max_kv_len: int,
+    *,
+    seq_len_q: int = 1,
+    max_q_len: Optional[int] = None,
+    packed_query: bool = False,
+    q_dtype: torch.dtype = torch.float16,
+    k_dtype: Optional[torch.dtype] = None,
+    v_dtype: Optional[torch.dtype] = None,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    mask_type: Literal["dense", "causal"] = "dense",
+    window_left: int = -1,
+    kv_layout: Literal["HND", "NHD"] = "HND",
+    storage_page_size: Optional[int] = None,
+    device: Optional[Union[int, str, torch.device]] = None,
+    split_kv: bool = True,
+    use_attention_sinks: bool = False,
+    out_scale_dtype: Optional[torch.dtype] = None,
+) -> int:
+    """Return an upper-bound caller workspace in bytes across batch sizes ``1..max_batch_size``.
+
+    Split-KV scratch is non-monotonic in ``batch_size`` because splitting turns
+    off once the base grid fills the GPU. This helper sweeps the split-KV
+    regime up to the device wave limit plus ``max_batch_size``, returning a
+    size that safely backs one shared zero-initialized workspace for all plans
+    up to ``max_batch_size`` on one stream.
+    """
+    max_batch_size = validate_positive_int(max_batch_size, "max_batch_size")
+    is_packed, resolved_seq_len_q = resolve_q_mode(
+        seq_len_q=seq_len_q,
+        qo_indptr=None,
+        max_q_len=max_q_len,
+        require_packed_max=True,
+        packed_query=packed_query,
+        validate=True,
+    )
+    assert resolved_seq_len_q is not None
+    validate_head_geometry(num_qo_heads, num_kv_heads)
+    validate_decode_query_head_extent(
+        batch_size=max_batch_size,
+        num_qo_heads=num_qo_heads,
+        max_q_len=resolved_seq_len_q,
+    )
+    head_dim = validate_head_dim(head_dim)
+    page_size = validate_page_size(page_size)
+    storage_page_size = validate_storage_page_size(
+        page_size,
+        page_size if storage_page_size is None else storage_page_size,
+    )
+    max_kv_len = validate_max_kv_len(max_kv_len, "max_kv_len")
+    validate_layout(kv_layout)
+    validate_mask(mask_type)
+    window_left = validate_window_left(window_left, mask_type)
+    k_dtype, v_dtype = resolve_kv_dtypes(q_dtype, k_dtype, v_dtype, kv_dtype)
+    if out_dtype is None:
+        out_dtype = q_dtype
+    validate_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype, out_scale_dtype)
+    resolved_device, device_index = resolve_cuda_device(device)
+    validate_runtime_device(resolved_device)
+
+    if split_kv:
+        from .kernel.config import get_max_active_clusters_for_cluster_size
+
+        with torch.cuda.device(device_index):
+            max_active_clusters = get_max_active_clusters_for_cluster_size(1)
+        split_batch_limit = max(1, (2 * int(max_active_clusters)) // num_kv_heads)
+        upper = min(max_batch_size, split_batch_limit)
+        batch_sizes = list(range(1, upper + 1))
+        if max_batch_size > upper:
+            batch_sizes.append(max_batch_size)
+    else:
+        batch_sizes = [max_batch_size]
+
+    max_bytes = 0
+    for candidate_batch in batch_sizes:
+        size = resolve_decode_workspace_layout(
+            candidate_batch,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            max_kv_len,
+            resolved_seq_len_q,
+            q_dtype,
+            k_dtype,
+            v_dtype,
+            out_dtype,
+            kv_layout,
+            mask_type,
+            is_packed,
+            window_left,
+            storage_page_size,
+            resolved_device,
+            split_kv=split_kv,
+            use_attention_sinks=use_attention_sinks,
+            out_scale_dtype=out_scale_dtype,
+            validate=False,
+        ).total_bytes
+        if size > max_bytes:
+            max_bytes = size
+    return max_bytes
+
+
 def get_prims_ts_batch_decode_workspace_size(
     batch_size: int,
     num_qo_heads: int,
@@ -114,6 +226,7 @@ def get_prims_ts_batch_decode_workspace_size(
     seq_len_q: int = 1,
     qo_indptr: Optional[torch.Tensor] = None,
     max_q_len: Optional[int] = None,
+    packed_query: bool = False,
     q_dtype: torch.dtype = torch.float16,
     k_dtype: Optional[torch.dtype] = None,
     v_dtype: Optional[torch.dtype] = None,
@@ -181,6 +294,7 @@ def get_prims_ts_batch_decode_workspace_size(
         qo_indptr=qo_indptr,
         max_q_len=max_q_len,
         require_packed_max=True,
+        packed_query=packed_query,
         validate=validate,
     )
     assert resolved_seq_len_q is not None
@@ -1242,35 +1356,55 @@ class BatchDecodePagedTSWrapper:
             scratch_reserve=spec.scratch_reserve,
             bf16_separate_partials=spec.config.use_bf16_separate_partial_o,
         )
-        if workspace_buffer is None:
-            initialize_workspace = True
-            workspace_buffer = torch.empty(
-                workspace_layout.total_bytes,
-                device=device,
-                dtype=torch.int8,
+        with torch.cuda.device(device_index):
+            capturing = (
+                device.type == "cuda" and torch.cuda.is_current_stream_capturing()
             )
-        elif validate:
-            validate_workspace_buffer(
-                workspace_buffer,
-                device=device,
-                required_bytes=workspace_layout.total_bytes,
+            if workspace_buffer is None:
+                if capturing:
+                    raise RuntimeError(
+                        "pass a preallocated workspace_buffer to plan() during CUDA Graph capture"
+                    )
+                initialize_workspace = True
+                workspace_buffer = torch.empty(
+                    workspace_layout.total_bytes,
+                    device=device,
+                    dtype=torch.int8,
+                )
+            elif validate:
+                validate_workspace_buffer(
+                    workspace_buffer,
+                    device=device,
+                    required_bytes=workspace_layout.total_bytes,
+                )
+            else:
+                available_bytes = (
+                    workspace_buffer.numel() * workspace_buffer.element_size()
+                )
+                if available_bytes < workspace_layout.total_bytes:
+                    raise ValueError(
+                        "workspace_buffer is too small: requires at least "
+                        f"{workspace_layout.total_bytes} bytes, got {available_bytes}"
+                    )
+            workspace = bind_decode_workspace(workspace_buffer, workspace_layout)
+            if initialize_workspace and not capturing:
+                decode_workspace_state_slice(workspace_buffer, workspace_layout).zero_()
+            if planned_seq_lens is not None and capturing:
+                raise RuntimeError(
+                    "plan() with host seq_lens_kv is unsupported during CUDA Graph "
+                    "capture; pass seq_lens_kv to run() instead"
+                )
+            # Materialize from the normalized tuple so the plan never aliases
+            # caller-owned host or device storage.
+            planned_seq_lens_kv_device = (
+                None
+                if planned_seq_lens is None
+                else torch.tensor(
+                    planned_seq_lens,
+                    dtype=torch.int32,
+                    device=device,
+                )
             )
-        workspace = bind_decode_workspace(workspace_buffer, workspace_layout)
-        if initialize_workspace:
-            workspace.split_kv_counter.zero_()
-            workspace.cu_seqlens_q.zero_()
-            workspace.attention_sinks.zero_()
-        # Materialize from the normalized tuple so the plan never aliases
-        # caller-owned host or device storage.
-        planned_seq_lens_kv_device = (
-            None
-            if planned_seq_lens is None
-            else torch.tensor(
-                planned_seq_lens,
-                dtype=torch.int32,
-                device=device,
-            )
-        )
 
         candidate = DecodePlanState(
             softmax_scale=softmax_scale,
@@ -1307,12 +1441,7 @@ class BatchDecodePagedTSWrapper:
             storage_page_size=storage_page_size,
             use_attention_sinks=use_attention_sinks,
             requested_splits=spec.requested_splits or int(spec.config.splits_kv),
-            fixed_q_offsets=(
-                None
-                if packed_query
-                else torch.arange(batch_size + 1, device=device, dtype=torch.int32)
-                * seq_len_q
-            ),
+            fixed_q_offsets=None,
         )
         # This is the only wrapper mutation. Any failure above leaves the
         # previous complete plan revision usable.
@@ -1541,9 +1670,7 @@ class BatchDecodePagedTSWrapper:
         result = launch_decode(
             runtime,
             seq_lens_kv=effective_seq_lens,
-            qo_indptr=(
-                runtime_qo_indptr if state.packed_query else state.fixed_q_offsets
-            ),
+            qo_indptr=runtime_qo_indptr if state.packed_query else None,
             block_tables=block_tables,
             workspace=state.workspace,
             compiled_main=state.compiled_main,
@@ -1720,7 +1847,8 @@ def batch_decode_with_paged_kv_cache(
     if not isinstance(validate, bool):
         raise TypeError("validate must be a bool")
     if validate or workspace_buffer is None or out is None:
-        if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        capture_device = q.device if isinstance(q, torch.Tensor) and q.is_cuda else None
+        if is_cuda_stream_capturing(capture_device):
             raise RuntimeError(
                 "CUDA graph capture requires workspace_buffer, max_kv_len, "
                 "out, validate=False, and explicit packed-Q bounds; warm up first"
@@ -1872,6 +2000,7 @@ __all__ = [
     "BatchDecodePagedTSWrapper",
     "PrimsTSBatchDecodePlan",
     "batch_decode_with_paged_kv_cache",
+    "get_prims_ts_batch_decode_max_workspace_size",
     "get_prims_ts_batch_decode_workspace_size",
     "make_q_token_kv_block_sparse_qo_indptr",
     "suggest_q_token_kv_block_sparse_group_size",

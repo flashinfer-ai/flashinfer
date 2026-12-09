@@ -38,8 +38,9 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, overload
 
 import torch
 from flashinfer.api_logging import flashinfer_experimental_api
@@ -49,11 +50,15 @@ from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_
 from .metadata import (
     PlanConfig,
     SparsePlan,
+    UNSET_ARG,
     describe_tensor,
     flatten_fixed_groups,
+    get_max_workspace_size,
     get_workspace_layout,
+    get_workspace_layout_from_scalars,
     get_workspace_layout_from_tensors,
     prepare_metadata_plan,
+    resolve_workspace_size_call,
     tensor_abi_key,
     validate_attention_workspace,
     validate_metadata_inputs,
@@ -150,9 +155,11 @@ class QTokenKvBlockSparsePagedTSWrapper:
         22 both modes append the seven visible tokens of partial block 2.
 
         ``split_kv=True`` permits automatic useful split fanout; False forces
-        one KV partition and omits split scratch. Pass False for prefill and
-        True for decode, independently of ``packed_query``. Workspace sizing
-        must use the same value. Change it only by replanning outside capture.
+        one KV partition and omits ordinary split-KV reduction scratch (NVFP4
+        persistent Tail-64 wave balancing still reserves its bounded 64-route
+        tail scratch). Pass False for prefill and True for decode, independently
+        of ``packed_query``. Workspace sizing must use the same value. Change it
+        only by replanning outside capture.
 
         ``balanced_scheduler`` controls longest-first scheduling of grouped
         packed routes on the persistent (CLC) scheduler: the metadata kernel
@@ -682,6 +689,120 @@ class QTokenKvBlockSparsePagedTSWrapper:
 
 
 @flashinfer_experimental_api
+def get_q_token_kv_block_sparse_max_workspace_size(
+    max_num_tokens: int,
+    max_num_requests: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: Optional[torch.device | str | int] = None,
+    q_dtype: torch.dtype = torch.float16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    kv_block_size: int = 4,
+    group_sizes: Optional[Sequence[int]] = None,
+    max_num_routes: Optional[int] = None,
+    packed_query: bool = True,
+    split_kv: Optional[bool] = None,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> int:
+    """Return an upper-bound byte workspace shared across QToken plans.
+
+    Computes the maximum workspace size across all candidate ``group_sizes``
+    and route counts achievable within ``max_num_tokens`` and
+    ``max_num_requests``, including non-monotonic split-KV fanout peaks.
+    By default, packed route counts assume standard request-aligned grouping
+    (as built by :func:`make_q_token_kv_block_sparse_qo_indptr`: full groups of
+    ``group_size`` plus at most one partial route per request and one padding
+    tail). Callers that pass arbitrary non-greedy ``qo_indptr`` partitions
+    should pass ``max_num_routes=max_num_tokens`` (or their explicit route cap).
+    Because every plan on a device anchors its zero-at-rest control state
+    (Q offsets, sinks, split-KV counters, route-order counter) at fixed bytes
+    from the buffer end, a single zero-initialized buffer of this size can be
+    shared across prefill, decode, and CUDA-graph plans on one stream.
+
+    Parameters
+    ----------
+    max_num_tokens : int
+        Maximum total query tokens in any planned step.
+    max_num_requests : int
+        Maximum number of requests in any planned step.
+    num_qo_heads : int
+        Number of query/output heads.
+    num_kv_heads : int
+        Number of key/value heads.
+    head_dim : int
+        Logical head dimension (64, 128, 192, or 256).
+    page_size : int
+        Physical KV cache storage page size in tokens (positive multiple of 4).
+    block_topk : int
+        Number of selected logical sparse blocks supplied per query token.
+    max_seq_len_kv : int
+        Static maximum visible logical KV length in tokens.
+    device : torch.device, str, or int, optional
+        Target CUDA device; defaults to the current CUDA device.
+    q_dtype : torch.dtype, optional
+        Query dtype (default ``torch.float16``).
+    kv_dtype : torch.dtype, optional
+        Key/value cache dtype (``torch.uint8`` for NVFP4); defaults to ``q_dtype``.
+    out_dtype : torch.dtype, optional
+        Output dtype; defaults to ``q_dtype``.
+    kv_block_size : int, optional
+        Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128.
+    group_sizes : Sequence[int], optional
+        Candidate group sizes to bound over. When omitted, bounds over every
+        group size supported by the geometry (and ``max_num_tokens`` for fixed
+        Q) and device shared-memory limit.
+    max_num_routes : int, optional
+        Explicit upper bound on packed routes per step (capped at
+        ``max_num_tokens``). Pass ``max_num_tokens`` when supplying arbitrary
+        non-greedy ``qo_indptr`` layouts. When omitted, derives the tight
+        request-aligned bound from ``max_num_tokens`` and ``max_num_requests``.
+    packed_query : bool, optional
+        Whether plans use packed queries with ``qo_indptr`` (default True).
+    split_kv : bool, optional
+        ``None`` (default) bounds over both ``split_kv=False`` and
+        ``split_kv=True`` plans; ``False`` or ``True`` bounds only that mode.
+    share_pattern_across_kv_heads : bool, optional
+        Match the setting passed to :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
+    count_current_block_in_topk : bool, optional
+        Match the setting passed to :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
+
+    Returns
+    -------
+    int
+        Required shared workspace size in bytes (256-byte aligned).
+    """
+
+    return get_max_workspace_size(
+        max_num_tokens,
+        max_num_requests,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        block_topk=block_topk,
+        max_seq_len_kv=max_seq_len_kv,
+        device=device,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out_dtype,
+        sparse_block_size=kv_block_size,
+        group_sizes=group_sizes,
+        max_num_routes=max_num_routes,
+        packed_query=packed_query,
+        split_kv=split_kv,
+        share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+        count_current_block_in_topk=count_current_block_in_topk,
+    )
+
+
+@overload
 def get_q_token_kv_block_sparse_workspace_size(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -696,8 +817,74 @@ def get_q_token_kv_block_sparse_workspace_size(
     split_kv: bool = True,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
+) -> int: ...
+
+
+@overload
+def get_q_token_kv_block_sparse_workspace_size(
+    batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: Optional[torch.device | str | int] = None,
+    q_dtype: torch.dtype = torch.float16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    packed_query: bool = False,
+    group_size: int = 1,
+    kv_block_size: int = 4,
+    split_kv: bool = True,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> int: ...
+
+
+@flashinfer_experimental_api
+def get_q_token_kv_block_sparse_workspace_size(
+    *args: Any,
+    block_topk: int,
+    max_seq_len_kv: int,
+    out_dtype: Optional[torch.dtype] = None,
+    qo_indptr: Optional[torch.Tensor] = None,
+    group_size: int = 1,
+    kv_block_size: int = 4,
+    split_kv: bool = True,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+    q: Any = UNSET_ARG,
+    k_cache: Any = UNSET_ARG,
+    block_table: Any = UNSET_ARG,
+    batch_size: Any = UNSET_ARG,
+    num_qo_heads: Any = UNSET_ARG,
+    num_kv_heads: Any = UNSET_ARG,
+    head_dim: Any = UNSET_ARG,
+    page_size: Any = UNSET_ARG,
+    device: Any = UNSET_ARG,
+    q_dtype: Any = UNSET_ARG,
+    kv_dtype: Any = UNSET_ARG,
+    packed_query: Any = UNSET_ARG,
 ) -> int:
     """Return bytes for QToken-KvBlock-Sparse-Attention workspace storage.
+
+    Accepts either:
+
+    - **Tensor form:** ``(q, k_cache, block_table, *, block_topk, max_seq_len_kv,
+      out_dtype=None, qo_indptr=None, group_size=1, kv_block_size=4,
+      split_kv=True, share_pattern_across_kv_heads=True,
+      count_current_block_in_topk=True)``
+    - **Scalar form:** ``(batch_size, num_qo_heads, num_kv_heads, head_dim,
+      page_size, *, block_topk, max_seq_len_kv, device=None,
+      q_dtype=torch.float16, kv_dtype=None, out_dtype=None, packed_query=False,
+      group_size=1, kv_block_size=4, split_kv=True,
+      share_pattern_across_kv_heads=True, count_current_block_in_topk=True)``
+
+    where ``batch_size`` is the number of query routes (``len(qo_indptr) - 1``
+    for packed Q or ``B * Nq`` for fixed Q), matching
+    :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
 
     Packed queries use ``[num_query_tokens, num_qo_heads, head_dim]`` and
     Int32 ``qo_indptr`` partitions their rows into request-safe routes of
@@ -712,54 +899,14 @@ def get_q_token_kv_block_sparse_workspace_size(
     any metadata output separately.
     The attention region contains split-KV partials, statistics, and counters
     only when the resolved policy uses split-KV; direct prefill retains only
-    small uniform-ABI placeholders.
+    small uniform-ABI placeholders. All zero-at-rest control state sits at
+    fixed bytes from the buffer end, so plans for one device may share one
+    zero-initialized buffer of at least the largest size returned for them (see
+    :func:`get_q_token_kv_block_sparse_max_workspace_size`).
     ``kv_block_size`` supports 4/8/16/32/64/128 tokens. Shared patterns use
     one metadata row per query group; independent patterns use one per group
     and KV head. Storage-page crossings increase the number of physical
     fragments, not the number of logical candidates sorted.
-
-    Parameters
-    ----------
-    q : torch.Tensor
-        Packed ``[total_q, Hq, D]`` query when ``qo_indptr`` is supplied, or
-        contiguous fixed ``[B, Nq, G, Hq, D]`` query otherwise.
-    k_cache : torch.Tensor
-        HND key cache shaped ``[num_pages, Hkv, storage_page_size, D]``. The
-        matching value cache does not affect workspace sizing.
-    block_table : torch.Tensor
-        Dense CUDA Int32 physical-page table shaped
-        ``[num_requests, max_storage_pages]``.
-    block_topk : int
-        Number of selected logical sparse blocks supplied for each query row.
-    max_seq_len_kv : int
-        Static maximum visible logical K/V length in tokens, including current
-        query or MTP tokens. It may be smaller than the reserved block-table
-        capacity and must not change across replay of a prepared CUDA graph.
-    out_dtype : torch.dtype, optional
-        Output dtype used to size attention partials. It defaults to the query
-        dtype.
-    qo_indptr : torch.Tensor, optional
-        Contiguous CUDA Int32 cumulative offsets for packed query routes.
-    group_size : int, optional
-        Maximum query tokens per group, default one (no grouping). For fixed
-        Q, this must match its ``G`` dimension; packed final groups may be shorter.
-    kv_block_size : int
-        Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128.
-    split_kv : bool
-        Allow automatic split-KV selection (default True), independently of
-        query layout. Use False for prefill and True for decode. Pass the same
-        value to attention planning; False omits split-KV scratch.
-
-    share_pattern_across_kv_heads : bool
-        True (default) uses one pattern per query, shared by KV heads.
-        False uses independent per-KV-head patterns. Match this setting in
-        workspace sizing and planning; it does not change the attention grid.
-
-    count_current_block_in_topk : bool
-        True (default) counts a completed current block in the selection budget.
-        False excludes it from selected IDs and always appends its visible tokens.
-        Match this setting in workspace sizing and planning; False can require
-        a larger workspace.
 
     Returns
     -------
@@ -768,20 +915,33 @@ def get_q_token_kv_block_sparse_workspace_size(
         metadata outputs and a disjoint attention-scratch region.
     """
 
-    return get_workspace_layout_from_tensors(
-        q,
-        k_cache,
-        block_table,
-        block_topk,
+    mode, call_args, call_kwargs = resolve_workspace_size_call(
+        args,
+        block_topk=block_topk,
         max_seq_len_kv=max_seq_len_kv,
         out_dtype=out_dtype,
         qo_indptr=qo_indptr,
         group_size=group_size,
-        sparse_block_size=kv_block_size,
+        kv_block_size=kv_block_size,
         split_kv=split_kv,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
-    ).total_bytes
+        q=q,
+        k_cache=k_cache,
+        block_table=block_table,
+        batch_size=batch_size,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        device=device,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        packed_query=packed_query,
+    )
+    if mode == "scalar":
+        return get_workspace_layout_from_scalars(*call_args, **call_kwargs).total_bytes
+    return get_workspace_layout_from_tensors(*call_args, **call_kwargs).total_bytes
 
 
 def prepare_q_token_kv_block_sparse_attention(
@@ -1292,6 +1452,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
 
 __all__ = [
     "QTokenKvBlockSparsePagedTSWrapper",
+    "get_q_token_kv_block_sparse_max_workspace_size",
     "get_q_token_kv_block_sparse_workspace_size",
     "q_token_kv_block_sparse_attention_with_paged_kv_cache",
 ]

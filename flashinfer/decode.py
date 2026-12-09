@@ -156,6 +156,7 @@ def _warn_deprecated_plan_positional_args(api_name: str) -> None:
 _PRIMS_TS_Q_TOKEN_KV_BLOCK_SPARSE_LAZY_EXPORTS = frozenset(
     {
         "QTokenKvBlockSparsePagedTSWrapper",
+        "get_q_token_kv_block_sparse_max_workspace_size",
         "get_q_token_kv_block_sparse_workspace_size",
         "q_token_kv_block_sparse_attention_with_paged_kv_cache",
     }
@@ -164,6 +165,7 @@ _PRIMS_TS_LAZY_EXPORTS = (
     frozenset(
         {
             "PrimsTSBatchDecodePlan",
+            "get_prims_ts_batch_decode_max_workspace_size",
             "get_prims_ts_batch_decode_workspace_size",
             "make_q_token_kv_block_sparse_qo_indptr",
             "prepare_prims_ts_batch_decode_with_kv_cache",
