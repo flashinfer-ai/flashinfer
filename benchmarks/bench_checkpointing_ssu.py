@@ -524,11 +524,13 @@ def _make_replay_work_items(prev_tokens, mtp_len, max_window, batch):
 
 
 def _random_tree_mask(batch: int, mtp_len: int, device) -> torch.Tensor:
-    """Ancestor masks of seeded random draft trees, one per batch row: row 0 is
-    the root, row t > 0 hangs off a random earlier row, and bit c of mask[b, t]
-    is set iff row c is row t or one of its ancestors."""
+    """Ancestor masks of seeded random draft trees, one per batch row, built like
+    the tests' ``_random_tree_mask``: row 0 is the root, row t > 0 hangs off a
+    random earlier row except the last row, which hangs off the root.  Bit c of
+    mask[b, t] is set iff row c is row t or one of its ancestors."""
     gen = torch.Generator().manual_seed(0)
     parent = (torch.rand(batch, mtp_len, generator=gen) * torch.arange(mtp_len)).long()
+    parent[:, -1] = 0
     mask = torch.zeros(batch, mtp_len, dtype=torch.int64)
     for t in range(mtp_len):
         mask[:, t] = mask.gather(1, parent[:, t : t + 1]).squeeze(1) | (1 << t)

@@ -480,9 +480,9 @@ class CheckpointingSSURunner(TunableRunner):
         tree_mask: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> None:
-        # ``tree_mask`` travels outside ``inputs`` so that the tuner's input
-        # shapes, and thus its cache keys, stay as they were; tree-mask calls
-        # are never tuned (see ``_checkpointing_ssu``).
+        # ``tree_mask`` travels outside ``inputs``: the tuner sees the same
+        # inputs and cache key as without a mask, and profiles chain kernels
+        # only.  The tactic it picks is then run with the mask.
         del kwargs
         if do_preparation:
             _get_module(*self._module_base_args, tree_mask=False)
@@ -690,8 +690,8 @@ def _checkpointing_ssu(
         and main_pipeline_stages == 0
         and main_ctas_per_sm == 0
         and cu_seqlens is None
-        and tree_mask is None
     )
+    tactic = -1
     if tune:
         runner, tactic = AutoTuner.get().choose_one(
             "checkpointing_ssu",
@@ -699,9 +699,7 @@ def _checkpointing_ssu(
             runner.get_tuning_config(inputs),
             inputs,
         )
-        runner(inputs, tactic=tactic)
-    else:
-        runner(inputs, tactic=-1, tree_mask=tree_mask)
+    runner(inputs, tactic=tactic, tree_mask=tree_mask)
 
 
 @register_fake_op("flashinfer::checkpointing_ssu")
@@ -917,12 +915,15 @@ def checkpointing_ssu(
         new rows.  Before the next call, the caller moves the ring rows of
         the accepted path into chain order at the start of this step's
         appended rows and counts them in ``prev_num_accepted_tokens``.  The
-        mask holds one bit per row, so T <= 32; the kernel limit
-        T <= max_window <= 16 also applies.  Not supported with
-        ``cu_seqlens``.  Like ``dt``, the mask is read before the PDL wait,
-        so with ``enable_pdl`` it must not come from the upstream kernel.  A
-        tree mask compiles its own JIT module and is never autotuned:
-        ``"auto"`` uses the fallback heuristic.  ``None`` (default): chain.
+        kernel does not check that the mask is ancestor-closed or that row
+        ``t`` has bit ``t``: a malformed mask gives wrong outputs (possibly
+        inf), not an error.  The 32-bit mask covers the kernel limit
+        T <= max_window <= 16.  Not supported with ``cu_seqlens``.  Like
+        ``dt``, the mask is read before the PDL wait, so with ``enable_pdl``
+        it must not come from the upstream kernel.  A tree mask compiles its
+        own JIT module.  With ``"auto"`` it runs the tactic tuned for the same
+        call without a mask: profiling runs the chain kernels only.
+        ``None`` (default): chain.
 
     Returns
     -------
@@ -988,17 +989,11 @@ def checkpointing_ssu(
     if tree_mask is not None:
         if cu_seqlens is not None:
             raise ValueError("tree_mask is not supported with cu_seqlens (varlen)")
-        num_rows = x.size(1)
-        if num_rows > 32:
-            raise ValueError(
-                f"tree_mask supports at most 32 new rows per sequence (one bit "
-                f"per row in an int32), got T={num_rows}"
-            )
         if tree_mask.dtype != torch.int32:
             raise ValueError(f"tree_mask must be int32, got {tree_mask.dtype}")
-        if tree_mask.shape != (x.size(0), num_rows):
+        if tree_mask.shape != x.shape[:2]:
             raise ValueError(
-                f"tree_mask must have shape (batch, T) = {(x.size(0), num_rows)}, "
+                f"tree_mask must have shape (batch, T) = {tuple(x.shape[:2])}, "
                 f"got {tuple(tree_mask.shape)}"
             )
         if tree_mask.device != x.device:

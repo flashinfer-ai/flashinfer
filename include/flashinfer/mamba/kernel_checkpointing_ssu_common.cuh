@@ -546,25 +546,57 @@ __device__ __forceinline__ uint32_t load_tree_mask_row(CheckpointingSsuParams co
   return (lane < seq_len) ? __ldg(&tree_mask[(int64_t)seq * NPREDICTED + lane]) : 0u;
 }
 
-// Tree form of the cumAdt scan: returns the sum of `val` over row `lane` and its
-// ancestors.  Pointer jumping along the parent links, where a row's parent is its
-// highest ancestor bit below its own bit.  For a chain (parent = row - 1) every
-// step adds the same operands in the same order as the Hillis-Steele scan, so a
-// chain mask reproduces it bit for bit.  All 32 lanes join the shuffles; a lane
-// without a row (mask 0) has no parent and adds nothing.
+// Steps of an inclusive scan over n lanes: ceil(log2(n)).
+constexpr int scan_steps(int n) {
+  int steps = 0;
+  for (int offset = 1; offset < n; offset *= 2) ++steps;
+  return steps;
+}
+
+// Pointer-jumping plan of the draft-tree cumAdt scan.  It depends on the tree
+// only, not on the head, so the two-kernel precompute builds it once for all its
+// heads.  src[k] is the lane whose partial sum this lane adds in step k (its
+// 2^k-th ancestor), or the lane itself (nothing to add) once the root is passed.
+// A row's parent is its highest ancestor bit below its own bit; a lane without a
+// row (mask 0) has no parent.
 template <int NPREDICTED>
-__device__ __forceinline__ float tree_path_scan(float val, uint32_t tree_mask_row, int lane) {
+struct TreeScanPlan {
   static_assert(NPREDICTED <= 32, "a tree mask holds one bit per new row in 32 bits");
+  static constexpr int STEPS = scan_steps(NPREDICTED);
+  int src[STEPS > 0 ? STEPS : 1];
+};
+
+template <int NPREDICTED>
+__device__ __forceinline__ TreeScanPlan<NPREDICTED> make_tree_scan_plan(uint32_t tree_mask_row,
+                                                                        int lane) {
+  constexpr int STEPS = TreeScanPlan<NPREDICTED>::STEPS;
+  TreeScanPlan<NPREDICTED> plan{};
   uint32_t const ancestors = tree_mask_row & ((1u << lane) - 1u);
   int parent = ancestors ? 31 - __clz(static_cast<int>(ancestors)) : -1;
-  for (int offset = 1; offset < NPREDICTED; offset *= 2) {
+#pragma unroll
+  for (int k = 0; k < STEPS; ++k) {
     int const src = parent < 0 ? lane : parent;
-    float const other = __shfl_sync(constants::MASK_ALL_LANES, val, src);
-    int const other_parent = __shfl_sync(constants::MASK_ALL_LANES, parent, src);
-    if (parent >= 0) {
-      val += other;
-      parent = other_parent;
+    plan.src[k] = src;
+    if (k + 1 < STEPS) {  // the last step's jump is never used
+      int const src_parent = __shfl_sync(constants::MASK_ALL_LANES, parent, src);
+      if (parent >= 0) parent = src_parent;
     }
+  }
+  return plan;
+}
+
+// Tree form of the cumAdt scan: returns the sum of `val` over row `lane` and its
+// ancestors, one shuffle per step like the chain scan.  For a chain (parent =
+// row - 1) every step adds the same operands in the same order as the
+// Hillis-Steele scan, so a chain mask reproduces it bit for bit.  All 32 lanes
+// join the shuffles.
+template <int NPREDICTED>
+__device__ __forceinline__ float tree_path_scan(float val, TreeScanPlan<NPREDICTED> const& plan,
+                                                int lane) {
+#pragma unroll
+  for (int k = 0; k < TreeScanPlan<NPREDICTED>::STEPS; ++k) {
+    float const other = __shfl_sync(constants::MASK_ALL_LANES, val, plan.src[k]);
+    if (plan.src[k] != lane) val += other;  // src < lane iff an ancestor is left
   }
   return val;
 }
@@ -576,7 +608,8 @@ __device__ __forceinline__ void compute_cumAdt(SmemT& smem, int lane, float A_va
                                                uint32_t tree_mask_row = 0) {
   float val = (lane < NPREDICTED) ? A_val * smem.dt_proc[lane] : 0.f;
   if constexpr (TREE_MASK) {
-    val = tree_path_scan<NPREDICTED>(val, tree_mask_row, lane);
+    val =
+        tree_path_scan<NPREDICTED>(val, make_tree_scan_plan<NPREDICTED>(tree_mask_row, lane), lane);
   } else {
     // Inclusive prefix sum (Hillis-Steele)
     for (int offset = 1; offset < NPREDICTED; offset *= 2) {
@@ -1072,13 +1105,23 @@ __device__ __forceinline__ void compute_CB_scaled_2warp(SmemT& smem, int warp, i
                                    make_coord(_0{}, warp));
   Tensor smem_CB_part = thr_mma.partition_C(smem_CB_half);
 
+  // TREE_MASK: the m16n8 C-fragment holds two rows per thread — elements {0,1} on
+  // row id_part(0), {2,3} on row id_part(2) (8 below) — so fetch those two row
+  // masks once, outside the store loop.
+  static_assert(size(decltype(frag_acc){}) == 4, "one m16n8 C-fragment per thread");
+  [[maybe_unused]] uint32_t row_mask_lo = 0, row_mask_hi = 0;
+  if constexpr (TREE_MASK) {
+    row_mask_lo = __shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, get<0>(id_part(0)));
+    row_mask_hi = __shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, get<0>(id_part(2)));
+  }
+
 #pragma unroll
   for (int i = 0; i < size(frag_acc); ++i) {
     int t = get<0>(id_part(i));
     int j = warp * N_HALF + get<1>(id_part(i));
     bool on_path = j <= t;
     if constexpr (TREE_MASK) {
-      on_path = (__shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, t) >> j) & 1u;
+      on_path = (((i & 2) ? row_mask_hi : row_mask_lo) >> j) & 1u;
     }
     float val;
     if (on_path && t < seq_len && j < seq_len) {
