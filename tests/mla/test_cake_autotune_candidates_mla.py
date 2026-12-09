@@ -5617,14 +5617,24 @@ def test_resolved_fp8_head_launch_matches_the_dispatcher(
         assert reduce_ctas == cake_module.plan_fp8_reduce_ctas(
             rows, num_split, num_sms, arch
         ), label
-        head = cake_module.fp8_head_reduce(rows, num_split, reduce_ctas, arch)
-        if head:
+        warp_split = cake_module.fp8_warp_split_reduce(
+            rows, num_split, reduce_ctas, arch
+        )
+        head = not warp_split and cake_module.fp8_head_reduce(
+            rows, num_split, reduce_ctas, arch
+        )
+        if warp_split:
+            assert reduce_ctas == cake_module._FP8_WARP_SPLIT_CTAS, label
+        elif head:
             assert reduce_ctas == min(128, num_sms // rows), label
-        assert head == (rows <= cake_module._FP8_HEAD_REDUCE_MAX_ROWS[arch]), label
+        assert warp_split == (
+            rows <= cake_module._FP8_WARP_SPLIT_MAX_ROWS[arch]
+            and num_split >= cake_module._FP8_WARP_SPLIT_MIN_SPLITS
+        ), label
         checked += 1
-        heads += head
+        heads += warp_split or head
     assert checked >= 2
-    if cake_module._FP8_HEAD_REDUCE_MAX_ROWS[arch] >= 2:
+    if cake_module._FP8_WARP_SPLIT_MAX_ROWS[arch] >= 2:
         assert heads == checked
 
 
@@ -5679,9 +5689,14 @@ def test_memoized_fp8_head_call_matches_explicit_cake_bitwise(
     assert reduce_ctas == cake_module.plan_fp8_reduce_ctas(
         rows, num_split, num_sms, arch
     )
-    head_ctas = min(128, num_sms // rows)
-    if cake_module.fp8_head_reduce(rows, num_split, head_ctas, arch):
-        assert reduce_ctas == head_ctas
+    if cake_module.fp8_warp_split_reduce(
+        rows, num_split, cake_module._FP8_WARP_SPLIT_CTAS, arch
+    ):
+        assert reduce_ctas == cake_module._FP8_WARP_SPLIT_CTAS
+    else:
+        head_ctas = min(128, num_sms // rows)
+        if cake_module.fp8_head_reduce(rows, num_split, head_ctas, arch):
+            assert reduce_ctas == head_ctas
     explicit = _explicit_cake(case, case["seq_lens"], case["block_tables"])
     stateless = _stateless_cake(case)
     torch.cuda.synchronize()

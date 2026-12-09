@@ -62,8 +62,10 @@ _CUTLASS_MOE_ARCH_SKIP = pytest.mark.skipif(
 )
 
 # Peak host RSS 139-210 GiB on B200/GB200/GB300, 286 GiB on VR200 and up to
-# 119 GiB on H100 (flashinfer-ci nightlies, 2026-10).
-pytestmark = pytest.mark.node_exclusive
+# 119 GiB on H100 (flashinfer-ci nightlies, 2026-10), when compiling cold.
+# The host-heavy slot keeps that away from other host-heavy files without
+# idling the other GPUs, as for test_unified_moe_cutlass.py.
+pytestmark = pytest.mark.host_memory_heavy
 
 FLOAT4_E2M1_MAX = 6.0
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
