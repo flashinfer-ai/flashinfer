@@ -397,3 +397,24 @@ def test_cute_beta_layout_helper_rejects_invalid_views():
     singleton = torch.empty_strided((1, 16, 1), (16, 1, 16))
     assert singleton.is_contiguous()
     assert _supports_cute_beta_layout(singleton)
+
+
+def test_auto_prefill_keeps_strided_beta_off_cute_dsl(monkeypatch):
+    values = _inputs(strided=False)
+    # Build a valid row-strided beta view (pitch > heads, unit head stride).
+    beta_backing = torch.empty(
+        (values["beta"].shape[0], values["beta"].shape[1], values["beta"].shape[2] + 8),
+        dtype=values["beta"].dtype,
+    )
+    values["beta"] = beta_backing[:, :, : values["beta"].shape[2]]
+    assert not values["beta"].is_contiguous()
+
+    seen_auto = {}
+    _stub_auto_prefill(monkeypatch, seen_auto)
+    kda.recurrent_kda(**values, backend="auto")
+    assert seen_auto["eligibility"]["allow_strided_beta"] is False
+
+    seen_explicit = {}
+    _stub_auto_prefill(monkeypatch, seen_explicit)
+    kda.recurrent_kda(**values, backend="cute-dsl")
+    assert seen_explicit["eligibility"]["allow_strided_beta"] is True

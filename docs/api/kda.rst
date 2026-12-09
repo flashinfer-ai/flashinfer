@@ -424,9 +424,11 @@ non-overlapping token-row strides with contiguous head/features, 16-byte-aligned
 base pointers and token strides divisible by eight BF16 elements. Fixed batches
 must flatten without a copy (batch stride equals token count times token stride).
 Explicit ``backend="cute-dsl"`` consumes these views directly, including views
-into packed QKV storage. On SM100/SM103, beta may also have non-overlapping
-token rows with unit head stride and a flattenable batch; contiguous beta keeps
-its 16-byte base alignment requirement. G and output retain contiguous layouts.
+into packed QKV storage. On SM100/SM103, explicit ``backend="cute-dsl"`` also
+accepts beta with non-overlapping token rows, unit head stride, and a
+flattenable batch; contiguous beta keeps its 16-byte base alignment requirement,
+while ``backend="auto"`` preserves its existing routing for non-contiguous beta.
+G and output retain contiguous layouts.
 It supports the in-kernel lower-bound gate, fixed or packed-varlen
 layout, BF16 recurrent state, explicit ``seq_order``, and the same checkpoint
 contract as Cake. ``checkpoint_cu_starts`` must always be int64. Packed

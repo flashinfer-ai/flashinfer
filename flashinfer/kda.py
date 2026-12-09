@@ -1084,6 +1084,7 @@ def recurrent_kda(
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_state_indices=checkpoint_state_indices,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            allow_strided_beta=(backend == "cute-dsl"),
         )
         if backend == "cute-dsl" and not cute_dsl_eligible:
             if _kda_prefill_cute._is_cute_dsl_kda_prefill_dsl_too_old(q):

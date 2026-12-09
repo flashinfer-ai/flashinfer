@@ -100,6 +100,7 @@ def _is_cute_dsl_kda_prefill_eligible(
     checkpoint_cu_starts: Optional[torch.Tensor],
     checkpoint_every_n_tokens: int,
     checkpoint_state_indices: Optional[torch.Tensor] = None,
+    allow_strided_beta: bool = False,
 ) -> bool:
     """Return whether the ported BT=16 kernel can serve this call.
 
@@ -168,9 +169,13 @@ def _is_cute_dsl_kda_prefill_eligible(
         or beta.shape[0] != batch_size
         or beta.shape[1] < token_count
         or beta.shape[2] != num_heads
-        or not _supports_cute_beta_layout(beta[:, :token_count])
-        or (beta[:, :token_count].is_contiguous() and beta.data_ptr() % 16 != 0)
     ):
+        return False
+    beta_view = beta[:, :token_count]
+    if beta_view.is_contiguous():
+        if beta.data_ptr() % 16 != 0:
+            return False
+    elif not allow_strided_beta or not _supports_cute_beta_layout(beta_view):
         return False
     if (
         not isinstance(A_log, torch.Tensor)

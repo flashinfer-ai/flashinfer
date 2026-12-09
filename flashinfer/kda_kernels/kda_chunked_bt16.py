@@ -102,6 +102,8 @@ import cutlass.experimental.primitives as prims
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
+from flashinfer.kda_prefill import _supports_cute_beta_layout
+
 
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
@@ -10001,6 +10003,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         spec["has_state_indices"],
         spec.get("has_checkpoint_state_indices", False),
     )
+    built_strided_beta = spec.get("strided_beta", False)
 
     def call(
         q,
@@ -10041,7 +10044,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             checkpoint_state_indices is not None,
         )
         strided_beta = not beta.is_contiguous()
-        if want != built_states or strided_beta != spec["strided_beta"]:
+        if want != built_states or strided_beta != built_strided_beta:
             sibling = compile(
                 dtype=spec["dtype"],
                 state_dtype=spec["state_dtype"],
@@ -10092,9 +10095,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         # feed the kernels directly in token-major memory order: the hosts
         # build every TMA descriptor from explicit (shape, stride) tuples, so
         # no logical permute is needed anywhere.
-        from flashinfer.kda_prefill import _supports_cute_beta_layout
-
-        if not _supports_cute_beta_layout(beta):
+        if strided_beta and not _supports_cute_beta_layout(beta):
             raise ValueError(
                 "beta must have non-overlapping token rows, unit head stride, "
                 "and a flattenable batch"
