@@ -1276,6 +1276,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
     is bitwise independent of the other tokens in the batch. The fused
     finalize path is not batch invariant.
 
+    When ``use_cuda_graph`` is ``None`` (default), autotuning enables CUDA
+    Graph replay for ``swap_ab=True`` and keeps eager profiling otherwise.
+
     Inputs:
         [x, token_selected_experts, token_final_scales,
          w1_weight, w1_weight_sf, w1_alpha,
@@ -1298,6 +1301,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swap_ab: bool = False,
+        use_cuda_graph: Optional[bool] = None,
     ):
         activation_type, _ = normalize_cute_dsl_moe_activation_type(
             activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
@@ -1319,6 +1323,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         self.situ_beta = situ_beta
         self.situ_linear_beta = situ_linear_beta
         self.swap_ab = swap_ab
+        self.use_cuda_graph = (
+            bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
+        )
         # Match production EP routing density while retaining seeded load
         # variance around route-tile boundaries.
         self.tuning_config = TuningConfig(
@@ -1370,6 +1377,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 ),
             ),
             use_cold_l2_cache=True,
+            use_cuda_graph=self.use_cuda_graph,
         )
 
     def __hash__(self):
@@ -1388,12 +1396,13 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 self.swiglu_limit,
                 self.situ_beta,
                 self.situ_linear_beta,
+                self.use_cuda_graph,
             )
             + (("swap_ab",) if self.swap_ab else ())
         )
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-        return (
+        extras: tuple[Any, ...] = (
             self.num_experts,
             self.top_k,
             self.num_local_experts,
@@ -1406,7 +1415,12 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             self.swiglu_limit,
             self.situ_beta,
             self.situ_linear_beta,
-        ) + (("swap_ab",) if self.swap_ab else ())
+        )
+        if self.swap_ab:
+            extras += ("swap_ab",)
+        if self.use_cuda_graph:
+            extras += ("cuda_graph",)
+        return extras
 
     def get_valid_tactics(  # type: ignore[override]
         self,
