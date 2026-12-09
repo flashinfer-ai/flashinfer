@@ -820,8 +820,9 @@ def gen_all_modules(
         jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
-    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x and 9.x targets.
-    if has_sm80 or has_sm90:
+    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
+    # targets.
+    if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
     # Cake SM120 block-64 block-sparse attention (backend="vsa_sm120_blk64" of
     # BlockSparseAttentionWrapper): the bfloat16 and float16 programs, one
