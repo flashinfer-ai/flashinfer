@@ -21,6 +21,7 @@
 #include <tvm/ffi/extra/cuda/device_guard.h>
 #include <tvm/ffi/function.h>
 
+#include <cstdint>
 #include <flashinfer/layout.cuh>
 
 #include "dlpack/dlpack.h"
@@ -318,6 +319,45 @@ inline void check_dtype(const TensorView& t, DLDataType expected, const char* na
 
 inline void check_contiguous(const TensorView& t, const char* name) {
   TVM_FFI_CHECK(t.IsContiguous(), ValueError) << name << " must be contiguous";
+}
+
+// The vectorized attention kernels walk a tensor with its strides and read or write each row
+// with 16-byte accesses. The rows themselves must be contiguous, and the base pointer and every
+// stride the kernel follows must land on a 16-byte boundary. Leading dimensions may be strided,
+// e.g. q, k, v sliced out of one packed QKV buffer.
+
+inline void check_last_dim_contiguous(const TensorView& t, const char* name) {
+  TVM_FFI_CHECK(t.ndim() > 0, ValueError) << name << " must have at least one dimension";
+  TVM_FFI_CHECK(t.stride(t.ndim() - 1) == 1, ValueError)
+      << name << " must have a contiguous last dimension (stride(-1) == 1), got stride(-1)="
+      << t.stride(t.ndim() - 1);
+}
+
+// A dimension of size <= 1 never moves the pointer, so its stride does not matter. An empty
+// tensor is never dereferenced.
+inline void check_16b_alignment(const TensorView& t, const char* name) {
+  for (int i = 0; i < t.ndim(); ++i) {
+    if (t.size(i) == 0) {
+      return;
+    }
+  }
+  TVM_FFI_CHECK(reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0, ValueError)
+      << name << " data pointer must be 16-byte aligned";
+  const int64_t elem_bits = static_cast<int64_t>(t.dtype().bits) * t.dtype().lanes;
+  for (int d = 0; d + 1 < t.ndim(); ++d) {
+    if (t.size(d) > 1) {
+      TVM_FFI_CHECK((t.stride(d) * elem_bits) % 128 == 0, ValueError)
+          << name << " stride(" << d << ") must be a multiple of 16 bytes so that every row"
+          << " starts 16-byte aligned, got stride " << t.stride(d) << " with elements of "
+          << elem_bits << " bits";
+    }
+  }
+}
+
+// Both checks above: what a kernel needs to read or write the rows with 16-byte accesses.
+inline void check_16b_aligned_rows(const TensorView& t, const char* name) {
+  check_last_dim_contiguous(t, name);
+  check_16b_alignment(t, name);
 }
 
 inline void check_same_device(const TensorView& t, const TensorView& reference, const char* name,
