@@ -475,6 +475,7 @@ def test_b12x_fp4_small_m_plan_selection():
         (3, 2049, 4128, torch.bfloat16, True),  # tail N (no TMA store), ragged K
         (9, 1536, 256, torch.float16, True),  # short K keeps tile_k 128
         (32, 2048, 4096, torch.bfloat16, False),  # MXFP4: small tile, tile_k 128
+        (1, 2048, 4096, torch.bfloat16, False),  # MXFP4: 16-row tile, N > 1024
     ],
 )
 def test_mm_fp4_b12x_small_m_tiles(m, n, k, out_dtype, use_nvfp4):

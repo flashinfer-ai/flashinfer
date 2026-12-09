@@ -3095,7 +3095,9 @@ def _select_default_fp4_tile_k(
     default depth of 128. A deeper stage moves the same weight bytes with fewer
     TMA loads and fewer pipeline turns. The depth is only raised for NVFP4
     (16-element scale groups), for long K, and when K is a whole number of
-    stages, the same bounds as b12x's own _select_fp4_tile_k.
+    stages. These conditions (K >= 4096 and whole stages) are shared with b12x's
+    own _select_fp4_tile_k, which only returns 128 or 256. The depth of 512 for
+    16-row tiles comes from this PR's sweep.
     """
     if sf_vec_size != 16 or swap_ab or mma_tiler_mn not in _FP4_SMALL_M_TILES:
         return None
