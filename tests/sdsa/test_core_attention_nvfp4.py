@@ -630,20 +630,59 @@ def test_sm90_native_heads(kernel, heads, case):
 
 
 @pytest.mark.parametrize(
+    "heads, case",
+    [(h, c) for h in (1, 4, 8, 12, 16, 24, 32) for c in PREFILL_CASES]
+    # 8 and 16 heads on the 16-head kernels (63 quads of 16 rows fill too few SMs)
+    + [(h, prefill(1, 1001, 5000, omega=1.0)) for h in (8, 16)],
+    ids=lambda x: _case_id(x) if isinstance(x, tuple) else str(x),
+)
+def test_sm90_prefill_heads(heads, case):
+    """The sm90 prefill kernels take 1-32 heads unpadded, on the kernels of 8, 16
+    or 32 heads (16, 8 or 4 rows per quad; more heads for calls of few quads):
+    correct, no store past the real heads, and the same bits as the call padded
+    with zero heads to 8, 16 or 32 (the same kernels)."""
+    target = _sm90()
+    a = make_inputs(case, heads=heads)
+    rows = a["query"].shape[0]
+    scratch = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
+    args = (a["kv_cache"], a["positions"], a["block_table"], scratch, BMM1, BMM2)
+    # a guard row past the end of out: a store past the real heads lands in it
+    buffer = torch.full(
+        (rows + 1, heads, HEAD_DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    out = buffer[:rows]
+    cake.run(target, "prefill", a["query"], *args, out)
+    torch.cuda.synchronize()
+    assert buffer[rows].isnan().all()
+    assert_close(case, a, out)
+    kernel_heads = next(h for h in (8, 16, HEADS) if heads <= h)
+    if heads < kernel_heads:
+        padded_query = torch.zeros(
+            rows, kernel_heads, HEAD_DIM, dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        padded_query[:, :heads] = a["query"]
+        padded = torch.empty(
+            rows, kernel_heads, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+        )
+        cake.run(target, "prefill", padded_query, *args, padded)
+        torch.testing.assert_close(out, padded[:, :heads], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
     "heads, top_k, case",
     [
         (4, TOP_K, decode(3, 2, 30000)),
-        (8, TOP_K, prefill(1, 600, 8192)),
+        (8, 1024, prefill(1, 600, 8192)),
         (16, 1024, decode(4, 1, 1000)),
         # more rows than one padded piece: 2048-row pieces, then a 4-row one
         # on a decode kernel
-        (16, TOP_K, prefill(1, 4100, 0)),
+        (16, 1024, prefill(1, 4100, 0)),
     ],
 )
 def test_sm90_padded(heads, top_k, case):
-    """Compute capability 9.0 has no trtllm-gen: decode calls of fewer heads run
-    on its decode kernels as they are, prefill chunks of fewer heads and calls of
-    fewer keys padded to 32 heads and 2048 keys; more heads raise."""
+    """Compute capability 9.0 has no trtllm-gen: calls of fewer heads run on its
+    kernels as they are, calls of fewer keys padded to 32 heads and 2048 keys;
+    more heads raise."""
     _sm90()
     a = make_inputs(case, heads=heads)
     a["positions"] = a["positions"][:, :top_k].contiguous()
@@ -652,6 +691,7 @@ def test_sm90_padded(heads, top_k, case):
         _run(make_inputs(decode(1, 1, 1000), heads=40))
 
 
+@pytest.mark.parametrize("heads", [HEADS, 8])
 @pytest.mark.parametrize(
     "case, requests_per_pass",
     [
@@ -664,19 +704,21 @@ def test_sm90_padded(heads, top_k, case):
     ],
     ids=["one-per-pass", "two-per-pass", "row-chunks"],
 )
-def test_kernel_prefill_sm90_workspace(case, requests_per_pass):
+def test_kernel_prefill_sm90_workspace(case, requests_per_pass, heads):
     """The sm90 prefill kernel in a workspace that splits the call into passes
     (or its requests' rows into chunks), with -1 block-table padding, gives the
     same bits as in a large one, eager and in a replayed CUDA graph."""
     target = _sm90()
-    a = make_inputs(case)
+    a = make_inputs(case, heads=heads)
     # block-table padding of -1 (page 0 is no request's): converted, never read
     a["block_table"][a["block_table"] == 0] = -1
     args = (a["query"], a["kv_cache"], a["positions"], a["block_table"])
     scratch = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
     request = a["block_table"].shape[1] * PAGE * 512
-    quad = 130 * PAGE * 5 + 4
-    quads = -(-case[2] // 4)
+    # a quad of 128 / heads rows: its tile stream (keys, row masks) and tile count
+    quad_rows = 128 // heads
+    quad = (quad_rows * TOP_K // PAGE + 2) * PAGE * (5 if quad_rows < 16 else 6) + 4
+    quads = -(-case[2] // quad_rows)
     if requests_per_pass:
         size = requests_per_pass * (request + quads * quad) + 4096
     else:  # one request's pages and a quarter of its quads
