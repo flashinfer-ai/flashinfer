@@ -186,8 +186,17 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
                 raise ValueError(f"{name} must be a positive int, got {value!r}")
         for name in ("gate_up_clamp", "activation_clamp"):
             value = getattr(self, name)
-            if value is not None and (not math.isfinite(value) or value < 0):
-                raise ValueError(f"{name} must be finite and nonnegative, got {value}")
+            if value is not None:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value < 0
+                ):
+                    raise ValueError(
+                        f"{name} must be finite and nonnegative, got {value!r}"
+                    )
+                setattr(self, name, float(value))
         if (
             self.gate_up_clamp is not None
             and self.activation_clamp is not None
@@ -250,15 +259,17 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
                 f"shared_expert must be None or 'fp8_in_kernel', got {self.shared_expert!r}"
             )
         value = self.shared_gate_up_clamp
-        if value is not None and (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value < 0
-        ):
-            raise ValueError(
-                f"shared_gate_up_clamp must be finite and nonnegative, got {value!r}"
-            )
+        if value is not None:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(
+                    f"shared_gate_up_clamp must be finite and nonnegative, got {value!r}"
+                )
+            self.shared_gate_up_clamp = float(value)
         if not isinstance(self.shared_bf16_rounding, bool):
             raise ValueError(
                 f"shared_bf16_rounding must be a bool, got {self.shared_bf16_rounding!r}"

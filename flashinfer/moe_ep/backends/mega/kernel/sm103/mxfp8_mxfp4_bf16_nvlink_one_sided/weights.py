@@ -107,6 +107,13 @@ def preprocess_mega_weights(
     domains and block-major weights. ``shared_expert`` (the config's) appends
     the shared expert's two legs.
     """
+    if getattr(weights, "shared_expert", None) is not None and not isinstance(
+        weights, PrequantizedMoEWeightsWithSharedExpert
+    ):
+        raise MoEEpConfigError(
+            "shared expert weights must be passed via PrequantizedMoEWeightsWithSharedExpert, "
+            "not a nested MoEWeightPack.shared_expert"
+        )
     if (shared_expert is not None) != isinstance(
         weights, PrequantizedMoEWeightsWithSharedExpert
     ):

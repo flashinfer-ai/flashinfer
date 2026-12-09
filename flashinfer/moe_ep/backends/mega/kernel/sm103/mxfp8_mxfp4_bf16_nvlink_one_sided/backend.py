@@ -106,7 +106,6 @@ def _distributed() -> bool:
 @register_mega_kernel(KERNEL_NAME)
 class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     supports_output_view = True
-    supports_staging_buffers = True
     # The device capabilities this backend admits, as its errors name them.
     supported_capabilities: tuple[tuple[int, int], ...] = _SUPPORTED_CAPABILITIES
     supported_devices = "sm_100 or sm_103 (Blackwell)"
@@ -118,6 +117,10 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         self._kernel_config = config
         self._engine_configs: dict[tuple, Any] = {}
         self._knob_overrides()
+
+    @property
+    def supports_staging_buffers(self) -> bool:
+        return self._kernel_config.shared_expert is None
 
     @classmethod
     def kernel_name(cls) -> str:
@@ -275,15 +278,22 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             != "sentinel"
         )
 
-    def _check_selection(self, config) -> None:
-        """Require the same engine configuration on every EP rank."""
+    def _check_selection(self, config, tactics=()) -> None:
+        """Require the same engine and tactic configurations on every EP rank."""
         if self.ep_world_size > 1 and _distributed():
             import dataclasses
 
             import torch.distributed as dist
 
-            proposal = dataclasses.asdict(config)
-            proposal.pop("rank")
+            def _without_rank(cfg) -> dict[str, Any]:
+                data = dataclasses.asdict(cfg)
+                data.pop("rank")
+                return data
+
+            proposal = (
+                _without_rank(config),
+                tuple(_without_rank(tactic) for tactic in tactics),
+            )
             proposals = [None] * self.ep_world_size
             dist.all_gather_object(proposals, proposal, group=self.ep_comm_group)
             if any(p != proposal for p in proposals):
@@ -302,7 +312,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     def _workspace_pool_request(self, fleet_params: FleetParams):
         config = self._engine_config(fleet_params)
         tactics = self._tactic_configs(fleet_params)
-        self._check_selection(config)
+        self._check_selection(config, tactics)
         key = (
             self.kernel_name(),
             torch.cuda.current_device(),
@@ -314,8 +324,9 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
         config = self._engine_config(fleet_params)
-        self._check_selection(config)
-        return self._create_workspace(config, self._tactic_configs(fleet_params))
+        tactics = self._tactic_configs(fleet_params)
+        self._check_selection(config, tactics)
+        return self._create_workspace(config, tactics)
 
     def preprocess_weights(
         self,
@@ -383,9 +394,10 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     ) -> "MoEEpTensors":
         """Return writable views of ``workspace``'s staging planes for zero-copy caller staging.
 
-        Selects the tactic for ``runtime_max_tokens_per_rank`` (``None`` uses the
-        workspace capacity) so ``topk_ids`` spans the exact row count the tactic
-        reads (``selected_rows``); rows ``[num_tokens, selected_rows)`` must hold
+        Resolves the tactic for ``runtime_max_tokens_per_rank`` (``None`` uses
+        the workspace capacity) without changing the workspace's selected tactic
+        so ``topk_ids`` spans the exact row count the tactic reads
+        (``selected_rows``); rows ``[num_tokens, selected_rows)`` must hold
         ``-1`` expert IDs, and ``hidden_states`` / ``scales`` must contain no
         ``0xFF`` bytes under the Sentinel dispatch (E4M3 ``0xFF -> 0x7F``,
         UE8M0 ``0xFF -> 0xFE``). Passing the returned bundle back to
@@ -400,7 +412,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                 f"{self.kernel_name()} staging_buffers() is not supported with "
                 "shared_expert='fp8_in_kernel'"
             )
-        tactic = workspace.select_tactic(runtime_max_tokens_per_rank)
+        tactic = workspace.resolve_tactic(runtime_max_tokens_per_rank)
         rows = tactic.padded_tokens_per_rank
         t = MoEEpTensors(
             hidden_states=workspace.x[:num_tokens],
@@ -411,9 +423,12 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         )
         t._prestaged_workspace = workspace
         t._prestaged_rows = rows
+        t._prestaged_protocol = tactic.dispatch_protocol
         return t
 
-    def _validate_prestaged_inputs(self, t: "MoEEpTensors", workspace: Any) -> None:
+    def _validate_prestaged_inputs(
+        self, t: "MoEEpTensors", workspace: Any, tactic: Any
+    ) -> None:
         if t._prestaged_workspace is not workspace:
             raise MoEEpConfigError(
                 "prestaged MoEEpTensors belong to a different workspace"
@@ -424,11 +439,17 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                 "shared_expert='fp8_in_kernel'"
             )
         num_tokens = t.num_tokens
-        expected_rows = workspace.selected_rows
+        expected_rows = tactic.padded_tokens_per_rank
         if t._prestaged_rows != expected_rows:
             raise MoEEpConfigError(
                 f"prestaged MoEEpTensors were sized for {t._prestaged_rows} tactic "
                 f"rows, but this call selected {expected_rows} rows"
+            )
+        if t._prestaged_protocol != tactic.dispatch_protocol:
+            raise MoEEpConfigError(
+                f"prestaged MoEEpTensors were prepared for dispatch protocol "
+                f"{t._prestaged_protocol!r}, but this call selected "
+                f"{tactic.dispatch_protocol!r}"
             )
         expected_views = (
             ("hidden_states", t.hidden_states, workspace.x[:num_tokens]),
@@ -478,11 +499,13 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                 f"{t.num_tokens} tokens and at most max_tokens_per_rank="
                 f"{workspace.config.max_tokens_per_rank}"
             )
-        workspace.select_tactic(bound)
+        tactic = workspace.resolve_tactic(bound)
         if getattr(t, "_prestaged_workspace", None) is not None:
-            self._validate_prestaged_inputs(t, workspace)
+            self._validate_prestaged_inputs(t, workspace, tactic)
+            workspace.select_tactic(bound)
             workspace.note_staged_tokens(t.num_tokens)
             return
+        workspace.select_tactic(bound)
         stage_inputs(t, workspace, quantize_input=quantize_input)
 
     def workspace_output(self, workspace: Any) -> torch.Tensor:

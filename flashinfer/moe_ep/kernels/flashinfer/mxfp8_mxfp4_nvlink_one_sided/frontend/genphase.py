@@ -470,11 +470,16 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
         if not isinstance(knobs, dict) or not set(knobs) <= TUNING_FIELDS:
             raise ValueError("invalid Blackwell GenPhase tuning knobs")
         config = dataclasses.replace(self.config, **knobs)
-        if config == self.config:
-            return
-        tactics = self._build_tactics(
-            tuple(dataclasses.replace(tactic, **knobs) for tactic in self.tactics)
+        if config.resolved_die_local_weights != self.config.resolved_die_local_weights:
+            raise ValueError(
+                "retune cannot change resolved_die_local_weights because weights keep their layout"
+            )
+        new_tactics = tuple(
+            dataclasses.replace(tactic, **knobs) for tactic in self.tactics
         )
+        if config == self.config and new_tactics == self.tactics:
+            return
+        tactics = self._build_tactics(new_tactics)
         torch.cuda.synchronize()
         self._release_tactics()
         self._launch_kwargs = self._launch_weights = None
@@ -540,7 +545,9 @@ def validate_genphase_weights(transformed, config, device: torch.device) -> None
     _validate_shared_weight_legs(transformed[2:] or None, config, device)
     transformed = transformed[:2]
     if config.resolved_die_local_weights and not any(
-        isinstance(leg, tuple) and getattr(leg[0], "_mega_die_local", False)
+        isinstance(leg, tuple)
+        and len(leg) > 0
+        and getattr(leg[0], "_mega_die_local", False)
         for leg in transformed
     ):
         config = dataclasses.replace(config, die_local_weights=False)

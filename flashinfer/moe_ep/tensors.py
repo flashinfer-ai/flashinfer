@@ -61,6 +61,9 @@ class MoEEpTensors:
     _prestaged_rows: Optional[int] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _prestaged_protocol: Optional[str] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def num_tokens(self) -> int:

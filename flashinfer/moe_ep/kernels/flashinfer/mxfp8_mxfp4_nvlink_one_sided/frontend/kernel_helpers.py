@@ -94,7 +94,13 @@ def quantize_mxfp8_block32(
     absmax = blocked.abs().amax(dim=-1)
     exponent = _ceil_log2_exponent(absmax * (1.0 / _FP8_MAX[data_dtype]))
     scale = _pow2_f32(exponent)
-    data = (blocked / scale.unsqueeze(-1)).reshape(fp32.shape).to(data_dtype)
+    limit = _FP8_MAX[data_dtype]
+    data = (
+        (blocked / scale.unsqueeze(-1))
+        .clamp(-limit, limit)
+        .reshape(fp32.shape)
+        .to(data_dtype)
+    )
     e8m0 = (exponent + 127).clamp(1, 254)
     return data, e8m0.to(torch.uint8).view(torch.float8_e8m0fnu)
 

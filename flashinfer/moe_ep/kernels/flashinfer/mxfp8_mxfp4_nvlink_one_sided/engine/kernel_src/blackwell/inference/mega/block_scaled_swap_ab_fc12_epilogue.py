@@ -577,13 +577,14 @@ class QuantImpl:
         if cutlass.const_expr(self.sf_vec_size == 32):
             return cute.arch.warp_redux_sync(v, "fmax", abs=True)
         first_half = (self.lane_idx % cutlass.Int32(32)) < cutlass.Int32(16)
-        vsel = cutlass.Float32(0.0)
-        if first_half:
-            vsel = v
-        amax = cute.arch.warp_redux_sync(vsel, "fmax", abs=True)
-        if not first_half:
-            amax = cute.arch.warp_redux_sync(v, "fmax", abs=True)
-        return amax
+        zero = cutlass.Float32(0.0)
+        lo_amax = cute.arch.warp_redux_sync(
+            cutlass.select_(first_half, v, zero), "fmax", abs=True
+        )
+        hi_amax = cute.arch.warp_redux_sync(
+            cutlass.select_(first_half, zero, v), "fmax", abs=True
+        )
+        return cutlass.select_(first_half, lo_amax, hi_amax)
 
     @cute.jit
     def _e8m0(

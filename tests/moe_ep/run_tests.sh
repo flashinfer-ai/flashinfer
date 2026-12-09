@@ -495,12 +495,27 @@ print(f"sm_{major}{minor}a")
 run_mega_sm103_nvlink_one_sided() {
   local rc=0
   local nproc
+  local available
+  available="$(sm103_gpu_count)"
   local sizes="${NPROC_SM103_NVLINK_ONE_SIDED:-}"
   if [[ -z "${sizes}" ]]; then
-    sizes="2 4"
-    if (( $(sm103_gpu_count) >= 8 )); then
+    if (( available >= 8 )); then
       sizes="2 4 8"
+    elif (( available >= 4 )); then
+      sizes="2 4"
+    elif (( available >= 2 )); then
+      sizes="2"
+    else
+      echo "sm103 nvlink_one_sided mega: need at least 2 matching SM100/SM103 GPUs, found ${available}" >&2
+      return 1
     fi
+  else
+    for nproc in ${sizes}; do
+      if ! [[ "${nproc}" =~ ^[0-9]+$ ]] || (( nproc < 2 || nproc > available )); then
+        echo "sm103 nvlink_one_sided mega: invalid EP size '${nproc}' for ${available} matching SM100/SM103 GPUs" >&2
+        return 1
+      fi
+    done
   fi
   local arch
   arch="$(sm103_nvlink_one_sided_cute_dsl_arch)"

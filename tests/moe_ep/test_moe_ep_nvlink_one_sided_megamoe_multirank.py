@@ -1084,7 +1084,11 @@ def _check_and_reproduce(
     perfect = (rank, world) if routing == "perfect" else None
 
     def check(y, batch, label):
-        assert y.shape == (batch.count, problem.hidden)
+        _assert_all_ranks(
+            y.shape == (batch.count, problem.hidden),
+            group,
+            f"{label}: expected output shape {(batch.count, problem.hidden)}, got {tuple(y.shape)}",
+        )
         _check(
             y,
             batch,

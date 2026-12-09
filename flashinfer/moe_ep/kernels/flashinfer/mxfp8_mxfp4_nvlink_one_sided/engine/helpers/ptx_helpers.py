@@ -456,7 +456,7 @@ def atoms_add_u32_if(
                 Int32(predicate).ir_value(loc=loc, ip=ip),
             ],
             "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $3, 0;\n\tmov.b32 $0, 0;\n\t@p atom.shared.add.u32 $0, [$1], $2;\n\t}",
-            "=r,r,r,r",
+            "=&r,r,r,r",
             has_side_effects=True,
             asm_dialect=0,
             loc=loc,

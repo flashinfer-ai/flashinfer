@@ -169,6 +169,7 @@ class LocalityDomainBuffer:
         self.device = _current_device()
         self.nbytes = int(nbytes)
         self._handles: list = []
+        self._mapped: list[Tuple[int, int]] = []
         self._ptr = 0
         props = [self._prop(domain) for domain in range(2)]
         granularity = ctypes.c_size_t()
@@ -211,6 +212,7 @@ class LocalityDomainBuffer:
                 driver.cuMemMap(self._ptr + begin * page, length, 0, handle.value, 0),
                 "cuMemMap",
             )
+            self._mapped.append((self._ptr + begin * page, length))
         access = _CUmemAccessDesc(
             _CUmemLocation(CU_MEM_LOCATION_TYPE_DEVICE, self.device),
             CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
@@ -259,13 +261,16 @@ class LocalityDomainBuffer:
         }
 
     def __del__(self) -> None:
-        if not self._ptr or sys.is_finalizing():
+        if not self._ptr or sys is None or sys.is_finalizing():
             return
         driver = _driver()
-        driver.cuMemUnmap(self._ptr, self.size)
-        driver.cuMemAddressFree(self._ptr, self.size)
+        for ptr, length in self._mapped:
+            driver.cuMemUnmap(ptr, length)
+        self._mapped.clear()
         for handle, _, _ in self._handles:
             driver.cuMemRelease(handle)
+        self._handles.clear()
+        driver.cuMemAddressFree(self._ptr, self.size)
         self._ptr = 0
 
 
@@ -326,32 +331,40 @@ def _probe_function(device: int):
     )
     if result != nvrtc.nvrtcResult.NVRTC_SUCCESS:
         raise RuntimeError(f"nvrtcCreateProgram failed: {result}.")
-    options = [f"--gpu-architecture=compute_{major}{minor}".encode()]
-    (result,) = nvrtc.nvrtcCompileProgram(program, len(options), options)
-    if result != nvrtc.nvrtcResult.NVRTC_SUCCESS:
-        _, log_size = nvrtc.nvrtcGetProgramLogSize(program)
-        log = b" " * log_size
-        nvrtc.nvrtcGetProgramLog(program, log)
-        raise RuntimeError(
-            f"SM-to-die probe failed to compile: {log.decode(errors='replace')}"
-        )
-    _, ptx_size = nvrtc.nvrtcGetPTXSize(program)
-    ptx = b" " * ptx_size
-    nvrtc.nvrtcGetPTX(program, ptx)
-    nvrtc.nvrtcDestroyProgram(program)
+    try:
+        options = [f"--gpu-architecture=compute_{major}{minor}".encode()]
+        (result,) = nvrtc.nvrtcCompileProgram(program, len(options), options)
+        if result != nvrtc.nvrtcResult.NVRTC_SUCCESS:
+            _, log_size = nvrtc.nvrtcGetProgramLogSize(program)
+            log = b" " * log_size
+            nvrtc.nvrtcGetProgramLog(program, log)
+            raise RuntimeError(
+                f"SM-to-die probe failed to compile: {log.decode(errors='replace')}"
+            )
+        _, ptx_size = nvrtc.nvrtcGetPTXSize(program)
+        ptx = b" " * ptx_size
+        nvrtc.nvrtcGetPTX(program, ptx)
+    finally:
+        nvrtc.nvrtcDestroyProgram(program)
     driver = _driver()
     module, function = ctypes.c_void_p(), ctypes.c_void_p()
     _check(driver.cuModuleLoadData(ctypes.byref(module), ptx), "cuModuleLoadData")
-    _check(
-        driver.cuModuleGetFunction(ctypes.byref(function), module, b"sm_die_probe"),
-        "cuModuleGetFunction",
-    )
-    _check(
-        driver.cuFuncSetAttribute(
-            function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _PROBE_SMEM_BYTES
-        ),
-        "cuFuncSetAttribute",
-    )
+    try:
+        _check(
+            driver.cuModuleGetFunction(ctypes.byref(function), module, b"sm_die_probe"),
+            "cuModuleGetFunction",
+        )
+        _check(
+            driver.cuFuncSetAttribute(
+                function,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                _PROBE_SMEM_BYTES,
+            ),
+            "cuFuncSetAttribute",
+        )
+    except Exception:
+        driver.cuModuleUnload(module)
+        raise
     return module, function
 
 
@@ -409,6 +422,7 @@ class SmDieMap:
     die: Tuple[int, ...]
     near_cycles: float
     far_cycles: float
+    sm_ids: Optional[Tuple[int, ...]] = None
 
     @property
     def sm_count_per_die(self) -> Tuple[int, int]:
@@ -423,7 +437,8 @@ class SmDieMap:
         """
         words = [0] * (2 * SM_TABLE_SLOTS + 2)
         ranks = [0, 0]
-        for sm, die in enumerate(self.die):
+        ids = range(len(self.die)) if self.sm_ids is None else self.sm_ids
+        for sm, die in zip(ids, self.die, strict=True):
             words[sm] = die
             words[SM_TABLE_SLOTS + sm] = ranks[die]
             ranks[die] += 1
@@ -435,10 +450,18 @@ def _decide(
     sm_ids: torch.Tensor, cycles: torch.Tensor, sm_count: int
 ) -> Optional[SmDieMap]:
     """The map if every SM was measured with a clear near and far domain and each TPC sits on one die."""
-    if int(sm_ids.max()) >= SM_TABLE_SLOTS or int(sm_ids.min()) < 0:
+    if (
+        sm_ids.numel() == 0
+        or int(sm_ids.max()) >= SM_TABLE_SLOTS
+        or int(sm_ids.min()) < 0
+    ):
         return None
+    observed = sorted({int(sm) for sm in sm_ids.tolist()})
+    if len(observed) != sm_count:
+        return None
+    die_by_sm: dict[int, int] = {}
     die, near, far = [], [], []
-    for sm in range(sm_count):
+    for sm in observed:
         mine = cycles[sm_ids == sm]
         if mine.numel() == 0:
             return None
@@ -447,19 +470,24 @@ def _decide(
         ratio = float(median[1 - near_domain] / median[near_domain])
         if ratio < MIN_FAR_NEAR_RATIO:
             return None
+        die_by_sm[sm] = near_domain
         die.append(near_domain)
         near.append(float(median[near_domain]))
         far.append(float(median[1 - near_domain]))
     # The two SMs of a TPC share their memory path, so they share a die.
-    if any(die[sm] != die[sm + 1] for sm in range(0, sm_count - 1, 2)):
+    if any(
+        (sm ^ 1) in die_by_sm and die_by_sm[sm] != die_by_sm[sm ^ 1] for sm in observed
+    ):
         return None
     if 0 not in die or 1 not in die:
         return None
     hops = float(_PROBE_HOPS)
+    is_contiguous = observed == list(range(sm_count))
     return SmDieMap(
         tuple(die),
         sorted(near)[len(near) // 2] / hops,
         sorted(far)[len(far) // 2] / hops,
+        sm_ids=None if is_contiguous else tuple(observed),
     )
 
 

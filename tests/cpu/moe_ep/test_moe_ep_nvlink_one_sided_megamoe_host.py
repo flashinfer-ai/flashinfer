@@ -897,12 +897,20 @@ def test_staging_buffers_host_contract(monkeypatch):
             self._selected_rows = capacity
             self.selected_bounds: list[int | None] = []
             self.noted_tokens: list[int] = []
+            self._dispatch_protocol = "sentinel"
+
+        def resolve_tactic(self, max_num_tokens):
+            rows = capacity if max_num_tokens is None else max(16, max_num_tokens)
+            return SimpleNamespace(
+                padded_tokens_per_rank=rows,
+                dispatch_protocol=self._dispatch_protocol,
+            )
 
         def select_tactic(self, max_num_tokens):
             self.selected_bounds.append(max_num_tokens)
-            rows = capacity if max_num_tokens is None else max(16, max_num_tokens)
-            self._selected_rows = rows
-            return SimpleNamespace(padded_tokens_per_rank=rows)
+            tactic = self.resolve_tactic(max_num_tokens)
+            self._selected_rows = tactic.padded_tokens_per_rank
+            return tactic
 
         @property
         def selected_rows(self) -> int:
@@ -926,8 +934,11 @@ def test_staging_buffers_host_contract(monkeypatch):
         lambda t, ws, *, quantize_input: stage_calls.append(t),
     )
 
-    # Returning staging buffers selects the tactic and slices topk_ids to selected_rows.
+    # Returning staging buffers resolves the tactic without mutating workspace
+    # selection, and slices topk_ids to the resolved tactic's rows.
     t = backend.staging_buffers(fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32)
+    assert fake_ws.selected_bounds == []
+    assert fake_ws.selected_rows == capacity
     assert t.hidden_states.shape == (10, hidden)
     assert t.scales.shape == (10, sf_cols)
     assert t.topk_ids.shape == (32, top_k)
@@ -939,10 +950,12 @@ def test_staging_buffers_host_contract(monkeypatch):
     assert t.runtime_max_tokens_per_rank == 32
     assert t._prestaged_workspace is fake_ws
     assert t._prestaged_rows == 32
+    assert t._prestaged_protocol == "sentinel"
 
     # Passing the returned bundle back to stage_inputs skips the staging kernel.
     backend.stage_inputs(t, fake_ws, quantize_input=False)
     assert stage_calls == []
+    assert fake_ws.selected_bounds == [32]
     assert fake_ws.noted_tokens == [10]
 
     # An ordinary MoEEpTensors pointing at the exact same workspace memory still
@@ -957,16 +970,20 @@ def test_staging_buffers_host_contract(monkeypatch):
     backend.stage_inputs(plain, fake_ws, quantize_input=False)
     assert len(stage_calls) == 1
 
-    # Reassigning a field or binding to another workspace is rejected.
+    # Reassigning a field, binding to another workspace, or changing dispatch
+    # protocol is rejected without mutating the workspace's selected tactic.
     with pytest.raises(MoEEpConfigError, match="different workspace"):
         backend.stage_inputs(t, other_ws, quantize_input=False)
+    assert other_ws.selected_bounds == []
 
     mutated = backend.staging_buffers(
         fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32
     )
     mutated.hidden_states = torch.zeros_like(mutated.hidden_states)
+    bounds_before = list(fake_ws.selected_bounds)
     with pytest.raises(MoEEpConfigError, match="no longer matches"):
         backend.stage_inputs(mutated, fake_ws, quantize_input=False)
+    assert fake_ws.selected_bounds == bounds_before
 
     mismatched_tactic = backend.staging_buffers(
         fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32
@@ -974,9 +991,20 @@ def test_staging_buffers_host_contract(monkeypatch):
     mismatched_tactic.runtime_max_tokens_per_rank = 64
     with pytest.raises(MoEEpConfigError, match="sized for 32 tactic rows"):
         backend.stage_inputs(mismatched_tactic, fake_ws, quantize_input=False)
+    assert fake_ws.selected_bounds == bounds_before
 
-    # Shared-expert layers reject staging_buffers().
+    mismatched_protocol = backend.staging_buffers(
+        fake_ws, num_tokens=10, runtime_max_tokens_per_rank=32
+    )
+    fake_ws._dispatch_protocol = "pull"
+    with pytest.raises(MoEEpConfigError, match="dispatch protocol"):
+        backend.stage_inputs(mismatched_protocol, fake_ws, quantize_input=False)
+    assert fake_ws.selected_bounds == bounds_before
+    fake_ws._dispatch_protocol = "sentinel"
+
+    # Shared-expert layers advertise supports_staging_buffers=False and reject staging_buffers().
     shared_backend = _kernel(world=8, **SHARED)
+    assert not shared_backend.supports_staging_buffers
     with pytest.raises(MoEEpConfigError, match="shared_expert"):
         shared_backend.staging_buffers(fake_ws, num_tokens=10)
 
@@ -1082,3 +1110,173 @@ def test_sm107_shared_expert_smem_overlay_and_descriptors(
                     // 8
                     == 16384
                 )
+
+
+def test_nested_shared_expert_weight_pack_rejected():
+    """Plain MoEWeightPack with a nested shared_expert attribute is rejected."""
+    torch = pytest.importorskip("torch")
+    from flashinfer.moe_ep.weights import MoEWeightPack
+
+    dummy = torch.zeros(1)
+    pack = MoEWeightPack(
+        w13=dummy, w2=dummy, shared_expert=SimpleNamespace(w13=dummy, w2=dummy)
+    )
+    for shared_expert in (None, "fp8_in_kernel"):
+        with pytest.raises(
+            MoEEpConfigError, match="nested MoEWeightPack.shared_expert"
+        ):
+            preprocess_mega_weights(
+                pack,
+                intermediate_size=INTERMEDIATE,
+                hidden_size=HIDDEN,
+                shared_expert=shared_expert,
+            )
+
+
+def test_retune_die_local_guard_and_subtactic_updates(monkeypatch):
+    """retune() rejects die-local layout flips and rebuilds when only a sub-tactic changes."""
+    torch = pytest.importorskip("torch")
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseMoeConfig,
+        Sm100GenphaseSymmBuffer,
+        comm,
+    )
+
+    monkeypatch.setattr(comm, "ensure_not_capturing", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    base = Sm100GenphaseMoeConfig(
+        num_total_experts=64,
+        max_tokens_per_rank=128,
+        num_topk=6,
+        hidden=1024,
+        intermediate=1024,
+        rank=0,
+        world_size=8,
+        quant_kind="mxfp4_mxfp8",
+        cluster_shape_mn=(2, 1),
+        work_id_mode="atomic_counter",
+        die_local_weights=None,
+    )
+    sub = dataclasses.replace(base, max_tokens_per_rank=32, entry_prefetch_bytes=0)
+    top = dataclasses.replace(base, entry_prefetch_bytes=65536)
+
+    def _make_buf(tactics_cfgs):
+        buf = object.__new__(Sm100GenphaseSymmBuffer)
+        buf._destroyed = False
+        buf.config = tactics_cfgs[-1]
+        buf._tactics = tuple(
+            SimpleNamespace(config=cfg, kernel=SimpleNamespace(cfg=cfg))
+            for cfg in tactics_cfgs
+        )
+        buf.kernel = buf._tactics[-1].kernel
+        buf._selected = buf._launched = buf._tactics[-1]
+        buf._selected_max_tokens = None
+        buf._launch_kwargs = buf._launch_weights = None
+        buf._pre_reduced_activation = buf._pre_reduced_activation_sf = None
+        built: list[tuple] = []
+        buf._build_tactics = lambda cfgs: (
+            built.append(cfgs)
+            or tuple(
+                SimpleNamespace(config=cfg, kernel=SimpleNamespace(cfg=cfg))
+                for cfg in cfgs
+            )
+        )
+        buf._release_tactics = lambda: None
+        buf._allocate_kernel_workspace = lambda: None
+        return buf, built
+
+    # Flipping resolved_die_local_weights (e.g. changing cluster_shape_mn away from
+    # (2, 1) while die_local_weights is auto-enabled on a dual-die device) is rejected.
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        block_scaled,
+    )
+
+    monkeypatch.setattr(block_scaled, "_device_has_two_locality_domains", lambda: True)
+    buf_dl, built_dl = _make_buf((top,))
+    assert buf_dl.config.resolved_die_local_weights is True
+    with pytest.raises(ValueError, match="resolved_die_local_weights"):
+        buf_dl.retune({"cluster_shape_mn": (4, 1)})
+    assert built_dl == []
+
+    # When top-level config already has entry_prefetch_bytes=65536 but sub-tactic has 0,
+    # retune must not early-return; it must rebuild all tactics with the new knob.
+    buf_sub, built_sub = _make_buf((sub, top))
+    buf_sub.retune({"entry_prefetch_bytes": 65536})
+    assert len(built_sub) == 1
+    assert [cfg.entry_prefetch_bytes for cfg in built_sub[0]] == [65536, 65536]
+
+
+def test_sm_die_map_non_contiguous_sm_ids():
+    """SmDieMap and _decide support non-contiguous %smid values (< SM_TABLE_SLOTS)."""
+    torch = pytest.importorskip("torch")
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend.die_local import (
+        SM_TABLE_SLOTS,
+        _decide,
+    )
+
+    # 4 SMs with a harvested TPC gap: {0, 1} on die 0, {4, 5} on die 1.
+    sm_ids = torch.tensor([0, 1, 4, 5, 0, 1, 4, 5], dtype=torch.int32)
+    cycles = torch.tensor(
+        [
+            [100, 200],
+            [100, 200],
+            [200, 100],
+            [200, 100],
+            [102, 204],
+            [102, 204],
+            [204, 102],
+            [204, 102],
+        ],
+        dtype=torch.int64,
+    )
+    die_map = _decide(sm_ids, cycles, sm_count=4)
+    assert die_map is not None
+    assert die_map.sm_ids == (0, 1, 4, 5)
+    assert die_map.die == (0, 0, 1, 1)
+    assert die_map.sm_count_per_die == (2, 2)
+    table = die_map.table()
+    assert table[0].item() == 0 and table[SM_TABLE_SLOTS + 0].item() == 0
+    assert table[1].item() == 0 and table[SM_TABLE_SLOTS + 1].item() == 1
+    assert table[4].item() == 1 and table[SM_TABLE_SLOTS + 4].item() == 0
+    assert table[5].item() == 1 and table[SM_TABLE_SLOTS + 5].item() == 1
+    assert table[2 * SM_TABLE_SLOTS].item() == 2
+    assert table[2 * SM_TABLE_SLOTS + 1].item() == 2
+
+    # Mismatched dies within a TPC pair (4 vs 5) must be rejected.
+    bad_cycles = cycles.clone()
+    bad_cycles[3] = torch.tensor([100, 200], dtype=torch.int64)
+    bad_cycles[7] = torch.tensor([102, 204], dtype=torch.int64)
+    assert _decide(sm_ids, bad_cycles, sm_count=4) is None
+
+
+def test_integer_gate_up_clamp_coerced_to_float():
+    """Integer clamp values coerce to float in config and engine descriptors."""
+    cfg = _config(gate_up_clamp=7)
+    assert cfg.gate_up_clamp == 7.0 and type(cfg.gate_up_clamp) is float
+    assert (
+        cfg.resolved_gate_up_clamp == 7.0 and type(cfg.resolved_gate_up_clamp) is float
+    )
+
+    shared_cfg = _config(**SHARED, shared_gate_up_clamp=8)
+    assert (
+        shared_cfg.shared_gate_up_clamp == 8.0
+        and type(shared_cfg.shared_gate_up_clamp) is float
+    )
+
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseMoeConfig,
+    )
+
+    eng = Sm100GenphaseMoeConfig(
+        num_total_experts=64,
+        max_tokens_per_rank=16,
+        num_topk=6,
+        hidden=512,
+        intermediate=512,
+        rank=0,
+        world_size=1,
+        quant_kind="mxfp4_mxfp8",
+        gate_up_clamp=7,
+    )
+    assert eng.gate_up_clamp == 7

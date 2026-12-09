@@ -592,8 +592,15 @@ def stage(
     ):
         return False
 
-    key = (hidden, top_k, quantize, topk_ids.dtype == torch.int64, shared_tiles)
+    wide_ids = topk_ids.dtype == torch.int64
+    key = (hidden, top_k, quantize, wide_ids, shared_tiles)
     compiled = _compiled(key)
+    # Pre-compile the paired topk_ids width outside capture so warmup with one
+    # integer width (int32 or int64) leaves the other ready for graph capture.
+    if not torch.cuda.is_current_stream_capturing():
+        dual_key = (hidden, top_k, quantize, not wide_ids, shared_tiles)
+        if dual_key not in _COMPILED:
+            _compiled(dual_key)
     import cuda.bindings.driver as cuda
 
     compiled(

@@ -544,6 +544,7 @@ class CombineTopkReduce:
                     combine_base,
                     reduced_output,
                     topk_indices,
+                    device_workspace,
                     topk_scores,
                 )
                 item += Int32(self.poller_ctas * self.threads)
@@ -694,7 +695,9 @@ class CombineTopkReduce:
             while count != Uint32(self.grid_ctas):
                 count = self._count_entered(tickets)
                 polls += Int32(1)
-                if polls == Int32(sentinel_ptx.POLL_SWEEP_LIMIT):
+                if (polls == Int32(sentinel_ptx.POLL_SWEEP_LIMIT)) & (
+                    count != Uint32(self.grid_ctas)
+                ):
                     cute.printf(
                         "combine reduce: %d of %d CTAs entered\n",
                         Int32(count),
@@ -725,6 +728,7 @@ class CombineTopkReduce:
         combine_base: Int64,
         reduced_output: cute.Tensor,
         topk_indices: cute.Tensor,
+        device_workspace: DeviceWorkspace,
         topk_scores: Optional[cute.Tensor] = None,
     ) -> None:
         token = worker // Int32(self.hidden_tiles)
@@ -780,6 +784,8 @@ class CombineTopkReduce:
                         words[k * 4 + word] = loaded[word]
             pending = Int32(1 if self.poll_slots else 0)
             sweeps = Int32(0)
+            all_sent = Int32(0)
+            topk_ready = device_workspace.ptr(self.token_comm.topk_ready_region)
             while pending != Int32(0):
                 pending = Int32(0)
                 for k in cutlass.range_constexpr(topk):
@@ -796,12 +802,27 @@ class CombineTopkReduce:
                         pending = Int32(1)
                 sweeps += Int32(1)
                 if sweeps == Int32(sentinel_ptx.POLL_SWEEP_LIMIT):
-                    cute.printf(
-                        "sentinel combine: token %d hidden tile %d never received all routes\n",
-                        token,
-                        tile,
-                    )
-                    sentinel_ptx.trap()
+                    if pending != Int32(0):
+                        if all_sent != Int32(0):
+                            cute.printf(
+                                "sentinel combine: token %d hidden tile %d never received all routes\n",
+                                token,
+                                tile,
+                            )
+                            sentinel_ptx.trap()
+                        all_sent = Int32(1)
+                        for source in cutlass.range_constexpr(self.world_size):
+                            if cute.arch.load(
+                                topk_ready + Int32(source),
+                                Int32,
+                                sem="acquire",
+                                scope="sys",
+                            ) == Int32(0):
+                                all_sent = Int32(0)
+                        sweeps = Int32(0)
+                        if all_sent == Int32(0):
+                            sentinel_ptx.nanosleep(Int32(150))
+                            sweeps = Int32(sentinel_ptx.POLL_SWEEP_LIMIT - 1)
 
             # BF16 -> FP32 is a 16-bit shift of each lane into the high half.
             accumulator = cute.make_rmem_tensor((self.hidden_per_thread,), Float32)

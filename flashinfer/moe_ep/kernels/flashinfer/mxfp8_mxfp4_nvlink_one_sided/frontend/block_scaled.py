@@ -54,6 +54,25 @@ def _device_has_two_locality_domains() -> bool:
     return locality_domain_count() >= 2
 
 
+def _cuda_version_tuple() -> Optional[Tuple[int, int]]:
+    """Return the active CUDA toolkit/runtime ``(major, minor)`` version, or ``None`` if unavailable."""
+    try:
+        from flashinfer.jit.cpp_ext import get_cuda_version
+
+        version = get_cuda_version()
+        return (version.major, version.minor)
+    except Exception:
+        pass
+    raw = torch.version.cuda
+    if not raw:
+        return None
+    parts = raw.split(".")
+    try:
+        return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+    except ValueError:
+        return None
+
+
 def _fp4_storage_dtype() -> torch.dtype:
     return getattr(torch, "float4_e2m1fn_x2", torch.uint8)
 
@@ -1288,6 +1307,10 @@ class BlockScaledMoeConfig:
     def resolved_combine_warp_stores(self) -> bool:
         if self.combine_warp_stores is not None:
             return self.combine_warp_stores
+        if self.reduce_topk_in_kernel and self.combine_protocol == "counter":
+            cuda_version = _cuda_version_tuple()
+            if cuda_version is not None and cuda_version < (13, 3):
+                return True
         return (
             self.kernel_variant == "genphase"
             and self.combine_protocol == "counter"
@@ -1941,7 +1964,9 @@ class BlockScaledSymmBuffer:
                         "mxfp8": "32e4m3xe8m0",
                     }[cfg.combine_dtype]
                 ),
-                "gate_up_clamp": cfg.gate_up_clamp,
+                "gate_up_clamp": (
+                    float(cfg.gate_up_clamp) if cfg.gate_up_clamp is not None else None
+                ),
                 "situ_beta": cfg.situ_beta,
                 "situ_linear_beta": cfg.situ_linear_beta,
                 "world_size": cfg.world_size,
@@ -1952,7 +1977,11 @@ class BlockScaledSymmBuffer:
                 **(
                     {
                         "shared_expert": cfg.shared_expert,
-                        "shared_gate_up_clamp": cfg.shared_gate_up_clamp,
+                        "shared_gate_up_clamp": (
+                            float(cfg.shared_gate_up_clamp)
+                            if cfg.shared_gate_up_clamp is not None
+                            else None
+                        ),
                         "shared_bf16_rounding": cfg.shared_bf16_rounding,
                     }
                     if cfg.shared_expert
@@ -2144,6 +2173,25 @@ class BlockScaledSymmBuffer:
         words = tactic.region.local_workspace[start : start + 8].view(torch.int32)
         return int(words[0].item()), int(words[1].item())
 
+    def _resolve_tactic_entry(self, max_num_tokens: Optional[int]) -> _Tactic:
+        if max_num_tokens is None:
+            return self._tactics[-1]
+        max_num_tokens = int(max_num_tokens)
+        if not 0 <= max_num_tokens <= self.config.max_tokens_per_rank:
+            raise ValueError(
+                f"max_num_tokens ({max_num_tokens}) out of range "
+                f"[0, {self.config.max_tokens_per_rank}]."
+            )
+        return next(
+            tactic
+            for tactic in self._tactics
+            if max_num_tokens <= tactic.config.max_tokens_per_rank
+        )
+
+    def resolve_tactic(self, max_num_tokens: Optional[int]) -> BlockScaledMoeConfig:
+        """Return the tactic configuration for ``max_num_tokens`` without changing workspace state."""
+        return self._resolve_tactic_entry(max_num_tokens).config
+
     def select_tactic(self, max_num_tokens: Optional[int]) -> BlockScaledMoeConfig:
         """Select the tactic of the next launch from its largest token count over the EP ranks; return its configuration.
 
@@ -2154,21 +2202,10 @@ class BlockScaledSymmBuffer:
         tactic, the workspace's own configuration, and the launch exchanges
         rows for the whole capacity.
         """
-        if max_num_tokens is None:
-            self._selected = self._tactics[-1]
-        else:
-            max_num_tokens = int(max_num_tokens)
-            if not 0 <= max_num_tokens <= self.config.max_tokens_per_rank:
-                raise ValueError(
-                    f"max_num_tokens ({max_num_tokens}) out of range "
-                    f"[0, {self.config.max_tokens_per_rank}]."
-                )
-            self._selected = next(
-                tactic
-                for tactic in self._tactics
-                if max_num_tokens <= tactic.config.max_tokens_per_rank
-            )
-        self._selected_max_tokens = max_num_tokens
+        self._selected = self._resolve_tactic_entry(max_num_tokens)
+        self._selected_max_tokens = (
+            None if max_num_tokens is None else int(max_num_tokens)
+        )
         return self._selected.config
 
     @property
@@ -2489,7 +2526,10 @@ def _launch_weights(
 
     if not all(
         getattr(leg[0], "_mega_die_local", False)
-        or hasattr(leg[0], "_mega_die_local_leg")
+        or (
+            (cached := getattr(leg[0], "_mega_die_local_leg", None)) is not None
+            and cached[1] is leg[1]
+        )
         for leg in (transformed_l1, transformed_l2)
     ):
         comm.ensure_not_capturing("die-local weight allocation")

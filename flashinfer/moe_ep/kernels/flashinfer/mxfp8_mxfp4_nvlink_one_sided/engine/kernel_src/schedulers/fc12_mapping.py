@@ -10,6 +10,7 @@ from cutlass._mlir import ir
 from cutlass.cutlass_dsl import (
     Boolean,
     Int32,
+    Int64,
     extract_mlir_values,
     new_from_mlir_values,
 )
@@ -1617,8 +1618,10 @@ def map_fc12_pipelined_work_id(
         position = linear_work_id - cursor.segment_start
         fc2_tiles = cursor.fc2_lag_end - cursor.fc2_lag_begin
         segment_tiles = fc2_tiles + cursor.fc1_group_end - cursor.fc1_group_begin
-        fc2_before = position * fc2_tiles // segment_tiles
-        fc2_through = (position + Int32(1)) * fc2_tiles // segment_tiles
+        fc2_before = Int32((Int64(position) * Int64(fc2_tiles)) // Int64(segment_tiles))
+        fc2_through = Int32(
+            (Int64(position + Int32(1)) * Int64(fc2_tiles)) // Int64(segment_tiles)
+        )
         fc1_cursor = cursor.fc1_cursor
         fc2_cursor = cursor.fc2_cursor
         if fc2_through > fc2_before:

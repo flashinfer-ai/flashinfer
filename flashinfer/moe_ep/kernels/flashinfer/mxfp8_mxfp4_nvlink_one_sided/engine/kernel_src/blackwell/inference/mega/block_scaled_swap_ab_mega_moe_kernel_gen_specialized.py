@@ -1665,12 +1665,19 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         intermediate_gateup = self.intermediate_gateup_size
         intermediate_downproj = intermediate_gateup // 2
         experts = self.local_expert_count
+        weight_experts, fc1_rows, fc2_rows = experts, intermediate_gateup, hidden
+        if self.die_local_weights:
+            weight_experts, fc1_rows, fc2_rows = (
+                2 * experts,
+                intermediate_gateup // 2,
+                hidden // 2,
+            )
         sf_vec_size = self.sf_vec_size
         # Weight SF is atom-swizzled and opaque, so its extent is whatever the caller staged.
-        fc1_weight_sf_columns = round_up(intermediate_gateup, 128) * round_up(
+        fc1_weight_sf_columns = round_up(fc1_rows, 128) * round_up(
             hidden // sf_vec_size, 4
         )
-        fc2_weight_sf_columns = round_up(hidden, 128) * round_up(
+        fc2_weight_sf_columns = round_up(fc2_rows, 128) * round_up(
             intermediate_downproj // sf_vec_size, 4
         )
 
@@ -1697,23 +1704,31 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             ),
             fc1_weight=fake_tensor(
                 self.a_dtype,
-                (experts, hidden, intermediate_gateup),
+                (weight_experts, hidden, fc1_rows),
                 (2, 0, 1),
                 {1, 2},
                 16,
             ),
             fc1_weight_sf=fake_tensor(
-                self.sf_dtype, (experts, fc1_weight_sf_columns), (1, 0), {1}, 16
+                self.sf_dtype,
+                (weight_experts, fc1_weight_sf_columns),
+                (1, 0),
+                {1},
+                16,
             ),
             fc2_weight=fake_tensor(
                 self.a_dtype,
-                (experts, intermediate_downproj, hidden),
+                (weight_experts, intermediate_downproj, fc2_rows),
                 (2, 0, 1),
                 {1, 2},
                 16,
             ),
             fc2_weight_sf=fake_tensor(
-                self.sf_dtype, (experts, fc2_weight_sf_columns), (1, 0), {1}, 16
+                self.sf_dtype,
+                (weight_experts, fc2_weight_sf_columns),
+                (1, 0),
+                {1},
+                16,
             ),
             output_activation=fake_tensor(
                 cutlass.BFloat16, (tokens, hidden), (1, 0), {}, 16

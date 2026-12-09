@@ -3611,7 +3611,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 tma_desc_ptr=sfb_descriptor_ptr,
                 mcast_mask=sfb_multicast_mask,
             )
-        iket.range_pop()
         return ab_pipeline_state
 
     @cute.jit
@@ -3799,44 +3798,23 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 is_fc1 = is_fc1 & (
                     work_tile.expert_idx != Int32(self.shared_expert_marker)
                 )
-            if cutlass.const_expr(
-                self.fc1_token_pool_bounded and self.shared_expert_marker is not None
-            ):
-                # A shared tile has no entry in the plan; any expert's stands in.
-                tile_plan = token_pool_plan[
-                    Int32(1)
-                    + cutlass.min(
-                        work_tile.expert_idx, Int32(self.shared_expert_marker - 1)
+            if cutlass.const_expr(self.fc1_token_pool_bounded):
+                pooled_k_tiles = Int32(self.fc2_k_tile_count)
+                if is_fc1:
+                    tile_plan = token_pool_plan[Int32(1) + work_tile.expert_idx]
+                    tile_route = (tile_plan >> Int32(8)) + work_tile.tile_n_idx * (
+                        tile_plan & Int32(255)
                     )
-                ]
-                tile_route = (tile_plan >> Int32(8)) + work_tile.tile_n_idx * (
-                    tile_plan & Int32(255)
-                )
-                pooled = is_fc1 & (
-                    tile_route + work_tile.valid_tokens_in_cta_tile
-                    <= token_pool_plan[0]
-                )
-                pooled_k_tiles = cutlass.select_(
-                    pooled, Int32(self.fc1_k_tile_count), Int32(self.fc2_k_tile_count)
-                )
-                is_fc1 = is_fc1 & (
-                    tile_route + work_tile.valid_tokens_in_cta_tile > token_pool_plan[0]
-                )
-            elif cutlass.const_expr(self.fc1_token_pool_bounded):
-                tile_plan = token_pool_plan[Int32(1) + work_tile.expert_idx]
-                tile_route = (tile_plan >> Int32(8)) + work_tile.tile_n_idx * (
-                    tile_plan & Int32(255)
-                )
-                pooled = is_fc1 & (
-                    tile_route + work_tile.valid_tokens_in_cta_tile
-                    <= token_pool_plan[0]
-                )
-                pooled_k_tiles = cutlass.select_(
-                    pooled, Int32(self.fc1_k_tile_count), Int32(self.fc2_k_tile_count)
-                )
-                is_fc1 = is_fc1 & (
-                    tile_route + work_tile.valid_tokens_in_cta_tile > token_pool_plan[0]
-                )
+                    pooled = (
+                        tile_route + work_tile.valid_tokens_in_cta_tile
+                        <= token_pool_plan[0]
+                    )
+                    pooled_k_tiles = cutlass.select_(
+                        pooled,
+                        Int32(self.fc1_k_tile_count),
+                        Int32(self.fc2_k_tile_count),
+                    )
+                    is_fc1 = ~pooled
             if is_fc1:
                 iket.range_push("tma_gather_b1_fc1")
                 if cutlass.const_expr(entry_wait is not None):
