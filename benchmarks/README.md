@@ -29,26 +29,51 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
 - Attention:
     - `BatchDecodeWithPagedKVCacheWrapper` - Decode attention with paged KV cache.
         - Also supports computationally similar `cudnn_batch_decode_with_kv_cache` and `trtllm_batch_decode_with_kv_cache`.
+        - `trtllm-native` calls `trtllm_batch_decode_with_kv_cache(backend="auto")` (trtllm-gen on SM10x, XQA elsewhere; the CSV `resolved_backend` names which); `xqa` forces XQA. `cute-dsl` is the wrapper backend of that name.
         - Speculative decode is supported by setting `--s_qo > 1` (subject to backend limitations noted below).
     - `BatchPrefillWithPagedKVCacheWrapper` - Prefill attention with paged KV cache.
-        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` and  `trtllm_batch_context_with_kv_cache`.
+        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` and  `trtllm_batch_context_with_kv_cache` (causal and non-causal). `cute-dsl` is the wrapper's CuTe DSL backend. `batch-attention` runs `flashinfer.BatchAttention` (holistic persistent prefill/decode kernel) on the same paged batch; its fixed workspace can reject large batches, in which case it is skipped.
     - `BatchPrefillWithRaggedKVCacheWrapper` - Prefill attention with ragged KV cache.
-        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` (cudnn-native) and  `trtllm_ragged_attention_deepseek`.
+        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` (cudnn-native) and  `trtllm_ragged_attention_deepseek` (`trtllm-native`, and `cute-dsl` with `backend="cute-dsl"`). `auto` is the wrapper's auto selection (the CSV `resolved_backend` names the pick); `cutile` needs equal q/kv lengths.
+    - The three dense routines accept `--window_left`, `--logits_soft_cap` and `--sinks`; backends that cannot serve a requested mode are skipped rather than run without it.
+    - `append_paged_kv_cache` - KV-cache write path: `append_paged_kv_cache`, `append_paged_mla_kv_cache` (`--kv_cache_kind mla`) and their NVFP4 quantize-append variants (`--kv_dtype nvfp4`, optional `--slot_mapping`). `--s_qo` is the per-request append length and `--s_kv` the cache length after the append; reports bandwidth only.
+    - `merge_states` - cascade attention-state merge: `merge_state` for `--num_states 2`, `merge_states` for more. `--batch_size` is the token count; reports bandwidth only.
     - `BatchMLAPagedAttentionWrapper` - MLA attention proposed in DeepSeek series of models.
-        - Also supports computationally similar `trtllm_batch_decode_with_kv_cache_mla` (trtllm-native) and CuTe DSL MLA decode kernel (cute-dsl, SM100+).
-    - `trtllm_batch_decode_sparse_mla_dsv4` - DeepSeek-V4 sparse MLA using the public TRTLLM-GEN API on SM100/SM103. Supports varlen prefill-style query lengths, causal SWA and compressed-cache sparse tables, FP8/BF16 inputs, sampled FP32 reference checking, and hot-path Q-tile selector benchmarks.
-    - All four wrapper attention routines above accept `--backends prims-ts` on SM100/SM103. The standalone `trtllm_batch_decode_sparse_mla_dsv4` routine supports only `trtllm-gen`.
+        - Wrapper backends: `fa2`, `fa3`, `cutlass`, `cutile` (SM100/SM103/SM107/SM12x, BF16, `s_qo=1`), `trtllm-gen` (the wrapper's own trtllm-gen backend, SM100/SM103/SM107) and `cute-dsl-rubin-mtp` (SM107 only).
+        - Direct `trtllm_batch_decode_with_kv_cache_mla` backends: `trtllm-native` (backend="trtllm-gen"), `cute-dsl` and `auto` (pairs with `--autotune`). `prims-ts` runs the task-scheduled MLA decode.
+        - `--sparse_mla_top_k K` benchmarks token-sparse (DSA / DeepSeek-V3.2 / GLM-5) decode on `trtllm-native`/`auto`: every query row attends `K` causally visible tokens (seeded random selection); throughput counts the selected tokens and `--refcheck` checks sampled rows against an FP32 gather oracle. With `--s_qo > 1` the KV bytes are counted per query row, so sparse MTP `tb_per_sec` is not comparable with dense MTP rows.
+        - `--use_fp16_softmax` selects the SM107-only FP16-softmax trtllm-gen cubins for `trtllm-native`.
+    - `trtllm_batch_decode_sparse_mla_dsv4` - DeepSeek-V4 sparse MLA (public API) with backend `trtllm-gen` (SM100/SM103/SM107) and, for `--dsv4_layer hca`, `cute-dsl` (CuTe DSL HCA kernel, FP8; listed on SM100/SM103). Supports varlen prefill-style query lengths, causal SWA and compressed-cache sparse tables (`--dsv4_layer csa`, default) or the heavily-compressed layer (`hca`: ratio-128 pool, every row attended), FP8/BF16 inputs and sampled FP32 reference checking of every backend.
+    - `concat_mla_k` - MLA prefill key assembly `k = [k_nope | k_rope]` (fixed 128 heads, nope 128, rope 64; `num_tokens = batch_size * s_kv`, `--kv_dtype` bf16/fp16/fp8). Backend `cuda` (`backend="default"`). Reports bandwidth; `--refcheck` is a bit-exact `torch.cat` comparison.
+    - `concat_mla_kv_quant_fp8` - fused MLA context K/V pack + FP8 cast (`flashinfer.mla_kv_pack`): bf16 `[k_nope | v]` and shared `k_pe` to fp8 `key`/`value` (`--num_kv_heads` local heads, `num_tokens = batch_size * s_kv`). Backends `specialized` (SM100+) and `auto` (the CSV `resolved_backend` names the kernel that served it); a backend that would take the torch fallback is skipped. `--refcheck` is bit-exact.
+    - All four wrapper attention routines above accept `--backends prims-ts` on SM100/SM103/SM107.
+- Sparse attention / DSA indexer:
+    - `MSAProxyScore`, `MSASparseAttention`, `MSASparseDecode`, `MSAPipeline`, `MSATopKSelect` - MiniMax Sparse Attention ops (`flashinfer.msa_ops`, backend `cudsl` = the public call; `MSASparseDecode` also `trtllm-gen` = `trtllm_batch_decode_with_kv_cache(enable_block_sparse_attention=True)`).
+        - MSA paged and packed caches use 128-token pages. In causal decode with `trtllm-gen`, the selection retains all pages that intersect the query span so the two backends mask the same tokens. `trtllm-gen` is skipped if top-k cannot retain that span or if noncausal multi-token decode is requested.
+    - `paged_mqa_logits` - DSA lightning-indexer logits over a paged KV cache (`fp8_paged_mqa_logits` / `fp4_paged_mqa_logits`, `cute-dsl`). Set `--page_size` here to change the default 64-token page size.
+    - `BlockSparseAttentionWrapper` - block-sparse (VSA) attention, backends `cutile`, `vsa_sm100_blk64`, `vsa_sm120_blk64`. The default is `vsa_sm120_blk64` (Cake VSA) on SM120/SM121 and `cutile` on SM100/SM103/SM107.
+    - `top_k_varlen` - DSA indexer top-K KV selection (`radix`, `gvr`, `gvr_2`, `radix_cutlass`, `radix_filter`, `auto`); `--topk_mode prefill` (windowed `row_starts` mode) and `--page_size` (fused page-table output) are served by `gvr_2`/`auto`.
+    - `BatchDecodeWithPagedKVCacheWrapper` and `BatchPrefillWithPagedKVCacheWrapper` accept `--backends cake` on SM100 for the Nemotron 3.5 Super NVFP4-KV geometry (32 query heads, 2 KV heads, head dimension 128, `--page_size 128`, FP8 Q/O).
 - GEMM:
-    - `gemm_fp8_nt_groupwise` - GEMM with FP8 data types using groupwise scaling.
-    - `group_gemm_fp8_nt_groupwise` - Group GEMM with FP8 data types using groupwise scaling.
+    - `gemm_fp8_nt_groupwise` - GEMM with FP8 data types using groupwise scaling (cutlass, trtllm, cutile (K-major), cute-dsl (SM107), auto). `--input_dtype fp8_e5m2 --mat2_dtype fp8_e5m2` (both operands) and `--scale_granularity_m 128` (= `gemm_fp8_nt_blockscaled`; needs `--tile_size 128` and `m % 128 == 0`) are CUTLASS-only modes.
+    - `group_gemm_fp8_nt_groupwise` - Group GEMM with FP8 data types using groupwise scaling (cutlass; with K-major scales also cutile, deepgemm = `group_deepgemm_fp8_nt_groupwise`, cute-dsl = `group_gemm_fp8_nt_groupwise_contiguous`).
     - `bmm_fp8` - Batched matrix multiplication with FP8 inputs.
-    - `mm_mxfp8` - Dense MXFP8 matrix multiplication.
-    - `mm_fp8` - Matrix multiplication with FP8 inputs using the trtllm-gen low-latency GEMM (Blackwell SM10.0+, small-M optimized, pre-shuffled weights).
-    - `mm_fp4` - Matrix multiplication with NVFP4 inputs.
+    - `mm_mxfp8` / `bmm_mxfp8` - Dense / batched MXFP8 matrix multiplication.
+    - `mm_fp8` - Matrix multiplication with FP8 inputs (trtllm_low_latency with pre-shuffled weights, cutedsl_low_latency, cublas, cudnn, cutlass, auto, and prims-ts = `flashinfer.gemm.fp8_linear`).
+    - `mm_fp4` - Matrix multiplication with NVFP4 / MXFP4 inputs (prims-ts = `flashinfer.gemm.fp4_linear`, NVFP4 + 128x4 only).
+    - `mm_bf16_fp4` - BF16 activation x NVFP4 weight matrix multiplication.
     - `mm_bf16` - Matrix multiplication with BF16 inputs (Blackwell SM10.0+).
     - `mm_tf32` - Matrix multiplication with FP32 inputs and output, TF32 MMAs (CuTe DSL cluster split-K on SM100/SM103/SM107; cuBLAS on SM80+).
     - `bmm_bf16` - Batched matrix multiplication with BF16 inputs (Blackwell SM10.0+).
-    - Batch-invariant mode: `--backends batch_invariant` runs on supported APIs with `batch_invariant=True` [Batch-invariant mode](#batch-invariant-mode).
+    - `tinygemm_bf16` - Small-M BF16 GEMM.
+    - `router_gemm` - The shape-specialized MoE router GEMMs `mm_M1_16_K{k}_N{n}[_bf16]` (picked by `--k`, `--n`, `--out_dtype`).
+    - `group_gemm_mxfp4_nt_groupwise` - MXFP8 x MXFP4 grouped GEMM (CUTLASS).
+    - `masked_grouped_gemm` - Masked (G, max_m, K) grouped GEMM: deepgemm (`batch_deepgemm_fp8_nt_groupwise`), cute-dsl (`grouped_gemm_nt_masked`), cutile (`masked_bmm` / `masked_scaled_bmm`).
+    - `grouped_mm` - Ragged (`m_indptr`) grouped GEMM: cudnn (`grouped_mm_{bf16,fp8,mxfp8,fp4}`), cutile (`ragged_bmm` / `ragged_scaled_bmm`).
+    - `mm_nvfp4_svdquant` - NVFP4 GEMM with a fused rank-r LoRA-up correction (SVDQuant).
+    - `fused_linear` - PrimsTS dense FP8 / NVFP4 GEMM with a fused `linear`, `swiglu` or `qkv_qknorm_rope` epilogue.
+    - `mm_mxfp8_mxfp4` - Dense MXFP8 x MXFP4 GEMM (`flashinfer.gemm.mm_mxfp8_mxfp4`). Its only kernel is the batch-invariant one, so the backend is `batch_invariant`.
+    - Batch-invariant mode: `--backends batch_invariant` runs `gemm_fp8_nt_groupwise`, `bmm_fp8`, `mm_fp4`, `mm_mxfp8`, `mm_bf16` and `mm_mxfp8_mxfp4` with `batch_invariant=True` (SM100 / SM103 / SM107). See [Batch-invariant mode](#batch-invariant-mode).
 - MOE:
     - `trtllm_fp4_block_scale_moe` - MOE with FP4 quantized weights and block-wise scaling (NVFP4, MXFP4 x MXFP8, MXFP4 x BF16).
     - `trtllm_fp8_block_scale_moe` - MOE with FP8 quantized weights and block-wise scaling (DeepSeek 128x128 blocks, or MXFP8 via `--fp8_quant_type mxfp8`).
@@ -275,7 +300,7 @@ The output CSV will contain detailed metrics including:
 | `--verbose`, `-v`        | Print additional information (can be used multiple times for more verbosity, e.g. `-vv`)                   |
 | `--case_tag`              | Optional tag for the test case, useful for annotating or filtering results in the output CSV.              |
 | `--generate_repro_command`| If set, prints a reproducer command for the test case and stores it in the output CSV.                     |
-| `--backends`             | Space-separated list of backends to test, e.g. fa2, fa2_tc, fa3, auto, cudnn, cudnn-native, cutlass, trtllm, trtllm-gen, trtllm-native, prims-ts, cute-dsl, cute-dsl-prims, cublas, trtllm_low_latency, batch_invariant. (`prims_ts` aliases `prims-ts`; `auto` support is routine-dependent; `batch_invariant` is described below.)|
+| `--backends`             | Space-separated list of backends to test, e.g. fa2, fa2_tc, fa3, auto, cudnn, cudnn-native, cutlass, trtllm, trtllm-gen, trtllm-native, prims-ts, cake, cute-dsl, cute-dsl-prims, cublas, trtllm_low_latency, batch_invariant. (`prims_ts` aliases `prims-ts`; `auto` support is routine-dependent; `batch_invariant` is described below.)|
 
 ### Batch-invariant mode
 `--backends batch_invariant` runs the routine's operator with `batch_invariant=True` (and `backend="auto"`): the
@@ -290,8 +315,8 @@ never on the batch size, the row's position in the batch or the kernel configura
   `cuda` / `cute-dsl` backends take the exact path the class computes.
 - `--autotune` makes the GEMM classes profile their top configurations through FlashInfer's autotuner (reported as
   `batch_invariant_autotune`); without it the class's dispatcher picks the configuration.
-- `log_softmax` and `log_probs` have the batch-invariant class as their only kernel, so `batch_invariant` is their
-  only backend and their default.
+- `log_softmax`, `log_probs` and `mm_mxfp8_mxfp4` have the batch-invariant class as their only kernel, so
+  `batch_invariant` is their only backend and their default.
 
 ### Attention Flags
 | Flag                     | Description                                                                                                 |
@@ -317,7 +342,17 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--compressed_topk`      | DSV4 sparse MLA only: maximum compressed-cache rows selected per query. Default: 1920.                    |
 | `--compressed_kv_len`    | DSV4 sparse MLA only: compressed-cache rows per request. Default: `ceil(s_kv / 4)`.                       |
 | `--compressed_page_size` | DSV4 sparse MLA only: compressed-cache page size. Default: 64.                                             |
-| `--kv_layout`            | DSV4 sparse MLA only: `HND` (default) or `NHD` for both KV-cache pools.                                    |
+| `--kv_layout`            | DSV4 sparse MLA and `append_paged_kv_cache` only: `HND` (default) or `NHD` for the KV-cache pools.          |
+| `--dsv4_layer`           | DSV4 sparse MLA only: `csa` (default; ratio-4 pool, `--compressed_topk` rows) or `hca` (ratio-128 pool, every row attended; enables `cute-dsl`). |
+| `--sparse_mla_top_k`     | `BatchMLAPagedAttentionWrapper` only: token-sparse MLA decode attending K selected tokens per query row (`trtllm-native`/`auto`). Default 0 (dense). |
+| `--window_left`          | Dense decode/prefill routines: left sliding-window size (`-1`, the default, disables it). Backends without window support are skipped. `tflops` and `tb_per_sec` count only the in-window keys. |
+| `--logits_soft_cap`      | Dense decode/prefill routines: logits soft-cap (`0`, the default, disables it). Served by fa2/fa3/auto (and cute-dsl paged prefill). |
+| `--sinks`                | Dense decode/prefill routines: learned per-head attention-sink logit (GPT-OSS style). fa2/fa3/auto paged prefill run it through `BatchAttentionWithAttentionSinkWrapper`. |
+| `--use_fp16_softmax`, `--uses_spcompress` | Paged/ragged prefill (and MLA `trtllm-native`), trtllm-gen backends only: SM107-only FP16-softmax / Spcomp cubins. Other devices skip the backend. |
+| `--skip_softmax_threshold_scale_factor` | Dense decode/prefill, trtllm-gen/trtllm-native (and cute-dsl decode) only. |
+| `--kv_cache_kind`        | `append_paged_kv_cache` only: `mha` (default) or `mla` (ckv/kpe rows). `--kv_dtype nvfp4` selects the NVFP4 quantize-append variant. |
+| `--slot_mapping`         | `append_paged_kv_cache --kv_cache_kind mha --kv_dtype nvfp4` only: the slot-mapping variant. |
+| `--num_states`           | `merge_states` only: attention states merged per token (default 2, which calls `merge_state`). |
 
 ### GEMM Flags
 | Flag                     | Description                                                                                                 |
@@ -335,7 +370,11 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--use_128x4_sf_layout`  | Use 128x4 scale/format layout for FP4 GEMM (for `mm_fp4` routine)                                          |
 | `--use_nvfp4`            | Whether to use nvfp4 quantization or mxfp4 quantization, defaults to False.(for `mm_fp4` routine)          |
 | `--autotune`             | Enable autotune for supported operation (`mm_fp4`, `bmm_fp8`, `mm_fp8`, `bmm_mxfp8`, `mm_mxfp8`, `mm_bf16`, `mm_tf32`, `bmm_bf16` routines; the `batch_invariant` backend of those and of `gemm_fp8_nt_groupwise`) |
-| `--bias`                 | Use bias for `mm_bf16` (Enabled for TGV backend)                                                           |
+| `--bias`                 | Use bias for `mm_bf16` (Enabled for TGV backend), `tinygemm_bf16`, `mm_nvfp4_svdquant`, `fused_linear` (`linear` / `swiglu` epilogues only) |
+| `--scale_granularity_m`  | `gemm_fp8_nt_groupwise`: rows per A scale; `128` benchmarks `gemm_fp8_nt_blockscaled` (CUTLASS only)       |
+| `--expected_m`           | `masked_grouped_gemm`: requested mean valid rows per group (default `m // 2`). The CSV column records this request; the log prints the mean actually drawn |
+| `--rank`                 | `mm_nvfp4_svdquant`: LoRA rank (multiple of 32)                                                            |
+| `--epilogue`             | `fused_linear`: `linear`, `swiglu` (output N/2) or `qkv_qknorm_rope` (N % 384 == 0)                        |
 
 ### MOE Flags
 | Flag                     | Description                                                                                                 |
@@ -350,7 +389,7 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--routed_scaling_factor`| Scaling factor for routing. Default: 2.5                                                                   |
 | `--local_expert_offset`  | Offset of local experts in global expert space. Default: 0                                                 |
 | `--local_num_experts`    | Number of experts handled by this device. Default: equals num_experts                                      |                                                                    |
-| `--routing_method`       | Routing method: `default`, `renormalize`, `deepseek_v3`, `llama4`, `renormalize_naive`, `topk`, `sigmoid_renorm`, `minimax2`, `sigmoid`, `topk_sigmoid` (all `RoutingMethodType` values), or `hash` (`moe_routing` only). Default: `deepseek_v3`. |
+| `--routing_method`       | Routing method: `default`, `renormalize`, `deepseek_v3`, `llama4`, `renormalize_naive`, `topk`, `sigmoid_renorm`, `minimax2`, `sigmoid`, `topk_sigmoid`, `logit_bias_sigmoid_renorm`, `logit_bias_sigmoid` (all `RoutingMethodType` values; the `logit_bias_*` methods need `--use_routing_bias`), or `hash` (`moe_routing` only). Default: `deepseek_v3`. |
 | `--backends`             | `trtllm_*` routines: `trtllm` (default) and/or `prims-ts`. `moe_routing`: `trtllm`, `dsv3`, `alphamoe`, `hash` (default: all that implement the routing method, except `alphamoe`, which runs only when named). `unified_moe`: see the routine description. A backend that rejects the configuration is reported and skipped; the other backends still produce rows. |
 | `--routing_input`        | `trtllm_*` routines: `logits` (default, in-kernel routing) or `precomputed` (`*_routed_moe` APIs with packed top-k ids) |
 | `--fp8_quant_type`       | `trtllm_fp8_block_scale_moe`: `deepseek` (default, 128x128 FP8 blocks) or `mxfp8`                           |
@@ -590,22 +629,34 @@ Legend:
 - trtllm-gen: TensorRT-LLM (generic wrapper)
 - trtllm-native: TensorRT-LLM (native API)
 - prims-ts: Experimental task-scheduled attention (SM100/SM103)
+- cake: Cake FMHA (SM100)
 -->
 | Routine | 7.5 | 8.0 | 8.6 | 8.9 | 9.0 | 10.0 | 10.3 | 12.0 |
 |---------|-----|-----|-----|-----|-----|-------|-------|-------|
-| **BatchDecodeWithPagedKVCacheWrapper** | fa2 | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn, trtllm-gen, trtllm-native, prims-ts | fa2, fa2_tc, cudnn, trtllm-gen, trtllm-native, prims-ts | fa2, fa2_tc, cudnn |
-| **BatchPrefillWithPagedKVCacheWrapper** |  | fa2, cudnn, cudnn-native | fa2, cudnn, cudnn-native | fa2, cudnn, cudnn-native | fa2, fa3, cudnn, cudnn-native | fa2, cudnn, cudnn-native, trtllm-gen, trtllm-native, prims-ts | fa2, cudnn, cudnn-native, trtllm-gen, trtllm-native, prims-ts | fa2, cudnn, cudnn-native, trtllm-fmha-v2, cute-dsl-prims |
+| **BatchDecodeWithPagedKVCacheWrapper** | fa2 | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn | fa2, fa2_tc, cudnn, trtllm-gen, trtllm-native, prims-ts, cake | fa2, fa2_tc, cudnn, trtllm-gen, trtllm-native, prims-ts | fa2, fa2_tc, cudnn |
+| **BatchPrefillWithPagedKVCacheWrapper** |  | fa2, cudnn, cudnn-native | fa2, cudnn, cudnn-native | fa2, cudnn, cudnn-native | fa2, fa3, cudnn, cudnn-native | fa2, cudnn, cudnn-native, trtllm-gen, trtllm-native, prims-ts, cake | fa2, cudnn, cudnn-native, trtllm-gen, trtllm-native, prims-ts | fa2, cudnn, cudnn-native, trtllm-fmha-v2, cute-dsl-prims |
 | **BatchPrefillWithRaggedKVCacheWrapper** |  | fa2, cudnn, cudnn-native | fa2, cudnn, cudnn-native | fa2, cudnn, cudnn-native | fa2, fa3, cudnn, cudnn-native | fa2, cudnn, cudnn-native, cutlass, trtllm-native, prims-ts | fa2, cudnn, cudnn-native, cutlass, trtllm-native, prims-ts | fa2, cudnn, cudnn-native, trtllm-fmha-v2, cute-dsl-prims |
 | **BatchMLAPagedAttentionWrapper** |  | fa2 | fa2 | fa2 | fa2, fa3 | fa2, cutlass, trtllm-native, cute-dsl, prims-ts | fa2, cutlass, trtllm-native, prims-ts | fa2 |
 | **trtllm_batch_decode_sparse_mla_dsv4** |  |  |  |  |  | trtllm-gen | trtllm-gen |  |
-| **gemm_fp8_nt_groupwise** |  |  |  |  |  | cutlass, batch_invariant | cutlass, batch_invariant |  |
-| **group_gemm_fp8_nt_groupwise** |  |  |  |  |  | cutlass | cutlass |  |
-| **bmm_fp8** |  |  |  | cudnn, cublas | cudnn, cublas | cudnn, cublas, cutlass, batch_invariant | cudnn, cublas, cutlass, batch_invariant | cudnn, cublas |
-| **mm_fp8** |  |  |  |  |  | trtllm_low_latency | trtllm_low_latency |  |
-| **mm_mxfp8** |  |  |  |  |  | cutlass, cute-dsl, trtllm, cudnn, batch_invariant | cutlass, cute-dsl, trtllm, cudnn, batch_invariant | cutlass, cudnn |
-| **mm_fp4** |  |  |  |  |  | cudnn, trtllm, cutlass, batch_invariant | cudnn, trtllm, cutlass, batch_invariant | cudnn |
-| **mm_bf16** |  |  |  |  |  | cudnn, cutlass, tgv, batch_invariant | cudnn, cutlass, tgv, batch_invariant |  |
-| **bmm_bf16** |  |  |  |  |  | cudnn, cutlass | cudnn, cutlass |  |
+| **gemm_fp8_nt_groupwise** |  |  |  |  |  | cutlass, trtllm, cutile, auto, batch_invariant | cutlass, trtllm, cutile, auto, batch_invariant | cutlass, cutile, auto |
+| **group_gemm_fp8_nt_groupwise** |  |  |  |  |  | cutlass, cutile, deepgemm, cute-dsl | cutlass, cutile, deepgemm, cute-dsl | cutlass, cutile |
+| **bmm_fp8** |  |  |  | cudnn, cublas, auto | cudnn, cublas, auto | cudnn, cublas, cutlass, auto, batch_invariant | cudnn, cublas, cutlass, auto, batch_invariant | cudnn, cublas, cutlass, auto |
+| **mm_fp8** |  |  |  | cublas, cudnn, auto | cublas, cudnn, auto | trtllm_low_latency, cutedsl_low_latency, cublas, cudnn, cutlass, prims-ts, auto | trtllm_low_latency, cutedsl_low_latency, cublas, cudnn, cutlass, prims-ts, auto | cublas, cudnn, cutlass, auto |
+| **mm_fp4** |  |  |  |  |  | cudnn, trtllm, cutlass, cute-dsl, cutedsl_low_latency, prims-ts, auto, batch_invariant | cudnn, trtllm, cutlass, cute-dsl, cutedsl_low_latency, prims-ts, auto, batch_invariant | cudnn, cutlass, cute-dsl, b12x, auto |
+| **mm_mxfp8** |  |  |  |  |  | cutlass, cute-dsl, cutedsl_low_latency, trtllm, cudnn, auto, batch_invariant | cutlass, cute-dsl, cutedsl_low_latency, trtllm, cudnn, auto, batch_invariant | cutlass, cudnn, b12x, auto |
+| **bmm_mxfp8** |  |  |  |  |  | cudnn, auto | cudnn, auto | cudnn, cutlass, auto |
+| **mm_bf16_fp4** |  |  |  |  |  | cudnn, cute-dsl, blackwell-native, blackwell-tiled | cudnn, cute-dsl, blackwell-native, blackwell-tiled | cudnn, cute-dsl, cute-dsl-native |
+| **mm_bf16** |  | cudnn, cublaslt, auto | cudnn, cublaslt, auto | cudnn, cublaslt, auto | cudnn, cublaslt, tinygemm, cutile, auto | cudnn, cutlass, tgv, cublaslt, tinygemm, cutile, cute-dsl, auto, batch_invariant | cudnn, cutlass, tgv, cublaslt, tinygemm, cutile, cute-dsl, auto, batch_invariant | cudnn, cublaslt, tinygemm, cutile, auto |
+| **mm_tf32** |  | cublas, auto | cublas, auto | cublas, auto | cublas, auto | cute-dsl, cublas, auto | cute-dsl, cublas, auto | cublas, auto |
+| **bmm_bf16** |  | cudnn, auto | cudnn, auto | cudnn, auto | cudnn, cutile, auto | cudnn, cutlass, cutile, tgv, auto | cudnn, cutlass, cutile, tgv, auto | cudnn, cutile, auto |
+| **tinygemm_bf16** |  |  |  |  | tinygemm | tinygemm | tinygemm | tinygemm |
+| **router_gemm** |  |  |  |  | dsv3 | dsv3 | dsv3 |  |
+| **group_gemm_mxfp4_nt_groupwise** |  |  |  |  |  | cutlass | cutlass | cutlass |
+| **masked_grouped_gemm** |  |  |  |  | cutile | deepgemm, cute-dsl, cutile | deepgemm, cute-dsl, cutile | cutile |
+| **grouped_mm** |  | cudnn | cudnn | cudnn | cudnn, cutile | cudnn, cutile | cudnn, cutile | cudnn, cutile |
+| **mm_nvfp4_svdquant** |  |  |  |  |  | cutlass, auto | cutlass, auto | cute-dsl, cute-dsl-unfused, cutlass-sm120, auto |
+| **fused_linear** |  |  |  |  |  | prims-ts | prims-ts |  |
+| **mm_mxfp8_mxfp4** |  |  |  |  |  | batch_invariant | batch_invariant |  |
 | **trtllm_fp4_block_scale_moe** |  |  |  |  |  | trtllm | trtllm |  |
 | **trtllm_fp8_block_scale_moe** |  |  |  |  |  | trtllm | trtllm |  |
 | **trtllm_fp8_per_tensor_scale_moe** |  |  |  |  |  | trtllm | trtllm |  |
@@ -656,6 +707,30 @@ Legend:
 | **chunk_gated_delta_rule** |  |  |  |  | flashinfer, fla | flashinfer, fla | flashinfer, fla |  |
 | **recurrent_kda_prefill** |  |  |  |  |  |  |  | flashinfer, flashinfer-decomp, flashinfer-fused, cutekda, flash-kda |
 
+GEMM routines on the compute capabilities the table above has no column for (8.7 = Orin, 10.7 = Rubin, 11.0 = Thor, 12.1). Same source: `routine_cc_to_supported_backends` in `routines/flashinfer_benchmark_utils.py`.
+
+| GEMM routine | 8.7 | 10.7 | 11.0 | 12.1 |
+|---------|-----|-----|-----|-----|
+| **gemm_fp8_nt_groupwise** |  | cutlass, trtllm, cutile, cute-dsl, auto, batch_invariant | cutile | cutlass, cutile, auto |
+| **group_gemm_fp8_nt_groupwise** |  | cutlass, cutile, deepgemm, cute-dsl |  | cutlass, cutile |
+| **bmm_fp8** |  | cudnn, cublas, cutlass, cute-dsl, auto, batch_invariant | cudnn, cublas, cutlass, auto | cudnn, cublas, cutlass, auto |
+| **mm_fp8** |  | trtllm_low_latency, cutedsl_low_latency, cublas, cudnn, cutlass, prims-ts, auto | cublas, cudnn, cutlass, auto | cublas, cudnn, cutlass, auto |
+| **bmm_mxfp8** |  | cudnn, cute-dsl, auto | cudnn, auto | cudnn, cutlass, auto |
+| **mm_fp4** |  | cudnn, trtllm, cutlass, cute-dsl, cutedsl_low_latency, prims-ts, auto, batch_invariant | cudnn, cutlass, auto | cudnn, cutlass, cute-dsl, b12x, auto |
+| **mm_bf16_fp4** |  | cudnn, cute-dsl | cudnn, cute-dsl | cudnn, cute-dsl, cute-dsl-native |
+| **mm_mxfp8** |  | cutlass, cute-dsl, cutedsl_low_latency, trtllm, cudnn, auto, batch_invariant | cutlass, cudnn, auto | cutlass, cudnn, b12x, auto |
+| **mm_bf16** | cudnn, cublaslt, auto | cudnn, cutlass, tgv, cublaslt, tinygemm, cutile, cute-dsl, auto, batch_invariant | cudnn, cublaslt, tinygemm, cutile, auto | cudnn, cublaslt, tinygemm, cutile, auto |
+| **mm_tf32** | cublas, auto | cute-dsl, cublas, auto | cublas, auto | cublas, auto |
+| **bmm_bf16** | cudnn, auto | cudnn, cutlass, cutile, tgv, auto | cudnn, cutile, auto | cudnn, cutile, auto |
+| **tinygemm_bf16** |  | tinygemm | tinygemm | tinygemm |
+| **router_gemm** |  | dsv3 |  |  |
+| **group_gemm_mxfp4_nt_groupwise** |  | cutlass |  | cutlass |
+| **masked_grouped_gemm** |  | deepgemm, cute-dsl | cutile | cutile |
+| **grouped_mm** | cudnn | cudnn | cudnn, cutile | cudnn, cutile |
+| **mm_nvfp4_svdquant** |  | cutlass, auto |  | cute-dsl, cute-dsl-unfused, auto |
+| **fused_linear** |  | prims-ts |  |  |
+| **mm_mxfp8_mxfp4** |  | batch_invariant |  |  |
+
 Backend Legend:
 - fa2: FlashAttention2
 - fa2_tc: FlashAttention2 (with Tensor Cores for `BatchDecodeWithPagedKVCacheWrapper`)
@@ -669,6 +744,7 @@ Backend Legend:
 - trtllm-gen: TensorRT-LLM
 - trtllm-native: TensorRT-LLM (out-of-wrapper)
 - prims-ts: Experimental task-scheduled attention kernels (Blackwell SM100/SM103)
+- cake: Cake FMHA (Blackwell SM100)
 - cuda: FlashInfer CUDA kernels
 - cute-dsl: FlashInfer CuTe-DSL kernels (Hopper SM90; Blackwell SM100+)
 - batch_invariant: FlashInfer's batch-invariant kernels (`batch_invariant=True`: a row's bits depend only on its own

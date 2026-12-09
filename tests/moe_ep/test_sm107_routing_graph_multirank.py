@@ -20,7 +20,10 @@ from flashinfer.moe_ep.core.runtime import (
 )
 from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as pkg
 
-pytestmark = [pytest.mark.gpu_2, pytest.mark.arch_rubin]
+pytestmark = [
+    pytest.mark.arch_rubin,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107),
+]
 
 
 @pytest.fixture(scope="module")
@@ -365,4 +368,30 @@ def test_genphase_graph_crosses_epoch_boundaries(ep_runtime, initial_epoch, earl
         early,
         initial_epoch=initial_epoch,
         graph_replays=1,
+    )
+
+
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize(
+    "family,capacity,caller_output,topk",
+    [
+        pytest.param("inference", 2048, True, None, id="asymmetric-two-data-ctas"),
+        pytest.param("genphase", 512, False, 31, id="remote-polled-reduction"),
+        pytest.param("genphase", 512, False, 32, id="remote-static-reduction"),
+    ],
+)
+def test_two_rank_routing_boundaries(ep_runtime, family, capacity, caller_output, topk):
+    """Cover EP2 asymmetry and the remote reduction boundary without a full sweep."""
+    if ep_runtime[1] != 2:
+        pytest.skip("requires torchrun with exactly 2 ranks")
+    _check_sparse_to_dense_graph_multirank(
+        ep_runtime,
+        family,
+        "mxfp8_e4m3",
+        4,
+        capacity,
+        True,
+        caller_output,
+        topk_override=topk,
+        remote_experts_only=topk is not None,
     )

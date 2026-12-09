@@ -23,14 +23,20 @@ import cutlass.pipeline as pipeline
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline.sm100 import PipelineClcFetchAsync, PipelineTmaUmma
 
-from cutlass.experimental.task_scheduling.enums import PipelineType, TileSchedulerType
+from cutlass.experimental.task_scheduling.enums import (
+    PipelineType,
+    TileSchedulerType,
+    WorkAttr,
+)
 from cutlass.experimental.task_scheduling.memory import SmemAllocation
 from cutlass.experimental.task_scheduling.resources import (
     MemoryResource,
     StageInfo,
     TaskLocalVariable,
     WorkQueue,
-    consumer_work,
+    WorkTileInfo,
+    consumer_work as consumer_work_decorator,
+    producer_work,
 )
 from cutlass.utils.dynamic_persistent_tile_scheduler import (
     ClcDynamicPersistentTileScheduler,
@@ -39,6 +45,7 @@ from cutlass.utils.dynamic_persistent_tile_scheduler import (
 from .batched_gemm_config import BatchedGemmConfig
 from .batched_gemm_cga import (
     active_cga_coords,
+    static_queue_consumer_threads,
     active_clc_consumer_threads,
     has_multiple_umma_atoms,
     host_clc_consumer_threads,
@@ -48,6 +55,26 @@ from .batched_gemm_cga import (
 Constexpr = cutlass.Constexpr
 
 
+@dataclass(frozen=True)
+class _RubinClcPipeline(PipelineClcFetchAsync):
+    """CLC pipeline with a short-lived remote arrival address."""
+
+    def consumer_release(self, state, *, loc=None, ip=None) -> None:
+        barrier = self.sync_object_empty.get_barrier(state.index, loc=loc, ip=ip)
+        # Keep mapping and arrival together so the remote address is not
+        # hoisted across the gather loop and spilled by 32-register loaders.
+        prims.inline_ptx_hl(
+            "{\n"
+            ".reg .b32 remote_barrier;\n"
+            "mapa.shared::cluster.u32 remote_barrier, {$r0}, {$r1};\n"
+            "mbarrier.arrive.shared::cluster.b64 _, [remote_barrier], 1;\n"
+            "}",
+            read_only_args=[barrier, cutlass.Int32(self.consumer_mask)],
+            loc=loc,
+            ip=ip,
+        )
+
+
 class MixedCgaClcDynamicPersistentTileScheduler(ClcDynamicPersistentTileScheduler):
     """Decode the shared launch grid for preferred and fallback CGAs.
 
@@ -55,6 +82,22 @@ class MixedCgaClcDynamicPersistentTileScheduler(ClcDynamicPersistentTileSchedule
     N rasterization packs preferred-cluster tiles into grid Z; fallback
     cluster leaders additionally carry X/Y offsets within those tiles.
     """
+
+    def __init__(self, *args, raster_group_m=1, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.raster_group_m = raster_group_m
+
+    def __new_from_mlir_values__(self, values):
+        restored = super().__new_from_mlir_values__(values)
+        return type(self)(
+            restored.params,
+            restored.cta_id_in_cluster,
+            restored._num_tiles_executed,
+            restored._clc_response_ptr,
+            restored._block_idx,
+            insert_fence=self.insert_fence,
+            raster_group_m=self.raster_group_m,
+        )
 
     @cute.jit
     def _swizzle_and_rasterize(
@@ -80,6 +123,17 @@ class MixedCgaClcDynamicPersistentTileScheduler(ClcDynamicPersistentTileSchedule
         batch_l, cluster_minor = divmod(
             cluster_minor_batch, self.params.cluster_shape_minor_fdd
         )
+        if cutlass.const_expr(self.raster_group_m > 1):
+            # Interleave neighboring M clusters before advancing N. This
+            # brings reuse of each expert's weights closer in the CLC order.
+            # Leave an incomplete final M group in its original N order so
+            # the permutation introduces neither padding nor duplicate tiles.
+            count_m, count_n, _ = self.params.problem_layout_ncluster_mnl.shape
+            group_base = cluster_minor // self.raster_group_m * self.raster_group_m
+            if group_base + self.raster_group_m <= count_m:
+                linear = (cluster_minor % self.raster_group_m) * count_n + cluster_major
+                cluster_minor = group_base + linear % self.raster_group_m
+                cluster_major = linear // self.raster_group_m
         cluster_shape_m, cluster_shape_n = self.params.cluster_shape_mn
         # Preferred leaders have x_idx=y_idx=0. Fallback leaders may start
         # inside that preferred tile; preserve their offsets. The caller adds
@@ -199,11 +253,20 @@ class BatchedGemmWorkQueue(WorkQueue):
         )
 
     def create_pipeline(self, pipeline_config):
-        if (
-            not has_multiple_umma_atoms(self.cfg)
-            or pipeline_config.pipeline_type != PipelineType.ClcFetchAsync
-        ):
+        if pipeline_config.pipeline_type != PipelineType.ClcFetchAsync:
             return super().create_pipeline(pipeline_config)
+        if not has_multiple_umma_atoms(self.cfg):
+            clc = super().create_pipeline(pipeline_config)
+            if not self.cfg.is_rubin:
+                return clc
+            return _RubinClcPipeline(
+                clc.sync_object_full,
+                clc.sync_object_empty,
+                clc.num_stages,
+                clc.producer_mask,
+                clc.consumer_mask,
+                clc.is_signaling_thread,
+            )
 
         barrier_ptr = pipeline_config.barrier_ptr
         if barrier_ptr is None:
@@ -252,7 +315,8 @@ class BatchedGemmWorkQueue(WorkQueue):
         dim_x, dim_y, _, _, _, _ = active_cga_coords(self.cfg)
         dst_rank = tidx % cutlass.Int32(32)
         is_signaling_thread = dst_rank < dim_x * dim_y
-        return PipelineClcFetchAsync(
+        pipeline_cls = _RubinClcPipeline if self.cfg.is_rubin else PipelineClcFetchAsync
+        return pipeline_cls(
             sync_object_full,
             sync_object_empty,
             pipeline_config.num_stages,
@@ -263,7 +327,7 @@ class BatchedGemmWorkQueue(WorkQueue):
 
     def create_tile_scheduler(self):
         if (
-            not has_multiple_umma_atoms(self.cfg)
+            (not has_multiple_umma_atoms(self.cfg) and self.cfg.cta_raster_group_m == 1)
             or self.tile_scheduler_config.tile_scheduler_type
             != TileSchedulerType.ClcDynamicPersistent
         ):
@@ -285,6 +349,7 @@ class BatchedGemmWorkQueue(WorkQueue):
             cutlass.Int32(0),
             self.tile_scheduler_config.response_ptr,
             (bidx, bidy, bidz),
+            raster_group_m=self.cfg.cta_raster_group_m,
         )
 
     @cute.jit
@@ -362,7 +427,7 @@ class BatchedGemmWorkQueue(WorkQueue):
             parity = cutlass.Int32(1) - parity
 
     @cute.jit
-    def _maybe_fast_drain_skipped_tile(self) -> None:
+    def _maybe_fast_drain_skipped_tile(self, work_tile) -> None:
         # Fast-drain cancels every cluster that has not launched yet. Early-exit
         # padding sits on the token axis only, so that is a suffix of the CLC
         # order solely when the token axis is the slow raster axis. Along-N on
@@ -371,8 +436,10 @@ class BatchedGemmWorkQueue(WorkQueue):
         if cutlass.const_expr(
             self._uses_fast_drain() and self.cfg.clc_fast_drain_skip_is_suffix
         ):
-            skip_work_tile = self._get_consumer_var_from_ts("skip_work_tile")
-            if skip_work_tile:
+            # Work methods do not see the work-tile loop's per-tile skip flag,
+            # so re-evaluate its skip_if predicate. fetch_work_tile precedes
+            # get_and_advance_work_tile, so this is the tile the loop tested.
+            if self.should_skip_work_tile(work_tile):
                 self._clc_fast_drain_all()
 
     @cute.jit
@@ -386,7 +453,7 @@ class BatchedGemmWorkQueue(WorkQueue):
                 cute.arch.block_idx_in_cluster()
             )
             if cta_rank_in_cluster == 0:
-                self._maybe_fast_drain_skipped_tile()
+                self._maybe_fast_drain_skipped_tile(stage_info.work_tile)
                 mbarrier_addr = self.pipeline.producer_get_barrier(self.producer_state)
                 stage_response_ptr = self._get_stage_response_ptr(stage_info.stage_idx)
                 with cute.arch.elect_one():
@@ -427,8 +494,9 @@ class ProxyClusterBarrierResource(MemoryResource):
             docs="Pipeline stage consumed by the cross-CTA proxy.",
         )
 
+    @producer_work
     @cute.jit
-    def producer_work(self, stage_info: StageInfo) -> None:
+    def publish_smem_writes(self, stage_info: StageInfo) -> None:
         """Publish SMEM writes before the cross-CTA proxy arrive.
 
         SyncTask reaches this point only after waiting on the gather/TMA
@@ -436,11 +504,131 @@ class ProxyClusterBarrierResource(MemoryResource):
         task, so use the same cluster-scoped async proxy release fence as the
         generated low-latency kernels before ProducerCommit releases MMA.
         """
-        prims.fence_proxy_async_release_sync_restrict()
+        # The native fused path has only cp.async payload writes. Its
+        # completion waits and proxy arrivals order the asynchronous readers;
+        # generic SMEM publication fences still belong to queues/epilogues.
+        if cutlass.const_expr(
+            not (self.cfg.routed_native_sfa and self.cfg.fuse_operand_sf_loads)
+        ):
+            prims.fence_proxy_async_release_sync_restrict()
 
-    @consumer_work(returns=consumer_stage_idx)
+    @consumer_work_decorator(returns=consumer_stage_idx)
     @cute.jit
     def consumer_work(self, stage_info: StageInfo) -> cutlass.Int32:
         """Make cross-CTA SMEM writes visible and publish the ready stage."""
-        prims.fence_proxy_async_acquire_sync_restrict()
+        if cutlass.const_expr(
+            not (self.cfg.routed_native_sfa and self.cfg.fuse_operand_sf_loads)
+        ):
+            prims.fence_proxy_async_acquire_sync_restrict()
         return stage_info.stage_idx
+
+    @consumer_work_decorator(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def acquire_sf_copy_visibility(self, stage_info: StageInfo) -> None:
+        """Acquire visibility for SF copy tasks; MMA owns the proxy release."""
+        if cutlass.const_expr(
+            not (self.cfg.routed_native_sfa and self.cfg.fuse_operand_sf_loads)
+        ):
+            prims.fence_proxy_async_acquire_sync_restrict()
+
+
+@dataclass(kw_only=True, init=False)
+class StaticBatchedGemmWorkQueue(BatchedGemmWorkQueue):
+    """Per-CTA static tile queue, published by a dedicated scheduler warp."""
+
+    def create_tile_scheduler(self):
+        return WorkQueue.create_tile_scheduler(self)
+
+    def create_pipeline(self, pipeline_config):
+        rank = cute.arch.block_idx_in_cluster()
+        if has_multiple_umma_atoms(self.cfg):
+            consumers = cutlass.Int32(0)
+            for i in range(
+                self.cfg.preferred_cluster_shape[0]
+                * self.cfg.preferred_cluster_shape[1]
+            ):
+                consumers += cutlass.Int32(rank == i) * static_queue_consumer_threads(
+                    self.cfg, i
+                )
+        else:
+            peer = static_queue_consumer_threads(self.cfg, 1)
+            leader = static_queue_consumer_threads(self.cfg, 0)
+            consumers = cutlass.Int32(peer) + cutlass.Int32(rank == 0) * (leader - peer)
+        return pipeline.PipelineAsync.create(
+            barrier_storage=pipeline_config.barrier_ptr,
+            num_stages=pipeline_config.num_stages,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, consumers),
+            defer_sync=True,
+        )
+
+    @cute.jit
+    def _tile_record(self, index):
+        ptr = cute.recast_ptr(
+            self.tile_scheduler_config.response_ptr, dtype=cutlass.Int32
+        )
+        return cute.make_tensor(
+            ptr, cute.make_layout((4, self.cfg.num_stages_workid), stride=(1, 4))
+        )[(None, index)]
+
+    @cute.jit
+    def _read_static_record(self, index):
+        record = self._tile_record(index)
+        return WorkTileInfo((record[0], record[1], record[2]), record[3] != 0)
+
+    @cute.jit
+    def initial_work_tile_info(self):
+        # Task initialization has already created its private pipeline state.
+        tile = self.tile_scheduler.initial_work_tile_info()
+        result = WorkTileInfo(tile.tile_idx, tile.is_valid_tile)
+        if cute.arch.warp_idx() != self.cfg.warp_layout.workid_warp_idx:
+            self.pipeline.consumer_wait(self.consumer_state)
+            result = self._read_static_record(self.consumer_state.index)
+            cute.arch.fence_proxy("async.shared", space="cta")
+            self.pipeline.consumer_release(self.consumer_state)
+            self.consumer_state.advance()
+        return result
+
+    @cute.jit
+    def _get_and_advance_work_tile_impl(self, stage_info):
+        result = self._read_static_record(stage_info.stage_idx)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        return result
+
+    @cute.jit
+    def _fetch_work_tile_impl(self, stage_info):
+        record = self._tile_record(stage_info.stage_idx)
+        tile = stage_info.work_tile
+        with cute.arch.elect_one():
+            record[0] = tile.tile_idx[0]
+            record[1] = tile.tile_idx[1]
+            record[2] = tile.tile_idx[2]
+            record[3] = cutlass.Int32(tile.is_valid_tile)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        prims.barrier_cta_sync(barrier_id=4, thread_count=32)
+
+    @cute.jit
+    def _advance_static_tile_impl(self):
+        self.tile_scheduler.advance_to_next_work()
+        tile = self.tile_scheduler.get_current_work()
+        return WorkTileInfo(tile.tile_idx, tile.is_valid_tile)
+
+    @consumer_work_decorator(returns=("work_tile",), work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def advance_static_tile(self, stage_info):
+        return self._advance_static_tile_impl()
+
+    @cute.jit
+    def producer_tail(self):
+        self.pipeline.producer_acquire(self.producer_state)
+        record = self._tile_record(self.producer_state.index)
+        with cute.arch.elect_one():
+            record[0] = cutlass.Int32(0)
+            record[1] = cutlass.Int32(0)
+            record[2] = cutlass.Int32(0)
+            record[3] = cutlass.Int32(0)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        prims.barrier_cta_sync(barrier_id=4, thread_count=32)
+        self.pipeline.producer_commit(self.producer_state)
+        self.producer_state.advance()
+        self.pipeline.producer_tail(self.producer_state)

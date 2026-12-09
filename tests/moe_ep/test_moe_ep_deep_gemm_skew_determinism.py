@@ -18,7 +18,7 @@ gross skew exonerates arrival order and points the hunt at (b).
 Launched via torchrun:
     torchrun --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_deep_gemm_skew_determinism.py -v \\
-        -m "gpu_4 and arch_blackwell"
+        -m "gpu_resources and arch_blackwell"
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ def _build_layer(rank: int, world_size: int):
     return mega, t
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_deep_gemm_mega_repeated_forward_bitexact_under_skew():
     pytest.importorskip("deep_gemm")
@@ -125,7 +125,7 @@ def test_deep_gemm_mega_repeated_forward_bitexact_under_skew():
         dist.barrier()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_deep_gemm_mega_bitexact_across_input_addresses():
     """Same input BYTES at different base addresses/alignments must match.

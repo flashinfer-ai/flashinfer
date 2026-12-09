@@ -338,6 +338,7 @@ def test_paged_wrapper_run_nhd_page_size_1_reshapes_zero_copy_and_validates():
     wrapper._cached_o_data_type = torch.bfloat16
     wrapper._qo_indptr_last = 2
     wrapper._window_left = -1
+    wrapper._gqa_dec_fp8q_sm90_requested = False
     wrapper._prims_backend = _StubPrimsBackend()
 
     q = torch.empty((2, 24, 256), dtype=torch.float8_e4m3fn)
