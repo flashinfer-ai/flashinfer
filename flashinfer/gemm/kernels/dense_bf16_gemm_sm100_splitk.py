@@ -365,31 +365,27 @@ def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> boo
 
 
 def default_tactic(m: int, n: int, k: int) -> SplitKTactic:
-    """Choose the default occupancy-oriented tactic."""
-    if n <= 512:
-        mma_m = 64
-        mma_n = 16 if n == 512 and m > 24 else 8
-        requested_split = 4
-    else:
-        mma_n = 8 if m <= 8 else 16 if m <= 16 else 32
-        if n <= 3072:
-            mma_m = 128 if m <= 16 else 64
-            requested_split = 4 if m <= 16 else 2
-        elif n < 8192:
-            mma_m = 64
-            requested_split = 2
-        else:
-            mma_m = 128 if k <= 1024 and m <= 24 else 64
-            requested_split = 1
+    """Choose the default tactic: the fullest one-wave grid.
 
-    if k <= 4 * _CTA_K:
-        requested_split = 1
-    split_k = next(
-        split_k
-        for split_k in reversed(_SUPPORTED_SPLIT_K)
-        if split_k <= requested_split and (k // _CTA_K) % split_k == 0
-    )
-    tactic = SplitKTactic(mma_m, mma_n, split_k, _MIN_AB_STAGES)
+    One token tile (the narrowest ``mma_n`` covering M) and 64-row weight
+    tiles; split K as far as the clusters still fit one co-resident wave
+    (the rule ``_keep_autotune_tactic`` keeps), on the current device.
+    """
+    mma_n = next((w for w in _SUPPORTED_MMA_N if w >= m), _SUPPORTED_MMA_N[-1])
+    clusters = (n + 63) // 64 * ((m + mma_n - 1) // mma_n)
+    device = _torch.cuda.current_device()
+    split_k = 1
+    if k > 4 * _CTA_K:
+        split_k = next(
+            (
+                s
+                for s in reversed(_SUPPORTED_SPLIT_K[1:])
+                if (k // _CTA_K) % s == 0
+                and clusters <= _max_active_clusters(device, s)
+            ),
+            1,
+        )
+    tactic = SplitKTactic(64, mma_n, split_k, _MIN_AB_STAGES)
     max_stages = _max_ab_stages_for(tactic, _SMEM_CAPACITY_BYTES)
     tactic = dataclasses.replace(
         tactic,
