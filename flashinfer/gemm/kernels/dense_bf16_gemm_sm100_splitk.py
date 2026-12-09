@@ -2,10 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blackwell low-M BF16/FP16 GEMM with an in-kernel cluster split-K reduction.
 
-Each cluster rank accumulates an exact K slice in FP32. Peers publish partials
-to rank 0 through DSMEM; rank 0 reduces, casts, and stores once. The public
+Each cluster rank accumulates an exact K slice in FP32. The public
 ``A[M, K] @ B[K, N]`` problem is swapped internally, so tile dimensions below
 use kernel coordinates: kernel-M carries public N and kernel-N carries public M.
+
+Split-K reduce-scatter epilogue:
+  * Each epilogue thread holds its TMEM fragment as 16 B chunks (4 FP32 values).
+    The chunks are split over min(split_k, chunks) owner ranks; shares differ by
+    at most one chunk, and each share is a contiguous token range of the tile.
+  * Every rank sends the other owners' chunks from registers (st.async.v4 into
+    the owner's mailbox slot, crediting its reduce mbarrier).
+  * Each owner waits on its mbarrier, adds the peers' slots to its own partial
+    in rank order (FADD2, deterministic), casts, and stores its token range.
 """
 
 from __future__ import annotations
@@ -41,20 +49,21 @@ _CTA_K = 128
 #: Kernel-M tiles; 64 increases CTA count for low-M decode shapes.
 _SUPPORTED_MMA_M = (64, 128)
 
-#: Kernel-N carries public M, which is limited to 32.
-_SUPPORTED_MMA_N = (8, 16, 32)
+#: Kernel-N carries public M; one token tile of up to 64.
+_SUPPORTED_MMA_N = (8, 16, 24, 32, 40, 48, 56, 64)
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
-_SUPPORTED_SPLIT_K = (1, 2, 3, 4)
-
-#: Additional cluster-K sizes autotuned on SM107, where they were measured.
-_SM107_SPLIT_K = (8,)
+_SUPPORTED_SPLIT_K = (1, 2, 3, 4, 8)
 
 #: Largest public M this low-M policy serves.
 _MAX_M = 32
 
 #: Bytes per FP32 partial exchanged through DSMEM.
 _FP32_BYTES = 4
+
+#: Epilogue threads (warps 4-7), and FP32 values per 16 B DSMEM store of each.
+_EPILOG_THREADS = 128
+_CHUNK_VALUES = 4
 
 #: DSMEM mailbox base alignment, in bytes.
 _MAILBOX_ALIGN_BYTES = 128
@@ -91,11 +100,21 @@ def _align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+def _owner_chunks(tactic: SplitKTactic) -> tuple[tuple[int, int], ...]:
+    """(first, count) of each reduce owner's 16 B register chunks per epilogue thread."""
+    chunks = tactic.mma_m * tactic.mma_n // _EPILOG_THREADS // _CHUNK_VALUES
+    owners = min(tactic.split_k, chunks)
+    base, extra = divmod(chunks, owners)
+    return tuple((g * base + min(g, extra), base + (g < extra)) for g in range(owners))
+
+
 def _smem_bytes(
     tactic: SplitKTactic,
     ab_stages: int,
+    reduce_scatter: bool = False,
 ) -> int:
-    """Mirror the device allocator's shared-memory layout."""
+    """Mirror the device allocator's shared-memory layout; the reduce-scatter
+    mailbox holds only the largest owner share."""
     cursor = (
         _align_up(
             tactic.mma_m * _CTA_K * _AB_ELEMENT_BYTES * ab_stages,
@@ -116,7 +135,15 @@ def _smem_bytes(
     return (
         _align_up(
             _align_up(cursor, _MAILBOX_ALIGN_BYTES)
-            + (tactic.split_k - 1) * tactic.mma_m * tactic.mma_n * _FP32_BYTES,
+            + (tactic.split_k - 1)
+            * (
+                _EPILOG_THREADS
+                * _CHUNK_VALUES
+                * _FP32_BYTES
+                * max(count for _, count in _owner_chunks(tactic))
+                if reduce_scatter
+                else tactic.mma_m * tactic.mma_n * _FP32_BYTES
+            ),
             _MBARRIER_BYTES,
         )
         + _MBARRIER_BYTES
@@ -142,7 +169,7 @@ def _max_ab_stages_for(
         (
             stages
             for stages in range(_MAX_AB_STAGES, -1, -1)
-            if _smem_bytes(tactic, stages) <= smem_capacity
+            if _smem_bytes(tactic, stages, reduce_scatter=True) <= smem_capacity
         ),
         0,
     )
@@ -166,7 +193,7 @@ def validate_tactic(
         raise ValueError(f"unsupported mma_m={tactic.mma_m}")
     if tactic.mma_n not in _SUPPORTED_MMA_N:
         raise ValueError(f"unsupported mma_n={tactic.mma_n}")
-    if tactic.split_k not in _SUPPORTED_SPLIT_K + _SM107_SPLIT_K:
+    if tactic.split_k not in _SUPPORTED_SPLIT_K:
         raise ValueError(f"unsupported split_k={tactic.split_k}")
     if not _MIN_AB_STAGES <= tactic.ab_stages <= _MAX_AB_STAGES:
         raise ValueError(
@@ -184,7 +211,7 @@ def validate_tactic(
             f"K={k} with CTA_K={_CTA_K} does not divide evenly across "
             f"split_k={tactic.split_k}"
         )
-    smem_bytes = _smem_bytes(tactic, tactic.ab_stages)
+    smem_bytes = _smem_bytes(tactic, tactic.ab_stages, reduce_scatter=True)
     if smem_bytes > smem_capacity:
         raise ValueError(
             f"tactic {tactic} needs {smem_bytes} B of shared memory but only "
@@ -207,13 +234,10 @@ def autotune_tactics(
     device = _torch.cuda.current_device()
     if smem_capacity is None:
         smem_capacity = _smem_capacity_bytes(device)
-    split_ks: tuple[int, ...] = _SUPPORTED_SPLIT_K
-    if _arch(device) == "sm_107":
-        split_ks += _SM107_SPLIT_K
     tactics: list[SplitKTactic] = []
     for mma_m in _SUPPORTED_MMA_M:
         for mma_n in _SUPPORTED_MMA_N:
-            for split_k in split_ks:
+            for split_k in _SUPPORTED_SPLIT_K:
                 min_stages = _MIN_AB_STAGES if k == _CTA_K else _DEFAULT_MIN_AB_STAGES
                 base = SplitKTactic(mma_m, mma_n, split_k, min_stages)
                 try:
@@ -532,7 +556,7 @@ class SplitKDenseGemmKernel:
         self.has_bias = has_bias
 
         self.threads_per_cta = 256
-        self.epilog_threads = 128
+        self.epilog_threads = _EPILOG_THREADS
         self.mma_tiler_mn = (tactic.mma_m, tactic.mma_n)
         self.cta_group = tcgen05.CtaGroup.ONE
         self.tma_op = cute_ext.OperationTypeEnum.SM90_TMA_LOAD
@@ -549,6 +573,9 @@ class SplitKDenseGemmKernel:
             (tactic.split_k - 1) * self.epilog_threads * values_per_thread
         )
         self.expected_transaction_bytes = self.mailbox_elements * _FP32_BYTES
+        # Per owner rank: the (first, count) chunks it reduces and stores.
+        self.owner_chunks = _owner_chunks(tactic)
+        self.reduce_owners = len(self.owner_chunks)
 
     @cute.experimental.jit
     def __call__(
@@ -664,7 +691,12 @@ class SplitKDenseGemmKernel:
             mailbox = cute_ext.allocate(
                 cutlass.Float32,
                 cute.AddressSpace.smem,
-                cute.make_layout(self.mailbox_elements),
+                cute.make_layout(
+                    (self.split_k - 1)
+                    * self.epilog_threads
+                    * _CHUNK_VALUES
+                    * max(count for _, count in self.owner_chunks)
+                ),
                 alignment=_MAILBOX_ALIGN_BYTES,
             )
             bar_reduce = cute_ext.allocate(
@@ -684,10 +716,12 @@ class SplitKDenseGemmKernel:
             peer_store_operands = (sA, mC, bidx, n_idx, peer_args)
 
         if warp_idx == 0:
+            # Lane i initializes stage i (stages <= 32).
+            lane_idx = cute.arch.lane_idx()
+            if lane_idx < stages:
+                cute.arch.mbarrier_init(bar_full + lane_idx, 2)
+                cute.arch.mbarrier_init(bar_empty + lane_idx, 1)
             with cute.arch.elect_one():
-                for i in range(stages):
-                    cute.arch.mbarrier_init(bar_full + i, 2)
-                    cute.arch.mbarrier_init(bar_empty + i, 1)
                 cute.arch.mbarrier_init(bar_tma_epilog, 32)
                 cute.arch.mbarrier_init(bar_mma_epilog, 1)
                 cute.arch.mbarrier_init(bar_tmem_alloc, 160)
@@ -765,6 +799,10 @@ class SplitKDenseGemmKernel:
                 bar_reduce,
                 split_rank,
                 peer_store_operands=peer_store_operands,
+                residue_mn=(
+                    mC.layout.shape[0] - bidx * self.cta_m,
+                    mC.layout.shape[1] - n_idx * self.cta_n,
+                ),
             )
 
     @cute.experimental.jit
@@ -887,6 +925,12 @@ class SplitKDenseGemmKernel:
         _tcgen05_fence(before=False)
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
 
+    def _slot(self, slot, value_idx, share, epi_tid):
+        # [slot][chunk][thread][4]: a warp's 16 B accesses are contiguous.
+        return (
+            (slot * (share // 4) + value_idx // 4) * self.epilog_threads + epi_tid
+        ) * 4 + value_idx % 4
+
     @cute.experimental.jit
     def epilog_warp(
         self,
@@ -904,6 +948,7 @@ class SplitKDenseGemmKernel:
         bar_reduce,
         split_rank: cutlass.Int32,
         peer_store_operands=None,
+        residue_mn=None,
     ):
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
@@ -916,16 +961,20 @@ class SplitKDenseGemmKernel:
         )[((None, None), 0, 0, 0)]
 
         epi_tile = (self.cta_m, self.cta_n)
-        tiled_copy_t2r = cute.nvgpu.tcgen05.make_tmem_copy(
-            sm100_utils.get_tmem_load_op(
-                (self.cta_m, self.cta_n, self.cta_k),
-                d_layout,
-                c_dtype,
-                self.acc_dtype,
-                epi_tile,
-                False,
-            ),
-            acc_view,
+        # mma_m 128: 32dp32b (one feature row per thread); mma_m 64: 16dp256bit.
+        # Repetition as get_tmem_load_op picks it.
+        tcgen05_copy = cute.nvgpu.tcgen05
+        loads = self.cta_n if self.cta_m == 128 else self.cta_n // 8
+        repeat = tcgen05_copy.Repetition(
+            min(loads & -loads, 128 if self.cta_m == 128 else 32)
+        )
+        t2r_op = (
+            tcgen05_copy.Ld32x32bOp(repeat=repeat)
+            if self.cta_m == 128
+            else tcgen05_copy.Ld16x256bOp(repeat=repeat)
+        )
+        tiled_copy_t2r = tcgen05_copy.make_tmem_copy(
+            cute.make_copy_atom(t2r_op, self.acc_dtype), acc_view
         )
         gD_epi = cute.flat_divide(gD_tile, epi_tile)
 
@@ -959,7 +1008,7 @@ class SplitKDenseGemmKernel:
                 rmem_layout,
                 alignment=32,
             )
-            if split_rank == OWNER_RANK:
+            if split_rank < self.reduce_owners:
                 cute.arch.mbarrier_wait(bar_tma_epilog, 0)
                 cute_ext.partition_and_copy(
                     cute.make_tiled_copy_D(
@@ -979,71 +1028,96 @@ class SplitKDenseGemmKernel:
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
-        # Peers publish FP32 partials; only rank 0 reduces and stores.
+        owners = self.reduce_owners
+        # A thread's chunks run over the tile's tokens in order, so an owner's chunk
+        # range is a token range: tokens per chunk = tile tokens / chunks per thread
+        # (8 at mma_m 64, 4 at mma_m 128). The peer store needs it as tokens.
+        tokens_per_chunk = self.cta_n // (cute.size(rmem_layout) // _CHUNK_VALUES)
         if cutlass.const_expr(self.split_k > 1):
             assert cute.size(rmem_layout) == self.mailbox_elements // (
                 (self.split_k - 1) * self.epilog_threads
             )
-            values_per_thread = cutlass.const_expr(cute.size(rmem_layout))
-            values_per_peer = cutlass.const_expr(
-                self.epilog_threads * values_per_thread
-            )
-            if split_rank != OWNER_RANK:
-                for value_idx in cutlass.range_constexpr(0, values_per_thread, 4):
-                    _store_shared_remote_v4(
-                        rAcc[value_idx],
-                        rAcc[value_idx + 1],
-                        rAcc[value_idx + 2],
-                        rAcc[value_idx + 3],
-                        mailbox.iterator
-                        + (split_rank - Int32(1)) * values_per_peer
-                        + epi_tid * values_per_thread
-                        + value_idx,
-                        bar_reduce,
-                        Int32(OWNER_RANK),
-                    )
-            else:
-                if epi_tid == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        bar_reduce, self.expected_transaction_bytes
-                    )
-                _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
-                for peer in cutlass.range_constexpr(self.split_k - 1):
-                    for value_idx in cutlass.range_constexpr(values_per_thread):
-                        rAcc[value_idx] = (
-                            rAcc[value_idx]
-                            + mailbox[
-                                peer * values_per_peer
-                                + epi_tid * values_per_thread
-                                + value_idx
-                            ]
-                        )
 
-        if split_rank == OWNER_RANK:
+            # Send to remote DSMEM: this rank's partials of every other owner's chunks.
+            for owner in cutlass.range_constexpr(owners):
+                first, count = self.owner_chunks[owner]
+                if split_rank != owner:
+                    slot = split_rank - 1
+                    if split_rank < owner:
+                        slot = split_rank
+                    for c in cutlass.range_constexpr(count):
+                        v = (first + c) * 4
+                        _store_shared_remote_v4(
+                            rAcc[v],
+                            rAcc[v + 1],
+                            rAcc[v + 2],
+                            rAcc[v + 3],
+                            mailbox.iterator
+                            + self._slot(slot, c * 4, count * 4, epi_tid),
+                            bar_reduce,
+                            Int32(owner),
+                        )
+            # Wait + reduction (owner only): own partial + peer slots in rank order.
+            for owner in cutlass.range_constexpr(owners):
+                first, count = self.owner_chunks[owner]
+                values = count * _CHUNK_VALUES
+                if split_rank == owner:
+                    if epi_tid == 0:
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            bar_reduce,
+                            (self.split_k - 1)
+                            * self.epilog_threads
+                            * values
+                            * _FP32_BYTES,
+                        )
+                    _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
+                    for i in cutlass.range_constexpr(0, values, 2):
+                        v = first * _CHUNK_VALUES + i
+                        for slot in cutlass.range_constexpr(self.split_k - 1):
+                            p = self._slot(slot, i, values, epi_tid)
+                            rAcc[v], rAcc[v + 1] = cute.arch.add_packed_f32x2(
+                                (rAcc[v], rAcc[v + 1]), (mailbox[p], mailbox[p + 1])
+                            )
+
+        if split_rank < owners:
             if cutlass.const_expr(self.has_bias):
                 rAcc.store(rAcc.load() + rBiasAcc.load())
 
             rD.store(rAcc.load().to(c_dtype))
             if cutlass.const_expr(self.peer_store is None):
-                # Preserve TMEM coordinates; the copy predicates output tails.
-                cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+                gD = thr_t2r.partition_D(gD_epi[None, None, 0, 0])
+                cD = thr_t2r.partition_D(cute.make_identity_tensor(epi_tile))
             else:
                 sA, mC, bidx, n_idx, peer_args = peer_store_operands
                 assert self.cta_n <= self.cta_k  # the tile fits in one A stage
-                store_tile_to_peers(
-                    bind_peer_store_args(self.peer_store, peer_args),
-                    rD,
-                    tiled_copy_t2r,
-                    epi_tid,
-                    d_layout,
-                    self.acc_dtype,
-                    sA,
-                    mC,
-                    bidx,
-                    n_idx,
-                    self.cta_m,
-                    self.cta_n,
-                )
+            # Store this owner's chunks. New names: split 1 elides the reduce loops,
+            # so first/count are unbound there.
+            for store_owner in cutlass.range_constexpr(owners):
+                store_first, store_count = self.owner_chunks[store_owner]
+                if split_rank == store_owner:
+                    if cutlass.const_expr(self.peer_store is None):
+                        # TMEM coordinates, predicated on the output tails.
+                        for i in cutlass.range_constexpr(store_count * _CHUNK_VALUES):
+                            v = store_first * _CHUNK_VALUES + i
+                            if cute.elem_less(cD[v], residue_mn):
+                                gD[v] = rD[v]
+                    else:
+                        store_tile_to_peers(
+                            bind_peer_store_args(self.peer_store, peer_args),
+                            rD,
+                            tiled_copy_t2r,
+                            epi_tid,
+                            d_layout,
+                            self.acc_dtype,
+                            sA,
+                            mC,
+                            bidx,
+                            n_idx,
+                            self.cta_m,
+                            self.cta_n,
+                            token_begin=store_first * tokens_per_chunk,
+                            tokens=store_count * tokens_per_chunk,
+                        )
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
