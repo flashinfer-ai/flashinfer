@@ -2052,7 +2052,9 @@ def test_collapse_accepts_a_shard_sized_file_list(tmp_path: Path) -> None:
 
 
 def test_collapse_rejects_more_than_the_cap(tmp_path: Path) -> None:
-    files = [tmp_path / f"test_{index}.py" for index in range(runner.MAX_TEST_PATHS + 1)]
+    files = [
+        tmp_path / f"test_{index}.py" for index in range(runner.MAX_TEST_PATHS + 1)
+    ]
 
     with pytest.raises(runner.RunnerStateError, match="too many test paths"):
         runner.collapse_test_paths(files)
