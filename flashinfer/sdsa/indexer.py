@@ -43,8 +43,8 @@ def indexer_scores(
     consecutive rows, such as a decode step's token and its draft tokens.
     It runs as one launch without host synchronization, so it can be captured in a
     CUDA graph (run it once before capture to compile it). Queries, keys, pages and lengths can change between replays.
-    On SM10x it runs a CuTe DSL kernel; on other GPUs (e.g. Hopper) it scores BF16
-    keys with a Triton kernel, and FP8 and NVFP4 keys are not supported.
+    On SM10x it runs a CuTe DSL kernel. On SM90 a Triton kernel scores BF16, FP8
+    and NVFP4 keys with the same arithmetic; on other GPUs it scores BF16 keys.
 
     Parameters
     ----------
@@ -75,7 +75,7 @@ def indexer_scores(
         E4M3 ``[pages, 64, 8]`` for NVFP4 keys, paged like the keys. Pages can
         be any multiple of 8 bytes apart. None for BF16 and FP8.
     """
-    from .shapes import DIM, MAX_ROWS, PAGE
+    from .shapes import MAX_ROWS, PAGE
 
     max_context = scores.shape[1]
     batch, width = requests.shape[0], block_table.shape[1]
@@ -88,21 +88,16 @@ def indexer_scores(
         raise ValueError("Mismatched query rows, scores, lengths or requests")
     if max_context > PAGE * width:
         raise ValueError("The block table must cover the context capacity")
-    if get_compute_capability(query.device)[0] != 10:
-        # The CuTe scorer needs SM10x (tcgen05); elsewhere, a Triton kernel scores
-        # BF16 keys: one program per request group and 64-key page.
-        if (
-            query_scales is not None
-            or key_scales is not None
-            or {query.dtype, key_cache.dtype} != {torch.bfloat16}
-        ):
+    major = get_compute_capability(query.device)[0]
+    if major != 10:
+        # The CuTe scorer needs SM10x (tcgen05); elsewhere a Triton kernel scores
+        # BF16 keys, and on SM90 FP8 and NVFP4 keys too: one program per request
+        # group and 64-key page.
+        fmt = _key_format(query, query_scales, key_cache, key_scales)
+        if fmt != "bf16" and major != 9:
             raise ValueError(
-                "Off SM10x, queries and keys must be BF16 (FP8 and NVFP4 need SM10x)"
-            )
-        # The kernel reads DIM-value keys PAGE to a page and contiguous rows.
-        if query.shape[1] != DIM or key_cache.shape[1:] != (PAGE, DIM):
-            raise ValueError(
-                f"Keys must be [pages, {PAGE}, {DIM}] and queries [rows, {DIM}]"
+                "Off SM10x and SM90, queries and keys must be BF16 (FP8 and NVFP4 "
+                "need SM10x or SM90)"
             )
         strides = (
             query.stride(1),
@@ -112,19 +107,28 @@ def indexer_scores(
             context_lengths.stride(0),
             requests.stride(0),
         )
-        if strides != (1,) * len(strides):
+        if strides != (1,) * len(strides) or not _scales_are_rows(
+            query_scales, key_scales
+        ):
             raise ValueError(
                 "Queries, keys, scores, lengths, requests and the block table "
                 "must have contiguous rows"
             )
         from .indexer_triton import sdsa_scorer_kernel
 
-        sdsa_scorer_kernel[(batch, -(-max_context // PAGE))](
+        query_scales, key_scales, key_scale_stride = _scale_args(
+            query_scales, key_scales, key_cache
+        )
+        pages = 8  # per program: one query load per 512 keys
+        sdsa_scorer_kernel[(batch, -(-max_context // (PAGE * pages)))](
             query,
             query.stride(0),
+            query_scales,
             key_cache,
             key_cache.stride(0),
             key_cache.stride(1),
+            key_scales,
+            key_scale_stride,
             block_table,
             block_table.stride(0),
             context_lengths,
@@ -132,6 +136,8 @@ def indexer_scores(
             scores,
             scores.stride(0),
             ROWS=rows,
+            FMT=fmt,
+            PAGES=pages,
         )
         return
     if not is_cute_dsl_experimental_available():
@@ -160,40 +166,12 @@ def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
     holds the kernel's other arguments."""
     from ..cute_dsl.launch import argument_kind, compiled
     from . import indexer_sm100
-    from .indexer_sm100 import (
-        DIM,
-        PACKED_DIM,
-        PAGE,
-        SCALES_PER_KEY,
-    )
+    from .indexer_sm100 import DIM, PACKED_DIM, SCALES_PER_KEY
 
     query, query_scales, key_cache, key_scales = keys
-    fmt = FORMATS.get(key_cache.dtype)
-    if fmt is None or query.dtype != key_cache.dtype:
-        raise ValueError(
-            "Queries and keys must be both BF16, both FP8 (float8_e4m3fn) or both "
-            "NVFP4 (uint8)"
-        )
+    fmt = _key_format(*keys)
     nvfp4 = fmt == "nvfp4"
-    if nvfp4 != (key_scales is not None) or nvfp4 != (query_scales is not None):
-        raise ValueError("NVFP4 keys and queries need scales, BF16 and FP8 ones none")
     dim = PACKED_DIM if nvfp4 else DIM  # elements of key_cache's dtype per key
-    if query.shape[1] != dim or key_cache.shape[1:] != (PAGE, dim):
-        raise ValueError(
-            f"Keys must be [pages, {PAGE}, {dim}] and queries [rows, {dim}]"
-        )
-    if nvfp4 and (
-        key_scales.shape != (key_cache.shape[0], PAGE, SCALES_PER_KEY)
-        or query_scales.shape != (query.shape[0], SCALES_PER_KEY)
-    ):
-        raise ValueError(
-            f"Scales must be [pages, {PAGE}, {SCALES_PER_KEY}] and [rows, {SCALES_PER_KEY}]"
-        )
-    scale_dtypes = (torch.float8_e4m3fn, torch.uint8)
-    if nvfp4 and (
-        key_scales.dtype not in scale_dtypes or query_scales.dtype not in scale_dtypes
-    ):
-        raise ValueError("NVFP4 scales must be float8_e4m3fn, or their uint8 bytes")
     if (
         key_cache.stride()[1:] != (dim, 1)
         or nvfp4
@@ -224,6 +202,67 @@ def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
         (indexer_sm100.__file__,),
     )
     function(*args)
+
+
+def _key_format(
+    query: torch.Tensor,
+    query_scales: Optional[torch.Tensor],
+    key_cache: torch.Tensor,
+    key_scales: Optional[torch.Tensor],
+) -> str:
+    """Check that queries and keys share one format, with the shapes and scales
+    it takes, and return it: "bf16", "fp8" or "nvfp4"."""
+    from .shapes import DIM, PAGE
+
+    packed_dim, scales_per_key = DIM // 2, DIM // 16
+    fmt = FORMATS.get(key_cache.dtype)
+    if fmt is None or query.dtype != key_cache.dtype:
+        raise ValueError(
+            "Queries and keys must be both BF16, both FP8 (float8_e4m3fn) or both "
+            "NVFP4 (uint8)"
+        )
+    nvfp4 = fmt == "nvfp4"
+    if nvfp4 != (key_scales is not None) or nvfp4 != (query_scales is not None):
+        raise ValueError("NVFP4 keys and queries need scales, BF16 and FP8 ones none")
+    dim = packed_dim if nvfp4 else DIM  # elements of key_cache's dtype per key
+    if query.shape[1] != dim or key_cache.shape[1:] != (PAGE, dim):
+        raise ValueError(
+            f"Keys must be [pages, {PAGE}, {dim}] and queries [rows, {dim}]"
+        )
+    if nvfp4 and (
+        key_scales.shape != (key_cache.shape[0], PAGE, scales_per_key)
+        or query_scales.shape != (query.shape[0], scales_per_key)
+    ):
+        raise ValueError(
+            f"Scales must be [pages, {PAGE}, {scales_per_key}] and [rows, {scales_per_key}]"
+        )
+    scale_dtypes = (torch.float8_e4m3fn, torch.uint8)
+    if nvfp4 and (
+        key_scales.dtype not in scale_dtypes or query_scales.dtype not in scale_dtypes
+    ):
+        raise ValueError("NVFP4 scales must be float8_e4m3fn, or their uint8 bytes")
+    return fmt
+
+
+def _scales_are_rows(*scales: Optional[torch.Tensor]) -> bool:
+    """NVFP4 scales hold each query's or key's 8 scales in one contiguous row."""
+    return all(t is None or t.stride()[-2:] == (8, 1) for t in scales)
+
+
+def _scale_args(
+    query_scales: Optional[torch.Tensor],
+    key_scales: Optional[torch.Tensor],
+    key_cache: torch.Tensor,
+) -> tuple:
+    """The Triton kernels' scale arguments: the scales as bytes and the key
+    scales' page stride; BF16 and FP8 pass the key cache, never read."""
+    if key_scales is None:
+        return key_cache, key_cache, 0
+    return (
+        query_scales.view(torch.uint8),
+        key_scales.view(torch.uint8),
+        key_scales.stride(0),
+    )
 
 
 @flashinfer_api(trace=indexer_threshold_select_trace)
@@ -262,7 +301,9 @@ def indexer_threshold_select(
     only decides how often a repair runs: the last CTA of a query tile to finish
     sweeps the tile again for each row that does not fit, and selects it again
     at its radix-selected ``min(row_ends[r], top_k)``-th largest score. It runs as one launch without host synchronization, so it can be captured in a
-    CUDA graph (run it once before capture to compile it).
+    CUDA graph (run it once before capture to compile it). On SM90 it runs in
+    Triton as two launches: the sweep, then a CTA per query tile repairs the
+    rows that miss, and ``arrivals`` stays zeroed.
 
     Parameters
     ----------
@@ -359,7 +400,72 @@ def indexer_threshold_select(
     keys = (query, query_scales, key_cache, key_scales)
     tables = (row_ends, tile_requests, block_table)
     outputs = (thresholds, counters, arrivals, ranges, candidates)
+    if get_compute_capability(query.device)[0] == 9:
+        _select_sm90(keys, tables, outputs, max_context, top_k)
+        return
     _score("select", TILE, keys, (*tables, *outputs, max_context, workers, wide, top_k))
+
+
+def _select_sm90(
+    keys: tuple, tables: tuple, outputs: tuple, max_context: int, top_k: int
+) -> None:
+    """indexer_threshold_select on SM90, in Triton: a sweep in which the CTAs of
+    each query tile share its key tiles and reserve slots by atomic adds, then,
+    with `ranges`, a launch in which a CTA per query tile repairs the rows that
+    miss and stores every row's range (`arrivals` stays zeroed)."""
+    from .indexer_triton import sdsa_repair_kernel, sdsa_select_kernel
+    from .shapes import CTAS_PER_SM
+
+    query, query_scales, key_cache, key_scales = keys
+    row_ends, tile_requests, block_table = tables
+    thresholds, counters, _, ranges, candidates = outputs
+    fmt = _key_format(*keys)
+    tensors = (query, query_scales, row_ends, tile_requests, *outputs)
+    if not all(t.is_contiguous() for t in tensors if isinstance(t, torch.Tensor)):
+        raise ValueError("Queries, lengths, tables and outputs must be contiguous")
+    if key_cache.stride(2) != 1 or block_table.stride(1) != 1:
+        raise ValueError("Keys and the block table must have contiguous rows")
+    if not _scales_are_rows(key_scales):
+        raise ValueError("A page's keys and their scales must be contiguous rows")
+    tiles = tile_requests.shape[0]
+    steps = -(-max_context // 32)
+    # CTAs per query tile: CTAS_PER_SM per SM over all tiles, at most a step each.
+    sms = get_device_sm_count(query.device)
+    workers = max(1, min(steps, -(-CTAS_PER_SM * sms // tiles)))
+    query_scales, key_scales, key_scale_stride = _scale_args(
+        query_scales, key_scales, key_cache
+    )
+    args = (
+        query,
+        query_scales,
+        key_cache,
+        key_cache.stride(0),
+        key_cache.stride(1),
+        key_scales,
+        key_scale_stride,
+        row_ends,
+        tile_requests,
+        block_table,
+        block_table.stride(0),
+        thresholds,
+        counters,
+        candidates.view(torch.int64),
+    )
+    slots = candidates.shape[1]
+    sdsa_select_kernel[(tiles, workers)](
+        *args, slots, max_context, workers, top_k, FMT=fmt, num_warps=4
+    )
+    if ranges is not None:
+        sdsa_repair_kernel[(tiles,)](
+            *args,
+            ranges,
+            ranges.shape[1],
+            slots,
+            max_context,
+            top_k,
+            FMT=fmt,
+            num_warps=8,
+        )
 
 
 @flashinfer_api(trace=top_k_from_candidates_trace)
@@ -522,10 +628,43 @@ def quantize_write_index_qk_nvfp4(
             "key and query must be BF16 or FP16, slots and query_rows int64, "
             "key_cache and packed_query uint8, and the scales float8_e4m3fn"
         )
-    if get_compute_capability(key.device)[0] != 10:
-        raise ValueError("quantize_write_index_qk_nvfp4 requires SM10x")
+    major = get_compute_capability(key.device)[0]
+    if major not in (9, 10):
+        raise ValueError("quantize_write_index_qk_nvfp4 requires SM10x or SM90")
     rows = key.shape[0] + query.shape[0]
-    if rows:
+    if rows and major == 9:  # SM90 has no E2M1 conversion: Triton rounds itself
+        from .indexer_triton import sdsa_quantize_kernel
+
+        if (
+            key.stride(1) != 1
+            or query.stride(1) != 1
+            or slots.stride(0) != 1
+            or query_rows.stride(0) != 1
+            or key_cache.stride()[1:] != (PACKED_DIM, 1)
+            or key_scales.stride()[1:] != (SCALES_PER_KEY, 1)
+            or not packed_query.is_contiguous()
+            or not query_scales.is_contiguous()
+        ):
+            raise ValueError("Keys, queries and their outputs must be contiguous rows")
+        block = 16
+        sdsa_quantize_kernel[(-(-rows // block),)](
+            key,
+            key.stride(0),
+            slots,
+            key.shape[0],
+            query,
+            query.stride(0),
+            query_rows,
+            query.shape[0],
+            key_cache,
+            key_cache.stride(0),
+            key_scales.view(torch.uint8),
+            key_scales.stride(0),
+            packed_query,
+            query_scales.view(torch.uint8),
+            BLOCK=block,
+        )
+    elif rows:
         args = (key, slots, query, query_rows, key_cache, key_scales)
         launch(
             indexer_sm100.index_qk_write_kernel,

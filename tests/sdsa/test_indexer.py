@@ -20,9 +20,13 @@ from flashinfer.sdsa import (
     top_k_from_candidates,
 )
 
-SM10X = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+MAJOR = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+SM10X = MAJOR == 10
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-sm10x_only = pytest.mark.skipif(not SM10X, reason="requires SM10x")
+# The CuTe kernels run on SM10x, and on SM90 with Triton scorers and selects.
+sm90_or_sm10x = pytest.mark.skipif(
+    MAJOR not in (9, 10), reason="requires SM10x or SM90"
+)
 
 
 def rows_of(keys: str, rows: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -83,7 +87,16 @@ def dequantize(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tenso
 )
 @pytest.mark.parametrize("rows", [1, 3, 8])
 @pytest.mark.parametrize(
-    "keys", ["bf16", "bf16_triton", "fp8", "nvfp4", "nvfp4_packed"]
+    "keys",
+    [
+        "bf16",
+        "bf16_triton",
+        "fp8",
+        "fp8_triton",
+        "nvfp4",
+        "nvfp4_packed",
+        "nvfp4_triton",
+    ],
 )
 @torch.inference_mode()
 def test_indexer_scores_match_reference_and_replay(
@@ -93,11 +106,11 @@ def test_indexer_scores_match_reference_and_replay(
     and scores past it stay unwritten. A replay sees new lengths and tables.
     nvfp4_packed: keys and scales are views of one cache, each page's 64 keys
     then their scales."""
-    if not keys.startswith("bf16") and not SM10X:
-        pytest.skip("Off SM10x, keys are BF16 (scored by Triton)")
-    if keys == "bf16_triton":  # the path off SM10x, also on SM10x
+    if not keys.startswith("bf16") and MAJOR not in (9, 10):
+        pytest.skip("Off SM10x and SM90, keys are BF16 (scored by Triton)")
+    if keys.endswith("_triton"):  # the SM90 path, also on SM10x
         monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
-        keys = "bf16"
+        keys = keys.removesuffix("_triton")
     torch.manual_seed(rows)
     fmt = keys.removesuffix("_packed")
     nvfp4 = fmt == "nvfp4"
@@ -178,7 +191,7 @@ SELECT_SHAPES = (
 )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize(
     ("keys", "repair", "top_k", "shape"),
     [
@@ -190,17 +203,22 @@ SELECT_SHAPES = (
         ("nvfp4", False, 2048, 2),
         ("nvfp4", True, 512, 1),
         ("nvfp4", True, 2048, 2),
+        ("nvfp4_triton", True, 512, 1),
+        ("bf16_triton", True, 2048, 2),
     ],
 )
 @torch.inference_mode()
 def test_indexer_threshold_select_matches_reference_and_replay(
-    keys, repair, top_k, shape
+    keys, repair, top_k, shape, monkeypatch
 ) -> None:
     """Causal 128-row tiles, odd ones reversed; rows 2 mod 8 score 0 (ties past
     the tie slots), rows 5 mod 8 NaN. Counts are exact, and each written slot
     holds a distinct key of its class with its score (less the threshold). The
     repair reselects each row that misses at or below its Top-K cutoff, and
     top_k_from_candidates then writes each row's Top-K keys."""
+    if keys.endswith("_triton"):  # the SM90 path, also on SM10x
+        monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
+        keys = keys.removesuffix("_triton")
     query_lens, context_lens = SELECT_SHAPES[shape]
     torch.manual_seed(0)
     nvfp4, width = keys == "nvfp4", max(context_lens)
@@ -320,7 +338,7 @@ def test_indexer_threshold_select_matches_reference_and_replay(
     check(scores, valid)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize("scores", ["normal", "few", "same", "special"])
 @pytest.mark.parametrize("top_k", [512, 2048, 65535])
 @torch.inference_mode()
@@ -368,7 +386,7 @@ def test_top_k_from_candidates_matches_reference_and_replay(top_k, scores) -> No
     check_top_keys(candidates, ranges, top_keys)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_top_k_from_candidates_rejects_bad_shapes() -> None:
     zeros = partial(torch.zeros, dtype=torch.int32, device="cuda")
@@ -392,7 +410,7 @@ def test_top_k_from_candidates_rejects_bad_shapes() -> None:
         top_k_from_candidates(candidates, ranges, top_keys=zeros(4, 1 << 16))
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize("far", [False, True])
 @pytest.mark.parametrize("keys", ["bf16", "fp8", "nvfp4"])
 @torch.inference_mode()
@@ -449,7 +467,7 @@ def test_gather_key_sample_matches_reference(keys, far) -> None:
         assert torch.equal(got, expected[1].view(torch.uint8))
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_thresholds_from_sample_matches_reference() -> None:
     """A row's threshold is the least of its sampled scores at its Top
@@ -488,7 +506,7 @@ def nvfp4_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return scale, (e2m1(blocks * inverse[..., None]) * scale[..., None]).flatten(1)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize(
     ("tokens", "queries"), [(1, 9), (9, 300), (300, 1), (0, 5), (5, 0)]
 )
@@ -540,7 +558,7 @@ def test_quantize_write_index_qk_nvfp4_matches_reference(
         assert bool((written[untouched] == 7).all())
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_quantize_write_index_qk_nvfp4_rejects_bad_inputs(monkeypatch) -> None:
     key = torch.zeros(1, 128, dtype=torch.bfloat16, device="cuda")
@@ -581,13 +599,13 @@ def test_quantize_write_index_qk_nvfp4_rejects_bad_inputs(monkeypatch) -> None:
             run(**wrong)
     monkeypatch.setattr(
         "flashinfer.sdsa.indexer.get_compute_capability",
-        lambda device: (9, 0),
+        lambda device: (8, 0),
     )
-    with pytest.raises(ValueError, match="requires SM10x"):
+    with pytest.raises(ValueError, match="requires SM10x or SM90"):
         run()
 
 
-@sm10x_only
+@pytest.mark.skipif(not SM10X, reason="checks the CuTe scorer's TMA layouts")
 @torch.inference_mode()
 def test_indexer_scores_rejects_bad_shapes() -> None:
     query = torch.zeros(4, 128, dtype=torch.bfloat16, device="cuda")
@@ -639,7 +657,7 @@ def test_indexer_scores_rejects_bad_shapes() -> None:
         )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_indexer_threshold_select_rejects_bad_shapes() -> None:
     query = torch.zeros(128, 128, dtype=torch.bfloat16, device="cuda")
@@ -729,7 +747,7 @@ def test_indexer_scores_off_sm10x_rejects_bad_layouts(
         run(query, key_cache, table, context.repeat(2)[::2], scores=scores)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_thresholds_from_sample_rejects_bad_counters() -> None:
     scores = torch.zeros(4, 128, device="cuda")
@@ -744,7 +762,7 @@ def test_thresholds_from_sample_rejects_bad_counters() -> None:
         )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_gather_key_sample_rejects_bad_shapes() -> None:
     """Sample scales short of slots or of scales per key, and keys or scales not
