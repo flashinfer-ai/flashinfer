@@ -215,8 +215,10 @@ def _merge_op_tuning_buckets(
     old: tuple[tuple[int, ...], bool] | None,
     buckets: Iterable[int],
     round_up: bool,
+    where: str = "this process",
 ) -> tuple[tuple[int, ...], bool]:
-    """The bucket record of ``op`` once ``buckets`` join its record ``old``.
+    """The bucket record of ``op`` once ``buckets`` join its record ``old``
+    (held by ``where``, named in the error).
 
     A list within ``old`` changes nothing, and one that only adds buckets
     beyond its range (above it when rounding up, below it when rounding down)
@@ -235,7 +237,8 @@ def _merge_op_tuning_buckets(
         extends = not added or max(added) < old_buckets[0]
     if old_round_up != round_up or not extends:
         raise ValueError(
-            f"{op!r} is already tuned with tuning_buckets={tuple(old_buckets)}, "
+            f"{op!r} is already tuned in {where} with "
+            f"tuning_buckets={tuple(old_buckets)}, "
             f"round_up={old_round_up}; it cannot also be tuned or loaded "
             f"with tuning_buckets={tuple(sorted(new))}, round_up={round_up}"
             ": an op keeps one rounding, and new buckets may only extend "
@@ -1184,7 +1187,13 @@ def autotune(
             within its buckets, or with buckets beyond the tuned range (above
             it when rounding up), which extend it; buckets inside the range or
             another ``round_up`` raise :class:`ValueError`, as they would move
-            tuned sizes away from their winners.  Autotuner v2 is not affected.
+            tuned sizes away from their winners.
+
+            Under :func:`~flashinfer.autotune_v2` (directly, or this context
+            inside it) the mapping form works the same and its buckets are
+            kept with the winners of the active store or measurement policy
+            (the managed store persists them); the tuple form keeps the
+            upstream v2 handling (each op's own mapper, nothing remembered).
 
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
@@ -2415,7 +2424,12 @@ class AutoTuner:
         # Buckets that autotune(True, tuning_buckets={op: ...}) tuned ops with,
         # and those of loaded cache files: op -> (sorted buckets, round_up).
         # Kept after the context, so later lookups map sizes as the tuning did.
+        # These belong to the v1 winners (profiling_cache, cache files); the
+        # winners of an autotune_v2 store or measurement policy have their own
+        # buckets in _op_tuning_bucket_partitions, keyed like
+        # _winner_partitions (see _op_buckets_registry).
         self._op_tuning_buckets: OpTuningBuckets = {}
+        self._op_tuning_bucket_partitions: dict[tuple, OpTuningBuckets] = {}
         # custom_op -> (config, bucket entry, in_range, config with the buckets):
         # one entry per op keeps the per-call lookup an identity check.
         self._op_buckets_config_cache: dict[
@@ -2842,7 +2856,7 @@ class AutoTuner:
             currently effective bucket value.
         """
         with self._lock:
-            if custom_op is not None and self._v1_op_buckets_enabled:
+            if custom_op is not None:
                 tuning_config = self._effective_tuning_config(custom_op, tuning_config)
             elif self._override_tuning_buckets is not None or self._override_round_up:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
@@ -3428,13 +3442,40 @@ class AutoTuner:
 
     @property
     def _v1_op_buckets_enabled(self) -> bool:
-        """Per-op tuning buckets are autotuner v1 only: they neither apply nor
-        are recorded while autotune_v2 is in use (an active ``autotune_v2``
-        context, or a managed store attached to the process)."""
+        """Whether tuple ``tuning_buckets`` key by the listed sizes and are
+        remembered per op (autotuner v1). While autotune_v2 is in use (an
+        active ``autotune_v2`` context, or a managed store attached to the
+        process) tuple buckets keep the upstream handling; per-op dict
+        buckets apply in both."""
         return not self._v2_local.active and self._managed_cache is None
 
+    def _op_buckets_registry(self) -> OpTuningBuckets:
+        """The per-op buckets of the active winner cache.
+
+        They are kept like the winners they key (see ``_winner_cache``): the
+        v1 registry for the plain v1 winners, one registry per managed store
+        or measurement policy otherwise. A store's registry is read from the
+        store on first use, so its winners are found under the buckets they
+        were tuned with before any lookup.
+        """
+        identity = self._winner_cache_identity()
+        if identity is None:
+            return self._op_tuning_buckets
+        with self._lock:
+            registry = self._op_tuning_bucket_partitions.get(identity)
+            if registry is None:
+                store = self._active_managed_store
+                registry = store.load_tuning_buckets() if store is not None else {}
+                self._op_tuning_bucket_partitions[identity] = registry
+            return registry
+
     def _register_op_tuning_buckets(
-        self, custom_op: str, buckets: Sequence[int], round_up: bool
+        self,
+        custom_op: str,
+        buckets: Sequence[int],
+        round_up: bool,
+        *,
+        v1: bool = False,
     ) -> bool:
         """Remember the buckets ``custom_op`` (and its PDL variant) is tuned
         with; return whether the remembered buckets changed.
@@ -3445,14 +3486,33 @@ class AutoTuner:
         down) extends it, as no size that maps to a registered bucket moves.
         A bucket inside the range would move such sizes away from the
         winners tuned for them, so it raises, as does another ``round_up``.
+
+        ``v1`` targets the v1 registry (cache files). Otherwise the registry
+        of the active winner cache is updated; with a managed store the
+        buckets are merged into the store's record under its writer lock,
+        and a conflict with it raises ``ValueError`` without writing.
         """
         op = _base_op(custom_op)
         with self._lock:
-            old = self._op_tuning_buckets.get(op)
-            merged = _merge_op_tuning_buckets(op, old, buckets, round_up)
+            registry = self._op_tuning_buckets if v1 else self._op_buckets_registry()
+            store = None if v1 else self._active_managed_store
+            where = (
+                f"the managed cache at {store.env_dir}"
+                if store is not None
+                else "this process"
+            )
+            old = registry.get(op)
+            merged = _merge_op_tuning_buckets(op, old, buckets, round_up, where)
             if merged == old:
                 return False
-            self._op_tuning_buckets[op] = merged
+            if store is not None:
+                merged = store.update_tuning_buckets(
+                    op,
+                    lambda disk: _merge_op_tuning_buckets(
+                        op, disk, merged[0], merged[1], where
+                    ),
+                )
+            registry[op] = merged
             return True
 
     def _effective_tuning_config(
@@ -3466,22 +3526,23 @@ class AutoTuner:
         (as before), else from the buckets the op was tuned with, which serve
         only sizes within their range (``_tuned_range_bucket_mapper``).  With
         ``register`` in tuning mode, the buckets of the active context are
-        recorded as the op's.  Under autotune_v2 only the context-wide
-        overrides apply, as before.
+        recorded as the op's, in the registry of the active winner cache
+        (``_op_buckets_registry``).  Under autotune_v2 a tuple
+        ``tuning_buckets`` keeps the upstream handling and is not recorded;
+        per-op dict buckets work as with autotuner v1.
         """
         stack = self._get_override_stack()
         top = stack[-1] if stack else None
         if top is not None and (top[0] is not None or top[1] or top[2] is not None):
             tuning_config = self._apply_tuning_overrides(tuning_config)
-        if not self._v1_op_buckets_enabled:
-            return tuning_config
+        v1 = self._v1_op_buckets_enabled
 
         # Entries pushed by code that predates the per-op field have 4 items.
         op_buckets = top[4] if top is not None and len(top) > 4 else None
         entry = _op_entry(op_buckets, custom_op) if op_buckets else None
         if register and self.is_tuning_mode:
             tuned_with = entry
-            if tuned_with is None and top is not None and top[0] is not None:
+            if v1 and tuned_with is None and top is not None and top[0] is not None:
                 tuned_with = (top[0], top[1])
             if tuned_with is not None and self._register_op_tuning_buckets(
                 custom_op, *tuned_with
@@ -3490,13 +3551,11 @@ class AutoTuner:
                 self._dirty = True
                 self._dirty_seq += 1
         in_range = False
-        if (
-            entry is None
-            and (top is None or top[0] is None)
-            and self._op_tuning_buckets
-        ):
-            entry = self._op_tuning_buckets.get(_base_op(custom_op))
-            in_range = True
+        if entry is None and (top is None or top[0] is None):
+            registry = self._op_buckets_registry()
+            if registry:
+                entry = registry.get(_base_op(custom_op))
+                in_range = True
         if entry is None:
             return tuning_config
 
@@ -6072,7 +6131,7 @@ class AutoTuner:
                 _TUNING_BUCKETS_NAMESPACE, {}
             ).items():
                 self._register_op_tuning_buckets(
-                    op, record["buckets"], record["round_up"]
+                    op, record["buckets"], record["round_up"], v1=True
                 )
             self._dirty_namespaces.clear()
             for key, value in configs.items():
@@ -6315,6 +6374,7 @@ class AutoTuner:
             self._logged_file_hits.clear()
             self._logged_cache_miss_oor.clear()
             self._op_tuning_buckets.clear()
+            self._op_tuning_bucket_partitions.clear()
             self._op_buckets_config_cache.clear()
             self._tune_data_memo.clear()
             self._dirty = False

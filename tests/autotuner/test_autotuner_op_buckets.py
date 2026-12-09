@@ -322,8 +322,12 @@ def test_runner_mapper_matches_the_lookup(profiled):
     assert tuner.get_effective_map_to_tuning_buckets(CONFIG)(20) == 32
 
 
-def test_autotuner_v2_is_not_affected(profiled):
-    """Under autotune_v2 the v1 buckets neither apply nor are recorded."""
+def test_autotuner_v2_without_identity_shares_the_v1_winners(profiled):
+    """autotune_v2(persistent_cache=False) without a measurement policy uses
+    the in-memory v1 winners, so their buckets apply and dict buckets are
+    recorded with them; tuple buckets keep the upstream v2 handling and are
+    not recorded (tests/autotuner/test_autotuner_op_buckets_v2.py covers
+    managed stores and policies)."""
     from flashinfer.autotune_cache import autotune_v2
 
     tuner = reset_autotuner()
@@ -332,10 +336,10 @@ def test_autotuner_v2_is_not_affected(profiled):
         mapper = tuner.get_effective_map_to_tuning_buckets(
             CONFIG, custom_op="bf16_gemm"
         )
-        assert mapper(20) == 32  # the op's own mapping
+        assert mapper(20) == 24  # the buckets of the v1 winners
         _tune(tuner, ["v2_op"], {"v2_op": (8, 24)})
         _tune(tuner, ["v2_tuple_op"], (8, 24))
-    assert set(tuner._op_tuning_buckets) == {"bf16_gemm"}
+    assert set(tuner._op_tuning_buckets) == {"bf16_gemm", "v2_op"}
 
 
 def test_later_tuning_profiles_the_op_sizes_too(profiled):

@@ -80,6 +80,22 @@ which does not read like "throw the tuning results away" the way `enable_tuning=
 Bucketing (`tuning_buckets`, `round_up`, `skip_ops`) is delegated to `autotune()` unchanged;
 only persistence and measurement differ.
 
+**Per-op tuning buckets.** A tuple `tuning_buckets` keeps each op's own mapper and is
+context-scoped, as before. A dict `tuning_buckets={op: buckets}` (passed to `autotune_v2()`
+or to an `autotune()` nested in it; `"X"` also covers `"X_pdl"`) tunes the named ops at
+exactly those sizes, with `round_up` going to those ops only, and the buckets are kept with
+the winners they key: per store identity (written to `<env_dir>/tuning_buckets.json`,
+`{"ops": {op: {"buckets": [...], "round_up": bool}}}`, under the writer lock) or per
+measurement-policy partition (memory only). With persistence disabled and no policy the
+winners are the legacy in-memory ones, and so are the buckets. A store's buckets are read
+before its first lookup, so `mode="replay"` and bare serving map sizes within the tuned range
+to the same buckets without passing them again; sizes above it keep the op's mapper.
+`autotune_v2_reload()` and `clear_cache()` drop them with the winners. Buckets that would move
+winners already tuned for an op in the same store or partition (another `round_up`, or a
+bucket inside the tuned range) raise `ValueError` and are not written, including when
+another writer recorded them first; buckets beyond the tuned range extend the record. The
+file is additive: readers that predate it ignore it. v1 cache files keep their own buckets.
+
 **Attach semantics.** The default `cache_scope="process"` keeps the managed store
 attached after warmup, so bare inference continues using it. Sequential process
 attachments are last-wins. `cache_scope="context"` instead selects the store only
