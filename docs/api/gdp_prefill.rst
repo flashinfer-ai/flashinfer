@@ -22,12 +22,18 @@ with the same argument contract.
 
     chunk_gated_delta_product
 
-Decode and MTP verification (Cake, SM90 / SM100 / SM103)
---------------------------------------------------------
+Decode and MTP verification (Cake, SM90 / SM100 / SM103 / SM107)
+----------------------------------------------------------------
 
 Gated DeltaProduct decode and multi-token (MTP) verification:
 K=128, V=64, one to four Householder steps per token, over an FP32
 pretranspose state pool with indexed read / write / per-token snapshot slots.
+The pool may be FP16: the recurrence stays FP32, and every store rounds to
+FP16, to nearest even or stochastically with a ``rand_seed`` (Philox random
+bits; the hardware ``cvt.rs`` on SM100 / SM103 / SM107, the same rounding in
+integer arithmetic on SM90).
+An optional ``lower_bound`` clamps the per-token log decay from below,
+``alpha_t = exp(max(-exp(A_log) * softplus(a_t + dt_bias), lower_bound))``.
 One fused kernel per call; the docstring states the input contracts.
 
 .. currentmodule:: flashinfer.cake_gdp

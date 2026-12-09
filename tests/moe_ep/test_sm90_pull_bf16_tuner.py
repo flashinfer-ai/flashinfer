@@ -15,24 +15,9 @@ import pytest
 
 
 def _pkg():
-    # The SM90 tree shares top-level kernel module names with the SM100
-    # cutedsl_megamoe tree and the shim refuses to mix them in one process
-    # (see shim/_paths.py).  tests/moe_ep/run_tests.sh runs this file in its
-    # own interpreter; an ad-hoc whole-directory pytest run skips it instead.
-    import os
-    import sys
-
-    common = sys.modules.get("common")
-    common_file = getattr(common, "__file__", None) if common is not None else None
-    if (
-        common_file is not None
-        and "pull_style_cutedsl_megakernel" not in os.path.abspath(common_file)
-    ):
-        pytest.skip(
-            "SM100 cutedsl_megamoe kernel tree already imported in this process; "
-            "run tests/moe_ep/test_sm90_pull_bf16_tuner.py in its own interpreter"
-        )
-    from flashinfer.moe_ep.kernel_src.sm90 import pull_style_cutedsl_megakernel
+    from flashinfer.moe_ep.shims.sm90 import (
+        cutedsl_megamoe as pull_style_cutedsl_megakernel,
+    )
 
     return pull_style_cutedsl_megakernel
 
@@ -42,7 +27,9 @@ class TestDefaultKnobs:
     def test_matches_heuristic_table(self, tokens):
         pkg = _pkg()
         pkg.bootstrap_paths()
-        from moe_hopper_bf16.heuristic_config import select_heuristic_config
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+            select_heuristic_config,
+        )
 
         knobs = pkg.bf16_default_knobs(tokens)
         sel = select_heuristic_config(tokens)
@@ -265,7 +252,15 @@ class TestKnobCache:
         monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
         knobs, source = pkg.bf16_resolve_knobs(**self._KEY, max_tokens=4096)
         assert source == "heuristic"
-        assert knobs == pkg.bf16_default_knobs(4096)
+        # The fallback is the shape-aware heuristic for the cache key.
+        assert knobs == pkg.bf16_default_knobs(
+            4096,
+            world_size=self._KEY["world_size"],
+            num_experts=self._KEY["num_experts"],
+            num_topk=self._KEY["topk"],
+            hidden=self._KEY["hidden"],
+            intermediate=self._KEY["intermediate"],
+        )
 
     def test_disabled_cache(self, monkeypatch):
         pkg = _pkg()

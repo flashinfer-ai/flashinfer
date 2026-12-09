@@ -95,6 +95,25 @@ inline CoopLaunchSMCounts getCoopLaunchSMCounts(int smCount) {
   return CoopLaunchSMCounts{smCount - reservedSms, reservedSms};
 }
 
+// The cooperative permutation kernel has one thread per expert. With many routes per thread, the
+// wide variant runs CoopKernelWideNumThreads threads per CTA instead, so a CTA keeps more routes
+// in flight to hide the packed-TopK load and shared-memory atomic latency; threads at or above
+// the expert count only process routes. Below CoopKernelWideMinExpandedIdxPerThread routes per
+// expert thread, the larger CTA's longer block-wide scan and barriers cost more than they save.
+static constexpr int CoopKernelWideNumThreads = 1024;
+static constexpr int CoopKernelWideMaxExpandedIdxPerThread = 16;
+static constexpr int CoopKernelWideMinExpandedIdxPerThread = 4;
+
+inline bool useWideCoopKernel(int32_t numBlocksCoop, uint32_t numThreadsCoop, int32_t numTokens,
+                              int32_t topK) {
+  int64_t const expandedIdxSize = int64_t{numTokens} * topK;
+  return numThreadsCoop < CoopKernelWideNumThreads &&
+         expandedIdxSize >
+             int64_t{CoopKernelWideMinExpandedIdxPerThread} * numBlocksCoop * numThreadsCoop &&
+         expandedIdxSize <= int64_t{CoopKernelWideMaxExpandedIdxPerThread} * numBlocksCoop *
+                                CoopKernelWideNumThreads;
+}
+
 inline void logCoopLaunchSMCounts(CoopLaunchSMCounts const& counts) {
   static bool logged = false;
   if (!logged) {
@@ -126,6 +145,11 @@ __forceinline__ __device__ float loadScalar(void const* ptr, int idx,
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static __device__ inline float sigmoid_accurate(float x) { return 0.5f * tanhf(0.5f * x) + 0.5f; }
+
+/// The 1 / (1 + exp(-x)) form of torch.sigmoid. Unlike sigmoid_accurate, it keeps its relative
+/// precision for very negative x down to about -87: tanhf rounds to -1 near x = -18, so
+/// sigmoid_accurate returns 0 there, while sigmoid(-20) is still 2.06e-9.
+static __device__ inline float sigmoid_exp(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -182,6 +206,33 @@ __device__ __forceinline__ void initRoutingTilePadding(int32_t* tokenIdx, int32_
   }
   for (; begin < end; ++begin) {
     tokenIdx[begin] = -1;
+  }
+}
+
+// Optional padding for consumers that gather expanded token/top-k indices.
+// Cluster blocks share the aligned stores through rank and stride.
+template <typename Params>
+__device__ __forceinline__ void initRoutingExpandedIdxPadding(Params const& params, int32_t begin,
+                                                              int32_t end, int32_t rank = 0,
+                                                              int32_t stride = 1) {
+  if (!params.mFillExpandedIdxPadding) return;
+  int32_t* indices = params.mPtrPermutedIdxToExpandedIdx;
+  if (indices == nullptr) return;
+  int32_t const value = params.mExpandedIdxPadding;
+  // Keep vector stores aligned even when the caller supplies an offset view.
+  int32_t const head = min(
+      end,
+      begin + static_cast<int32_t>(
+                  (alignof(int4) - reinterpret_cast<uintptr_t>(indices + begin) % alignof(int4)) %
+                  alignof(int4)) /
+                  static_cast<int32_t>(sizeof(int32_t)));
+  int32_t const tail = head + (end - head) / 4 * 4;
+  if (rank == 0) {
+    for (int32_t i = begin; i < head; ++i) indices[i] = value;
+    for (int32_t i = tail; i < end; ++i) indices[i] = value;
+  }
+  for (int32_t i = head + rank * 4; i < tail; i += stride * 4) {
+    *reinterpret_cast<int4*>(indices + i) = make_int4(value, value, value, value);
   }
 }
 
@@ -279,15 +330,24 @@ __device__ DataType calcSoftmax(cg::thread_block_tile<WarpSize> const& warp, Dat
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// The NumBlocks CTAs of one cluster share the expanded indexes and exchange their histograms
+// through distributed shared memory. With NumBlocks == 1 a single CTA (no cluster) does all of it.
+// The CUDA headers declare the cluster intrinsics only for SM90+, so the statements using them are
+// compiled only there, also in branches that if constexpr discards. Below SM90 only the single-CTA
+// permutation of precomputed top-k ids compiles.
 template <typename KernelParams, typename BaseType, int NumThreads, int NumWarps,
           int MaxNumTopExperts, bool LoadExpertIdxFromGlobal = false,
-          typename PrecomputedExpertId = int32_t>
+          typename PrecomputedExpertId = int32_t, int NumBlocks = NumBlocksPerCluster>
 __device__ void routingPermutation(KernelParams params,
                                    PackedScoreIdx<BaseType>* smemPackedScoreIdx,
                                    int32_t const warpIdx, uint32_t const clusterBlockRank,
                                    PrecomputedExpertId const* precomputedExpertIds = nullptr) {
   using OutputT = typename KernelParams::OutputT;
   using TypePacked = PackedScoreIdx<BaseType>;
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900))
+  static_assert(NumBlocks == 1 && LoadExpertIdxFromGlobal,
+                "Below SM90 only the single-CTA permutation of precomputed top-k ids compiles");
+#endif
 
   // When MaxNumExperts > NumThreads, each thread handles multiple experts. Use ceiling division
   // so non-divisible expert tiers (notably E=896 with 256- or 512-thread cluster blocks) are
@@ -300,9 +360,9 @@ __device__ void routingPermutation(KernelParams params,
   static_assert(ExpertsPerThread * NumThreads >= MaxNumExperts,
                 "Thread-local expert slots must cover MaxNumExperts");
 
-  static constexpr int MaxNumTokensSingleCluster = NumBlocksPerCluster * NumThreads;
+  static constexpr int MaxNumTokensSingleCluster = NumBlocks * NumThreads;
   // Number of threads in the cluster.
-  static constexpr int NumThreadsPerCluster = NumThreads * NumBlocksPerCluster;
+  static constexpr int NumThreadsPerCluster = NumThreads * NumBlocks;
   // same as max num tokens
   static constexpr int MaxExpandedIdxPerThread =
       (MaxNumTokensSingleCluster * MaxNumTopExperts + NumThreadsPerCluster - 1) /
@@ -317,8 +377,8 @@ __device__ void routingPermutation(KernelParams params,
   auto expandedIdxSize = params.mNumTokens * params.mTopK;
 
   // number of experts may exceed number of threads — size by MaxNumExperts
-  __shared__ int32_t __attribute((aligned(128))) smemExpertCount[MaxNumExperts];
-  __shared__ int32_t __attribute((aligned(128))) smemExpertOffset[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertOffset[MaxNumExperts];
 
   // pre-fill the counts with 0 — each thread handles ExpertsPerThread experts
 #pragma unroll
@@ -352,9 +412,11 @@ __device__ void routingPermutation(KernelParams params,
                               static_cast<int16_t>(params.mPtrTopKPacked[expandedIdx].idx)};
       }
     } else {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
       TypePacked const* remoteSmem = cg::cluster_group::map_shared_rank(
           smemPackedScoreIdx, expandedIdx / (NumWarps * params.mTopK));
       scoreIdx = remoteSmem[expandedIdx % (NumWarps * params.mTopK)];
+#endif
     }
 
     expertIndexes[ii] = scoreIdx.idx;
@@ -399,8 +461,14 @@ __device__ void routingPermutation(KernelParams params,
     }
   }
   // Make local histogram (token counts per expert) available to all threads in the cluster.
-  __cluster_barrier_arrive();
-  __cluster_barrier_wait();
+  if constexpr (NumBlocks > 1) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    __cluster_barrier_arrive();
+    __cluster_barrier_wait();
+#endif
+  } else {
+    __syncthreads();
+  }
 
   //
   // Each thread now represents ExpertsPerThread experts
@@ -418,27 +486,37 @@ __device__ void routingPermutation(KernelParams params,
     blockExpertOffset[e] = 0;
 
     if (expert < params.mNumExperts) {
-      // Get the histogram bin from each rank for this expert.
-      int32_t expertCounts[NumBlocksPerCluster];
+      if constexpr (NumBlocks == 1) {
+        count[e] = smemExpertCount[expert];
+      } else {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+        // Get the histogram bin from each rank for this expert.
+        int32_t expertCounts[NumBlocks];
 #pragma unroll
-      for (int rank = 0; rank < NumBlocksPerCluster; rank++) {
-        int32_t const* remoteSmem = cg::cluster_group::map_shared_rank(smemExpertCount, rank);
-        expertCounts[rank] = rank * NumWarps < params.mNumTokens ? remoteSmem[expert] : 0;
-      }
-
-      // Compute an exclusive prefix sum of the block-local count.
-#pragma unroll
-      for (int rank = 0; rank < NumBlocksPerCluster; rank++) {
-        if (rank == clusterBlockRank) {
-          blockExpertOffset[e] = count[e];
+        for (int rank = 0; rank < NumBlocks; rank++) {
+          int32_t const* remoteSmem = cg::cluster_group::map_shared_rank(smemExpertCount, rank);
+          expertCounts[rank] = rank * NumWarps < params.mNumTokens ? remoteSmem[expert] : 0;
         }
-        count[e] += expertCounts[rank];
+
+        // Compute an exclusive prefix sum of the block-local count.
+#pragma unroll
+        for (int rank = 0; rank < NumBlocks; rank++) {
+          if (rank == clusterBlockRank) {
+            blockExpertOffset[e] = count[e];
+          }
+          count[e] += expertCounts[rank];
+        }
+#endif
       }
     }
   }
 
   // Arrive: we do not access distributed shared memory after this point.
-  __cluster_barrier_arrive();
+  if constexpr (NumBlocks > 1) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    __cluster_barrier_arrive();
+#endif
+  }
 
   // Compute the runtime config for projections
   // Whether or not an expert is local is taken into account when smemExpertCount is computed
@@ -467,7 +545,7 @@ __device__ void routingPermutation(KernelParams params,
         params.mPtrNumTokensPerExpert[expert] = count[e];
       }
       // Strided loop to share this work between blocks.
-      for (int32_t cta = clusterBlockRank; cta < numCta[e]; cta += NumBlocksPerCluster) {
+      for (int32_t cta = clusterBlockRank; cta < numCta[e]; cta += NumBlocks) {
         const int32_t localExpertIdx =
             (expert - params.mLocalExpertsStartIdx) >> params.mLocalExpertsStrideLog2;
         params.mPtrCtaIdxXyToBatchIdx[ctaOffset[e] + cta] = localExpertIdx;
@@ -493,6 +571,12 @@ __device__ void routingPermutation(KernelParams params,
         offset = mulTileN<int32_t>(ctaOffset[e], params.mTileTokensDim);
       }
 
+      // Share expanded-map padding across cluster blocks; a small batch may have
+      // only one tile per expert, leaving all other blocks idle in the CTA loop.
+      initRoutingExpandedIdxPadding(params, offset + count[e],
+                                    offset + numCta[e] * params.mTileTokensDim, clusterBlockRank,
+                                    NumBlocks);
+
       // write expert offsets to shared
       smemExpertOffset[expert] = offset + blockExpertOffset[e];
     }
@@ -516,7 +600,11 @@ __device__ void routingPermutation(KernelParams params,
   // Wait: we cannot exit while other blocks may be accessing the current block's shared memory.
   // Note: I observed a perf benefit to doing this before the final loop so the compiler can
   // implement break with EXIT.
-  __cluster_barrier_wait();
+  if constexpr (NumBlocks > 1) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    __cluster_barrier_wait();
+#endif
+  }
 
   // each thread has the same "expanded indexes" assigned to it as above
   // at this point, we know the final offsets of experts and the offsets within
@@ -581,7 +669,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                 "MaxNumExperts must be a multiple of NumThreadsBlock");
 
   // number of experts is bounded by MaxNumExperts (may exceed thread count)
-  __shared__ int32_t __attribute((aligned(128))) smemExpertCount[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
 
   // For unrolling.
   uint32_t constexpr NumEltsPerThread = 8;
@@ -683,9 +771,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                 "MaxNumExperts must be a multiple of NumThreadsBlock");
 
   // number of experts — shared memory sized by MaxNumExperts (may exceed thread count)
-  __shared__ int32_t __attribute((aligned(128))) smemExpertOffset[MaxNumExperts];
-  __shared__ int32_t __attribute((aligned(128))) smemExpertCount[MaxNumExperts];
-  __shared__ int32_t __attribute((aligned(128))) smemExpertTileOffset[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertOffset[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertTileOffset[MaxNumExperts];
   // BlockScan uses actual thread count; array overload handles ExpertsPerThread items per thread
   using Scan = cub::BlockScan<int32_t, NumThreadsBlock, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ typename Scan::TempStorage tempStorage;
@@ -790,6 +878,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
         }
         params.mPtrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
         initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+        initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
       }
     }
   }
@@ -938,12 +1027,12 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     }
   }
 
+  // Trigger the secondary kernel after writing the permutation indices.
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  // Trigger secondary kernel.
   if (params.mUsePdl) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
-#endif  // if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -991,17 +1080,20 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 //
 // The kernel handles both mPtrTopKIds and mPtrTopKPacked input formats.
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-template <typename KernelParams>
-__global__ void __launch_bounds__(KernelParams::MaxNumExperts)
-    routingIndicesCoopKernel(KernelParams params) {
+// NumThreads is MaxNumExperts (routingIndicesCoopKernel) or CoopKernelWideNumThreads
+// (routingIndicesCoopKernelWide); GenericExpandedIdxPerThread is the per-thread route capacity.
+template <typename KernelParams, int NumThreads, int GenericExpandedIdxPerThread>
+__device__ __forceinline__ void routingIndicesCoopKernelImpl(KernelParams const& params) {
   // number of experts is bounded by number of threads (coop kernel requires MaxNumExperts <= 1024)
   using OutputT = typename KernelParams::OutputT;
   static constexpr int MaxNumExperts = KernelParams::MaxNumExperts;
-  static constexpr int NumThreads = MaxNumExperts;
-  static_assert(MaxNumExperts <= 1024, "Coop kernel requires MaxNumExperts <= 1024");
+  static_assert(MaxNumExperts <= NumThreads && NumThreads <= 1024,
+                "Coop kernel requires MaxNumExperts <= NumThreads <= 1024");
+  // Threads at or above MaxNumExperts (wide variant only) process routes but own no expert.
+  bool const ownsExpert = NumThreads == MaxNumExperts || threadIdx.x < MaxNumExperts;
 
-  __shared__ int32_t __attribute((aligned(128))) smemExpertCount[MaxNumExperts];
-  __shared__ int32_t __attribute((aligned(128))) smemExpertOffset[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
+  __shared__ int32_t __align__(128) smemExpertOffset[MaxNumExperts];
   // needed for the exclusive sum of token offsets
   using Scan = cub::BlockScan<int32_t, NumThreads, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ typename Scan::TempStorage tempStorage;
@@ -1010,8 +1102,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   // range explicit lets the compiler scalarize the expert/offset state instead
   // of spilling the generic 64-entry arrays to local memory.
   static constexpr int MaxExpandedIdxPerThread =
-      topk::isInHighExpertLaneOwnedTopKRange(MaxNumExperts, KernelParams::MaxNumTopExperts) ? 4
-                                                                                            : 64;
+      topk::isInHighExpertLaneOwnedTopKRange(MaxNumExperts, KernelParams::MaxNumTopExperts)
+          ? 4
+          : GenericExpandedIdxPerThread;
 
   // Initialize grid.
   cg::grid_group grid = cg::this_grid();
@@ -1057,8 +1150,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   int32_t const idxEnd =
       contiguousWindows ? min(expandedIdxSize, (gridBlockIdx + 1) * idxPerBlock) : expandedIdxSize;
 
-  // pre-fill the counts with 0 — each thread represents one expert
-  smemExpertCount[threadIdx.x] = 0;
+  // pre-fill the counts with 0 — each expert's thread
+  if (ownsExpert) {
+    smemExpertCount[threadIdx.x] = 0;
+  }
   __syncthreads();
 
   // then wait on primary grid
@@ -1126,7 +1221,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   //
 
   // Add the local bin count to the common bin count and get a per-CTA offset.
-  int32_t const localExpertCount = smemExpertCount[threadIdx.x];
+  int32_t const localExpertCount = ownsExpert ? smemExpertCount[threadIdx.x] : 0;
 
   int32_t blockExpertOffset = 0;
   if (threadIdx.x < params.mNumExperts) {
@@ -1172,6 +1267,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
     }
     params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
     initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+    initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
   }
 
   // get the padded offset associated with this expert (token-space, CGA granularity)
@@ -1195,7 +1291,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   }
 
   // write expert offsets to shared
-  smemExpertOffset[threadIdx.x] = offset + blockExpertOffset;
+  if (ownsExpert) {
+    smemExpertOffset[threadIdx.x] = offset + blockExpertOffset;
+  }
 
   // make expert offsets available to all threads
   __syncthreads();
@@ -1226,15 +1324,35 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
     }
   }
 
-  // Trigger the secondary kernel AFTER all global memory writes (including permutation indices).
+  // Trigger the secondary kernel after writing the permutation indices.
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if (params.mUsePdl) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
+}
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(KernelParams::MaxNumExperts)
+    routingIndicesCoopKernel(KernelParams params) {
+  routingIndicesCoopKernelImpl<KernelParams, KernelParams::MaxNumExperts, 64>(params);
+}
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(CoopKernelWideNumThreads)
+    routingIndicesCoopKernelWide(KernelParams params) {
+  routingIndicesCoopKernelImpl<KernelParams, CoopKernelWideNumThreads,
+                               CoopKernelWideMaxExpandedIdxPerThread>(params);
 }
 #else
 template <typename KernelParams>
 __global__ void routingIndicesCoopKernel(KernelParams params) {
   assert(false && "routingIndicesCoopKernel is only supported on SM90+ architectures");
+}
+
+template <typename KernelParams>
+__global__ void routingIndicesCoopKernelWide(KernelParams params) {
+  assert(false && "routingIndicesCoopKernelWide is only supported on SM90+ architectures");
 }
 #endif
 

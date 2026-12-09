@@ -19,23 +19,27 @@ from __future__ import annotations
 
 import dataclasses
 from typing import Any, Callable, Dict, Tuple
+from uuid import uuid4
 
 
 @dataclasses.dataclass
 class _PoolEntry:
     workspace: Any
     refcount: int
+    allocation_id: str | None = None
 
 
 _POOL: Dict[Tuple, _PoolEntry] = {}
 _KEY_BY_ID: Dict[int, Tuple] = {}
 
 
-def acquire_workspace(key: Tuple, factory: Callable[[], Any]) -> Any:
+def acquire_workspace(
+    key: Tuple, factory: Callable[[], Any], *, allocation_id: str | None = None
+) -> Any:
     """Return the pooled workspace for ``key``, allocating on first use."""
     entry = _POOL.get(key)
     if entry is None:
-        entry = _PoolEntry(workspace=factory(), refcount=0)
+        entry = _PoolEntry(factory(), 0, allocation_id)
         _POOL[key] = entry
         _KEY_BY_ID[id(entry.workspace)] = key
     entry.refcount += 1
@@ -71,6 +75,48 @@ def pooled_workspace_refcount(workspace: Any) -> int:
     if entry is None or entry.workspace is not workspace:
         return 0
     return entry.refcount
+
+
+def pooled_workspace_key_refcount(key: Tuple) -> int:
+    """Return the number of owners for an allocation key, or zero."""
+    entry = _POOL.get(key)
+    return entry.refcount if entry is not None else 0
+
+
+def acquire_workspace_group(
+    key: Tuple,
+    allocate: Callable[[], tuple[Any, ...]],
+    *,
+    signature: Any,
+    world_size: int,
+    process_group: Any,
+) -> tuple[Any, ...]:
+    """Check the collective allocation order and acquire one reference per handle."""
+    entry = _POOL.get(key)
+    allocation_id = entry.allocation_id if entry is not None else None
+    if world_size > 1:
+        import torch.distributed as dist
+
+        from ..validation.common import MoEEpConfigError
+
+        proposal = (signature, pooled_workspace_key_refcount(key), allocation_id)
+        # The first rank's nonce identifies this allocation on every rank.
+        # The local pool keys can contain rank-specific tensor identities.
+        nonce = uuid4().hex if entry is None else None
+        peers: list[Any] = [None] * world_size
+        dist.all_gather_object(peers, (proposal, nonce), group=process_group)
+        if any(peer[0] != proposal for peer in peers):
+            raise MoEEpConfigError(
+                "EP ranks disagree on shared scratch plans, workspace ownership, "
+                "or allocation identity"
+            )
+        if entry is None:
+            allocation_id = peers[0][1]
+
+    workspaces = acquire_workspace(key, allocate, allocation_id=allocation_id)
+    for _ in workspaces[1:]:
+        acquire_workspace(key, allocate)
+    return workspaces
 
 
 def pooled_workspace_count() -> int:

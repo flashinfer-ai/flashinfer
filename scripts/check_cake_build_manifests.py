@@ -11,7 +11,7 @@ through FlashInfer.  The package registries (``cake_jit.py`` / ``jit.py`` /
 
 The manifest's ``package`` field is the dotted import path of the package
 directory (``flashinfer.experimental.cake_mok_bf16``,
-``flashinfer.cake_rmsnorm_det_train_backend``): the one spelling every exporter
+``flashinfer.cake_gdp_backend``): the one spelling every exporter
 writes and this checker compares (``Package.name``); a directory path is not
 accepted.  ``name`` is the unique key of ``libraries``; ``closure_sha256`` is
 not unique (two entries of one program and architecture, for example two tile
@@ -42,9 +42,12 @@ In-tree checks (``--in-tree``, the default):
 * the ``cake_build.py`` files of all checked packages are byte-identical;
 * ``common.requires.tvm_ffi.python`` equals line 1 of ``requirements.txt``;
 * every package a package requires (``Package.requires``: a package it imports
-  as its sibling, as the non-deterministic ``cake_dense_gemm_nondet_train`` imports
-  the deterministic ``cake_dense_gemm_det_train``) is a row of this table with the
-  same parent package.
+  as its sibling) is a row of this table with the
+  same parent package;
+* ``common.requires.packages`` of ``build.json`` lists the directory names of
+  the packages it requires (``Package.requires``), sorted and without
+  duplicates, and is absent when it requires none: a consumer that vendors the
+  package from its manifest learns which siblings to vendor beside it.
 
 Vendored gate (``--vendored-gate``; combinable with ``--package``): the form
 of a consumer that vendors a package and builds it from ``build.json`` with its
@@ -113,7 +116,7 @@ entries the gate wrote into it):
    error, further files go through ``--pytest-args``, whose extra pytest
    arguments are split like a shell) -- a second ``<python> -I`` child with the
    same blocker, the repository root on ``sys.path`` and
-   ``tests.test_helpers.cake_package.PACKAGES[<key>]`` pointed at the copy
+   ``tests.cake.test_helpers.cake_package.PACKAGES[<key>]`` pointed at the copy
    (the key whose import path is the package's, read from that table; with
    ``requires``, also every key of a required package pointed at its copy), runs
    ``pytest TESTFILE --noconftest -p no:cacheprovider -q -rfEs --junitxml
@@ -139,7 +142,7 @@ Not implemented yet (TODO, exit code 2 when requested):
 
 * ``--built-wheel``: build the wheel and import every package from it,
   asserting ``build.json``, ``csrc/cake_ffi_checks.h`` and the sources are
-  present (model: scripts/task_test_jit_cache_package_build_import.sh).
+  present (model: scripts/infra/task_test_jit_cache_package_build_import.sh).
 * the JIT-path flag check (``get_compile_commands()`` flags are a superset of
   the manifest flags for one entry per package; needs ``FLASHINFER_CUDA_ARCH_LIST``
   set, ``FLASHINFER_JIT_DEBUG`` / ``FLASHINFER_JIT_VERBOSE`` unset, an
@@ -234,12 +237,6 @@ def module_literals(path: Path) -> dict[str, Any]:
     return values
 
 
-def _tag(specializations: dict[str, Any]) -> str:
-    return "".join(
-        f"_{key.lower()}{value}" for key, value in sorted(specializations.items())
-    )
-
-
 def generic_library_refs(value: Any, arches: tuple[str, ...] = ()) -> set[str]:
     """Every ``<library>_<arch>`` a literal tree references: a mapping carrying ``library`` names one build
     per architecture of the nearest enclosing ``arches`` list (or ``arch`` string)."""
@@ -267,54 +264,6 @@ def refs_generic(package_dir: Path, loader: str) -> set[str]:
     return generic_library_refs(module_literals(package_dir / loader))
 
 
-def refs_lm_head_det_loss(package_dir: Path, loader: str) -> set[str]:
-    """Compact rows ``[unit, arg_plan, launch, grid_x, grid_y, grid_z]`` per stage of a per-architecture record;
-    the stage's library stem is ``cake_lm_head_det_loss_<unit>``."""
-    registry = module_literals(package_dir / loader)["_REGISTRY"]
-    return {
-        f"cake_lm_head_det_loss_{row[0]}_{compact['arch']}"
-        for compact in registry.values()
-        for row in compact["stages"].values()
-    }
-
-
-def refs_lm_head_loss(package_dir: Path, loader: str) -> set[str]:
-    """The non-deterministic package ``flashinfer.experimental.cake.cake_lm_head_loss``: the registry shape of
-    :func:`refs_lm_head_det_loss`; the stage's library stem is ``cake_lm_head_loss_<unit>``."""
-    registry = module_literals(package_dir / loader)["_REGISTRY"]
-    return {
-        f"cake_lm_head_loss_{row[0]}_{compact['arch']}"
-        for compact in registry.values()
-        for row in compact["stages"].values()
-    }
-
-
-def refs_moe_grouped_det_gemm(package_dir: Path, loader: str) -> set[str]:
-    """Route stages bind a program and its compile-line specializations; the build is
-    ``<library><tag>_<arch>`` for every architecture the route and the program share."""
-    literals = module_literals(package_dir / loader)
-    programs, routes = literals["PROGRAMS"], literals["ROUTES"]
-    refs: set[str] = set()
-    used: set[str] = set()
-    for route in routes.values():
-        for stage in route["stages"]:
-            program = programs[stage["program"]]
-            used.add(stage["program"])
-            tag = _tag(stage.get("specializations") or {})
-            for arch in route["arches"]:
-                if arch in program["arches"]:
-                    refs.add(f"{program['library']}{tag}_{arch}")
-    unused = set(programs) - used
-    if unused:
-        raise ValueError(f"PROGRAMS not referenced by any route: {sorted(unused)}")
-    return refs
-
-
-# The non-deterministic package ``flashinfer.experimental.cake.cake_moe_grouped_gemm`` has the same registry shape
-# (``PROGRAMS`` + ``ROUTES`` with per-stage specializations).
-refs_moe_grouped_gemm = refs_moe_grouped_det_gemm
-
-
 def refs_stepfun(package_dir: Path, loader: str) -> set[str]:
     """Compact rows keyed by the 20-hex program digest (``_PROGRAMS``; the library stem is
     ``_PREFIX + digest``), every program built for every architecture of ``ARCHES``."""
@@ -331,14 +280,6 @@ def refs_shipped_modules(package_dir: Path, loader: str) -> set[str]:
     """A registry whose ``MODULES`` literal holds the shipped records and whose other tables (``TEST_MODULES``)
     hold programs of a side manifest ``build.json`` never lists: the generic walk over ``MODULES`` alone."""
     return generic_library_refs(module_literals(package_dir / loader)["MODULES"])
-
-
-def refs_with_kcp(package_dir: Path, loader: str) -> set[str]:
-    """A package whose ``build.json`` also lists the programs of its context-parallel registry ``kcp_jit.py``: the
-    generic walk over ``loader`` and the ``MODULES`` records of ``kcp_jit.py``."""
-    return refs_generic(package_dir, loader) | refs_shipped_modules(
-        package_dir, "kcp_jit.py"
-    )
 
 
 def refs_mok_bf16(package_dir: Path, loader: str) -> set[str]:
@@ -362,56 +303,14 @@ class Package:
     requires: tuple[str, ...] = ()
 
 
-# dsa_train, kda_det_train (and its non-deterministic counterpart cake.cake_kda_train), dsa_indexer, the rmsnorm, the mhc training, the causal conv1d, the ulysses, the NVFP4 SVDQuant GEMM, the Sage
+# The ulysses, the NVFP4 SVDQuant GEMM, the Sage
 # block-sparse attention, the fused QK RoPE append (BF16 / FP8), the experimental NVFP4 attention (and its per-tile-max
-# variant cake_nvfp4_ptilemax_attention), the SM90 VSA,
+# variant cake_nvfp4_ptilemax_attention), the fp4_mla cache MLA decode (cake_fp4_mla_decode), the SM90 VSA,
 # the Kimi-K3 AttnRes, the experimental FP8 1D1D GEMM (deepgemm_fp8_gemm), the experimental batched FP8 projection (deepgemm_batched_gemm) and the experimental Mega Gate (deepgemm_mega_gate) backends are read with the generic walker (a mapping carrying ``library`` under an ``arches`` /
-# ``arch`` scope).  Their exporters' registry shapes fit it: a record carries ``arches`` and either ``library`` itself
-# (dsa_indexer PROGRAMS, rmsnorm, mhc, causal conv1d, ulysses, svdquant, Sage block-sparse attention, fused QK RoPE append,
-# nvfp4_attention, cake_nvfp4_ptilemax_attention, vsa_sm90, Kimi-K3 AttnRes, deepgemm_fp8_gemm, deepgemm_batched_gemm and deepgemm_mega_gate MODULES) or per-stage sub-records carrying ``library`` (dsa_train).
+# ``arch`` scope).  Their exporters' registry shapes fit it: a record carries ``arches`` and ``library``
+# (ulysses, svdquant, Sage block-sparse attention, fused QK RoPE append,
+# nvfp4_attention, cake_nvfp4_ptilemax_attention, cake_fp4_mla_decode, vsa_sm90, Kimi-K3 AttnRes, deepgemm_fp8_gemm, deepgemm_batched_gemm and deepgemm_mega_gate MODULES).
 PACKAGES: tuple[Package, ...] = (
-    Package(
-        "flashinfer.cake_rmsnorm_det_train_backend",
-        "flashinfer/cake_rmsnorm_det_train_backend",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.cake_rmsnorm_train_backend",
-        "flashinfer/cake_rmsnorm_train_backend",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.cake_causal_conv1d_det_train_backend",
-        "flashinfer/cake_causal_conv1d_det_train_backend",
-        "cake_jit.py",
-        refs_with_kcp,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_causal_conv1d_nondet_train",
-        "flashinfer/experimental/cake/cake_causal_conv1d_nondet_train",
-        "cake_jit.py",
-        refs_with_kcp,
-    ),
-    Package(
-        "flashinfer.cake_gated_act_mxfp8_backend",
-        "flashinfer/cake_gated_act_mxfp8_backend",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_rmsnorm_silu_gate_det_train",
-        "flashinfer/experimental/cake/cake_rmsnorm_silu_gate_det_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_rmsnorm_silu_gate_nondet_train",
-        "flashinfer/experimental/cake/cake_rmsnorm_silu_gate_nondet_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
     Package(
         "flashinfer.cake_ulysses_backend",
         "flashinfer/cake_ulysses_backend",
@@ -437,120 +336,16 @@ PACKAGES: tuple[Package, ...] = (
         refs_generic,
     ),
     Package(
-        "flashinfer.cake_mhc_det_train_backend",
-        "flashinfer/cake_mhc_det_train_backend",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.cake_mhc_det_train_head_backend",
-        "flashinfer/cake_mhc_det_train_head_backend",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_mhc_train_backend",
-        "flashinfer/experimental/cake/cake_mhc_train_backend",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train",
-        "flashinfer/experimental/cake/cake_dsa_sparse_attention_nondet_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_dsa_indexer_det_train",
-        "flashinfer/experimental/cake/cake_dsa_indexer_det_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
         "flashinfer.experimental.cake_msa_icp_indexer",
         "flashinfer/experimental/cake_msa_icp_indexer",
         "cake_jit.py",
         refs_generic,
     ),
     Package(
-        "flashinfer.experimental.cake_kda_det_train",
-        "flashinfer/experimental/cake_kda_det_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_kda_train",
-        "flashinfer/experimental/cake/cake_kda_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake_kda_det_train_kcp",
-        "flashinfer/experimental/cake_kda_det_train_kcp",
-        "cake_kcp_jit.py",
-        refs_shipped_modules,
-    ),
-    Package(
-        "flashinfer.experimental.cake_kda_train_kcp",
-        "flashinfer/experimental/cake_kda_train_kcp",
-        "cake_kcp_jit.py",
-        refs_shipped_modules,
-    ),
-    Package(
-        "flashinfer.experimental.cake_gdn_det_train_kcp",
-        "flashinfer/experimental/cake_gdn_det_train_kcp",
-        "cake_jit.py",
-        refs_shipped_modules,
-    ),
-    Package(
-        "flashinfer.experimental.cake_gdn_train_kcp",
-        "flashinfer/experimental/cake_gdn_train_kcp",
-        "cake_jit.py",
-        refs_shipped_modules,
-    ),
-    Package(
-        "flashinfer.experimental.cake_moe_grouped_det_gemm",
-        "flashinfer/experimental/cake_moe_grouped_det_gemm",
-        "cake_jit.py",
-        refs_moe_grouped_det_gemm,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_moe_grouped_gemm",
-        "flashinfer/experimental/cake/cake_moe_grouped_gemm",
-        "cake_jit.py",
-        refs_moe_grouped_gemm,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_lm_head_det_train",
-        "flashinfer/experimental/cake/cake_lm_head_det_train",
-        "cake_jit.py",
-        refs_lm_head_det_loss,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_lm_head_loss",
-        "flashinfer/experimental/cake/cake_lm_head_loss",
-        "cake_jit.py",
-        refs_lm_head_loss,
-    ),
-    Package(
         "flashinfer.experimental.cake_mok_bf16",
         "flashinfer/experimental/cake_mok_bf16",
         "sources.json",
         refs_mok_bf16,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_dense_gemm_det_train",
-        "flashinfer/experimental/cake/cake_dense_gemm_det_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_dense_gemm_nondet_train",
-        "flashinfer/experimental/cake/cake_dense_gemm_nondet_train",
-        "cake_jit.py",
-        refs_generic,
-        # its fixed-order rows run the deterministic package's programs
-        requires=("flashinfer.experimental.cake.cake_dense_gemm_det_train",),
     ),
     Package(
         "flashinfer.experimental.cake_stepfun_moe",
@@ -589,6 +384,12 @@ PACKAGES: tuple[Package, ...] = (
         refs_generic,
     ),
     Package(
+        "flashinfer.experimental.cake_fp4_mla_decode",
+        "flashinfer/experimental/cake_fp4_mla_decode",
+        "cake_jit.py",
+        refs_generic,
+    ),
+    Package(
         "flashinfer.experimental.cake_kimi_k3_attn_res",
         "flashinfer/experimental/cake_kimi_k3_attn_res",
         "cake_jit.py",
@@ -615,24 +416,6 @@ PACKAGES: tuple[Package, ...] = (
     Package(
         "flashinfer.experimental.sm110_xqa",
         "flashinfer/experimental/sm110_xqa",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake_gdn_det_train",
-        "flashinfer/experimental/cake_gdn_det_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_gdn_train",
-        "flashinfer/experimental/cake/cake_gdn_train",
-        "cake_jit.py",
-        refs_generic,
-    ),
-    Package(
-        "flashinfer.experimental.cake.cake_gqa_nondet_train",
-        "flashinfer/experimental/cake/cake_gqa_nondet_train",
         "cake_jit.py",
         refs_generic,
     ),
@@ -718,7 +501,7 @@ def _check_flags_if(package: Package, where: str, items: Any) -> list[Finding]:
         if (
             not isinstance(item, dict)
             or set(item) != {"cuda", "flags"}
-            or not re.match(r"^(==|>=|<=|>|<)\d+\.\d+$", str(item.get("cuda")))
+            or not re.match(r"^(==|>=)\d+\.\d+$", str(item.get("cuda")))
             or not _is_str_list(item.get("flags"))
         ):
             found.append(
@@ -770,6 +553,8 @@ def _check_entry(
             note(f"source {source!r} is not package-relative under csrc/")
         elif not (package_dir / source).is_file():
             note(f"source {source!r} is missing")
+    if "nvrtc" in entry:
+        found.extend(_check_nvrtc(package, package_dir, name, entry["nvrtc"], sources))
     digests = entry["sha256"]
     if not isinstance(digests, dict) or set(digests) != set(sources):
         note("sha256 is not keyed by exactly the sources")
@@ -781,6 +566,43 @@ def _check_entry(
                 and hashlib.sha256(path.read_bytes()).hexdigest() != digest
             ):
                 note(f"sha256 of {source!r} does not match the file")
+    return found
+
+
+def _check_nvrtc(
+    package: Package, package_dir: Path, name: str, nvrtc: Any, sources: list[str]
+) -> list[Finding]:
+    """An entry's optional ``nvrtc`` record: ``{"source", "sha256", "options"}``,
+    the device source NVRTC compiles to the cubin the library embeds (a ``.cu``
+    under ``csrc/`` that is none of the nvcc ``sources``, present, at its
+    digest) and NVRTC's options (strings; the builder adds the target and the
+    include directories)."""
+    found: list[Finding] = []
+
+    def note(message: str) -> None:
+        found.append(Finding(package.name, f"{name}: nvrtc {message}"))
+
+    if not isinstance(nvrtc, dict) or set(nvrtc) != {"source", "sha256", "options"}:
+        note("is not {source, sha256, options}")
+        return found
+    source = nvrtc["source"]
+    if (
+        not isinstance(source, str)
+        or not source.startswith("csrc/")
+        or ".." in source.split("/")
+        or not source.endswith(".cu")
+    ):
+        note(f"source {source!r} is not a package-relative .cu under csrc/")
+        return found
+    if source in sources:
+        note(f"source {source!r} is also an nvcc source")
+    path = package_dir / source
+    if not path.is_file():
+        note(f"source {source!r} is missing")
+    elif hashlib.sha256(path.read_bytes()).hexdigest() != nvrtc["sha256"]:
+        note(f"sha256 of {source!r} does not match the file")
+    if not _is_str_list(nvrtc["options"]):
+        note("options is not a list of strings")
     return found
 
 
@@ -915,6 +737,9 @@ def check_package_data(
     for entry in manifest.get("libraries", []):
         if isinstance(entry, dict) and _is_str_list(entry.get("sources")):
             required.update(entry["sources"])
+        nvrtc = entry.get("nvrtc") if isinstance(entry, dict) else None
+        if isinstance(nvrtc, dict) and isinstance(nvrtc.get("source"), str):
+            required.add(nvrtc["source"])
     return [
         Finding(package.name, f"package-data {globs} does not ship {relative!r}")
         for relative in sorted(required)
@@ -1012,6 +837,45 @@ def check_requires(package: Package) -> list[Finding]:
     return found
 
 
+def check_required_packages(
+    package: Package, manifest: dict[str, Any]
+) -> list[Finding]:
+    """``common.requires.packages`` of the manifest is the sorted list of the
+    directory names of ``package.requires``, without duplicates, and is absent
+    when the package requires none."""
+    expected = sorted({name.rsplit(".", 1)[-1] for name in package.requires})
+    common = manifest.get("common")
+    requires = common.get("requires") if isinstance(common, dict) else None
+    if not isinstance(requires, dict):
+        requires = {}
+    if expected:
+        if "packages" not in requires:
+            return [
+                Finding(
+                    package.name,
+                    f"common.requires.packages is missing; expected {expected!r} "
+                    "(the sorted directory names of Package.requires, without duplicates)",
+                )
+            ]
+        if requires["packages"] != expected:
+            return [
+                Finding(
+                    package.name,
+                    f"common.requires.packages {requires['packages']!r} != {expected!r} "
+                    "(the sorted directory names of Package.requires, without duplicates)",
+                )
+            ]
+    elif "packages" in requires:
+        return [
+            Finding(
+                package.name,
+                f"common.requires.packages {requires['packages']!r} is declared, "
+                "but Package.requires is empty",
+            )
+        ]
+    return []
+
+
 def run_in_tree(root: Path, packages: list[Package]) -> list[Finding]:
     findings: list[Finding] = []
     for package in packages:
@@ -1039,6 +903,7 @@ def run_in_tree(root: Path, packages: list[Package]) -> list[Finding]:
         checked[package.name] = package_dir
         findings.extend(check_manifest(package, package_dir, manifest))
         findings.extend(check_cuda_toolkit_floor(package, manifest))
+        findings.extend(check_required_packages(package, manifest))
         findings.extend(check_references(package, package_dir, manifest))
         findings.extend(check_package_data(package, manifest, table))
         findings.extend(check_tvm_ffi_pin(package, manifest, root / "requirements.txt"))
@@ -1054,7 +919,7 @@ BUILD_INFO_SCHEMA = "cake-build-info/1"
 GATE_BUILDER = "scripts/check_cake_build_manifests.py --vendored-gate"
 GATE_CHILD_NAME = "vendored_gate_child.py"
 SITECUSTOMIZE_NAME = "sitecustomize.py"
-PACKAGE_TABLE = "tests/test_helpers/cake_package.py"
+PACKAGE_TABLE = "tests/cake/test_helpers/cake_package.py"
 CUDA_CONSTRAINT_RE = re.compile(r"(==|>=)([0-9]+)\.([0-9]+)")
 NVCC_RELEASE_RE = re.compile(r"release (\d+)\.(\d+)")
 COMPUTE_CAP_RE = re.compile(r"(\d+)\.(\d+)")
@@ -1198,7 +1063,7 @@ def suite():
     isolate()
     # interpreters a test spawns pick up <work>/sitecustomize.py from here
     os.environ["PYTHONPATH"] = os.pathsep.join(CONFIG["paths"])
-    table = importlib.import_module("tests.test_helpers.cake_package")
+    table = importlib.import_module("tests.cake.test_helpers.cake_package")
     table.PACKAGES.update(CONFIG["table"])
     import pytest
 
@@ -1234,7 +1099,7 @@ class Block(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, Block())
 sys.modules["flashinfer"] = None
-importlib.import_module("tests.test_helpers.cake_package").PACKAGES.update(TABLE)
+importlib.import_module("tests.cake.test_helpers.cake_package").PACKAGES.update(TABLE)
 """
 
 
@@ -1741,7 +1606,7 @@ def junit_summary(path: Path) -> dict[str, Any]:
 
 
 def suite_key(root: Path, package: Package) -> str | None:
-    """The ``tests.test_helpers.cake_package.PACKAGES`` key importing ``package``."""
+    """The ``tests.cake.test_helpers.cake_package.PACKAGES`` key importing ``package``."""
     table = module_literals(root / PACKAGE_TABLE).get("PACKAGES") or {}
     for key, path in table.items():
         if path == package.name:
@@ -1750,7 +1615,7 @@ def suite_key(root: Path, package: Package) -> str | None:
 
 
 def suite_keys(root: Path, names: Iterable[str]) -> dict[str, str]:
-    """Every ``tests.test_helpers.cake_package.PACKAGES`` key importing one of the
+    """Every ``tests.cake.test_helpers.cake_package.PACKAGES`` key importing one of the
     packages ``names`` -> that package's dotted import path."""
     wanted = set(names)
     table = module_literals(root / PACKAGE_TABLE).get("PACKAGES") or {}

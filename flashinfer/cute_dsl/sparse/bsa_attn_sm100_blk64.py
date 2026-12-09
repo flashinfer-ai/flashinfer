@@ -21,6 +21,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass.cute as cute
 
+from flashinfer import cake_sage_block_sparse_attention_backend as _cake_backend
 from flashinfer.api_logging import flashinfer_api
 
 from .bsa_utils.cache_utils import get_jit_cache
@@ -30,10 +31,12 @@ from .sm100_blk64.bsa_fwd_sm100 import BlockSparseAttnForwardSm100Blk64
 from .sm100_blk64.cute_dsl_utils import constexpr_tvm_ffi_converter_patched
 from .sm100_blk64.dispatch_helpers import (
     _get_device_arch,
+    get_sm100_device_num_sms,
     maybe_contiguous,
     torch2cute_dtype_map,
     validate_sm100_blk64_int32_bounds,
     sm100_blk64_requires_int64_kv_strides,
+    sm100_blk64_scale_leading_dim,
     dynamic_tensors_compile_key,
     sm100_blk64_auto_kv_splits,
     sm100_blk64_auto_fp8_kv_splits,
@@ -67,11 +70,12 @@ def bsa_attn_sm100_blk64_fwd(
     q_scale: Optional[torch.Tensor] = None,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
-    backend: str = "cute",
+    backend: str = "auto",
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Forward pass for BSA block-sparse attention using the blk64 CuTe-DSL kernel.
 
-    Supports SM100 and SM103. MHA only (num_kv_heads must equal num_heads);
+    Supports SM100 and SM103. The CuTe-DSL backend is MHA only
+    (num_kv_heads must equal num_heads);
     head_dim must be 128.
 
     Args:
@@ -82,10 +86,11 @@ def bsa_attn_sm100_blk64_fwd(
         block_sparse_num: Number of KV blocks each Q block attends to (>= 1).
             Ignored when q2k_block_nums is provided.
         block_sizes: Actual token count per KV block (num_kv_blocks,), int32.  Pass None to
-            skip per-block padding masking (assumes all blocks are full).
+            use physical block lengths. Explicit sizes are capped by the physical tail.
+            Shapes [Nk], [B,Nk] and [B,H,Nk] are accepted.
         q2k_block_nums: Per-(batch, head, q_block) number of KV blocks to attend to,
             (batch, num_heads, num_q_blocks) int32.  When None, uses fixed block_sparse_num.
-        softmax_scale: Softmax scale (default: 1/sqrt(head_dim)).
+        softmax_scale: Softmax scale (default: 1/sqrt(head_dim)). Zero is unsupported.
         return_lse: Whether to return log-sum-exp.
         out: Pre-allocated output tensor (batch, seqlen_q, num_heads, head_dim).
         lse: Pre-allocated LSE tensor (batch, num_heads, seqlen_q).
@@ -94,21 +99,33 @@ def bsa_attn_sm100_blk64_fwd(
             single-kernel behavior exactly.
         use_clc: Optional scheduler override (True forces the CLC persistent
             scheduler, False forces the static scheduler, None uses the
-            shape-based heuristic).
+            FP8 CLC policy on SM100/SM103 or the BF16 shape heuristic).
         q_scale, k_scale, v_scale: Sage FP8 quantization scales. All three
             must be provided together to enable the FP8 path (q/k/v must then
             be float8_e4m3fn); otherwise all three must be None and q/k/v must
             be bfloat16. With ``backend="cute"`` the FP8 path additionally
-            requires batch_size == 1, num_head in (4, 8), q2k_block_nums is
-            None, and block_sizes is None (upstream kernel limits, not specific
-            to this integration).
-        backend: ``"cute"`` (default) runs the CuTe-DSL kernel. ``"cake"``
+            requires batch_size == 1 and num_head in (4, 8). Physical tails,
+            block_sizes and variable q2k_block_nums (including empty rows)
+            are supported.
+        backend: ``"auto"`` (default; earlier releases defaulted to
+            ``"cute"``, which a caller can pass to keep that behavior) runs the Cake backend for a Sage FP8 call on
+            SM100/SM103 that leaves ``kv_splits=1`` and ``use_clc=None``, outside
+            torch fake mode, when the Cake backend accepts the call (its full
+            contract: head_dim 128, dtypes and shapes of every tensor, GQA ratio,
+            contiguous 16-byte-aligned tensors of at most ``2**31 - 1``
+            elements, ...).  Every other call, including one the Cake backend
+            refuses, runs the CuTe-DSL kernel exactly as ``"cute"`` does (BF16,
+            SM107, split-KV, scheduler overrides, strided or misaligned views,
+            larger tensors).
+            ``"cute"`` runs the CuTe-DSL kernel. ``"cake"``
             runs the Cake-generated Sage-FP8 kernel
             (:func:`flashinfer.cute_dsl.sparse.bsa_sage_sm100_cake.bsa_attn_sm100_sage_fwd_cake`)
             which requires the FP8 path and lifts its limits: any batch size
             and head count, GQA, unaligned seqlen_q/seqlen_k, q2k_block_nums
-            (empty rows allowed) and block_sizes. ``kv_splits`` and
-            ``use_clc`` are ignored by the Cake backend.
+            (empty rows allowed) and block_sizes; it raises on a call outside
+            its contract.  ``kv_splits`` and ``use_clc`` are ignored by the
+            Cake backend.  Under torch fake mode it checks the call and returns
+            the allocated outputs without a launch, as the CuTe-DSL path does.
 
     Returns:
         (out, lse) where lse is None if return_lse is False.
@@ -119,18 +136,36 @@ def bsa_attn_sm100_blk64_fwd(
     head_dim_v = v.shape[-1]
 
     is_sage_fp8 = q_scale is not None
-    if backend not in ("cute", "cake"):
+    if backend not in ("auto", "cute", "cake"):
         raise ValueError(
-            f"unsupported sm100_blk64 backend {backend!r}; expected 'cute' or 'cake'"
+            f"unsupported sm100_blk64 backend {backend!r}; expected 'auto', 'cute' or 'cake'"
         )
     if backend == "cake":
-        if not is_sage_fp8:
+        if q_scale is None or k_scale is None or v_scale is None:
             raise ValueError(
                 "backend='cake' requires the Sage FP8 path (q_scale/k_scale/v_scale)"
             )
-        from .bsa_sage_sm100_cake import bsa_attn_sm100_sage_fwd_cake
-
-        return bsa_attn_sm100_sage_fwd_cake(
+        use_cake, fake = True, is_fake_mode()
+    else:
+        # "auto" tries the Cake kernel only where it can serve the call: kv_splits other
+        # than 1 and use_clc are CuTe-DSL scheduling knobs the Cake kernel does not take,
+        # and fake mode keeps the CuTe-DSL compile-only path.  A call the Cake checks
+        # refuse (device, head_dim, dtypes, shapes, layouts, alignment, tensor size, ...)
+        # returns None below and runs the CuTe-DSL kernel.
+        use_cake = (
+            backend == "auto"
+            and q_scale is not None
+            and k_scale is not None
+            and v_scale is not None
+            and kv_splits == 1
+            and use_clc is None
+            and not is_fake_mode()
+        )
+        fake = False
+    if use_cake:
+        # Narrowing for the type checker: use_cake implies all three scales.
+        assert q_scale is not None and k_scale is not None and v_scale is not None
+        result = _cake_backend.sm100_sage_fwd_cake_dispatch(
             q,
             k,
             v,
@@ -145,7 +180,14 @@ def bsa_attn_sm100_blk64_fwd(
             return_lse=return_lse,
             out=out,
             lse=lse,
+            fallback=backend == "auto",
+            fake=fake,
         )
+        if result is not None:
+            return result
+    if softmax_scale == 0.0:
+        raise ValueError("softmax_scale must be nonzero for the CuTe blk64 backend")
+
     if is_sage_fp8:
         assert k_scale is not None and v_scale is not None, "FP8 requires Q/K/V scales"
         assert q.dtype == torch.float8_e4m3fn, "FP8 inputs must use float8_e4m3fn"
@@ -240,7 +282,11 @@ def bsa_attn_sm100_blk64_fwd(
         block_sizes = maybe_contiguous(block_sizes)
         assert block_sizes.dtype == torch.int32
         assert block_sizes.device == q_bhsd.device
-        assert block_sizes.shape == (num_kv_blocks,)
+        assert tuple(block_sizes.shape) in (
+            (num_kv_blocks,),
+            (batch_size, num_kv_blocks),
+            (batch_size, num_head, num_kv_blocks),
+        ), "block_sizes must be [Nk], [B,Nk], or [B,H,Nk]"
     else:
         block_sizes = None
 
@@ -264,16 +310,7 @@ def bsa_attn_sm100_blk64_fwd(
         uniform_block_sparse_num = int(block_sparse_num)
         q2k_block_nums = None
 
-    # Phantom block masking: when using variable block nums, the kernel pads
-    # each row's KV count to a multiple of 8 and fills phantom slots with the
-    # last real block.  Phantom blocks are only masked correctly when
-    # HasBlockSizes=True.  Passing a full-block sizes tensor (all 64)
-    # activates that path and ensures phantom blocks are zeroed in softmax.
-    if block_sizes is None and has_variable_block_nums:
-        block_sizes = torch.full(
-            (num_kv_blocks,), 64, dtype=torch.int32, device=q_bhsd.device
-        )
-        has_block_sizes = True
+    block_sizes_mode = block_sizes.ndim if has_block_sizes else 1
 
     validate_sm100_blk64_int32_bounds(
         q_bhsd,
@@ -285,6 +322,7 @@ def bsa_attn_sm100_blk64_fwd(
         q2k_block_nums,
     )
     use_int64_kv_strides = sm100_blk64_requires_int64_kv_strides(k_bhsd, v_bhsd)
+    use_exact_kv_layout = use_int64_kv_strides or seqlen_k % 64 != 0
 
     if softmax_scale is None:
         softmax_scale = head_dim**-0.5
@@ -297,12 +335,30 @@ def bsa_attn_sm100_blk64_fwd(
 
     if auto_kv_splits:
         if is_sage_fp8:
-            # Sage-FP8 requires a uniform top-k (validate_sm100_blk64_fp8_sage
-            # rejects q2k_block_nums), so uniform_block_sparse_num is always
-            # the FP8 heuristic's topk_num.
-            kv_splits_i = sm100_blk64_auto_fp8_kv_splits(
-                uniform_block_sparse_num, num_head, seqlen_q
+            num_sms = get_sm100_device_num_sms(
+                q.device.index
+                if q.device.index is not None
+                else torch.cuda.current_device()
             )
+            policy_blocks = (
+                q2k_block_index.shape[-1]
+                if has_variable_block_nums
+                else uniform_block_sparse_num
+            )
+            kv_splits_i = sm100_blk64_auto_fp8_kv_splits(
+                policy_blocks, num_head, seqlen_q, batch=batch_size, num_sms=num_sms
+            )
+            # Active counts cannot enable splitting when capacity already gives one split.
+            if q2k_block_nums is not None and kv_splits_i > 1 and not is_fake_mode():
+                with torch.cuda.device(q.device):
+                    if not torch.cuda.is_current_stream_capturing():
+                        kv_splits_i = sm100_blk64_auto_fp8_kv_splits(
+                            int(q2k_block_nums.max()),
+                            num_head,
+                            seqlen_q,
+                            batch=batch_size,
+                            num_sms=num_sms,
+                        )
         else:
             kv_splits_i = sm100_blk64_auto_kv_splits(
                 q_bhsd, q2k_block_index, uniform_block_sparse_num
@@ -314,10 +370,12 @@ def bsa_attn_sm100_blk64_fwd(
         allow_fallback=auto_kv_splits,
         output_dtype=output_dtype,
     )
-    allow_empty_block_nums = kv_splits_i > 1
+    allow_empty_block_nums = kv_splits_i > 1 or has_variable_block_nums
     if use_clc is None:
         if kv_splits_i > 1:
             use_clc_scheduler = False
+        elif is_sage_fp8 and arch in (100, 103):
+            use_clc_scheduler = True
         else:
             use_clc_scheduler = choose_sm100_blk64_use_clc(
                 q_bhsd,
@@ -331,6 +389,14 @@ def bsa_attn_sm100_blk64_fwd(
     pack_gqa = False
 
     split_offsets = None
+    output_is_requested = False
+    can_write_requested_out = (
+        requested_out is not None
+        and (is_sage_fp8 or kv_splits_i > 1)
+        and not is_fake_mode()
+        and requested_out.is_contiguous()
+        and requested_out.data_ptr() % 16 == 0
+    )
     if kv_splits_i > 1:
         if has_variable_block_nums or use_clc_scheduler:
             split_offsets = build_sm100_blk64_kv_split_offsets(
@@ -353,15 +419,26 @@ def bsa_attn_sm100_blk64_fwd(
             device=q_bhsd.device,
         )
     else:
-        # Always allocate a fresh contiguous BHSD output for the kernel (even
-        # when the caller pre-allocated a BSHD `out`); a transposed view of
-        # `out` would hand the kernel a non-contiguous destination, which the
-        # upstream kernel does not expect. Copy back into `out` at the end.
-        out_bhsd = torch.empty(
-            (batch_size, num_head, seqlen_q, head_dim_v),
-            dtype=output_dtype,
-            device=q_bhsd.device,
-        )
+        if is_sage_fp8:
+            # TMA supports BSHD output strides. Store directly in the public
+            # layout to avoid a transpose kernel and an extra live output.
+            output = (
+                requested_out
+                if requested_out is not None and can_write_requested_out
+                else torch.empty(
+                    (batch_size, seqlen_q, num_head, head_dim_v),
+                    dtype=output_dtype,
+                    device=q_bhsd.device,
+                )
+            )
+            output_is_requested = output is requested_out
+            out_bhsd = output.transpose(1, 2)
+        else:
+            out_bhsd = torch.empty(
+                (batch_size, num_head, seqlen_q, head_dim_v),
+                dtype=output_dtype,
+                device=q_bhsd.device,
+            )
         lse = (
             requested_lse
             if requested_lse is not None
@@ -400,8 +477,10 @@ def bsa_attn_sm100_blk64_fwd(
             use_clc_scheduler,
             "bhsd_native",
             use_int64_kv_strides,
+            use_exact_kv_layout,
+            block_sizes_mode,
             is_sage_fp8,
-            "tvm_ffi_env_stream_v1",
+            "tvm_ffi_bsa9_native_tails_v3",
         ),
         (
             q_bhsd,
@@ -417,6 +496,8 @@ def bsa_attn_sm100_blk64_fwd(
             k_scale,
             v_scale,
         ),
+        leading_dims=(-1,) * 9
+        + tuple(sm100_blk64_scale_leading_dim(t) for t in (q_scale, k_scale, v_scale)),
     )
 
     if compile_key not in _sm100_blk64_compile_cache:
@@ -452,6 +533,8 @@ def bsa_attn_sm100_blk64_fwd(
             use_clc_scheduler=use_clc_scheduler,
             allow_empty_block_nums=allow_empty_block_nums,
             has_block_sizes=has_block_sizes,
+            block_sizes_mode=block_sizes_mode,
+            use_exact_kv_layout=use_exact_kv_layout,
             num_splits=kv_splits_i,
             use_int64_kv_strides=use_int64_kv_strides,
         )
@@ -489,16 +572,19 @@ def bsa_attn_sm100_blk64_fwd(
             kv_splits_i,
             arch,
             output_dtype=torch.bfloat16 if is_sage_fp8 else None,
+            out=requested_out if can_write_requested_out else None,
             use_fast_16_split=(
                 kv_splits_i == 16
                 and not has_variable_block_nums
                 and uniform_block_sparse_num >= kv_splits_i
             ),
         )
+        output_is_requested = can_write_requested_out
 
     result_out = out_bhsd.transpose(1, 2).contiguous()
-    if requested_out is not None and result_out is not requested_out:
-        requested_out.copy_(result_out)
+    if requested_out is not None:
+        if not output_is_requested:
+            requested_out.copy_(result_out)
         result_out = requested_out
     if requested_lse is not None and lse is not requested_lse:
         requested_lse.copy_(lse)

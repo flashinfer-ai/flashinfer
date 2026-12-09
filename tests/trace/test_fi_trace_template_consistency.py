@@ -580,11 +580,11 @@ def test_template_axes_covered(func, template, label):
 def test_attention_ts_trace_constraints_match_cache_axes():
     """Live PrimTS trace schemas are wired to APIs and use valid constraints."""
     from flashinfer.api_logging import _TRACE_DISPATCHERS
-    from flashinfer.attention.prims_ts.decode import (
+    from flashinfer.attention.prims_ts.variants.decode import (
         BatchDecodePagedTSWrapper,
         batch_decode_with_paged_kv_cache,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper,
         batch_mla_decode_with_paged_kv_cache,
     )
@@ -672,7 +672,7 @@ def test_attention_ts_trace_constraints_match_cache_axes():
 
 def test_prims_ts_block_sparse_trace_describes_gqa_contract():
     from flashinfer.api_logging import _TRACE_DISPATCHERS
-    from flashinfer.attention.prims_ts.block_sparse import (
+    from flashinfer.attention.prims_ts.variants.block_sparse import (
         BlockSparseTSWrapper,
         block_sparse_attention,
     )
@@ -697,30 +697,38 @@ def test_prims_ts_block_sparse_trace_describes_gqa_contract():
         for template in prims_ts_block_sparse_trace_dispatch.templates
     }
     assert set(one_shot_traces) == {
-        "prims_ts_block_sparse",
-        "prims_ts_block_sparse_bitmask",
-        "prims_ts_block_sparse_bsr_proxy",
-        "prims_ts_block_sparse_bitmask_proxy",
-        "prims_ts_block_sparse_shared",
-        "prims_ts_block_sparse_bitmask_shared",
-        "prims_ts_block_sparse_bsr_proxy_shared",
-        "prims_ts_block_sparse_bitmask_proxy_shared",
-        "prims_ts_block_sparse_dense",
+        name + suffix
+        for name in {
+            "prims_ts_block_sparse",
+            "prims_ts_block_sparse_bitmask",
+            "prims_ts_block_sparse_bsr_proxy",
+            "prims_ts_block_sparse_bitmask_proxy",
+            "prims_ts_block_sparse_shared",
+            "prims_ts_block_sparse_bitmask_shared",
+            "prims_ts_block_sparse_bsr_proxy_shared",
+            "prims_ts_block_sparse_bitmask_proxy_shared",
+            "prims_ts_block_sparse_dense",
+        }
+        for suffix in ("", "_scales_ft", "_scales_tf", "_scales_tt")
     }
     contiguous_wrapper_traces = {
         template.name_prefix: template
         for template in prims_ts_block_sparse_wrapper_trace_dispatch.templates
     }
     assert set(contiguous_wrapper_traces) == {
-        "prims_ts_block_sparse_wrapper",
-        "prims_ts_block_sparse_wrapper_bitmask",
-        "prims_ts_block_sparse_wrapper_bsr_proxy",
-        "prims_ts_block_sparse_wrapper_bitmask_proxy",
-        "prims_ts_block_sparse_wrapper_shared",
-        "prims_ts_block_sparse_wrapper_bitmask_shared",
-        "prims_ts_block_sparse_wrapper_bsr_proxy_shared",
-        "prims_ts_block_sparse_wrapper_bitmask_proxy_shared",
-        "prims_ts_block_sparse_wrapper_dense",
+        name + suffix
+        for name in {
+            "prims_ts_block_sparse_wrapper",
+            "prims_ts_block_sparse_wrapper_bitmask",
+            "prims_ts_block_sparse_wrapper_bsr_proxy",
+            "prims_ts_block_sparse_wrapper_bitmask_proxy",
+            "prims_ts_block_sparse_wrapper_shared",
+            "prims_ts_block_sparse_wrapper_bitmask_shared",
+            "prims_ts_block_sparse_wrapper_bsr_proxy_shared",
+            "prims_ts_block_sparse_wrapper_bitmask_proxy_shared",
+            "prims_ts_block_sparse_wrapper_dense",
+        }
+        for suffix in ("", "_scales_ft", "_scales_tf", "_scales_tt")
     }
     route_modes = {
         ("bsr", False): ("", {"block_indptr", "block_indices"}),
@@ -748,7 +756,7 @@ def test_prims_ts_block_sparse_trace_describes_gqa_contract():
     dense_trace = prims_ts_block_sparse_trace_dispatch(use_block_sparse=False)
     assert dense_trace is one_shot_traces["prims_ts_block_sparse_dense"]
     dense_wrapper = SimpleNamespace(
-        _plan_state=SimpleNamespace(
+        plan_state=SimpleNamespace(
             use_block_sparse=False, sparse_format="bsr", use_proxy_routes=False
         )
     )
@@ -786,7 +794,7 @@ def test_prims_ts_block_sparse_trace_describes_gqa_contract():
             is one_shot_template
         )
         wrapper = SimpleNamespace(
-            _plan_state=SimpleNamespace(
+            plan_state=SimpleNamespace(
                 sparse_format=sparse_format,
                 use_proxy_routes=use_proxy_routes,
             )
@@ -892,10 +900,14 @@ def test_prims_ts_block_sparse_trace_describes_gqa_contract():
         for template in prims_ts_paged_block_sparse_wrapper_trace_dispatch.templates
     }
     assert set(wrapper_paged_templates) == {
-        "prims_ts_paged_block_sparse_wrapper_tuple",
-        "prims_ts_paged_block_sparse_wrapper_combined",
-        "prims_ts_paged_block_sparse_wrapper_tuple_shared",
-        "prims_ts_paged_block_sparse_wrapper_combined_shared",
+        name + suffix
+        for name in {
+            "prims_ts_paged_block_sparse_wrapper_tuple",
+            "prims_ts_paged_block_sparse_wrapper_combined",
+            "prims_ts_paged_block_sparse_wrapper_tuple_shared",
+            "prims_ts_paged_block_sparse_wrapper_combined_shared",
+        }
+        for suffix in ("", "_scales_ft", "_scales_tf", "_scales_tt")
     }
     for template in (
         contiguous_wrapper_trace,
@@ -1000,11 +1012,11 @@ def test_prims_ts_block_sparse_goldens_match_templates(
 
 def test_attention_ts_sq4_trace_dispatch_covers_all_public_decode_apis():
     """Trace allocating and caller-workspace calls plus both reusable wrappers."""
-    from flashinfer.attention.prims_ts.decode import (
+    from flashinfer.attention.prims_ts.variants.decode import (
         BatchDecodePagedTSWrapper,
         batch_decode_with_paged_kv_cache,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper,
         batch_mla_decode_with_paged_kv_cache,
     )
@@ -1045,7 +1057,7 @@ def test_attention_ts_sq4_trace_dispatch_covers_all_public_decode_apis():
     }
 
     fmha_wrapper = BatchDecodePagedTSWrapper()
-    fmha_wrapper._plan_state = SimpleNamespace(
+    fmha_wrapper.plan_state = SimpleNamespace(
         page_size=page_size,
         storage_page_size=page_size,
         packed_query=False,
@@ -1089,7 +1101,7 @@ def test_attention_ts_sq4_trace_dispatch_covers_all_public_decode_apis():
         "mask_type": "causal",
     }
     mla_wrapper = BatchMLADecodePagedTSWrapper()
-    mla_wrapper._plan_state = SimpleNamespace(
+    mla_wrapper.plan_state = SimpleNamespace(
         packed_query=False,
         mask_type="causal",
         max_q_len=seq_len_q,
@@ -1186,7 +1198,7 @@ def test_attention_ts_trace_semantic_and_storage_pages(
     semantic_page_size, storage_page_size, combined
 ):
     """Each FMHA surface retains native or encoded page geometry in its trace."""
-    from flashinfer.attention.prims_ts.decode import (
+    from flashinfer.attention.prims_ts.variants.decode import (
         BatchDecodePagedTSWrapper,
         batch_decode_with_paged_kv_cache,
     )
@@ -1240,6 +1252,13 @@ def test_attention_ts_trace_semantic_and_storage_pages(
         attention_ts_decode_trace_dispatch(**standalone_kwargs),
     )
     for template in direct_templates:
+        # The registry samples native pages and encoded page size 4; other
+        # encoded sizes are generated dynamically by the same factory.
+        if not encoded or semantic_page_size == 4:
+            assert any(
+                template is registered
+                for registered in attention_ts_decode_trace_dispatch.templates
+            )
         assert ("_encoded_page" in template.name_prefix) == encoded
         if encoded:
             assert f"_encoded_page{semantic_page_size}" in template.name_prefix
@@ -1278,7 +1297,7 @@ def test_attention_ts_trace_semantic_and_storage_pages(
                 assert definition["inputs"][name]["shape"] == shape
 
     wrapper = BatchDecodePagedTSWrapper()
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         page_size=semantic_page_size,
         storage_page_size=storage_page_size,
         packed_query=False,
@@ -1313,7 +1332,7 @@ def test_attention_ts_trace_semantic_and_storage_pages(
         )
         assert eval(page_constraint, {}, {"page_size": semantic_page_size})
 
-    wrapper._plan_state.storage_page_size += semantic_page_size
+    wrapper.plan_state.storage_page_size += semantic_page_size
     with pytest.raises(ValueError, match="does not match the wrapper plan"):
         fi_trace(wrapper.run, **wrapper_kwargs)
 
@@ -1326,7 +1345,7 @@ def test_attention_ts_encoded_pages_trace_rejects_incompatible_storage(
     storage_page_size,
 ):
     """Trace selection must reject invalid extents before dumping a definition."""
-    from flashinfer.attention.prims_ts.decode import (
+    from flashinfer.attention.prims_ts.variants.decode import (
         batch_decode_with_paged_kv_cache,
     )
 
@@ -1359,7 +1378,7 @@ def test_attention_ts_encoded_pages_trace_rejects_incompatible_storage(
 @pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
 def test_prims_ts_decode_wrapper_trace_reads_output_dtype_from_plan_state(out_dtype):
     """An omitted out override must retain the wrapper plan's output dtype."""
-    from flashinfer.attention.prims_ts.decode import BatchDecodePagedTSWrapper
+    from flashinfer.attention.prims_ts.variants.decode import BatchDecodePagedTSWrapper
     from flashinfer.fi_trace import fi_trace
 
     batch_size, num_qo_heads, num_kv_heads = 2, 8, 2
@@ -1377,7 +1396,7 @@ def test_prims_ts_decode_wrapper_trace_reads_output_dtype_from_plan_state(out_dt
     block_tables = torch.arange(num_pages, dtype=torch.int32).reshape(batch_size, -1)
 
     wrapper = BatchDecodePagedTSWrapper()
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         page_size=page_size,
         storage_page_size=page_size,
         packed_query=False,
@@ -1409,8 +1428,8 @@ def test_prims_ts_decode_wrapper_trace_reads_output_dtype_from_plan_state(out_dt
 
 def test_prims_ts_bound_wrapper_traces_require_every_per_run_metadata_tensor():
     """Bound traces enforce required metadata for each length owner."""
-    from flashinfer.attention.prims_ts.decode import BatchDecodePagedTSWrapper
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.decode import BatchDecodePagedTSWrapper
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper,
     )
     from flashinfer.fi_trace import fi_trace
@@ -1420,7 +1439,7 @@ def test_prims_ts_bound_wrapper_traces_require_every_per_run_metadata_tensor():
     seq_lens_kv = torch.tensor((page_size, 2 * page_size), dtype=torch.int32)
 
     fmha_wrapper = BatchDecodePagedTSWrapper()
-    fmha_wrapper._plan_state = SimpleNamespace(
+    fmha_wrapper.plan_state = SimpleNamespace(
         page_size=page_size,
         storage_page_size=page_size,
         packed_query=True,
@@ -1454,9 +1473,9 @@ def test_prims_ts_bound_wrapper_traces_require_every_per_run_metadata_tensor():
             fi_trace(fmha_wrapper.run, **incomplete_kwargs)
     fmha_definition = fi_trace(fmha_wrapper.run, **fmha_kwargs)
 
-    fmha_wrapper._plan_state = SimpleNamespace(
+    fmha_wrapper.plan_state = SimpleNamespace(
         **{
-            **vars(fmha_wrapper._plan_state),
+            **vars(fmha_wrapper.plan_state),
             "planned_seq_lens_kv_device": seq_lens_kv,
         }
     )
@@ -1475,7 +1494,7 @@ def test_prims_ts_bound_wrapper_traces_require_every_per_run_metadata_tensor():
     assert "_plan_seq_lens_" in plan_owned_definition["name"]
 
     mla_wrapper = BatchMLADecodePagedTSWrapper()
-    mla_wrapper._plan_state = SimpleNamespace(
+    mla_wrapper.plan_state = SimpleNamespace(
         packed_query=True,
         mask_type="causal",
         max_q_len=3,
@@ -1503,8 +1522,8 @@ def test_prims_ts_bound_wrapper_traces_require_every_per_run_metadata_tensor():
 
 def test_prims_ts_bound_wrapper_trace_names_preserve_plan_identity():
     """Same-shaped plans must not collide in name-based auto-dump deduplication."""
-    from flashinfer.attention.prims_ts.decode import BatchDecodePagedTSWrapper
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.decode import BatchDecodePagedTSWrapper
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper,
     )
     from flashinfer.fi_trace import fi_trace
@@ -1563,7 +1582,7 @@ def test_prims_ts_bound_wrapper_trace_names_preserve_plan_identity():
     fmha_wrapper = BatchDecodePagedTSWrapper()
     fmha_definitions = []
     for state, run_seq_lens in fmha_variants:
-        fmha_wrapper._plan_state = SimpleNamespace(**state)
+        fmha_wrapper.plan_state = SimpleNamespace(**state)
         fmha_definitions.append(
             fi_trace(
                 fmha_wrapper.run,
@@ -1610,7 +1629,7 @@ def test_prims_ts_bound_wrapper_trace_names_preserve_plan_identity():
     mla_wrapper = BatchMLADecodePagedTSWrapper()
     mla_definitions = []
     for state in mla_variants:
-        mla_wrapper._plan_state = SimpleNamespace(**state)
+        mla_wrapper.plan_state = SimpleNamespace(**state)
         mla_definitions.append(fi_trace(mla_wrapper.run, **mla_kwargs))
     assert len({definition["name"] for definition in mla_definitions}) == len(
         mla_definitions
@@ -1623,6 +1642,106 @@ def test_prims_ts_bound_wrapper_trace_names_preserve_plan_identity():
     ] == [64, 64, 64, 128]
     assert "mask:causal" in mla_definitions[0]["tags"]
     assert "mask:dense" in mla_definitions[1]["tags"]
+
+
+def test_prims_ts_mla_cp_trace_contract() -> None:
+    """CP traces retain causal semantics and distinguish static/runtime metadata."""
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
+        BatchMLADecodePagedTSWrapper,
+        batch_mla_decode_with_paged_kv_cache,
+    )
+    from flashinfer.fi_trace import fi_trace
+    from flashinfer.trace.templates.attention import (
+        prims_ts_decode_mla_one_shot_trace_dispatch,
+        prims_ts_decode_mla_wrapper_trace_dispatch,
+    )
+
+    query = torch.empty((2, 8, 96, 576), dtype=torch.float8_e4m3fn)
+    kwargs = {
+        "query": query,
+        "kv_cache": torch.empty((2, 1, 128, 576), dtype=torch.float8_e4m3fn),
+        "block_tables": torch.tensor(((-1, -1), (0, 1)), dtype=torch.int32),
+        "seq_lens_kv": torch.tensor((0, 65), dtype=torch.int32),
+    }
+    default_template = prims_ts_decode_mla_one_shot_trace_dispatch(**kwargs)
+    assert any(
+        default_template is registered
+        for registered in prims_ts_decode_mla_one_shot_trace_dispatch.templates
+    )
+    wrapper = BatchMLADecodePagedTSWrapper()
+    wrapper.plan_state = SimpleNamespace(
+        packed_query=False,
+        mask_type="causal",
+        max_q_len=8,
+        max_kv_len=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        cp_world=1,
+        cp_interleave_size=1,
+    )
+    ordinary = fi_trace(wrapper.run, **kwargs)
+    wrapper.plan_state.cp_world = 8
+    wrapper.plan_state.cp_interleave_size = 128
+    bounded = fi_trace(wrapper.run, **kwargs, cp_rank=7)
+    assert ordinary["name"] != bounded["name"]
+    assert bounded["axes"]["causal"]["value"] == 1
+    assert ordinary["axes"]["causal"]["value"] == 1
+    assert "min(seq_lens_kv) >= 0" in bounded["constraints"]
+    assert "min(seq_lens_kv) >= 1" not in bounded["constraints"]
+    assert "min(seq_lens_kv) >= 1" in ordinary["constraints"]
+    assert "context_parallel" in bounded["tags"]
+    assert "mask:causal" in bounded["tags"]
+    assert "kv_bounds" not in ordinary["inputs"]
+
+    one_shot_kwargs = dict(kwargs)
+    ordinary_one_shot = batch_mla_decode_with_paged_kv_cache.fi_trace(**one_shot_kwargs)
+    bounded_one_shot = batch_mla_decode_with_paged_kv_cache.fi_trace(
+        **one_shot_kwargs, cp_world=8, cp_interleave_size=128, cp_rank=7
+    )
+    assert ordinary_one_shot["name"] != bounded_one_shot["name"]
+    assert "kv_bounds" not in ordinary_one_shot["inputs"]
+    for definition in (bounded, bounded_one_shot):
+        assert "_cp8_i128" in definition["name"]
+        assert definition["axes"]["cp_world"]["value"] == 8
+        assert definition["axes"]["cp_interleave_size"]["value"] == 128
+        assert definition["axes"]["zero_empty_rows"]["value"] == 1
+        assert "cp_rank" not in definition["axes"]
+        assert definition["inputs"]["cp_rank"]["dtype"] == "int32"
+        assert "max(seq_lens_kv) <= max_kv_len" not in definition["constraints"]
+        assert "Global logical" in definition["inputs"]["seq_lens_kv"]["description"]
+        assert "unknown" not in str(definition["inputs"])
+    for template in (
+        prims_ts_decode_mla_wrapper_trace_dispatch(self=wrapper, **kwargs, cp_rank=7),
+        prims_ts_decode_mla_one_shot_trace_dispatch(
+            **one_shot_kwargs, cp_world=8, cp_interleave_size=128, cp_rank=7
+        ),
+    ):
+        assert_template_constraints_valid(template, label=template.name_prefix)
+
+    wrapper.plan_state.zero_empty_rows = False
+    opt_out = fi_trace(wrapper.run, **kwargs, cp_rank=7)
+    opt_out_one_shot = batch_mla_decode_with_paged_kv_cache.fi_trace(
+        **one_shot_kwargs,
+        cp_world=8,
+        cp_interleave_size=128,
+        cp_rank=7,
+        zero_empty_rows=False,
+    )
+    for definition in (opt_out, opt_out_one_shot):
+        assert "_no_zero_empty_rows" in definition["name"]
+        assert definition["axes"]["zero_empty_rows"]["value"] == 0
+        assert "unspecified" in definition["description"]
+    assert opt_out["name"] != bounded["name"]
+    assert opt_out_one_shot["name"] != bounded_one_shot["name"]
+    assert "zero_empty_rows" in opt_out_one_shot["inputs"]
+    # Ignored flags must not break canonical template identity without CP.
+    assert (
+        prims_ts_decode_mla_one_shot_trace_dispatch(
+            **kwargs,
+            zero_empty_rows=False,
+        )
+        is default_template
+    )
 
 
 # ---------------------------------------------------------------------------

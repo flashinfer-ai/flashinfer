@@ -3,7 +3,7 @@
 Launched via torchrun::
 
     torchrun --nproc_per_node=4 -m pytest \
-        tests/moe_ep/test_nccl_ep_wrap_memo_multirank.py -v -m "nvep and gpu_4"
+        tests/moe_ep/test_nccl_ep_wrap_memo_multirank.py -v -m "nvep and gpu_resources"
 
 ``NcclEpHandle._wrap`` memoizes ``nccl.ep.Tensor`` descriptors keyed by
 ``(data_ptr, dtype, shape)``, and the wrapper keeps its torch tensor alive. This
@@ -63,7 +63,7 @@ def _init_dist():
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("algo_name", ["low_latency", "high_throughput"])
 def test_eager_forwards_do_not_grow_the_wrap_memo(algo_name):
     """Repeated eager forwards must not retain outputs in the fleet memo.

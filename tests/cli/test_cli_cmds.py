@@ -13,13 +13,14 @@ Note: The `replay` command is tested in tests/utils/test_logging_replay.py along
 the other logging/replay functionality tests, since it's tightly coupled with that feature.
 """
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import zipfile
 
+import click
 from packaging.version import Version
 import pytest
 
@@ -41,9 +42,26 @@ def _mock_jit_cache_provider_inventory(monkeypatch, *provider_tags):
     )
 
 
+_SHIM_METADATA = """\
+Metadata-Version: 2.4
+Name: flashinfer-jit-cache
+Version: 0.4.1+cu134
+Requires-Dist: flashinfer-jit-cache-sm80==0.4.1+cu134
+Requires-Dist: flashinfer-jit-cache-sm107f==0.4.1+cu134
+
+"""
+
+
+def _write_shim_metadata(target_dir, metadata=_SHIM_METADATA):
+    dist_info = Path(target_dir) / "flashinfer_jit_cache-0.4.1+cu134.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(metadata)
+
+
 @pytest.fixture(autouse=True)
 def _default_pip_installer(monkeypatch):
     monkeypatch.setattr("flashinfer.__main__.which", lambda _name: None)
+    monkeypatch.setattr("flashinfer.__main__.find_spec", lambda _name: object())
 
 
 @pytest.mark.parametrize(
@@ -99,6 +117,96 @@ def test_pip_install_cmd_selects_installer_without_execution(
     ]
 
 
+def test_pip_install_cmd_requires_pip_or_uv(monkeypatch):
+    import click
+
+    import flashinfer.__main__ as main
+
+    monkeypatch.setattr(main, "find_spec", lambda _name: None)
+
+    message = None
+    try:
+        main._get_pip_install_cmd()
+    except click.ClickException as e:
+        message = e.message
+    assert message is not None
+    assert "Neither pip nor uv" in message
+
+
+@pytest.mark.parametrize(
+    "stdout,stderr,suffix",
+    [
+        ("out text", "err text", ":\nerr text"),
+        ("out text", "", ":\nout text"),
+        ("", "", "."),
+    ],
+)
+def test_get_available_jit_cache_provider_tags_failure_output(
+    monkeypatch, stdout, stderr, suffix
+):
+    import click
+
+    import flashinfer.__main__ as main
+
+    monkeypatch.setattr(main, "which", lambda _name: "/tools/uv")
+    monkeypatch.setattr(main, "find_spec", lambda _name: None)
+    monkeypatch.setattr(
+        main.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 2, stdout, stderr),
+    )
+
+    message = None
+    try:
+        main._get_available_jit_cache_provider_tags(
+            "flashinfer-jit-cache==0.4.1+cu134",
+            "0.4.1+cu134",
+            "https://example.invalid/cu134",
+            nightly=False,
+        )
+    except click.ClickException as e:
+        message = e.message
+    assert message is not None
+    assert "/tools/uv exited with 2" in message
+    assert message.endswith(suffix)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["install-cubin-wheel"],
+        ["install-jit-cache-wheel", "--cuda-version", "13.4"],
+        ["install-jit-cache-wheel", "--cuda-version", "13.4", "--sm", "sm80"],
+        ["download-kernels", "--cuda-version", "13.4"],
+        ["download-kernels", "--cuda-version", "13.4", "--sm", "sm80"],
+    ],
+)
+def test_installer_commands_use_uv_without_pip(monkeypatch, args):
+    """Every install subprocess must go through the selected installer, so uv
+    environments without pip keep working."""
+    import flashinfer.__main__ as main
+
+    monkeypatch.setattr(main, "__version__", "0.4.1")
+    monkeypatch.setattr(main, "which", lambda _name: "/tools/uv")
+    monkeypatch.setattr(main, "find_spec", lambda _name: None)
+    recorded = []
+
+    def mock_run(cmd, **_kwargs):
+        recorded.append(cmd)
+        if "--target" in cmd:
+            _write_shim_metadata(cmd[cmd.index("--target") + 1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(main.subprocess, "run", mock_run)
+
+    _test_cmd_helper(args)
+
+    uv_prefix = ["/tools/uv", "pip", "install", "--python", sys.executable]
+    assert recorded
+    assert all(cmd[:5] == uv_prefix for cmd in recorded)
+    assert any("--target" in cmd for cmd in recorded) == ("--sm" in args)
+
+
 def test_pip_install_cmd_does_not_import_pip(monkeypatch, tmp_path):
     import flashinfer.__main__ as main
 
@@ -107,6 +215,7 @@ def test_pip_install_cmd_does_not_import_pip(monkeypatch, tmp_path):
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "pip", raising=False)
+    monkeypatch.setattr(main, "find_spec", importlib.util.find_spec)
     monkeypatch.setattr(main.sys, "prefix", str(tmp_path))
     monkeypatch.setattr(main, "which", lambda _name: "/tools/uv")
 
@@ -427,25 +536,15 @@ def test_select_jit_cache_provider_tags_keeps_heterogeneous_targets():
 def test_read_jit_cache_provider_tags_from_shim_metadata(tmp_path):
     from flashinfer.__main__ import _read_jit_cache_provider_tags
 
-    wheel = tmp_path / "flashinfer_jit_cache-0.4.1+cu134-py3-none-any.whl"
-    metadata = """\
-Metadata-Version: 2.4
-Name: flashinfer-jit-cache
-Version: 0.4.1+cu134
-Requires-Dist: flashinfer-jit-cache-sm80==0.4.1+cu134
-Requires-Dist: flashinfer-jit-cache-sm107f==0.4.1+cu134
+    _write_shim_metadata(tmp_path)
 
-"""
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("flashinfer_jit_cache-0.4.1.dist-info/METADATA", metadata)
-
-    assert _read_jit_cache_provider_tags(wheel, "0.4.1+cu134") == (
+    assert _read_jit_cache_provider_tags(tmp_path, "0.4.1+cu134") == (
         "sm107f",
         "sm80",
     )
 
 
-def test_get_available_jit_cache_provider_tags_downloads_only_shim(monkeypatch):
+def test_get_available_jit_cache_provider_tags_installs_only_shim(monkeypatch):
     import flashinfer.__main__ as flashinfer_main
 
     recorded = {}
@@ -453,17 +552,7 @@ def test_get_available_jit_cache_provider_tags_downloads_only_shim(monkeypatch):
     def mock_run(cmd, **kwargs):
         recorded["cmd"] = cmd
         recorded["kwargs"] = kwargs
-        destination = Path(cmd[cmd.index("--dest") + 1])
-        wheel = destination / "flashinfer_jit_cache-0.4.1+cu134-py3-none-any.whl"
-        metadata = """\
-Metadata-Version: 2.4
-Name: flashinfer-jit-cache
-Version: 0.4.1+cu134
-Requires-Dist: flashinfer-jit-cache-sm80==0.4.1+cu134
-
-"""
-        with zipfile.ZipFile(wheel, "w") as archive:
-            archive.writestr("flashinfer_jit_cache-0.4.1.dist-info/METADATA", metadata)
+        _write_shim_metadata(cmd[cmd.index("--target") + 1])
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(flashinfer_main.subprocess, "run", mock_run)
@@ -473,7 +562,8 @@ Requires-Dist: flashinfer-jit-cache-sm80==0.4.1+cu134
         "0.4.1+cu134",
         "https://example.invalid/cu134",
         nightly=False,
-    ) == ("sm80",)
+    ) == ("sm107f", "sm80")
+    assert recorded["cmd"][:4] == [sys.executable, "-m", "pip", "install"]
     assert "--no-deps" in recorded["cmd"]
     assert "--only-binary=:all:" in recorded["cmd"]
     assert recorded["cmd"][-2:] == [
@@ -485,6 +575,51 @@ Requires-Dist: flashinfer-jit-cache-sm80==0.4.1+cu134
         "capture_output": True,
         "text": True,
     }
+
+
+def test_get_available_jit_cache_provider_tags_nightly_and_uv_target(monkeypatch):
+    import flashinfer.__main__ as flashinfer_main
+
+    monkeypatch.setattr("flashinfer.__main__.which", lambda _name: "/usr/bin/uv")
+    monkeypatch.setattr("flashinfer.__main__.find_spec", lambda _name: None)
+    recorded = {}
+
+    def mock_run(cmd, **kwargs):
+        recorded["cmd"] = cmd
+        _write_shim_metadata(cmd[cmd.index("--target") + 1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(flashinfer_main.subprocess, "run", mock_run)
+
+    tags = flashinfer_main._get_available_jit_cache_provider_tags(
+        "flashinfer-jit-cache==0.4.1+cu134",
+        "0.4.1+cu134",
+        "https://example.invalid/nightly/cu134",
+        nightly=True,
+    )
+    assert tags == ("sm107f", "sm80")
+    cmd = recorded["cmd"]
+    assert cmd[:5] == ["/usr/bin/uv", "pip", "install", "--python", sys.executable]
+    assert "--target" in cmd
+    assert "--pre" in cmd
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("Name: flashinfer-jit-cache", "Name: other-package"),
+        ("Version: 0.4.1+cu134", "Version: 0.4.2+cu134"),
+        ("==0.4.1+cu134", ">=0.4.1+cu134"),
+    ],
+)
+def test_read_jit_cache_provider_tags_rejects_invalid_shim(tmp_path, old, new):
+    from flashinfer.__main__ import _read_jit_cache_provider_tags
+
+    assert old in _SHIM_METADATA
+    _write_shim_metadata(tmp_path, _SHIM_METADATA.replace(old, new, 1))
+
+    with pytest.raises(click.ClickException, match="Could not read"):
+        _read_jit_cache_provider_tags(tmp_path, "0.4.1+cu134")
 
 
 def test_install_cubin_wheel_cmd_nightly_dry_run(monkeypatch):
@@ -948,6 +1083,136 @@ def test_download_kernels_cmd_sm_installs_only_compatible_provider(monkeypatch):
     ]
 
 
+def test_download_kernels_cmd_minimal_detects_visible_sm(monkeypatch):
+    import flashinfer.__main__ as flashinfer_main
+
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("subprocess.run should not be called for dry-run")
+
+    monkeypatch.setattr("flashinfer.__main__.subprocess.run", fail_run)
+    monkeypatch.setattr(flashinfer_main.torch.version, "cuda", "12.9")
+    monkeypatch.setattr("flashinfer.__main__.__version__", "0.4.1")
+    monkeypatch.setattr(
+        flashinfer_main.current_compilation_context,
+        "TARGET_CUDA_ARCHS",
+        {(9, "0a")},
+    )
+    _mock_jit_cache_provider_inventory(monkeypatch, "sm80", "sm90a")
+
+    out = _test_cmd_helper(["download-kernels", "--mode", "minimal", "--dry-run"])
+
+    _assert_output_contains_all(
+        out,
+        "flashinfer-cubin==0.4.1",
+        "Install mode: minimal",
+        "Providers: sm90a",
+        "flashinfer-jit-cache-sm90a==0.4.1+cu129",
+    )
+    assert "flashinfer-jit-cache-sm80" not in out
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (
+            ["--mode", "all", "--sm", "sm90a"],
+            "--sm cannot be combined with --mode all.",
+        ),
+        (["--sm", "hopper"], "Invalid SM architecture 'hopper'."),
+        (
+            ["--cuda-version", "12.7"],
+            "No compatible flashinfer-jit-cache wheel found for CUDA 12.7",
+        ),
+    ],
+)
+def test_download_kernels_cmd_rejects_invalid_selection_before_install(
+    monkeypatch, args, message
+):
+    from click.testing import CliRunner
+
+    from flashinfer.__main__ import cli
+
+    def fail_run(*_args, **_kwargs):
+        pytest.fail("Invalid options must not install any wheel")
+
+    monkeypatch.setattr("flashinfer.__main__.subprocess.run", fail_run)
+
+    result = CliRunner().invoke(
+        cli, ["download-kernels", "--flashinfer-version", "0.4.1", *args]
+    )
+
+    assert result.exit_code != 0
+    assert message in result.output
+    assert "=== Cubin Wheel Install ===" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "flag", "expected_url"),
+    [
+        ("install-cubin-wheel", "--index-url", "https://mirror.example/cubin"),
+        ("install-cubin-wheel", "--cubin-index-url", "https://mirror.example/cubin"),
+        ("install-jit-cache-wheel", "--index-url", "https://mirror.example/jit"),
+        (
+            "install-jit-cache-wheel",
+            "--jit-cache-index-url",
+            "https://mirror.example/jit",
+        ),
+    ],
+)
+def test_install_wheel_cmds_accept_download_kernels_index_url_spelling(
+    monkeypatch, command, flag, expected_url
+):
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("subprocess.run should not be called for dry-run")
+
+    monkeypatch.setattr("flashinfer.__main__.subprocess.run", fail_run)
+
+    out = _test_cmd_helper(
+        [
+            command,
+            "--flashinfer-version",
+            "0.4.1",
+            *(
+                ["--cuda-version", "12.9"]
+                if command == "install-jit-cache-wheel"
+                else []
+            ),
+            flag,
+            expected_url,
+            "--dry-run",
+        ]
+    )
+
+    _assert_output_contains_all(out, f"--index-url {expected_url}")
+
+
+def test_kernel_wheel_install_cmds_share_option_help():
+    """Options the install commands share must not drift apart."""
+    import click
+
+    from flashinfer.__main__ import cli
+
+    def option_help(command_name):
+        command = cli.commands[command_name]
+        return {
+            option: param.help
+            for param in command.params
+            for option in param.opts
+            if isinstance(param, click.Option)
+        }
+
+    cubin = option_help("install-cubin-wheel")
+    jit_cache = option_help("install-jit-cache-wheel")
+    kernels = option_help("download-kernels")
+
+    for option in ("--cuda-version", "--mode", "--sm"):
+        assert jit_cache[option] == kernels[option], option
+    for option in ("--flashinfer-version", "--nightly", "--dry-run"):
+        assert cubin[option] == jit_cache[option] == kernels[option], option
+    assert cubin["--cubin-index-url"] == kernels["--cubin-index-url"]
+    assert jit_cache["--jit-cache-index-url"] == kernels["--jit-cache-index-url"]
+
+
 def test_download_kernels_cmd_allows_local_flashinfer_version(monkeypatch):
     def fail_run(*_args, **_kwargs):
         raise AssertionError("subprocess.run should not be called for dry-run")
@@ -1009,6 +1274,57 @@ def test_download_kernels_cmd_attempts_jit_cache_after_cubin_failure(monkeypatch
     assert len(recorded) == 2
     assert recorded[0][0][-1] == "flashinfer-cubin==0.4.1"
     assert recorded[1][0][-1] == "flashinfer-jit-cache==0.4.1+cu129"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_download_kernels_cmds_as_invoked_by_vllm(monkeypatch, dry_run):
+    """Keep the commands vLLM's ``vllm download-kernels`` wrapper runs working.
+
+    vLLM (vllm/entrypoints/cli/download_kernels.py) runs ``python -m flashinfer
+    download-kernels`` when PyTorch's CUDA is 12.9 or newer and
+    ``install-cubin-wheel`` otherwise, appending only ``--dry-run``. Both must
+    keep working with no other flags and with the CUDA version detected from
+    PyTorch.
+    """
+    import flashinfer.__main__ as flashinfer_main
+
+    recorded = []
+
+    def mock_run(cmd, check=False):
+        recorded.append(cmd)
+
+        class Result:
+            returncode = 0
+
+        return Result()
+
+    monkeypatch.setattr("flashinfer.__main__.subprocess.run", mock_run)
+    monkeypatch.setattr("flashinfer.__main__.__version__", "0.4.1")
+    monkeypatch.setattr(flashinfer_main.torch.version, "cuda", "13.0")
+    dry_run_args = ["--dry-run"] if dry_run else []
+
+    out = _test_cmd_helper(["download-kernels", *dry_run_args])
+    _assert_output_contains_all(
+        out,
+        "flashinfer-cubin==0.4.1",
+        "Install mode: all",
+        "https://flashinfer.ai/whl/cu130",
+        "flashinfer-jit-cache==0.4.1+cu130",
+    )
+
+    out = _test_cmd_helper(["install-cubin-wheel", *dry_run_args])
+    _assert_output_contains_all(out, "flashinfer-cubin==0.4.1")
+
+    if dry_run:
+        assert recorded == []
+    else:
+        assert [cmd[-1] for cmd in recorded] == [
+            "flashinfer-cubin==0.4.1",
+            "flashinfer-jit-cache==0.4.1+cu130",
+            "flashinfer-cubin==0.4.1",
+        ]
+        # mode "all" lets pip resolve every provider from the shim.
+        assert "--no-deps" not in recorded[1]
 
 
 def test_download_kernels_cmd_with_stale_kernel_wheels_real(tmp_path):

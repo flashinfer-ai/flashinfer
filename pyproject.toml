@@ -17,7 +17,7 @@ name = "flashinfer-python"
 dynamic = ["version", "dependencies"]
 description = "FlashInfer: Kernel Library for LLM Serving"
 # Keep the lower bound in sync with .python-version.
-requires-python = ">=3.10,<4.0"
+requires-python = ">=3.11,<4.0"
 authors = [{ name = "FlashInfer team" }]
 license = "Apache-2.0"
 readme = "README.md"
@@ -57,7 +57,7 @@ skip = ["build", "3rdparty", "dist", ".venv"]
 
 [tool.setuptools]
 include-package-data = false
-py-modules = ["build_backend", "build_utils"]
+py-modules = ["build_backend", "build_utils", "_flashinfer_filelock"]
 
 [tool.setuptools.dynamic]
 version = { attr = "flashinfer._build_meta.__version__" }
@@ -82,57 +82,40 @@ exclude = [
 "flashinfer.data.cccl" = "3rdparty/cccl"
 
 [tool.setuptools.package-data]
+"flashinfer.fused_moe.specialized" = ["*.json"]
+"flashinfer.mamba.specialized" = ["*.json"]
+"flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
+"flashinfer.cute_dsl.attention.deco_attention" = ["README.md", "PROVENANCE.md"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
+"flashinfer.gemm" = ["specialized_fp8_blockwise_sm120_allowlist.json"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
 "flashinfer.experimental.b12x.loader" = ["*.c", "*.h"]
 # Cake-exported packages (flashinfer-ai/flashinfer#6553): the generated csrc tree plus the
 # build manifest (build.json) their cake_build loader reads; prebuilt aot/ libraries never ship.
-"flashinfer.cake_rmsnorm_det_train_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_rmsnorm_train_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_causal_conv1d_det_train_backend" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_causal_conv1d_nondet_train" = ["csrc/**", "build.json"]
 "flashinfer.cake_ulysses_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_fused_qk_rope_append_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_nvfp4_svdquant_gemm_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_sage_block_sparse_attention_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_fused_qk_rope_fp8_append_backend" = ["csrc/**", "build.json"]
 "flashinfer.cake_vsa_sm90_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_gdp_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_mhc_det_train_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_mhc_det_train_head_backend" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_mhc_train_backend" = ["csrc/**", "build.json"]
-"flashinfer.cake_gated_act_mxfp8_backend" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_rmsnorm_silu_gate_det_train" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_rmsnorm_silu_gate_nondet_train" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake_kda_det_train" = ["csrc/**", "build.json"]
-# Generated sources of its non-deterministic counterpart (deterministic=False).
-"flashinfer.experimental.cake.cake_kda_train" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake_kda_det_train_kcp" = ["csrc/**", "build.json", "build.test.json"]
-# Generated sources of its non-deterministic counterpart (deterministic=False).
-"flashinfer.experimental.cake_kda_train_kcp" = ["csrc/**", "build.json", "build.test.json"]
-"flashinfer.experimental.cake_gdn_det_train_kcp" = ["csrc/**", "build.json", "build.test.json"]
-"flashinfer.experimental.cake_gdn_train_kcp" = ["csrc/**", "build.json", "build.test.json"]
-"flashinfer.experimental.cake_gdn_det_train" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_gdn_train" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_gqa_nondet_train" = ["csrc/**", "build.json"]
+"flashinfer.cake_muse_spark_norm_backend" = ["csrc/**", "build.json"]
+"flashinfer.cake_tp_moe_finalize_rmsnorm_backend" = ["csrc/**", "build.json"]
+"flashinfer.cake_gdp_backend" = ["csrc/**", "build.json", "cake_gdp_qk_l2norm.cu", "cake_gdp_zx_probe.cu", "zx_mi_schedule_*.bin"]
 "flashinfer.experimental.cake_rubin_mla_nvfp4_decode" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_lm_head_det_train" = ["csrc/**", "build.json"]
-# Generated sources of its non-deterministic counterpart (deterministic=False).
-"flashinfer.experimental.cake.cake_lm_head_loss" = ["csrc/**", "build.json"]
 "flashinfer.experimental.cake_mok_bf16" = ["csrc/*.cu", "csrc/*/*.cu", "csrc/*.h", "sources.json", "build.json", "README.md"]
 "flashinfer.experimental.nvfp4_attention" = ["csrc/**", "build.json"]
 "flashinfer.experimental.cake_nvfp4_ptilemax_attention" = ["csrc/**", "build.json"]
+"flashinfer.experimental.cake_fp4_mla_decode" = ["csrc/**", "build.json"]
 "flashinfer.experimental.deepgemm_fp8_gemm" = ["csrc/**", "build.json", "DEEPGEMM_NOTICE.txt"]
 "flashinfer.experimental.cake_mla_varq_dcp_decode" = ["csrc/**"]
 "flashinfer.experimental.cake_mla_nvfp4_paged_decode" = ["csrc/**"]
 "flashinfer.experimental.msa_nvfp4_decode" = ["csrc/**"]
 "flashinfer.experimental.nvfp4_mla_decode" = ["csrc/**", "build.json"]
 "flashinfer.experimental.nvfp4_sparse_mla_decode" = ["csrc/**", "build.json"]
-"flashinfer.experimental.cake.cake_dsa_indexer_det_train" = ["csrc/**", "build.json"]
 "flashinfer.experimental.cake_msa_icp_indexer" = ["csrc/**", "build.json"]
 "flashinfer.experimental.deepgemm_batched_gemm" = ["csrc/**", "build.json", "DEEPGEMM_NOTICE.txt"]
 "flashinfer.experimental.deepgemm_mega_gate" = ["csrc/**", "build.json", "DEEPGEMM_NOTICE.txt"]
+"flashinfer.experimental.sm12x_mega_gate" = ["DEEPGEMM_NOTICE.txt"]
 # Generated sources and the build manifest (build.json) of the experimental exact-SM100a/SM103a Kimi-K3
 # attention-residual (AttnRes) backend; its cake_build loader compiles them on demand, prebuilt aot/ libraries never ship.
 "flashinfer.experimental.cake_kimi_k3_attn_res" = ["csrc/**", "build.json"]
@@ -148,16 +131,51 @@ exclude = [
 "flashinfer.experimental.cake_nvfp4_per_token" = ["csrc/**"]
 # CUDA sources of the experimental SM120 DSA indexer, JIT-compiled on first use.
 "flashinfer.experimental.sm120_dsa_indexer" = ["csrc/**"]
+# JIT source closure for the experimental SM107 QSA token indexer.
+"flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
 # Route catalog of the experimental SM120 paged MQA-logits export, read at runtime next to its module.
 "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits" = ["*.json"]
 # Route catalog of the experimental SM100/SM103 dense and paged MQA-logits export, read at runtime
 # next to its module.
 "flashinfer.experimental.deepgemm_dense_mqa" = ["*.json"]
-"flashinfer" = ["_build_meta.py", "mla_kv_pack_fp8_workloads.json"]
-# The batch-invariant GEMM dispatcher's fitted constants, read at runtime next to its module.
-"flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe" = ["*.md"]
-"flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe" = ["*.md"]
-"flashinfer.moe_ep.kernel_src.sm100.next_cutedsl_megamoe" = ["*.md"]
+"flashinfer" = [
+  "fp8bs_gemm_decodem_sm90_dispatch.json",
+  "_build_meta.py",
+  "sparse_mla_sm90_dispatch.json",
+  "rmsnorm_serve_sm90_dispatch.json",
+  "ptgq_fp8_g128_sm90_dispatch.json",
+  # Dispatch allowlist of the SM103 specialized sparse-MLA decode kernel,
+  # read at runtime next to its module.
+  "sparse_mla_decode_dsv4_sm103_allowlist.json",
+  "w4a16_mxfp4_latent_moe_sm90_dispatch.json",
+  "mla_kv_pack_fp8_workloads.json",
+  "gqa_fp8q_sm90_dispatch.json",
+  "top_p_renorm_probs_specialized_workloads.json",
+  "mm_mxfp8_specialized_sm107_workloads.json",
+  "allreduce_fusion_ws2_specialized_workloads.json",
+]
+# Token-count/contract allowlist of the specialized SM120 NVFP4-W4A16 MoE
+# backend, read at import time next to its module.
+"flashinfer.fused_moe" = ["specialized_moe_nvfp4_w4a16_sm120_allowlist.json"]
+# Provider export records and retained patch files accompany their sources.
+"flashinfer.moe_ep.kernels.cutedsl_megamoe" = ["*.md", "*.json", "patches/*.patch"]
+"flashinfer.moe_ep.shims.sm90.cutedsl_megamoe" = ["*.md"]
+"flashinfer.moe_ep.shims.sm100.cutedsl_megamoe" = ["*.md"]
+"flashinfer.moe_ep.shims.sm107.cutedsl_megamoe" = ["*.md"]
+"flashinfer.moe_ep.kernels.flashinfer.sm120_split" = ["*.md"]
+"flashinfer.moe_ep.kernels.flashinfer.sm120_swapab" = ["*.md"]
+"flashinfer.moe_ep.kernels.flashinfer.sm120_nvfp4_split" = ["*.md"]
+# SM120 NVFP4 split: decode tables/profiles read at runtime and the GIN host runtime assets.
+"flashinfer.moe_ep.kernels.flashinfer.sm120_nvfp4_split.moe_sm120_nvfp4_split" = [
+  "*.md",
+  "*.json",
+  "*.cu",
+  "*.sh",
+]
+"flashinfer.moe_ep.kernels.flashinfer.sm120_nvfp4_split.moe_sm120_nvfp4_split.transport" = [
+  "gin_runtime/*",
+]
+"flashinfer.moe_ep.kernels.kimi_k3" = ["*.md", "*.json", "LICENSE", "NOTICE"]
 "flashinfer.prims_ts.moe" = [
   "prims_ts_moe_configs.json",
   "prims_ts_moe_configs_sm107.json",
@@ -185,18 +203,11 @@ exclude = [
 # Generated programs, hand-written bindings and manifest of the experimental
 # exact-SM103a W8A8 MXFP8 MegaMoE EP16 backend, compiled on demand.
 "flashinfer.experimental.cake_w8a8_megamoe_ep16" = ["csrc/**"]
-# Generated sources for the experimental exact-SM100a/SM103a/SM107a ragged BF16 MoE grouped GEMM backend.
-"flashinfer.experimental.cake_moe_grouped_det_gemm" = ["csrc/**", "build.json"]
-# Generated sources of its non-deterministic counterpart (deterministic=False).
-"flashinfer.experimental.cake.cake_moe_grouped_gemm" = ["csrc/**", "build.json"]
-# Generated sources for the deterministic SM100a/SM103a/SM107a dense GEMM training backend
-# (flashinfer.cake_dense_gemm_det_train).
-"flashinfer.experimental.cake.cake_dense_gemm_det_train" = ["csrc/**", "build.json"]
-# Generated sources for the non-deterministic SM100a/SM103a/SM107a dense GEMM training backend
-# (flashinfer.cake_dense_gemm_nondet_train; the deterministic programs it reuses ship with cake_dense_gemm_det_train).
-"flashinfer.experimental.cake.cake_dense_gemm_nondet_train" = ["csrc/**", "build.json"]
 # Generated sources for the experimental exact-SM100a/SM103a StepFun fused-MoE backend (cake-build/1).
 "flashinfer.experimental.cake_stepfun_moe" = ["csrc/**", "build.json"]
+# Token-count allowlists of the specialized MoE backend's kernels (one subpackage each),
+# loaded at runtime via importlib.resources.
+"flashinfer.fused_moe.backends.specialized" = ["kernels/*/*.json"]
 # Standalone cuDNN Frost Python sources and the native MoE adapter, compiled on first use.
 "flashinfer.fused_moe.backends.cudnn_frost" = ["artifacts/*/*.json", "artifacts/*/sources/*.py", "csrc/**"]
 # Generated sources for the experimental exact-SM110 GQA decode backend.
@@ -207,9 +218,8 @@ exclude = [
 "flashinfer.experimental.qwen_3_5_block" = ["README.md"]
 "flashinfer.experimental.qwen_3_5_block._cudnn_frost" = ["VENDOR.md", "VENDOR_MANIFEST.json"]
 "flashinfer.experimental.qwen_3_8_block" = ["README.md"]
-# CUDA sources for the experimental SM80-SM90 QSA NVFP4 sparse paged attention, and the generated sources and
-# build manifest (build.json) of its Cake backend, the public entry's default route on SM80-SM90.
-"flashinfer.experimental.qsa_nvfp4" = ["csrc/**"]
+# Generated sources and build manifest (build.json) of the experimental Cake backend of
+# flashinfer.sparse.qsa_sparse_paged_attention.
 "flashinfer.experimental.cake_qsa_nvfp4" = ["csrc/**", "build.json"]
 # CUDA sources of the experimental fused MNNVL all-reduce + mHC post-map / pre-norm backend.
 "flashinfer.experimental.allreduce_mhc_post_prenorm" = ["csrc/**"]
@@ -219,29 +229,14 @@ exclude = [
 "flashinfer.experimental.mhc_pre_big_fuse_with_norm" = ["csrc/**"]
 # Raw CUDA sources for the SM90 push-style FP8 mega-MoE drop, JIT-compiled at
 # runtime; registered so non-editable installs ship them (PR #4069).
-"flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe" = [
-  "*.md",
-  "src/a2a/*.cu",
-  "src/a2a/*.cuh",
-  "src/fp8_gemm/*.cu",
-  "src/fp8_gemm/*.cuh",
+"flashinfer.moe_ep.kernels.flashinfer.push_style_megamoe" = [
+  "*.md", "a2a/*.cu", "a2a/*.cuh", "fp8_gemm/*.cu", "fp8_gemm/*.cuh",
 ]
-# Generated SM90 BF16 Cake MegaMoE sources and manifest, compiled on demand.
-"flashinfer.moe_ep.kernel_src.sm90.cake_bf16_megamoe" = [
-  "src/*.cu",
-  "src/*.json",
-]
-# Generated SM120 MXFP4 x MXFP8 Cake MegaMoE closure (sealed by its manifest) and
-# the hand-written binding / cubin carrier, compiled on demand.
-"flashinfer.moe_ep.kernel_src.sm120.cake_mxfp4_megamoe" = [
-  "*.md",
-  "src/*.cu",
-  "src/*.cuh",
-  "src/*.json",
-]
+"flashinfer.moe_ep.kernels.cake.bf16_megamoe_sm90" = ["*.cu", "*.json"]
+"flashinfer.moe_ep.kernels.cake.mxfp4_megamoe_sm120" = ["*.md", "*.cu", "*.cuh", "*.json"]
 # Generated SM100 BF16 rank-major mega-MoE CUDA bundle. The runtime validates
 # the manifest checksum before compiling the source on demand.
-"flashinfer.moe_ep.kernel_src.blackwell_bf16_rank_major" = [
+"flashinfer.moe_ep.kernels.flashinfer.bf16_rank_major" = [
   "*.md",
   "src/*.cu",
   "src/*.json",
@@ -260,7 +255,7 @@ exclude = [
 [tool.mypy]
 files = ["flashinfer"]
 # Keep this literal in sync with .python-version.
-python_version = "3.10"
+python_version = "3.11"
 ignore_missing_imports = true
 show_column_numbers = true
 show_error_context = true
@@ -272,7 +267,10 @@ exclude = [
   "flashinfer-cubin/",
   "flashinfer-jit-cache/",
   # CUTLASS DSL kernel bodies are compiler-lowered rather than ordinary Python.
-  "flashinfer/attention/prims_ts/kernels/",
+  "flashinfer/attention/prims_ts/device/",
+  "flashinfer/attention/prims_ts/variants/[a-z_]+/kernel/",
+  # The batch-invariant sparse MLA classes keep a frozen copy of the prims_ts kernel bodies.
+  "flashinfer/batch_invariant/mla/kernel/",
   # Imported CuTe DSL kernels are kept byte-faithful to their source.
   "flashinfer/experimental/attn_scores/kernels/selective_topk/",
   "3rdparty/",
@@ -280,17 +278,21 @@ exclude = [
   "flashinfer/cute_dsl/attention/fmha/fmha.py",
   "flashinfer/cute_dsl/attention/fmha/fmha_blockscaled.py",
   "flashinfer/cute_dsl/attention/fmha/helpers/",
+  "flashinfer/cute_dsl/attention/fmha/rubin/",
+  "flashinfer/cute_dsl/attention/fmha/rubin_gqa/",
   "flashinfer/prims_ts/",
-  "flashinfer/moe_ep/kernel_src/sm100/cutedsl_megamoe/src/",
-  "flashinfer/moe_ep/kernel_src/sm100/next_cutedsl_megamoe/src/",
-  "flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src/",
-  "flashinfer/moe_ep/kernel_src/sm90/pull_style_cutedsl_megakernel/src/",
-  "flashinfer/moe_ep/kernel_src/sm120/swapab_cutedsl_megakernel/src/",
-  "flashinfer/moe_ep/kernel_src/sm120/split_cutedsl_megakernel/src/",
+  "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification/",
+  "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources/",
+  "flashinfer/moe_ep/kernels/cutedsl_internal/",
+  # Generated Kimi sources.
+  "flashinfer/moe_ep/kernels/kimi_k3/",
+  "flashinfer/moe_ep/kernels/flashinfer/sm120_swapab/",
+  "flashinfer/moe_ep/kernels/flashinfer/sm120_split/",
+  "flashinfer/moe_ep/kernels/flashinfer/sm120_nvfp4_split/",
   "flashinfer/gemm/kernels/dense_blockscaled_gemm_sm107.py",
   "flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py",
   "flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_grouped_gemm_finalize_fusion.py",
-  # DKG filtered top-k kernels, vendored verbatim from dynamic-kernel-generator
+  # Filtered top-k kernel sources.
   # (see the provenance header in each file). Kept byte-faithful so upstream
   # fixes can be re-applied by re-vendoring. The two reported errors are typing
   # artifacts, not defects: `_get_num_sms` memoises via a function attribute,
@@ -302,6 +304,8 @@ exclude = [
   # Self-sampling GVR V2: verbatim TRT-LLM drops (see the ruff exclude note).
   "flashinfer/topk_varlen/kernels/gvr2_topk_decode.py",
   "flashinfer/topk_varlen/kernels/gvr2_topk_host.py",
+  # DeCo attention CuTe DSL kernels from TRT-LLM (see the ruff exclude note).
+  "flashinfer/cute_dsl/attention/deco_attention/",
   # Same class: a CuTe DSL kernel body, kept byte-faithful to the artifact its
   # kernel-level numbers were measured on.
   "flashinfer/msa_ops/cute_dsl/sparse_decode_nvfp4_sm100.py",
@@ -311,9 +315,10 @@ exclude = [
 ]
 
 # CuTe DSL FMHA kernels from TRTLLM VisualGen; kept as-is for clean re-sync.
-# cutedsl_megamoe/src kernels are maintained upstream and re-dropped
-# periodically; excluded so lint churn doesn't block syncs. The shim/ layer
-# next to it is ours and stays linted.
+# DeCo attention CuTe DSL kernels from TRT-LLM; kept as-is for clean re-sync
+# (cute_dsl/attention/deco_attention/PROVENANCE.md lists the one edit).
+# Provider kernels are refreshed from source exports and keep their bytes.
+# Maintained adapters under moe_ep/shims/ stay linted.
 # The GVR top-k kernels are CuTe-DSL device code ported verbatim from
 # TensorRT-LLM. Exclude them from ruff (both lint and format) so the port stays
 # byte-faithful to upstream and future syncs stay clean -- reflowing or
@@ -328,24 +333,32 @@ extend-exclude = [
   "flashinfer/cute_dsl/attention/fmha/fmha.py",
   "flashinfer/cute_dsl/attention/fmha/fmha_blockscaled.py",
   "flashinfer/cute_dsl/attention/fmha/helpers",
-  "flashinfer/moe_ep/kernel_src/sm100/cutedsl_megamoe/src",
-  "flashinfer/moe_ep/kernel_src/sm100/next_cutedsl_megamoe/src",
-  "flashinfer/moe_ep/kernel_src/sm107/next_cutedsl_megamoe/src",
+  "flashinfer/cute_dsl/attention/fmha/rubin",
+  "flashinfer/cute_dsl/attention/fmha/rubin_gqa",
+  "flashinfer/cute_dsl/attention/deco_attention",
+  "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification",
+  "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources",
+  "flashinfer/moe_ep/kernels/cutedsl_internal",
+  "flashinfer/moe_ep/kernels/kimi_k3",
   "flashinfer/experimental/cake_mxfp8_megamoe_ep16/csrc/cake_mxfp8_megamoe_ep16/cute",
   "flashinfer/topk_varlen/kernels/gvr_topk_decode.py",
   "flashinfer/topk_varlen/kernels/gvr_topk_decode_lb.py",
   "flashinfer/topk_varlen/kernels/gvr2_topk_decode.py",
   "flashinfer/topk_varlen/kernels/gvr2_topk_host.py",
   "flashinfer/topk_varlen/kernels/block_scan.py",
-  "flashinfer/moe_ep/kernel_src/sm90/pull_style_cutedsl_megakernel/src",
-  "flashinfer/moe_ep/kernel_src/sm120/swapab_cutedsl_megakernel/src",
-  "flashinfer/moe_ep/kernel_src/sm120/split_cutedsl_megakernel/src",
+  "flashinfer/moe_ep/kernels/flashinfer/sm120_swapab",
+  "flashinfer/moe_ep/kernels/flashinfer/sm120_split",
+  "flashinfer/moe_ep/kernels/flashinfer/sm120_nvfp4_split",
   "flashinfer/gemm/kernels/dense_blockscaled_gemm_sm107.py",
   "flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py",
   "flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_grouped_gemm_finalize_fusion.py",
   # cuDNN Frontend sources vendored byte-faithfully for the Qwen 3.5 gated attention block (re-vendored as a clean
   # drop; the digests in its VENDOR_MANIFEST.json cover the files as written). The adapter beside it stays linted.
   "flashinfer/experimental/qwen_3_5_block/_cudnn_frost/",
+  # Agent-generated QSA sparse-paged-attention Triton kernel kept faithful to
+  # the validated artifact (dispatch-only integration edits); the backend
+  # wrapper in flashinfer/sparse.py and its tests stay linted.
+  "flashinfer/triton/kernels/qsa_sparse_attention.py",
 ]
 force-exclude = true
 
