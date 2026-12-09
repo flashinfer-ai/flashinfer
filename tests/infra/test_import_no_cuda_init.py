@@ -174,19 +174,39 @@ class _SameModelNvml(_FakeNvml):
     _caps = [(10, 0), (10, 0)]
 
 
+def _no_torch():
+    raise AssertionError("must not initialize CUDA")
+
+
 @pytest.mark.parametrize("order", [None, "FASTEST_FIRST"])
 @pytest.mark.parametrize("visible", [None, "0", "1,0", "GPU-b152ded7,0"])
-def test_mixed_gpus_ask_torch_when_nvml_order_may_differ(monkeypatch, order, visible):
+def test_mixed_gpus_report_every_gpu_without_initializing_cuda(
+    monkeypatch, order, visible
+):
     # On a GB300 + RTX PRO 6000 host under FASTEST_FIRST, CUDA_VISIBLE_DEVICES=0
-    # was the GB300 to CUDA and the RTX to NVML; only CUDA knows its order.
+    # was the GB300 to CUDA and the RTX to NVML; only CUDA knows its order, and
+    # asking it at import would break fork-after-import.
     import flashinfer.compilation_context as cc
 
     monkeypatch.setitem(sys.modules, "pynvml", _FakeNvml())
     monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
-    monkeypatch.setattr(cc, "_torch_capabilities", lambda: [(12, 1)])
+    monkeypatch.setattr(cc, "_torch_capabilities", _no_torch)
     _set_env(monkeypatch, "CUDA_DEVICE_ORDER", order)
     _set_env(monkeypatch, "CUDA_VISIBLE_DEVICES", visible)
-    assert cc.get_visible_device_capabilities() == [(12, 1)]
+    assert cc.get_visible_device_capabilities() == [(8, 0), (9, 0)]
+    assert cc.get_visible_device_capabilities_by_ordinal() is None
+
+
+def test_mixed_gpus_with_no_visible_device_report_none(monkeypatch):
+    import flashinfer.compilation_context as cc
+
+    monkeypatch.setitem(sys.modules, "pynvml", _FakeNvml())
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(cc, "_torch_capabilities", _no_torch)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert cc.get_visible_device_capabilities() == []
+    assert cc.get_visible_device_capabilities_by_ordinal() == []
 
 
 @pytest.mark.parametrize(
@@ -199,20 +219,18 @@ def test_mixed_gpus_ask_torch_when_nvml_order_may_differ(monkeypatch, order, vis
         (_SameModelNvml, "FASTEST_FIRST", "1", [(10, 0)]),
     ],
 )
-def test_nvml_answers_when_its_order_cannot_matter(
+def test_nvml_order_is_used_when_it_cannot_differ(
     monkeypatch, nvml, order, visible, expected
 ):
     import flashinfer.compilation_context as cc
 
-    def no_torch():
-        raise AssertionError("must not initialize CUDA")
-
     monkeypatch.setitem(sys.modules, "pynvml", nvml())
     monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
-    monkeypatch.setattr(cc, "_torch_capabilities", no_torch)
+    monkeypatch.setattr(cc, "_torch_capabilities", _no_torch)
     _set_env(monkeypatch, "CUDA_DEVICE_ORDER", order)
     _set_env(monkeypatch, "CUDA_VISIBLE_DEVICES", visible)
     assert cc.get_visible_device_capabilities() == expected
+    assert cc.get_visible_device_capabilities_by_ordinal() == expected
 
 
 def test_cached_nvml_answer_is_per_device_order(monkeypatch):
@@ -221,12 +239,13 @@ def test_cached_nvml_answer_is_per_device_order(monkeypatch):
     nvml = _CountingNvml()
     monkeypatch.setitem(sys.modules, "pynvml", nvml)
     monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
-    monkeypatch.setattr(cc, "_torch_capabilities", lambda: [(12, 1)])
+    monkeypatch.setattr(cc, "_torch_capabilities", _no_torch)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    assert cc.get_visible_device_capabilities() == [(8, 0)]
+    assert cc.get_visible_device_capabilities_by_ordinal() == [(8, 0)]
     monkeypatch.delenv("CUDA_DEVICE_ORDER")
-    assert cc.get_visible_device_capabilities() == [(12, 1)]
+    assert cc.get_visible_device_capabilities_by_ordinal() is None
+    assert cc.get_visible_device_capabilities() == [(8, 0), (9, 0)]
     assert nvml.inits == 2
 
 
@@ -259,7 +278,32 @@ def test_cutile_arch_check_before_cuda_init(monkeypatch, device, cap, expected):
         cu, "_tileiras_supports_arch", lambda path, arch: arch == "sm_90"
     )
     monkeypatch.setattr(cc, "get_visible_device_capabilities", lambda: [cap])
+    monkeypatch.setattr(cc, "get_visible_device_capabilities_by_ordinal", lambda: [cap])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     # Strings and torch.device objects must reach the tileiras check like ints do.
+    assert cu.is_cuda_tile_available(device) is expected
+
+
+@pytest.mark.parametrize("device", [None, 0, 1])
+@pytest.mark.parametrize(
+    "caps, expected", [([(9, 0), (9, 0)], True), ([(9, 0), (8, 9)], False)]
+)
+def test_cutile_arch_check_on_mixed_gpus_needs_every_gpu(
+    monkeypatch, device, caps, expected
+):
+    # CUDA's order is unknown before it is initialized, so any device could be
+    # any GPU: cuTile is available only if every GPU's arch is supported.
+    import flashinfer.compilation_context as cc
+    import flashinfer.cutile.cutile_common as cu
+
+    monkeypatch.setattr(cu.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(cu, "_find_tileiras_binary", lambda: "tileiras")
+    monkeypatch.setattr(
+        cu, "_tileiras_supports_arch", lambda path, arch: arch == "sm_90"
+    )
+    monkeypatch.setattr(cc, "get_visible_device_capabilities", lambda: caps)
+    monkeypatch.setattr(cc, "get_visible_device_capabilities_by_ordinal", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     assert cu.is_cuda_tile_available(device) is expected
