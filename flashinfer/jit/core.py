@@ -328,7 +328,6 @@ class JitSpec(abc.ABC):
     def is_compiled(self) -> bool:
         """Whether a valid on-disk artifact exists for this spec.
 
-
         Must be load-free: build_and_load() calls it while holding the
         ``lock_path`` lock, so it must not load anything. Existence is
         not freshness — an nvcc .so can predate a source change, and
