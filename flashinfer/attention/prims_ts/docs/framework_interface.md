@@ -214,9 +214,6 @@ flowchart LR
 
 ## Remaining caveats
 
-- **Fixed-Q QToken plans (`qo_indptr=None`)** still retain plan-derived Q
-  offsets, so their wrapper must outlive captured graphs; prefer
-  `packed_query=True` with caller-owned `qo_indptr` (which also supports `G=1`).
 - **Decode `plan(..., seq_lens_kv=...)`** copies host sequence lengths onto a
   plan-owned device tensor; pass `seq_lens_kv` to `run()` for stateless
   capture.

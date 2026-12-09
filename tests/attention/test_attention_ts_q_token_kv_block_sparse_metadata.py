@@ -7492,7 +7492,7 @@ def test_q_token_kv_block_sparse_workspace_size_scalar_overload_contract(
 def test_q_token_kv_block_sparse_scalar_max_workspace_and_shared_tail() -> None:
     """Scalar sizing matches tensor sizing; max_workspace_size bounds all plans
     and anchors every plan's tail control state to identical shared-buffer bytes."""
-    device = torch.device("cuda")
+    device = torch.device("cuda", torch.cuda.current_device())
     num_qo_heads, num_kv_heads, head_dim = 16, 2, 256
     page_size, kv_block_size, block_topk, max_seq_len_kv = 16, 4, 16, 4096
     max_num_tokens, max_num_requests = 128, 32
@@ -7608,7 +7608,7 @@ def test_q_token_kv_block_sparse_scalar_max_workspace_and_shared_tail() -> None:
                     assert layout.total_bytes <= max_bytes
                     ws_views = layout.bind(shared_buf)
                     spec = decode_launch.resolve_decode_launch_spec(
-                        device.index or 0,
+                        device.index,
                         routes,
                         num_qo_heads,
                         num_kv_heads,

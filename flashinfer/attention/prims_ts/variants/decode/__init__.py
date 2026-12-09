@@ -173,15 +173,9 @@ def get_prims_ts_batch_decode_max_workspace_size(
     validate_runtime_device(resolved_device)
 
     if split_kv:
-        from .kernel.config import get_max_active_clusters_for_cluster_size
-
-        with torch.cuda.device(device_index):
-            max_active_clusters = get_max_active_clusters_for_cluster_size(1)
-        split_batch_limit = max(1, (2 * int(max_active_clusters)) // num_kv_heads)
-        upper = min(max_batch_size, split_batch_limit)
-        batch_sizes = list(range(1, upper + 1))
-        if max_batch_size > upper:
-            batch_sizes.append(max_batch_size)
+        # Multi-wave wave-trimming and split-KV heuristics can select splits > 1
+        # at arbitrary intermediate batch sizes up to max_batch_size.
+        batch_sizes = list(range(1, max_batch_size + 1))
     else:
         batch_sizes = [max_batch_size]
 

@@ -443,6 +443,10 @@ class BatchPrefillTSWrapper:
                     vc_output_scale_buffer = workspace_section_view(
                         workspace_buffer, vc_section
                     )
+                    if vc_output_scale_buffer.data_ptr() % 64 != 0:
+                        raise ValueError(
+                            "VC-Attention workspace section must be 64-byte aligned"
+                        )
                 if vw_cta_section is not None:
                     variable_window_cta_starts = workspace_section_view(
                         workspace_buffer, vw_cta_section

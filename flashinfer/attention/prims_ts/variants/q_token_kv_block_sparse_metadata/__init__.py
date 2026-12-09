@@ -684,7 +684,8 @@ class QTokenKvBlockSparsePagedTSWrapper:
             out=out,
             sm_scale=sm_scale,
             v_scale=v_scale,
-            kv_tensors=(k_cache, v_cache, *(kv_scale_factors or ())),
+            kv_tensors=(k_cache, v_cache),
+            kv_scale_factors=kv_scale_factors,
         )
 
 

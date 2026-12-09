@@ -630,12 +630,7 @@ def prepare_batch_decode_plan(
         flat_kv_scales=flat_nvfp4_scale_num_heads > 0,
         kv_cache_layout=detected_kv_cache_layout,
         seq_lens_kv=seq_lens_kv,
-        qo_indptr=(
-            qo_indptr
-            if qo_indptr is not None
-            else torch.arange(batch_size + 1, dtype=torch.int32, device=query.device)
-            * seq_len_q
-        ),
+        qo_indptr=qo_indptr,
         block_table=block_table,
         q_token_kv_block_sparse_page_memberships=q_token_kv_block_sparse_page_memberships,
         workspace=workspace,

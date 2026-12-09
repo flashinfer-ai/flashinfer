@@ -202,6 +202,7 @@ class SparsePlan:
         sm_scale: Optional[GlobalScale] = None,
         v_scale: Optional[GlobalScale] = None,
         kv_tensors: tuple[torch.Tensor, ...],
+        kv_scale_factors: Optional[Any] = None,
     ) -> torch.Tensor:
         """Launch prepared QToken-KvBlock-Sparse-Attention metadata and attention on the current stream."""
 
@@ -230,11 +231,14 @@ class SparsePlan:
 
         validate_16byte_alignment(query, "query")
         validate_16byte_alignment(out, "out")
+        scale_arg = (
+            kv_scale_factors
+            if kv_scale_factors is not None
+            else (tuple(kv_tensors[2:]) or None)
+        )
+        kv_tensors = self.attention_plan.check_kv(kv_tensors[:2], scale_arg)
         for tensor in kv_tensors:
             validate_16byte_alignment(tensor, "paged_kv_cache")
-        kv_tensors = self.attention_plan.check_kv(
-            kv_tensors[:2], tuple(kv_tensors[2:]) or None
-        )
         # Page count may change per run: keep cache locators and flat scale
         # fragment rows within Int32.
         k_cache = kv_tensors[0]
@@ -769,18 +773,49 @@ def get_max_workspace_size(
             raise TypeError(f"{name} must be a torch.dtype")
     resolved_kv_dtype = q_dtype if kv_dtype is None else kv_dtype
     resolved_out_dtype = q_dtype if out_dtype is None else out_dtype
-    resolved_device, device_index = resolve_cuda_device(device)
     fragment_size = math.gcd(sparse_block_size, page_size)
 
+    if group_sizes is not None:
+        if not isinstance(group_sizes, Sequence) or isinstance(
+            group_sizes, (str, bytes, bytearray, torch.Tensor)
+        ):
+            raise TypeError("group_sizes must be a sequence of integers or None")
+        if not group_sizes:
+            raise ValueError("group_sizes must be non-empty")
+        seen_groups: set[int] = set()
+        candidate_groups: list[int] = []
+        for raw_group in group_sizes:
+            group = validate_group_capacity(raw_group, num_qo_heads, num_kv_heads)
+            if not packed_query and group > max_num_tokens:
+                raise ValueError(
+                    f"fixed Q group_size={group} exceeds max_num_tokens={max_num_tokens}"
+                )
+            if group not in seen_groups:
+                seen_groups.add(group)
+                candidate_groups.append(group)
+
+    resolved_device, device_index = resolve_cuda_device(device)
+
     if group_sizes is None:
+        from .selection import MAX_FP8_TRANSFORM_TILE_SIZE_Q
+
+        max_rows_per_kv_head = (
+            MAX_FP8_TRANSFORM_TILE_SIZE_Q
+            if (
+                q_dtype == torch.bfloat16
+                and resolved_kv_dtype == torch.float8_e4m3fn
+                and resolved_out_dtype == torch.bfloat16
+            )
+            else MAX_TILE_SIZE_Q
+        )
         max_group = min(
             MAX_GROUP_SIZE,
-            MAX_TILE_SIZE_Q // (num_qo_heads // num_kv_heads),
+            max_rows_per_kv_head // (num_qo_heads // num_kv_heads),
         )
         if not packed_query:
             max_group = min(max_group, max_num_tokens)
         max_smem: Optional[int] = None
-        candidate_groups: list[int] = []
+        candidate_groups = []
         for group in SUPPORTED_GROUP_SIZES:
             if group > max_group:
                 continue
@@ -797,24 +832,6 @@ def get_max_workspace_size(
                 if needed < 0 or needed > max_smem:
                     continue
             candidate_groups.append(group)
-    else:
-        if not isinstance(group_sizes, Sequence) or isinstance(
-            group_sizes, (str, bytes, bytearray, torch.Tensor)
-        ):
-            raise TypeError("group_sizes must be a sequence of integers or None")
-        if not group_sizes:
-            raise ValueError("group_sizes must be non-empty")
-        seen_groups: set[int] = set()
-        candidate_groups = []
-        for raw_group in group_sizes:
-            group = validate_group_capacity(raw_group, num_qo_heads, num_kv_heads)
-            if not packed_query and group > max_num_tokens:
-                raise ValueError(
-                    f"fixed Q group_size={group} exceeds max_num_tokens={max_num_tokens}"
-                )
-            if group not in seen_groups:
-                seen_groups.add(group)
-                candidate_groups.append(group)
 
     split_route_limit = 0
     if True in split_modes:
