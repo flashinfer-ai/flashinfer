@@ -801,7 +801,10 @@ def gen_all_modules(
     # Cake FMHA super_nvfp4 routes: sm_100a only, CUDA 13.0 or newer.
     if has_sm100a_exact and get_cuda_version() >= Version("13.0"):
         jit_specs.append(gen_cake_fmha_super_nvfp4_module())
-    # Cake SDSA NVFP4 core attention: one module per exact target, CUDA 13.4 or newer.
+    # Cake SDSA NVFP4 core attention: one module per exact target, CUDA 13.4 or newer
+    # for sm100 and sm103.
+    if sm_capabilities.get("sm90a_exact", False):
+        jit_specs.append(gen_cake_sdsa_nvfp4_module("sm90"))
     if get_cuda_version() >= Version("13.4"):
         if has_sm100a_exact:
             jit_specs.append(gen_cake_sdsa_nvfp4_module("sm100"))
