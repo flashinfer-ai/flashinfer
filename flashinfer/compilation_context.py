@@ -93,22 +93,36 @@ def get_visible_device_capabilities() -> list[tuple[int, int]]:
     if torch.cuda.is_initialized():
         return _torch_capabilities()
 
+    caps = _nvml_capabilities(
+        os.environ.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_DEVICE_ORDER")
+    )
+    if caps is None:
+        return _torch_capabilities()
+    return list(caps)
+
+
+# Each nvmlInit/nvmlShutdown pair costs ~70 ms on a multi-GPU host, and AOT
+# artifact lookup asks once per module, so cache per visible-device setting.
+@functools.cache
+def _nvml_capabilities(
+    visible_devices: str | None, device_order: str | None
+) -> tuple[tuple[int, int], ...] | None:
     try:
         import pynvml
 
         pynvml.nvmlInit()
     except Exception as e:  # pynvml missing or NVML unavailable (e.g. no libnvidia-ml)
         logger.debug("NVML unavailable (%s); querying capabilities through torch", e)
-        return _torch_capabilities()
+        return None
     try:
         caps = []
         for handle in _visible_nvml_handles(pynvml):
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
             caps.append((int(major), int(minor)))
-        return caps
+        return tuple(caps)
     except pynvml.NVMLError as e:
         logger.debug("NVML query failed (%s); querying capabilities through torch", e)
-        return _torch_capabilities()
+        return None
     finally:
         pynvml.nvmlShutdown()
 

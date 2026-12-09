@@ -260,6 +260,20 @@ def test_show_config_cmd_mocked(monkeypatch):
     assert "Downloaded 1/2 cubins" in out
 
 
+def test_show_config_cmd_no_module_status(monkeypatch):
+    monkeypatch.setattr("flashinfer.__main__.get_artifacts_status", lambda: ())
+
+    def fail():
+        raise AssertionError("module registration must be skipped")
+
+    monkeypatch.setattr("flashinfer.__main__._ensure_modules_registered", fail)
+
+    out = _test_cmd_helper(["show-config", "--no-module-status"])
+
+    assert "=== Downloaded Cubins ===" in out
+    assert "=== Module Status ===" not in out
+
+
 def test_cli_group_help_real():
     """
     Test that the CLI group runs without error and sanity checks the output

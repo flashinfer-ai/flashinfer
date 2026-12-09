@@ -593,7 +593,13 @@ def collect_env_cmd(as_json):
 
 
 @cli.command("show-config")
-def show_config_cmd():
+@click.option(
+    "--no-module-status",
+    "skip_module_status",
+    is_flag=True,
+    help="Skip registering default modules and reporting their compile status",
+)
+def show_config_cmd(skip_module_status):
     """Show configuration"""
 
     click.secho("=== Version Info ===", fg="yellow")
@@ -666,15 +672,18 @@ def show_config_cmd():
     click.secho(f"Downloaded {num_downloaded}/{total_cubins} cubins", fg="cyan")
     click.secho("", fg="white")
 
+    if skip_module_status:
+        return
+
     # Section: Module Status
     click.secho("=== Module Status ===", fg="yellow")
 
     module_statuses = _ensure_modules_registered()
     if module_statuses:
-        stats = jit_spec_registry.get_stats()
-        click.secho(f"Total modules: {stats['total']}", fg="cyan")
-        click.secho(f"compiled: {stats['compiled']}", fg="magenta")
-        click.secho(f"Not compiled: {stats['not_compiled']}", fg="red")
+        num_compiled = sum(1 for s in module_statuses if s.is_compiled)
+        click.secho(f"Total modules: {len(module_statuses)}", fg="cyan")
+        click.secho(f"compiled: {num_compiled}", fg="magenta")
+        click.secho(f"Not compiled: {len(module_statuses) - num_compiled}", fg="red")
 
 
 @cli.command("list-cubins")

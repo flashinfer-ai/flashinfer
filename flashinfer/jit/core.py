@@ -249,7 +249,8 @@ class JitSpecRegistry:
             return None
 
         spec = self._specs[name]
-        library_path = spec.get_library_path() if spec.is_compiled else None
+        is_compiled = spec.is_compiled
+        library_path = spec.get_library_path() if is_compiled else None
         if isinstance(spec, JitSpecNvcc):
             sources = spec.sources
             needs_device_linking = spec.needs_device_linking
@@ -261,7 +262,7 @@ class JitSpecRegistry:
         return JitSpecStatus(
             name=spec.name,
             created_at=self._creation_times[name],
-            is_compiled=spec.is_compiled,
+            is_compiled=is_compiled,
             library_path=library_path,
             sources=sources,
             needs_device_linking=needs_device_linking,

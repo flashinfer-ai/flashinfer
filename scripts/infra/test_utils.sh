@@ -317,7 +317,7 @@ install_and_verify() {
 
         # Verify installation
         echo "Verifying installation..."
-        (cd /tmp && python -m flashinfer show-config)
+        (cd /tmp && python -m flashinfer show-config --no-module-status)
         echo ""
     fi
 }

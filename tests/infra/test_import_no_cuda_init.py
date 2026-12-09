@@ -77,6 +77,33 @@ class _FakeNvml:
         return self._caps[h]
 
 
+@pytest.fixture(autouse=True)
+def _clear_nvml_cache():
+    import flashinfer.compilation_context as cc
+
+    cc._nvml_capabilities.cache_clear()
+    yield
+    cc._nvml_capabilities.cache_clear()
+
+
+def test_visible_device_capabilities_query_nvml_once(monkeypatch):
+    import flashinfer.compilation_context as cc
+
+    fake = _FakeNvml()
+    inits = []
+    fake.nvmlInit = lambda: inits.append(1)
+    monkeypatch.setitem(sys.modules, "pynvml", fake)
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    for _ in range(3):
+        assert cc.get_visible_device_capabilities() == [(9, 0)]
+        cc.CompilationContext()
+    assert len(inits) == 1
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert cc.get_visible_device_capabilities() == [(8, 0)]
+    assert len(inits) == 2
+
+
 @pytest.mark.parametrize(
     "visible, expected",
     [

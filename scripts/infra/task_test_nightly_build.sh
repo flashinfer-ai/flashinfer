@@ -52,7 +52,7 @@ pip install --no-deps "${DIST_PYTHON_DIR}"/*.tar.gz
 echo "Verifying installation..."
 # Run from /tmp to avoid importing local flashinfer/ source directory
 (cd /tmp && python "${SOURCE_WORKSPACE}/scripts/infra/validate_nightly_packages.py")
-(cd /tmp && python -m flashinfer show-config)
+(cd /tmp && python -m flashinfer show-config --no-module-status)
 
 # Copy test sources and their benchmark fixtures into an isolated directory so
 # package tests exercise the installed distribution instead of /workspace.
