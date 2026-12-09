@@ -66,6 +66,15 @@ from ...common.attention_args import (
 from ..sage.config import SageAttentionConfig, SageAttentionParams, validate_sage_params
 from ..sage.plan import SagePreparedScales
 from ...common.quant_output import implied_quant_out_dtype, prepare_out_scale
+from ...common.workspace import (
+    WorkspaceSection,
+    align_up,
+    append_workspace_section,
+    get_cached_constant_tensor,
+    is_cuda_stream_capturing,
+    validate_workspace_buffer,
+    workspace_section_view,
+)
 from .validation import (
     DEFAULT_PAGED_KV_PAGE_SIZE,
     mxfp8_scale_atoms,
@@ -93,6 +102,7 @@ from .geometry import (
 from .compile import (
     build_context_sage_state,
     context_compile_spec,
+    context_sage_layout,
     get_compiled_context,
     get_compiled_paged_context,
     paged_context_compile_spec,
@@ -157,6 +167,69 @@ def prepare_out(
     validate_compact(out, "out", layout)
     validate_alignment(out, "out", 16)
     return out
+
+
+def resolve_context_workspace_layout(
+    geometry: ContextPlanGeometry,
+) -> tuple[
+    Optional[WorkspaceSection],
+    Optional[WorkspaceSection],
+    Optional[WorkspaceSection],
+    Optional[WorkspaceSection],
+    int,
+]:
+    """Lay out mutable per-run scratch sections for a contiguous context plan.
+
+    Returns ``(vc_output_scale, vw_cta_starts, vw_padded_starts, sage_scales, total_bytes)``.
+    Ordinary dense/causal/SWA plans need 0 bytes.
+    """
+    byte_end = 0
+    vc_section: Optional[WorkspaceSection] = None
+    vw_cta_section: Optional[WorkspaceSection] = None
+    vw_padded_section: Optional[WorkspaceSection] = None
+    sage_section: Optional[WorkspaceSection] = None
+
+    if geometry.vc is not None:
+        vc_section, byte_end = append_workspace_section(
+            byte_end,
+            (
+                geometry.batch_size,
+                geometry.num_qo_heads,
+                geometry.head_dim_vo or geometry.head_dim,
+            ),
+            torch.float32,
+        )
+    if geometry.mask_type == "variable_window":
+        tile_size_q = variable_window_q_tile_size(geometry.head_dim)
+        num_seq_tiles = (geometry.max_q_len + tile_size_q - 1) // tile_size_q
+        padded_rows = num_seq_tiles * tile_size_q
+        vw_cta_section, byte_end = append_workspace_section(
+            byte_end,
+            (geometry.batch_size * num_seq_tiles,),
+            torch.int32,
+        )
+        # Always reserve the padded-starts section (even when max_q_len is an
+        # exact tile multiple) so workspace size stays monotonically
+        # non-decreasing in (batch_size, max_q_len) for shared workspaces.
+        vw_padded_section, byte_end = append_workspace_section(
+            byte_end,
+            (geometry.batch_size, padded_rows),
+            torch.int32,
+        )
+    if geometry.sage is not None:
+        sage_layout = context_sage_layout(geometry)
+        sage_section, byte_end = append_workspace_section(
+            byte_end,
+            (sage_layout.total_words(geometry.batch_size * geometry.num_kv_heads),),
+            torch.float32,
+        )
+    return (
+        vc_section,
+        vw_cta_section,
+        vw_padded_section,
+        sage_section,
+        align_up(byte_end) if byte_end > 0 else 0,
+    )
 
 
 def variable_window_buffers(geometry, empty_i32):
@@ -227,6 +300,7 @@ class BatchPrefillTSWrapper:
         sage: Optional[SageAttentionConfig] = None,
         has_q_offset: bool = True,
         enable_pdl: Optional[bool] = None,
+        workspace_buffer: Optional[torch.Tensor] = None,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -344,23 +418,74 @@ class BatchPrefillTSWrapper:
         softmax_scale = normalize_scale(softmax_scale, "softmax_scale", geometry.device)
         output_scale = normalize_scale(output_scale, "output_scale", geometry.device)
         validate_context_softmax_scale(softmax_scale)
-        vc_output_scale_buffer = (
-            torch.empty(
-                (
-                    geometry.batch_size,
-                    geometry.num_qo_heads,
-                    geometry.head_dim_vo or geometry.head_dim,
-                ),
-                dtype=torch.float32,
-                device=geometry.device,
-            )
-            if vc_config is not None
-            else None
+        (
+            vc_section,
+            vw_cta_section,
+            vw_padded_section,
+            sage_section,
+            total_workspace_bytes,
+        ) = resolve_context_workspace_layout(geometry)
+        empty_i32 = get_cached_constant_tensor(
+            geometry.device, numel=1, dtype=torch.int32, fill_value=0
         )
-        empty_i32 = torch.empty(1, dtype=torch.int32, device=geometry.device)
-        variable_window_padded_starts, variable_window_cta_starts = (
-            variable_window_buffers(geometry, empty_i32)
-        )
+        vc_output_scale_buffer: Optional[torch.Tensor] = None
+        variable_window_padded_starts: Optional[torch.Tensor] = None
+        variable_window_cta_starts: torch.Tensor = empty_i32
+        sage_scales_buffer: Optional[torch.Tensor] = None
+        if total_workspace_bytes > 0:
+            if workspace_buffer is not None:
+                validate_workspace_buffer(
+                    workspace_buffer,
+                    device=geometry.device,
+                    required_bytes=total_workspace_bytes,
+                )
+                if vc_section is not None:
+                    vc_output_scale_buffer = workspace_section_view(
+                        workspace_buffer, vc_section
+                    )
+                    if vc_output_scale_buffer.data_ptr() % 64 != 0:
+                        raise ValueError(
+                            "VC-Attention workspace section must be 64-byte aligned"
+                        )
+                if vw_cta_section is not None:
+                    variable_window_cta_starts = workspace_section_view(
+                        workspace_buffer, vw_cta_section
+                    )
+                if (
+                    vw_padded_section is not None
+                    and vw_padded_section.shape[1] != geometry.max_q_len
+                ):
+                    variable_window_padded_starts = workspace_section_view(
+                        workspace_buffer, vw_padded_section
+                    )
+                if sage_section is not None:
+                    sage_scales_buffer = workspace_section_view(
+                        workspace_buffer, sage_section
+                    )
+            else:
+                if geometry.device.type == "cuda":
+                    with torch.cuda.device(geometry.device_index):
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError(
+                                "pass a preallocated workspace_buffer to plan() "
+                                "during CUDA Graph capture"
+                            )
+                vc_output_scale_buffer = (
+                    torch.empty(
+                        (
+                            geometry.batch_size,
+                            geometry.num_qo_heads,
+                            geometry.head_dim_vo or geometry.head_dim,
+                        ),
+                        dtype=torch.float32,
+                        device=geometry.device,
+                    )
+                    if vc_config is not None
+                    else None
+                )
+                variable_window_padded_starts, variable_window_cta_starts = (
+                    variable_window_buffers(geometry, empty_i32)
+                )
         # Keep all runtime tensor allocation ahead of CUTLASS JIT. Besides
         # making plan publication atomic, this lets compute-sanitizer patch the
         # generated attention kernel without interleaving later PyTorch setup
@@ -378,7 +503,11 @@ class BatchPrefillTSWrapper:
                 qk_quant=geometry.qk_dtype in (torch.float8_e4m3fn, torch.int8),
             )
         sage_state = (
-            build_context_sage_state(geometry, enable_pdl=enable_pdl)
+            build_context_sage_state(
+                geometry,
+                enable_pdl=enable_pdl,
+                scales_buffer=sage_scales_buffer,
+            )
             if geometry.sage is not None
             else None
         )
@@ -1126,7 +1255,8 @@ def batch_prefill(
         if not isinstance(q, torch.Tensor):
             raise TypeError("q must be a torch.Tensor")
         resolved_out_dtype = q.dtype
-    if torch.cuda.is_current_stream_capturing():
+    capture_device = q.device if isinstance(q, torch.Tensor) and q.is_cuda else None
+    if is_cuda_stream_capturing(capture_device):
         raise RuntimeError(
             "batch_prefill cannot derive host plan bounds during CUDA graph "
             "capture; plan BatchPrefillTSWrapper before capture"
@@ -1325,7 +1455,8 @@ def batch_prefill_with_paged_kv_cache(
         if not isinstance(q, torch.Tensor):
             raise TypeError("q must be a torch.Tensor")
         resolved_out_dtype = q.dtype
-    if torch.cuda.is_current_stream_capturing():
+    capture_device = q.device if isinstance(q, torch.Tensor) and q.is_cuda else None
+    if is_cuda_stream_capturing(capture_device):
         raise RuntimeError(
             "batch_prefill_with_paged_kv_cache cannot derive host plan bounds "
             "during CUDA graph capture; plan BatchPrefillPagedTSWrapper before "
@@ -1391,9 +1522,94 @@ def batch_prefill_with_paged_kv_cache(
     )
 
 
+@flashinfer_experimental_api
+def get_prims_ts_batch_prefill_workspace_size(
+    *,
+    device: int | str | torch.device,
+    batch_size: int,
+    max_q_len: int,
+    max_kv_len: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    head_dim_vo: int | None = None,
+    q_dtype: torch.dtype,
+    k_dtype: torch.dtype,
+    v_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    packed_query: bool = False,
+    mask_type: Literal["dense", "causal", "variable_window"] = "dense",
+    window_left: int = -1,
+    vc_config: Optional[VCAttentionConfig] = None,
+    sage: Optional[SageAttentionConfig] = None,
+    has_q_offset: bool = True,
+) -> int:
+    """Return mutable caller-workspace bytes for a contiguous context plan.
+
+    Ordinary dense, causal, and sliding-window context plans need 0 bytes.
+    VC-Attention, Sage, and variable-window plans need mutable per-run scratch
+    whose byte size is monotonic in ``batch_size``, ``max_q_len``, and
+    ``max_kv_len``. Passing a caller-owned ``workspace_buffer`` of at least
+    this size to :meth:`BatchPrefillTSWrapper.plan` keeps captured CUDA graphs
+    independent of wrapper lifetime.
+    """
+    if out_dtype is not None:
+        resolved_out_dtype = out_dtype
+    elif sage is not None or q_dtype in (torch.float8_e8m0fnu, torch.int8):
+        resolved_out_dtype = torch.bfloat16
+    else:
+        resolved_out_dtype = q_dtype
+    if v_dtype is not None:
+        resolved_v_dtype = v_dtype
+    elif k_dtype in (torch.float8_e8m0fnu, torch.int8):
+        resolved_v_dtype = torch.float8_e4m3fn
+    else:
+        resolved_v_dtype = k_dtype
+    if k_dtype != q_dtype:
+        raise NotImplementedError(
+            "attention-ts context requires Q and K to use the same dtype; "
+            f"got q_dtype={q_dtype} and k_dtype={k_dtype}"
+        )
+    if k_dtype == torch.int8 and sage is None and vc_config is None:
+        raise NotImplementedError(
+            "int8 Q/K require a Sage recipe (sage=SageAttentionConfig(...)) or a "
+            "VC-Attention recipe (vc_config=VCAttentionConfig(...)) that "
+            "dequantizes them"
+        )
+    geometry = resolve_context_plan_geometry(
+        device=device,
+        batch_size=batch_size,
+        max_q_len=max_q_len,
+        max_kv_len=max_kv_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        qk_dtype=k_dtype,
+        pv_dtype=resolved_v_dtype,
+        packed_query=packed_query,
+        mask_type=mask_type,
+        window_left=window_left,
+        out_dtype=resolved_out_dtype,
+        sage=sage,
+        has_q_offset=has_q_offset,
+    )
+    if vc_config is not None and not isinstance(vc_config, VCAttentionConfig):
+        raise TypeError("vc_config must be a VCAttentionConfig instance")
+    if vc_config is not None and (packed_query or mask_type != "dense"):
+        raise ValueError(
+            "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
+            "has no packed, causal or variable-window kernel"
+        )
+    geometry = replace(geometry, vc=vc_config)
+    _, _, _, _, total_bytes = resolve_context_workspace_layout(geometry)
+    return total_bytes
+
+
 __all__ = [
     "BatchPrefillPagedTSWrapper",
     "BatchPrefillTSWrapper",
     "batch_prefill",
     "batch_prefill_with_paged_kv_cache",
+    "get_prims_ts_batch_prefill_workspace_size",
 ]
