@@ -36,7 +36,11 @@ reset after a request shorter than 16 tokens, which never moved its boundary sta
 back): such a slot's next request must be prefilled with more than one token, since a one-token call is a decode step.
 Every slot index must be unique and in range: a prefill checks it, a decode step (which reads nothing back to the
 host) does not: its kernel returns NaN rows for a sequence whose slot is outside the pool and writes nothing else for
-it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
+it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read.
+``cu_seqlens_cpu`` and ``ssm_state_indices_cpu`` are the caller's host copies of the offsets and the slots (a CPU
+integer tensor or a sequence of ints) for a prefill or decode call on a pool: the call checks them on the host and runs
+from them (sent to the device without waiting for the stream), so the device tensor of the same name is not read and
+the two cannot disagree; a prefill then reads nothing back. They are refused inside a CUDA graph capture. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
 
 Without ``initial_state`` the call is stateless (the form a trainer's forward pass takes): every sequence is whole and
 runs from the zero state through the pinned prefill kernel alone, also a sequence of one token, so no call shape is a
@@ -52,7 +56,8 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Dict, List, Optional, Tuple
+import operator
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -220,9 +225,43 @@ def _slot_ids(
     return indices.contiguous()
 
 
-def _host_slots(slot_ids: torch.Tensor, S: int) -> List[int]:
+def _host_ints(src, name: str) -> List[int]:
+    """A caller's host copy as a list of ints: a 1-D integer CPU tensor or a sequence of ints."""
+    values = None
+    if isinstance(src, torch.Tensor):
+        if (
+            src.device.type == "cpu"
+            and src.ndim == 1
+            and src.dtype in (torch.int32, torch.int64)
+        ):
+            values = src.tolist()
+    elif not isinstance(src, (str, bytes)):
+        try:
+            items = list(src)
+            if not any(isinstance(x, bool) for x in items):
+                values = [operator.index(x) for x in items]
+        except TypeError:
+            pass
+    if values is None:
+        raise unsupported(
+            CLASS,
+            f"a {name} that is not a host copy",
+            "a 1-D int32 / int64 CPU tensor or a sequence of ints",
+        )
+    return values
+
+
+def _from_host(values: List[int], dtype: torch.dtype, device: torch.device):
+    """The values on the device through a copy that does not wait for the stream."""
+    return torch.tensor(values, dtype=dtype).to(device, non_blocking=True)
+
+
+def _host_slots(
+    slot_ids: Optional[torch.Tensor], S: int, slot_list: Optional[List[int]] = None
+) -> List[int]:
     """The slot ids on the host, refused unless unique and in range (the decode step does not read them back)."""
-    slot_list = slot_ids.tolist()
+    if slot_list is None:
+        slot_list = slot_ids.tolist()
     if len(set(slot_list)) != len(slot_list) or any(s < 0 or s >= S for s in slot_list):
         raise unsupported(
             CLASS,
@@ -520,6 +559,8 @@ def recurrent_kda_batch_invariant(
     state_checkpoints: Optional[torch.Tensor] = None,
     checkpoint_cu_starts: Optional[torch.Tensor] = None,
     checkpoint_every_n_tokens: int = 0,
+    cu_seqlens_cpu: Optional[Union[Sequence[int], torch.Tensor]] = None,
+    ssm_state_indices_cpu: Optional[Union[Sequence[int], torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, ...]:
     if backend != "auto":
         raise unsupported(
@@ -564,13 +605,17 @@ def recurrent_kda_batch_invariant(
     B, T = q.shape[:2]
     if B == 0 or T == 0:
         raise unsupported(CLASS, "an empty call", "at least one token")
-    if cu_seqlens is not None:
+    cu_host = None
+    if cu_seqlens_cpu is not None:
+        cu_host = _host_ints(cu_seqlens_cpu, "cu_seqlens_cpu")
+    if cu_seqlens is not None or cu_host is not None:
         if B != 1:
             raise unsupported(
                 CLASS,
                 f"cu_seqlens with a batch of {B}",
                 "[1, total_tokens, ...] inputs",
             )
+    if cu_seqlens is not None:
         if (
             cu_seqlens.ndim != 1
             or cu_seqlens.numel() < 2
@@ -582,9 +627,43 @@ def recurrent_kda_batch_invariant(
             )
         N = int(cu_seqlens.numel()) - 1
         decode = T == N
+    elif cu_host is not None:
+        N = len(cu_host) - 1
+        decode = T == N
     else:
         N = B
         decode = T == 1
+    if cu_host is not None:
+        if len(cu_host) != N + 1 or len(cu_host) < 2:
+            raise unsupported(
+                CLASS,
+                "cu_seqlens and cu_seqlens_cpu of different lengths",
+                "the same N + 1 offsets in both",
+            )
+        if (
+            cu_host[0] != 0
+            or cu_host[-1] != T
+            or any(b <= a for a, b in zip(cu_host, cu_host[1:], strict=False))
+        ):
+            raise unsupported(
+                CLASS,
+                "cu_seqlens that are not increasing from 0 to the token count",
+                "nonempty sequences tiling the tokens",
+            )
+    if cu_host is not None or ssm_state_indices_cpu is not None:
+        if num_spec_tokens is not None or initial_state is None:
+            raise unsupported(
+                CLASS,
+                "cu_seqlens_cpu or ssm_state_indices_cpu with a verify or without initial_state",
+                "a prefill or decode call on a state pool",
+            )
+        with torch.cuda.device(dev):
+            if torch.cuda.is_current_stream_capturing():
+                raise unsupported(
+                    CLASS,
+                    "cu_seqlens_cpu or ssm_state_indices_cpu inside a CUDA graph capture",
+                    "an eager call (a replay would not see new host values)",
+                )
     if num_spec_tokens is not None:
         if (
             isinstance(num_spec_tokens, bool)
@@ -664,6 +743,16 @@ def recurrent_kda_batch_invariant(
     _check_pool(initial_state, HV, dev)
     S = int(initial_state.shape[0])
     slot_ids = _slot_ids(ssm_state_indices, N, dev, S, cached=not decode)
+    slot_list = None
+    if ssm_state_indices_cpu is not None:
+        slot_list = _host_ints(ssm_state_indices_cpu, "ssm_state_indices_cpu")
+        if len(slot_list) != N:
+            raise unsupported(
+                CLASS,
+                f"{len(slot_list)} entries in ssm_state_indices_cpu for {N} sequences",
+                "one slot per sequence",
+            )
+        _host_slots(None, S, slot_list)
     if output is not None:
         _check_output(output, v)
         lo, hi = output.data_ptr(), initial_state.data_ptr()
@@ -680,6 +769,8 @@ def recurrent_kda_batch_invariant(
         if out is None:
             out = torch.empty_like(v, memory_format=torch.contiguous_format)
         rows = out.view(N, HV, HEAD_DIM)
+        if slot_list is not None:
+            slot_ids = _from_host(slot_list, torch.int32, dev)
         try:
             ep.step(
                 initial_state,
@@ -709,19 +800,26 @@ def recurrent_kda_batch_invariant(
     # host-only work first: the reads below wait for the stream, and what follows them runs with the device idle
     packed = _pack(q, k, v, g, beta, H, HV)
     cu_dev = plan = None
-    if (
+    if slot_list is not None:
+        # the call runs from the host copies: the device tensors are not read
+        slot_ids = _from_host(slot_list, torch.int32, dev)
+    if cu_host is not None:
+        cu_dev = _from_host(cu_host, torch.int64, dev)
+    elif (
         cu_seqlens is not None
         and cu_seqlens.dtype == torch.int64
         and cu_seqlens.is_contiguous()
     ):
         # checked below, then handed to the kernel as the caller holds them
         cu_dev = cu_seqlens
-        if T % CHUNK == 0:
-            # likely a call of whole chunks: its launch checks, ahead of the reads
-            plan = _pinned_plan(
-                packed, cu_dev, initial_state, A_log, dt_bias, lower_bound, slot_ids
-            )
-    if cu_seqlens is not None:
+    if cu_dev is not None and T % CHUNK == 0:
+        # likely a call of whole chunks: its launch checks, ahead of the reads
+        plan = _pinned_plan(
+            packed, cu_dev, initial_state, A_log, dt_bias, lower_bound, slot_ids
+        )
+    if cu_host is not None:
+        lens = [b - a for a, b in zip(cu_host, cu_host[1:], strict=False)]
+    elif cu_seqlens is not None:
         cu = cu_seqlens.tolist()
         lens = [cu[i + 1] - cu[i] for i in range(N)]
         if cu[0] != 0 or cu[-1] != T or any(n <= 0 for n in lens):
@@ -733,9 +831,10 @@ def recurrent_kda_batch_invariant(
     else:
         lens = [T] * N
     # the default slots are an arange inside the pool: nothing to read back
-    slot_list = (
-        list(range(N)) if ssm_state_indices is None else _host_slots(slot_ids, S)
-    )
+    if slot_list is None:
+        slot_list = (
+            list(range(N)) if ssm_state_indices is None else _host_slots(slot_ids, S)
+        )
     rows = _append(
         ep,
         initial_state,
@@ -993,9 +1092,7 @@ def _append(
             scale,
         )
         heads = [
-            (offs[i], offs[i] + head)
-            for i, (head, _, _) in enumerate(splits)
-            if head
+            (offs[i], offs[i] + head) for i, (head, _, _) in enumerate(splits) if head
         ]
         if heads:
             hsrc = _rows_index(heads, dev)

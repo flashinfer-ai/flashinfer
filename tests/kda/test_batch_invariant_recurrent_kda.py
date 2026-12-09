@@ -1294,3 +1294,154 @@ def test_direct_ragged_span_refuses_rows_outside_the_packed_rows(starts, lens):
 
 if __name__ == "__main__" and "--digest" in sys.argv:
     print(json.dumps(_digest_cases(), sort_keys=True))
+
+
+def _host_copy_call(seqs, pool, slots, p, lens=None, **kw):
+    lens = [x["q"].shape[0] for x in seqs] if lens is None else lens
+    cu = [0]
+    for n in lens:
+        cu.append(cu[-1] + n)
+    return bi_prefill(seqs, pool, slots, p, cu_seqlens_cpu=cu, **kw)
+
+
+@needs_device
+@pytest.mark.parametrize("h", HEADS)
+@pytest.mark.parametrize("lens", [[1024, 64], [16, 4096, 48], [1, 23, 200], [17]])
+@pytest.mark.parametrize("form", ["list", "tensor"])
+def test_host_copies_give_the_same_rows_and_pool(h, lens, form):
+    """A prefill from the host copies of the offsets and slots, then decode steps, against the same calls without."""
+    p = params(h)
+    seqs = [
+        make_seq(n + 3, h, SEED + 300 + i, GATES["long"]) for i, n in enumerate(lens)
+    ]
+    slots = SCATTERED[: len(lens)]
+    pieces = [sub(s, 0, n) for s, n in zip(seqs, lens, strict=True)]
+    ref_pool = new_pool(seqs, slots)
+    ref = bi_prefill(pieces, ref_pool, slots, p)
+    ref_dec = [
+        bi_decode(tokens(seqs, [n + j for n in lens]), ref_pool, slots, p)
+        for j in range(3)
+    ]
+    pool = new_pool(seqs, slots)
+    host = slots if form == "list" else torch.tensor(slots, dtype=torch.int64)
+    out = _host_copy_call(pieces, pool, slots, p, ssm_state_indices_cpu=host)
+    assert same_bits(out, ref)
+    for j in range(3):
+        ids = [n + j for n in lens]
+        dec = bi_decode(
+            tokens(seqs, ids),
+            pool,
+            slots,
+            p,
+            cu_seqlens_cpu=list(range(len(lens) + 1)),
+            ssm_state_indices_cpu=host,
+        )
+        assert same_bits(dec, ref_dec[j])
+    assert same_bits(pool, ref_pool)
+
+
+@needs_device
+def test_host_copies_win_over_the_device_tensors():
+    """The call runs from the host copies: device offsets and slots of other values are not read."""
+    h = 16
+    p = params(h)
+    lens = [32, 64]
+    seqs = [make_seq(n, h, SEED + 320 + i, GATES["steep"]) for i, n in enumerate(lens)]
+    ref_pool = new_pool(seqs, [3, 1])
+    ref = bi_prefill(seqs, ref_pool, [3, 1], p)
+    pool = new_pool(seqs, [3, 1])
+    cat = [
+        torch.cat([s[key] for s in seqs], 0)[None]
+        for key in ("q", "k", "v", "g", "beta")
+    ]
+    out, _ = recurrent_kda(
+        *cat,
+        initial_state=pool,
+        cu_seqlens=torch.tensor([0, 80, 96], dtype=torch.int64, device="cuda"),
+        ssm_state_indices=torch.tensor([0, 2], dtype=torch.int32, device="cuda"),
+        cu_seqlens_cpu=[0, 32, 96],
+        ssm_state_indices_cpu=[3, 1],
+        batch_invariant=True,
+        **_fused(p),
+    )
+    assert same_bits(out[0], ref) and same_bits(pool, ref_pool)
+    pool = new_pool(seqs, [3, 1])
+    out, _ = recurrent_kda(
+        *cat,
+        initial_state=pool,
+        cu_seqlens_cpu=torch.tensor([0, 32, 96], dtype=torch.int32),
+        ssm_state_indices_cpu=(3, 1),
+        batch_invariant=True,
+        **_fused(p),
+    )
+    assert same_bits(out[0], ref) and same_bits(pool, ref_pool)
+
+
+@needs_device
+def test_host_copies_that_cannot_be_honoured_are_refused():
+    h = 16
+    p = params(h)
+    seqs = [make_seq(32, h, SEED + 330 + i, GATES["steep"]) for i in range(2)]
+    pool = new_pool(seqs, [0, 1])
+    before = pool.clone()
+    cat = [
+        torch.cat([s[key] for s in seqs], 0)[None]
+        for key in ("q", "k", "v", "g", "beta")
+    ]
+    cu = torch.tensor([0, 32, 64], dtype=torch.int64, device="cuda")
+    ids = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+
+    def call(**kw):
+        kw = dict(
+            dict(
+                initial_state=pool,
+                cu_seqlens=cu,
+                ssm_state_indices=ids,
+                batch_invariant=True,
+            ),
+            **kw,
+        )
+        return recurrent_kda(*cat, **_fused(p), **kw)
+
+    bad = [
+        dict(cu_seqlens_cpu=[0, 32]),
+        dict(cu_seqlens_cpu=[0, 32, 63]),
+        dict(cu_seqlens_cpu=[0, 64, 64]),
+        dict(cu_seqlens_cpu=[1, 32, 64]),
+        dict(cu_seqlens_cpu=[0, 32.0, 64]),
+        dict(cu_seqlens_cpu=[False, 32, 64]),
+        dict(cu_seqlens_cpu=cu),
+        dict(cu_seqlens_cpu=torch.tensor([[0, 32, 64]])),
+        dict(cu_seqlens_cpu=torch.tensor([0.0, 32.0, 64.0])),
+        dict(cu_seqlens_cpu="012"),
+        dict(ssm_state_indices_cpu=[0]),
+        dict(ssm_state_indices_cpu=[0, 0]),
+        dict(ssm_state_indices_cpu=[0, int(pool.shape[0])]),
+        dict(ssm_state_indices_cpu=[-1, 0]),
+        dict(ssm_state_indices_cpu=ids),
+        dict(ssm_state_indices_cpu=[0, 1], ssm_state_indices=ids[:1]),
+        dict(cu_seqlens_cpu=[0, 32, 64], initial_state=None),
+        dict(ssm_state_indices_cpu=[0, 1], initial_state=None, ssm_state_indices=None),
+    ]
+    for kw in bad:
+        with pytest.raises(BatchInvariantUnsupportedError):
+            call(**kw)
+    with pytest.raises(BatchInvariantUnsupportedError):
+        recurrent_kda(
+            *(t.reshape(2, 32, *t.shape[2:]) for t in cat),
+            initial_state=pool,
+            cu_seqlens_cpu=[0, 32, 64],
+            batch_invariant=True,
+            **_fused(p),
+        )
+    g = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(BatchInvariantUnsupportedError, match="capture"),
+        torch.cuda.graph(g),
+    ):
+        call(cu_seqlens_cpu=[0, 32, 64])
+    for kw in (dict(cu_seqlens_cpu=[0, 32, 64]), dict(ssm_state_indices_cpu=[0, 1])):
+        with pytest.raises(ValueError, match="batch_invariant"):
+            call(batch_invariant=False, **kw)
+    torch.cuda.synchronize()
+    assert same_bits(pool, before)
