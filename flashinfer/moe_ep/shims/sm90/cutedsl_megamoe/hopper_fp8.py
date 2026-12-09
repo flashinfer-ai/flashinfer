@@ -1050,13 +1050,12 @@ class MegaMoEHopperFp8Frontend:
                     "shapes."
                 )
 
-    def _build_kernel(self):
+    def _build_kernel(self, *, max_active_clusters: Optional[int] = None):
         """Instantiate the mega kernel object for the current config.
 
         Returns ``(kernel, max_active_clusters)``; no compile, no allocation
         (the internode arena sizes the shared workspace from it).
         """
-        import cutlass.utils as cutlass_utils
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.megamoe_constants import (
             Fp8E8M0SfVecSize,
             SfPaddingBlock,
@@ -1078,11 +1077,14 @@ class MegaMoEHopperFp8Frontend:
         )
 
         cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        # Driver recipe: occupancy-aware count from the DSL (not the SM100
-        # shim's sm_count // cluster_size heuristic).
-        max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
-        )
+        # Driver recipe: occupancy-aware count from the DSL, scoped to the
+        # current stream so Green Context SM partitions are respected.
+        if max_active_clusters is None:
+            from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+                get_stream_max_active_clusters,
+            )
+
+            max_active_clusters = get_stream_max_active_clusters(cluster_size)
 
         # Keep the dispatch pool and scheduler on the physical token tile: M
         # for the native layout and N after swapping A/B (driver recipe).  A
@@ -1260,7 +1262,14 @@ class MegaMoEHopperFp8Frontend:
         return kernel, max_active_clusters
 
     def _ensure_mega_compiled(self, inputs: MegaMoEHopperFp8Inputs) -> _CompiledMega:
-        key = self._mega_compile_key()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        c = self.config
+        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+        stream_max_clusters = get_stream_max_active_clusters(cluster_size)
+        key = (*self._mega_compile_key(), ("stream_max_active_clusters", stream_max_clusters))
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -1269,8 +1278,9 @@ class MegaMoEHopperFp8Frontend:
 
         import cutlass.cute as cute
 
-        kernel, max_active_clusters = self._build_kernel()
-        c = self.config
+        kernel, max_active_clusters = self._build_kernel(
+            max_active_clusters=stream_max_clusters
+        )
 
         local_ws_bytes, shared_ws_bytes = kernel.get_workspace_sizes()
         local_workspace = torch.zeros(
@@ -1932,6 +1942,7 @@ def resolve_hopper_fp8_mega_moe_config(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     ranks_per_node: Optional[int] = None,
     enable_nccl_gin: bool = False,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
@@ -2074,6 +2085,8 @@ def resolve_hopper_fp8_mega_moe_config(
             knob_overrides.pop("adaptive_grouping", None)
         if tail_split_pairs is not None:
             knob_overrides.pop("tail_split_pairs", None)
+        if cluster_scale is not None:
+            knob_overrides.pop("cluster_scale", None)
         # The combine wire (dedup + format) is a collective correctness
         # setting the caller passes explicitly; a cached sweep entry must not
         # silently switch it.
@@ -2316,6 +2329,7 @@ def resolve_hopper_fp8_mega_moe_config(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
         ranks_per_node=ranks_per_node,
         enable_nccl_gin=enable_nccl_gin,
         dispatch_mode=resolved_dispatch_mode,
@@ -2396,6 +2410,7 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     ranks_per_node: Optional[int] = None,
     enable_nccl_gin: bool = False,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
@@ -2480,6 +2495,7 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=cluster_scale,
         ranks_per_node=ranks_per_node,
         enable_nccl_gin=enable_nccl_gin,
         dispatch_mode=dispatch_mode,

@@ -783,7 +783,17 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             raise TypeError(
                 f"{self._weight_format} frontend requires {self._inputs_type.__name__}."
             )
-        key = self._mega_compile_key()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        c = self.config
+        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+        max_active_clusters = get_stream_max_active_clusters(cluster_size)
+        key = (
+            *self._mega_compile_key(),
+            ("stream_max_active_clusters", max_active_clusters),
+        )
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -792,14 +802,12 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             return cached
 
         import cutlass.cute as cute
-        import cutlass.utils as cutlass_utils
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.megamoe_constants import (
             Fp8E8M0SfVecSize,
             SfPaddingBlock,
         )
 
         self._assert_mirrored_constants()
-        c = self.config
         if not c.swap_ab:
             # Redundant with config validation by design: never let a mutated
             # object silently select the ordinary FP8/native class.
@@ -809,10 +817,6 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             c.num_experts_per_rank,
             c.fc1_out,
             c.hidden,
-        )
-        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
         )
         token_padding_block = c.mma_tiler_mnk[1]
 
@@ -936,7 +940,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 tail_split_pairs=c.tail_split_pairs,
                 **self._kernel_extra_kwargs(),
             )
-            launch_clusters = max_active_clusters
+            launch_clusters = max(1, int(max_active_clusters * c.cluster_scale))
 
         mega = self._allocate_compiled_workspace(kernel)
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
@@ -1542,6 +1546,7 @@ def _resolve_hopper_mxfp4_mega_moe_config(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
@@ -1730,12 +1735,15 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
         routing_profile=routing_profile,
         # Placeholder valid for the M=128 base geometry; the requested h
         # block is applied together with the resolved geometry below.
         fc2_act_scale_k=cast(Literal[64, 128], _MXFP4_FC2_ACTIVATION_SCALE_K),
         split_reduce_tail=split_reduce_tail,
     )
+    if cluster_scale is not None:
+        resolved.pop("cluster_scale", None)
     if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
         # complete tactic (legacy 17/19-field inputs reset omitted strategies).
@@ -1802,6 +1810,7 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
@@ -1857,6 +1866,7 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=cluster_scale,
         routing_profile=routing_profile,
         fc2_act_scale_k=fc2_act_scale_k,
         dispatch_mode=dispatch_mode,

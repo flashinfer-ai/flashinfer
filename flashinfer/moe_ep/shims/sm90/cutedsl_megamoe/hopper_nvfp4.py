@@ -853,6 +853,7 @@ def _resolve_hopper_nvfp4_mega_moe_config(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     nvfp4_kperm: int = 64,
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
@@ -988,12 +989,15 @@ def _resolve_hopper_nvfp4_mega_moe_config(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
         nvfp4_kperm=nvfp4_kperm,
         routing_profile=routing_profile,
         # Placeholder valid for the M=128 base geometry; the requested h
         # block is applied together with the resolved geometry below.
         fc2_act_scale_k=64,
     )
+    if cluster_scale is not None:
+        resolved.pop("cluster_scale", None)
     if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
         # complete tactic (legacy 17/19-field inputs reset omitted strategies).
@@ -1088,6 +1092,7 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     nvfp4_kperm: int = 64,
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
@@ -1144,6 +1149,7 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=cluster_scale,
         nvfp4_kperm=nvfp4_kperm,
         nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap,
         routing_profile=routing_profile,

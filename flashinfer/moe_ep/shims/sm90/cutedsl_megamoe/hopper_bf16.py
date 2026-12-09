@@ -332,6 +332,10 @@ class MegaMoEHopperBf16Config:
             raise ValueError(
                 f"group_hint must be positive when set, got {self.group_hint}."
             )
+        if not 0 < self.cluster_scale <= 1:
+            raise ValueError(
+                f"cluster_scale must be in (0, 1]; got {self.cluster_scale}."
+            )
         if self.tail_split_pairs:
             token_cluster, weight_cluster = (cn, cm) if self.swap_ab else (cm, cn)
             if token_cluster != 2 or weight_cluster != 1:
@@ -610,7 +614,14 @@ class MegaMoEHopperBf16Frontend:
         )
 
     def _ensure_mega_compiled(self, inputs: MegaMoEHopperBf16Inputs) -> _CompiledMega:
-        key = self._mega_compile_key()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        c = self.config
+        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+        max_active_clusters = get_stream_max_active_clusters(cluster_size)
+        key = (*self._mega_compile_key(), ("stream_max_active_clusters", max_active_clusters))
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -619,26 +630,18 @@ class MegaMoEHopperBf16Frontend:
 
         import cutlass
         import cutlass.cute as cute
-        import cutlass.utils as cutlass_utils
 
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.megamoe_kernel_bf16 import (
             Sm90MegaMoEBf16Kernel,
             Sm90MegaMoESwapABBf16Kernel,
         )
 
-        c = self.config
         # static_expert_shape binds (experts, intermediate_gateup, hidden) at
         # codegen time and is REQUIRED by the BF16 mega kernel.
         static_expert_shape = (
             c.num_experts_per_rank,
             c.fc1_out,
             c.hidden,
-        )
-
-        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        # Driver recipe: occupancy-aware count from the DSL.
-        max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
         )
 
         # Keep the dispatch pool and scheduler on the physical token tile: M
@@ -1210,6 +1213,7 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperBf16SymmBuffer:
     """Allocate symmetric-heap inputs + combine staging for one SM90 BF16 session.
@@ -1348,6 +1352,8 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             knob_overrides.pop("group_hint", None)
         if tail_split_pairs is not None:
             knob_overrides.pop("tail_split_pairs", None)
+        if cluster_scale is not None:
+            knob_overrides.pop("cluster_scale", None)
 
     env_dispatch_mode = os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
     requested_dispatch_mode = (
@@ -1518,6 +1524,7 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
         dispatch_mode=resolved_dispatch_mode,
         push_compact_activation=push_compact_activation,
         push_data_pushers=push_data_pushers,

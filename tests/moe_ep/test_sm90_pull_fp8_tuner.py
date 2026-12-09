@@ -1370,3 +1370,134 @@ class TestHopperPushDispatchPolicy:
                 split_reduce_tail=True,
             )
 
+    def test_stream_max_active_clusters(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import cutlass.utils as cutlass_utils
+        import torch
+
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        seen = []
+
+        class _StreamAwareHw:
+            def __init__(self, device_id: int = 0):
+                self.device_id = device_id
+
+            def get_max_active_clusters(self, cluster_size: int, stream=None) -> int:
+                seen.append((self.device_id, cluster_size, stream))
+                return 96 // cluster_size if stream is not None else 132 // cluster_size
+
+        monkeypatch.setattr(cutlass_utils, "HardwareInfo", _StreamAwareHw)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+        monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0x1234)
+        assert get_stream_max_active_clusters(2) == 48
+        assert seen[-1][0] == 2 and seen[-1][1] == 2 and seen[-1][2] is not None
+
+        # Zero raw stream handle (default stream) skips stream arg.
+        monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0)
+        assert get_stream_max_active_clusters(1) == 132
+        assert seen[-1][2] is None
+
+        # Legacy 0-arg / 1-arg HardwareInfo doubles still work via TypeError fallback.
+        monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0x5678)
+        monkeypatch.setattr(
+            cutlass_utils,
+            "HardwareInfo",
+            lambda: SimpleNamespace(get_max_active_clusters=lambda cs: 64 // cs),
+        )
+        assert get_stream_max_active_clusters(2) == 32
+
+    def test_cluster_scale_forwarding_and_validation(self, monkeypatch):
+        import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner as mxfp4_tuner
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_bf16 import (
+            MegaMoEHopperBf16Config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
+            resolve_hopper_fp8_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_int4 import (
+            _resolve_hopper_int4_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+            _resolve_hopper_mxfp4_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_nvfp4 import (
+            _resolve_hopper_nvfp4_mega_moe_config,
+        )
+
+        monkeypatch.setattr(
+            mxfp4_tuner,
+            "_current_hopper_device_identity",
+            lambda: ("NVIDIA H200", (9, 0), 132),
+        )
+
+        # cluster_scale forwarding + validation across all Hopper precisions.
+        cfg_fp8 = resolve_hopper_fp8_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, fp8_scale_mode="blockwise", cluster_scale=0.5
+        )
+        assert cfg_fp8.cluster_scale == pytest.approx(0.5)
+        assert cfg_fp8.dispatch_mode == "push"
+
+        cfg_mx = _resolve_hopper_mxfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=0.5
+        )
+        assert cfg_mx.cluster_scale == pytest.approx(0.5)
+        cfg_mx_pull = _resolve_hopper_mxfp4_mega_moe_config(
+            128,
+            8,
+            8,
+            3072,
+            1024,
+            0,
+            8,
+            gate_up_clamp=10.0,
+            dispatch_mode="pull",
+            cluster_scale=0.5,
+        )
+        assert cfg_mx_pull.cluster_scale == pytest.approx(0.5)
+        assert cfg_mx_pull.dispatch_mode == "pull"
+
+        cfg_nv = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=0.5
+        )
+        assert cfg_nv.cluster_scale == pytest.approx(0.5)
+
+        cfg_int4 = _resolve_hopper_int4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, cluster_scale=0.5
+        )
+        assert cfg_int4.cluster_scale == pytest.approx(0.5)
+
+        for bad in (0.0, -0.25, 1.25):
+            with pytest.raises(ValueError, match="cluster_scale"):
+                resolve_hopper_fp8_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, cluster_scale=bad
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                MegaMoEHopperBf16Config(
+                    rank=0,
+                    world_size=8,
+                    num_tokens_per_rank=8,
+                    num_topk=8,
+                    num_total_experts=128,
+                    hidden=3072,
+                    intermediate=1024,
+                    cluster_scale=bad,
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                _resolve_hopper_mxfp4_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=bad
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                _resolve_hopper_nvfp4_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=bad
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                _resolve_hopper_int4_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, cluster_scale=bad
+                )
+
