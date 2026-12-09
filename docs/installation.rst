@@ -206,13 +206,21 @@ A source build also needs:
    .. code-block:: bash
 
        python -c 'import torch; print("torch==" + torch.__version__.split("+")[0])' > /tmp/torch-pin.txt
-       # CUDA 13.0; for CUDA 12.9 use "cuda-python==12.9"
+       # CUDA 13.0; for CUDA 12.9 use "cuda-python==12.9" and "nvidia-cutlass-dsl==4.8.0"
        python -m pip install -c /tmp/torch-pin.txt \
            -r requirements.txt \
            -r requirements-test.txt \
            "cuda-python==13.0" \
+           "nvidia-cutlass-dsl[cu13]==4.8.0" \
            build wheel pytest pytest-xdist responses scipy
        python -m pip install --no-build-isolation -e . -v
+
+   .. note::
+      This version of the guide pins ``nvidia-cutlass-dsl`` to 4.8.0, the
+      version CI used when it was written. ``requirements.txt`` accepts newer
+      releases, which some tests may not support yet. To match CI, use the
+      ``ci_image_specifier`` for ``nvidia-cutlass-dsl`` in
+      ``ci/cuda-versions.json``.
 
    ``--no-build-isolation`` keeps pip from resolving build dependencies such
    as ``torch`` from PyPI, which could pull in a build for a different CUDA
