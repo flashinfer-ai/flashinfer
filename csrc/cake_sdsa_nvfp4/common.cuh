@@ -32,13 +32,6 @@
 #include <unordered_map>
 #include <utility>
 
-#if !defined(__CUDACC_VER_MAJOR__) || \
-    (__CUDACC_VER_MAJOR__ < 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ < 4))
-// The kernels dequantize NVFP4 with mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4, which needs the
-// CUDA 13.4 assembler. flashinfer.cake_sdsa_nvfp4 runs every call on trtllm-gen without it.
-#error "The SDSA NVFP4 core-attention kernels need CUDA 13.4 or newer"
-#endif
-
 namespace flashinfer {
 namespace sdsa_nvfp4 {
 

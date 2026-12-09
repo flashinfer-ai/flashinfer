@@ -27,9 +27,16 @@ from flashinfer.sdsa import core_attention as core
 from flashinfer.sdsa import core_attention_nvfp4
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="SDSA NVFP4 core attention is tested on compute capability 10.x",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="SDSA NVFP4 core attention is tested on compute capability 9.0 and 10.x",
 )
+
+
+def _needs_trtllm_gen():
+    if torch.cuda.get_device_capability()[0] == 9:
+        pytest.skip("compute capability 9.0 has no trtllm-gen")
+
 
 PAGE, TOP_K, HEAD_DIM, HEADS = 64, 2048, 256, 32
 PAGE_BYTES = 2 * PAGE * 144
@@ -245,9 +252,10 @@ def _target_module():
     if target is None:
         pytest.skip("no Cake SDSA NVFP4 kernels for this device")
     if cake.module(target) is None:
-        pytest.skip(
-            f"the Cake SDSA NVFP4 kernels need CUDA {cake.REQUIRED_CUDA_TOOLKIT}"
-        )
+        required = cake.REQUIRED_CUDA_TOOLKIT.get(target)
+        if required is None:
+            pytest.fail(f"the Cake SDSA NVFP4 kernels for {target} failed to build")
+        pytest.skip(f"the Cake SDSA NVFP4 kernels need CUDA {required}")
     return target
 
 
@@ -467,6 +475,7 @@ def test_kernel_prefill_sm103_dequant_bit_exact():
 def test_trtllm_gen(case):
     """The trtllm-gen path in the smallest workspace, which splits these calls
     into groups and launches; it leaves the workspace head zero."""
+    _needs_trtllm_gen()
     a = make_inputs(case)
     workspace = _workspace(torch.cuda.current_device())[: core.MIN_WORKSPACE_BYTES]
     assert_close(case, a, _run_trtllm_gen(a, workspace))
@@ -484,7 +493,12 @@ def test_trtllm_gen_sliced_cache():
     )
     backing[3:].copy_(cache)
     sliced = dict(a, kv_cache=backing[3:])
-    for run in (_run_trtllm_gen, _run):
+    runs = (
+        (_run,)
+        if torch.cuda.get_device_capability()[0] == 9
+        else (_run_trtllm_gen, _run)
+    )
+    for run in runs:
         expected = run(a).clone()
         torch.testing.assert_close(run(sliced), expected, rtol=0, atol=0)
 
@@ -493,6 +507,7 @@ def test_trtllm_gen_sliced_cache():
 def test_other_heads_same_as_trtllm(heads):
     """Calls of other than 32 heads run on trtllm-gen: the same bits as its
     path."""
+    _needs_trtllm_gen()
     case = decode(5, 4, 30000)
     a = make_inputs(case, heads=heads)
     routed = _run(a).clone()
@@ -512,6 +527,8 @@ def test_cuda_graph(heads, warm_on_capture_stream):
     On trtllm-gen, a capture reuses the index tensors of an eager call on its
     stream, and builds its own after an eager call on another stream."""
     _target_module()
+    if heads != HEADS:
+        _needs_trtllm_gen()
     # No graph of an earlier test is alive: start from empty index caches.
     core._RECENT_INDICES.clear()
     core._CAPTURED_INDICES.clear()
@@ -568,3 +585,123 @@ def test_routed_kernels_fit_min_workspace():
             need = _kernel_workspace_bytes(target, kernel)
             assert need >= 0, kernel
             assert core.ZEROED_WORKSPACE_BYTES + need <= core.MIN_WORKSPACE_BYTES
+
+
+def _sm90():
+    target = _target_module()
+    if target != "sm90":
+        pytest.skip("the sm90 kernels are tested on compute capability 9.0")
+    return target
+
+
+@pytest.mark.parametrize(
+    "heads, top_k, case",
+    [
+        (4, TOP_K, decode(3, 2, 30000)),
+        (8, TOP_K, prefill(1, 600, 8192)),
+        (16, 1024, decode(4, 1, 1000)),
+        # more rows than one padded piece: 2048-row pieces, then a 4-row one
+        # on a decode kernel
+        (16, TOP_K, prefill(1, 4100, 0)),
+    ],
+)
+def test_sm90_padded(heads, top_k, case):
+    """Compute capability 9.0 has no trtllm-gen: calls of fewer heads or keys
+    run on its kernels, padded to 32 heads and 2048 keys; more heads raise."""
+    _sm90()
+    a = make_inputs(case, heads=heads)
+    a["positions"] = a["positions"][:, :top_k].contiguous()
+    assert_close(case, a, _run(a))
+    with pytest.raises(ValueError, match="compute capability 9.0"):
+        _run(make_inputs(decode(1, 1, 1000), heads=40))
+
+
+@pytest.mark.parametrize(
+    "case, requests_per_pass",
+    [
+        # 3 requests of 132K tokens: one or two per pass (the kernel's smallest
+        # workspace holds one request of 128K tokens)
+        (prefill(3, 1000, 131072), 1),
+        (prefill(3, 1000, 131072), 2),
+        # requests whose quads do not all fit: their rows run in chunks
+        (prefill(2, 4095, 131072, omega=1.0), 0),
+    ],
+    ids=["one-per-pass", "two-per-pass", "row-chunks"],
+)
+def test_kernel_prefill_sm90_workspace(case, requests_per_pass):
+    """The sm90 prefill kernel in a workspace that splits the call into passes
+    (or its requests' rows into chunks), with -1 block-table padding, gives the
+    same bits as in a large one, eager and in a replayed CUDA graph."""
+    target = _sm90()
+    a = make_inputs(case)
+    # block-table padding of -1 (page 0 is no request's): converted, never read
+    a["block_table"][a["block_table"] == 0] = -1
+    args = (a["query"], a["kv_cache"], a["positions"], a["block_table"])
+    scratch = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
+    counters = 256 << 10
+    request = a["block_table"].shape[1] * PAGE * 512
+    quad = 130 * PAGE * 5 + 4
+    quads = -(-case[2] // 4)
+    if requests_per_pass:
+        size = counters + requests_per_pass * (request + quads * quad) + 4096
+    else:  # one request's pages and a quarter of its quads
+        size = counters + request + quads // 4 * quad + 4096
+
+    def run(size):
+        out = torch.full_like(a["query"], float("nan"), dtype=torch.bfloat16)
+        cake.run(target, "prefill", *args, scratch[:size], BMM1, BMM2, out)
+        return out
+
+    large = run(scratch.numel())
+    small = run(size)
+    torch.cuda.synchronize()
+    assert_close(case, a, large)
+    torch.testing.assert_close(small, large, rtol=0, atol=0)
+    again = torch.full_like(small, float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cake.run(target, "prefill", *args, scratch[:size], BMM1, BMM2, again)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(again, large, rtol=0, atol=0)
+
+
+def test_sm90_padded_cuda_graph():
+    """A padded call after calls of other head counts and top_k on one
+    workspace, captured and replayed with new inputs, gives the eager bits."""
+    _sm90()
+    for heads, top_k in ((16, TOP_K), (HEADS, TOP_K), (4, 512)):
+        a = make_inputs(decode(4, 2, 400), heads=heads)
+        a["positions"] = a["positions"][:, :top_k].contiguous()
+        _run(a)
+    case = decode(6, 2, 20000)
+    a = make_inputs(case, heads=8, seed=1)
+    out = torch.empty(a["query"].shape, dtype=torch.bfloat16, device="cuda")
+    workspace = _workspace(torch.cuda.current_device())
+
+    def call():
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            a["positions"],
+            a["block_table"],
+            workspace,
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            out=out,
+        )
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    b = make_inputs(case, heads=8, seed=2)
+    for name in ("query", "kv_cache", "positions", "block_table"):
+        a[name].copy_(b[name])
+    graph.replay()
+    torch.cuda.synchronize()
+    replayed = out.clone()
+    call()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(replayed, out, rtol=0, atol=0)
+    assert_close(case, b, replayed)
