@@ -201,7 +201,20 @@ def test_ptx_wrong_length_hint_rejected_on_warm_call(monkeypatch):
     def launch(hint):
         with host_cu_seqlens_scope(hint):
             return _launch_ptx_kda(
-                q, q, q, q, beta, a_log, a_log, 1.0, None, False, -5.0, cu, None, workspace
+                q,
+                q,
+                q,
+                q,
+                beta,
+                a_log,
+                a_log,
+                1.0,
+                None,
+                False,
+                -5.0,
+                cu,
+                None,
+                workspace,
             )
 
     with pytest.raises(ValueError, match="cu_seqlens_host has 4 entries"):
