@@ -119,16 +119,22 @@ __device__ __forceinline__ void mbarrier_arrive(int mbar_addr) {
 
 
 
-__device__ __forceinline__ void tmem_st_x16_f32(int tmem_addr, const float* src) {
+__device__ __forceinline__ void tmem_st_x32_f32(int tmem_addr, const float* src) {
     asm volatile(
-        "tcgen05.st.sync.aligned.32x32b.x16.b32"
+        "tcgen05.st.sync.aligned.32x32b.x32.b32"
         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8,"
-        "  %9, %10, %11, %12, %13, %14, %15, %16};"
+        "  %9, %10, %11, %12, %13, %14, %15, %16,"
+        "  %17, %18, %19, %20, %21, %22, %23, %24,"
+        "  %25, %26, %27, %28, %29, %30, %31, %32};"
         :: "r"(tmem_addr),
            "f"(src[0]),  "f"(src[1]),  "f"(src[2]),  "f"(src[3]),
            "f"(src[4]),  "f"(src[5]),  "f"(src[6]),  "f"(src[7]),
            "f"(src[8]),  "f"(src[9]),  "f"(src[10]), "f"(src[11]),
-           "f"(src[12]), "f"(src[13]), "f"(src[14]), "f"(src[15]));
+           "f"(src[12]), "f"(src[13]), "f"(src[14]), "f"(src[15]),
+           "f"(src[16]), "f"(src[17]), "f"(src[18]), "f"(src[19]),
+           "f"(src[20]), "f"(src[21]), "f"(src[22]), "f"(src[23]),
+           "f"(src[24]), "f"(src[25]), "f"(src[26]), "f"(src[27]),
+           "f"(src[28]), "f"(src[29]), "f"(src[30]), "f"(src[31]));
 }
 
 
@@ -233,20 +239,6 @@ __device__ __forceinline__ void tma_4d_gmem2smem_cta2(
 
 
 
-__device__ __forceinline__ void tmem_ld_x16(float* dst, int tmem_addr) {
-    asm volatile(
-        "tcgen05.ld.sync.aligned.32x32b.x16.b32"
-        " {%0, %1, %2, %3, %4, %5, %6, %7,"
-        "  %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
-        : "=f"(dst[0]),  "=f"(dst[1]),  "=f"(dst[2]),  "=f"(dst[3]),
-          "=f"(dst[4]),  "=f"(dst[5]),  "=f"(dst[6]),  "=f"(dst[7]),
-          "=f"(dst[8]),  "=f"(dst[9]),  "=f"(dst[10]), "=f"(dst[11]),
-          "=f"(dst[12]), "=f"(dst[13]), "=f"(dst[14]), "=f"(dst[15])
-        : "r"(tmem_addr));
-}
-
-
-
 __device__ __forceinline__ void tmem_ld_x4(float* dst, int tmem_addr) {
     asm volatile(
         "tcgen05.ld.sync.aligned.32x32b.x4.b32"
@@ -259,7 +251,7 @@ __device__ __forceinline__ void tmem_ld_x4(float* dst, int tmem_addr) {
 extern "C" {
 
 __global__ __launch_bounds__(384) __cluster_dims__(2,1,1) void
-kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k_nope, const __grid_constant__ CUtensorMap tmap_k_rope, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ O, float* __restrict__ partial_lse, int* __restrict__ seq_lens_kv, int* __restrict__ page_table, float* __restrict__ sinks, float softmax_scale_log2, float bmm2_scale, int num_split, int total_work_items, int max_pages_per_seq, int enable_sink, int q_len, int page_shift)
+kernel_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k_nope, const __grid_constant__ CUtensorMap tmap_k_rope, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ O, int* __restrict__ seq_lens_kv, int* __restrict__ page_table, float* __restrict__ sinks, float softmax_scale_log2, float bmm2_scale, int num_split, int total_work_items, int max_pages_per_seq, int enable_sink, int q_len, int page_shift)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -278,16 +270,16 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
     #define q_full_addr (mbar_base + 0)
     #define q_empty_addr (mbar_base + 8)
     #define kv_full_addr (mbar_base + 16)
-    #define kv_empty_addr (mbar_base + 136)
-    #define s_full_addr (mbar_base + 256)
-    #define s_empty_addr (mbar_base + 272)
-    #define p_full_addr (mbar_base + 288)
-    #define p_empty_addr (mbar_base + 304)
-    #define o_empty_addr (mbar_base + 320)
-    #define stats_addr (mbar_base + 328)
-    #define stats_empty_addr (mbar_base + 344)
-    #define o_full_addr (mbar_base + 360)
-    #define tmem_dealloc_peer_addr (mbar_base + 368)
+    #define kv_empty_addr (mbar_base + 152)
+    #define s_full_addr (mbar_base + 288)
+    #define s_empty_addr (mbar_base + 304)
+    #define p_full_addr (mbar_base + 320)
+    #define p_empty_addr (mbar_base + 328)
+    #define o_empty_addr (mbar_base + 336)
+    #define stats_addr (mbar_base + 344)
+    #define stats_empty_addr (mbar_base + 360)
+    #define o_full_addr (mbar_base + 376)
+    #define tmem_dealloc_peer_addr (mbar_base + 384)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -305,8 +297,8 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
     const int smem_kv_addr = smem + 74752;
     __nv_bfloat16* smem_v = reinterpret_cast<__nv_bfloat16*>(smem_raw + 74752);
     const int smem_v_addr = smem + 74752;
-    __nv_bfloat16* smem_p = reinterpret_cast<__nv_bfloat16*>(smem_raw + 197632);
-    const int smem_p_addr = smem + 197632;
+    __nv_bfloat16* smem_p = reinterpret_cast<__nv_bfloat16*>(smem_raw + 214016);
+    const int smem_p_addr = smem + 214016;
     float* smem_softmax_exchange = reinterpret_cast<float*>(smem_raw + 230400);
     const int smem_softmax_exchange_addr = smem + 230400;
     float* smem_epilogue_exchange = reinterpret_cast<float*>(smem_raw + 230912);
@@ -322,7 +314,14 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
     if (warp == 10) {
         if (cluster_id < (unsigned int)total_work_items) {
             if (elect_sync()) {
-                unsigned int hint_batch = cluster_id / (unsigned int)num_split;
+                int hb_i = 0;
+                int hs_i = 0;
+                unsigned int pair_idx = (unsigned int)(int)cluster_id / (unsigned int)q_len;
+                unsigned int q_tok = (unsigned int)(int)cluster_id % (unsigned int)q_len;
+                unsigned int req = pair_idx / (unsigned int)num_split;
+                hs_i = (int)(pair_idx % (unsigned int)num_split);
+                hb_i = (int)(req * (unsigned int)q_len + q_tok);
+                unsigned int hint_batch = (unsigned int)hb_i;
                 unsigned int hint_request = hint_batch / (unsigned int)q_len;
                 asm volatile("prefetch.global.L2 [%0];" :: "l"((uint64_t)(seq_lens_kv + hint_request)));
                 if (max_pages_per_seq > 0) {
@@ -342,7 +341,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
         }
     }
 
-    // Mbarrier init (47 barriers at smem_raw[0..376))
+    // Mbarrier init (49 barriers at smem_raw[0..392))
 
     if (warp == 0) {
         uint32_t leader = elect_sync();
@@ -352,7 +351,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             // q_empty: 1 barriers, init_count=1
             mbarrier_init(smem + 8, 1);
             // --- pipeline 'kv_pipe' ---
-            // kv_full: 15 barriers, init_count=1
+            // kv_full: 17 barriers, init_count=1
             mbarrier_init(smem + 16, 1);
             mbarrier_init(smem + 24, 1);
             mbarrier_init(smem + 32, 1);
@@ -368,9 +367,9 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             mbarrier_init(smem + 112, 1);
             mbarrier_init(smem + 120, 1);
             mbarrier_init(smem + 128, 1);
-            // kv_empty: 15 barriers, init_count=1
             mbarrier_init(smem + 136, 1);
             mbarrier_init(smem + 144, 1);
+            // kv_empty: 17 barriers, init_count=1
             mbarrier_init(smem + 152, 1);
             mbarrier_init(smem + 160, 1);
             mbarrier_init(smem + 168, 1);
@@ -384,30 +383,32 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             mbarrier_init(smem + 232, 1);
             mbarrier_init(smem + 240, 1);
             mbarrier_init(smem + 248, 1);
-            // s_full: 2 barriers, init_count=1
             mbarrier_init(smem + 256, 1);
             mbarrier_init(smem + 264, 1);
+            mbarrier_init(smem + 272, 1);
+            mbarrier_init(smem + 280, 1);
+            // s_full: 2 barriers, init_count=1
+            mbarrier_init(smem + 288, 1);
+            mbarrier_init(smem + 296, 1);
             // s_empty: 2 barriers, init_count=256
-            mbarrier_init(smem + 272, 256);
-            mbarrier_init(smem + 280, 256);
-            // p_full: 2 barriers, init_count=256
-            mbarrier_init(smem + 288, 256);
-            mbarrier_init(smem + 296, 256);
-            // p_empty: 2 barriers, init_count=1
-            mbarrier_init(smem + 304, 1);
-            mbarrier_init(smem + 312, 1);
-            // o_empty: 1 barriers, init_count=256
+            mbarrier_init(smem + 304, 256);
+            mbarrier_init(smem + 312, 256);
+            // p_full: 1 barriers, init_count=256
             mbarrier_init(smem + 320, 256);
+            // p_empty: 1 barriers, init_count=1
+            mbarrier_init(smem + 328, 1);
+            // o_empty: 1 barriers, init_count=256
+            mbarrier_init(smem + 336, 256);
             // stats: 2 barriers, init_count=128
-            mbarrier_init(smem + 328, 128);
-            mbarrier_init(smem + 336, 128);
-            // stats_empty: 2 barriers, init_count=128
             mbarrier_init(smem + 344, 128);
             mbarrier_init(smem + 352, 128);
+            // stats_empty: 2 barriers, init_count=128
+            mbarrier_init(smem + 360, 128);
+            mbarrier_init(smem + 368, 128);
             // o_full: 1 barriers, init_count=1
-            mbarrier_init(smem + 360, 1);
+            mbarrier_init(smem + 376, 1);
             // tmem_dealloc_peer: 1 barriers, init_count=32
-            mbarrier_init(smem + 368, 32);
+            mbarrier_init(smem + 384, 32);
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
     }
@@ -416,9 +417,9 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 
     // TMEM alloc (512 columns, 512 used)
-    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 376);
+    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 392);
     if (warp == 0) {
-        int _tmem_hold = smem + 376;
+        int _tmem_hold = smem + 392;
         asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_hold), "r"(512) : "memory");
         __syncwarp();
         asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
@@ -444,8 +445,13 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             int softmax_tile_cursor = 0;
             #pragma unroll 1
             for (unsigned int work_idx = cluster_id; work_idx < total_work_items; work_idx += num_clusters) {
-                int batch_idx = work_idx / (unsigned int)num_split;
-                int split_idx = work_idx % (unsigned int)num_split;
+                int batch_idx = 0;
+                int split_idx = 0;
+                unsigned int pair_idx_1 = (unsigned int)work_idx / (unsigned int)q_len;
+                unsigned int q_tok_1 = (unsigned int)work_idx % (unsigned int)q_len;
+                unsigned int req_1 = pair_idx_1 / (unsigned int)num_split;
+                split_idx = (int)(pair_idx_1 % (unsigned int)num_split);
+                batch_idx = (int)(req_1 * (unsigned int)q_len + q_tok_1);
                 int drp_request = 0;
                 int seqlen_kv_b = 0;
                 drp_request = (int)((unsigned int)batch_idx / (unsigned int)q_len);
@@ -651,9 +657,8 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                     asm volatile("tcgen05.fence::before_thread_sync;");
                     mbarrier_arrive(stats_addr + ((int)((unsigned int)(softmax_tile_cursor + tile) % 2)) * 8);
-                    int _stage_p_empty = (int)((unsigned int)(softmax_tile_cursor + tile) % 2);
-                    int _parity_p_empty = (int)((unsigned int)(softmax_tile_cursor + tile) / 2 % 2) ^ 1;
-                    mbarrier_wait(p_empty_addr + (_stage_p_empty) * 8, _parity_p_empty);
+                    int _parity_p_empty = (int)((unsigned int)(softmax_tile_cursor + tile) % 2) ^ 1;
+                    mbarrier_wait(p_empty_addr, _parity_p_empty);
                     const int p_row = my_row;
                     alignas(8) unsigned int _tmem_load_0_bf16[32];
                     #pragma unroll
@@ -664,7 +669,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     #pragma unroll
                     for (int ps_local = 0; ps_local < 2; ps_local++) {
                         int ps = n_half * 2 + ps_local;
-                        int p_stage = phase * 4 + ps;
+                        int p_stage = ps;
                         int p_base_smem = smem_p_addr + (unsigned int)(p_stage * 4096);
                         #pragma unroll
                         for (int vec = 0; vec < 4; vec++) {
@@ -679,7 +684,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
                         "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
-                        :: "r"(p_full_addr + ((int)((unsigned int)(softmax_tile_cursor + tile) % 2)) * 8), "r"(0) : "memory");
+                        :: "r"(p_full_addr), "r"(0) : "memory");
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                     asm volatile(
                         "{\n\t"
@@ -704,12 +709,21 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             const int n_half_1 = warp % 4 / 2;
             const int my_row_1 = tmem_row_base_1 + lane;
             const int corr_row = warp % 4 * 32 << 16;
+            float direct_sink = 0.0f;
+            if (enable_sink != 0) {
+                direct_sink = sinks[cta_rank * 64 + my_row_1];
+            }
             int correction_tile_cursor = 0;
             unsigned int _phase_o_full_0 = 0;
             #pragma unroll 1
             for (unsigned int work_idx_1 = cluster_id; work_idx_1 < total_work_items; work_idx_1 += num_clusters) {
-                int batch_idx_1 = work_idx_1 / (unsigned int)num_split;
-                int split_idx_1 = work_idx_1 % (unsigned int)num_split;
+                int batch_idx_1 = 0;
+                int split_idx_1 = 0;
+                unsigned int pair_idx_2 = (unsigned int)work_idx_1 / (unsigned int)q_len;
+                unsigned int q_tok_2 = (unsigned int)work_idx_1 % (unsigned int)q_len;
+                unsigned int req_2 = pair_idx_2 / (unsigned int)num_split;
+                split_idx_1 = (int)(pair_idx_2 % (unsigned int)num_split);
+                batch_idx_1 = (int)(req_2 * (unsigned int)q_len + q_tok_2);
                 int drp_request_1 = 0;
                 int seqlen_kv_b_1 = 0;
                 drp_request_1 = (int)((unsigned int)batch_idx_1 / (unsigned int)q_len);
@@ -726,8 +740,6 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                 if (num_kv_tiles_1 <= 0) {
                     int empty_head = cta_rank * 64 + my_row_1;
                     int empty_stat = (batch_idx_1 * 128 + empty_head) * num_split + split_idx_1;
-                    float empty_lse = -CUDART_INF_F;
-                    *(reinterpret_cast<float*>(partial_lse + empty_stat) + (0)) = empty_lse;
                     alignas(8) float zero_o[16];
                     #pragma unroll
                     for (int z = 0; z < 16; z++) {
@@ -819,15 +831,19 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                                 for (int acc_stage_1 = 0; acc_stage_1 < 2; acc_stage_1++) {
                                     int o_base = taddr + 128 + (unsigned int)(acc_stage_1 * 128) + (unsigned int)(vs_local_1 * 64) + (unsigned int)corr_row;
                                     #pragma unroll
-                                    for (int c_1 = 0; c_1 < 64; c_1 += 16) {
-                                        alignas(8) float _tmem_load_2[16];
-                                        tmem_ld_x16(&_tmem_load_2[0], o_base + c_1);
+                                    for (int c_1 = 0; c_1 < 64; c_1 += 32) {
+                                        alignas(8) float _tmem_load_2[32];
+                                        asm volatile(
+                                            "tcgen05.ld.sync.aligned.32x32b.x32.b32"
+                                            " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
+                                            : "=f"(_tmem_load_2[0]), "=f"(_tmem_load_2[1]), "=f"(_tmem_load_2[2]), "=f"(_tmem_load_2[3]), "=f"(_tmem_load_2[4]), "=f"(_tmem_load_2[5]), "=f"(_tmem_load_2[6]), "=f"(_tmem_load_2[7]), "=f"(_tmem_load_2[8]), "=f"(_tmem_load_2[9]), "=f"(_tmem_load_2[10]), "=f"(_tmem_load_2[11]), "=f"(_tmem_load_2[12]), "=f"(_tmem_load_2[13]), "=f"(_tmem_load_2[14]), "=f"(_tmem_load_2[15]), "=f"(_tmem_load_2[16]), "=f"(_tmem_load_2[17]), "=f"(_tmem_load_2[18]), "=f"(_tmem_load_2[19]), "=f"(_tmem_load_2[20]), "=f"(_tmem_load_2[21]), "=f"(_tmem_load_2[22]), "=f"(_tmem_load_2[23]), "=f"(_tmem_load_2[24]), "=f"(_tmem_load_2[25]), "=f"(_tmem_load_2[26]), "=f"(_tmem_load_2[27]), "=f"(_tmem_load_2[28]), "=f"(_tmem_load_2[29]), "=f"(_tmem_load_2[30]), "=f"(_tmem_load_2[31])
+                                            : "r"(o_base + c_1));
                                         asm volatile("tcgen05.wait::ld.sync.aligned;");
                                         const float2 _scale2_2 = {acc_scale_1, acc_scale_1};
                                         #pragma unroll
-                                        for (int _ls = 0; _ls < 8; _ls++)
+                                        for (int _ls = 0; _ls < 16; _ls++)
                                             mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(_tmem_load_2)[_ls], _scale2_2);
-                                        tmem_st_x16_f32(o_base + c_1, _tmem_load_2);
+                                        tmem_st_x32_f32(o_base + c_1, _tmem_load_2);
                                     }
                                 }
                             }
@@ -856,13 +872,21 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                 float _log2_3;
                 asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(_log2_3) : "f"(final_sum_val));
                 float lse_log2 = __fmaf_rn(final_max_val, softmax_scale_log2, _log2_3);
-                *(reinterpret_cast<float*>(partial_lse + stat_offset) + (0)) = lse_log2;
+                float direct_sink_scale = 1.0f;
+                if (enable_sink != 0) {
+                    float _exp2_5 = approx_exp2(__fmaf_rn(direct_sink, 1.442695f, -lse_log2));
+                    float _rcp_4 = approx_rcp(1.0f + _exp2_5);
+                    direct_sink_scale = _rcp_4;
+                }
                 mbarrier_wait(o_full_addr, _phase_o_full_0);
                 _phase_o_full_0 ^= 1;
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 int o_offset = stat_offset * 512;
                 int stage_last = (((unsigned int)work_idx_1 + (unsigned int)num_clusters >= (unsigned int)total_work_items) ? 1 : 0);
                 float output_scale = bmm2_scale;
+                if (enable_sink != 0) {
+                    output_scale = output_scale * direct_sink_scale;
+                }
                 unsigned int stage_base = smem_ostage_addr + (unsigned int)(my_row_1 * 1040 + n_half_1 * 256);
                 float stage_o_scale = inv_sum * output_scale;
                 if (stage_last != 0) {
@@ -884,10 +908,10 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                                 #pragma unroll
                                 for (int j = 0; j < 32; j += 16) {
                                     alignas(8) float _scaled_0[16];
-                                    const float2 _scale2_4 = {stage_o_scale, stage_o_scale};
+                                    const float2 _scale2_6 = {stage_o_scale, stage_o_scale};
                                     #pragma unroll
                                     for (int _ls = 0; _ls < 8; _ls++)
-                                        reinterpret_cast<float2*>(_scaled_0)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>((_tmem_load_3 + j))[_ls], _scale2_4);
+                                        reinterpret_cast<float2*>(_scaled_0)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>((_tmem_load_3 + j))[_ls], _scale2_6);
                                     alignas(8) unsigned int _packed_1[8];
                                     #pragma unroll
                                     for (int _lp = 0; _lp < 1; _lp++) {
@@ -958,10 +982,10 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                                 #pragma unroll
                                 for (int j_1 = 0; j_1 < 32; j_1 += 16) {
                                     alignas(8) float _scaled_0_1[16];
-                                    const float2 _scale2_5 = {stage_o_scale, stage_o_scale};
+                                    const float2 _scale2_7 = {stage_o_scale, stage_o_scale};
                                     #pragma unroll
                                     for (int _ls = 0; _ls < 8; _ls++)
-                                        reinterpret_cast<float2*>(_scaled_0_1)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>((_tmem_load_3_1 + j_1))[_ls], _scale2_5);
+                                        reinterpret_cast<float2*>(_scaled_0_1)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>((_tmem_load_3_1 + j_1))[_ls], _scale2_7);
                                     alignas(8) unsigned int _packed_1_1[8];
                                     #pragma unroll
                                     for (int _lp = 0; _lp < 1; _lp++) {
@@ -1004,10 +1028,10 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                                         _packed_1_1[_lp + 7] = *(uint32_t*)&_bf2;
                                     }
                                     {
-                                        const unsigned* _raw_stv8_6 = reinterpret_cast<const unsigned*>(_packed_1_1);
+                                        const unsigned* _raw_stv8_8 = reinterpret_cast<const unsigned*>(_packed_1_1);
                                         asm volatile(
                                             "st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
-                                            :: "l"((void*)(O + (gmem_base_1 + j_1))), "r"(_raw_stv8_6[0]), "r"(_raw_stv8_6[1]), "r"(_raw_stv8_6[2]), "r"(_raw_stv8_6[3]), "r"(_raw_stv8_6[4]), "r"(_raw_stv8_6[5]), "r"(_raw_stv8_6[6]), "r"(_raw_stv8_6[7]) : "memory");
+                                            :: "l"((void*)(O + (gmem_base_1 + j_1))), "r"(_raw_stv8_8[0]), "r"(_raw_stv8_8[1]), "r"(_raw_stv8_8[2]), "r"(_raw_stv8_8[3]), "r"(_raw_stv8_8[4]), "r"(_raw_stv8_8[5]), "r"(_raw_stv8_8[6]), "r"(_raw_stv8_8[7]) : "memory");
                                     }
                                 }
                             }
@@ -1044,10 +1068,10 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                             : "=r"(*reinterpret_cast<uint32_t*>(&_staged[4])), "=r"(*reinterpret_cast<uint32_t*>(&_staged[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&_staged[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&_staged[(4) + 3]))
                             : "r"(stage_addr + (unsigned int)stage_hi));
                         {
-                            const unsigned* _raw_stv8_7 = reinterpret_cast<const unsigned*>(_staged);
+                            const unsigned* _raw_stv8_9 = reinterpret_cast<const unsigned*>(_staged);
                             asm volatile(
                                 "st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
-                                :: "l"((void*)(O + (stage_o_row0 + i_1 * stage_o_step + lane * 16))), "r"(_raw_stv8_7[0]), "r"(_raw_stv8_7[1]), "r"(_raw_stv8_7[2]), "r"(_raw_stv8_7[3]), "r"(_raw_stv8_7[4]), "r"(_raw_stv8_7[5]), "r"(_raw_stv8_7[6]), "r"(_raw_stv8_7[7]) : "memory");
+                                :: "l"((void*)(O + (stage_o_row0 + i_1 * stage_o_step + lane * 16))), "r"(_raw_stv8_9[0]), "r"(_raw_stv8_9[1]), "r"(_raw_stv8_9[2]), "r"(_raw_stv8_9[3]), "r"(_raw_stv8_9[4]), "r"(_raw_stv8_9[5]), "r"(_raw_stv8_9[6]), "r"(_raw_stv8_9[7]) : "memory");
                         }
                     }
                 }
@@ -1068,8 +1092,13 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             unsigned int _phase_o_empty_0 = 1;
             #pragma unroll 1
             for (unsigned int work_idx_2 = cluster_id; work_idx_2 < total_work_items; work_idx_2 += num_clusters) {
-                int batch_idx_2 = work_idx_2 / (unsigned int)num_split;
-                int split_idx_2 = work_idx_2 % (unsigned int)num_split;
+                int batch_idx_2 = 0;
+                int split_idx_2 = 0;
+                unsigned int pair_idx_3 = (unsigned int)work_idx_2 / (unsigned int)q_len;
+                unsigned int q_tok_3 = (unsigned int)work_idx_2 % (unsigned int)q_len;
+                unsigned int req_3 = pair_idx_3 / (unsigned int)num_split;
+                split_idx_2 = (int)(pair_idx_3 % (unsigned int)num_split);
+                batch_idx_2 = (int)(req_3 * (unsigned int)q_len + q_tok_3);
                 int drp_request_2 = 0;
                 int seqlen_kv_b_2 = 0;
                 drp_request_2 = (int)((unsigned int)batch_idx_2 / (unsigned int)q_len);
@@ -1140,7 +1169,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     :: "r"(_mma_a_lo_0), "r"(_mma_b_lo_0), "r"((tmem_tmem_scratch + (score_col))), "r"(((n == 0) ? 0 : 1)) : "memory");
                             elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
                             mma_kv_stage += 1;
-                            if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
+                            if (mma_kv_stage == 17) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                         }
                         mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
                         asm volatile("tcgen05.fence::after_thread_sync;");
@@ -1183,18 +1212,17 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                         elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
                         elect_commit_cg2_multicast(s_full_addr + ((int)((unsigned int)(mma_tile_cursor + tile_2) % 2)) * 8, (uint16_t)(3));
                         mma_kv_stage += 1;
-                        if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
+                        if (mma_kv_stage == 17) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                         if (tile_2 > 0) {
                             int prev_pipeline_tile = pipeline_tile_2 - 1;
                             int prev_phase = prev_pipeline_tile % 2;
                             mbarrier_wait(o_empty_addr, _phase_o_empty_0);
                             _phase_o_empty_0 ^= 1;
-                            int _stage_p_full = (int)((unsigned int)(mma_tile_cursor + tile_2 - 1) % 2);
-                            int _parity_p_full = (int)((unsigned int)(mma_tile_cursor + tile_2 - 1) / 2 % 2);
-                            mbarrier_wait(p_full_addr + (_stage_p_full) * 8, _parity_p_full);
+                            int _parity_p_full = (int)((unsigned int)(mma_tile_cursor + tile_2 - 1) % 2);
+                            mbarrier_wait(p_full_addr, _parity_p_full);
                             #pragma unroll
                             for (int ps_1 = 0; ps_1 < 4; ps_1++) {
-                                int p_stage_1 = prev_phase * 4 + ps_1;
+                                int p_stage_1 = ps_1;
                                 #pragma unroll
                                 for (int acc_stage_4 = 0; acc_stage_4 < 2; acc_stage_4++) {
                                     mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
@@ -1228,11 +1256,11 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     :: "r"(_mma_a_lo_2), "r"(_mma_b_lo_2), "r"((tmem_tmem_scratch + (output_col))), "r"(((((ps_1 == 0) ? first_pv : 0)) ? 0 : 1)) : "memory");
                                     elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
                                     mma_kv_stage += 1;
-                                    if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
+                                    if (mma_kv_stage == 17) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                                 }
                             }
                             first_pv = 0;
-                            elect_commit_cg2_multicast(p_empty_addr + ((int)((unsigned int)(mma_tile_cursor + tile_2 - 1) % 2)) * 8, (uint16_t)(3));
+                            elect_commit_cg2_multicast(p_empty_addr, (uint16_t)(3));
                             elect_commit_cg2_multicast(o_full_addr, (uint16_t)(3));
                         }
                     }
@@ -1241,12 +1269,11 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     int last_phase = last_pipeline_tile % 2;
                     mbarrier_wait(o_empty_addr, _phase_o_empty_0);
                     _phase_o_empty_0 ^= 1;
-                    int _stage_p_full_1 = (int)((unsigned int)(mma_tile_cursor - 1) % 2);
-                    int _parity_p_full_1 = (int)((unsigned int)(mma_tile_cursor - 1) / 2 % 2);
-                    mbarrier_wait(p_full_addr + (_stage_p_full_1) * 8, _parity_p_full_1);
+                    int _parity_p_full_1 = (int)((unsigned int)(mma_tile_cursor - 1) % 2);
+                    mbarrier_wait(p_full_addr, _parity_p_full_1);
                     #pragma unroll
                     for (int ps_2 = 0; ps_2 < 4; ps_2++) {
-                        int p_stage_last = last_phase * 4 + ps_2;
+                        int p_stage_last = ps_2;
                         #pragma unroll
                         for (int acc_stage_5 = 0; acc_stage_5 < 2; acc_stage_5++) {
                             mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
@@ -1280,10 +1307,10 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     :: "r"(_mma_a_lo_3), "r"(_mma_b_lo_3), "r"((tmem_tmem_scratch + (output_col_d))), "r"(((((ps_2 == 0) ? first_pv : 0)) ? 0 : 1)) : "memory");
                             elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
                             mma_kv_stage += 1;
-                            if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
+                            if (mma_kv_stage == 17) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                         }
                     }
-                    elect_commit_cg2_multicast(p_empty_addr + ((int)((unsigned int)(mma_tile_cursor - 1) % 2)) * 8, (uint16_t)(3));
+                    elect_commit_cg2_multicast(p_empty_addr, (uint16_t)(3));
                     elect_commit_cg2_multicast(o_full_addr, (uint16_t)(3));
                     elect_commit_cg2_multicast(q_empty_addr, (uint16_t)(3));
                 }
@@ -1324,8 +1351,13 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
             unsigned int _phase_kv_empty = 1;
             #pragma unroll 1
             for (unsigned int work_idx_3 = cluster_id; work_idx_3 < total_work_items; work_idx_3 += num_clusters) {
-                int batch_idx_3 = work_idx_3 / (unsigned int)num_split;
-                int split_idx_3 = work_idx_3 % (unsigned int)num_split;
+                int batch_idx_3 = 0;
+                int split_idx_3 = 0;
+                unsigned int pair_idx_4 = (unsigned int)work_idx_3 / (unsigned int)q_len;
+                unsigned int q_tok_4 = (unsigned int)work_idx_3 % (unsigned int)q_len;
+                unsigned int req_4 = pair_idx_4 / (unsigned int)num_split;
+                split_idx_3 = (int)(pair_idx_4 % (unsigned int)num_split);
+                batch_idx_3 = (int)(req_4 * (unsigned int)q_len + q_tok_4);
                 int drp_request_3 = 0;
                 int seqlen_kv_b_3 = 0;
                 drp_request_3 = (int)((unsigned int)batch_idx_3 / (unsigned int)q_len);
@@ -1381,7 +1413,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                         tma_4d_gmem2smem_cta2(dst + 4096, (&tmap_k_nope), 0, 0, n_1, pg_k01, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                     }
                     load_kv_stage += 1;
-                    if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                    if (load_kv_stage == 17) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                 }
                 mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
                 if (cta_rank == 0) {
@@ -1397,7 +1429,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                     tma_4d_gmem2smem_cta2(dst_r + 4096, (&tmap_k_rope), 0, 0, 8, pg_k01, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                 }
                 load_kv_stage += 1;
-                if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                if (load_kv_stage == 17) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                 #pragma unroll 1
                 for (int tile_3 = 1; tile_3 < num_kv_tiles_3; tile_3++) {
                     int abs_tile_k = start_tile_3 + tile_3;
@@ -1422,7 +1454,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                             tma_4d_gmem2smem_cta2(dst_k + 4096, (&tmap_k_nope), 0, 0, n_2, pg_k1, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                         }
                         load_kv_stage += 1;
-                        if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                        if (load_kv_stage == 17) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                     }
                     mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
                     if (cta_rank == 0) {
@@ -1438,7 +1470,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                         tma_4d_gmem2smem_cta2(dst_kr + 4096, (&tmap_k_rope), 0, 0, 8, pg_k1, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                     }
                     load_kv_stage += 1;
-                    if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                    if (load_kv_stage == 17) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                     int abs_tile_v = start_tile_3 + tile_3 - 1;
                     #pragma unroll
                     for (int ps_3 = 0; ps_3 < 4; ps_3++) {
@@ -1461,7 +1493,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                                 tma_4d_gmem2smem_cta2(dst_v + 4096, (&tmap_v), 0, 0, v_group + 1, pg_v, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                             }
                             load_kv_stage += 1;
-                            if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                            if (load_kv_stage == 17) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                         }
                     }
                 }
@@ -1487,7 +1519,7 @@ kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CU
                             tma_4d_gmem2smem_cta2(dst_vl + 4096, (&tmap_v), 0, 0, v_group_last + 1, pg_v_last, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                         }
                         load_kv_stage += 1;
-                        if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                        if (load_kv_stage == 17) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                     }
                 }
             }
