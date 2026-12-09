@@ -1643,21 +1643,23 @@ def test_auto_cuda_graph_capture_is_consistent(with_cu_cpu):
     stream.synchronize()
     eager_out, eager_state = out.clone(), state.clone()
 
-    old_sync = torch.cuda.get_sync_debug_mode()
-    try:
-        if with_cu_cpu:
-            torch.cuda.set_sync_debug_mode("error")
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            invoke()
-    finally:
-        torch.cuda.set_sync_debug_mode(old_sync)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        invoke()
 
     out.fill_(float("nan"))
     state.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+    if with_cu_cpu:
+        old_sync = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            invoke()
+        finally:
+            torch.cuda.set_sync_debug_mode(old_sync)
+        torch.cuda.synchronize()
     expected_backend = "cake" if with_cu_cpu else "cudnn"
     ref_out, ref_state = _call(inputs, expected_backend)
     assert torch.equal(out, ref_out) and torch.equal(state, ref_state)
