@@ -1,3 +1,4 @@
+#include <cooperative_groups.h>
 typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
@@ -1120,18 +1121,7 @@ kernel_kf_cake_split_lean(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int
     }
 
     // Kernel teardown ops
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-        atomicAdd(&cnt[row], 1);
-        {
-        unsigned int _acquire_observed;
-        do {
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_acquire_observed) : "l"((reinterpret_cast<unsigned int*>(cnt) + (row))) : "memory");
-        } while (_acquire_observed < static_cast<unsigned int>((unsigned int)S));
-        }
-    }
-    __syncthreads();
+    ::cooperative_groups::this_grid().sync();
     int rper = (nh + S - 1) / S;
     int r_lo = ((nh) < (jsplit * rper) ? (nh) : (jsplit * rper));
     int r_hi = ((nh) < (r_lo + rper) ? (nh) : (r_lo + rper));
@@ -1260,14 +1250,6 @@ kernel_kf_cake_split_lean(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int
                 ob2[_lp] = *(uint32_t*)&_bf2;
             }
             reinterpret_cast<int4*>(out + (((row * nh + r_lo + rr) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        unsigned int left = atomicAdd(&cnt[32768 + row], 1);
-        if (left == (unsigned int)(S - 1)) {
-            cnt[row] = 0;
-            cnt[32768 + row] = 0;
         }
     }
 

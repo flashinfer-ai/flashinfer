@@ -1,4 +1,5 @@
 #pragma once
+#include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

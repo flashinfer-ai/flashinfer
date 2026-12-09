@@ -600,9 +600,10 @@ def _sm90():
     ids=lambda x: _case_id(x) if isinstance(x, tuple) else str(x),
 )
 def test_sm90_native_heads(kernel, heads, case):
-    """The sm90 decode kernels take fewer than 32 heads unpadded: correct, the
-    same bits as the call padded to 32 heads with zeros, and no store past the
-    real heads."""
+    """The sm90 decode kernels take fewer than 32 heads unpadded: correct, no
+    store past the real heads, and (small) the same bits as the call padded to 32
+    heads with zeros. large picks other kernels for up to 16 heads (more rows
+    share keys), so its bits follow the head count."""
     target = _sm90()
     a = make_inputs(case, heads=heads)
     rows = a["query"].shape[0]
@@ -614,17 +615,18 @@ def test_sm90_native_heads(kernel, heads, case):
     )
     out = buffer[:rows]
     cake.run(target, kernel, a["query"], *args, out)
-    padded_query = torch.zeros(
-        rows, HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device="cuda"
-    )
-    padded_query[:, :heads] = a["query"]
-    padded = torch.empty(rows, HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    cake.run(target, kernel, padded_query, *args, padded)
     torch.cuda.synchronize()
     assert buffer[rows].isnan().all()
-    live = (case[1] - case[5]) * case[2]
-    torch.testing.assert_close(out[:live], padded[:live, :heads], rtol=0, atol=0)
     assert_close(case, a, out)
+    if kernel == "small":
+        padded_query = torch.zeros(
+            rows, HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        padded_query[:, :heads] = a["query"]
+        padded = torch.empty(rows, HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        cake.run(target, kernel, padded_query, *args, padded)
+        live = (case[1] - case[5]) * case[2]
+        torch.testing.assert_close(out[:live], padded[:live, :heads], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -672,14 +674,13 @@ def test_kernel_prefill_sm90_workspace(case, requests_per_pass):
     a["block_table"][a["block_table"] == 0] = -1
     args = (a["query"], a["kv_cache"], a["positions"], a["block_table"])
     scratch = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
-    counters = 256 << 10
     request = a["block_table"].shape[1] * PAGE * 512
     quad = 130 * PAGE * 5 + 4
     quads = -(-case[2] // 4)
     if requests_per_pass:
-        size = counters + requests_per_pass * (request + quads * quad) + 4096
+        size = requests_per_pass * (request + quads * quad) + 4096
     else:  # one request's pages and a quarter of its quads
-        size = counters + request + quads // 4 * quad + 4096
+        size = request + quads // 4 * quad + 4096
 
     def run(size):
         out = torch.full_like(a["query"], float("nan"), dtype=torch.bfloat16)

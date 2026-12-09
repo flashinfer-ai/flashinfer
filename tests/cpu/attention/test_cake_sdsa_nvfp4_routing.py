@@ -58,10 +58,10 @@ def test_routing_tables():
         # its rows per request: 2 rows stay on mtp0, 3 reach large.
         ("sm103", 2, 512, MTP0),
         ("sm103", 3, 27, LARGE),
-        # Hopper: 8 requests of 1 row on small, 12 on large; 3 rows per
+        # Hopper: 16 requests of 1 row on large, 17 on small; 3 rows per
         # request take the 4-row table.
-        ("sm90", 1, 8, SMALL),
-        ("sm90", 1, 12, LARGE),
+        ("sm90", 1, 16, LARGE),
+        ("sm90", 1, 17, SMALL),
         ("sm90", 3, 32, LARGE),
         ("sm90", 9, 1, PREFILL),
     ],

@@ -24,7 +24,6 @@
 #include <algorithm>
 
 #include "../../common.cuh"
-#include "../scratch.cuh"
 #include "cake_generated/sdsa_attn_device.cuh"
 #include "cake_generated/sdsa_convert_device.cuh"
 #include "cake_generated/sdsa_union_device.cuh"
@@ -74,7 +73,7 @@ int64_t Carve(char* base, int64_t requests, int64_t request_bytes, int64_t quads
 }
 }  // namespace
 
-int64_t prefill_workspace_bytes() { return sm90::kCounterBytes + kMinScratchBytes; }
+int64_t prefill_workspace_bytes() { return kMinScratchBytes; }
 
 void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positions,
                        TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
@@ -86,12 +85,12 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
   const int64_t quads_per_request = (rows + kQuadRows - 1) / kQuadRows;
   const int64_t request_bytes = table_width * 64 * kConvertedTokenBytes;
   const int Lp = static_cast<int>(table_width * 64);
-  char* scratch = workspace + sm90::kCounterBytes;
-  const int64_t budget = workspace_bytes - sm90::kCounterBytes;
+  char* scratch = workspace;
+  const int64_t budget = workspace_bytes;
   TVM_FFI_CHECK(Carve(nullptr, 1, request_bytes, 1, nullptr) <= budget, ValueError)
       << "the sm_90a prefill kernel needs a workspace of at least "
-      << sm90::kCounterBytes + Carve(nullptr, 1, request_bytes, 1, nullptr)
-      << " bytes for a block table of " << table_width << " pages, got " << workspace_bytes;
+      << Carve(nullptr, 1, request_bytes, 1, nullptr) << " bytes for a block table of "
+      << table_width << " pages, got " << workspace_bytes;
   // The union kernel loads positions 16 bytes at a time.
   TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(Ptr<int>(positions)) % 16 == 0, ValueError)
       << "the sm_90a prefill kernel needs positions at a 16-byte aligned address";

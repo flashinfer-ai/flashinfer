@@ -104,31 +104,26 @@ class Routing:
 # whole waves. On GB200 that alternates mtp0 and small up to 160 rows; large
 # (4 rows per CTA) fills one wave up to 592 rows.
 ROUTING: Dict[str, Routing] = {
-    # On H100 the decode choice alternates where each kernel's grid (key
-    # splits, rows sharing keys, one CTA per SM for large) stops filling the
-    # 132 SMs in whole waves; small also wins where a request's rows share keys
-    # (2-4 rows from 32 requests). Measured on H100 NVL.
+    # On H100 the decode choice alternates where each kernel's grid stops
+    # filling the 132 SMs in whole waves. large wins up to 8 query rows (a
+    # thread block cluster per row), from 34 rows (2-CTA clusters, then row
+    # pairs from 256 rows); small wins between, as its key splits fill the SMs.
+    # Measured on H100 SXM.
     "sm90": Routing(
         decode={
-            1: (
-                (1, SMALL),
-                (9, LARGE),
-                (19, SMALL),
-                (72, LARGE),
-                (104, SMALL),
-                (136, LARGE),
-            ),
-            2: ((1, SMALL), (72, LARGE), (144, SMALL), (256, LARGE)),
+            1: ((1, LARGE), (17, SMALL), (36, LARGE)),
+            2: ((1, LARGE), (10, SMALL), (34, LARGE), (144, SMALL), (256, LARGE)),
             4: (
-                (1, SMALL),
-                (80, LARGE),
-                (144, SMALL),
+                (1, LARGE),
+                (8, SMALL),
+                (36, LARGE),
+                (136, SMALL),
                 (256, LARGE),
-                (288, SMALL),
-                (576, LARGE),
-                (832, SMALL),
+                (272, SMALL),
+                (544, LARGE),
+                (800, SMALL),
             ),
-            8: ((1, LARGE), (16, SMALL), (40, LARGE), (48, SMALL), (72, LARGE)),
+            8: ((1, LARGE), (16, SMALL), (40, LARGE)),
         },
         # Prefill chunks run on the prefill kernel.
         chunk=((1, PREFILL),),
