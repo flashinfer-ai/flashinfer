@@ -529,7 +529,8 @@ def test_mxfp4(gated, tokens):
     m = _model(gated, mx=True)
     x, ids, weights = _inputs(tokens)
     codes, sf, xr = _mxfp8(x)
-    ref = _reference(m, xr, ids, weights, lambda a: _mxfp8(a)[2])
+    # Records' GEMM1 applies the activation to its FP32 accumulator and rounds that to BF16.
+    ref = _reference(m, xr, ids, weights, lambda a: _mxfp8(a)[2], gemm1_bf16=False)
     x8, scales = codes.view(torch.float8_e4m3fn), _scales(m)
     g1, g2 = m["w1_g"], m["w2_g"]
     on_x8 = partial(_cutlass, m, x8, ids, weights, scales, use_mxfp8_act_scaling=True)
