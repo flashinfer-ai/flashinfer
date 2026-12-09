@@ -718,6 +718,26 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         self.local_zero_i32_count = local_leading // 4
         self.shared_zero_i32_count = shared_leading // 4
 
+        # Single-node FP8 inference pull protocol (verified bit-exact across
+        # Swap-AB & Native Pull): single-barrier tail, skip empty experts,
+        # live count push, and single-group schedule shortcut.
+        if (
+            self.fp8_scale_mode in ("blockwise", "per_tensor")
+            and self.world_size > 1
+            and not self.enable_nccl_gin
+            and not self.rank_dedup
+            and not self.generate_c
+            and not self.deterministic
+            and not self.grouped_token_back
+            and not self.fc2_in_kernel_topk_reduce
+        ):
+            tc = self.token_comm
+            tc.single_barrier_tail = True
+            tc.pull_skip_empty_experts = True
+            tc.push_live_counts = True
+            self._sched_group_shortcut = True
+            self._skip_empty_epilogue = True
+
     def sched_ext_fc1_peek_threshold(self) -> int:
         # Peek threshold must match the spin threshold (physical token-N tile)
         # so an early peek hit does not skip the spin and expose stale pool rows.

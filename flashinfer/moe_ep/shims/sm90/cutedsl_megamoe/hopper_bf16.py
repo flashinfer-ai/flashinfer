@@ -474,6 +474,7 @@ class MegaMoEHopperBf16Frontend:
             mega.launch_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
             mega.launch_key = key
             mega.launch_output = launch_inputs.output_activation
+            mega.launch_exe = None
         elif resolved == 0:
             # Cache hit on an empty batch: the caller may have re-staged
             # routing rows since the last launch, so re-apply the pad mask.
@@ -493,7 +494,11 @@ class MegaMoEHopperBf16Frontend:
             # padding would keep stale activations.  Re-zero the pool before
             # every launch.
             mega.fc1_c.zero_()
-        mega.compiled(**mega.launch_kwargs)
+        if mega.launch_exe is None:
+            mega.launch_exe = mega.compiled.generate_execution_args(
+                **mega.launch_kwargs
+            )
+        mega.compiled.run_compiled_program(mega.launch_exe[0])
         if sync and not torch.cuda.is_current_stream_capturing():
             torch.cuda.synchronize()
         return mega.launch_output
@@ -1587,6 +1592,35 @@ def _build_inputs(
     )
 
 
+def _bf16_reducer_can_write(
+    y: Optional[torch.Tensor],
+    n: int,
+    frontend: MegaMoEHopperBf16Frontend,
+) -> bool:
+    """Whether the standalone top-k reducer may store directly into ``y``."""
+    c = frontend.config
+    return (
+        y is not None
+        and n > 0
+        and not c.in_kernel_fc2_reduce
+        and c.rank_dedup == "off"
+        and not c.generate_c
+        and y.is_cuda
+        and y.device.index == torch.cuda.current_device()
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+
+
+def _forget_bf16_caller_output_launch(frontend: MegaMoEHopperBf16Frontend) -> None:
+    mega = frontend._mega
+    if mega is not None:
+        mega.launch_key = None
+        mega.launch_kwargs = None
+        mega.launch_output = None
+        mega.launch_exe = None
+
+
 def hopper_bf16_mega_moe(
     y: Optional[torch.Tensor],
     transformed_l1: TransformedBf16Weights,
@@ -1598,6 +1632,7 @@ def hopper_bf16_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     sync: bool = False,
+    direct_output: bool = False,
 ) -> Optional[torch.Tensor]:
     """Launch the fused SM90 BF16 MegaMoE kernel (dispatch + fc1 + fc2 + combine).
 
@@ -1657,16 +1692,34 @@ def hopper_bf16_mega_moe(
 
     inputs = _build_inputs(symm_buffer, transformed_l1, transformed_l2)
 
-    # Launch the full padded buffer (topk_idx[n:] == -1 marks the pad rows)
-    # and copy the live [:n] rows out -- matches the reference driver.
-    out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+    direct = direct_output and _bf16_reducer_can_write(y, n, symm_buffer._frontend)
+    if direct:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+            adopt_launch,
+            launch_cached,
+        )
+
+        inputs.output_activation = y
+        if launch_cached(symm_buffer._frontend, inputs):
+            out = y
+        else:
+            try:
+                out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+                adopt_launch(symm_buffer._frontend, inputs)
+            finally:
+                _forget_bf16_caller_output_launch(symm_buffer._frontend)
+    else:
+        # Launch the full padded buffer (topk_idx[n:] == -1 marks the pad rows)
+        # and copy the live [:n] rows out -- matches the reference driver.
+        out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
     if y is None:
         # Zero-copy: the caller consumes the workspace view under stream
         # ordering (valid until the next launch on this session's buffers).
         result = out[:n]
     else:
         result = None
-        y.copy_(out[:n])
+        if not direct:
+            y.copy_(out[:n])
     if sync and not torch.cuda.is_current_stream_capturing():
         torch.cuda.synchronize()
     return result

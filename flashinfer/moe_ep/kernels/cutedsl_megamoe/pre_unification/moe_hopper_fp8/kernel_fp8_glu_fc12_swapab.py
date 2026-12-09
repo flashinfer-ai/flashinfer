@@ -664,6 +664,39 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         self.epilogue._paired_bf16_stores = (
             self.fused_comm_optimizations.paired_bf16_stores
         )
+        # Skip empty FC1 store chunks and enable vectorized 16B whole-row FC2
+        # stores (#10117) on admitted single-node FP8 Swap-AB inference layouts.
+        if (
+            self.enable_token_comm
+            and self.fp8_scale_mode in ("blockwise", "per_tensor")
+            and not self.generate_c
+            and not getattr(self, "deterministic", False)
+            and not getattr(self, "enable_nccl_gin", False)
+            and not getattr(self, "rank_dedup", False)
+            and not self.token_back_by_dispatch
+            and not self.fc2_in_kernel_topk_reduce
+            and not self.tail_split_pairs
+            and not self.pingpong
+        ):
+            if (
+                getattr(self, "_skip_empty_epilogue", False)
+                and not self.fold_producer_warps
+            ):
+                self.epilogue._skip_empty_fc1 = True
+            tile = tuple(int(v) for v in self.mma_tiler_mnk)
+            cluster = tuple(int(v) for v in self.cluster_shape_mn)
+            hidden = int(self.static_expert_shape[2])
+            if (
+                not getattr(getattr(self, "combine_format", None), "is_quantized", True)
+                and self.fc1_store_offload
+                and cluster == (1, 1)
+                and tile in ((256, 32, 128), (256, 64, 128))
+                and hidden > 0
+                and hidden % 256 == 0
+                and self.epilogue.bytes_per_stage >= (2048 if tile[1] == 32 else 4096)
+            ):
+                self.epilogue._fc2_row_stores = True
+                self.epilogue._fc2_row_group8 = tile[1] == 32
         if self.enable_token_comm and self.has_in_kernel_dispatch_warps:
             self.token_comm._skip_zero_expert_counts = (
                 self.fused_comm_optimizations.skip_zero_counts

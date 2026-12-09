@@ -468,6 +468,11 @@ def select_bf16_forward_geometry(workload: HopperMoeWorkload) -> HopperForwardGe
     if (1024 < h <= 2048 and i <= 1024 and mu <= 4
             and workload.experts_per_rank > 32):
         return _forward_geometry(True, 128, 8, 64)
+    if (h <= 2560 and workload.experts_per_rank >= 64 and mu <= 2.0
+            and h % 256 == 0 and (2 * i) % 256 == 0):
+        # High-expert-count narrow models benefit from M=256 N=8 K=64 on
+        # low-density Pull (e.g. non-Push fallback / deterministic / T=8).
+        return _forward_geometry(True, 256, 8, 64)
     if (h <= 1024 and 1024 < i <= 2048 and mu <= 12
             and workload.experts_per_rank <= 32):
         return _forward_geometry(True, 128, 16, 64,

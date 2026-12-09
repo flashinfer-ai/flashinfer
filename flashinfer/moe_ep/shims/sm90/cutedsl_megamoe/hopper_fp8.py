@@ -2710,6 +2710,36 @@ def _build_inputs(
     )
 
 
+def _fp8_reducer_can_write(
+    y: Optional[torch.Tensor],
+    n: int,
+    frontend: MegaMoEHopperFp8Frontend,
+) -> bool:
+    """Whether the standalone top-k reducer may store directly into ``y``."""
+    c = frontend.config
+    return (
+        y is not None
+        and n > 0
+        and not c.in_kernel_fc2_reduce
+        and not c.enable_nccl_gin
+        and c.effective_rank_dedup == "off"
+        and not c.whole_token_inference
+        and y.is_cuda
+        and y.device.index == torch.cuda.current_device()
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+
+
+def _forget_fp8_caller_output_launch(frontend: MegaMoEHopperFp8Frontend) -> None:
+    mega = frontend._mega
+    if mega is not None:
+        mega.launch_key = None
+        mega.launch_kwargs = None
+        mega.launch_output = None
+        mega.launch_exe = None
+
+
 def hopper_fp8_mega_moe(
     y: Optional[torch.Tensor],
     transformed_l1: TransformedFp8Weights,
@@ -2721,6 +2751,7 @@ def hopper_fp8_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     sync: bool = False,
+    direct_output: bool = False,
 ) -> Optional[torch.Tensor]:
     """Launch the fused SM90 FP8 MegaMoE kernel (dispatch + fc1 + fc2 + combine).
 
@@ -2788,18 +2819,35 @@ def hopper_fp8_mega_moe(
 
     inputs = _build_inputs(symm_buffer, transformed_l1, transformed_l2)
 
-    # The kernel reduces the top-k combine internally and writes the final 2D
-    # (T, hidden) output; no host-side reduction is needed.  Launch the full
-    # padded buffer (topk_idx[n:] == -1 marks the pad rows) and copy the live
-    # [:n] rows out -- matches the reference driver, which does not slice.
-    out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+    direct = direct_output and _fp8_reducer_can_write(y, n, symm_buffer._frontend)
+    if direct:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+            adopt_launch,
+            launch_cached,
+        )
+
+        inputs.output_activation = y
+        if launch_cached(symm_buffer._frontend, inputs):
+            out = y
+        else:
+            try:
+                out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+                adopt_launch(symm_buffer._frontend, inputs)
+            finally:
+                _forget_fp8_caller_output_launch(symm_buffer._frontend)
+    else:
+        # The kernel reduces the top-k combine internally and writes the final 2D
+        # (T, hidden) output; no host-side reduction is needed.  Launch the full
+        # padded buffer (topk_idx[n:] == -1 marks the pad rows) and copy the live
+        # [:n] rows out -- matches the reference driver, which does not slice.
+        out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
     if y is None:
         # Zero-copy: the caller consumes the workspace view under stream
         # ordering (valid until the next launch on this session's buffers).
         result = out[:n] if out is not None else symm_buffer.output_activation[:0]
     else:
         result = None
-        if out is not None:
+        if not direct and out is not None:
             y.copy_(out[:n])
     if sync and not torch.cuda.is_current_stream_capturing():
         torch.cuda.synchronize()
