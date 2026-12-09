@@ -936,3 +936,39 @@ def test_sm90_nvfp4_cuda_matches_triton(offset_scales, monkeypatch) -> None:
     second = run()
     assert torch.equal(first[0], second[0]), "CUDA and Triton scores differ"
     assert torch.equal(first[1], second[1]), "CUDA and Triton selections differ"
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
+@pytest.mark.parametrize("repair", [False, True])
+@torch.inference_mode()
+def test_sm90_select_rejects_misaligned_candidates(repair) -> None:
+    """A contiguous candidate buffer one int32 off its allocation cannot hold the
+    8-byte (key, score) pairs: the NVFP4 select rejects it before any launch,
+    with or without the repair, and the GPU stays usable."""
+    tiles, pages, slots = 1, 4, 64
+    query, query_scales = rows_of("nvfp4", 128 * tiles)
+    keys, key_scales = rows_of("nvfp4", 64 * pages)
+    buffer = torch.zeros(128 * slots * 2 + 1, dtype=torch.int32, device="cuda")
+    repair_args = {}
+    if repair:
+        repair_args = dict(
+            arrivals=torch.zeros(tiles, dtype=torch.int32, device="cuda"),
+            ranges=torch.empty(2, 128, dtype=torch.int32, device="cuda"),
+        )
+    with pytest.raises(RuntimeError):
+        indexer_threshold_select(
+            query,
+            keys.view(pages, 64, 64),
+            torch.full((128,), 256, dtype=torch.int32, device="cuda"),
+            torch.zeros(tiles, dtype=torch.int32, device="cuda"),
+            torch.arange(pages, dtype=torch.int32, device="cuda").view(1, pages),
+            thresholds=torch.zeros(128, device="cuda"),
+            counters=torch.zeros(128, 2, dtype=torch.int32, device="cuda"),
+            candidates=buffer[1:].view(128, slots, 2),
+            max_context=256,
+            top_k=32,
+            query_scales=query_scales,
+            key_scales=key_scales.view(pages, 64, 8),
+            **repair_args,
+        )
+    torch.cuda.synchronize()

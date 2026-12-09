@@ -45,8 +45,9 @@ def indexer_scores(
     It runs as one launch without host synchronization, so it can be captured in a
     CUDA graph (run it once before capture to compile it). Queries, keys, pages and lengths can change between replays.
     On SM10x it runs a CuTe DSL kernel. On SM90 a CUDA kernel scores NVFP4 keys
-    and a Triton kernel BF16 and FP8 keys (and NVFP4 keys whose rows are not 16-byte
-    aligned), with the same arithmetic; on other GPUs Triton scores BF16 keys.
+    when query rows are packed, query and key values 16-byte aligned, and their
+    scales 8-byte aligned; a Triton kernel scores the other NVFP4 layouts and BF16
+    and FP8 keys, with the same arithmetic. On other GPUs Triton scores BF16 keys.
 
     Parameters
     ----------
@@ -460,6 +461,9 @@ def _select_sm90(
     if not _scales_are_rows(key_scales):
         raise ValueError("A page's keys and their scales must be contiguous rows")
     tiles, sms = tile_requests.shape[0], get_device_sm_count(query.device)
+    # Both sweeps store (key, score) pairs as 8-byte words: the view rejects a
+    # candidate buffer that is not 8-byte aligned, before any launch.
+    pairs = candidates.view(torch.int64)
     cuda = fmt == "nvfp4" and _sm90_cuda_fits(
         query, query_scales, key_cache, key_scales
     )
@@ -502,7 +506,7 @@ def _select_sm90(
         block_table.stride(0),
         thresholds,
         counters,
-        candidates.view(torch.int64),
+        pairs,
     )
     slots = candidates.shape[1]
     if not cuda:
