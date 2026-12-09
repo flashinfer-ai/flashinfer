@@ -50,7 +50,8 @@ void checkpointing_ssu(
     Optional<TensorView> cb_old,       // two-kernel scratch: bf16 (batch, nheads, 32, K_old/2)
     int64_t precompute_heads_per_cta,  // two-kernel PRECOMPUTE: heads per CTA (0 = heuristic)
     int64_t main_pipeline_stages,      // two-kernel MAIN: pipeline depth (0 = heuristic)
-    int64_t main_ctas_per_sm);         // two-kernel MAIN: grid cap (0 = heuristic)
+    int64_t main_ctas_per_sm,          // two-kernel MAIN: grid cap (0 = heuristic)
+    Optional<TensorView> tree_mask);   // (batch, T) int32 draft-tree ancestor masks
 
 }  // namespace flashinfer::mamba::checkpointing
 

@@ -70,6 +70,7 @@ def _get_module(
     num_groups: int,
     philox_rounds: int = 0,
     enable_pdl: bool = False,
+    tree_mask: bool = False,
 ):
     return gen_checkpointing_ssu_module(
         state_dtype,
@@ -87,6 +88,7 @@ def _get_module(
         num_groups,
         philox_rounds,
         enable_pdl,
+        tree_mask,
     ).build_and_load()
 
 
@@ -475,11 +477,15 @@ class CheckpointingSSURunner(TunableRunner):
         inputs: list[Any],
         tactic: _CheckpointingSSUTactic | int = -1,
         do_preparation: bool = False,
+        tree_mask: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> None:
+        # ``tree_mask`` travels outside ``inputs`` so that the tuner's input
+        # shapes, and thus its cache keys, stay as they were; tree-mask calls
+        # are never tuned (see ``_checkpointing_ssu``).
         del kwargs
         if do_preparation:
-            _get_module(*self._module_base_args)
+            _get_module(*self._module_base_args, tree_mask=False)
             return
 
         if tactic == -1:
@@ -509,7 +515,7 @@ class CheckpointingSSURunner(TunableRunner):
                 "two-kernel checkpointing SSU requires its scratch trio, "
                 "2-byte input, and 2- or 4-byte state"
             )
-        module = _get_module(*self._module_base_args)
+        module = _get_module(*self._module_base_args, tree_mask=tree_mask is not None)
         module.checkpointing_ssu(
             *inputs[:15],  # state through dt_bias
             self._dt_softplus,
@@ -525,6 +531,7 @@ class CheckpointingSSURunner(TunableRunner):
             precompute_heads_per_cta,
             main_pipeline_stages,
             main_ctas_per_sm,
+            tree_mask,
         )
 
 
@@ -610,6 +617,7 @@ def _checkpointing_ssu(
     max_window: int,
     heads_per_group: int,
     num_groups: int,
+    tree_mask: Optional[torch.Tensor] = None,
 ) -> None:
     """Internal function registered with torch.library for torch.compile() support."""
     module_base_args = (
@@ -682,6 +690,7 @@ def _checkpointing_ssu(
         and main_pipeline_stages == 0
         and main_ctas_per_sm == 0
         and cu_seqlens is None
+        and tree_mask is None
     )
     if tune:
         runner, tactic = AutoTuner.get().choose_one(
@@ -692,7 +701,7 @@ def _checkpointing_ssu(
         )
         runner(inputs, tactic=tactic)
     else:
-        runner(inputs, tactic=-1)
+        runner(inputs, tactic=-1, tree_mask=tree_mask)
 
 
 @register_fake_op("flashinfer::checkpointing_ssu")
@@ -740,6 +749,7 @@ def _checkpointing_ssu_fake(
     max_window: int,
     heads_per_group: int,
     num_groups: int,
+    tree_mask: Optional[torch.Tensor] = None,
 ) -> None:
     """Fake implementation for torch.compile() meta tensor propagation."""
     pass
@@ -777,6 +787,7 @@ def checkpointing_ssu(
     cb_old: Optional[torch.Tensor] = None,
     precompute_heads_per_cta: int = 0,
     algorithm: str = "auto",
+    tree_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Checkpointing SSU with MTP replay using matmul-based parallel token processing.
 
@@ -893,6 +904,25 @@ def checkpointing_ssu(
         K_old = next_multiple_of_8(max_window) — the m16n8k{K_old} MMA
         A-fragment consumed on the no-write (replay) path, stored as
         [warp lane, register].  Must be provided iff ``cb_scaled`` is.
+    tree_mask : Optional[torch.Tensor]
+        Draft-tree verification: the T new rows of each sequence are the nodes
+        of a tree (row 0 is the root, every parent precedes its children)
+        instead of a chain.  int32, shape (batch, T), contiguous, on the device
+        of ``x``.  Bit ``c`` of ``tree_mask[b, t]`` is set iff row ``c`` is row
+        ``t`` or an ancestor of row ``t``; a chain is
+        ``tree_mask[b, t] = (1 << (t + 1)) - 1``.  Each row's output then
+        follows its root path only.  The replay of the cached rows, the ring
+        appends (all T rows, in row order) and the flush are unchanged: a
+        flush step writes the state after the cached rows only, never after
+        new rows.  Before the next call, the caller moves the ring rows of
+        the accepted path into chain order at the start of this step's
+        appended rows and counts them in ``prev_num_accepted_tokens``.  The
+        mask holds one bit per row, so T <= 32; the kernel limit
+        T <= max_window <= 16 also applies.  Not supported with
+        ``cu_seqlens``.  Like ``dt``, the mask is read before the PDL wait,
+        so with ``enable_pdl`` it must not come from the upstream kernel.  A
+        tree mask compiles its own JIT module and is never autotuned:
+        ``"auto"`` uses the fallback heuristic.  ``None`` (default): chain.
 
     Returns
     -------
@@ -954,6 +984,27 @@ def checkpointing_ssu(
         )
     else:
         philox_rounds = 0
+
+    if tree_mask is not None:
+        if cu_seqlens is not None:
+            raise ValueError("tree_mask is not supported with cu_seqlens (varlen)")
+        num_rows = x.size(1)
+        if num_rows > 32:
+            raise ValueError(
+                f"tree_mask supports at most 32 new rows per sequence (one bit "
+                f"per row in an int32), got T={num_rows}"
+            )
+        if tree_mask.dtype != torch.int32:
+            raise ValueError(f"tree_mask must be int32, got {tree_mask.dtype}")
+        if tree_mask.shape != (x.size(0), num_rows):
+            raise ValueError(
+                f"tree_mask must have shape (batch, T) = {(x.size(0), num_rows)}, "
+                f"got {tuple(tree_mask.shape)}"
+            )
+        if tree_mask.device != x.device:
+            raise ValueError(f"tree_mask must be on {x.device}, got {tree_mask.device}")
+        if not tree_mask.is_contiguous():
+            raise ValueError("tree_mask must be contiguous")
 
     # Extract JIT specialization keys
     dim = state.size(2)
@@ -1120,5 +1171,6 @@ def checkpointing_ssu(
         max_window=max_window,
         heads_per_group=heads_per_group,
         num_groups=ngroups,
+        tree_mask=tree_mask,
     )
     return out

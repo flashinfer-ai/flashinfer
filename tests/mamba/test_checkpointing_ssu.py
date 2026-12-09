@@ -6045,3 +6045,285 @@ def test_checkpointing_ssu_continuous_dA_cumsum_multistep():
             atol=5e-1,
             msg=f"output mismatch at step {step + 1} (prev_k={prev_k})",
         )
+
+
+# ---------------------------------------------------------------------------
+# Draft-tree verification (tree_mask)
+# ---------------------------------------------------------------------------
+
+
+def _random_tree_mask(batch, T, seed):
+    """Ancestor masks of seeded random draft trees, one tree per batch row.
+
+    Row 0 is the root and every other row hangs off a random earlier row, except
+    the last row, which hangs off the root so that no tree with T >= 3 is a
+    chain.  Bit c of ``mask[b, t]`` is set iff row c is row t or an ancestor of
+    row t."""
+    gen = torch.Generator().manual_seed(seed)
+    parent = (torch.rand(batch, T, generator=gen) * torch.arange(T)).long()
+    parent[:, -1] = 0
+    mask = torch.zeros(batch, T, dtype=torch.int64)
+    for t in range(T):
+        mask[:, t] = mask.gather(1, parent[:, t : t + 1]).squeeze(1) | (1 << t)
+    return mask.to(torch.int32)
+
+
+def _chain_tree_mask(batch, T):
+    """The tree mask of a chain: row t sees rows 0..t."""
+    rows = [(1 << (t + 1)) - 1 for t in range(T)]
+    return torch.tensor(rows, dtype=torch.int32).repeat(batch, 1)
+
+
+@pytest.mark.parametrize("flush", [False, True], ids=["no_flush", "flush"])
+@pytest.mark.parametrize(
+    "T,state_dtype,algorithm",
+    [
+        (4, torch.bfloat16, "monolith"),
+        (4, torch.bfloat16, "two-kernel"),
+        (8, torch.float32, "monolith"),
+        (8, torch.float32, "two-kernel"),
+        (16, torch.bfloat16, "monolith"),
+        (16, torch.bfloat16, "two-kernel"),
+        (8, torch.int8, "monolith"),  # 8-bit state has no two-kernel path
+    ],
+    ids=[
+        "T4-bf16-mono",
+        "T4-bf16-2k",
+        "T8-f32-mono",
+        "T8-f32-2k",
+        "T16-bf16-mono",
+        "T16-bf16-2k",
+        "T8-int8-mono",
+    ],
+)
+def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, flush):
+    """Draft-tree verification with ``tree_mask``.
+
+    A chain mask must reproduce ``tree_mask=None`` bit for bit.  With random
+    trees, every row's output must match the chain reference run on that row's
+    root path, starting from the state after the cached rows.  The ring appends
+    and the state write must equal those of the chain run: all T rows are
+    appended, and a flush step writes the state after the cached rows only.
+    """
+    nheads, head_dim, d_state, ngroups = _CONFIGS[0]
+    batch, max_window = 2, 16
+    # Cached rows: the most that fit without a flush, or a full window (flush).
+    k = max_window if flush else max_window - T
+    device = "cuda"
+    dtype = torch.bfloat16
+    quantized = state_dtype == torch.int8
+
+    torch.manual_seed(42)
+    A = repeat(
+        -torch.rand(nheads, device=device) - 0.5, "h -> h p n", p=head_dim, n=d_state
+    )
+    dt_bias = repeat(
+        torch.randn(nheads, device=device, dtype=dtype), "h -> h p", p=head_dim
+    )
+    D = repeat(torch.randn(nheads, device=device, dtype=dtype), "h -> h p", p=head_dim)
+    if quantized:
+        state0, scale0 = _quantize_state_int8(
+            torch.randn(batch, nheads, head_dim, d_state, device=device)
+        )
+        ref_state = _dequantize_state_int8(state0, scale0)
+    else:
+        state0 = torch.randn(
+            batch, nheads, head_dim, d_state, device=device, dtype=state_dtype
+        )
+        scale0 = None
+        ref_state = state0.float().clone()  # updated in place below
+
+    # Cached rows, committed in chain order, and the reference state after them.
+    x_old = torch.randn(batch, k, nheads, head_dim, device=device, dtype=dtype)
+    dt_old = torch.randn(batch, k, nheads, device=device, dtype=dtype)
+    B_old = torch.randn(batch, k, ngroups, d_state, device=device, dtype=dtype)
+    x_cache, B_cache, dt_cache, ring_start = _make_ring_caches(
+        batch, nheads, ngroups, head_dim, d_state, max_window, T, dtype, device
+    )
+    dt_old_proc = F.softplus(dt_old.float() + dt_bias[:, 0].float())
+    for b in range(batch):
+        _seed_ring(
+            x_cache,
+            B_cache,
+            dt_cache,
+            ring_start,
+            b,
+            x_old[b],
+            B_old[b],
+            dt_old_proc[b],
+        )
+    if k > 0:
+        selective_state_update(
+            ref_state,
+            x_old,
+            repeat(dt_old, "b t h -> b t h p", p=head_dim),
+            A,
+            B_old,
+            B_old,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            out=torch.empty_like(x_old),
+        )
+
+    # New rows: the nodes of the draft tree.
+    torch.manual_seed(100)
+    x = torch.randn(batch, T, nheads, head_dim, device=device, dtype=dtype)
+    dt_base = torch.randn(batch, T, nheads, device=device, dtype=dtype)
+    dt = repeat(dt_base, "b t h -> b t h p", p=head_dim)
+    B = torch.randn(batch, T, ngroups, d_state, device=device, dtype=dtype)
+    C = torch.randn(batch, T, ngroups, d_state, device=device, dtype=dtype)
+
+    def _run(tree_mask):
+        state = state0.clone()
+        scale = scale0.clone() if quantized else None
+        out = torch.zeros(batch, T, nheads, head_dim, device=device, dtype=dtype)
+        caches = (x_cache.clone(), B_cache.clone(), dt_cache.clone())
+        path_kwargs = (
+            _two_kernel_scratch(batch, nheads, T, max_window, dtype, device)
+            if algorithm == "two-kernel"
+            else {"algorithm": algorithm}
+        )
+        checkpointing_ssu(
+            state,
+            *caches,
+            ring_start.clone(),
+            torch.full((batch,), k, device=device, dtype=torch.int32),
+            x=x,
+            dt=dt,
+            A=A,
+            B=B,
+            C=C,
+            out=out,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            state_scale=scale,
+            tree_mask=tree_mask,
+            **path_kwargs,
+        )
+        results = dict(
+            out=out,
+            state=state,
+            x_cache=caches[0],
+            B_cache=caches[1],
+            dt_cache=caches[2],
+        )
+        if quantized:
+            results["state_scale"] = scale
+        return results
+
+    chain = _run(None)
+    for name, got in _run(_chain_tree_mask(batch, T).to(device)).items():
+        torch.testing.assert_close(
+            got, chain[name], rtol=0, atol=0, msg=f"chain tree_mask changed {name}"
+        )
+
+    tree_mask = _random_tree_mask(batch, T, seed=T)
+    tree = _run(tree_mask.to(device))
+    for name in chain:
+        if name != "out":
+            torch.testing.assert_close(
+                tree[name], chain[name], rtol=0, atol=0, msg=f"tree_mask changed {name}"
+            )
+    if flush:
+        got_state = (
+            _dequantize_state_int8(tree["state"], tree["state_scale"])
+            if quantized
+            else tree["state"].float()
+        )
+        torch.testing.assert_close(
+            got_state,
+            ref_state,
+            rtol=5e-2 if quantized else 2e-2,
+            atol=1.1 if quantized else 5e-1,
+            msg="flushed state differs from the reference after the cached rows",
+        )
+
+    for b in range(batch):
+        for t in range(T):
+            path = [c for c in range(T) if (int(tree_mask[b, t]) >> c) & 1]
+            ref_out = torch.empty(
+                1, len(path), nheads, head_dim, device=device, dtype=dtype
+            )
+            selective_state_update(
+                ref_state[b : b + 1].clone(),
+                x[b : b + 1, path],
+                repeat(dt_base[b : b + 1, path], "b t h -> b t h p", p=head_dim),
+                A,
+                B[b : b + 1, path],
+                C[b : b + 1, path],
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=True,
+                out=ref_out,
+            )
+            torch.testing.assert_close(
+                tree["out"][b, t],
+                ref_out[0, -1],
+                rtol=2e-2,
+                atol=1.6 if quantized else 5e-1,
+                msg=f"row {t} (root path {path}) of sequence {b}",
+            )
+
+
+@pytest.mark.parametrize(
+    "case", ["dtype", "shape", "too_many_rows", "device", "varlen"]
+)
+def test_checkpointing_ssu_tree_mask_rejects(case):
+    """The wrapper refuses a tree mask it cannot honour, before any kernel runs."""
+    nheads, head_dim, d_state, ngroups = _CONFIGS[0]
+    batch, max_window = 2, 16
+    T = 33 if case == "too_many_rows" else 4
+    device = "cuda"
+    dtype = torch.bfloat16
+
+    state = torch.zeros(batch, nheads, head_dim, d_state, device=device, dtype=dtype)
+    x_cache, B_cache, dt_cache, ring_start = _make_ring_caches(
+        batch, nheads, ngroups, head_dim, d_state, max_window, T, dtype, device
+    )
+    x = torch.zeros(batch, T, nheads, head_dim, device=device, dtype=dtype)
+    dt = repeat(
+        torch.zeros(batch, T, nheads, device=device, dtype=dtype),
+        "b t h -> b t h p",
+        p=head_dim,
+    )
+    A = repeat(-torch.ones(nheads, device=device), "h -> h p n", p=head_dim, n=d_state)
+    B = torch.zeros(batch, T, ngroups, d_state, device=device, dtype=dtype)
+    tree_mask = torch.ones(batch, T, device=device, dtype=torch.int32)
+    kwargs = {}
+    if case == "dtype":
+        tree_mask, match = tree_mask.long(), "must be int32"
+    elif case == "shape":
+        tree_mask = torch.ones(batch, T + 1, device=device, dtype=torch.int32)
+        match = "must have shape"
+    elif case == "too_many_rows":
+        match = "at most 32"
+    elif case == "device":
+        tree_mask, match = tree_mask.cpu(), "must be on"
+    else:
+        kwargs = dict(
+            cu_seqlens=torch.arange(
+                0, batch * T + 1, T, device=device, dtype=torch.int32
+            ),
+            max_seqlen=T,
+        )
+        match = "cu_seqlens"
+
+    with pytest.raises(ValueError, match=match):
+        checkpointing_ssu(
+            state,
+            x_cache,
+            B_cache,
+            dt_cache,
+            ring_start,
+            torch.zeros(batch, device=device, dtype=torch.int32),
+            x=x,
+            dt=dt,
+            A=A,
+            B=B,
+            C=B,
+            out=torch.empty_like(x),
+            tree_mask=tree_mask,
+            **kwargs,
+        )
