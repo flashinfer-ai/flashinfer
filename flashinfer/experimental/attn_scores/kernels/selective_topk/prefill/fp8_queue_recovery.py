@@ -899,6 +899,8 @@ class FP8PrefillMQALogitsKernel:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
         if cutlass.const_expr(self.paged_kv and len(decode_metadata) == 4):
             row_queue, reset_counts = decode_metadata[3]
+            # Row-slot claims persist in the request marks until the queue retires.
+            claims = self.next_n > 1 and not self.request_recovery
             # Inactive clusters never consume the queue. The last working
             # cluster retires it only after every working cluster has read it.
             if ingress_slot < queue_count:
@@ -917,13 +919,23 @@ class FP8PrefillMQALogitsKernel:
                             if cutlass.const_expr(self.request_recovery):
                                 row_queue[0] = cutlass.Int32(0)
                             recovery_queue[recovery_queue.shape[0] - 1] = cutlass.Int32(0)
-                        if cutlass.const_expr(reset_counts is not None):
+                        if cutlass.const_expr(reset_counts is not None or claims):
                             last[0] = cutlass.Int32(prior + 1 == workers)
-                    if cutlass.const_expr(reset_counts is not None):
+                    if cutlass.const_expr(reset_counts is not None or claims):
                         cute.arch.barrier(barrier_id=4, number_of_threads=384)
                         if last[0] != 0:
-                            for row in cutlass.range(tid, num_q_tokens, 384):
-                                reset_counts[row] = cutlass.Int32(0)
+                            if cutlass.const_expr(reset_counts is not None):
+                                for row in cutlass.range(tid, num_q_tokens, 384):
+                                    reset_counts[row] = cutlass.Int32(0)
+                            if cutlass.const_expr(claims):
+                                # Every claim of this launch is done, so a replay
+                                # that queues a request at another slot claims it again.
+                                for queued in cutlass.range(tid, queue_count, 384):
+                                    request = (
+                                        cutlass.Int32(recovery_queue[queued + 1])
+                                        // self.next_n
+                                    )
+                                    decode_metadata[2][request] = cutlass.Int32(0)
             if cutlass.const_expr(reset_counts is not None):
                 if queue_count == 0 and ingress_slot == 0 and partition == 0:
                     for row in cutlass.range(tid, num_q_tokens, 384):

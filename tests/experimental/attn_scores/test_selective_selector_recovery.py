@@ -223,7 +223,7 @@ def test_request_queued_recovery_runtime(launch):
     _assert_topk(out, references, starts)
 
 
-def _paged_recovery(page_size, next_n, capture=False):
+def _paged_recovery(page_size, next_n, capture=False, queues=None):
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import from_dlpack
@@ -250,11 +250,14 @@ def _paged_recovery(page_size, next_n, capture=False):
     marks = torch.zeros(batch, dtype=torch.int32, device="cuda")
     request_recovery = next_n == 4
     queued_ids = [r if request_recovery else r * next_n for r in range(batch)]
-    queue = torch.tensor(
-        [batch, *queued_ids, 0],
-        dtype=torch.int32,
-        device="cuda",
-    )
+    queues = queues or [queued_ids]
+    # Each entry queues one row; the trailing word is the cleanup ticket.
+    sources = [
+        torch.tensor([len(ids), *ids, 0], dtype=torch.int32, device="cuda")
+        for ids in queues
+    ]
+    queue = sources[0].clone()
+    source = sources[0].clone()
     out = torch.empty((rows, k), dtype=torch.int32, device="cuda")
     counts = torch.zeros_like(lower)
     kernel = FP8PrefillMQALogitsKernel(
@@ -288,9 +291,18 @@ def _paged_recovery(page_size, next_n, capture=False):
         torch.empty((rows, 288), device="cuda"),
     )
     metadata = (table, lengths, marks)
+    if len(queues) > 1:
+        # The chained form retires the queue and its row-slot claims in the kernel.
+        row_queue = torch.zeros(batch + 2, dtype=torch.int32, device="cuda")
+        metadata = (*metadata, (row_queue, counts))
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     specs = tuple(from_dlpack(x, assumed_align=16) for x in operands)
-    meta_specs = tuple(from_dlpack(x, assumed_align=16) for x in metadata)
+    meta_specs = tuple(
+        tuple(from_dlpack(t, assumed_align=16) for t in x)
+        if isinstance(x, tuple)
+        else from_dlpack(x, assumed_align=16)
+        for x in metadata
+    )
     recover = cute.compile(
         kernel.paged,
         *specs,
@@ -307,7 +319,9 @@ def _paged_recovery(page_size, next_n, capture=False):
         upper.copy_((lengths[:, None] + offsets).flatten())
 
     def run():
-        marks.zero_()
+        queue.copy_(source)
+        if len(queues) == 1:
+            marks.zero_()
         counts.zero_()
         out.fill_(-17)
         recover(*operands, rows, max_keys, metadata)
@@ -334,8 +348,10 @@ def _paged_recovery(page_size, next_n, capture=False):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             run()
-        for extents in ((3 * k + 71, k - 43, k), (k, 4 * k + 15, k - 65)):
-            set_extents(extents)
+        extents = ((3 * k + 71, k - 43, k), (k, 4 * k + 15, k - 65))
+        for replay, values in enumerate(extents):
+            set_extents(values)
+            source.copy_(sources[(replay + 1) % len(sources)])
             graph.replay()
             verify()
 
@@ -347,6 +363,14 @@ def test_paged_recovery_against_dense_topk(page_size, next_n):
 
 def test_paged_recovery_graph_replays_changed_extents():
     _paged_recovery(64, 2, capture=True)
+
+
+def test_paged_recovery_replays_duplicate_rows_at_shifted_slots():
+    """Each request is recovered once per replay, wherever its rows are queued."""
+    # Rows 2r and 2r+1 belong to request r; request 0 or 1 is queued twice.
+    _paged_recovery(
+        64, 2, capture=True, queues=[[0, 1, 2, 4], [4, 2, 1, 0], [3, 5, 0, 2]]
+    )
 
 
 if __name__ == "__main__":
