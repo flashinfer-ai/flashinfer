@@ -2631,6 +2631,7 @@ class DenseGemmKernel:
                             mainloop_producer_state.index,
                             mainloop_producer_state.phase,
                         )
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         mainloop_pipeline.sync_object_full.arrive_and_expect_tx(
                             mainloop_producer_state.index,
                             ab_copy_bytes,
