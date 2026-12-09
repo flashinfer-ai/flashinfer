@@ -204,6 +204,19 @@ def _tanh_approx_f32(a, *, loc=None, ip=None):
     return _f32_asm("tanh.approx.f32 $0, $1;", a, loc=loc, ip=ip)
 
 
+@cute.jit
+def _large_limit_clamped_relu2(x, limit):
+    # Scale the activation by 2 ** -64. The output quantizer multiplies by 2 ** 64.
+    z = _div_full_f32(x, limit)
+    # At small positive z, tanh(z) rounds to z in fp32. Scale x directly
+    # so that a subnormal z does not lose precision. Negative x goes to zero.
+    v = x * cutlass.Float32(2.0**-32)
+    if z > cutlass.Float32(2.0**-12):
+        v = _tanh_approx_f32(z) * (limit * cutlass.Float32(2.0**-32))
+    v = cute.arch.fmax(v, cutlass.Float32(0.0))
+    return v * v
+
+
 # Pre-FC2 epilogue (``pre_fc2_routing``). Its per-element work bounds the
 # GEMM1 tile time; two measures reduce it without changing any result bit:
 # - BF16 rounding in pairs: one cvt.rn.bf16x2.f32 rounds two values. Each half
@@ -375,6 +388,23 @@ def _ld_shared_f32(addr, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _st_global_v4_zero(addr, *, loc=None, ip=None):
+    """Store 16 zero bytes to global memory."""
+    z = cutlass.Int32(0).ir_value(loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip), z, z, z, z],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 # TODO: Remove this hook helper function after nvidia-cutlass-dsl 4.3.x is no longer supported.
 def hooked_PersistentTileSchedulerParams_init(
     self,
@@ -531,6 +561,10 @@ if not hasattr(cutlass, "__version__"):
     cutlass.utils.StaticPersistentTileScheduler._get_cluster_work_idx_with_fastdivmod = hooked_get_cluster_work_idx_with_fastdivmod
 
 
+def _identity_epilogue(x):
+    return x
+
+
 class BlockScaledContiguousGatherGroupedGemmKernel:
     """This class implements contiguous grouped matrix multiplication with gather operation and SwiGLU fusion
     for FC1 layer computation (C = up * silu(gate), where up/gate come from interleaved GEMM result).
@@ -633,7 +667,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         gated: bool = True,
         use_a_per_token_scale: bool = False,
         pre_fc2_routing: bool = False,
-        clamped_relu2_tanh_approx: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -701,11 +734,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             Padding rows of tiles with at most PRE_FC2_COMPACT_ROWS valid rows
             are not written.
         :type pre_fc2_routing: bool
-        :param clamped_relu2_tanh_approx: Compute the ClampedRelu2 soft clamp
-            ``L * tanh(x / L)`` with one ``tanh.approx.f32`` per element instead
-            of the sigmoid-based tanh. Compile-time only; False (the default)
-            generates the unchanged epilogue. Requires ClampedRelu2.
-        :type clamped_relu2_tanh_approx: bool
         """
 
         self.sf_vec_size = sf_vec_size
@@ -813,9 +841,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # Weight each route after a BF16-rounded ClampedRelu2 and quantize with
         # one global scale per expert, matching the pre-FC2 reference bit for bit.
         self.pre_fc2_routing = pre_fc2_routing
-        self.clamped_relu2_tanh_approx = clamped_relu2_tanh_approx
-        if clamped_relu2_tanh_approx and not self.use_clamped_relu2:
-            raise ValueError("clamped_relu2_tanh_approx requires ClampedRelu2")
         if pre_fc2_routing and (gated or not self.use_clamped_relu2):
             raise ValueError("pre_fc2_routing requires non-gated ClampedRelu2")
         if pre_fc2_routing and use_a_per_token_scale:
@@ -1048,9 +1073,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         routing_weights: Optional[cute.Tensor],
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
-        epilogue_op: cutlass.Constexpr = lambda x: x,
+        epilogue_op: cutlass.Constexpr = _identity_epilogue,
+        zero_out: Optional[cute.Tensor] = None,
     ):
         """Execute the contiguous grouped GEMM with gather operation and SwiGLU fusion.
+
+        ``zero_out`` (optional, 1-CTA only): a tensor (byte size a multiple of
+        16, 16-byte aligned) that the otherwise idle warp 11 of every CTA sets
+        to zero after the grid-dependency wait. The pre-FC2 path passes the
+        atomically finalized MoE output here instead of launching a memset.
 
         This method performs FC1 layer computation:
         1. GEMM: acc = alpha * (SFA * A[token_ids]) * (SFB * B)
@@ -1166,6 +1197,18 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
         # Setup sfc tensor by filling C tensor to scale factor atom layout
         self.generate_sfc = sfc_tensor is not None
+        # Fold ClampedRelu2's L ** 2 into the output scales to avoid per-element
+        # multiplies by L. The kernel folds at most (2 ** 32) ** 2
+        # into the output scales to avoid overflow. A custom epilogue_op must
+        # see the full activation, not act / L ** 2, so it disables the fold.
+        # pre_fc2_routing quantizes with its own per-expert scale to match its
+        # reference bit for bit, so it keeps the unfolded form.
+        self.fold_clamped_relu2_l2 = (
+            self.use_clamped_relu2
+            and self.generate_sfc
+            and not self.pre_fc2_routing
+            and epilogue_op is _identity_epilogue
+        )
         if cutlass.const_expr(
             self.generate_sfc and not self.is_mxfp8_output and norm_const_tensor is None
         ):
@@ -1474,6 +1517,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     f"and >= 8 KiB of sC (have {sc_bytes} B)"
                 )
 
+        if cutlass.const_expr(zero_out is not None and self.use_2cta_instrs):
+            raise ValueError("zero_out needs the idle warp 11 of the 1-CTA kernel")
+
         self.shared_storage = (
             SharedStorage2cta
             if cutlass.const_expr(self.use_2cta_instrs)
@@ -1517,6 +1563,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             self.tile_sched_params,
             epilogue_op,
             c if cutlass.const_expr(self.pre_fc2_routing) else None,
+            zero_out,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1607,6 +1654,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
         mC_gmem: Optional[cute.Tensor] = None,
+        zero_out: Optional[cute.Tensor] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -1918,6 +1966,30 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             self.cta_sync_barrier.arrive_and_wait()
 
         griddepcontrol_wait()
+
+        if cutlass.const_expr(zero_out is not None):
+            # Zero the output buffer with the idle warp 11 (1-CTA kernels
+            # only), after the wait: every earlier user of the buffer is done.
+            # The next kernel (GEMM2) reads it only after its own wait.
+            if warp_idx == self.sync_transform_warp_id:
+                zero_base = cutlass.Int64(zero_out.iterator.toint())
+                # The wrapper caps zero_out at 2**30 16-byte chunks
+                # (ZERO_OUTPUT_MAX_BYTES), so 32-bit indices suffice.
+                zero_n16 = cutlass.Int32(
+                    cute.size(zero_out) * zero_out.element_type.width // 128
+                )
+                # The persistent grid is (cluster_m, cluster_n, clusters):
+                # use the linear CTA index and count.
+                zgx, zgy, zgz = cute.arch.grid_dim()
+                zero_cta = bidx + bidy * zgx + bidz * zgx * zgy
+                zero_stride = zgx * zgy * zgz * self.threads_per_warp
+                for zi in cutlass.range(
+                    zero_cta * self.threads_per_warp + tidx % self.threads_per_warp,
+                    zero_n16,
+                    zero_stride,
+                    unroll=1,
+                ):
+                    _st_global_v4_zero(zero_base + cutlass.Int64(zi) * 16)
 
         #
         # Specialized Schedule Warp
@@ -2951,9 +3023,17 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
             # ClampedRelu2 limit L: read once per CTA (like norm_const above);
             # the reciprocal is computed once here, not per element.
+            clamp_limit = cutlass.Float32(1.0)
+            # Without scale folding, False removes the large-limit branch at compile time.
+            large_limit = False
             if cutlass.const_expr(self.use_clamped_relu2):
                 clamp_limit = clamped_relu2_limit[0]
                 inv_clamp_limit = cutlass.Float32(1.0) / clamp_limit
+                if cutlass.const_expr(self.fold_clamped_relu2_l2):
+                    # Match the scale used by _large_limit_clamped_relu2.
+                    fold_limit = fmin(clamp_limit, cutlass.Float32(2.0**32))
+                    large_limit = clamp_limit > fold_limit
+                    norm_const = norm_const * fold_limit * fold_limit
 
             if cutlass.const_expr(self.pre_fc2_routing):
                 # Shared-memory addresses of the BF16 staging rows (the sC
@@ -3043,6 +3123,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         ]
                     norm_const = norm_const_tensor[expert_idx]
                     sf_from_amax = _div_full_f32(norm_const, cutlass.Float32(6.0))
+                act_scale = cutlass.Float32(alpha_val)
+                if cutlass.const_expr(self.fold_clamped_relu2_l2):
+                    act_scale = act_scale * inv_clamp_limit
 
                 #
                 # Slice to per mma tile index
@@ -3179,46 +3262,47 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     if cutlass.const_expr(not self.gated):
                         acc_vec = tTR_rAcc_up.load()
                         tCompute = cute.make_rmem_tensor(acc_vec.shape, self.acc_dtype)
+                        frag_size = cute.size(tCompute)
                         # ClampedRelu2: relu(L * tanh(x / L)) ** 2 on the
                         # alpha-scaled accumulator x, with L read at runtime.
+                        # tanh uses tanh.approx.f32 (one MUFU op, max relative
+                        # error ~2^-11), below the FP8/FP4 output rounding step.
+                        # The folded path uses alpha / L and restores L ** 2
+                        # in norm_const. The large-limit path folds only 2 ** 64.
                         if cutlass.const_expr(self.pre_fc2_routing):
                             # BF16 rounding after FC1, the soft clamp, the square
                             # and the route weighting, as in the reference.
                             self._pre_fc2_act_into(
                                 tCompute, acc_vec, alpha_val, clamp_limit, route_weight
                             )
+                        elif large_limit:
+                            # Keep the cached TensorSSA layout local to this branch.
+                            large_acc = tTR_rAcc_up.load()
+                            for i in cutlass.range_constexpr(frag_size):
+                                tCompute[i] = _large_limit_clamped_relu2(
+                                    large_acc[i] * cutlass.Float32(alpha_val),
+                                    clamp_limit,
+                                )
                         elif cutlass.const_expr(self.vectorized_f32):
-                            for i in cutlass.range_constexpr(
-                                0, cute.size(tTR_rAcc_up), 2
-                            ):
+                            for i in cutlass.range_constexpr(0, frag_size, 2):
                                 acc_alpha = cute.arch.mul_packed_f32x2(
                                     (acc_vec[i], acc_vec[i + 1]),
-                                    (
-                                        cutlass.Float32(alpha_val),
-                                        cutlass.Float32(alpha_val),
-                                    ),
+                                    (act_scale, act_scale),
                                 )
-                                if cutlass.const_expr(self.clamped_relu2_tanh_approx):
-                                    # One MUFU tanh.approx.f32 per element (SM107 MXFP8).
+                                if cutlass.const_expr(self.fold_clamped_relu2_l2):
                                     acc_alpha = (
-                                        clamp_limit
-                                        * _tanh_approx_f32(
-                                            acc_alpha[0] * inv_clamp_limit
-                                        ),
-                                        clamp_limit
-                                        * _tanh_approx_f32(
-                                            acc_alpha[1] * inv_clamp_limit
-                                        ),
+                                        cute.math.tanh(acc_alpha[0], fastmath=True),
+                                        cute.math.tanh(acc_alpha[1], fastmath=True),
                                     )
                                 elif cutlass.const_expr(self.use_clamped_relu2):
                                     acc_alpha = (
                                         clamp_limit
-                                        * tanh_f32(
+                                        * cute.math.tanh(
                                             acc_alpha[0] * inv_clamp_limit,
                                             fastmath=True,
                                         ),
                                         clamp_limit
-                                        * tanh_f32(
+                                        * cute.math.tanh(
                                             acc_alpha[1] * inv_clamp_limit,
                                             fastmath=True,
                                         ),
@@ -3230,14 +3314,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                                     tCompute[i + 1],
                                 ) = cute.arch.mul_packed_f32x2((r0, r1), (r0, r1))
                         else:
-                            for i in cutlass.range_constexpr(cute.size(tTR_rAcc_up)):
-                                v = acc_vec[i] * cutlass.Float32(alpha_val)
-                                if cutlass.const_expr(self.clamped_relu2_tanh_approx):
-                                    v = clamp_limit * _tanh_approx_f32(
-                                        v * inv_clamp_limit
-                                    )
+                            for i in cutlass.range_constexpr(frag_size):
+                                v = acc_vec[i] * act_scale
+                                if cutlass.const_expr(self.fold_clamped_relu2_l2):
+                                    v = cute.math.tanh(v, fastmath=True)
                                 elif cutlass.const_expr(self.use_clamped_relu2):
-                                    v = clamp_limit * tanh_f32(
+                                    v = clamp_limit * cute.math.tanh(
                                         v * inv_clamp_limit, fastmath=True
                                     )
                                 v = cute.arch.fmax(v, cutlass.Float32(0.0))
@@ -3639,6 +3721,29 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                                 )
                                 vec0 = tTR_rAcc_frg[None, vi]
                                 vec1 = tTR_rAcc_frg[None, vi + 1]
+                                if cutlass.const_expr(self.fold_clamped_relu2_l2):
+                                    # norm_const is fold_limit ** 2 here. For a
+                                    # block with a tiny amax (small E8M0 code),
+                                    # 2 ** (127 - code) * norm_const overflows fp32:
+                                    # apply norm_const to that block's values first.
+                                    folded0, folded1 = cute.arch.mul_packed_f32x2(
+                                        (acc_scale0, acc_scale1),
+                                        (norm_const, norm_const),
+                                    )
+                                    if folded0 > fp32_max:
+                                        for ei in cutlass.range_constexpr(
+                                            self.sf_vec_size
+                                        ):
+                                            vec0[ei] = vec0[ei] * norm_const
+                                    else:
+                                        acc_scale0 = folded0
+                                    if folded1 > fp32_max:
+                                        for ei in cutlass.range_constexpr(
+                                            self.sf_vec_size
+                                        ):
+                                            vec1[ei] = vec1[ei] * norm_const
+                                    else:
+                                        acc_scale1 = folded1
                                 for ei in cutlass.range_constexpr(self.sf_vec_size):
                                     vec0[ei], vec1[ei] = cute.arch.mul_packed_f32x2(
                                         (vec0[ei], vec1[ei]),
@@ -4680,7 +4785,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
-        epilogue_op: cutlass.Constexpr = lambda x: x,
+        epilogue_op: cutlass.Constexpr = _identity_epilogue,
+        zero_out_ptr: Optional[cute.Pointer] = None,
     ):
         scale_k = k // scaling_vector_size
         interm_size = n // self.out_n_factor
@@ -4782,6 +4888,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             max_active_clusters=max_active_clusters,
             stream=stream,
             epilogue_op=epilogue_op,
+            # (orig_m, k) BF16: the pre-FC2 MoE output (tokens x hidden).
+            zero_out=(
+                cute.make_tensor(zero_out_ptr, layout=cute.make_layout((orig_m * k,)))
+                if cutlass.const_expr(zero_out_ptr is not None)
+                else None
+            ),
         )
 
 
