@@ -4053,12 +4053,16 @@ def test_a_bulk_update_that_raises_part_way_retires_the_kept_weights():
 
 def test_tuned_head_counts_the_placements_of_one_grouped_object_once():
     """``schedule.tuned_head`` counts compiled objects: grouped records that differ in their launch arguments alone (the
-    raster order, the grid) are one object -- the identity ``blocks.compile.object_record`` compiles under -- so they do
-    not shut out the record of a second object; and the first record stays whatever the limit."""
+    raster order, the grid) are one object -- the identity ``blocks.compile.object_record`` compiles under, which
+    ``schedule.object_key`` restates over the whole grouped space; a swapped record's grid likewise -- so they do not shut
+    out the record of a second object; and the first record stays whatever the limit."""
     import dataclasses
 
     from flashinfer.fused_moe.batch_invariant import schedule as S
-    from flashinfer.fused_moe.batch_invariant.blocks.compile import object_record
+    from flashinfer.fused_moe.batch_invariant.blocks.compile import (
+        object_record,
+        swapped_kernel_name,
+    )
     from flashinfer.gemm.batch_invariant.generator import Knobs
 
     gm = Knobs((128, 256), (1, 2), False, True, "m", 1)
@@ -4069,6 +4073,19 @@ def test_tuned_head_counts_the_placements_of_one_grouped_object_once():
     for g in (gm, gg, gn, g2, g3):
         assert S.object_key(g) == object_record(g)
     assert S.object_key(gg) == S.object_key(gn) == S.object_key(gm) == gm
+    # the dispatcher restates the object's identity (it imports no kernel module): in step over the grouped space
+    for c in S.grouped_knobs():
+        for twin in (
+            c,
+            dataclasses.replace(c, raster_along="n"),
+            dataclasses.replace(c, grid_clusters=5),
+        ):
+            assert S.object_key(twin) == object_record(twin) == object_record(c)
+    # a swapped record's grid is a launch argument as well: one name, one object
+    for c in S.swapped_knobs():
+        other = dataclasses.replace(c, grid_clusters=5)
+        assert S.object_key(other) == S.object_key(c) == c
+        assert swapped_kernel_name(other, "plain") == swapped_kernel_name(c, "plain")
     assert S.tuned_head([gm, gg, g2, g3]) == [gm, gg, g2]
     assert S.tuned_head([gm, gn, gg, g2, g3]) == [gm, gn, gg, g2]
     for limit in (0, -3):
@@ -4503,6 +4520,11 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
             other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
             shaped = plan[:at] + (other,) + plan[at + 1 :]
             assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
         for at, t in enumerate(plan):
             flat = t.reshape(-1)
             strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
@@ -4555,8 +4577,11 @@ def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
     monkeypatch,
 ):
     """The public op asks for both GEMMs' bodies on an empty batch too (the grouped entries' contract: an empty call
-    still compiles its object), so a record outside the space is refused by its compile as it is with rows; an empty
-    batch with records of the space returns the empty output without a launch."""
+    still compiles its object), so a record outside the space is refused by its compile as it is with rows -- a grouped
+    record with no such raster order by the entry itself, since the order is a launch argument the object does not
+    name; an empty batch with records of the space returns the empty output without a launch."""
+    import dataclasses
+
     from flashinfer.fused_moe.batch_invariant import api
     from flashinfer.gemm.batch_invariant.generator import Knobs
 
@@ -4569,6 +4594,7 @@ def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
         Knobs((128, 16), (2, 1), False, True, "m", 1, swap_ab=True),  # two CTAs
         Knobs((96, 128), (1, 1), False, True, "m", 1),  # a 96-row tile
     )
+    unordered = dataclasses.replace(good, raster_along="k")  # no such raster order
     for rows in (slice(None), slice(0)):
         for record in outside:
             for c1, c2 in ((record, good), (good, record)):
@@ -4576,6 +4602,13 @@ def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
                     api.fused_moe(
                         x[rows], ids[rows], wts[rows], w, config1=c1, config2=c2
                     )
+        # the raster order is a launch argument: the object does not name it, the entry checks it
+        for c1, c2 in ((unordered, good), (good, unordered)):
+            with pytest.raises(ValueError, match="raster"):
+                api.fused_moe(x[rows], ids[rows], wts[rows], w, config1=c1, config2=c2)
+    counts = torch.zeros(E, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="raster"):
+        api.grouped_gemm(x[:0], w.w1i, counts, unordered, "plain", Tk=0)
     monkeypatch.setattr(
         api, "launch_handle", lambda *a, **kw: pytest.fail("an empty batch launches")
     )
@@ -4587,9 +4620,9 @@ def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
 @needs_device
 def test_a_view_tensor_given_another_layout_through_data_is_seen():
     """A ``.data`` assignment that keeps a view tensor's address and shape and changes its strides (the experts taken at
-    another stride of one buffer) moves neither the version nor the pointer: the kept weights' state reads the shape and
-    the strides too, so the view is read and checked again and the next call computes the new layout's experts, as a
-    plain mapping's does."""
+    another stride of one buffer) moves neither the version nor the pointer: the kept weights' state reads the shape, the
+    strides and the dtype too, so the view is read and checked again and the next call computes the new layout's
+    experts, as a plain mapping's does; the same bytes rebound in another format are refused by the weight check."""
     T, k, H, I, E = 9, 4, 256, 128, 16
     x, logits, w1, w2 = _problem(T, k, H, I, E, seed=149)
     layer, W = _layer(k, E, I), _weights(w1, w2)
@@ -4623,3 +4656,60 @@ def test_a_view_tensor_given_another_layout_through_data_is_seen():
     got = bits(layer(pack, W))
     assert view._kept[2] is not kept  # read and checked again
     assert torch.equal(got, want) and not torch.equal(got, ref)
+    # another format at the same address, shape and strides (the bytes read as fp16): the view is checked again, and
+    # the class's weight check refuses it as it does for a plain mapping
+    before = (t._version, t.data_ptr(), tuple(t.shape), t.stride())
+    t.data = t.data.view(torch.float16)
+    assert (t._version, t.data_ptr(), tuple(t.shape), t.stride()) == before
+    with pytest.raises(TypeError, match="bf16"):
+        layer(pack, W)
+    t.data = t.data.view(
+        torch.bfloat16
+    )  # back in the state the kept weights were checked in
+    assert torch.equal(bits(layer(pack, W)), want)
+
+
+def test_the_pick_generation_moves_after_the_rank_memos_are_cleared():
+    """``clear_rank_cache()`` clears the rankings and every memo built on one before the pick generation moves, whatever
+    the order the modules registered in (the schedules register their memos later than the runner module registers the
+    generation): a thread that reads the new generation reads no ranking from before the clear."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+    from flashinfer.gemm.batch_invariant import heuristic
+
+    seen = []
+
+    def late_memo_clear():
+        seen.append(R.pick_generation())
+
+    heuristic.on_rank_cache_clear(late_memo_clear)  # registered after the generation
+    try:
+        g = R.pick_generation()
+        heuristic.clear_rank_cache()
+        assert seen == [g] and R.pick_generation() == g + 1
+        heuristic.rank.cache_clear()  # the ranking's own clear is the same clear
+        assert seen == [g, g + 1] and R.pick_generation() == g + 2
+    finally:
+        heuristic._RANK_DEPENDENT_CACHES.remove(late_memo_clear)
+
+
+def test_padded_rows_max_is_the_worst_routing_of_the_slots():
+    """``api.padded_rows_max`` is the largest padded row count over every routing of the slots (dropped slots included),
+    by enumeration at a small atom; ``padded_rows_bound``, which sizes the op's own buffers, is at most one atom above."""
+    import itertools
+
+    from flashinfer.fused_moe.batch_invariant import api
+
+    align = 4
+    for E in (1, 2, 3):
+        for n in range(0, 14):
+            worst = max(
+                sum(-(-c // align) * align for c in counts)
+                for counts in itertools.product(range(n + 1), repeat=E)
+                if sum(counts) <= n
+            )
+            assert api.padded_rows_max(n, 1, E, align) == worst, (n, E)
+            bound = api.padded_rows_bound(n, 1, E, align)
+            assert worst <= bound <= worst + align, (n, E)
+    assert (
+        api.padded_rows_max(6, 4, 8) == 1024 and api.padded_rows_bound(6, 4, 8) == 1152
+    )

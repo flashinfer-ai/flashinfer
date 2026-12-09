@@ -77,7 +77,7 @@ from .api import (
     launch_operands,
     permute_plan,
 )
-from .api import padded_rows_bound
+from .api import padded_rows_bound, padded_rows_max
 from .blocks.epilogue import GroupedEpilogueBlock
 from .blocks.epilogue_mx import MxChain
 from .blocks.scheduler import MAX_E
@@ -1196,7 +1196,8 @@ def fused_moe_mxfp8(
         )
     if plan is not None:
         # the padded form's rows are its ``src``'s: whole atoms covering the padded positions of any routing of these slots
-        n_src = None if path == "dense" else padded_rows_bound(T, k, E)
+        # (the worst routing's rows: a plan sized for less is not known to hold the routing it is given with)
+        n_src = None if path == "dense" else padded_rows_max(T, k, E)
         plan = check_plan(name, plan, T, k, E, dual=path == "dense", n_src=n_src)
         if path != "dense" and plan[2].shape[0] % GROUP_ALIGN:
             raise ValueError(

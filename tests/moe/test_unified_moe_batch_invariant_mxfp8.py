@@ -4754,9 +4754,15 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
     )
     with pytest.raises(ValueError, match="the padded plan's src"):
         call(padded[:2] + (torch.cat((padded[2], padded[2][:1])),), path="padded")
-    # one whole atom short: whole atoms still, fewer rows than a routing of these slots may pad to
+    # a src of the worst routing's rows is enough (one atom under the builder's own bound here: the atom no routing of
+    # these slots reaches); one atom less is not known to hold the routing and is refused
+    compact = padded[:2] + (padded[2][:-128].contiguous(),)
+    assert padded[2].numel() - 128 == F.padded_rows_max(T, k, E)
+    assert torch.equal(
+        bits(call(compact, path="padded")), bits(call(padded, path="padded"))
+    )
     with pytest.raises(ValueError, match="the plan's src must be"):
-        call(padded[:2] + (padded[2][:-128],), path="padded")
+        call(padded[:2] + (padded[2][:-256],), path="padded")
     for form, plan, none in cases:
         ref = bits(call(None, **form))
         assert torch.equal(bits(call(plan, **form)), ref), form
@@ -4766,11 +4772,17 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
             other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
             shaped = plan[:at] + (other,) + plan[at + 1 :]
             assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
         for at, t in enumerate(plan):
             flat = t.reshape(-1)
             strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
             for bad in (t.long(), flat[:-1], strided):
-                with pytest.raises(ValueError, match="the plan's"):
+                # (a padded src one entry short of the builder's bound is refused by the whole-atom rule)
+                with pytest.raises(ValueError, match="plan's"):
                     call(plan[:at] + (bad,) + plan[at + 1 :], **form)
         with pytest.raises(ValueError, match="the plan's counts"):
             call(none, **form)

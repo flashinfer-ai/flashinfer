@@ -4613,13 +4613,17 @@ def test_forward_memoises_the_pick_and_the_launch_handles():
             assert torch.equal(bits(layer(pack32, W32)), ref32)
         assert len(calls) == 2 and handles == api._HANDLES
         gen = pick_generation()
-        assert set(runner._picks) == {(gen, T, H, BLOCK), (gen, T, H, BLOCK32)}
-        assert runner._picks[(gen, T, H, BLOCK)] == runner._default(T, H, BLOCK)
+        assert set(runner._picks) == {
+            ("default", T, H, BLOCK),
+            ("default", T, H, BLOCK32),
+        }
+        assert runner._picks[("default", T, H, BLOCK)] == runner._default(T, H, BLOCK)
         assert not {"_block", "_fused", "_hidden"} & set(vars(runner))
-        rank.cache_clear()  # the rankings' clear takes the handles with it and retires the picks by their key
+        rank.cache_clear()  # the rankings' clear takes the handles with it and drops the runner's memo of picks
         assert not api._HANDLES and pick_generation() == gen + 1
         assert torch.equal(bits(layer(pack, W)), ref)
-        assert len(calls) == 3 and (gen + 1, T, H, BLOCK) in runner._picks
+        assert len(calls) == 3 and set(runner._picks) == {("default", T, H, BLOCK)}
+        assert runner._picks_gen == gen + 1
     finally:
         del runner._ranked_bs
     ids, wts = api.route(logits, k, runner._method)
@@ -4796,8 +4800,8 @@ def test_the_standalone_requantization_launches_on_the_ops_own_buffers(monkeypat
 
 
 def test_the_memo_of_picks_is_bounded():
-    """The DeepSeek runner's memos (the default picks per generation, token count, hidden size and block; the fitted
-    tactics) hold at most ``runner.PICKS_MAX`` entries, the bound the other runners' memos share."""
+    """The DeepSeek runner's memos (the default picks per token count, hidden size and block, in the shared memo of picks;
+    the fitted tactics) hold at most ``runner.PICKS_MAX`` entries, through the helper the other runners' memos use."""
     from flashinfer.fused_moe.batch_invariant import runner as R
     from flashinfer.fused_moe.batch_invariant.runner_fp8bs import _tactic_bs
 
@@ -4813,8 +4817,9 @@ def test_the_memo_of_picks_is_bounded():
 
 
 def test_a_default_computed_across_a_clear_of_the_rankings_is_not_kept():
-    """The DeepSeek runner's default records are keyed by the pick generation read before the rankings: a default whose
-    rankings were read before another thread cleared them is returned but not stored, and the next call ranks again."""
+    """The DeepSeek runner's default records go through the shared memo of picks: a default whose rankings were read
+    before another thread cleared them (the generation read first has moved) is returned but not stored, and the next call
+    ranks again."""
     from flashinfer.fused_moe.batch_invariant.runner import pick_generation
     from flashinfer.gemm.batch_invariant.heuristic import rank
 
@@ -4963,6 +4968,11 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
             other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
             shaped = plan[:at] + (other,) + plan[at + 1 :]
             assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
         for at, t in enumerate(plan):
             flat = t.reshape(-1)
             strided = torch.stack((flat, flat), 1).reshape(-1)[::2]

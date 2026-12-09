@@ -6182,10 +6182,10 @@ def test_a_tactic_outside_the_record_space_is_refused_once(pair, monkeypatch):
 
 @needs_device
 @all_pairs
-def test_a_tactic_with_a_gather_record_for_gemm2_is_refused(pair):
+def test_a_tactic_with_a_gather_record_for_gemm2_is_refused(pair, monkeypatch):
     """The gather form is GEMM1's: a hand-made tactic whose GEMM2 record carries the gather flag -- on a swapped record,
-    which the record space otherwise holds -- is a host error before anything is compiled or launched, as the op's public
-    entry refuses such a record."""
+    which the record space otherwise holds -- is a host error before anything is compiled or launched (the runner's own
+    quantizer of bf16 rows included), as the op's public entry refuses such a record."""
     from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
     from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
 
@@ -6212,8 +6212,15 @@ def test_a_tactic_with_a_gather_record_for_gemm2_is_refused(pair):
     n = M.TACTIC_FIELDS
     assert good[n + 6] == 1 and good[n + 7] == 0  # GEMM2: swapped, not a gather record
     gathered = good[: n + 7] + (1,) + good[n + 8 :]
-    with pytest.raises(ValueError, match="GEMM1's"):
-        runner.forward(runner.pack_inputs(pack, W), tactic=gathered)
+    inputs = runner.pack_inputs(pack, W)
+    with monkeypatch.context() as m:
+        m.setattr(
+            type(pair),
+            "quantize",
+            lambda *a, **kw: pytest.fail("quantized before the tactic was checked"),
+        )
+        with pytest.raises(ValueError, match="GEMM1's"):
+            runner.forward(inputs, tactic=gathered)
     assert torch.equal(bits(layer(pack, W)), ref)
 
 
@@ -6268,6 +6275,11 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(pair, monkeypatch):
             other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
             shaped = plan[:at] + (other,) + plan[at + 1 :]
             assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
         for at, t in enumerate(plan):
             flat = t.reshape(-1)
             strided = torch.stack((flat, flat), 1).reshape(-1)[::2]

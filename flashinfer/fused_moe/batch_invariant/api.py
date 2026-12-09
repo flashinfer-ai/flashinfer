@@ -213,31 +213,30 @@ class _WeightView(dict):
         return (OrderedDict, (), None, None, iter(self.items()))
 
 
-_VERSION = operator.attrgetter("_version")
 _DATA_PTR = operator.methodcaller("data_ptr")
-_SHAPE = operator.attrgetter("shape")
 _STRIDE = operator.methodcaller("stride")
+_SHAPE_DTYPE = operator.attrgetter("shape", "dtype")
+_VERSION_SHAPE_DTYPE = operator.attrgetter("_version", "shape", "dtype")
 _IS_INFERENCE = operator.methodcaller("is_inference")
 
 
 def _tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
     """What changes when a tensor is changed in place: its version counter (a write, ``resize_``, ``set_``, an in-place
-    transpose or re-stride) and what a ``.data`` assignment replaces without a version: its data pointer, shape and
-    strides (another layout at the same address is another tensor to the kept operands)."""
+    transpose or re-stride) and what a ``.data`` assignment replaces without a version: its data pointer, shape,
+    strides and dtype (another layout or format at the same address is another tensor to the kept operands)."""
     return (
-        tuple(map(_VERSION, tensors)),
+        tuple(map(_VERSION_SHAPE_DTYPE, tensors)),
         tuple(map(_DATA_PTR, tensors)),
-        tuple(map(_SHAPE, tensors)),
         tuple(map(_STRIDE, tensors)),
     )
 
 
 def _inference_tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
     """:func:`_tensor_state` for a view that holds inference tensors, which track no version: what the checks read of a
-    tensor besides its dtype -- its data pointer, shape and strides."""
+    tensor -- its data pointer, shape, strides and dtype."""
     return (
+        tuple(map(_SHAPE_DTYPE, tensors)),
         tuple(map(_DATA_PTR, tensors)),
-        tuple(map(_SHAPE, tensors)),
         tuple(map(_STRIDE, tensors)),
     )
 
@@ -741,9 +740,14 @@ def launch_grid(device: torch.device, config: Knobs, Tk: int, E: int, N: int) ->
 
 
 def _body_kernel(config: Knobs, chain: GroupedEpilogueBlock) -> Any:
-    """The compiled body of a bf16-class record: the swapped body for a swapped record, the grouped body otherwise."""
+    """The compiled body of a bf16-class record: the swapped body for a swapped record, the grouped body otherwise. A
+    grouped record's raster order is a launch argument, so the object does not name it: an order outside the record
+    space is refused here, where an empty call asks for the body too."""
     if config.swap_ab:
         return _k.bodies.get_compiled_swapped(config, chain)
+    from .blocks.compile import raster_arg
+
+    raster_arg(config)
     return _k.bodies.get_compiled_grouped(config, chain)
 
 
@@ -1243,6 +1247,16 @@ def padded_rows_bound(T: int, k: int, E: int, align: int = 128) -> int:
     return -(-(n + (align - 1) * min(E, n)) // align) * align
 
 
+def padded_rows_max(T: int, k: int, E: int, align: int = 128) -> int:
+    """The largest padded expanded row count a routing of the ``T k`` slots over ``E`` experts gives (``sum_e
+    roundup(counts[e], align)`` at its maximum: one row in every active expert but one, the rest in the last): the rows a
+    caller's padded ``src`` must hold for the launches to stay inside it whatever the routing. At most one ``align``
+    under :func:`padded_rows_bound`, the bound the op's own buffers take."""
+    n = T * k
+    active = min(E, n)
+    return (active + (n - active) // align) * align
+
+
 _PLAN = ("counts", "dest", "src")
 _PLAN_DUAL = _PLAN + ("dest_pad", "pos_pad")
 #: the plan's maps indexed by (token, slot): read as ``[T, k]`` (the others are flat)
@@ -1261,8 +1275,8 @@ def check_plan(
     """A caller's plan as host errors before a launch reads it: ``counts`` a contiguous int32 ``[E]``, every map a contiguous
     int32 covering the entries the launches read through it (``T k``; ``n_src`` for ``src`` where the form's row count is
     another). ``dual``: the dual form's five tensors. The entries are the caller's: a map's values are not read on the host.
-    Returns the plan in the shapes the launches read: the slots' row maps (``dest``, ``dest_pad``) as ``[T, k]``, the
-    other maps flat -- a map given in the other shape is the same entries."""
+    Returns the plan in the shapes the launches read: the slots' row maps (``dest``, ``dest_pad``) as ``[T, k]`` (the
+    first ``T k`` entries of a longer map), the other maps flat -- a map given in the other shape is the same entries."""
     names = _PLAN_DUAL if dual else _PLAN
     if len(plan) != len(names):
         raise ValueError(
@@ -1284,7 +1298,9 @@ def check_plan(
                 f"(the plan of these {T} x {k} slots over these experts)"
             )
         if label in _PLAN_SLOT_MAPS:
-            t = t.reshape(T, k) if t.numel() == n else t
+            t = t.reshape(-1)[:n].reshape(
+                T, k
+            )  # the slots' entries: a longer map's spare entries are not read
         elif label != "counts":
             t = t.reshape(-1)
         shaped.append(t)

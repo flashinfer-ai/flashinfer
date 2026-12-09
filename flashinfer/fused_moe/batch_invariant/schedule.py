@@ -54,11 +54,11 @@ ZERO_FILL_BYTES_PER_CLK = {"sm_107": 24.0, "sm_100": 56.0, "sm_103": 56.0}
 
 
 def object_key(cfg: Knobs) -> Knobs:
-    """The compiled object a ranked record launches: a grouped record without its launch arguments, the raster order and
-    the grid (``blocks.compile.object_record``: a raster twin or another grid of a record is that record's object), a
-    swapped record itself."""
+    """The compiled object a ranked record launches: the record without its launch arguments -- a grouped record's raster
+    order and grid (``blocks.compile.object_record``, restated here so the dispatcher imports no kernel module: a raster
+    twin or another grid of a record is that record's object), a swapped record's grid."""
     if cfg.swap_ab:
-        return cfg
+        return dataclasses.replace(cfg, grid_clusters=0)
     return dataclasses.replace(cfg, raster_along="m", grid_clusters=0)
 
 

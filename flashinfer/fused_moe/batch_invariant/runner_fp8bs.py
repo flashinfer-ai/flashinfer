@@ -28,9 +28,9 @@ from ...batch_invariant.support import LazyNames, unsupported
 from ..api import MoEActivationPack, MoEWeightPack
 from .runner import (
     _TACTIC_FIELDS,
-    PICKS_MAX,
     _configs_from_tactic,
     _tactic,
+    keep_pick,
     pick_generation,
 )
 from .runner_fp8_block import PAIR_DEEPSEEK_FP8, BatchInvariantFp8BlockRunner
@@ -141,8 +141,8 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
     def __init__(self, config, device) -> None:
         super().__init__(config, device)
-        # a tactic's records and spelling fitted to a (hidden size, block): each entry a function of its key alone; the
-        # picks (`_picks`) are keyed by (pick generation, token count, hidden size, block) likewise
+        # a tactic's records and spelling fitted to a (hidden size, block): each entry a function of its key alone (the
+        # default picks are in the base's memo of picks, which a clear of the rankings drops)
         self._fits: Dict[tuple, tuple] = {}
 
     # ---- support ---------------------------------------------------------------------------------------------------
@@ -338,22 +338,16 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
     def _default(self, T: int, H: int, block: int = QBLOCK):
         """``(c1, c2, fused)``: the dispatcher's records and spelling at ``T`` tokens of hidden size ``H`` in the class of
-        ``block``, memoised per (pick generation, token count, hidden size, block): a forward ranks nothing after the
-        first at its shape and class, and a clear of the rankings retires the entries by their key."""
-        key = (pick_generation(), T, H, block)
-        p = self._picks.get(key)
+        ``block``, memoised per (token count, hidden size, block) in the runner's memo of picks (the shared base's: a
+        forward ranks nothing after the first at its shape and class, and a clear of the rankings drops the memo)."""
+        memo = self._memo()
+        key = ("default", T, H, block)
+        p = memo.get(key)
         if p is None:
+            gen = pick_generation()  # before the rankings are read
             fused = self._fused_default(T, block)
             r1, r2 = self._ranked_bs(T, H, block, fused)
-            p = (r1[0], r2[0], fused)
-            # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
-            # that thread the recomputation
-            if (
-                pick_generation() == key[0]
-            ):  # the rankings were not cleared while they were read
-                if len(self._picks) >= PICKS_MAX:
-                    self._picks.clear()
-                self._picks[key] = p
+            p = keep_pick(memo, key, (r1[0], r2[0], fused), gen)
         return p
 
     def _fit(self, tactic: tuple, T: int, H: int, block: int):
@@ -387,11 +381,9 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
                 c2 if implemented(c2, H, I, _names.GEMM2_CHAIN) else None,
                 fused,
             )
-            # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
-            # that thread the recomputation
-            if len(self._fits) >= PICKS_MAX:
-                self._fits.clear()
-            self._fits[key] = fit
+            # no lock: an entry is a function of its key, so a memo starting over under another thread's read or insert
+            # only costs that thread the recomputation
+            keep_pick(self._fits, key, fit)
         c1, c2, fused = fit
         if c1 is None or c2 is None:
             r1, r2 = self._ranked_bs(T, H, block, fused)

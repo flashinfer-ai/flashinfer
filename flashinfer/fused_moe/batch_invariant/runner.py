@@ -112,7 +112,9 @@ def _load_api() -> Dict[str, Any]:
 _api = LazyNames(_load_api)
 
 # the runners' memoised picks follow the dispatcher's rankings: a clear of the rank cache (a device's registered numbers)
-# bumps the generation and every runner drops its memo at its next pick
+# bumps the generation and every runner drops its memo at its next pick. The bump runs after every memo built on the
+# rankings is cleared (the schedules register theirs later than this module): a thread that reads the new generation
+# reads no ranking from before the clear
 _PICK_GENERATION = [0]
 
 
@@ -120,7 +122,7 @@ def _bump_pick_generation() -> None:
     _PICK_GENERATION[0] += 1
 
 
-on_rank_cache_clear(_bump_pick_generation)
+on_rank_cache_clear(_bump_pick_generation, after=True)
 
 
 def pick_generation() -> int:

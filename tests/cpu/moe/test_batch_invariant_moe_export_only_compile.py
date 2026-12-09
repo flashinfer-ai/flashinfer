@@ -80,6 +80,9 @@ def test_every_compile_closure_forwards_the_keyword_options(source):
 def test_grouped_body_closures_are_export_only_compiles():
     """The two body closures (the grouped and the swapped record) are handed to the JIT module as export-only compiles:
     ``_export_compile_fn`` binds ``no_jit_engine=True`` to them."""
+    pytest.importorskip(
+        "cutlass"
+    )  # the body module imports the DSL; the static test above needs none
     import functools
 
     from flashinfer.batch_invariant import jit as J

@@ -3042,7 +3042,8 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
     cases = (({"path": "dense"}, dual, dual0), ({"path": "padded"}, padded, padded0))
     with pytest.raises(ValueError, match="the padded plan's src"):
         call(padded[:2] + (torch.cat((padded[2], padded[2][:1])),), path="padded")
-    # one whole atom short: whole atoms still, fewer rows than a routing of these slots may pad to
+    # one whole atom short of the worst routing's rows (this shape's builder bound): whole atoms still, and refused
+    assert padded[2].numel() == P.padded_rows_max(T, k, E)
     with pytest.raises(ValueError, match="the plan's src must be"):
         call(padded[:2] + (padded[2][:-128],), path="padded")
     for form, plan, none in cases:
@@ -3054,6 +3055,11 @@ def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
             other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
             shaped = plan[:at] + (other,) + plan[at + 1 :]
             assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
         for at, t in enumerate(plan):
             flat = t.reshape(-1)
             strided = torch.stack((flat, flat), 1).reshape(-1)[::2]

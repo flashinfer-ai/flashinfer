@@ -1004,6 +1004,26 @@ class BatchInvariantFp4Runner(MoERunner):
                 w1a if pair.scaled else None, w2a if pair.scaled else None,
                 self._intermediate, gs2 if static else None, inv2 if static else None,
             )  # fmt: skip
+        # the two GEMMs' instruction classes: a function of the configuration, the part and the hidden size
+        classes = memo.get(("classes", H))
+        if classes is None:
+            classes = keep_pick(
+                memo,
+                ("classes", H),
+                w.classes(self._part[1] if self._part is not None else None),
+            )
+        in1, in2 = classes
+        if not (tactic == -1 or tactic is None):
+            # a given tactic's records against the pair's record space (a hand-made tactic is a host error, as the op's
+            # public entry refuses it, before anything is launched: the quantizer below too): once per tactic, hidden
+            # size and GEMM1 form
+            asked = ("tactic", tuple(tactic), H, c1.gather_a)
+            if asked not in memo:
+                _names.check_records(
+                    "fused_moe_fp4", c1, c2, w, H, self.config.experts.intermediate_size,
+                    w.num_experts, in1, in2,
+                )  # fmt: skip
+                keep_pick(memo, asked, ())
         # the op's launch on the validated pack (the pack proved every rule the public entry checks): the bf16 rows as
         # given (the NVFP4 pair quantizes them into the grouped layout inside the op, the MX pair here, as the public entry
         # does), or the pre-quantized pack -- the empty per-token placeholder means unit scales (the per-tensor pack); the
@@ -1036,25 +1056,6 @@ class BatchInvariantFp4Runner(MoERunner):
                 )  # a placeholder the unit-scale scatter never reads
             else:
                 x_pts = pts
-        # the two GEMMs' instruction classes: a function of the configuration, the part and the hidden size
-        classes = memo.get(("classes", H))
-        if classes is None:
-            classes = keep_pick(
-                memo,
-                ("classes", H),
-                w.classes(self._part[1] if self._part is not None else None),
-            )
-        in1, in2 = classes
-        if not (tactic == -1 or tactic is None):
-            # a given tactic's records against the pair's record space (a hand-made tactic is a host error, as the op's
-            # public entry refuses it): once per tactic, hidden size and GEMM1 form
-            asked = ("tactic", tuple(tactic), H, c1.gather_a)
-            if asked not in memo:
-                _names.check_records(
-                    "fused_moe_fp4", c1, c2, w, H, self.config.experts.intermediate_size,
-                    w.num_experts, in1, in2,
-                )  # fmt: skip
-                keep_pick(memo, asked, ())
         _names.fused_moe_fp4_run(
             w, x_rows, x4, x_sf, x_pts, sf_src, unit_pts, ids, wts, out, c1, c2, in1, in2,
             T, H, ids.shape[1], w.num_experts, self.config.experts.intermediate_size, gsi,
