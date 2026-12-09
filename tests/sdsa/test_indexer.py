@@ -55,9 +55,15 @@ def check_top_keys(
 ) -> None:
     """Each row's keys are distinct keys of the pairs in its range, then -1, and
     their scores are the row's top_k largest (ties at the cutoff in any
-    order)."""
+    order). A row with a range (-1, n) gets keys 0 to n - 1, then -1."""
     top_k = top_keys.shape[1]
     for row, (first, last) in enumerate(ranges.T.tolist()):
+        if first < 0:
+            dense = torch.arange(top_k, device="cuda").masked_fill_(
+                torch.arange(top_k, device="cuda") >= last, -1
+            )
+            assert torch.equal(top_keys[row].long(), dense)
+            continue
         keys, bits = candidates[row, first:last].long().unbind(1)
         count = min(top_k, last - first)
         assert bool((top_keys[row, count:] == -1).all())
@@ -206,6 +212,10 @@ SELECT_SHAPES = (
         ("nvfp4", True, 2048, 2),
         ("nvfp4_triton", True, 512, 1),
         ("bf16_triton", True, 2048, 2),
+        # Rows of at most top_k keys, alone and with longer rows in a tile.
+        ("nvfp4", True, 64, 0),
+        ("nvfp4_triton", True, 64, 0),
+        ("bf16_triton", True, 64, 0),
     ],
 )
 @torch.inference_mode()
@@ -252,6 +262,8 @@ def test_indexer_threshold_select_matches_reference_and_replay(
     counters = torch.empty(rows, 2, dtype=torch.int32, device="cuda")
     candidates = torch.empty(rows, top_k + capacity, 2, dtype=torch.int32).cuda()
     top_keys = torch.empty(rows, top_k, dtype=torch.int32, device="cuda")
+    top_slots = torch.empty_like(top_keys)
+    sm90 = indexer.get_compute_capability(query.device)[0] == 9
 
     def run() -> None:
         thresholds.copy_(requested)
@@ -282,6 +294,17 @@ def test_indexer_threshold_select_matches_reference_and_replay(
         return scores, torch.arange(width, device="cuda") < ends[:, None]
 
     def check(scores: torch.Tensor, valid: torch.Tensor) -> None:
+        # On SM90 the repair's rows of at most top_k keys skip the sweep: they
+        # keep their threshold, count nothing, and their range is (-1, end).
+        full = valid
+        dense = valid.sum(1) <= top_k if repair and sm90 else valid[:, 0] & False
+        if dense.any():
+            end = valid.sum(1).int()
+            assert torch.equal(thresholds[dense], requested[dense])
+            assert bool((counters[dense] == 0).all())
+            assert bool((ranges[0, dense] == -1).all())
+            assert torch.equal(ranges[1, dense], end[dense])
+        valid = valid & ~dense[:, None]
         if repair:  # rows that fit keep the threshold, the others go at or below
             need = valid.sum(1).clamp(max=top_k)
             above = (valid & (scores > requested[:, None])).sum(1)
@@ -299,8 +322,11 @@ def test_indexer_threshold_select_matches_reference_and_replay(
         if repair:  # every row fits, its slots in its range
             need = valid.sum(1).clamp(max=top_k)
             assert bool(((fit + tie >= need) & (above.sum(1) <= capacity)).all())
-            assert torch.equal(ranges, torch.stack((top_k - tie, top_k + fit)).int())
+            sparse = torch.stack((top_k - tie, top_k + fit)).int()
+            assert torch.equal(ranges[:, ~dense], sparse[:, ~dense])
         for row in range(rows):
+            if dense[row]:
+                continue
             fitted, tied_count = int(fit[row]), int(tie[row])
             written = candidates[row, top_k - tied_count : top_k + fitted]
             if not repair:  # a repaired row's first sweep leaves stale slots
@@ -316,6 +342,32 @@ def test_indexer_threshold_select_matches_reference_and_replay(
             torch.testing.assert_close(stored, exact, rtol=0, atol=0, equal_nan=True)
         if repair:  # the Top-K keys, from the candidates and of the scores
             check_top_keys(candidates, ranges, top_keys)
+            # The Top-K as cache slots: back through the pages (distinct across
+            # requests), they are a Top-K too (ties may differ between calls).
+            top_k_from_candidates(
+                candidates,
+                ranges,
+                top_keys=top_slots,
+                block_table=table,
+                tile_requests=requests,
+            )
+            block = torch.full((pages,), -1, dtype=torch.long, device="cuda")
+            block[table.flatten().long()] = (
+                torch.arange(blocks).cuda().repeat(len(table))
+            )
+            live = top_slots >= 0
+            assert bool((top_slots[~live] == -1).all())
+            slot = top_slots.long().clamp(min=0)
+            physical_page = slot // 64
+            logical_page = block[physical_page]
+            row_requests = requests.repeat_interleave(128)[:, None].expand_as(slot)
+            assert torch.equal(
+                table[row_requests[live], logical_page[live]].long(),
+                physical_page[live],
+            )
+            back = logical_page * 64 + slot % 64
+            check_top_keys(candidates, ranges, back.masked_fill(~live, -1))
+            valid = full
             count = valid.sum(1).clamp(max=top_k)
             for row in range(rows):
                 row_scores = scores[row, valid[row]]
@@ -375,6 +427,7 @@ def test_top_k_from_candidates_matches_reference_and_replay(top_k, scores) -> No
         count[:4] = torch.tensor([0, top_k - 1, top_k, top_k + 1])
         first[4], count[4] = 0, slots
         ranges.copy_(torch.stack((first, first + count)))
+        ranges[:, 5:8] = torch.tensor([[-1] * 3, [0, 1, top_k]])  # dense rows
 
     new_ranges()
     top_k_from_candidates(candidates, ranges, top_keys=top_keys)
@@ -410,6 +463,22 @@ def test_top_k_from_candidates_rejects_bad_shapes() -> None:
             top_k_from_candidates(wrong[0], wrong[1], top_keys=wrong[2])
     with pytest.raises(ValueError, match="below 65536"):
         top_k_from_candidates(candidates, ranges, top_keys=zeros(4, 1 << 16))
+    table, requests = zeros(2, 3), zeros(1)
+    with pytest.raises(ValueError, match="both block_table and tile_requests"):
+        top_k_from_candidates(candidates, ranges, top_keys=top_keys, block_table=table)
+    for table, requests in (
+        (zeros(6), requests),
+        (table, zeros(2)),
+        (table.T, requests),
+    ):
+        with pytest.raises(ValueError, match="block_table must be int32"):
+            top_k_from_candidates(
+                candidates,
+                ranges,
+                top_keys=top_keys,
+                block_table=table,
+                tile_requests=requests,
+            )
 
 
 @sm90_or_sm10x

@@ -467,6 +467,9 @@ def _select_sm90(
     cuda = fmt == "nvfp4" and _sm90_cuda_fits(
         query, query_scales, key_cache, key_scales
     )
+    # With the repair, rows of at most top_k keys skip the sweep (the repair
+    # stores their ranges as (-1, end)).
+    dense = top_k if ranges is not None else 0
     if cuda:
         # One CTA per SM: CTAs per query tile split each tile's 128-key steps
         # (at most 512 steps each, the page indices a CTA stages).
@@ -485,6 +488,7 @@ def _select_sm90(
             candidates,
             max_context,
             top_k,
+            dense,
             workers,
         )
         if ranges is None:
@@ -514,7 +518,7 @@ def _select_sm90(
         steps = -(-max_context // 32)
         workers = max(1, min(steps, -(-CTAS_PER_SM * sms // tiles)))
         sdsa_select_kernel[(tiles, workers)](
-            *args, slots, max_context, workers, top_k, FMT=fmt, num_warps=4
+            *args, slots, max_context, workers, top_k, dense, FMT=fmt, num_warps=4
         )
     if ranges is not None:
         sdsa_repair_kernel[(tiles,)](
@@ -562,9 +566,12 @@ def top_k_from_candidates(
     ranges: torch.Tensor,
     *,
     top_keys: torch.Tensor,
+    block_table: Optional[torch.Tensor] = None,
+    tile_requests: Optional[torch.Tensor] = None,
 ) -> None:
     """Write each query row's exact Top-K keys from the candidates and ties that
-    :func:`indexer_threshold_select` stored in its range of slots.
+    :func:`indexer_threshold_select` stored in its range of slots, as key
+    positions or, with ``block_table``, as cache slots.
 
     The select stores scores that keep the order of the row's scores, so the
     keys of the row's ``top_k`` largest stored scores are the keys of its
@@ -580,12 +587,20 @@ def top_k_from_candidates(
         int32 ``[rows, slots, 2]``: the select's (key, score bits) pairs.
     ranges : torch.Tensor
         int32 ``[2, rows]``: the select's ranges, the first and past-last slot
-        of each row's pairs.
+        of each row's pairs. A first slot below 0 marks a row whose
+        ``ranges[1, r] <= top_k`` keys are all its Top-K (the select skips such
+        rows on SM90): it gets keys 0 to ``ranges[1, r] - 1``.
     top_keys : torch.Tensor
         int32 ``[rows, top_k]``, output: the keys of the row's ``top_k``
         largest scores, in no set order, and any of those equal to the
         ``top_k``-th. A row of at most ``top_k`` pairs gets all its keys, then
         -1.
+    block_table, tile_requests : torch.Tensor, optional
+        int32 ``[requests, blocks]`` pages of PAGE (64) keys and int32
+        ``[tiles]`` each 128-row tile's request, as in
+        :func:`indexer_threshold_select`. With them, key ``k`` of a row of
+        request ``q`` is written as its cache slot
+        ``block_table[q, k // 64] * 64 + k % 64``; -1 stays -1.
     """
     if not is_cute_dsl_experimental_available():
         raise RuntimeError("top_k_from_candidates needs CuTe DSL 4.7 or newer")
@@ -608,6 +623,19 @@ def top_k_from_candidates(
     args = (candidates, ranges, top_keys)
     if not all(t.dtype == torch.int32 and t.is_contiguous() for t in args):
         raise ValueError("candidates, ranges and top_keys must be contiguous int32")
+    if (block_table is None) != (tile_requests is None):
+        raise ValueError("Cache slots take both block_table and tile_requests")
+    if block_table is not None and (
+        block_table.dim() != 2
+        or block_table.stride(1) != 1
+        or tile_requests.shape != (-(-rows // 128),)
+        or not tile_requests.is_contiguous()
+        or {block_table.dtype, tile_requests.dtype} != {torch.int32}
+    ):
+        raise ValueError(
+            "block_table must be int32 [requests, blocks] with contiguous rows, "
+            "and tile_requests contiguous int32 [ceil(rows / 128)]"
+        )
     if top_keys.shape[1] >= 1 << 16:
         raise ValueError("top_k must be below 65536")
     if rows and top_keys.shape[1]:
@@ -615,7 +643,7 @@ def top_k_from_candidates(
             indexer_sm100.candidate_top_k_kernel,
             (rows, 1),
             TOP_K_THREADS,
-            args,
+            (*args, block_table, tile_requests),
             (),
             module="sdsa_top_k",
             key_files=(indexer_sm100.__file__, block_scan.__file__),

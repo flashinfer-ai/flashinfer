@@ -199,8 +199,14 @@ struct Params {
   int32_t* counters;
   int64_t* pairs;
   int64_t slots_per_row;
-  int32_t key_rows, workers, ties;
+  int32_t key_rows, workers, ties, dense;
 };
+
+// A row's keys to sweep: none for a row of at most `dense` keys (all its keys are its Top-K).
+__device__ __forceinline__ int row_end(const Params& p, int64_t row) {
+  const int end = min(p.row_ends[row], p.key_rows);
+  return end <= p.dense ? 0 : end;
+}
 
 // Reserve slots for a class's selected keys of a thread's two rows (masks[h], with counters
 // counter[h]) and return the thread's first slot of each. The row's four threads add their counts
@@ -369,9 +375,10 @@ __global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
   }
   __syncthreads();
   if (thread < kRows) {
-    atomicMax(job_end_shared, min(p.row_ends[first_row + thread], p.key_rows));
+    atomicMax(job_end_shared, row_end(p, first_row + thread));
   }
   __syncthreads();
+  // A tile of only rows of at most `dense` keys exits here.
   const int job_end = *job_end_shared;
   const int job_steps = (job_end + kKeys - 1) / kKeys;
   const int run = (job_steps + p.workers - 1) / p.workers;
@@ -460,7 +467,7 @@ __global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
   for (int h = 0; h < 2; ++h) {
     row[h] = first_row + 64 * (group % 2) + 16 * warp + lane / 4 + 8 * h;
     threshold[h] = p.thresholds[row[h]];
-    end[h] = min(p.row_ends[row[h]], p.key_rows);
+    end[h] = row_end(p, row[h]);
   }
   const uint32_t query_addr = smem_addr(query) + (group % 2) * 64 * 128;
   const uint32_t keys_addr = smem_addr(stages);
@@ -601,7 +608,8 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
 void sdsa_select_nvfp4(TensorView query, TensorView query_scales, TensorView key_cache,
                        TensorView key_scales, TensorView row_ends, TensorView tile_requests,
                        TensorView block_table, TensorView thresholds, TensorView counters,
-                       TensorView candidates, int64_t key_rows, int64_t ties, int64_t workers) {
+                       TensorView candidates, int64_t key_rows, int64_t ties, int64_t dense,
+                       int64_t workers) {
   ffi::CUDADeviceGuard device_guard(query.device().device_id);
   Params p;
   p.query = static_cast<const uint8_t*>(query.data_ptr());
@@ -622,6 +630,7 @@ void sdsa_select_nvfp4(TensorView query, TensorView query_scales, TensorView key
   p.key_rows = static_cast<int32_t>(key_rows);
   p.workers = static_cast<int32_t>(workers);
   p.ties = static_cast<int32_t>(ties);
+  p.dense = static_cast<int32_t>(dense);
   const int tiles = static_cast<int>(tile_requests.size(0));
   const int64_t steps = (key_rows + kKeys - 1) / kKeys;
   TVM_FFI_ICHECK_LE((steps + workers - 1) / workers, kMaxRun) << "Too few select workers";
