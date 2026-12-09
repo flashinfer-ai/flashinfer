@@ -113,7 +113,8 @@ For development, the easiest way to install flashinfer is through editable insta
 
 ```bash
 export FLASHINFER_CUDA_ARCH_LIST="8.9"  # your GPU's compute capability; see below
-export BUILD_NVEP=0                     # skip the multi-GPU expert-parallel transports
+export BUILD_NIXL_EP=0                  # skip the NIXL-EP transport
+export BUILD_NCCL_EP=0                  # skip the NCCL-EP transport
 export MAX_JOBS=4                       # limit parallel compile jobs to save RAM
 pip install --no-build-isolation -e . -v
 ```
@@ -124,9 +125,11 @@ pip install --no-build-isolation -e . -v
   series and `12.0f` for RTX 50 series; list several separated by spaces.
   `nvidia-smi --query-gpu=compute_cap --format=csv` prints the value for your
   card.
-* `BUILD_NVEP=0` skips building the NIXL-EP and NCCL-EP expert-parallel
-  transports. These target multi-GPU datacenter systems, and leaving them on
-  adds build-time dependencies that consumer setups usually lack.
+* `BUILD_NIXL_EP=0` and `BUILD_NCCL_EP=0` skip the expert-parallel
+  transports. Set both explicitly: they take precedence over the legacy
+  `BUILD_NVEP` alias. These transports target multi-GPU datacenter systems,
+  and leaving them on adds build-time dependencies that consumer setups usually
+  lack.
 * Raise `MAX_JOBS` if you have plenty of RAM; lower it if the build is killed
   for running out of memory.
 
@@ -148,7 +151,7 @@ We recommend using the `--no-build-isolation` flag to ensure compatibility with 
 Before opening a PR, run the tests that do not need datacenter hardware:
 
 ```bash
-# Tests that never use a GPU. Public CI runs these on every test run.
+# Tests that can run without a GPU. Public CI runs these on every test run.
 pytest tests/cpu -q
 ```
 
