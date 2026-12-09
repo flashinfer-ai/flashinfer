@@ -39,6 +39,40 @@ def test_nvfp4_kv_quantize_reference_exact_bytes(
     assert scales.dtype == torch.uint8
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("reference_path", ["direct", "exported"])
+def test_nvfp4_kv_quantize_preserves_signed_zero(dtype, reference_path, tmp_path):
+    inputs = torch.tensor(
+        [
+            [0.0, -0.0] * 16,
+            [-0.0, 0.0] * 8 + [-0.0, 6.0, -6.0, -0.0] * 4,
+        ],
+        dtype=dtype,
+    )
+    global_scale = torch.tensor([1.0], dtype=torch.float32)
+    if reference_path == "exported":
+        definition = nvfp4_kv_quantize.fi_trace(
+            save_dir=tmp_path, input=inputs, global_scale=global_scale
+        )
+        definition = json.loads((tmp_path / f"{definition['name']}.json").read_text())
+        namespace = {}
+        exec(definition["reference"], namespace)  # noqa: S102
+        reference = namespace["_nvfp4_kv_quantize_reference"]
+    else:
+        reference = nvfp4_kv_quantize_trace.reference
+
+    packed, scales = reference(input=inputs, global_scale=global_scale)
+
+    # E2M1 encodes -0 as 8, with the first value in each byte's low nibble.
+    torch.testing.assert_close(
+        packed,
+        torch.tensor([[0x80] * 16, [0x08] * 8 + [0x78, 0x8F] * 4], dtype=torch.uint8),
+    )
+    torch.testing.assert_close(
+        scales, torch.tensor([[0, 0], [0, 0x38]], dtype=torch.uint8)
+    )
+
+
 def test_nvfp4_kv_quantize_trace_saturates_block_scale():
     overflowing_block = [-1536, 896, 672, -448, 336, -224, 112, 0] * 2
     in_range_block = [-768, 512, 256, -256, 192, -128, 64, 0] * 2

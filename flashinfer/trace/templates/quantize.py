@@ -633,6 +633,9 @@ def _nvfp4_kv_quantize_reference(
         sf_vec_size=16,
         sf_use_ue8m0=False,
     )
+    # Preserve -0.0 sign bits dropped by _fp4_quantize_reference.
+    negative_zero = (input == 0) & torch.signbit(input)
+    packed = packed | _pack_fp4_pairs(negative_zero.to(torch.uint8) << 3)
     return packed, scales.view(torch.uint8)
 
 
