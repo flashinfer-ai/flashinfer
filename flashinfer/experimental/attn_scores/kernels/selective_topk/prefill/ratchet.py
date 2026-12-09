@@ -519,26 +519,51 @@ class RatchetTopK:
         self.recovery_counters = torch.zeros((m // qtile,), device=dev, dtype=torch.int32)
 
         # Deterministic CPU-seeded random tile permutation.
-        # For FP8 H64 when all wave boundaries align to 8 (2,048-key super-tiles = 16 KV-128
-        # blocks), keep prefix waves W0..W_{W-2} at fine 256-key granularity (stratified across
-        # the full sequence so contiguous tie blocks never miss W0/W1) and run the giant final
-        # wave W_{W-1} (69%-81% of K2 compute) at 2,048-key super-tile granularity so
-        # static_loop64 does 1 hoisted sTiles LDS per 16-tile unroll + 256 KiB contiguous TMA.
-        use_supertile = (
+        # For FP8 when all wave boundaries align to 8 (2,048-key super-tiles = 16 KV-128
+        # blocks), keep prefix waves at fine 256-key granularity (stratified across the full
+        # sequence so contiguous tie blocks never miss W0/W1) and run heavy trailing waves
+        # at 2,048-key super-tile granularity (hoisted sTiles LDS + 256 KiB contiguous TMA):
+        #   - H64: final wave on all aligned configs, plus W2+W3 on >=1M 4-wave configs.
+        #   - H32 (top_k < 2048, i.e. non-pair_queries): final wave when prefix >= 160 tiles
+        #     (H32 K=2048 pair_queries stays at tile_mult=1 to avoid register pressure).
+        aligned_8 = (
             (not is_mxfp4)
-            and (heads == 64)
             and (len(self.wave_ranges) >= 2)
             and (nt % 8 == 0)
             and all((s % 8 == 0) and (t % 8 == 0) for s, t in self.wave_ranges)
             and (os.environ.get("FLASHINFER_RATCHET_SUPERTILE", "1") != "0")
         )
-        self.final_tile_mult = 8 if use_supertile else 1
+        h32_st_on = os.environ.get("FLASHINFER_RATCHET_H32_SUPERTILE", "1") != "0"
+        h64_w2_on = os.environ.get("FLASHINFER_RATCHET_H64_W2_SUPERTILE", "1") != "0"
+        if aligned_8 and heads == 64:
+            if (
+                h64_w2_on
+                and len(self.wave_ranges) >= 4
+                and nt >= 4096
+                and sum(t for _, t in self.wave_ranges[:-2]) >= 160
+            ):
+                self.supertile_from_wave = len(self.wave_ranges) - 2
+            else:
+                self.supertile_from_wave = len(self.wave_ranges) - 1
+        elif (
+            aligned_8
+            and heads == 32
+            and h32_st_on
+            and top_k < 2048
+            and sum(t for _, t in self.wave_ranges[:-1]) >= 160
+        ):
+            self.supertile_from_wave = len(self.wave_ranges) - 1
+        else:
+            self.supertile_from_wave = len(self.wave_ranges)
+
+        self.final_tile_mult = 8 if self.supertile_from_wave < len(self.wave_ranges) else 1
         if self.final_tile_mult == 8:
+            st_from = self.supertile_from_wave
             num_super = nt // 8
-            prefix_super_n = sum(t for _, t in self.wave_ranges[:-1]) // 8
+            prefix_super_n = sum(t for _, t in self.wave_ranges[:st_from]) // 8
             rng = random.Random(seed)
             prefix_st = []
-            final_st = []
+            super_st = []
             for i in range(prefix_super_n):
                 lo = (i * num_super) // prefix_super_n
                 hi = ((i + 1) * num_super) // prefix_super_n
@@ -546,7 +571,7 @@ class RatchetTopK:
                 prefix_st.append(pick)
                 for j in range(lo, hi):
                     if j != pick:
-                        final_st.append(j)
+                        super_st.append(j)
             prefix_256 = [st * 8 + off for st in prefix_st for off in range(8)]
             n_pre = len(prefix_256)
             w0_n = self.wave_ranges[0][1]
@@ -562,22 +587,26 @@ class RatchetTopK:
                         rem_256.append(prefix_256[j])
             rng.shuffle(w0_tiles)
             rng.shuffle(rem_256)
-            rng.shuffle(final_st)
+            rng.shuffle(super_st)
             wave_lists = [w0_tiles]
             cur = 0
-            for _, t in self.wave_ranges[1:-1]:
+            for _, t in self.wave_ranges[1:st_from]:
                 wave_lists.append(rem_256[cur : cur + t])
                 cur += t
-            wave_lists.append(final_st)
+            st_cur = 0
+            for _, t in self.wave_ranges[st_from:]:
+                cnt_st = t // 8
+                wave_lists.append(super_st[st_cur : st_cur + cnt_st])
+                st_cur += cnt_st
             self.waves = [
                 torch.tensor(wl, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
                 for wl in wave_lists
             ]
             max_smem_tiles = (
-                (max(t for _, t in self.wave_ranges[:-1]) + 31) // 32
+                (max(t for _, t in self.wave_ranges[:st_from]) + 31) // 32
             ) * 32
             self.final_max_smem_tiles = (
-                (self.wave_ranges[-1][1] // 8 + 31) // 32
+                (max(t // 8 for _, t in self.wave_ranges[st_from:]) + 31) // 32
             ) * 32
         else:
             gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -1089,10 +1118,10 @@ class RatchetTopK:
         cc, nc = self.counts_a, self.counts_b
         for wi in range(1, len(self.waves)):
             wt = self.waves[wi]
-            is_last = wi == len(self.waves) - 1
+            use_st_k2 = wi >= self.supertile_from_wave
             self.stages.append((
                 f"W{wi}_K2",
-                KernelLaunch(k2_final_fn if is_last else k2_filt_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, wt, m, n), self.buf),
+                KernelLaunch(k2_final_fn if use_st_k2 else k2_filt_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, wt, m, n), self.buf),
             ))
             if wi < len(self.waves) - 1:
                 is_jw = wi in self.jump_cfgs
