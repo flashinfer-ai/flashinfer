@@ -113,13 +113,16 @@ def chunk_gated_delta_product(
         real-token rows, written in place.  Allocated internally when ``None``.
     output_state : torch.Tensor, optional
         Pre-allocated final-state buffer, written in place.  Allocated
-        internally when ``None`` and ``output_final_state`` is set.  It must
+        internally when ``None`` and ``output_final_state`` is set, except
+        with ``state_indices`` or a Cake float16 ``initial_state``, which
+        require an explicit buffer (float16 for a float16 state). It must
         not alias ``initial_state`` without ``state_indices``; the kernel splits one sequence across
         CTAs, so the CTA reading the incoming state would race the one writing
         the outgoing state.  Its dtype is the state dtype of the call: when
         ``initial_state`` is given too, both share it, except that a bfloat16
-        ``initial_state`` with a float32 ``output_state`` (or one allocated
-        internally, always float32) is accepted and converted.
+        ``initial_state`` with a float32 ``output_state`` is accepted and converted.
+        Cake allocates the final state as float32. cuDNN uses the dtype of
+        ``initial_state`` if provided, otherwise float32.
     backend : Literal["auto", "cudnn", "cake"], optional
         ``"auto"`` (default) and ``"cudnn"`` run cuDNN's fused SM100
         linear-attention engine through
