@@ -427,6 +427,7 @@ class MegaMoESm120W4A8Workspace:
     _comm_session: Any = None
     _topology: Any = None
     _comm_backend: str = "p2p_direct"
+    _cached_knobs: dict[int, dict[str, Any]] = field(default_factory=dict)
     # bucket -> (combine_output, shared_workspace, rank_combine_ready),
     # suballocated from the session arena in one collective order.
     _symmetric_buffers: dict[int, tuple[Any, Any, Any]] = field(default_factory=dict)
@@ -557,14 +558,33 @@ class MegaMoESm120W4A8Frontend:
     def _p2p_split(self) -> bool:
         return getattr(self.workspace, "_comm_backend", "p2p_direct") == "p2p_split"
 
-    def _heuristic_overrides(self, *, split_compatible: bool = False):
+    def _heuristic_overrides(
+        self,
+        *,
+        split_compatible: bool = False,
+        tokens_per_rank: Optional[int] = None,
+    ):
         from moe_sm120_mxfp4mxfp8_split.heuristic import MegaMoEHeuristicOverrides
 
         fields = {field.name for field in dataclasses.fields(MegaMoEHeuristicOverrides)}
-        values = dict(self.config.knobs or {})
-        unknown = sorted(set(values) - fields)
+        cached_map = getattr(self.workspace, "_cached_knobs", None) or {}
+        bucket = self.compile_bucket if tokens_per_rank is None else tokens_per_rank
+        cached = dict(cached_map.get(bucket) or {})
+        stale = sorted(set(cached) - fields)
+        if stale:
+            warnings.warn(
+                f"[moe_ep-knob-cache] ignoring unknown SM120 W4A8 cached knobs: {stale}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            for key in stale:
+                cached.pop(key, None)
+        explicit = dict(self.config.knobs or {})
+        unknown = sorted(set(explicit) - fields)
         if unknown:
             raise ValueError(f"unknown SM120 W4A8 tuning knobs: {unknown}")
+        # Precedence: explicit config.knobs > FLASHINFER_MOE_EP_KNOB_CACHE > tuned_table > heuristic.
+        values = {**cached, **explicit}
         requested = values.get("comm_backend")
         if requested is not None and requested not in COMM_BACKENDS:
             raise ValueError(f"unsupported SM120 W4A8 comm_backend {requested!r}")
@@ -573,7 +593,7 @@ class MegaMoESm120W4A8Frontend:
         values["comm_backend"] = "p2p_direct"
         if split_compatible:
             # The cross-NUMA forwarder scatters into the per-slot combine output.
-            if values.get("rank_local_combine"):
+            if explicit.get("rank_local_combine"):
                 raise ValueError("p2p_split requires rank_local_combine=False")
             values["rank_local_combine"] = False
         return MegaMoEHeuristicOverrides(**values)
@@ -636,7 +656,7 @@ class MegaMoESm120W4A8Frontend:
                 num_sms=num_sms,
                 sm_min_partition=minimum,
                 sm_partition_alignment=alignment,
-                overrides=self._heuristic_overrides(split_compatible=split_compatible),
+                overrides=self._heuristic_overrides(split_compatible=split_compatible, tokens_per_rank=tokens_per_rank),
                 jit=jit,
                 ep_numa_split=p2p_split,
                 ep_split_domain_size=split_domain_size,
@@ -1517,6 +1537,34 @@ def allocate_workspace(
     )
     session = None
     buckets = workspace_compile_buckets(config.max_tokens_per_rank)
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.knob_cache import (
+        resolve_bucket_knobs,
+        topology_key,
+    )
+    from moe_sm120_mxfp4mxfp8_split.runtime.green_context import (
+        query_sm_resource_info,
+    )
+
+    num_sms_cache, sm_min_cache, sm_align_cache = query_sm_resource_info()
+    workspace._cached_knobs = resolve_bucket_knobs(
+        buckets,
+        control_group=control_group if multi_rank else None,
+        rank=config.rank,
+        world_size=config.world_size if multi_rank else 1,
+        variant="default",
+        hidden=config.hidden,
+        intermediate=config.intermediate,
+        num_experts=config.num_total_experts,
+        topk=config.num_topk,
+        topology=topology_key(
+            world_size=config.world_size,
+            same_numa_peers=topology.same_numa_peer_count,
+            cross_numa_peers=topology.cross_numa_peer_count,
+            num_sms=num_sms_cache,
+            sm_min_partition=sm_min_cache,
+            sm_partition_alignment=sm_align_cache,
+        ),
+    )
     plans = {}
     push_dispatch = False
     if multi_rank:
