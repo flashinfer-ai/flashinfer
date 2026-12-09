@@ -230,14 +230,17 @@ def sdsa_select_kernel(
     key_rows,
     workers,
     ties,
+    dense,
     FMT: tl.constexpr,
 ):
     """Sweep 0 of indexer_threshold_select: CTA (job, worker) scores query tile
     `job` against its run of the tile's STEP-key steps, and selects against each
-    row's threshold. Slots are reserved by one atomic add per row and class."""
+    row's threshold. Slots are reserved by one atomic add per row and class.
+    Rows of at most `dense` keys are skipped: all their keys are their Top-K."""
     job, worker = tl.program_id(0), tl.program_id(1)
     rows = job.to(tl.int64) * 128 + tl.arange(0, 128)
     ends = tl.minimum(tl.load(row_ends_ptr + rows), key_rows)
+    ends = tl.where(ends <= dense, 0, ends)
     job_steps = tl.cdiv(tl.max(ends), STEP)
     run = tl.cdiv(job_steps, workers)
     first = worker * run
@@ -289,15 +292,18 @@ def sdsa_repair_kernel(
     overflow their slots, or with its ties fall short of min(end, ties). Its
     min(end, ties)-th largest score is radix-selected over all of its keys, 4
     bits per sweep, and the row is selected again at that cutoff. Then every
-    row's range of written slots is stored."""
+    row's range of written slots is stored: (-1, end) for a row of at most
+    `ties` keys, which the sweep skips, since all its keys are its Top-K."""
     job = tl.program_id(0)
     rows = job.to(tl.int64) * 128 + tl.arange(0, 128)
     capacity = slots_per_row - ties
     ends = tl.minimum(tl.load(row_ends_ptr + rows), key_rows)
+    row_ends, dense = ends, ends <= ties
     above = tl.load(counters_ptr + rows * 2)
     tied = tl.load(counters_ptr + rows * 2 + 1)
     rank = tl.minimum(ends, ties)
     missed = (above > capacity) | (above + tl.minimum(tied, ties) < rank)
+    missed &= ~dense
     if tl.max(missed.to(tl.int32)) > 0:
         ends = tl.where(missed, ends, 0)
         job_end = tl.max(ends)
@@ -360,8 +366,10 @@ def sdsa_repair_kernel(
             new_tied += counts[1]
         above = tl.where(missed, new_above, above)
         tied = tl.where(missed, new_tied, tied)
-    tl.store(ranges_ptr + rows, ties - tl.minimum(tied, ties))
-    tl.store(ranges_ptr + rows_total + rows, ties + tl.minimum(above, capacity))
+    first = tl.where(dense, -1, ties - tl.minimum(tied, ties))
+    last = tl.where(dense, row_ends, ties + tl.minimum(above, capacity))
+    tl.store(ranges_ptr + rows, first)
+    tl.store(ranges_ptr + rows_total + rows, last)
 
 
 @triton.jit

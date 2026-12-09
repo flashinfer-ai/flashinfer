@@ -34,6 +34,7 @@ from .shapes import COUNTERS, CTAS_PER_SM, DIM, MAX_ROWS, PAGE, TILE
 # Keys come in block-table pages of PAGE keys and are scored in tiles of TILE
 # keys (PAGES_PER_TILE pages); see shapes.py.
 PAGES_PER_TILE = TILE // PAGE
+PAGE_SHIFT = PAGE.bit_length() - 1
 # Decode's warps: STORE_WARPS store scores (32 TMEM lanes each), then one issues
 # the MMAs and one loads the keys.
 STORE_WARPS = 4
@@ -1322,13 +1323,15 @@ def write_keys(
     threshold: tuple,
     lane: cutlass.Int32,
     checked: cutlass.Constexpr[bool],
+    table: Optional[cute.Tensor],
 ):
     """Write the keys of pairs first, first + TOP_K_THREADS, ... (TOP_K_BATCH
     of them, those below `count` if `checked`) above the threshold to the next
     positions of `out`, and those equal to it to the last `need` positions,
-    while some are free. `threshold` is (prefix, mask, need, top_k): a score is
-    above or at the threshold if its ordered bits under `mask` are above or at
-    `prefix`. The warp reserves its positions with one atomic on `taken`: above
+    while some are free. With `table`, a key is written as its cache slot.
+    `threshold` is (prefix, mask, need, top_k): a score is above or at the
+    threshold if its ordered bits under `mask` are above or at `prefix`.
+    The warp reserves its positions with one atomic on `taken`: above
     the threshold in the high 32 bits, at it in the low 32 bits."""
     prefix, mask, need, top_k = threshold
     batch = cute.make_rmem_tensor((TOP_K_BATCH,), cutlass.Int64)
@@ -1360,17 +1363,26 @@ def write_keys(
     position, rank = (reserved >> 32).to(cutlass.Int32), reserved.to(cutlass.Int32)
     lower, mine = cute.arch.lanemask_lt(), cutlass.Uint32(1) << lane
     for j in cutlass.range_constexpr(TOP_K_BATCH):
-        key = batch[j].to(cutlass.Int32)
         slot = position + cutlass.Int32(cute.arch.popc(above[j] & lower))
         if above[j] & mine != 0:
-            out[slot] = key
+            out[slot] = cache_slot(table, batch[j].to(cutlass.Int32))
         position += cutlass.Int32(cute.arch.popc(above[j]))
     if rank < need and total.to(cutlass.Int32) != 0:  # few pairs are equal
         for j in cutlass.range_constexpr(TOP_K_BATCH):
             tie_rank = rank + cutlass.Int32(cute.arch.popc(equal[j] & lower))
             if equal[j] & mine != 0 and tie_rank < need:
-                out[top_k - need + tie_rank] = batch[j].to(cutlass.Int32)
+                key = cache_slot(table, batch[j].to(cutlass.Int32))
+                out[top_k - need + tie_rank] = key
             rank += cutlass.Int32(cute.arch.popc(equal[j]))
+
+
+@cute.jit
+def cache_slot(table: Optional[cute.Tensor], key: cutlass.Int32) -> cutlass.Int32:
+    """Key `key` (at least 0) of a request, as its slot in the paged cache when
+    `table` holds the request's pages, else as it is."""
+    if cutlass.const_expr(table is not None):
+        key = table[key >> PAGE_SHIFT] * PAGE + (key & (PAGE - 1))
+    return key
 
 
 @cute.kernel
@@ -1378,10 +1390,17 @@ def candidate_top_k_kernel(
     candidates: cute.Tensor,
     ranges: cute.Tensor,
     top_keys: cute.Tensor,
+    block_table: Optional[cute.Tensor],
+    tile_requests: Optional[cute.Tensor],
 ):
     """Write the keys of row r's top_k largest scores among its (key, score
     bits) pairs in slots ranges[0, r] to ranges[1, r] - 1 of candidates[r] to
-    top_keys[r]. A row of at most top_k pairs gets all its keys, then -1.
+    top_keys[r]. A row of at most top_k pairs gets all its keys, then -1. A
+    row with ranges[0, r] < 0 has ranges[1, r] <= top_k keys, all of them its
+    Top-K: it gets keys 0 to ranges[1, r] - 1, then -1, and its pairs are not
+    read. With `block_table` and `tile_requests`, every key k of row r is
+    written as its cache slot block_table[q, k // PAGE] * PAGE + k % PAGE of
+    the row's request q = tile_requests[r // TILE].
 
     A CTA takes a row, in two steps:
 
@@ -1405,8 +1424,14 @@ def candidate_top_k_kernel(
     # Positions taken above and at the threshold (high and low 32 bits).
     taken = shared.allocate_tensor(cutlass.Int64, cute.make_layout(1), 8)
     out = top_keys[row, None]
+    table = None
+    if cutlass.const_expr(block_table is not None):
+        table = block_table[tile_requests[row // TILE], None]
+    dense = ranges[0, row] < 0
     start = cutlass.min(cutlass.max(ranges[0, row], 0), slots)
     count = cutlass.min(cutlass.max(ranges[1, row], start), slots) - start
+    if dense:
+        count = cutlass.min(cutlass.max(ranges[1, row], 0), top_k)
     # The row's pairs from its first slot on, as (key, score bits) words and as
     # 8-byte pairs (the key in the low half).
     first_pair = row.to(cutlass.Int64) * slots + start
@@ -1421,7 +1446,11 @@ def candidate_top_k_kernel(
         for i in cutlass.range(thread, top_k, TOP_K_THREADS):
             key = cutlass.Int32(-1)
             if i < count:
-                key = words[2 * i]
+                if dense:
+                    key = i
+                else:
+                    key = words[2 * i]
+                key = cache_slot(table, key)
             out[i] = key
     else:
         top_shift, top_width = TOP_K_DIGITS[0]
@@ -1466,10 +1495,12 @@ def candidate_top_k_kernel(
         step = TOP_K_THREADS * TOP_K_BATCH
         whole = count - count % step
         for chunk in cutlass.range(32 * warp, whole, step):
-            write_keys(pairs, out, taken, chunk + lane, count, threshold, lane, False)
+            write_keys(
+                pairs, out, taken, chunk + lane, count, threshold, lane, False, table
+            )
         if whole < count:
             last = whole + 32 * warp + lane
-            write_keys(pairs, out, taken, last, count, threshold, lane, True)
+            write_keys(pairs, out, taken, last, count, threshold, lane, True, table)
 
 
 # One scorer per mode, query rows per job and key format, so each compiles once.
