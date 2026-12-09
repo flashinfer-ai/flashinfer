@@ -3052,9 +3052,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 2, 3),
         ("mla_bf16_splitkv", 16384, 1, 3),
-        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 3),
         ("mla_bf16_splitkv", 65536, 1, 3),
         ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 32, 2, False): (
@@ -3086,8 +3087,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 1, 3),
         ("mla_bf16_splitkv", 16384, 1, 1),
-        ("mla_bf16_splitkv", 32768, 1, 1),
-        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 3),
+        ("mla_bf16_splitkv", 65536, 1, 3),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 64, 2, False): (
@@ -3137,7 +3140,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 2, 7),
         ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 16384, 4, 7),
         ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 32, 2, False): (
@@ -3172,8 +3178,12 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
     ("sm_103a", 152, "bfloat16", 64, 1, True): (
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 1, 1),
+        ("mla_bf16_splitkv", 8192, 4, 7),
         ("mla_bf16_splitkv", 16384, 1, 1),
-        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 3),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 64, 2, False): (
@@ -3989,13 +3999,15 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
             self.sinks is not None,
             self._bmm2_scale,
             # The families read max_seq_len only through its bucket (the offer
-            # table's units) and whether it reaches the device's split-KV range,
-            # which with the range decides whether the split-KV domain serves
-            # these sizes; the domain reads it otherwise only to reject the
-            # generic tail, which launches nothing here either way.
+            # table's units) and the split-KV row cap active at max_seq_len,
+            # which decides whether the split-KV domain serves these sizes; the
+            # domain reads it otherwise only to reject the generic tail, which
+            # launches nothing here either way.
             _round_to_seq_len_bucket(self._max_seq_len),
             splitkv_range,
-            None if splitkv_range is None else self._max_seq_len >= splitkv_range[0],
+            None
+            if splitkv_range is None
+            else cake._splitkv_max_rows(splitkv_range, self._max_seq_len),
         )
         memo = _cake_mla_table_memo()
         families = None
@@ -4392,7 +4404,7 @@ class _MlaStageOneWinnerRunner(TunableRunner):
                 inputs=self._inputs,
                 require_profiling_policy=True,
                 profiling_candidates=_ProfilingCandidates.from_runners(
-                    self._runners, self._inputs
+                    self._runners, self._inputs, race_default=tuner._in_v2_context
                 ),
                 validation_profile=profile,
             )
@@ -5081,25 +5093,27 @@ _CAKE_MLA_AUTO_MEMO: Dict[Any, Any] = {}
 
 def _mla_auto_memo_seq_len(
     max_seq_len: int, device_index: int
-) -> Tuple[int, int, Optional[bool]]:
+) -> Tuple[int, int, Optional[int]]:
     """What a ``backend="auto"`` decision on the device of ``device_index``
     (one with Cake programs) reads of ``max_seq_len``, the field of the
     dispatcher's memo key that stands for it: its power-of-two bucket (the
     offer table and the TRTLLM-GEN, modular CuTe DSL and Cake cache keys), its
     128-token KV tile count (the monolithic CuTe DSL cache key and batch cap,
-    and the split counts of a resolved Cake launch) and whether it reaches the
-    device's split-KV range (the Cake domain; ``None`` for a device
-    ``_SPLITKV_RANGE`` does not list). The comparison is kept apart from the
-    bucket: a range need not start at a bucket edge. Calls whose
+    and the split counts of a resolved Cake launch) and the active split-KV
+    row cap at ``max_seq_len`` (the Cake domain; ``None`` for a device
+    ``_SPLITKV_RANGE`` does not list). The cap lookup is kept apart from the
+    bucket: a range band need not start at a bucket edge. Calls whose
     ``max_seq_len`` gives the same value select the same runner and tactic and
     resolve the same Cake launch, so a caller that varies ``max_seq_len``
-    selects once per bucket, KV tile count and side of the range."""
+    selects once per bucket, KV tile count and split-KV band."""
     cake = _cake_mla_module()
     splitkv_range = cake._SPLITKV_RANGE.get(cake._device_facts(device_index))
     return (
         _round_to_seq_len_bucket(max_seq_len),
         (max_seq_len + 127) // 128,
-        None if splitkv_range is None else max_seq_len >= splitkv_range[0],
+        None
+        if splitkv_range is None
+        else cake._splitkv_max_rows(splitkv_range, max_seq_len),
     )
 
 

@@ -53,7 +53,7 @@ k_descale / sqrt(D)` and `output_scale=v_descale`; BF16 Q/K with E4M3 V passes `
 | Q/K dtype | One dtype: FP16, BF16 or E4M3; INT8 only under a Sage or VC recipe (SM100 only); `torch.float8_e8m0fnu` selects MXFP8 (E4M3 data, one E8M0 scale per 32 channels; fixed contiguous dense or causal) |
 | V dtype | Equal to Q/K, or E4M3 with BF16, INT8 or MXFP8 Q/K (`v_dtype`, defaults to `k_dtype`, or E4M3 for INT8/MXFP8) |
 | Mixed Q and KV in reusable wrappers | D128 and D256, dense or causal. BF16 Q with E4M3 K/V uses TMA to load FP8 tiles into SMEM. One four-warp group converts both operands into a separate swizzled BF16 SMEM ring for MMA. E4M3 Q with NVFP4 K/V uses the native context schedules described below. |
-| Output dtype | FP16, BF16 or E4M3 (`out_dtype`); Sage/INT8/MXFP8 plans default to BF16 |
+| Output dtype | FP16, BF16 or E4M3 (`out_dtype`); Sage/INT8/MXFP8 plans default to BF16. With `out_scale_dtype`, MXFP8 output (E4M3 O with swizzled UE8M0 scales, see [quantized output](../../docs/runtime_contract.md#quantized-output)) except with mixed Q and KV, MXFP8 Q/K, Sage or VC |
 | Masks | Dense, bottom-right causal, causal with a positive left window; fixed contiguous also `variable_window` |
 | Contiguous layouts | Fixed `[B, S, H, D]` (BSHD) or packed `[total, H, D]` (THD, `packed_query=True`) |
 | Paged layouts | Separate K and V pools, `kv_layout="HND"` `[pages, Hkv, page_size, D]` (default) or `"NHD"` `[pages, page_size, Hkv, D]`; page size 4, 8, 16, 32, 64 or 128 |

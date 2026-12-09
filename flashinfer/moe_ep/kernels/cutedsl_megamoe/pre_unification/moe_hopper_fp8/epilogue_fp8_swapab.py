@@ -192,7 +192,7 @@ def _resolve_swapab_fc1_group_chunks(
 ) -> int:
     """Select the measured MXFP4 chunk count from the physical token tile."""
     if fp8_scale_mode == "mxfp4_hybrid":
-        return 1 if token_group_count is not None and token_group_count >= 8 else 2
+        return 1 if token_group_count is not None and (token_group_count >= 8 or token_group_count < 2) else 2
     if fp8_scale_mode == "blockwise":
         return configured_chunks
     return 1
@@ -498,6 +498,8 @@ class SwapABFp8GluEpilogue:
         # server and the epilogue only R2S-stages + hands off (keeps the
         # drain/consume overlap while hoisting publication).
         self._fc1_store_offload = fc1_store_offload
+        # Skip FC1 store chunks without a valid token.
+        self._skip_empty_fc1 = False
         if isinstance(epi_flag_batch, tuple):
             self._epi_fc1_batch = max(1, epi_flag_batch[0])
             self._epi_fc2_batch = max(1, epi_flag_batch[1])
@@ -1455,11 +1457,14 @@ class SwapABFp8GluEpilogue:
         ):
             chunk_has_valid_tokens = cutlass.Boolean(True)
             if cutlass.const_expr(
-                self._skip_invalid_fc1_chunks and not self._generate_c
+                (self._skip_invalid_fc1_chunks and not self._generate_c)
+                or (self._skip_empty_fc1 and chunk_idx > 0)
             ):
                 # N104 inference: a chunk without valid rows skips its work and
                 # the amax barrier CTA-uniformly (valid_tokens_in_cta_tile is
                 # the same for every thread of the CTA).
+                # skip_empty_epilogue: the same test for every chunk but the
+                # first (a chunk whose first token is not valid holds padding).
                 chunk_has_valid_tokens = cutlass.Int32(
                     chunk_idx * self._blockwise_fc1_groups_per_chunk * 8
                 ) < work_tile_info.valid_tokens_in_cta_tile

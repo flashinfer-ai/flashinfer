@@ -27,6 +27,7 @@ from ..resources.tmem_p import TmemPResource
 from ..resources.tmem_sp import TmemSPResource
 from ..resources.tmem_stats import TmemStatsResource
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -84,7 +85,7 @@ def create_softmax_task(
     tmem_p: TmemPResource | None,
     s0s1_seq: S0S1SequenceResource | None,
     work_queue: WorkQueue | None,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     tmem_p_prefix_ready: TmemPPrefixReadyResource | None = None,
     smem_p: SmemPResource | None = None,
     smem_sage_k: SmemSageKScalesResource | None = None,

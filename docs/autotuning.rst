@@ -216,6 +216,16 @@ tactic-pool changes.
 stores each one with the signature read before enumeration. A shortlist is
 reused only when both the measurement policy and the signature match, so a
 compound runner that ranks each stage re-ranks a stage whose pool changed.
+The cached winner published by ``rank_tactics(k > 1)`` records the same
+pre-enumeration signature and whether default tactic ``-1`` participated in its
+candidate-coverage metadata. Outside ``autotune_v2()``, a subsequent
+``choose_one()`` or ``rank_tactics(k=1)`` reuses that winner in memory and
+across cache reloads while the pool is unchanged. Inside ``autotune_v2()``,
+``choose_one()`` requires candidate coverage to confirm that tactic ``-1``
+participated (including after reloading a saved v1 JSON cache or managed cache),
+so a winner produced without ``-1`` still compares the default tactic before
+being treated as covered (runners returning ``None`` do not use candidate
+coverage and keep their existing single-runner reuse behavior).
 As with ``choose_one()``, a shortlist miss during a CUDA Graph capture inside
 ``autotune(True)`` fails instead of falling back, because profiling cannot
 start during capture; an unchanged shortlist is still returned.
@@ -440,7 +450,7 @@ Context manager for autotuning with optional file-based caching.
      - ``None``
      - No
      - No
-     - No-op (default behavior)
+     - No-op
 
 Multi-Thread / Multi-Process Considerations
 --------------------------------------------

@@ -25,6 +25,7 @@ from ..resources.sync import TmemStatsDoneResource
 from ..resources.tmem_o import TmemOResource
 from ..resources.tmem_stats import TmemStatsResource
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -47,7 +48,7 @@ def create_correction_task(
     work_queue: WorkQueue | None,
     nvfp4_operands: tuple[GmemQKVResource, SmemKVResource, SmemKVResource]
     | None = None,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     **task_kwargs: Any,
 ) -> Task:
     """Create the four-warp Correction task (warps 8-11)."""

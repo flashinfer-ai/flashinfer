@@ -99,12 +99,22 @@ class CuteDslSm120GroupedFp8Fc2FinalizeOp:
         return CuteDslSm120MoeFp8Fc2Finalize(self.cfg, grid_x, self.use_cp_async)
 
 
-TACTICS = tuple(
-    (bm, bn, epi)
-    for bm, bn in CuteDslSm120GroupedFp8Fc2FinalizeOp.TILES
-    for epi in EPIS
-    if CuteDslSm120GroupedFp8Fc2FinalizeOp.is_constructible((bm, bn, BK), epi)
-)
+# Built on first use: the entries instantiate kernels, which ask CuTe DSL for the
+# target arch through cuInit and would break fork() after import (#4889).
+@functools.cache
+def _tactics():
+    return tuple(
+        (bm, bn, epi)
+        for bm, bn in CuteDslSm120GroupedFp8Fc2FinalizeOp.TILES
+        for epi in EPIS
+        if CuteDslSm120GroupedFp8Fc2FinalizeOp.is_constructible((bm, bn, BK), epi)
+    )
+
+
+def __getattr__(name):
+    if name == "TACTICS":
+        return _tactics()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def split_tactic(tactic):

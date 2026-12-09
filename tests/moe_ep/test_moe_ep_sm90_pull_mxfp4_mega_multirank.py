@@ -4,13 +4,14 @@ Run with one process per GPU::
 
     torchrun --nproc_per_node=2 -m pytest \
         tests/moe_ep/test_moe_ep_sm90_pull_mxfp4_mega_multirank.py -v \
-        -m "gpu_2 and arch_hopper"
+        -m "gpu_resources and arch_hopper"
     torchrun --nproc_per_node=4 -m pytest \
         tests/moe_ep/test_moe_ep_sm90_pull_mxfp4_mega_multirank.py -v \
         -m "arch_hopper"
     torchrun --standalone --nproc_per_node=8 -m pytest \
         tests/moe_ep/test_moe_ep_sm90_pull_mxfp4_mega_multirank.py -v \
-        -m "gpu_2 and arch_hopper"
+        -m "gpu_resources and arch_hopper" \
+        -k "not test_mxfp4_bulk_offsets_match_cpasync_after_repeat_and_reset"
 
 The layer receives the production raw ABI: packed E2M1 payload bytes and K32
 E8M0 exponent planes in ``PrequantizedMoEWeights``.  The oracle is deliberately
@@ -476,7 +477,7 @@ def _run_raw_oracle(
     )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    assert torch.cuda.is_available(), "gpu_2 test collected without CUDA"
+    assert torch.cuda.is_available(), "gpu_resources test collected without CUDA"
     rank, world_size, local_rank = _launcher_ranks()
     assert world_size in (1, 2, 4, 8), (
         "launch this test with torchrun --nproc_per_node=1, 2, 4, or 8; "
@@ -657,7 +658,7 @@ def _run_raw_oracle(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "routing_pattern", ("cross_rank", "sparse_owner", "zero_source", "all_masked")
@@ -668,7 +669,7 @@ def test_moe_ep_sm90_pull_mxfp4_mega_multirank_raw_oracle_and_workspace_reuse(
     _run_raw_oracle(routing_pattern)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("tile_k", (128, 256))
 def test_moe_ep_sm90_pull_mxfp4_h128_independent_oracle(monkeypatch, tile_k):
@@ -691,7 +692,7 @@ def test_moe_ep_sm90_pull_mxfp4_h128_independent_oracle(monkeypatch, tile_k):
     _run_raw_oracle("cross_rank", tactic=tactic, fc2_act_scale_k=128)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_mxfp4_default_config_independent_oracle(monkeypatch):
     """No selectors and no h block: the heuristic tactic with the
@@ -711,7 +712,7 @@ def test_moe_ep_sm90_pull_mxfp4_default_config_independent_oracle(monkeypatch):
     _run_raw_oracle("cross_rank", tactic="heuristic", fc2_act_scale_k=None)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "bucket,tile",
@@ -744,7 +745,7 @@ def test_moe_ep_sm90_pull_mxfp4_h128_default_tactics_independent_oracle(
     _run_raw_oracle("cross_rank", tactic=tactic, fc2_act_scale_k=128)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "tile_n,tail_pairs,pull,tokens",
@@ -805,7 +806,7 @@ def test_moe_ep_sm90_pull_mxfp4_m256_k128_independent_oracle(
     _run_raw_oracle("cross_rank", tactic=tactic)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "tile,hidden,intermediate,tokens,return_mode,pingpong,routing_pattern",
@@ -943,7 +944,7 @@ def test_moe_ep_sm90_pull_mxfp4_tail_pairs_independent_oracle(
     )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "hidden,intermediate,local_experts,tokens,tile,tail_n8",
@@ -1002,7 +1003,7 @@ def test_moe_ep_sm90_pull_mxfp4_tail_candidates_other_shapes(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "tile,hidden,cluster,tail_pairs",
@@ -1036,7 +1037,7 @@ def test_moe_ep_sm90_pull_mxfp4_offset_m_boundary(
     _run_raw_oracle("cross_rank", tactic=tactic, fc2_act_scale_k=fc2_act_scale_k)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "hidden,tile,dedup,tail,routing_pattern,tokens,pairs",
@@ -1077,7 +1078,7 @@ def test_moe_ep_sm90_pull_mxfp4_local_optimizations_independent_oracle(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("cluster_m,group_hint", [(1, 528), (2, 330)])
 def test_mxfp4_bulk_offsets_match_cpasync_after_repeat_and_reset(
@@ -1243,7 +1244,7 @@ def test_mxfp4_bulk_offsets_match_cpasync_after_repeat_and_reset(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("tail_split_pairs", (False, True), ids=("tail-off", "tail-on"))
 def test_moe_ep_sm90_pull_mxfp4_fused_outer_graph_replay_matches_oracle(
@@ -1316,7 +1317,7 @@ def _tiny_full_output_reference(
     return terms.float().sum(2)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "amplitude,fc1_exponent_shift",

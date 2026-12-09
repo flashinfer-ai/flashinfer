@@ -50,7 +50,11 @@ from ..device.kv_tile_idx import (
     cta_caches_visible_kv_interval,
     cta_visible_kv_interval,
 )
-from .....device.task import task_context_kwargs
+from .....device.task import (
+    TS_TREE_WALKING_TASK,
+    TaskCacheStageInfoMixin,
+    task_context_kwargs,
+)
 from typing import Any, Callable
 
 
@@ -74,8 +78,11 @@ TaskKwarg = (
 )
 
 
-class DecodeGenTask(Task):
+class DecodeGenTask(TaskCacheStageInfoMixin, Task):
     """Decode-gen task with task-cached values used by hot resource paths."""
+
+    # HEAD/TAIL loads index K/V tiles from the resolved loop bounds.
+    restore_loop_state_outside_loop = True
 
     def __init__(self, **kwargs: TaskKwarg) -> None:
         """Capture decode-specific task config and initialize cache slots."""
@@ -275,14 +282,20 @@ class DecodeGenTask(Task):
         )
 
     def get_domain(self, tile_coord: cute.Coord) -> cutlass.Int32 | int:
-        """Return this task's loop domain for one static or persistent tile.
+        """Return this task's loop domain for one static or persistent tile."""
+        return self.resolve_domain(tile_coord, self.domain)
+
+    def resolve_domain(
+        self, tile_coord: cute.Coord, static_domain: cutlass.Int32 | int
+    ) -> cutlass.Int32 | int:
+        """Resolve one tile's loop domain, falling back to the schedule's ``static_domain``.
 
         ``domain_scale`` multiplies the shared MMA-loop domain for tasks that
         run several schedule iterations per loop step. A static fallback
         returns the schedule's own bound, which is already scaled.
         """
-        domain = self.shared_loop_domain(tile_coord)
-        if self.domain_scale == 1 or domain is self.domain:
+        domain = self.shared_loop_domain(tile_coord, static_domain)
+        if self.domain_scale == 1 or domain is static_domain:
             return domain
         return domain * cutlass.Int32(self.domain_scale)
 
@@ -342,11 +355,16 @@ class DecodeGenTask(Task):
     def refresh_packed_q_bounds(self, work_tile: Any) -> None:
         """Attach one active CLC tile's packed Q bounds to its data resources."""
         assert self.cfg is not None
-        assert isinstance(self.work_queue, PackedDecodeWorkQueue)
+        work_queue = (
+            self._find_work_tile_loop().work_queue
+            if TS_TREE_WALKING_TASK
+            else self.work_queue
+        )
+        assert isinstance(work_queue, PackedDecodeWorkQueue)
         _, _, b_idx = work_tile.tile_idx
         q_token_offset, seq_len_q = q_seq_bounds(
             self.cfg,
-            self.work_queue.cu_seqlens_q,
+            work_queue.cu_seqlens_q,
             cutlass.Int32(b_idx),
         )
         if cutlass.const_expr(self.seq_len_q is not None):
@@ -355,6 +373,56 @@ class DecodeGenTask(Task):
             if cutlass.const_expr(updates_q_token_offset):
                 resource.q_token_offset = q_token_offset
             resource.seq_len_q = seq_len_q
+
+    # Tree-walking hooks, called by ``TaskCacheStageInfoMixin`` and the tree
+    # walker. The pre-tree-walking overrides below (``run_packed_skip_iteration``,
+    # ``_run_task_body_impl`` and ``_run_task_body_persistent``) are never called
+    # by the tree walker; it skips tiles through the schedule's ``skip_if`` /
+    # ``skippable()`` nodes, so these hooks restore their per-tile side effects.
+    def _initial_body_work_tile(self) -> Any:
+        """Map a compact split-KV launch's block coordinate to its task tile."""
+        work_tile = super()._initial_body_work_tile()
+        if cutlass.const_expr(self.cfg is not None and self.cfg.runtime_split_kv):
+            work_tile = WorkTileInfo(
+                split_kv_grid_coord(self.cfg, work_tile.tile_idx),
+                work_tile.is_valid_tile,
+            )
+        return work_tile
+
+    @cute.jit
+    def begin_work_tile(self, work_tile: Any) -> None:
+        """Point the packed-Q resources at this persistent tile's batch."""
+        if cutlass.const_expr(
+            self.cfg is not None
+            and self.cfg.use_variable_seqlens_q
+            and self.cfg.use_persistent_scheduler
+        ):
+            self.refresh_packed_q_bounds(work_tile)
+
+    @cute.jit
+    def end_work_tile(self, skip: Any, work_tile: Any) -> None:
+        """Keep persistent tasks on one logical tile until sink tails drain.
+
+        Attention sinks extend correction's tail beyond the ordinary task
+        graph, so every active tile ends with a barrier over the 16 task warps.
+        KV256's shared-KV alias instead uses a narrow Load/Correction credit in
+        the captured schedule. Tasks without ``skip_if`` also visit the tiles
+        the work queue skips, so they test the same predicate to match the
+        arrivals of the tasks that skip those tiles.
+        """
+        if cutlass.const_expr(
+            self.cfg is not None
+            and self.cfg.use_persistent_scheduler
+            and self.cfg.use_attention_sinks
+        ):
+            if cutlass.const_expr(skip is None):
+                work_queue = self._find_work_tile_loop().work_queue
+                assert isinstance(work_queue, PackedDecodeWorkQueue)
+                if not work_queue.skip_work_tile_if(work_tile):
+                    prims.barrier_cta_sync(12, thread_count=16 * 32)
+            else:
+                if not skip:
+                    prims.barrier_cta_sync(12, thread_count=16 * 32)
 
     @cute.jit
     def run_packed_skip_iteration(
@@ -386,13 +454,15 @@ class DecodeGenTask(Task):
                     **task_context_kwargs(context),
                 )
 
-    def shared_loop_domain(self, tile_coord: cute.Coord) -> cutlass.Int32 | int:
+    def shared_loop_domain(
+        self, tile_coord: cute.Coord, static_domain: cutlass.Int32 | int
+    ) -> cutlass.Int32 | int:
         """Return the MMA-loop domain plus bias, or the static schedule bound."""
         if self.cfg is None:
-            return self.domain
+            return static_domain
         if cutlass.const_expr(not self.cfg.fixed_seqlen and self.seq_len_q is None):
             # Padding and scheduler tasks do not consume request dimensions.
-            return self.domain
+            return static_domain
 
         # Sparse rows have a runtime-dependent number of prepared KV routes
         # even when sequence lengths are static. Load their compact header
@@ -405,7 +475,7 @@ class DecodeGenTask(Task):
             row_route_offsets = self.sparse_row_route_offsets
             row_route_counts = self.sparse_row_route_counts
             if row_route_offsets is None or row_route_counts is None:
-                return self.domain
+                return static_domain
             if self.num_heads_kv is None:
                 raise ValueError(
                     "num_heads_kv is required to resolve block-sparse rows"
@@ -489,7 +559,7 @@ class DecodeGenTask(Task):
             and self.cfg.fixed_seqlen
             and not self.cfg.uses_runtime_q_kv_union
         ):
-            return self.domain
+            return static_domain
         tile_size_kv = cutlass.Int32(self.cfg.tile_size_kv)
 
         # Q-independent full-K nonsplit decode has no leading window skip.

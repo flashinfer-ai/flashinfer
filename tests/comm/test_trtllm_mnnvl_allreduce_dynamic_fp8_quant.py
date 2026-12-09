@@ -9,6 +9,7 @@ from mpi4py import MPI
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
 from tests.comm.test_helpers.comm import init_torch_distributed_from_mpi
+from tests.comm.test_helpers.fp8 import assert_fp8_dequant_close
 
 
 FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -48,6 +49,8 @@ def _reference(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    *,
+    use_oneshot: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute torch references for MNNVL RMSNorm and dynamic FP8 quant."""
     reduced = allreduce_in.clone()
@@ -56,35 +59,20 @@ def _reference(
     norm_out = torch.nn.functional.rms_norm(
         residual_out, (residual_out.shape[-1],), weight=weight, eps=eps
     )
+    # One-shot quantizes BF16; two-shot keeps the norm in FP32 until quantization.
+    quant_input = norm_out.float()
+    if not use_oneshot:
+        quant_input = torch.nn.functional.rms_norm(
+            residual_out.float(),
+            (residual_out.shape[-1],),
+            weight=weight.float(),
+            eps=eps,
+        )
     scale = torch.clamp(
-        norm_out.float().abs().amax(dim=-1, keepdim=True) / FP8_MAX,
+        quant_input.abs().amax(dim=-1, keepdim=True) / FP8_MAX,
         min=MIN_FP8_SCALE,
     )
-    quant = (
-        (norm_out.float() / scale)
-        .clamp(
-            min=float(torch.finfo(torch.float8_e4m3fn).min),
-            max=float(torch.finfo(torch.float8_e4m3fn).max),
-        )
-        .to(torch.float8_e4m3fn)
-    )
-    return residual_out, norm_out, quant, scale
-
-
-def _assert_dynamic_fp8_dequant_close(
-    quant_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    ref_quant: torch.Tensor,
-    ref_scale: torch.Tensor,
-) -> None:
-    """Compare dequantized dynamic FP8 outputs with scale-aware tolerances."""
-    scale_max = float(ref_scale.max().item())
-    torch.testing.assert_close(
-        quant_out.float() * scale_out,
-        ref_quant.float() * ref_scale,
-        atol=scale_max * 0.05,
-        rtol=0.05,
-    )
+    return residual_out, norm_out, quant_input, scale
 
 
 @pytest.mark.parametrize("use_oneshot", [True, False])
@@ -159,14 +147,14 @@ def test_mnnvl_allreduce_dynamic_fp8_quant(
         )
         torch.cuda.synchronize()
 
-        ref_residual, ref_norm, ref_quant, ref_scale = _reference(
-            allreduce_in, residual, weight, eps
+        ref_residual, ref_norm, ref_quant_input, ref_scale = _reference(
+            allreduce_in, residual, weight, eps, use_oneshot=use_oneshot
         )
         torch.testing.assert_close(
             residual_out.float(), ref_residual.float(), atol=8e-1, rtol=1e-2
         )
         torch.testing.assert_close(scale_out, ref_scale, atol=1e-3, rtol=1e-3)
-        _assert_dynamic_fp8_dequant_close(quant_out, scale_out, ref_quant, ref_scale)
+        assert_fp8_dequant_close(quant_out, scale_out, ref_quant_input, ref_scale)
         if norm_out is not None:
             torch.testing.assert_close(
                 norm_out.float(),
@@ -265,16 +253,14 @@ def test_mnnvl_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> Non
             graph.replay()
             torch.cuda.synchronize()
 
-            ref_residual, _, ref_quant, ref_scale = _reference(
-                replay_input, residual, weight, eps
+            ref_residual, _, ref_quant_input, ref_scale = _reference(
+                replay_input, residual, weight, eps, use_oneshot=use_oneshot
             )
             torch.testing.assert_close(
                 residual_out.float(), ref_residual.float(), atol=8e-1, rtol=1e-2
             )
             torch.testing.assert_close(scale_out, ref_scale, atol=1e-3, rtol=1e-3)
-            _assert_dynamic_fp8_dequant_close(
-                quant_out, scale_out, ref_quant, ref_scale
-            )
+            assert_fp8_dequant_close(quant_out, scale_out, ref_quant_input, ref_scale)
     finally:
         if workspace is not None:
             workspace.destroy()

@@ -36,6 +36,7 @@ from cutlass.experimental.task_scheduling.resources import (
 
 from .....common.hardware import is_sm107_compile_target
 from .....device.placeholders import placeholder_smem_array
+from .....device.task import consumer_work_stage
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_INST0, KV_KIND_K, KV_KIND_V, NVFP4_ROW_PACKED_WORDS
 from ..device.common import (
@@ -329,7 +330,7 @@ class SmemTransformedKvResource(DecodeGenResourceBase):
         if cutlass.const_expr(self.src_smem_kv is None):
             src = self.src_smem_v0 if is_v else self.src_smem_k0
         assert src is not None
-        src_stage_idx = src.state_src.consumer_work_stage
+        src_stage_idx = consumer_work_stage(src)
         src_base = src.smem_base_kv.subview(src_stage_idx * cfg.smem_kv_tile_elements)
         self.transform_nvfp4_rows(
             src_base,
@@ -410,7 +411,7 @@ class SmemTransformedKvResource(DecodeGenResourceBase):
             else:
                 src = self.src_smem_k0 if inst_id == KV_INST0 else self.src_smem_k1
         assert src is not None
-        src_stage_idx = src.state_src.consumer_work_stage
+        src_stage_idx = consumer_work_stage(src)
         src_stage_elems = cfg.smem_kv_tile_elements
         src_base = src.smem_base_kv.subview(src_stage_idx * src_stage_elems)
         src_word_base = cutlass.Array(

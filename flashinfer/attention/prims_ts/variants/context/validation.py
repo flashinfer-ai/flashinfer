@@ -21,6 +21,7 @@ import itertools
 import math
 import torch
 from ...common.paged_kv import validate_native_hnd_tma_strides
+from ...common.quant_output import quant_output_format
 from ...common.scales import GlobalScale
 from ...common.tensors import compact_strides, cuda_device_index
 from ..sage.config import SageAttentionConfig, validate_sage_recipe
@@ -70,6 +71,7 @@ def context_dtype_key(dtype: torch.dtype) -> str:
         # MXFP8 Q/K: float8_e4m3fn data with one E8M0 scale per 32 channels.
         torch.float8_e8m0fnu: "float8_e8m0fnu",
         torch.int8: "int8",
+        None: None,
     }
     try:
         return keys[dtype]
@@ -498,6 +500,28 @@ def validate_padded_data_extent(value: int, name: str) -> int:
     return value
 
 
+def kernel_out_scale_dtype(geometry) -> Optional[torch.dtype]:
+    """The canonical scale dtype the kernel compiles for, or None.
+
+    Scale-dtype aliases of one format (such as uint8 for MXFP8) share it.
+    """
+    fmt = quant_output_format(geometry.out_dtype, geometry.out_scale_dtype)
+    return None if fmt is None else fmt.sf_dtype
+
+
+def validate_quant_output(geometry, out_scale_dtype: Optional[torch.dtype]) -> None:
+    """Validate the quantized output that ``out_scale_dtype`` selects."""
+    if quant_output_format(geometry.out_dtype, out_scale_dtype) is None:
+        return
+    if geometry.is_bf16_q_fp8_kv or geometry.is_fp8_q_nvfp4_kv:
+        raise NotImplementedError("quantized output with mixed Q and KV dtypes")
+    if geometry.qk_dtype == torch.float8_e8m0fnu:
+        raise NotImplementedError(
+            f"quantized output (out_scale_dtype={out_scale_dtype}) requires "
+            "16-bit or E4M3 Q/K; MXFP8 Q/K plans write a 16-bit output"
+        )
+
+
 def validate_paged_dtype_pair(
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
@@ -814,6 +838,12 @@ def validate_runtime_inputs(
                 if k_length > 0 and q_length > k_length:
                     raise ValueError(
                         "bottom-right causal context requires Sq <= Sk for each "
+                        f"request; got batch {batch_idx}: Sq={q_length}, "
+                        f"Sk={k_length}"
+                    )
+                if not geometry.has_q_offset and q_length != k_length:
+                    raise ValueError(
+                        "has_q_offset=False requires Sq == Sk for every causal "
                         f"request; got batch {batch_idx}: Sq={q_length}, "
                         f"Sk={k_length}"
                     )
