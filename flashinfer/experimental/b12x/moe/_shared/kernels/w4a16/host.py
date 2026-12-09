@@ -308,6 +308,40 @@ def max_w4a16_route_capacity(routed_rows: int, num_experts: int) -> tuple[int, i
     return max(route_slots, 1), max(route_blocks, 1)
 
 
+def packed_e4m3_fc1_n_tail(
+    fc1_cols: int, *, weight_layout: str, scale_format: str, is_gated: bool
+) -> bool:
+    """Whether FC1 may run packed E4M3 tiles with a logical N tail.
+
+    A gated FC1 with intermediate 32 mod 64 has N = 64 mod 128 (e.g. 320),
+    which only tile_n = 64 divides. The tail lets it run tile_n = 128 tiles.
+    """
+    return (
+        bool(is_gated)
+        and weight_layout == "packed"
+        and str(scale_format).lower() == "e4m3_k16"
+        and int(fc1_cols) % 128 == 64
+    )
+
+
+def w4a16_fc1_scratch_cols(
+    fc1_cols: int, *, weight_layout: str, scale_format: str, is_gated: bool
+) -> int:
+    """FC1 columns that the split-K scratch must cover.
+
+    Split-K slots span whole N tiles. With the packed E4M3 N tail the tiles
+    cover N rounded up to 128 (the tile fit check allows no more than that).
+    """
+    if packed_e4m3_fc1_n_tail(
+        fc1_cols,
+        weight_layout=weight_layout,
+        scale_format=scale_format,
+        is_gated=is_gated,
+    ):
+        return (int(fc1_cols) + 127) // 128 * 128
+    return int(fc1_cols)
+
+
 def packed_gemm_scratch_elements(
     *,
     size_n: int,
@@ -396,7 +430,12 @@ def plan_w4a16_buffers(
         route_slots=route_slots,
         route_blocks=route_blocks,
         fc1_c_tmp_elements=packed_gemm_scratch_elements(
-            size_n=fc1_cols,
+            size_n=w4a16_fc1_scratch_cols(
+                fc1_cols,
+                weight_layout=weight_layout,
+                scale_format=str(getattr(prepared, "scale_format", "")),
+                is_gated=bool(prepared.is_gated),
+            ),
             route_slots=gemm_route_slots,
             moe_block_size=block_size_m,
             sms=scratch_sms,
@@ -536,6 +575,7 @@ __all__ = [
     "W4A16PackedShape",
     "make_w4a16_packed_buffers",
     "max_w4a16_route_capacity",
+    "packed_e4m3_fc1_n_tail",
     "packed_gemm_scratch_elements",
     "max_packed_route_slots",
     "plan_w4a16_buffers",
@@ -547,6 +587,7 @@ __all__ = [
     "select_route_block_size_m",
     "unswizzle_block_scale",
     "unswizzle_expert_scales",
+    "w4a16_fc1_scratch_cols",
     "validate_activation",
     "validate_w4a16_packed_inputs",
 ]
