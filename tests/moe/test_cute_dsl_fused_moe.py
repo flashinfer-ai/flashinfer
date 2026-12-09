@@ -1382,13 +1382,12 @@ class TestKernelInputValidation:
         with pytest.raises(ValueError, match="16-byte aligned"):
             moe_unpermute(out_f, _misaligned(fin_out), fin_map, scales, num_tokens, 1)
 
-    def test_swap_ab_and_finalize_non_default_stream(self):
+    def test_swap_ab_and_finalize_non_default_stream(self, monkeypatch):
         if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
             pytest.skip("Swap-AB requires Blackwell SM100 or SM103")
-        from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import moe_unpermute
-        from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab import (
-            launch_finalize_gemm,
-            launch_gather_gemm,
+        from flashinfer.fused_moe.cute_dsl.blackwell import (
+            moe_finalize,
+            moe_swap_ab,
         )
 
         num_tokens = 16
@@ -1397,20 +1396,37 @@ class TestKernelInputValidation:
         )
 
         def run_all():
-            out_g, _ = launch_gather_gemm(**gather_kw)
-            out_f = launch_finalize_gemm(**fin_kw)
+            out_g, _ = moe_swap_ab.launch_gather_gemm(**gather_kw)
+            out_f = moe_swap_ab.launch_finalize_gemm(**fin_kw)
             fin_out = torch.empty((num_tokens, n), dtype=torch.bfloat16, device="cuda")
-            moe_unpermute(out_f, fin_out, fin_map, scales, num_tokens, 1)
+            moe_finalize.moe_unpermute(out_f, fin_out, fin_map, scales, num_tokens, 1)
             return out_g, fin_out
 
         ref_g, ref_fin = run_all()
         torch.cuda.synchronize()
+
+        launched_streams = []
+
+        def _record_stream(fn):
+            def _wrapped(*args):
+                launched_streams.append(args[-1])
+                return fn(*args)
+
+            return _wrapped
+
+        for key, fn in list(moe_swap_ab._blockscaled_kernel_cache.items()):
+            monkeypatch.setitem(
+                moe_swap_ab._blockscaled_kernel_cache, key, _record_stream(fn)
+            )
+        for key, fn in list(moe_finalize._kernel_cache.items()):
+            monkeypatch.setitem(moe_finalize._kernel_cache, key, _record_stream(fn))
 
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             s_g, s_fin = run_all()
         stream.synchronize()
 
+        assert launched_streams == [stream.cuda_stream] * 3
         assert torch.equal(s_g[:num_tokens], ref_g[:num_tokens])
         assert torch.equal(s_fin, ref_fin)
 
