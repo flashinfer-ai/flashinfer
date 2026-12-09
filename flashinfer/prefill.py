@@ -11607,10 +11607,18 @@ def trtllm_batch_context_with_kv_cache(
             )
         effective_window_right = window_right
 
-    if backend == "cake" and (
-        has_variable_window
-        or effective_window_right > 0
-        or (not causal and window_left >= 0)
+    # On SM107 the cake backend is the NVFP4 K/V context route of
+    # flashinfer.cake_fmha_context_nvfp4_fp16softmax, which also takes
+    # variable windows and refuses what it does not serve below.
+    cake_sm107 = backend == "cake" and get_compute_capability(query.device) == (10, 7)
+    if (
+        backend == "cake"
+        and not cake_sm107
+        and (
+            has_variable_window
+            or effective_window_right > 0
+            or (not causal and window_left >= 0)
+        )
     ):
         raise NotImplementedError(
             "The cake backend supports only dense attention or a causal left window; "
@@ -11740,6 +11748,63 @@ def trtllm_batch_context_with_kv_cache(
     if isinstance(bmm2_scale, torch.Tensor):
         assert bmm2_scale.dtype == torch.float32
     _check_block_tables_shape(block_tables, uses_shared_paged_kv_idx)
+    if cake_sm107:
+        from . import cake_fmha_context_nvfp4_fp16softmax
+
+        if has_variable_window:
+            cake_mask: Optional[str] = "window"
+        elif window_left == -1 and causal:
+            cake_mask = "causal"
+        elif window_left == -1 and effective_window_right == -1:
+            cake_mask = "dense"
+        else:
+            cake_mask = None
+        reason = cake_fmha_context_nvfp4_fp16softmax.unsupported_reason(
+            query=query,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            key_block_scales=key_block_scales,
+            value_block_scales=value_block_scales,
+            out=out,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            cum_seq_lens_q=cum_seq_lens_q,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            mask=cake_mask,
+            use_fp16_softmax=use_fp16_softmax,
+            uses_spcompress=uses_spcompress,
+            sinks=sinks,
+            lse=lse,
+            return_lse=return_lse,
+            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+            uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+        )
+        if reason is not None:
+            raise NotImplementedError(
+                f"The cake backend on SM107 serves E4M3 queries over an NVFP4 "
+                f"K/V cache with an FP16 softmax and output only: {reason}."
+            )
+        if query.size(0) == 0 or max_q_len == 0 or batch_size == 0:
+            return out
+        return cake_fmha_context_nvfp4_fp16softmax.cake_context_nvfp4_fp16softmax(
+            query=query,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            key_block_scales=key_block_scales,
+            value_block_scales=value_block_scales,
+            out=out,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            cum_seq_lens_q=cum_seq_lens_q,
+            max_q_len=max_q_len,
+            batch_size=batch_size,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            mask=cake_mask,
+            variable_window_token_starts=variable_window_token_starts,
+            variable_window_token_ends=variable_window_token_ends,
+        )
     workspace_size = workspace_buffer.numel() * workspace_buffer.element_size()
 
     num_qo_heads = query.size(1)
