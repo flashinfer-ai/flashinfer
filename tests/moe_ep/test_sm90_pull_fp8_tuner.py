@@ -1319,6 +1319,24 @@ class TestHopperPushDispatchPolicy:
             is None
         )
 
+        # FP8 heuristic_config forwards max_active_clusters for inference grouping.
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            resolve_hopper_fp8_config,
+        )
+
+        fp8_args = dict(
+            hidden=6144, intermediate=4096, world_size=8, num_total_experts=512, num_topk=8
+        )
+        for clusters, expected_group in ((57, 56), (66, 64), (72, 72)):
+            sel = resolve_hopper_fp8_config(
+                "blockwise", 32, max_active_clusters=clusters, **fp8_args
+            )
+            assert sel.config.group_hint == expected_group
+        sel_train = resolve_hopper_fp8_config(
+            "blockwise", 32, generate_c=True, deterministic=True, max_active_clusters=57, **fp8_args
+        )
+        assert sel_train.config.group_hint == 264
+
         monkeypatch.setenv("FLASHINFER_MOE_EP_DISPATCH_MODE", "pull")
         cfg_nv_pull = _resolve_hopper_nvfp4_mega_moe_config(
             128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0

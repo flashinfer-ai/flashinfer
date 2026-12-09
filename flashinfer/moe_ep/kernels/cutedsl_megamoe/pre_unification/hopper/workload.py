@@ -451,13 +451,20 @@ def select_hopper_fp4_push_policy(
     )
 
 
-def select_bf16_forward_geometry(workload: HopperMoeWorkload) -> HopperForwardGeometry:
+def select_bf16_forward_geometry(
+    workload: HopperMoeWorkload,
+    *,
+    generate_c: bool = False,
+    deterministic: bool = False,
+) -> HopperForwardGeometry:
     """Select by routed rows per expert and matrix width, with K=64.
 
     Sparse experts use short swap-AB token tiles. Wide matrices then grow the
     token tile before entering ping-pong. Narrower matrices use cooperative
     Native tiles; their dense regime pairs token CTAs to reuse weights.
-    Thresholds are shared across EP sizes and expert counts.
+    Inference thresholds use local expert density. The newer low-density N8
+    training family is limited to verified deterministic EP8 short FFNs;
+    other training modes retain their previous geometry.
     """
     mu = workload.mean_tokens_per_expert
     h, i = workload.hidden, workload.intermediate
@@ -478,10 +485,15 @@ def select_bf16_forward_geometry(workload: HopperMoeWorkload) -> HopperForwardGe
     if (1024 < h <= 2048 and i <= 1024 and mu <= 4
             and workload.experts_per_rank > 32):
         return _forward_geometry(True, 128, 8, 64)
-    if (h <= 2560 and workload.experts_per_rank >= 64 and mu <= 2.0
+    narrow_training = (
+        generate_c and deterministic and workload.world_size == 8
+        and h >= 2048 and 4 * i <= h
+    )
+    if ((not generate_c or narrow_training)
+            and h <= 2560 and workload.experts_per_rank >= 64 and mu <= 2.0
             and h % 256 == 0 and (2 * i) % 256 == 0):
         # High-expert-count narrow models benefit from M=256 N=8 K=64 on
-        # low-density Pull (e.g. non-Push fallback / deterministic / T=8).
+        # inference Pull and verified EP8 deterministic training with short FFNs.
         return _forward_geometry(True, 256, 8, 64)
     if (h <= 1024 and 1024 < i <= 2048 and mu <= 12
             and workload.experts_per_rank <= 32):

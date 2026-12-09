@@ -750,6 +750,7 @@ def select_heuristic_config(
     num_topk: Optional[int] = None,
     num_experts: Optional[int] = None,
     ranks_per_node: Optional[int] = None,
+    max_active_clusters: Optional[int] = None,
 ) -> HopperFp8ConfigSelection:
     """Select a launch; ``intermediate`` is the FC1 gate/up width.
 
@@ -824,6 +825,7 @@ def select_heuristic_config(
     geometry = select_fp8_forward_geometry(
         workload, generate_c=generate_c, deterministic=deterministic,
         scale_mode=normalized_scale_mode,
+        max_active_clusters=max_active_clusters,
     )
     config = HopperFp8Config(**geometry.config_kwargs(fp8=True))
     if (
@@ -878,6 +880,7 @@ def resolve_hopper_fp8_config(
     num_topk: Optional[int] = None,
     num_experts: Optional[int] = None,
     ranks_per_node: Optional[int] = None,
+    max_active_clusters: Optional[int] = None,
 ) -> HopperFp8ConfigSelection:
     """Select the heuristic unless geometry or scheduling was set manually."""
     manual = any(
@@ -892,6 +895,7 @@ def resolve_hopper_fp8_config(
             hidden=hidden, intermediate=intermediate, world_size=world_size,
             num_total_experts=num_total_experts, num_topk=num_topk,
             num_experts=num_experts, ranks_per_node=ranks_per_node,
+            max_active_clusters=max_active_clusters,
         )
         if resolved_accum_mode == selection.config.accum_mode:
             return selection

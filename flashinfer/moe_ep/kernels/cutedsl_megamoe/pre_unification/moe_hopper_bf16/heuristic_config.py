@@ -248,7 +248,11 @@ def select_heuristic_config(
             source="heuristic",
             token_bucket=bucket,
         )
-    config = HopperBf16Config(**select_bf16_forward_geometry(workload).config_kwargs())
+    config = HopperBf16Config(
+        **select_bf16_forward_geometry(
+            workload, generate_c=generate_c, deterministic=deterministic
+        ).config_kwargs()
+    )
     # Interleave balanced source segments for narrow-intermediate H100 inference.
     # The runner enables this candidate only for opt-in automatic rank dedup.
     if (

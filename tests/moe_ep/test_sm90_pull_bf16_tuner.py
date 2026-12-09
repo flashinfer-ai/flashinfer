@@ -380,6 +380,32 @@ class TestShimAndBackendWiring:
         )
         assert geo_wide.mma_tiler_mnk == (128, 16, 64)
 
+        # Training N8 geometry is scoped to verified deterministic EP8 short FFNs.
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+            resolve_hopper_bf16_config,
+        )
+
+        tr_args = dict(
+            num_total_experts=512, num_topk=8, world_size=8, hidden=2304, intermediate=1024
+        )
+        assert (
+            resolve_hopper_bf16_config(
+                8, generate_c=True, deterministic=True, **tr_args
+            ).config.mma_tiler_mnk
+            == (256, 8, 64)
+        )
+        for override in (
+            dict(deterministic=False),
+            dict(world_size=4),
+            dict(intermediate=1536),
+        ):
+            kw = {**tr_args, "generate_c": True, "deterministic": True, **override}
+            assert resolve_hopper_bf16_config(8, **kw).config.mma_tiler_mnk == (
+                128,
+                16,
+                64,
+            )
+
         # Both FP8 and BF16 Mega backends advertise direct_output support.
         assert Sm90PullFp8MegaKernelBackend.supports_direct_output is True
         assert Sm90PullBf16MegaKernelBackend.supports_direct_output is True
