@@ -387,6 +387,32 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
         if getattr(self, "direct_rank_rows", False):
             _epi_common["token_back_by_dispatch"] = False
         self.epilogue = SwapABBf16GluEpilogue(**_epi_common)
+        # Optional vectorized 16B whole-row FC2 store (#10117 port for BF16
+        # Swap-AB): admitted on non-pingpong single-node BF16 inference with
+        # token tile N in (16, 32, 64) and aligned hidden.
+        if (
+            getattr(self, "_bf16_fc2_row_store", False)
+            and self.enable_token_comm
+            and not self.generate_c
+            and not getattr(self, "deterministic", False)
+            and not getattr(self, "rank_dedup", False)
+            and not self.token_back_by_dispatch
+            and not self.fc2_in_kernel_topk_reduce
+            and not self.tail_split_pairs
+            and not self.pingpong
+        ):
+            tile_m, tile_n, _tile_k = (int(v) for v in self.mma_tiler_mnk)
+            cluster_m = int(self.cluster_shape_mn[0])
+            hidden = int(self.static_expert_shape[2])
+            if (
+                tile_m in (128, 256)
+                and tile_n in (16, 32, 64)
+                and hidden > 0
+                and hidden % (tile_m * cluster_m) == 0
+                and self.epilogue.bytes_per_stage >= (2048 if tile_n == 16 else 4096)
+            ):
+                self.epilogue._fc2_row_stores = True
+                self.epilogue._fc2_row_group8 = tile_n == 16
 
         if self.num_sched_stages is None:
             self.num_sched_stages = 2
@@ -873,6 +899,7 @@ class Sm90SwapABSwigluBf16Fc12Kernel(_Sm90Bf16Fc12KernelBase):
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             group_hint=self.group_hint,
+            single_group_shortcut=getattr(self, "_sched_group_shortcut", False),
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             load_balance_mode=self.load_balance_mode,
