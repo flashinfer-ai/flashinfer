@@ -365,6 +365,7 @@ def test_short_decode_graph(layout, width, batch, hk):
         (160, 4, 2, 16),
         (128, 8, 1, 8),
         (128, 16, 2, 16),
+        (128, 24, 2, 16),  # Three KV splits in the HND bulk decoder.
         (512, 32, 1, 4),
         (4096, 1, 1, 4),
         (4096, 32, 1, 8),

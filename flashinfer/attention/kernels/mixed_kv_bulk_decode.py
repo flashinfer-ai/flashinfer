@@ -66,9 +66,10 @@ def _finish_ragged(
         return
     # The launch has one row per request. Reading its size on device avoids
     # recompiling the reduction for every batch size seen by the scheduler.
-    i = (tl.arange(0, S) * tl.num_programs(0) + r) * H + h
+    split = tl.arange(0, triton.next_power_of_2(S))
+    i = (split * tl.num_programs(0) + r) * H + h
     x = tl.arange(0, D)
-    m = tl.load(M + i, tl.load(LENS + r) > 0, other=-float("inf"))
+    m = tl.load(M + i, (split < S) & (tl.load(LENS + r) > 0), other=-float("inf"))
     hi = tl.max(m, 0)
     valid = m != -float("inf")
     w = tl.exp2(m - tl.where(hi == -float("inf"), 0.0, hi))
