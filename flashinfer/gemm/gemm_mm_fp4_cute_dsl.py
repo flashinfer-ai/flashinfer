@@ -261,15 +261,17 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
         dense_blockscaled_gemm_sm100_common,
         dense_blockscaled_gemm_sm107,
         epilogue_utils,
+        utils as kernel_utils,
     )
 
-    # The SM107 kernel subclasses the SM100 kernel and uses its epilogue helpers.
+    # Include the SM100 base, epilogue helpers, and SM107 MMA K constants.
     return (
         __file__,
         dense_blockscaled_gemm_sm107.__file__,
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
         epilogue_utils.__file__,
+        kernel_utils.__file__,
         gemm_base.__file__,
     )
 

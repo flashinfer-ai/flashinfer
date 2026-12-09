@@ -1011,15 +1011,16 @@ def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
         dense_blockscaled_gemm_sm100_common,
         dense_blockscaled_gemm_sm107,
         epilogue_utils,
+        utils as kernel_utils,
     )
 
-    # The kernel, its SM100 base classes and its epilogue helpers all generate code.
     sources = _blockscaled_mxfp8_sm107_cache_key_files()
     for module in (
         dense_blockscaled_gemm_sm107,
         dense_blockscaled_gemm_sm100,
         dense_blockscaled_gemm_sm100_common,
         epilogue_utils,
+        kernel_utils,
     ):
         assert module.__file__ in sources, module.__name__
 
