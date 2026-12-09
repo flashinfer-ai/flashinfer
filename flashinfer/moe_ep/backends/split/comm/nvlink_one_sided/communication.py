@@ -33,6 +33,7 @@ from ..nvlink_common import (
     nvlink_platform_supported,
     remap_mnnvl_memory,
     unmap_mnnvl_memory,
+    validate_extra_payloads,
 )
 from . import config as config_module
 from .config import NVLinkOneSidedConfig
@@ -535,16 +536,16 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             This rank's EPLB statistics, a 1-D ``int32`` tensor of at most
             ``eplb_stats_num_experts`` values, all-gathered with the dispatch.
         extra_payloads : Sequence[torch.Tensor]
-            Further ``[local_num_tokens, *]`` contiguous tensors of any dtype,
-            starting 16-byte aligned, sent with the tokens bytes unchanged.
-            Every rank passes the same number of them, with the same row
-            widths and dtypes, in a step; a mismatch is not detected. Their
-            rows need room in the workspace (``extra_payload_bytes_per_token``).
-            Only instances constructed with ``sync_protocol="fence"`` take
-            them; the others, ``"auto"`` included, raise ``ValueError``. A
-            dispatch carries up to six payloads, ``hidden_states``,
-            ``topk_ids`` and the optional ``hidden_states_scale`` and
-            ``topk_weights`` included.
+            Further contiguous 2-D ``[local_num_tokens, cols]`` tensors of any
+            dtype on the same device as ``hidden_states``, starting 16-byte
+            aligned, sent with the tokens bytes unchanged. Every rank passes
+            the same number of them, with the same row widths and dtypes, in a
+            step; a mismatch is not detected. Their rows need room in the
+            workspace (``extra_payload_bytes_per_token``). Only instances
+            constructed with ``sync_protocol="fence"`` take them; the others,
+            ``"auto"`` included, raise ``ValueError``. A dispatch carries up to
+            six payloads, ``hidden_states``, ``topk_ids`` and the optional
+            ``hidden_states_scale`` and ``topk_weights`` included.
         active_rank_mask : torch.Tensor, optional
             Live ranks, from :meth:`active_rank_mask`; tokens routed to a
             masked-off rank are dropped. Requires ``enable_rank_mask=True``.
@@ -564,7 +565,10 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
 
         if self._state is None:
             raise RuntimeError("NVLinkOneSidedAlltoAll has been destroyed")
-        if extra_payloads and self.config.sync_protocol != "fence":
+        extras = validate_extra_payloads(
+            extra_payloads, hidden_states, topk_ids.shape[0]
+        )
+        if extras and self.config.sync_protocol != "fence":
             # The sentinel protocol rewrites payload words equal to its
             # sentinel, so it cannot carry opaque bytes.
             raise ValueError(
@@ -589,7 +593,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         if topk_weights is not None:
             payloads.append(topk_weights)
         extra_index = len(payloads)
-        payloads.extend(extra_payloads)
+        payloads.extend(extras)
 
         use_sentinel = self._sentinel_carries(
             tokens_per_rank,

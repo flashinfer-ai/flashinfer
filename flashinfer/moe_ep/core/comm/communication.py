@@ -247,7 +247,8 @@ class MoEEpCommunication(ABC):
             This rank's expert-load statistics, all-gathered alongside the
             dispatch by backends that support it.
         extra_payloads : Sequence[torch.Tensor]
-            Further ``[local_num_tokens, *]`` per-token tensors of any dtype,
+            Further contiguous 2-D ``[local_num_tokens, cols]`` per-token
+            tensors of any dtype on the same device as ``hidden_states``,
             forwarded row-aligned with ``hidden_states``, bytes unchanged.
             Every rank passes the same number of them, with the same row
             widths and dtypes, in a step.
