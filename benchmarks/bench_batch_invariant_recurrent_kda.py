@@ -166,7 +166,7 @@ def run_point(a):
         phase=a.phase,
         tokens=a.tokens,
         order=a.order,
-        host_copies=a.host_copies,
+        host_copies=a.host_copies and a.mode == "prefill",
         device=torch.cuda.get_device_name(0),
         flashinfer=flashinfer.__version__,
     )

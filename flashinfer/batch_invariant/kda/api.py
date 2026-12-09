@@ -37,10 +37,11 @@ back): such a slot's next request must be prefilled with more than one token, si
 Every slot index must be unique and in range: a prefill checks it, a decode step (which reads nothing back to the
 host) does not: its kernel returns NaN rows for a sequence whose slot is outside the pool and writes nothing else for
 it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read.
-``cu_seqlens_cpu`` and ``ssm_state_indices_cpu`` are the caller's host copies of the offsets and the slots (a CPU
-integer tensor or a sequence of ints) for a prefill or decode call on a pool: the call checks them on the host and runs
-from them (sent to the device without waiting for the stream), so the device tensor of the same name is not read and
-the two cannot disagree; a prefill then reads nothing back. They are refused inside a CUDA graph capture. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
+``cu_seqlens_cpu`` and ``ssm_state_indices_cpu`` are the caller's host copies of the offsets and the slots (a 1-D
+int32 / int64 CPU tensor, or a list or tuple of Python ints; anything else is refused) for a prefill or decode call on a
+pool: the call checks them on the host and runs from them, so the device tensor of the same name is not read and the
+two cannot disagree; a prefill then reads nothing back, and its host-to-device copies do not wait for the stream while
+each stays under 64 KB (8191 sequences). They are refused inside a CUDA graph capture. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
 
 Without ``initial_state`` the call is stateless (the form a trainer's forward pass takes): every sequence is whole and
 runs from the zero state through the pinned prefill kernel alone, also a sequence of one token, so no call shape is a
@@ -56,7 +57,6 @@ from __future__ import annotations
 
 import functools
 import math
-import operator
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -226,7 +226,7 @@ def _slot_ids(
 
 
 def _host_ints(src, name: str) -> List[int]:
-    """A caller's host copy as a list of ints: a 1-D integer CPU tensor or a sequence of ints."""
+    """A caller's host copy as a list of ints: a 1-D int32 / int64 CPU tensor, or a list or tuple of Python ints."""
     values = None
     if isinstance(src, torch.Tensor):
         if (
@@ -235,18 +235,13 @@ def _host_ints(src, name: str) -> List[int]:
             and src.dtype in (torch.int32, torch.int64)
         ):
             values = src.tolist()
-    elif not isinstance(src, (str, bytes)):
-        try:
-            items = list(src)
-            if not any(isinstance(x, bool) for x in items):
-                values = [operator.index(x) for x in items]
-        except TypeError:
-            pass
+    elif isinstance(src, (list, tuple)) and all(type(x) is int for x in src):
+        values = list(src)
     if values is None:
         raise unsupported(
             CLASS,
             f"a {name} that is not a host copy",
-            "a 1-D int32 / int64 CPU tensor or a sequence of ints",
+            "a 1-D int32 / int64 CPU tensor, or a list or tuple of Python ints",
         )
     return values
 
@@ -949,14 +944,13 @@ def _pinned(plan, scale):
     return out[0], final
 
 
-def _rows_index(pieces, dev: torch.device) -> torch.Tensor:
+def _rows_index(pieces, dev: torch.device, non_blocking: bool = False) -> torch.Tensor:
     """The packed rows of the ``[a, b)`` pieces in order, int64 on the device."""
     if not pieces:
         return torch.empty(0, dtype=torch.int64, device=dev)
-    return torch.as_tensor(
-        np.concatenate([np.arange(a, b, dtype=np.int64) for a, b in pieces]),
-        device=dev,
-    )
+    return torch.from_numpy(
+        np.concatenate([np.arange(a, b, dtype=np.int64) for a, b in pieces])
+    ).to(dev, non_blocking=non_blocking)
 
 
 def _append(
@@ -989,6 +983,14 @@ def _append(
     for n in lens:
         offs.append(offs[-1] + n)
     fresh = counts is None
+    eager = not torch.cuda.is_current_stream_capturing()
+
+    def put(values, dtype):
+        """Host ints on the device, without waiting for the stream outside a capture."""
+        if eager:
+            return _from_host(values, dtype, dev)
+        return torch.tensor(values, dtype=dtype, device=dev)
+
     splits = [
         append_split(0 if fresh else c, n)
         for c, n in zip(counts or lens, lens, strict=True)
@@ -997,7 +999,7 @@ def _append(
         # a sequence shorter than a chunk starts with the step kernel: its slot becomes a boundary here
         short = [slot_list[i] for i, (_, w, _) in enumerate(splits) if not w]
         if short:
-            ep.begin(pool, torch.tensor(short, dtype=torch.int32, device=dev))
+            ep.begin(pool, put(short, torch.int32))
     scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     rows = None
     if any(head or tail for head, _, tail in splits):
@@ -1007,9 +1009,7 @@ def _append(
         """Rows ``[start, start + n)`` of sequence ``i`` through the step kernel, written into ``rows``: one launch."""
         if any(n for _, n in pieces):
             # starts and lens in one copy to the device
-            bounds = torch.tensor(
-                list(zip(*pieces, strict=True)), dtype=torch.int32, device=dev
-            )
+            bounds = put(list(zip(*pieces, strict=True)), torch.int32)
             ep.span(
                 pool,
                 slot_ids,
@@ -1030,7 +1030,7 @@ def _append(
         # whole chunks from boundaries only: the caller's rows and the pool's slots as they are
         if plan is None:
             if cu_dev is None:
-                cu_dev = torch.tensor(offs, dtype=torch.int64, device=dev)
+                cu_dev = put(offs, torch.int64)
             plan = _pinned_plan(
                 packed, cu_dev, pool, A_log, dt_bias, lower_bound, slot_ids
             )
@@ -1042,17 +1042,15 @@ def _append(
             (offs[i] + splits[i][0], offs[i] + splits[i][0] + splits[i][1])
             for i in whole
         ]
-        src = _rows_index(pieces, dev)
+        src = _rows_index(pieces, dev, eager)
         cu = [0]
         for a, b in pieces:
             cu.append(cu[-1] + b - a)
-        idx32 = torch.tensor(
-            [slot_list[i] for i in whole], dtype=torch.int32, device=dev
-        )
+        idx32 = put([slot_list[i] for i in whole], torch.int32)
         out, _ = _pinned(
             _pinned_plan(
                 tuple(x.index_select(0, src) for x in packed),
-                torch.tensor(cu, dtype=torch.int64, device=dev),
+                put(cu, torch.int64),
                 pool,
                 A_log,
                 dt_bias,
@@ -1072,10 +1070,8 @@ def _append(
                     if is_whole:
                         real.append(len(cuts) - 1)
                     cuts.append(cuts[-1] + n)
-        seg = torch.tensor(real, dtype=torch.int64, device=dev)
-        idx = slot_ids.long().index_select(
-            0, torch.tensor(whole, dtype=torch.int64, device=dev)
-        )
+        seg = put(real, torch.int64)
+        idx = slot_ids.long().index_select(0, put(whole, torch.int64))
         init = torch.zeros(
             (len(cuts) - 1, *pool.shape[1:]), dtype=pool.dtype, device=dev
         )
@@ -1083,7 +1079,7 @@ def _append(
         full, final = _pinned(
             _pinned_plan(
                 packed,
-                torch.tensor(cuts, dtype=torch.int64, device=dev),
+                put(cuts, torch.int64),
                 init,
                 A_log,
                 dt_bias,

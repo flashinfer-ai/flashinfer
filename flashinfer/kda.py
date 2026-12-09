@@ -532,12 +532,14 @@ def recurrent_kda(
             class; see ``flashinfer/batch_invariant/README.md``.
         cu_seqlens_cpu (Optional[Sequence[int] | torch.Tensor]):
             ``batch_invariant=True`` only, on a state pool: the caller's host
-            copy of the offsets. The call runs from it and reads no offsets
-            back from the device; ``cu_seqlens`` may be omitted.
+            copy of the offsets (a 1-D int32 / int64 CPU tensor, or a list
+            or tuple of Python ints). The call runs from it and reads no
+            offsets back from the device; ``cu_seqlens`` may be omitted.
         ssm_state_indices_cpu (Optional[Sequence[int] | torch.Tensor]):
             ``batch_invariant=True`` only, on a state pool: the caller's host
-            copy of the slots, one per sequence. The call checks it on the
-            host and runs from it; ``ssm_state_indices`` is then not read.
+            copy of the slots, one per sequence (same types). The call
+            checks it on the host and runs from it; ``ssm_state_indices``
+            is then not read.
 
     Returns:
         Tuple of ``(output, final_state)`` where ``final_state`` is ``None``

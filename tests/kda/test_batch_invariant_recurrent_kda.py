@@ -1414,6 +1414,15 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
         dict(cu_seqlens_cpu=torch.tensor([[0, 32, 64]])),
         dict(cu_seqlens_cpu=torch.tensor([0.0, 32.0, 64.0])),
         dict(cu_seqlens_cpu="012"),
+        dict(cu_seqlens_cpu={0: 0, 32: 1, 64: 2}),
+        dict(cu_seqlens_cpu=iter([0, 32, 64])),
+        dict(cu_seqlens_cpu=torch.tensor([0, 32, 64], dtype=torch.int16)),
+        dict(cu_seqlens_cpu=[torch.tensor(0), 32, 64]),
+        dict(cu_seqlens_cpu=[0, 32, torch.tensor(64, device="cuda")]),
+        dict(ssm_state_indices_cpu={0, 1}),
+        dict(ssm_state_indices_cpu=[0, torch.tensor(True)]),
+        dict(ssm_state_indices_cpu=bytearray(b"\x00\x01")),
+        dict(cu_seqlens_cpu=[0, 32, 64], cu_seqlens=cu[:2]),
         dict(ssm_state_indices_cpu=[0]),
         dict(ssm_state_indices_cpu=[0, 0]),
         dict(ssm_state_indices_cpu=[0, int(pool.shape[0])]),
@@ -1445,3 +1454,65 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
             call(batch_invariant=False, **kw)
     torch.cuda.synchronize()
     assert same_bits(pool, before)
+
+
+@needs_device
+def test_host_slots_refuse_a_decode_step_and_leave_the_state():
+    """A decode step from host slots that are out of range or repeated is refused; the next good steps are the reference's."""
+    h = 16
+    p = params(h)
+    lens = [20, 33]
+    seqs = [
+        make_seq(n + 2, h, SEED + 340 + i, GATES["long"]) for i, n in enumerate(lens)
+    ]
+    slots = [3, 1]
+    pieces = [sub(s, 0, n) for s, n in zip(seqs, lens, strict=True)]
+    ref_pool = new_pool(seqs, slots)
+    bi_prefill(pieces, ref_pool, slots, p)
+    ref = [
+        bi_decode(tokens(seqs, [n + j for n in lens]), ref_pool, slots, p)
+        for j in range(2)
+    ]
+    pool = new_pool(seqs, slots)
+    _host_copy_call(pieces, pool, slots, p, ssm_state_indices_cpu=slots)
+    for bad in ([3, 3], [3, int(pool.shape[0])], [-1, 1], [3], {3, 1}):
+        with pytest.raises(BatchInvariantUnsupportedError):
+            bi_decode(tokens(seqs, lens), pool, slots, p, ssm_state_indices_cpu=bad)
+    for j in range(2):
+        dec = bi_decode(
+            tokens(seqs, [n + j for n in lens]),
+            pool,
+            slots,
+            p,
+            ssm_state_indices_cpu=slots,
+        )
+        assert same_bits(dec, ref[j])
+    assert same_bits(pool, ref_pool)
+
+
+@needs_device
+def test_host_slots_on_the_batched_form():
+    """``[B, T]`` inputs with host slots alone: the rows and pool of the same call from device slots."""
+    h = 16
+    p = params(h)
+    seqs = [make_seq(48, h, SEED + 350 + i, GATES["steep"]) for i in range(2)]
+    cat = [
+        torch.stack([s[key] for s in seqs], 0) for key in ("q", "k", "v", "g", "beta")
+    ]
+    ref_pool = new_pool(seqs, [3, 1])
+    ref, _ = recurrent_kda(
+        *cat,
+        initial_state=ref_pool,
+        ssm_state_indices=torch.tensor([3, 1], dtype=torch.int32, device="cuda"),
+        batch_invariant=True,
+        **_fused(p),
+    )
+    pool = new_pool(seqs, [3, 1])
+    out, _ = recurrent_kda(
+        *cat,
+        initial_state=pool,
+        ssm_state_indices_cpu=[3, 1],
+        batch_invariant=True,
+        **_fused(p),
+    )
+    assert same_bits(out, ref) and same_bits(pool, ref_pool)
