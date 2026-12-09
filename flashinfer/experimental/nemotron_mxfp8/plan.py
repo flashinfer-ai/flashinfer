@@ -282,7 +282,12 @@ class LocalExpertPlan:
             _cute(self._probs, 4),
         )
         self._stage = cute.compile(
-            DataPreprocess(10, hidden, "mxfp8_e4m3"),
+            DataPreprocess(
+                10,
+                hidden,
+                "mxfp8_e4m3",
+                skip_unrouted=hidden == 1536 and local_experts == 16,
+            ),
             _cute(dummy),
             *self._stage_tail,
             stream,

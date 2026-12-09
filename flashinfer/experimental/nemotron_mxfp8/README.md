@@ -3,6 +3,8 @@
 Experimental GB300/SM103 operator for (hidden, intermediate) sizes (768, 4096)
 and (1536, 7168),
 16, 64 or 128 local experts, 512 global experts and top-k 10. Owner: helenn.
+For Super with 16 local experts (EP32), input staging skips activation quantization
+when all ten routes are padding or belong to other ranks.
 It owns local kernels and workspace; the caller owns NVLS gather/reduce-scatter.
 There is no distributed initialization, MCore dependency or automatic dispatch.
 

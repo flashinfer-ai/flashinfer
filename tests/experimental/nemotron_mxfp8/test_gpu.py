@@ -190,7 +190,12 @@ class NativeNemotronTest(unittest.TestCase):
         plan.contribution_view().fill_(float("nan"))
         ids.fill_(-1)
         probs.fill_(float("nan"))
+        plan._x.view(torch.uint8).fill_(127)
+        plan._sf.view(torch.uint8).fill_(255)
         graph.replay()
+        if hidden == 1536 and count == 16:
+            self.assertTrue((plan._x.view(torch.uint8) == 127).all().item())
+            self.assertTrue((plan._sf.view(torch.uint8) == 255).all().item())
         torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
         probs.uniform_()
         ids[:, 0], ids[:, 1] = 256 + count - 1, 256
