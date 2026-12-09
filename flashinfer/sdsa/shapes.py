@@ -10,3 +10,4 @@ A key has DIM values, the MMA's K. A decode job is up to MAX_ROWS query rows, th
 MMA's N (tcgen05's smallest). CTAS_PER_SM CTAs share an SM when they fit."""
 
 PAGE, TILE, DIM, MAX_ROWS, CTAS_PER_SM = 64, 128, 128, 8, 2
+COUNTERS = 2  # a select row's candidate and tie counts

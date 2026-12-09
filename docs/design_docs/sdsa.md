@@ -140,12 +140,29 @@ needs them, so that the pages of each CTA run fit in its shared memory.
 FP8 keys and queries have no scales: a score is the dot product of the stored
 values, so keys compared within a query row must share one key scale.
 
-On SM90 (Hopper), a Triton kernel scores BF16, FP8 and NVFP4 keys. It keeps the
-SM10x arithmetic: FP8 and NVFP4 values become FP16 exactly (an E2M1 value times
-its E4M3 scale has at most 6 significant bits), and the MMA adds exact products
-in FP32. An E2M1 code `s e1 e0 m` is the E4M3 code `s 0 0 e1 e0 m 0 0` times
-2**6, so the FP8 to FP16 conversion decodes four bytes at a time. On other GPUs
-the Triton kernel scores BF16 keys only.
+On SM90 (Hopper), CUDA kernels (`csrc/sdsa_indexer_sm90.cu`) score and select
+NVFP4 keys, and Triton kernels BF16 and FP8 keys. They keep the SM10x
+arithmetic: FP8 and NVFP4 values become FP16 exactly (an E2M1 value times its
+E4M3 scale has at most 6 significant bits), and the MMA adds exact products in
+FP32. An E2M1 code `s e1 e0 m` is the E4M3 code `s 0 0 e1 e0 m 0 0` times 2**6,
+so the FP8 to FP16 conversion decodes four bytes at a time. On other GPUs the
+Triton kernel scores BF16 keys only.
+
+- The NVFP4 CUDA kernels give the Triton kernels' scores bit for bit: their MMAs
+  add the same products in the same order.
+- NVFP4 scorer: a warp scores 16 keys at a time with `mma.sync m16n8k16`, the
+  group's query rows as A and the keys as B, both decoded in registers. It
+  takes Triton's K order for these operands (`kWidth` 8): byte `s` of a lane's
+  words `c`, `c + 4`, `c + 8` and `c + 12` feeds k-step `s`, so no shared
+  memory is needed.
+- NVFP4 select sweep: a warp-specialized wgmma kernel, one CTA per SM. A producer
+  warpgroup brings raw keys in by `cp.async` and decodes them to FP16 in shared
+  memory (128 keys a stage). Four consumer warpgroups take alternate stages,
+  64 query rows each, with `m64n128k16`. A thread keeps 32 scores of each of its
+  two rows as bit masks. A row's four threads add their counts in a quad scan
+  and reserve the row's slots with one atomic add per 128 keys.
+- The CUDA kernels need packed query rows, 16-byte aligned values and 8-byte
+  aligned scales. Other layouts run the Triton kernels.
 
 #### Selection
 
@@ -207,10 +224,12 @@ quantized the same way, so their scores stay comparable.
 - Decode takes 1 to 8 query rows for each request. Selection takes tiles of 128
   query rows.
 - The block table must cover `max_context`.
-- The CuTe-DSL kernels need CuTe DSL 4.7 or newer. On SM90, Triton kernels run
-  the scorer, the select and its repair, and `quantize_write_index_qk_nvfp4`;
-  the select runs as two launches (sweep, then repair) and leaves `arrivals`
-  zeroed. On other GPUs, `indexer_scores` takes only BF16 queries and keys, and
+- The CuTe-DSL kernels need CuTe DSL 4.7 or newer. On SM90, the NVFP4 scorer and
+  select sweep are CUDA kernels (JIT module `sdsa_indexer_sm90`) when query rows
+  are packed, values 16-byte aligned and scales 8-byte aligned. Triton kernels
+  run other NVFP4 layouts, the other formats, the repair and
+  `quantize_write_index_qk_nvfp4`. With `ranges`, the select runs the repair as
+  a second launch, and leaves `arrivals` zeroed. On other GPUs, `indexer_scores` takes only BF16 queries and keys, and
   the other APIs need SM10x or SM90.
 - The repair is one CTA per query tile, as on SM10x. A tile whose rows all miss
   (for example, thresholds from garbage in a dummy pass) costs 9 sweeps of its
@@ -257,8 +276,11 @@ Each API records a trace template, with the op type `sdsa_<api>`.
 - the checks that reject bad shapes, bad layouts off SM10x, bad counters, and
   CuTe DSL older than 4.7.
 
-On SM90 the tests run the Triton kernels; on SM10x the `_triton` cases run them
-too, by routing as SM90.
+On SM90 the NVFP4 cases run the CUDA kernels and the `_triton` cases the Triton
+kernels. On SM10x the `_triton` cases run the Triton kernels too, by routing as
+SM90. On SM90, a test compares the CUDA and Triton scores and select scores bit
+for bit with E4M3 scales over their whole finite positive range, and with query
+scales one byte off their allocation (which run Triton).
 
 ## Token-sparse attention
 

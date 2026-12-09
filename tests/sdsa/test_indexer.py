@@ -108,8 +108,9 @@ def test_indexer_scores_match_reference_and_replay(
     then their scales."""
     if not keys.startswith("bf16") and MAJOR not in (9, 10):
         pytest.skip("Off SM10x and SM90, keys are BF16 (scored by Triton)")
-    if keys.endswith("_triton"):  # the SM90 path, also on SM10x
+    if keys.endswith("_triton"):  # the SM90 Triton path, also on SM10x
         monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
+        monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
         keys = keys.removesuffix("_triton")
     torch.manual_seed(rows)
     fmt = keys.removesuffix("_packed")
@@ -216,8 +217,9 @@ def test_indexer_threshold_select_matches_reference_and_replay(
     holds a distinct key of its class with its score (less the threshold). The
     repair reselects each row that misses at or below its Top-K cutoff, and
     top_k_from_candidates then writes each row's Top-K keys."""
-    if keys.endswith("_triton"):  # the SM90 path, also on SM10x
+    if keys.endswith("_triton"):  # the SM90 Triton path, also on SM10x
         monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
+        monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
         keys = keys.removesuffix("_triton")
     query_lens, context_lens = SELECT_SHAPES[shape]
     torch.manual_seed(0)
@@ -836,3 +838,101 @@ def test_sample_helpers_need_cute_dsl_4_7(monkeypatch) -> None:
             zeros(2, 4, dtype=torch.int32),
             top_keys=zeros(4, 8, dtype=torch.int32),
         )
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
+@pytest.mark.parametrize("offset_scales", [False, True])
+@torch.inference_mode()
+def test_sm90_nvfp4_cuda_matches_triton(offset_scales, monkeypatch) -> None:
+    """The SM90 CUDA NVFP4 scorer and select sweep give the Triton kernels'
+    scores and selections bit for bit, with E4M3 scale bytes over their whole
+    finite positive range, so that sums round in FP32. The context ends inside a
+    page, query rows end at different keys, and each select CTA runs several
+    steps. With query scales one byte off their allocation (a valid view the
+    CUDA loads cannot read), Triton runs."""
+    torch.manual_seed(0)
+    keys, pages, tile = 65499, 1024, 128
+
+    def scales(rows: int) -> torch.Tensor:
+        return torch.randint(1, 127, (rows, 8), device="cuda", dtype=torch.uint8)
+
+    def query_scales(rows: int) -> torch.Tensor:
+        if not offset_scales:
+            return scales(rows).view(torch.float8_e4m3fn)
+        buffer = torch.empty(rows * 8 + 1, device="cuda", dtype=torch.uint8)
+        buffer[1:] = scales(rows).flatten()
+        return buffer[1:].view(rows, 8).view(torch.float8_e4m3fn)
+
+    key_cache = torch.randint(256, (pages, 64, 64), device="cuda").byte()
+    key_scales = scales(pages * 64).view(pages, 64, 8).view(torch.float8_e4m3fn)
+    block_table = torch.randperm(pages, device="cuda").int().view(1, pages)
+    one = torch.zeros(1, device="cuda", dtype=torch.int32)
+    rows = 8
+    query, q_scales = (
+        torch.randint(256, (rows, 64), device="cuda").byte(),
+        query_scales(rows),
+    )
+    tile_query = torch.randint(256, (tile, 64), device="cuda").byte()
+    tile_scales = query_scales(tile)
+    ends = keys - 97 * torch.arange(tile, device="cuda", dtype=torch.int32)
+    top_k = 64
+
+    def run() -> tuple[torch.Tensor, torch.Tensor]:
+        scores = torch.empty(rows, keys, device="cuda")
+        indexer_scores(
+            query,
+            key_cache,
+            block_table,
+            one + keys,
+            requests=one,
+            scores=scores,
+            query_scales=q_scales,
+            key_scales=key_scales,
+        )
+        # Every key below a row's end is a candidate above -inf, stored with its
+        # score; unwritten slots keep -1.
+        counters = torch.zeros(tile, 2, device="cuda", dtype=torch.int32)
+        candidates = torch.full(
+            (tile, top_k + keys, 2), -1, device="cuda", dtype=torch.int32
+        )
+        indexer_threshold_select(
+            tile_query,
+            key_cache,
+            ends,
+            one,
+            block_table,
+            thresholds=torch.full((tile,), -torch.inf, device="cuda"),
+            counters=counters,
+            candidates=candidates,
+            max_context=keys,
+            top_k=top_k,
+            query_scales=tile_scales,
+            key_scales=key_scales,
+        )
+        assert torch.equal(counters[:, 0], ends)
+        pairs = candidates[:, top_k:]
+        order = pairs[..., 0].argsort(1).unsqueeze(2).expand(-1, -1, 2)
+        return scores.view(torch.int32), pairs.gather(1, order)
+
+    # Record the CUDA kernels that run; with offset scales, none may.
+    calls = []
+    module = None if offset_scales else indexer._sm90_module()
+
+    class Recorder:
+        def __getattr__(self, name):
+            calls.append(name)
+            if module is None:
+                pytest.fail(f"{name} ran on unaligned query scales")
+            return getattr(module, name)
+
+    monkeypatch.setattr(indexer, "_sm90_module", Recorder)
+    first = run()
+    assert calls == ([] if offset_scales else ["score_nvfp4", "select_nvfp4"])
+    monkeypatch.undo()
+    if offset_scales:  # Triton ran: the CUDA kernels on an aligned copy agree
+        q_scales, tile_scales = q_scales.clone(), tile_scales.clone()
+    else:
+        monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
+    second = run()
+    assert torch.equal(first[0], second[0]), "CUDA and Triton scores differ"
+    assert torch.equal(first[1], second[1]), "CUDA and Triton selections differ"
