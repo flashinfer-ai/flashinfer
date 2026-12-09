@@ -1040,7 +1040,9 @@ def autotune(
         The ``cache`` parameter is **experimental**. Concurrent readers are
         supported. Namespaced product records use single-writer semantics and
         reject a changed on-disk generation instead of losing either writer's
-        update; ordinary tactic records retain their historical merge behavior.
+        update. Ordinary tactic records keep their historical merge
+        behavior, except that an entry loaded from the file does not
+        overwrite one another writer saved there since.
 
     Args:
         tune_mode: If ``True``, profile uncovered shapes during execution.
@@ -2142,6 +2144,10 @@ class AutoTuner:
         # Keep disk merges from reviving superseded runners, including when
         # exporting the same cache to more than one path. Reset by clear_cache.
         self._invalidated_file_keys: set[str] = set()
+        # The entries load_configs read from each cache file, by absolute
+        # path, so that a save to that file can tell an entry another writer
+        # saved there since from the one this process loaded.
+        self._loaded_file_entries: dict[str, dict[str, Any]] = {}
         # Cache-file keys dropped because their tactic is blocklisted, so a
         # lookup for one reports "blocklisted_tactic" rather than "not_found"
         # whichever of the blocklist and the cache file was loaded first.
@@ -5385,7 +5391,9 @@ class AutoTuner:
         When configs were previously loaded via ``load_configs()``, those
         entries are included in the output as well (with in-memory profiling
         results taking priority for overlapping keys). This ensures the saved
-        file is always a complete, self-contained config. Entries include their
+        file is always a complete, self-contained config. A loaded entry does
+        not replace an entry another writer saved over it in this file since
+        this process loaded it from there. Entries include their
         replay/L2 measurement policy when known, so tuning can reuse results
         measured under the same policy. Legacy entries without provenance are
         treated as hot-L2 measurements.
@@ -5430,6 +5438,7 @@ class AutoTuner:
             namespaced_records = copy.deepcopy(self._namespaced_records)
             dirty_namespaces = frozenset(self._dirty_namespaces)
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
+            loaded_here = dict(self._loaded_file_entries.get(os.path.abspath(path), {}))
             blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
@@ -5443,12 +5452,14 @@ class AutoTuner:
             num_previous = len(configs)
 
             # Overlay in-memory profiling results (take priority over loaded configs)
+            tuned_file_keys: set[str] = set()
             for cache_key, cache_value in self.profiling_cache.items():
                 tactic, _ = cache_value
 
                 # Use hash-free key including extras so runner specific parameters
                 # are preserved across save or load.
                 file_key = cache_key.file_key
+                tuned_file_keys.add(file_key)
 
                 # Store runner class name (not positional index) for robustness
                 tactic_json = _tactic_to_json(tactic)
@@ -5466,7 +5477,9 @@ class AutoTuner:
 
         # Re-read the file from disk and merge to reduce lost updates when
         # multiple processes save to the same path.  Entries from this
-        # process take priority over on-disk entries.  The decision is made
+        # process take priority over on-disk entries, except an entry it
+        # loaded from this file that another writer has since replaced
+        # there.  The decision is made
         # here, at save time, so that a file healed or replaced by another
         # process since our load_configs() call is re-evaluated against its
         # current on-disk metadata.
@@ -5528,7 +5541,17 @@ class AutoTuner:
                         stale[file_key] = (value[0], _json_to_tactic(value[1]))
                 for file_key in self._blocklisted_keys_in(stale, stale):
                     disk_configs.pop(file_key, None)
-                disk_configs.update(configs)
+                for file_key, value in configs.items():
+                    # Another writer saved this key here since this process
+                    # loaded it from this file: keep that entry.
+                    seen = loaded_here.get(file_key)
+                    if (
+                        file_key not in tuned_file_keys
+                        and seen is not None
+                        and disk_configs.get(file_key, seen) != seen
+                    ):
+                        continue
+                    disk_configs[file_key] = value
                 configs = disk_configs
                 original_metadata = disk_meta
                 if isinstance(disk_namespaced_records, dict):
@@ -5714,6 +5737,9 @@ class AutoTuner:
         skipped_legacy_cudnn_tactics = 0
         loaded_keys: list[str] = []
         with self._lock:
+            loaded_here = self._loaded_file_entries.setdefault(
+                os.path.abspath(path), {}
+            )
             if not isinstance(namespaced_records, dict):
                 raise ValueError("Autotuner namespaced records must be a JSON object")
             self._namespaced_records = copy.deepcopy(namespaced_records)
@@ -5729,6 +5755,7 @@ class AutoTuner:
                     skipped_legacy_cudnn_tactics += 1
                     continue
                 self._file_configs[key] = (runner_name, tactic)
+                loaded_here[key] = value
                 loaded_keys.append(key)
                 # A reloaded entry is checked against the blocklist afresh
                 # below; it must not keep an earlier drop's miss reason.
@@ -5946,6 +5973,7 @@ class AutoTuner:
             self._profiling_cache_selections.clear()
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
+            self._loaded_file_entries.clear()
             self._file_config_policies.clear()
             self._file_config_selections.clear()
             self._invalidated_file_keys.clear()
