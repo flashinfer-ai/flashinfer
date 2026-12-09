@@ -135,6 +135,50 @@ flowchart LR
 
 `page_offsets` stages 32-page page-table windows for the load warp;
 `transform_kv` runs only for converted K/V and `scheduler` only for CLC launches.
+QToken-KvBlock-Sparse BF16-Q/E4M3-KV D256 Keeps stages each 128-channel E4M3
+band (one SW128 plane) in a raw ring and a transform warp group expands it
+exactly into one BF16 D128-band K or V ring stage, so QK and PV run the BF16
+Keeps MMAs.
+
+### Programmatic dependent launch
+
+`enable_pdl` (default `None`: on for devices that support it) launches the
+decode grids with programmatic dependent launch (PDL): the
+QToken-KvBlock-Sparse-Attention metadata kernel, the block-sparse route
+prepare, attention and the standalone split reducer. For attention and the
+standalone reducer one compile-time flag, `FmhaDecodeConfig.use_pdl`, decides
+the grid's PDL launch attribute, every `griddepcontrol.wait` and every
+`griddepcontrol.launch_dependents`. Launch selection runs with PDL off, so PDL
+never changes the selected launch; a requested PDL launch then keeps PDL only
+when the selected launch supports it. Split launches keep it with nonpersistent
+attention and a standalone GMEM reducer; split launches with fused or cluster
+reduction run with plain stream ordering. The metadata kernel takes the plan's
+resolved `enable_pdl` as a launch argument and the route prepare compiles it
+in; each decides its own launch attribute, wait and release with it.
+
+Each PDL grid waits for the preceding grid before its first access to global
+memory that grid may write, and releases the following grid after that wait:
+
+- QToken-KvBlock-Sparse-Attention metadata waits at entry and releases after
+  its per-route output stores. With a longest-first route order, the last CTA
+  writes that order after the release; the attention wait still covers
+  completion of every metadata CTA, including that write.
+- The block-sparse route prepare waits at entry, before its first global
+  access, and releases after its last route store.
+- Attention waits at kernel entry when its tile predicate reads packed query
+  offsets or runtime K/V lengths, including QToken-KvBlock-Sparse-Attention
+  route lengths. A nonpersistent block-sparse CTA waits before it reads its
+  prepared row header, which precedes its resource setup. Otherwise attention
+  allocates and initializes its task barriers, SMEM and TMEM first and waits
+  immediately before TaskManager can read any input. Device global scales are
+  loaded after that wait on every path.
+- Split CTAs outside the useful runtime prefix and padded Q tiles hold no task
+  resources; they wait and release before they retire. Active CTAs release
+  from the deallocating warp right after TMEM teardown, with no CTA-wide
+  barrier: the dependent's wait already covers this grid's completion.
+- The standalone reducer waits before its first global read (query offsets,
+  lengths, partial outputs and statistics) and releases after its output
+  stores.
 
 ## Limitations
 

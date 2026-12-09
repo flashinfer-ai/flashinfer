@@ -32,6 +32,7 @@ Results:
 qsa_forward_h12_kv1_d256.json
 qsa_indexed_forward_h12_kv1_d256.json
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json
+deco_attention_h16_d128.json
 alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
@@ -129,6 +130,7 @@ mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
 mono_moe_topk8_h2048_i512.json
+multi_head_latent_moe_sm90_h8_e32_d256_k4_i128.json
 moe_fp4_block_scale_default_routing_topk8_e32_h7168_i2048.json
 moe_fp4_block_scale_ds_routing_topk8_e32_h7168_i2048_ng8_kg4.json
 moe_fp4_block_scale_ds_shared_experts_s1_e33_topk8_h256_i128_act3_ng8_kg4.json
@@ -215,7 +217,8 @@ are only generated on SM120/SM121 GPUs.
 trtllm_batch_decode_block_sparse_h16_kv2_d128_ps16.json requires SM100/SM103 GPUs.
 trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM103 GPUs.
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
-qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
+qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 or SM12x GPUs.
+deco_attention_h16_d128.json requires SM100/SM103/SM107/SM120 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
 softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
@@ -583,8 +586,11 @@ example_qsa()
 
 
 def example_qsa_sparse_paged_attention():
-    if torch.cuda.get_device_capability(device)[0] not in (8, 9):
-        print("Skipping QSA sparse paged attention example: requires SM80 through SM90")
+    if torch.cuda.get_device_capability(device)[0] not in (8, 9, 12):
+        print(
+            "Skipping QSA sparse paged attention example: requires SM80 through SM90 "
+            "or SM12x"
+        )
         return
     rows, num_blocks, page_size, width = 4, 8, 16, 64
     q = torch.randn(rows, 12, 256, dtype=torch.bfloat16, device=device)
@@ -622,10 +628,31 @@ def example_qsa_sparse_paged_attention():
         output_gate=torch.randn_like(q),
         k_sf=k_sf,
         v_sf=v_sf,
+        backend="default",
     )
 
 
 example_qsa_sparse_paged_attention()
+
+
+def example_deco_attention():
+    if torch.cuda.get_device_capability(device) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        print("Skipping DeCo attention example: requires SM100/SM103/SM107/SM120")
+        return
+    q, k, v = (
+        torch.randn(2, 1024, 16, 128, dtype=torch.bfloat16, device=device)
+        for _ in range(3)
+    )
+    valid_seq_lens = torch.tensor([1024, 777], dtype=torch.int32, device=device)
+    flashinfer.deco_attention(q, k, v, valid_seq_lens=valid_seq_lens)
+
+
+example_deco_attention()
 
 
 def example_dsv41_fp4_cache():
@@ -1762,6 +1789,25 @@ with contextlib.suppress(Exception):
         num_experts=_s9_E,
         top_k=_s9_K,
     )
+
+# ── BF16 multi-head latent MoE ────────────────────────────────────────────
+if torch.cuda.get_device_capability(device) == (9, 0):
+    from flashinfer.fused_moe.multi_head_latent_moe import (
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
+
+    _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
+    _mh_g = _mh_h * _mh_e
+    _mh_weight = prepare_multi_head_latent_moe_weights(
+        torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_g, _mh_i, _mh_d, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_h, _mh_e, _mh_d, device=device),
+    )
+    _mh_x = torch.randn(_mh_t, _mh_h, _mh_d, device=device, dtype=torch.bfloat16)
+    _mh_bias = torch.zeros(_mh_h, _mh_e, device=device)
+    multi_head_latent_moe(_mh_x, _mh_weight, _mh_bias, top_k=4)
 
 # ── MoE FP8 (256 experts, 32 local, h=7168, i=2048) ─────────────────────────
 # routing_method_type: 0=Default, 1=Renormalize, 2=DeepSeekV3,

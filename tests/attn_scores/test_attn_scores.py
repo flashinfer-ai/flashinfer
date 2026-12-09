@@ -2837,6 +2837,7 @@ def test_out_layout_rejected():
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_inputs_foreign_device_rejected_paged():
     """Tensor arguments on a different GPU than q are rejected by name.
 
@@ -2916,6 +2917,7 @@ def test_schedule_helper_validates_inputs(kwargs):
         assert torch.equal(compute_paged_mqa_logits_schedule(strided, **kwargs), ref)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_schedule_helper_rejects_foreign_device_seq_lens():
     """seq_lens on another GPU than the target device is rejected by name on
     every path instead of reaching the FFI binding (or being silently copied
@@ -3153,6 +3155,7 @@ def test_atom_offsets_cache_refuses_capture_population():
     assert len(A._ATOM_OFFSETS_CACHE) == 1, "eager call should populate the cache"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_schedule_meta_device_must_match():
     """A schedule_meta on another GPU must be rejected here, not by the FFI layer.
 

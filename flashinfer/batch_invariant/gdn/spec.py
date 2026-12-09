@@ -7,7 +7,7 @@ The class's term is the native SM100 / SM103 / SM107 chunked GDN prefill (the ch
 ``flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py`` without context parallelism, log-domain gates, the Q / K
 l2-norm of ``gdn_kernels/qk_l2norm.py``, fp32 state): a sequence's rows and its state at every multiple of 64 tokens
 are functions of the sequence's own inputs and its initial state. Decode computes row ``p`` of that term from rows
-cached since the last boundary (the step kernel of ``include/flashinfer/gdn/batch_invariant_decode.cuh``), so decode
+cached since the last boundary (the CuTe-DSL step kernel of :mod:`.step`), so decode
 row ``p`` is prefill row ``p`` bit for bit; which boundary a row starts from, how many rows a call leaves open, when a
 chunk commits and which placement a call takes are here and stated in Lean (``lean/BIKernels/Gdn.lean``, cases from
 :mod:`.lean_cases`).
@@ -28,15 +28,16 @@ HEAD_DIM = 128
 GDN_ARCHS = ((10, 0), (10, 3), (10, 7))
 #: Calls with fewer tokens per sequence than this run in the step kernel alone.
 STEP_MAX_TOKENS = CHUNK
-#: The sources the fingerprint digests (package-relative, and relative to the C++ include and csrc directories).
+#: The sources the fingerprint digests (package-relative): the prefill kernels, then the step kernel and its primitives.
 TERM_SOURCES = (
     "gdn_kernels/blackwell/gated_delta_net_chunked.py",
     "gdn_kernels/qk_l2norm.py",
     "gdn_kernels/gates.py",
-    "jit/gdn_batch_invariant.py",
+    "batch_invariant/gdn/step.py",
+    "batch_invariant/gdn/ptx.py",
+    "batch_invariant/gdn/cute_ext.py",
+    "batch_invariant/fp_interface/cute.py",
 )
-TERM_INCLUDES = ("flashinfer/gdn/batch_invariant_decode.cuh",)
-TERM_CSRC = ("gdn_batch_invariant.cu",)
 
 
 def boundary(p: int) -> int:
@@ -75,20 +76,9 @@ def _package_dir() -> str:
 
 
 def source_digest() -> str:
-    from ...jit import env as jit_env
-
     h = hashlib.sha256()
-    paths = [(rel, os.path.join(_package_dir(), rel)) for rel in TERM_SOURCES]
-    paths += [
-        (rel, os.path.join(str(jit_env.FLASHINFER_INCLUDE_DIR), rel))
-        for rel in TERM_INCLUDES
-    ]
-    paths += [
-        (f"csrc/{rel}", os.path.join(str(jit_env.FLASHINFER_CSRC_DIR), rel))
-        for rel in TERM_CSRC
-    ]
-    for rel, path in paths:
-        with open(path, "rb") as f:
+    for rel in TERM_SOURCES:
+        with open(os.path.join(_package_dir(), rel), "rb") as f:
             h.update(rel.encode())
             h.update(f.read())
     return h.hexdigest()
@@ -96,8 +86,8 @@ def source_digest() -> str:
 
 @functools.lru_cache(maxsize=None)
 def spec_fingerprint() -> str:
-    """Identifier of the class: the class constants and the digest of the kernel sources listed in ``TERM_SOURCES``,
-    ``TERM_INCLUDES`` and ``TERM_CSRC`` (the kernels are hand-written, so their source is the dataflow; an edit to one
+    """Identifier of the class: the class constants and the digest of the kernel sources listed in ``TERM_SOURCES``
+    (the kernels are hand-written, so their source is the dataflow; an edit to one
     of those files renames the class, an edit to a module they import does not)."""
     parts = [
         f"class={CLASS}",

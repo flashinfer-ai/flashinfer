@@ -19,12 +19,13 @@
 # SM80-era m16n8k32 s8s8s32 atom -- SM120 has no newer native INT8 tensor-core
 # instruction) with an INT32 accumulator folded straight into a log2-domain
 # online softmax, and PV runs through the native FP8 warp MMA.
-# Does not compute LSE; exposed as a standalone function rather than through
+# Optionally writes natural-log LSE; exposed as a standalone function rather than through
 # BlockSparseAttentionWrapper/_vsa_run_core.
 
 import math
 import operator
 from dataclasses import dataclass
+from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
@@ -39,7 +40,6 @@ from . import layout_utils
 from . import kernel_utils
 from .batched_static_scheduler import BatchedStaticSchedulerMixin
 from .flash_fwd_sm120 import mask as _mask_fp8
-
 
 SM120_SAGE_FWD_BLOCK_SIZE = 64
 # Coupled to SAGE_V_SCALE_MAX (sage_quant_sm120.py): the FP16 PV accumulator
@@ -165,6 +165,7 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
         mK: cute.Tensor,
         mV: cute.Tensor,
         mO: cute.Tensor,
+        mLSE: Optional[cute.Tensor],
         mQScale: cute.Tensor,
         mKScale: cute.Tensor,
         mVScale: cute.Tensor,
@@ -585,6 +586,27 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
             n_tile_idx = next_n_tile_idx
 
         final_ratio = _finalize_softmax_sage(sum_m)
+        if cutlass.const_expr(mLSE is not None):
+            mLSE_slice = mLSE[None, work_desc.qo_head_idx, work_desc.batch_idx]
+            # sum_m includes the FP8 P exponent shift. max_m is already in
+            # the scaled log2 score domain, unlike the BF16 kernel's max.
+            for m in cutlass.range_constexpr(cute.size(sum_m)):
+                row_idx = work_desc.qo_tile_idx * self.tile_size + tScS_mn[m, 0][0]
+                if tScS_mn[m, 0][1] == 0:
+                    if row_idx < mQ.shape[0]:
+                        final_sum = sum_m[m]
+                        value = (
+                            -cutlass.Float32.inf
+                            if final_sum == 0.0 or final_sum != final_sum
+                            else (
+                                max_m[m]
+                                + cute.math.log2(final_sum, fastmath=True)
+                                - self.softmax_p_scale_log2
+                            )
+                            * 0.693147180559945309417
+                        )
+                        mLSE_slice[row_idx] = value
+
         _rescale_o_with_sage_v_scale_fp8(
             tOrO,
             tOcO,
@@ -631,6 +653,7 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
         mK: cute.Tensor,  # (head_dim, seqlen, nheads, batch)
         mV: cute.Tensor,  # (value_dim, seqlen, nheads, batch)
         mO: cute.Tensor,  # (value_dim, seqlen, nheads, batch)
+        mLSE: Optional[cute.Tensor],  # (seqlen, nheads, batch), centered-score LSE
         mQScale: cute.Tensor,  # (ceil_div(seqlen_q, 128) * 4, nheads_q, batch)
         mKScale: cute.Tensor,  # (ceil_div(seqlen_k, 64), nheads_kv, batch)
         mVScale: cute.Tensor,  # (value_dim, nheads_kv, batch)
@@ -820,6 +843,7 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
             tma_tensor_K,
             tma_tensor_V,
             tma_tensor_O,
+            mLSE,
             mQScale,
             mKScale,
             mVScale,

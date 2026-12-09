@@ -45,6 +45,14 @@ namespace moe::dev {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+inline bool isAlignedTo(void const* ptr, std::size_t alignment) {
+  return (reinterpret_cast<std::uintptr_t>(ptr) & (alignment - 1)) == 0;
+}
+
+inline bool isAligned16(void const* ptr) { return isAlignedTo(ptr, 16); }
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 namespace activation {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -748,10 +756,6 @@ __global__ void __launch_bounds__(DEEP_SEEK_ACTIVATION_PERSISTENT_THREADS_PER_CT
   } else {                                                                                       \
     FLASHINFER_WARN("Unsupported dtypeElt");                                                     \
   }
-
-inline bool isAligned16(void const* ptr) {
-  return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0;
-}
 
 // Whether activationDeepSeekKernelPersistent128 can run: the row -> token map and its bound (the
 // fused MoE runner sets them; the standalone activation op does not, and its primary is not a
@@ -1865,9 +1869,10 @@ void run(Data const& data, void* stream) {
     int const elemPerVec = data.mDtypeElt == tg::Dtype::E4m3 ? 16 : 8;
     FLASHINFER_CHECK(!data.mUseDeepSeekFp8 && data.inPtr2 == nullptr &&
                          data.hiddenDim % elemPerVec == 0 &&
-                         data.hiddenDimPadded % elemPerVec == 0 && data.topK <= 32,
+                         data.hiddenDimPadded % elemPerVec == 0 && isAligned16(data.inPtr) &&
+                         isAligned16(data.outPtr) && data.topK <= 32,
                      "Finalize of multi-expert tokens needs one input, 128-bit aligned rows "
-                     "and topK <= 32");
+                     "and pointers, and topK <= 32");
     LAUNCH_EXPW(LAUNCH_FINALIZE_SINGLE_INPUT_PDL, data, finalizeKernelMultiExpertTokens, 1,
                 warpPerTokenGrid(data, elemPerVec),
                 /*numThreads=*/FINALIZE_WARP_THREADS, 0, stream);
@@ -1890,8 +1895,14 @@ void run(Data const& data, void* stream) {
     int const numBlocksY = std::min(8192, data.numTokens);
 
     int64_t const finalizeElemsPerVector = 128 / tg::dtypeGetNumBits(data.mDtypeElt);
-    bool const vectorWidthAligned = data.hiddenDim % finalizeElemsPerVector == 0 &&
-                                    data.hiddenDimPadded % finalizeElemsPerVector == 0;
+    // Vectorized finalize kernels issue 128-bit loads/stores (float4 / VecElem). Require both
+    // row-width divisibility and 16-byte pointer alignment so misaligned slices fall back to
+    // the scalar finalizeKernel instead of faulting with cudaErrorMisalignedAddress.
+    bool const vectorPointersAligned = isAligned16(data.inPtr) && isAligned16(data.outPtr) &&
+                                       (data.inPtr2 == nullptr || isAligned16(data.inPtr2));
+    bool const vectorWidthAligned =
+        data.hiddenDim > 0 && data.hiddenDim % finalizeElemsPerVector == 0 &&
+        data.hiddenDimPadded % finalizeElemsPerVector == 0 && vectorPointersAligned;
     // With topK <= SMALL_BATCH_FINALIZE_MAX_LOADS there is a single topK group, and the
     // shared-memory reduction costs more than the split saves.
     bool const useSmallBatch =
@@ -1929,12 +1940,27 @@ void run(Data const& data, void* stream) {
                   warpPerTokenGrid(data, finalizeElemsPerVector),
                   /*numThreads=*/FINALIZE_WARP_THREADS, 0, stream);
     } else {
-      FLASHINFER_CHECK(
-          data.topK <= MaxTopK,
-          "Finalize kernel with vectorized loading is not supported for this TopK value: %d",
-          data.topK);
-      LAUNCH_TOPK_EXPW(data, finalizeKernelVecLoad, /*numBlocks=*/data.numTokens,
-                       /*numThreads=*/FINALIZE_THREADS_PER_BLOCK, 0, stream);
+      // finalizeKernelVecLoad reads expandedIdxToPermutedIdx and expertWeightsPtr in packed
+      // TopKUnrollFactor-element vectors (1, 2, or 4 elements). Fall back to the scalar kernel
+      // when either routing buffer is not aligned to that packed width.
+      std::size_t const topKUnroll = data.topK % 4 == 0 ? 4 : (data.topK % 2 == 0 ? 2 : 1);
+      std::size_t const expWBytes =
+          static_cast<std::size_t>(tg::dtypeGetNumBits(data.mDtypeExpW)) / 8;
+      bool const vecLoadRoutingAligned =
+          isAlignedTo(data.expandedIdxToPermutedIdx, topKUnroll * sizeof(int32_t)) &&
+          (data.expertWeightsPtr == nullptr ||
+           isAlignedTo(data.expertWeightsPtr, topKUnroll * expWBytes));
+      if (!vecLoadRoutingAligned) {
+        dim3 numBlocks(numBlocksX, numBlocksY);
+        LAUNCH_TOPK_EXPW(data, finalizeKernel, numBlocks, numThreads, 0, stream);
+      } else {
+        FLASHINFER_CHECK(
+            data.topK <= MaxTopK,
+            "Finalize kernel with vectorized loading is not supported for this TopK value: %d",
+            data.topK);
+        LAUNCH_TOPK_EXPW(data, finalizeKernelVecLoad, /*numBlocks=*/data.numTokens,
+                         /*numThreads=*/FINALIZE_THREADS_PER_BLOCK, 0, stream);
+      }
     }
   }
 }

@@ -35,8 +35,10 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
     _BatchedGemmTaskManager,
     _build_schedule_validate,
     _make_pipeline_configs,
+    _schedule_sections,
 )
 from flashinfer.prims_ts.batched_gemm.batched_gemm_tasks import _dense_split_k_unroll
+from flashinfer.prims_ts.batched_gemm.mixed_cga_ts import _TS_LOWERS_STEPS
 from tests.prims_ts.python_body import python_body
 from tests.prims_ts.test_batched_gemm_routed_e32 import (
     routed_e32_tile512_config,
@@ -44,6 +46,11 @@ from tests.prims_ts.test_batched_gemm_routed_e32 import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _loop_events(task):
+    """``(resource, stage, label)`` for each step in the task's K-tile loop."""
+    return _schedule_sections(task)[1]
 
 
 @pytest.mark.parametrize("route_a", [RouteImpl.LDGSTS, RouteImpl.TMA])
@@ -120,7 +127,7 @@ def test_routed_tile512_relay_pipeline_contract(route_a, wide_cga, equal_depths)
     def event_index(task, resource, stage, method=None):
         matches = [
             i
-            for i, entry in enumerate(task.loop_schedule_list)
+            for i, entry in enumerate(_loop_events(task))
             if entry[0].name == resource
             and entry[1] == stage
             and (method is None or entry[-1] == method)
@@ -133,7 +140,7 @@ def test_routed_tile512_relay_pipeline_contract(route_a, wide_cga, equal_depths)
         sf_loader, "SmemSfA", ScheduleStage.ProducerWork, "load_sfa_tile"
     ) < event_index(sf_loader, "SmemSfA", ScheduleStage.ProducerCommit)
     assert not any(
-        e[-1] in ("drain_loop", "drain_tail") for e in sf_loader.loop_schedule_list
+        e[-1] in ("drain_loop", "drain_tail") for e in _loop_events(sf_loader)
     )
     mma = tasks["MmaTask0"]
     work = event_index(
@@ -143,7 +150,7 @@ def test_routed_tile512_relay_pipeline_contract(route_a, wide_cga, equal_depths)
     assert not any(
         e[1] in (ScheduleStage.ConsumerWait, ScheduleStage.ConsumerTryWait)
         and e[0].name in ("SmemSfA", "LdgstsActivations")
-        for e in mma.loop_schedule_list
+        for e in _loop_events(mma)
     )
     # Descriptor work uses the consumer's release state, independent of
     # the relay's wait cursor and of A/B's stage count.
@@ -154,7 +161,7 @@ def test_routed_tile512_relay_pipeline_contract(route_a, wide_cga, equal_depths)
         assert work < event_index(mma, name, ScheduleStage.ConsumerRelease)
     sync = tasks["SyncTask"]
     waits = [
-        e[0].name for e in sync.loop_schedule_list if e[1] == ScheduleStage.ConsumerWait
+        e[0].name for e in _loop_events(sync) if e[1] == ScheduleStage.ConsumerWait
     ]
     expected = (
         ["LdgstsActivations", "SmemB"]
@@ -167,9 +174,7 @@ def test_routed_tile512_relay_pipeline_contract(route_a, wide_cga, equal_depths)
     publish = event_index(sync, "ProxyCluster", ScheduleStage.ProducerCommit)
     for name in expected:
         assert event_index(sync, name, ScheduleStage.ConsumerWait) < publish
-    assert not any(
-        e[1] == ScheduleStage.ConsumerRelease for e in sync.loop_schedule_list
-    )
+    assert not any(e[1] == ScheduleStage.ConsumerRelease for e in _loop_events(sync))
 
 
 @pytest.mark.parametrize("route_a", [RouteImpl.LDGSTS, RouteImpl.TMA])
@@ -274,12 +279,13 @@ def test_routed_dense_weight_pipeline_contract(route_a, wide_cga, warps, sfa_sta
     assert b.pipeline_group is sb.pipeline_group
     assert b.pipeline_group.pipeline_config.num_stages == 6
     assert b.pipeline_group.pipeline_config.num_bytes == 40960
-    # The single fused producer advances B/SFB once, after both loads.
-    commits = [
-        e for e in weights.loop_schedule_list if e[1] == ScheduleStage.ProducerCommit
-    ]
-    assert len(commits) == 1 and commits[0][0] is b
-    weight_events = weights.loop_schedule_list
+    # The single fused producer advances B/SFB once, after both loads. Newer TS
+    # also schedules SFB's commit, which DenseTmaLoadTask drops when lowering.
+    commits = [e for e in _loop_events(weights) if e[1] == ScheduleStage.ProducerCommit]
+    expected = [b, sb] if _TS_LOWERS_STEPS else [b]
+    assert [id(r) for r, *_ in commits] == [id(r) for r in expected]
+    assert weights._owns_group_cursor(b) and not weights._owns_group_cursor(sb)
+    weight_events = _loop_events(weights)
     commit_index = next(
         i for i, e in enumerate(weight_events) if e[1] == ScheduleStage.ProducerCommit
     )
@@ -291,12 +297,10 @@ def test_routed_dense_weight_pipeline_contract(route_a, wide_cga, warps, sfa_sta
         )
         assert load_index < commit_index
     mma = tasks["MmaTask0"]
-    waits = [
-        e[0].name for e in mma.loop_schedule_list if e[1] == ScheduleStage.ConsumerWait
-    ]
+    waits = [e[0].name for e in _loop_events(mma) if e[1] == ScheduleStage.ConsumerWait]
     assert "TmaWeights" in waits
     assert "SmemB" not in waits and "SmemSfB" not in waits
-    mma_events = mma.loop_schedule_list
+    mma_events = _loop_events(mma)
     wait_index = next(
         i
         for i, e in enumerate(mma_events)
@@ -315,7 +319,7 @@ def test_routed_dense_weight_pipeline_contract(route_a, wide_cga, warps, sfa_sta
     assert wait_index < use_index < release_index
     relay_waits = [
         e[0].name
-        for e in tasks["SyncTask"].loop_schedule_list
+        for e in _loop_events(tasks["SyncTask"])
         if e[1] == ScheduleStage.ConsumerWait
     ]
     assert not any(name in relay_waits for name in ("SmemB", "SmemSfB", "TmaWeights"))

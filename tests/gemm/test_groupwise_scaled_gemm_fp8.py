@@ -1247,6 +1247,7 @@ def test_grouped_cute_dsl_launch_stream(monkeypatch, k):
     torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_grouped_cute_dsl_noncurrent_device(monkeypatch):
     """Compile and launch on the input device, preserving the caller's context."""
     if torch.cuda.device_count() < 2:

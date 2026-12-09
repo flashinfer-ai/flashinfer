@@ -86,7 +86,7 @@ template <>
 struct KvTraits<KvFormat::kBF16> {
   static constexpr uint32_t kChunks = kHeadDim / 8;
   static constexpr uint32_t kRowBytes = 16 * kChunks;
-  // Two 64-token stages would exceed the shared memory of SM86 and SM89.
+  // Two 64-token stages would exceed the shared memory of SM86, SM89 and SM12x.
   static constexpr uint32_t kTileTokens = 32;
   using PvType = nv_bfloat16;
 };
@@ -245,8 +245,16 @@ __device__ __forceinline__ Nvfp4Sources gather_nvfp4(int64_t data_offset, int64_
 __device__ __forceinline__ void pred_load_128b_evict_first(void* smem, const void* gmem,
                                                            bool pred) {
   const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (__CUDACC_VER_MAJOR__ < 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ < 4))
+  // ptxas before CUDA 13.4 miscompiles cp.async with a cache policy on SM12x (illegal
+  // instruction at runtime), so these builds drop the hint.
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(gmem),
+               "r"(pred ? 16 : 0));
+#else
   asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst),
                "l"(gmem), "r"(pred ? 16 : 0), "l"(0x12F0000000000000ull));
+#endif
 }
 
 __device__ __forceinline__ void copy_nvfp4(uint8_t* rows, const uint8_t* data, const uint8_t* sf,

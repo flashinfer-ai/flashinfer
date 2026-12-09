@@ -28,6 +28,7 @@ from ...common.scales import (
 )
 
 from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.trace.templates.attention import (
     attention_ts_decode_trace_dispatch,
@@ -480,6 +481,7 @@ def suggest_q_token_kv_block_sparse_group_size(
     seq_len_kv: Optional[int] = None,
     packed_query: bool = False,
     nvfp4_interleaved_kv: bool = False,
+    kv_dtype: Optional[torch.dtype] = None,
 ) -> int:
     """Suggest a QToken-KvBlock-Sparse-Attention group (G1-G8, G16 or G32).
 
@@ -524,7 +526,8 @@ def suggest_q_token_kv_block_sparse_group_size(
     head_dim : int
         Common Q/K/V head dimension: 64, 128, or 256.
     q_dtype : torch.dtype
-        Q/K/V dtype used to select the matching dense MMA recipe.
+        Q dtype used to select the matching dense MMA recipe (K/V storage may
+        differ, see ``kv_dtype`` and ``nvfp4_kv``).
     split_kv : bool
         Allow automatic split-KV fanout when True (default); False forces
         one KV partition. Pass False for prefill and True for decode,
@@ -562,12 +565,27 @@ def suggest_q_token_kv_block_sparse_group_size(
         scales in one row, ``kv_scale_factors=None`` at run) rather than
         separate scale tensors; the two layouts have separate latency
         constants. Default False. Used with ``nvfp4_kv=True`` only.
+    kv_dtype : torch.dtype, optional
+        K/V storage dtype of a cache that is not NVFP4, as passed to ``plan``.
+        ``None`` (default) or ``q_dtype`` means K/V stored in Q's dtype. Pass
+        ``torch.float8_e4m3fn`` with ``q_dtype=torch.bfloat16`` for BF16 Q
+        over an FP8 E4M3 cache: the suggestion is then the BF16 coverage rule
+        applied to the groups ``plan`` accepts for that cache, those with
+        ``G * num_qo_heads / num_kv_heads <= 64``, and it can differ from the
+        ``kv_dtype=None`` suggestion even when that one is within the bound.
+        That cache requires ``head_dim=256``, ``packed_query=False`` and
+        ``num_qo_heads / num_kv_heads <= 64``; other values raise
+        ``ValueError``, as does any other ``kv_dtype`` that differs from
+        ``q_dtype``. With ``nvfp4_kv=True`` it must be ``None``: any dtype,
+        including ``q_dtype`` and the ``torch.uint8`` that ``plan`` takes for
+        NVFP4 K/V, raises ``ValueError``.
 
     Returns
     -------
     int
         One of G1--G8, or G16/G32 for packed NVFP4 queries, subject to the
-        TileQ128 head-capacity bound.
+        TileQ128 head-capacity bound (``G * num_qo_heads / num_kv_heads <=
+        128``), or to the 64-row bound above for BF16 Q over FP8 E4M3 K/V.
     """
     from ..q_token_kv_block_sparse_metadata.grouping import suggest_group_size
 
@@ -587,6 +605,7 @@ def suggest_q_token_kv_block_sparse_group_size(
         seq_len_kv=seq_len_kv,
         packed_query=packed_query,
         nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        kv_dtype=kv_dtype,
     )
 
 
@@ -716,6 +735,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
     lse_mode: Literal["none", "base2"] = "none",
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
+    enable_pdl: Optional[bool] = None,
 ) -> PrimsTSBatchDecodePlan:
     """Validate and prepare a reusable dense-block-table PrimTS launch.
 
@@ -774,6 +794,15 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         of shape () or (1,) on the query device. Types select the compiled signature;
         values are retained as run defaults. Softmax uses natural units. Tensor
         contents must stay finite and positive and may change during replay.
+    enable_pdl : bool, optional
+        Launch the attention kernel and its standalone reducer with
+        programmatic dependent launch (PDL); each kernel waits in-kernel for
+        the preceding grid before it reads its inputs. ``None`` (default)
+        enables it on devices that support PDL. ``True`` or ``None`` is
+        honoured where the selected launch supports PDL; split launches with
+        fused or cluster reduction use plain stream ordering, which is logged
+        at debug level. It does not change the selected launch or the
+        workspace size.
 
     Returns
     -------
@@ -813,6 +842,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         use_q_token_kv_block_sparse_route=False,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        use_pdl=resolve_enable_pdl(enable_pdl, query.device),
         lse_mode=lse_mode,
         use_attention_sinks=use_attention_sinks,
     )
@@ -878,6 +908,7 @@ class BatchDecodePagedTSWrapper:
         softmax_scale: Optional[GlobalScale] = None,
         output_scale: GlobalScale = 1.0,
         out_scale_dtype: Optional[torch.dtype] = None,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         """Select/cache a bounded paged-decode execution and bind reusable scratch.
 
@@ -907,7 +938,15 @@ class BatchDecodePagedTSWrapper:
         output view, swizzled 128x4 as ``mxfp8_quantize`` writes them. The
         kernel runs the FP16 (FP16 Q) or BF16 plan and quantizes in its final
         stores.
-        """
+
+        ``enable_pdl`` launches the attention kernel and its standalone
+        reducer with programmatic dependent launch (PDL); each kernel waits
+        in-kernel for the preceding grid before it reads its inputs. ``None``
+        (default) enables it on devices that support PDL. ``True`` or ``None``
+        is honoured where the selected launch supports PDL; split launches
+        with fused or cluster reduction use plain stream ordering, which is
+        logged at debug level. It does not change the selected launch or the
+        workspace size."""
 
         if packed_query and max_q_len is None:
             raise ValueError("packed Q requires max_q_len in plan()")
@@ -979,6 +1018,7 @@ class BatchDecodePagedTSWrapper:
         device, device_index = resolve_cuda_device(device)
         if validate:
             validate_runtime_device(device)
+        enable_pdl = resolve_enable_pdl(enable_pdl, device)
         softmax_scale = normalize_scale(
             head_dim**-0.5 if softmax_scale is None else softmax_scale,
             "softmax_scale",
@@ -1007,6 +1047,7 @@ class BatchDecodePagedTSWrapper:
         )
         spec = resolve_decode_launch_spec(
             *policy_args,
+            use_pdl=enable_pdl,
             split_kv=split_kv,
             use_attention_sinks=use_attention_sinks,
             out_scale_dtype_key=out_scale_dtype_key(out_dtype, out_scale_dtype),
@@ -1459,6 +1500,7 @@ def batch_decode_with_paged_kv_cache(
     max_kv_len: Optional[int] = None,
     validate: bool = True,
     out_scale: Optional[torch.Tensor] = None,
+    enable_pdl: Optional[bool] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """One-shot fixed or packed-Q paged decode from fixed page tables.
 
@@ -1540,6 +1582,10 @@ def batch_decode_with_paged_kv_cache(
         scales of a supported scale dtype (MXFP8: ``torch.float8_e8m0fnu``
         or ``torch.uint8`` with ``float8_e4m3fn`` output). A quantized output
         returns ``(output, out_scale)`` or ``(output, out_scale, lse)``.
+    enable_pdl : bool, optional
+        Launch with programmatic dependent launch (PDL). ``None`` (default)
+        enables it on devices that support PDL; see
+        :meth:`BatchDecodePagedTSWrapper.plan`.
 
     Returns
     -------
@@ -1714,6 +1760,7 @@ def batch_decode_with_paged_kv_cache(
         initialize_workspace=allocate_workspace,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        enable_pdl=enable_pdl,
     )
     return wrapper.run(
         q,
