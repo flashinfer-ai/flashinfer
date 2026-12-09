@@ -462,15 +462,15 @@ Cake runs these calls with a state on the launch of
 :func:`flashinfer.prepare_bf16_kda_prefill`:
 
 * ``lower_bound=None`` with an FP32 state pool;
-* on CC 10.3, ``lower_bound=None`` with a BF16 state, at most 32
-  sequence-head tasks, and a longest sequence of at least 3,072 tokens; with
-  an explicit ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks
-  or 2,048 tokens at up to 64 tasks. The affine split route for one
-  fixed-layout sequence of at least 8,192 tokens keeps its calls;
-* on CC 10.3 with an explicit ``prefill_workspace``, ``lower_bound`` in
-  ``[-5.0, 0.0)`` with an FP32 state pool, at most 64 sequence-head tasks
-  (fewer than 64 in the fixed layout), and a longest sequence of at least 512
-  tokens.
+* ``lower_bound=None`` with a BF16 state, at most 32 sequence-head tasks, and
+  a longest sequence of at least 3,072 tokens; with an explicit
+  ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks or 2,048
+  tokens at up to 64 tasks. Without an explicit ``prefill_workspace``, the
+  affine split route keeps its calls of one fixed-layout sequence of at least
+  8,192 tokens;
+* with an explicit ``prefill_workspace``, ``lower_bound`` in ``[-5.0, 0.0)``
+  with an FP32 state pool, at most 64 sequence-head tasks (fewer than 64 in
+  the fixed layout), and a longest sequence of at least 512 tokens.
 
 The standard AOT build does not include the modules of this launch. With JIT
 enabled, the first call that needs one of them compiles it, which can take
@@ -526,9 +526,11 @@ second 32-token chunk when the carried state matters. That work uses scalar
 state decay. On either capability, fixed-layout
 calls with at most eight total sequence/head tasks, at most eight heads, and at
 least 2,048 tokens per sequence use the small-BH owner/helper schedule when all
-eight CTAs per task can reside concurrently. Calls outside that measured region
-continue through the existing direct or fallback route; it is not a public-input
-allowlist.
+eight CTAs per task can reside concurrently. Calls with an FP32 state pool, an
+explicit ``prefill_workspace``, and ``lower_bound`` in ``[-5.0, 0.0)`` run on
+the prepared launch instead (see the list above). Calls outside that measured
+region continue through the existing direct or fallback route; it is not a
+public-input allowlist.
 
 The dense beta-TMA BT16 one-wave route uses the S9 chain schedule when both
 value-split CTAs for every task fit in one device wave.

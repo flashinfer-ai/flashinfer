@@ -31,6 +31,7 @@ for any cut: ``tests/gdp/test_cake_gdp_prefill_bw.py``).
 from __future__ import annotations
 
 import array
+import collections
 import functools
 import itertools
 import random
@@ -400,6 +401,7 @@ def test_every_plan_names_a_shipped_program(arch):
     assert alt not in shipped and loader.MODULES[alt]["build"] == {
         **loader.MODULES[loader.v6_route_builds(arch)[True]]["build"],
         "alt": loader.E2_ALT,
+        "alt_grid": True,
     }
     assert shipped | {alt} == names
     for name in names:
@@ -1468,6 +1470,78 @@ def _e2_lists(launch):
     return [rows[offsets[b] : offsets[b + 1]] for b in range(grid)], w
 
 
+def _e2_wsw_at(w, count, grid):
+    """The index of ``wsw`` in a dual table's words ``w`` (``count`` rows, ``grid`` CTAs): after the rows, the csr
+    offsets and the plan guard (its count word, the planned offsets and one more word)."""
+    guard_at = 4 * count + grid + 1
+    return guard_at + w[guard_at] + 2
+
+
+def _e2_window_of(cu, wsw):
+    """The SLOW-GATE PROBE's window of the offsets ``cu`` under the switch need ``wsw``: the first token of the
+    longest sequence (the first of them) and the tokens of its mode window (min(wsw, E2_PROBE_CHUNKS) chunks within
+    the sequence)."""
+    lens = [b - a for a, b in itertools.pairwise(cu)]
+    q = lens.index(max(lens))
+    pm = min(wsw, loader.E2_PROBE_CHUNKS)
+    return [cu[q], min((pm * 64 + N_HH - 1) // N_HH, lens[q])]
+
+
+def _e2_loads_of(w, count, grid, bt):
+    """The probe words a dual table (words ``w``, ``count`` rows, ``grid`` CTAs) should hold after its ``wsw``, but for
+    the window (words 3 - 4, zero here): K (the most ALT_FAST / ALT_SLOW rows of a CTA), the forced layout's time (per
+    CTA its ALT_ANY and ALT_SLOW rows) times (100 + E2_FORCE_PERCENT) / 100, then per CTA the cost of its ALT_ANY rows,
+    then per CTA K entries (``cost << 8 | slow << 7 | head`` in row order, then 0)."""
+    shift, c = loader.E2_KIND_SHIFT, bt.costs
+    offsets = w[4 * count : 4 * count + grid + 1]
+    bases, ents, top = [], [], 0
+    for b in range(grid):
+        base = forced = 0
+        mine = []
+        for i in range(offsets[b], offsets[b + 1]):
+            q, hw, cut, span = w[4 * i : 4 * i + 4]
+            kind = (hw & 0xFFFFFFFF) >> shift
+            if kind == loader.E2_KIND_SLOW:
+                x = loader._e2_row_cost(c, bt.chunks[q], cut, span, loader.E2_W_SLOW)
+                forced += x
+                mine.append(x << 8 | 128 | (hw & 0xFFFF))
+            else:
+                x = loader._v6_split_row_cost(
+                    (q, hw & 0xFFFF, cut, span), bt.chunks[q], bt.lens[q], N_HH, c
+                )
+                if kind == loader.E2_KIND_ANY:
+                    base += x
+                else:
+                    mine.append(x << 8 | (hw & 0xFFFF))
+        bases.append(base)
+        ents.append(mine)
+        top = max(top, base + forced)
+    K = max(len(e) for e in ents)
+    return (
+        [K, top * (100 + loader.E2_FORCE_PERCENT) // 100, 0, 0]
+        + bases
+        + [x for e in ents for x in e + [0] * (K - len(e))]
+    )
+
+
+def _e2_forces_of(loads, grid):
+    """Whether the probe words ``loads`` (``_e2_loads_of``) let the probe's load model force: some CTA's ALT_ANY cost
+    plus, per head, the larger of the summed costs of its ALT_FAST and its ALT_SLOW entries there (the most loaded
+    per-head layout of that CTA over every slow-head set) above the forced time ``loads[1]``."""
+    K, top = loads[0], loads[1]
+    for b in range(grid):
+        fast, slow = collections.Counter(), collections.Counter()
+        for e in loads[4 + grid + b * K : 4 + grid + (b + 1) * K]:
+            if e:
+                (slow if e & 128 else fast)[e & 127] += e >> 8
+        if (
+            loads[4 + b] + sum(max(fast[h], slow[h]) for h in set(fast) | set(slow))
+            > top
+        ):
+            return True
+    return False
+
+
 @pytest.mark.usefixtures("plan_alone", "seq_slots_off")
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", sorted(SMS))
@@ -1547,12 +1621,14 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
     arch, monkeypatch
 ):
     """A launch in the slow-gate band (cake_jit SLOW-GATE LAYOUT) runs the alt program on a dual table: the plan's
-    rows in their CTA order (a long sequence's tagged ALT_FAST), then one ALT_SLOW row per CTA at most; the slow rows
-    of each (long sequence, head) cover its chunks once from cut 0; the table ends with the plan guard and the
-    switch need (at least E2_WSW_MIN). Outside the band the launch is the plan's, untagged. A batch of a
-    whole-sequence class (E2_WHOLE) holds both layouts of its multi-token sequence the same way."""
+    rows (a long sequence's tagged ALT_FAST), then one ALT_SLOW row per CTA at most; the slow rows of each (long
+    sequence, head) cover its chunks once from cut 0; the table ends with the plan guard and the switch need (at least
+    E2_WSW_MIN) and THE TABLE'S TAIL (the probe's words and flag where every slow row starts its sequence, else four
+    zero words and no flag). The plan's rows keep the plan's CTA order. Outside the band the launch is the plan's,
+    untagged. A batch of a whole-sequence class (E2_WHOLE) holds both layouts of its
+    multi-token sequence the same way."""
     shift, mask = loader.E2_KIND_SHIFT, (1 << 16) - 1
-    seen = 0
+    seen = probed = unprobed = 0
     for name, H, lengths in WORKLOADS:
         off = _e2_launch(lengths, H, arch, "off", monkeypatch)
         auto = _e2_launch(lengths, H, arch, "auto", monkeypatch)
@@ -1566,9 +1642,44 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
         )
         plain, w_off = _e2_lists(off)
         dual, w = _e2_lists(auto)
-        assert w[-1] >= loader.E2_WSW_MIN and auto.grid >= off.grid, name
+        at = _e2_wsw_at(w, auto.num_items, auto.grid)
+        cu = _cu(lengths)
+        bt = loader._V6Batch(
+            tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
+        )
+        if w[at] == 0:
+            # Plain-alt fast-scan route for long non-E2 split launches (max_chunks >= E2_PLAIN_ALT_MIN_CHUNKS):
+            # same rows and grid as off, wsw = 0, four zero tail words, no probe flag
+            assert max(bt.chunks) >= loader.E2_PLAIN_ALT_MIN_CHUNKS, name
+            assert auto.grid == off.grid and dual == plain, name
+            assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD, name
+            assert not auto.flags & loader.V6_FLAG_E2_PROBE, name
+            assert list(
+                w[at - (len(w_off) - 4 * off.num_items - off.grid - 1) : at]
+            ) == list(w_off[4 * off.num_items + off.grid + 1 :]), name
+            continue
+        assert w[at] >= loader.E2_WSW_MIN and auto.grid >= off.grid, name
+        # THE TABLE'S TAIL after the switch need: a whole-sequence dual table, or a split dual table with at least
+        # E2_SPLIT_PROBE_MIN_ROWS slow-gate rows, whose load model can force (``_e2_forces_of``) carries the probe's
+        # words (K, the forced time, the mode window of the longest sequence, the rows' load words: the table's last
+        # words) and its launch the probe flag; any other table four zero words (no window), no flag
+        slow_rows = [r for x in dual for r in x if r[1] >> shift == loader.E2_KIND_SLOW]
+        can_probe = all(r[2] == 0 for r in slow_rows) or (
+            len(slow_rows) >= loader.E2_SPLIT_PROBE_MIN_ROWS
+        )
+        loads = _e2_loads_of(w, auto.num_items, auto.grid, bt)
+        if can_probe and _e2_forces_of(loads, auto.grid):
+            probed += 1
+            loads[2:4] = _e2_window_of(cu, w[at])
+            assert list(w[at + 1 :]) == loads, name
+            assert len(w) == at + 5 + auto.grid * (w[at + 1] + 1), name
+            assert auto.flags & loader.V6_FLAG_E2_PROBE, name
+        else:
+            unprobed += 1
+            assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD, name
+            assert not auto.flags & loader.V6_FLAG_E2_PROBE, name
         assert list(
-            w[-1 - (len(w_off) - 4 * off.num_items - off.grid - 1) : -1]
+            w[at - (len(w_off) - 4 * off.num_items - off.grid - 1) : at]
         ) == list(w_off[4 * off.num_items + off.grid + 1 :]), name
         bt = loader._V6Batch(
             tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
@@ -1613,6 +1724,7 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
             ), name
             assert cuts[-1][0] + cuts[-1][1] >= bt.chunks[q], name
     assert seen, "no workload in the slow-gate band"
+    assert probed, (probed, unprobed)
 
 
 @pytest.mark.cpu_only
@@ -1673,7 +1785,24 @@ def test_the_whole_sequence_layout_of_its_classes(arch, monkeypatch):
                 )
                 assert launch.name == loader.e2_alt_program(arch)
                 dual, w = _e2_lists(launch)
-                assert w[-1] == (loader.E2_WHOLE_WSW if mode == "auto" else 0)
+                at = _e2_wsw_at(w, launch.num_items, launch.grid)
+                assert w[at] == (loader.E2_WHOLE_WSW if mode == "auto" else 0)
+                # the probe's words and flag where its load model can force: every class of H 80 (some CTA holds a
+                # slow-gate row beside another head's plan rows), not the class of H 24 (its slow-gate rows' CTAs hold
+                # no other head's rows: only a call whose every head is slow would force); the force table runs its
+                # slow rows whatever the gates: no probe, four zero words
+                loads = _e2_loads_of(w, launch.num_items, launch.grid, bt)
+                if mode == "auto" and heads == 80:
+                    assert _e2_forces_of(loads, launch.grid)
+                    assert list(w[at + 3 : at + 5]) == _e2_window_of(cu, w[at])
+                    assert launch.flags & loader.V6_FLAG_E2_PROBE
+                elif mode == "auto":
+                    assert heads == 24 and not _e2_forces_of(loads, launch.grid)
+                    assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD
+                    assert not launch.flags & loader.V6_FLAG_E2_PROBE
+                else:
+                    assert list(w[at + 1 :]) == [0] * loader.E2_PROBE_HEAD
+                    assert not launch.flags & loader.V6_FLAG_E2_PROBE
                 slow = {}
                 for b, mine in enumerate(dual):
                     kept = [

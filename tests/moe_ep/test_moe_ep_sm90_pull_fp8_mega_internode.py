@@ -525,6 +525,9 @@ def _run_internode(
             os.environ.pop("FLASHINFER_MOE_EP_GIN_NODE_DEDUP", None)
 
 
+@pytest.mark.gpu_resources(
+    count=8, launcher="torchrun", ranks=8, architecture=90, nodes=(2,)
+)
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab,token_back_mode,max_tokens",
     [
@@ -554,6 +557,9 @@ def test_moe_ep_sm90_pull_fp8_mega_internode(
     )
 
 
+@pytest.mark.gpu_resources(
+    count=8, launcher="torchrun", ranks=8, architecture=90, nodes=(2,)
+)
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab,token_back_mode,max_tokens,node_dedup,routing",
     [
@@ -588,6 +594,9 @@ def test_moe_ep_sm90_pull_fp8_mega_internode_node_dedup(
     )
 
 
+@pytest.mark.gpu_resources(
+    count=8, launcher="torchrun", ranks=8, architecture=90, nodes=(2,)
+)
 @pytest.mark.parametrize(
     "fp8_scale_mode,geometry,max_tokens",
     [

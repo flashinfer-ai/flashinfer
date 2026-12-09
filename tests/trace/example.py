@@ -217,7 +217,7 @@ are only generated on SM120/SM121 GPUs.
 trtllm_batch_decode_block_sparse_h16_kv2_d128_ps16.json requires SM100/SM103 GPUs.
 trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM103 GPUs.
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
-qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
+qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 or SM12x GPUs.
 deco_attention_h16_d128.json requires SM100/SM103/SM107/SM120 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
 softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
@@ -586,8 +586,11 @@ example_qsa()
 
 
 def example_qsa_sparse_paged_attention():
-    if torch.cuda.get_device_capability(device)[0] not in (8, 9):
-        print("Skipping QSA sparse paged attention example: requires SM80 through SM90")
+    if torch.cuda.get_device_capability(device)[0] not in (8, 9, 12):
+        print(
+            "Skipping QSA sparse paged attention example: requires SM80 through SM90 "
+            "or SM12x"
+        )
         return
     rows, num_blocks, page_size, width = 4, 8, 16, 64
     q = torch.randn(rows, 12, 256, dtype=torch.bfloat16, device=device)
@@ -625,6 +628,7 @@ def example_qsa_sparse_paged_attention():
         output_gate=torch.randn_like(q),
         k_sf=k_sf,
         v_sf=v_sf,
+        backend="default",
     )
 
 

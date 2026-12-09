@@ -61,6 +61,19 @@ def _fused_operand_sf_kwargs(**overrides):
     return values
 
 
+@pytest.fixture
+def _structural_schedule_checks(monkeypatch):
+    # Check construction and structural validation, not exhaustive interleavings.
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    from cutlass.cute import _dsl
+
+    # CuTe snapshots its environment before pytest fixtures run. Pin the CPU
+    # validation target without invoking its GPU-detecting arch getter.
+    target = _dsl.CuTeDSL._get_dsl().envar
+    arch_field = "_arch" if "_arch" in vars(target) else "arch"
+    monkeypatch.setattr(target, arch_field, "sm_100a")
+
+
 def _fused_operand_sf_config(**overrides):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
         compute_warp_layout,
@@ -2790,7 +2803,7 @@ def test_deepseek_fp8_uses_two_epilogue_warpgroups():
 
 @pytest.mark.cpu_only
 @pytest.mark.timeout(180)
-def test_persistent_deepseek_fp8_schedule_builds():
+def test_persistent_deepseek_fp8_schedule_builds(_structural_schedule_checks):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
         DType,
         TileScheduler,
@@ -3251,7 +3264,7 @@ def test_validation_accepts_nvfp4_per_token_sfb_only():
 
 @pytest.mark.cpu_only
 @pytest.mark.timeout(180)
-def test_nvfp4_per_token_sfb_schedule_validates():
+def test_nvfp4_per_token_sfb_schedule_validates(_structural_schedule_checks):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
         ActKind,
         DType,

@@ -5858,27 +5858,35 @@ def _prepared_kda_bridge_compute_dtype(
 
     * ``lower_bound=None`` with an FP32 state, which the routes of
       :func:`_run_flash_kda_prefill` lack;
-    * ``lower_bound=None`` with a BF16 state on SM103, through FP32 copies of
-      its slots, unless the sealed affine export takes the call: with an
-      explicit workspace from ``_PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS`` tokens
-      at up to ``_PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS`` sequence x head
-      tasks and from ``_PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS`` tokens at
-      up to ``_PREPARED_KDA_BRIDGE_MAX_TASKS``, and without one from
+    * ``lower_bound=None`` with a BF16 state, through FP32 copies of its
+      slots: with an explicit workspace from
+      ``_PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS`` tokens at up to
+      ``_PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS`` sequence x head tasks
+      and from ``_PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS`` tokens at up to
+      ``_PREPARED_KDA_BRIDGE_MAX_TASKS``, and without one from
       ``_PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS`` tokens and up to
-      ``_PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS`` tasks. On GB300 a packed
-      sequence of 8192 tokens takes at most 322 us at 1 to 48 heads, where the
-      BF16-state route takes 672 to 677 us; two 1024-token sequences at 32
-      heads take 102 us there, where that route takes 95 us. A 20-layer eager
-      forward step of one 4096-token sequence at 16 heads, with new sequence
-      lengths every step, takes 4.6 ms instead of 6.9 ms;
+      ``_PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS`` tasks, unless the sealed
+      affine export takes the eager call, whose 20-layer eager steps it runs
+      2 to 15% faster on GB300. A packed sequence of 8192 tokens
+      takes 108 to 320 us at 1 to 48 heads on GB300 and 117 to 346 us on
+      B200, where the BF16-state route takes 674 to 677 us and 717 to 727 us.
+      With an explicit workspace, one fixed sequence of 8192 tokens, which
+      that export takes at up to 19 heads on GB300 and 18 on B200, takes 107
+      to 334 us there on GB300 and 116 to 366 us on B200, where the export
+      takes 1.02 to 2.8 times as long. Two 1024-token sequences at 32 heads
+      take 102 us on GB300, where the BF16-state route takes 95 us. A 20-layer
+      eager forward step of one 4096-token sequence at 16 heads, with new
+      sequence lengths every step, takes 4.6 ms on GB300 and B200, instead of
+      6.9 ms and 7.3 ms;
     * with an explicit workspace, a lower bound of at least
-      ``_PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND`` with an FP32 state pool on
-      SM103, from ``_PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS`` tokens, up to
+      ``_PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND`` with an FP32 state pool, from
+      ``_PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS`` tokens, up to
       ``_PREPARED_KDA_BRIDGE_MAX_TASKS`` tasks, or fewer in the fixed layout,
-      where the M64 schedule serves 64 heads. On GB300 one sequence of 8192
-      tokens takes 125 to 294 us at 1 to 48 heads, where the FP32-state routes
-      take 206 to 406 us. Eager calls keep those routes: the prepared split
-      launches there take up to 5 ms to build, more than a forward step saves.
+      where the M64 schedule serves 64 heads. One sequence of 8192 tokens
+      takes 92 to 283 us at 1 to 48 heads on GB300, where the FP32-state
+      routes take 205 to 406 us, and 96 to 313 us on B200, where they take 219
+      to 436 us. Eager calls keep those routes: the prepared split launches
+      there take up to 5 ms to build, more than a forward step saves.
 
     The kernel times are CUDA-graph replays. A prepared launch orders its own
     tasks, so it ignores the ``seq_order`` hint.
@@ -5911,8 +5919,7 @@ def _prepared_kda_bridge_compute_dtype(
             min_tokens = _PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS
             max_tasks = _PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS
         if (
-            compute_capability == (10, 3)
-            and not has_affine_plan
+            (explicit_workspace or not has_affine_plan)
             and tasks <= max_tasks
             and max_sequence_length >= min_tokens
             and not _FLASHINFER_JIT_DISABLED
@@ -5921,7 +5928,6 @@ def _prepared_kda_bridge_compute_dtype(
         return None
     if (
         explicit_workspace
-        and compute_capability == (10, 3)
         and fp32_state
         and float(lower_bound) >= _PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND
         and (
