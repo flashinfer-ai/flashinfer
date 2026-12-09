@@ -699,8 +699,13 @@ def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output
     return True
 
 
-def _resolve_graph_safe_backend(api_name, k, algo, cub_supported, device):
-    """Return whether CUB is required when the preferred path is native."""
+def _resolve_topk_fallback(
+    api_name, k, algo, cub_supported, device, tie_break, dsa_graph_safe
+):
+    """Return whether a native-preferring call needs CUB to provide the requested mode."""
+    if not dsa_graph_safe and (tie_break == TopKTieBreak.NONE or not cub_supported):
+        return False
+
     # Capability takes precedence over performance: FilteredTopK needs
     # 128 KiB of shared memory, which does not fit on SM120/SM121.
     with torch.cuda.device(device):
@@ -1021,8 +1026,10 @@ def top_k(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k", k, algo, cub_supported, device, tie_break, dsa_graph_safe
+        )
 
     if use_cub:
         topk_module = get_topk_module()
@@ -1276,9 +1283,15 @@ def top_k_page_table_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend(
-            "top_k_page_table_transform", k, algo, cub_supported, device
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_page_table_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
         )
 
     if use_cub:
@@ -1455,9 +1468,15 @@ def top_k_ragged_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend(
-            "top_k_ragged_transform", k, algo, cub_supported, device
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_ragged_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
         )
 
     if use_cub:
