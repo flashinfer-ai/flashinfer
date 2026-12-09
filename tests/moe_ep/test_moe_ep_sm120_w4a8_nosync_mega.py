@@ -772,6 +772,9 @@ def test_sm120_nosync_wide_build(transport):
 _MULTIHOST = os.environ.get("FLASHINFER_TEST_MEGAMOE_SM120_MULTIHOST") == "1"
 
 
+@pytest.mark.gpu_resources(
+    count=16, launcher="torchrun", ranks=16, architecture=120, nodes=(2,)
+)
 @pytest.mark.parametrize("routing", ["random", "hot", "empty", "invalid"])
 @pytest.mark.parametrize("cake_transport", ["all_gin", "lsa_where_reachable"])
 def test_sm120_nosync_multihost(routing, cake_transport):
@@ -797,6 +800,9 @@ def test_sm120_nosync_multihost(routing, cake_transport):
     _worker(int(os.environ["RANK"]), args)
 
 
+@pytest.mark.gpu_resources(
+    count=16, launcher="torchrun", ranks=16, architecture=120, nodes=(2,)
+)
 @pytest.mark.parametrize("activation", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,topk",

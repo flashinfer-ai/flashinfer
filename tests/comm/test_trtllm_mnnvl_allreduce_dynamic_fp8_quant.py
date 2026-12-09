@@ -75,6 +75,7 @@ def _reference(
     return residual_out, norm_out, quant_input, scale
 
 
+@pytest.mark.gpu_resources(count=2, launcher="mpi", ranks=2, nodes=(1, 2))
 @pytest.mark.parametrize("use_oneshot", [True, False])
 @pytest.mark.parametrize("with_norm_out", [False, True])
 def test_mnnvl_allreduce_dynamic_fp8_quant(
@@ -168,6 +169,7 @@ def test_mnnvl_allreduce_dynamic_fp8_quant(
         dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="mpi", ranks=2, nodes=(1, 2))
 @pytest.mark.parametrize("use_oneshot", [True, False])
 def test_mnnvl_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> None:
     """Validate MNNVL dynamic FP8 CUDA Graph replay."""
