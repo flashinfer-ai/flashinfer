@@ -183,6 +183,7 @@ class KdaDecodeWyOutputOnlyKernel:
         emit_corrections=False,
         vllm_dropin=False,
         null_min=1,
+        wide_cache_offsets=False,
     ):
         """Bind the compile-time specialization knobs (see class docstring)."""
         self._min_blocks_per_mp = min_blocks_per_mp
@@ -213,6 +214,8 @@ class KdaDecodeWyOutputOnlyKernel:
         # (zero outputs, untouched caches). 1 = vLLM (slot 0 reserved),
         # 0 = flashinfer recurrent_kda (only negative slots are padding).
         self._null_min = int(null_min)
+        # 64-bit slot offsets for caches spanning 2**31 or more elements.
+        self._wide_cache = bool(wide_cache_offsets)
         if self._dropin:
             self._emit = True
             # beta_is_logit is NOT forced here: the vLLM contract uses beta
@@ -679,6 +682,8 @@ class KdaDecodeWyOutputOnlyKernel:
             # skip null slots (avoid DSL `not` on runtime bool)
             if _state_idx >= cutlass.Int32(self._null_min):
                 _kg_cta = _state_idx * s_kg_blk + pid_hv * s_kg_head
+                if const_expr(self._wide_cache):
+                    _kg_cta = cutlass.Int64(_state_idx) * s_kg_blk + pid_hv * s_kg_head
                 for _kt in cutlass.range_constexpr(T):
                     if cutlass.Int32(_kt) < _seq_len:
                         _kg_off = _kg_cta + _kt * s_kg_pos + tidx
@@ -1631,6 +1636,12 @@ class KdaDecodeWyOutputOnlyKernel:
                 # slot-indexed base in f32 elements; the 16 B store helper
                 # offsets in 2-byte units, so f32 element index * 2.
                 _corr_cta = _state_idx * s_c_blk + pid_hv * s_c_head
+                if const_expr(self._wide_cache):
+                    # The slot offset moves into the 64-bit base address.
+                    _gCorr_base = (
+                        gCorr.iterator + cutlass.Int64(_state_idx) * s_c_blk
+                    ).toint()
+                    _corr_cta = pid_hv * s_c_head
                 # 32 x 16 B chunks per row of 128 f32.
                 for _fl_pass in cutlass.range_constexpr(4 if self._t_input > 8 else 2):
                     _fl_chunk = _fl_pass * 128 + tidx
@@ -2566,6 +2577,9 @@ def kda_recoverssm_verify(
     lb = float(lower_bound) if lower_bound is not None else 0.0
     q_scale = float(scale) if scale is not None else float(key_dim**-0.5)
 
+    wide_cache_offsets = (
+        num_blocks * max(correction_cache.stride(0), kg_cache.stride(0)) >= 2**31
+    )
     cache_key = (
         "dropin",
         str(device),
@@ -2577,6 +2591,7 @@ def kda_recoverssm_verify(
         int(null_min),
         HV,
         H,
+        wide_cache_offsets,
     )
     mk = from_dlpack
 
@@ -2637,6 +2652,7 @@ def kda_recoverssm_verify(
             emit_corrections=True,
             vllm_dropin=True,
             null_min=null_min,
+            wide_cache_offsets=wide_cache_offsets,
         )
         options = _compile_options(device)
         _CACHE[cache_key] = (
