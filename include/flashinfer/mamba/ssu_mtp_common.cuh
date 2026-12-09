@@ -81,7 +81,8 @@ __device__ __forceinline__ void arrive_and_wait_parity(barrier_t& bar, uint32_t&
         "selp.b32 %0, 1, 0, p;\n"
         "}\n"
         : "=r"(ready)
-        : "r"(smem_addr), "r"(parity));
+        : "r"(smem_addr), "r"(parity)
+        : "memory");
   }
   parity ^= 1;
 }

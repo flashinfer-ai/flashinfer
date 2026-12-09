@@ -338,7 +338,8 @@ CUTLASS_DEVICE uint32_t atomic_add_acq_rel(const uint32_t* ptr, const uint32_t& 
 CUTLASS_DEVICE void mbarrier_arrive_and_set_tx(cutlass::arch::ClusterTransactionBarrier* ptr,
                                                const uint32_t& num_bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0; \n\t" ::"r"(num_bytes),
-               "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+               "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr)))
+               : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_wait(cutlass::arch::ClusterTransactionBarrier* ptr,
@@ -352,7 +353,8 @@ CUTLASS_DEVICE void mbarrier_wait(cutlass::arch::ClusterTransactionBarrier* ptr,
       "bra     LAB_WAIT; \n\t"
       "DONE: \n\t"
       "}" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))),
-      "r"(phase), "r"(0x989680));
+      "r"(phase), "r"(0x989680)
+      : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_wait_and_flip_phase(cutlass::arch::ClusterTransactionBarrier* ptr,
