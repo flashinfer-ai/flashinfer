@@ -247,19 +247,40 @@ def _merge_op_tuning_buckets(
 
 
 def _with_buckets(
-    gen: tuple[int, ...] | Callable[[int], Iterable[int]], buckets: tuple[int, ...]
+    gen: tuple[int, ...] | Callable[[int], Iterable[int]],
+    buckets: tuple[int, ...],
+    mapper: Callable[[int], int],
 ) -> tuple[int, ...] | Callable[[int], Iterable[int]]:
     """An op's profiling sizes ``gen`` (a tuple or a generator of the input
-    size) with ``buckets`` added."""
+    size) with ``buckets`` added, one size per cache key of ``mapper``."""
     if callable(gen):
-        return functools.partial(_generate_with_buckets, gen, buckets)
-    return tuple(sorted(set(gen).union(buckets)))
+        return functools.partial(_generate_with_buckets, gen, buckets, mapper)
+    return _one_size_per_key(set(gen).union(buckets), mapper)
 
 
 def _generate_with_buckets(
-    gen: Callable[[int], Iterable[int]], buckets: tuple[int, ...], x: int
+    gen: Callable[[int], Iterable[int]],
+    buckets: tuple[int, ...],
+    mapper: Callable[[int], int],
+    x: int,
 ) -> tuple[int, ...]:
-    return tuple(sorted(set(gen(x)).union(buckets)))
+    return _one_size_per_key(set(gen(x)).union(buckets), mapper)
+
+
+def _one_size_per_key(
+    sizes: Iterable[int], mapper: Callable[[int], int]
+) -> tuple[int, ...]:
+    """One of ``sizes`` per key ``mapper`` gives them: the size equal to the
+    key, else the largest. Profiling two sizes of one key would let the first
+    fill the key and the size the key stands for be skipped as a cache hit."""
+    sizes_by_key: dict[int, list[int]] = {}
+    for size in sorted(set(sizes)):
+        sizes_by_key.setdefault(mapper(size), []).append(size)
+    return tuple(
+        sorted(
+            key if key in group else group[-1] for key, group in sizes_by_key.items()
+        )
+    )
 
 
 def _tuned_range_bucket_mapper(
@@ -3493,11 +3514,12 @@ class AutoTuner:
             if in_range:
                 # Remembered buckets: tuning without a bucket override profiles
                 # the op's own sizes plus the remembered ones, as lookups map
-                # sizes in the tuned range to the remembered buckets.
+                # sizes in the tuned range to the remembered buckets; one size
+                # per key of that mapping.
                 mapper = _tuned_range_bucket_mapper(
                     buckets, round_up, spec.map_to_tuning_buckets
                 )
-                gen = _with_buckets(spec.gen_tuning_buckets, buckets)
+                gen = _with_buckets(spec.gen_tuning_buckets, buckets, mapper)
             else:
                 mapper = make_bucket_mapper(buckets, round_map=round_up)
                 gen = buckets

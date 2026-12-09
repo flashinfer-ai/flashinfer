@@ -663,3 +663,37 @@ def test_bf16_gemm_op_follows_pdl_and_skip_ops():
     assert _bf16_gemm_op(True) == "bf16_gemm_pdl"
     with autotune(False, skip_ops={"bf16_gemm"}):
         assert _bf16_gemm_op(True) == "bf16_gemm"
+
+
+@pytest.mark.parametrize(
+    "gen", [(8, 16, 32, 64), lambda x: (8, 16, 32, 64)], ids=["static", "callable"]
+)
+def test_remembered_buckets_profile_one_size_per_key(profiled, gen):
+    """Remembered buckets (24, 48) joined with the op's sizes (8, 16, 32, 64):
+    a new shape tuned without buckets profiles one size per cache key (24, 48
+    and 64 above the range), so the winners of M=8 and M=32 never take the
+    keys 24 and 48."""
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=gen,
+                map_to_tuning_buckets=next_positive_power_of_2,
+            ),
+        ),
+    )
+    tuner = reset_autotuner()
+    with autotune(True, tuning_buckets={"bf16_gemm": (24, 48)}, round_up=True):
+        _choose(tuner, "bf16_gemm", 48, config)
+    assert sorted(set(profiled["bf16_gemm"])) == [24, 48]
+    calls = len(profiled["bf16_gemm"])
+    with autotune(True):
+        _choose(tuner, "bf16_gemm", 48, config, k=8)
+    assert sorted(set(profiled["bf16_gemm"][calls:])) == [24, 48, 64]
+    # Winners: M=8 -> 1 and M=32 -> 4 would be wrong; 24 -> 3, 48 and 64 -> 0.
+    for k in (4, 8):
+        for m, tactic in ((8, 3), (20, 3), (24, 3), (32, 0), (40, 0), (48, 0)):
+            assert _choose(tuner, "bf16_gemm", m, config, k=k) == tactic, (k, m)
+    assert _choose(tuner, "bf16_gemm", 64, config, k=8) == 0
+    assert tuner._op_tuning_buckets == {"bf16_gemm": ((24, 48), True)}
