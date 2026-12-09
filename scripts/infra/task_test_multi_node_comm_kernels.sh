@@ -12,6 +12,8 @@ main() {
     local -a paths=()
     read -r -a paths <<< "${TEST_PATH:-tests}"
     local declared
+    # Select declared node counts, including DCP LSE reduce's nodes=(1, 4).
+    # The existing Slurm launch supplies ranks; do not nest another torchrun.
     declared=$(python -m scripts.infra.test_sharding.discovery --nodes "${WORLD_SIZE:-4}" "${paths[@]}")
     if [ -z "$declared" ]; then
         echo "No multi-node declarations overlap TEST_PATH=${TEST_PATH:-tests}"

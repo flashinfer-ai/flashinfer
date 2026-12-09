@@ -8,6 +8,9 @@ export UNIT_TEST_MPI_PREFIX="${UNIT_TEST_MPI_PREFIX:-${PYTEST_COMMAND_PREFIX:-mp
 unset PYTEST_COMMAND_PREFIX
 source "${SCRIPT_DIR}/test_utils.sh"
 
+# Distributed suites are selected by their gpu_resources declarations, including
+# tests/comm/test_dcp_lse_reduce.py (four ranks launched with torchrun).
+
 # These suites run a qualification command rather than an ordinary pytest group.
 MEGAMOE_BI_TEST_FILES="tests/moe_ep/test_bf16_megamoe_batch_invariant.py tests/moe_ep/test_nvfp4_megamoe_batch_invariant.py tests/moe_ep/test_mxfp4_megamoe_batch_invariant.py tests/moe_ep/test_mxfp8_megamoe_batch_invariant.py tests/moe_ep/test_a16_megamoe_batch_invariant.py tests/moe_ep/test_megamoe_quantized_tiles_batch_invariant.py tests/moe_ep/test_megamoe_numerical_variants.py tests/moe_ep/test_blackwell_bi_outer_autoconfig.py"
 : "${MEGAMOE_BI_WORLD_SIZE:=4}"

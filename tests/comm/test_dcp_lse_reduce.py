@@ -18,6 +18,8 @@ Run with one process per GPU:
 
   torchrun --standalone --nproc-per-node=4 \
     -m pytest tests/comm/test_dcp_lse_reduce.py -v -s
+
+CI also runs four ranks across four nodes in one NCCL LSA/NVLink domain.
 """
 
 import os
@@ -155,7 +157,7 @@ def test_single_rank_reference_is_identity(dtype, lse_mode):
     torch.testing.assert_close(actual, partial_o[:, 0])
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("lse_mode", ["base2", "basee"])
 def test_lse_reduce(process_group, dtype, lse_mode):
@@ -328,7 +330,7 @@ def _distributed_reference(out, lse, lse_mode, mask=None):
     return _reference_lse_reduce(recv_o, recv_lse, lse_mode)
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("lse_mode", ["base2", "basee"])
 @pytest.mark.parametrize("batch", [6, 8])
@@ -365,7 +367,7 @@ def test_lse_reduce_mask(process_group, dtype, lse_mode, batch):
     assert torch.equal(actual[5:], torch.zeros_like(actual[5:]))
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("lse_mode", ["base2", "basee"])
 @pytest.mark.parametrize("graph_calls", [1, 2])
@@ -446,7 +448,7 @@ def test_lse_reduce_epoch_reuse(process_group, dtype, lse_mode, graph_calls):
             graph.reset()
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize(
     "invalid", ["dtype", "device", "length", "ndim", "stride", "input_ndim"]
 )
@@ -474,7 +476,7 @@ def test_mask_validation(process_group, invalid):
         _reduce(partial_o, partial_lse, ws, mask=mask)
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("lse_mode", ["base2", "basee"])
 def test_lse_reduce_destination_major_input(process_group, dtype, lse_mode):
@@ -495,7 +497,7 @@ def test_lse_reduce_destination_major_input(process_group, dtype, lse_mode):
         _reduce(partial_o, partial_lse, ws, lse_mode)
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 def test_lse_reduce_contiguous_nd(process_group):
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     partial_o, partial_lse, source = _attention_output_case(
@@ -518,7 +520,7 @@ def test_lse_reduce_contiguous_nd(process_group):
     torch.testing.assert_close(output, expected[0], rtol=1e-2, atol=2e-3)
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize(
     "invalid", ["pointer", "o_stride", "lse_stride", "peer_axis", "head_shape"]
 )
@@ -563,7 +565,7 @@ def test_layout_needs_to_be_resolvable(layout):
         )
 
 
-@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, nodes=(1, 4))
 @pytest.mark.parametrize("heads", ["two", "cp_size"])
 @pytest.mark.parametrize("lse_mode", ["base2", "basee"])
 def test_head_major_layout_matches_destination_major(process_group, heads, lse_mode):
