@@ -6,14 +6,19 @@ tests, and run tests that fit on a single consumer GPU (for example an RTX 30,
 hardware and runs in [CI](#continuous-integration-ci); you do not need to
 reproduce it locally.
 
-## Requirements
+For package installation and supported Python/CUDA versions, see the
+[installation guide](https://docs.flashinfer.ai/installation.html)
+([source](docs/installation.rst)); see [GPU support](README.md#gpu-support)
+for the architecture matrix. The steps below cover an editable source checkout.
+
+## Development prerequisites
 
 * **Linux with glibc, x86_64 or aarch64.** The instructions below assume
   Ubuntu 24.04. Alpine and other musl-based distributions are not supported:
   NVIDIA does not publish a CUDA Toolkit for them and PyTorch does not publish
   wheels for them.
 * **CUDA Toolkit 12.9 or 13.0**, including `nvcc`. A GPU driver alone is not
-  enough to build FlashInfer. These are the versions CI tests; see
+  enough to build FlashInfer. These examples use the stable toolkit versions; see
   [`ci/cuda-versions.json`](ci/cuda-versions.json).
 * **Python 3.11**, the version in [`.python-version`](.python-version). Ubuntu
   24.04 does not package it; see [Python](#2-python) below.
@@ -67,20 +72,38 @@ with a build for a different CUDA version:
 
 ```bash
 python -m pip install --upgrade "pip>=24" "setuptools>=77"
+# CUDA 13.0:
 python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+# For CUDA 12.9, run this instead:
+# python -m pip install torch --index-url https://download.pytorch.org/whl/cu129
 ```
 
 Then install FlashInfer's runtime, build and test dependencies. Pin `torch` to
 the version you just installed so that pip keeps it, and pick the
 `cuda-python` version that matches your toolkit (`cuda-python==12.9` for
-CUDA 12.9):
+CUDA 12.9). First save the torch constraint for either toolkit:
 
 ```bash
 python -c 'import torch; print("torch==" + torch.__version__.split("+")[0])' > /tmp/torch-pin.txt
+```
+
+For CUDA 13.0:
+
+```bash
 python -m pip install -c /tmp/torch-pin.txt \
     -r requirements.txt \
     -r requirements-test.txt \
     "cuda-python==13.0" \
+    build wheel pytest pytest-xdist responses scipy
+```
+
+For CUDA 12.9, use this dependency command instead:
+
+```bash
+python -m pip install -c /tmp/torch-pin.txt \
+    -r requirements.txt \
+    -r requirements-test.txt \
+    "cuda-python==12.9" \
     build wheel pytest pytest-xdist responses scipy
 ```
 
@@ -127,27 +150,32 @@ Before opening a PR, run the tests that do not need datacenter hardware:
 ```bash
 # Tests that never use a GPU. Public CI runs these on every test run.
 pytest tests/cpu -q
-
-# Tests elsewhere in the tree that are marked as not using a GPU.
-pytest -m cpu_only tests -q
 ```
+
+Do not collect the entire `tests` tree on a host without a GPU: some modules
+query CUDA during import, before marker filtering takes effect.
 
 If you have a GPU, also run the tests for the code you changed, skipping the
 ones that need hardware you do not have:
 
 ```bash
-pytest tests/<area-you-changed> -q \
-    -m "not (arch_hopper or arch_blackwell or arch_rubin or gpu_2 or gpu_4 or gpu_8)"
+pytest tests/<area-you-changed> -q --gpu-resources-mode single \
+    -m "not (arch_hopper or arch_blackwell or arch_rubin)"
 ```
 
-Tests marked `arch_sm120` run on RTX 50 series cards. Everything else is
-covered by CI: ask for a targeted run with `@flashinfer-bot run tests/<paths>`
-(see [Continuous Integration](#continuous-integration-ci)).
+Tests marked `arch_sm120` run on RTX 50 series cards. Request targeted CI with
+`@flashinfer-bot run tests/<paths>`
+(see [Continuous Integration](#continuous-integration-ci)). Multi-GPU coverage
+depends on the available CI lanes and their hardware; a requested path alone
+does not guarantee it ran. For local distributed tests, use the launcher
+declared by the test (for example `torchrun`) on suitable hardware. See
+[testing and resource scheduling](docs/development/testing.md) for details.
 
-## Optional: pre-commit hooks
+## Pre-commit checks
 
-These hooks are optional: CI runs the same checks on every pull request. Running
-them locally lets you catch formatting and lint issues before you push.
+Pre-commit checks must pass before merging. Running the hooks locally lets you
+catch formatting and lint issues before you push; CI also runs the checks on
+pull requests.
 
 ```bash
 python -m pip install pre-commit
