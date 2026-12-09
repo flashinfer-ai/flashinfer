@@ -23,6 +23,7 @@ the configured backend unchanged. Sources:
 | JIT specs | `flashinfer/jit/megamoe.py` (`gen_megamoe_sm120_mxfp4_module`, `gen_megamoe_sm120_gin_session_module`) |
 | Backend, weights, buffer | `flashinfer/moe_ep/backends/mega/kernel/sm120/mxfp4_mxfp8_bf16_nosync/` |
 | Layer option | `flashinfer/moe_ep/modes/nosync_layer.py` (`MoEEpNosyncLayer`, `NosyncOptions`) |
+| FP4 activation quantization | `.../mxfp4_mxfp8_bf16_nosync/quant.py` |
 | Tests, benchmark | `tests/moe_ep/test_moe_ep_sm120_w4a8_nosync_mega.py`, `benchmarks/bench_megamoe_mxfp4_sm120.py` |
 
 ## Public API
@@ -68,7 +69,12 @@ layer = MoEEpLayer(
   | 384 | 1213 / 999 | 1230 / 984 | 1201 / 958 | — |
 
   (V4.1: DeepSeek-V4.1-Flash, 384 experts, top-6; GLM: GLM-5.3-Flash, 288
-  experts, top-8.) The crossing sits at 224-256 tokens per rank at both EP sizes,
+  experts, top-8. Measured on the kernel of #9657, with the benchmark's earlier
+  balanced routing, which sent a rank's copies to its local experts
+  `(g + 7 s) % E_local` and so left some experts idle; the current routing
+  reaches every expert, which makes both backends slower and keeps nosync
+  ahead at 224: 978 / 1147 (V4.1 EP8), 747 / 792 (GLM EP8), 696 / 933 (V4.1
+  EP16), 677 / 839 (GLM EP16).) The crossing sits at 224-256 tokens per rank at both EP sizes,
   although the tokens per expert there differ by 2× (28-57 at EP8, 56-114 at
   EP16), so the per-rank cap decides and the per-expert bound only caps the
   averages. **For the best performance, measure the switch point on the
@@ -94,6 +100,81 @@ With either backend configured, the layer passes their packed tensors to this
 kernel (same pointers) and adds only its own UE8M0 scale arrays, regrouped per
 16-row block and K128 (1/16 of the FP4 bytes). Any other MXFP4 backend gets a
 packed copy, whose size is logged.
+
+## W4A4 (`activation="mxfp4"` / `"nvfp4"`)
+
+`Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(activation=...)` selects the format
+the two GEMMs run their activations in. One kernel build per format
+(`FLASHINFER_MEGAMOE_SM120_ACT`, a JIT module each), so the W4A8 build is the
+code it was.
+
+| `activation` | Activations | Block scale | MMA | Weights |
+| --- | --- | --- | --- | --- |
+| `"mxfp8"` (default) | E4M3 | UE8M0 per 32 | `kind::mxf8f6f4` m16n8k32 | `PrequantizedMoEWeights` (MXFP4) |
+| `"mxfp4"` | E2M1 | UE8M0 per 32 | `kind::mxf4` m16n8k64 | the same MXFP4 tensors |
+| `"nvfp4"` | E2M1 | UE4M3 per 16, plus a per-tensor multiplier | `kind::mxf4nvf4` m16n8k64 | `Nvfp4MoEWeights` |
+
+The BF16 input is quantized when it is staged and the clamped SwiGLU output in
+registers before it is written for FC2, both to the chosen format, so the
+dispatched rows and the intermediate activations are half the size. The weights
+stay E2M1 in the layout above; the FP4 MMA takes the lane's 32-bit word
+(8 consecutive elements) as it is, so the K permutation of the W4A8 path is not
+needed, and one MMA covers a K64 chunk where W4A8 issues two.
+
+- **MXFP4**: the scale of a block of 32 is the UE8M0 power of two `>= amax / 6`;
+  the MMA reads two scale bytes per operand (`scale_vec::2X`), the same weight
+  scale words as W4A8.
+- **NVFP4**: the scale of a block of 16 is the UE4M3 value nearest
+  `amax / 6 * s` (`s` the per-tensor multiplier, `448 * 6 / amax` to fill the
+  UE4M3 range; `input_scale` for the layer input, `inter_scale` for the SwiGLU
+  output); the values multiply by `s / (rounded scale)` before the E2M1
+  rounding. The MMA takes four scale bytes per operand (`scale_vec::4X`), so the
+  weight scales are laid out per 16-row block and K64 (16 rows x 4 bytes) and
+  take twice the bytes of the MXFP4 ones (1/8 of the FP4 bytes). The weights'
+  per-expert multipliers (`Nvfp4MoEWeights.w13_global_scale` / `w2_global_scale`,
+  `weight_scale_2` of a ModelOpt checkpoint) and the activation multipliers
+  become one float per expert and GEMM that the accumulator is multiplied by,
+  FC1's before SwiGLU. The cake and cutedsl backends cannot take NVFP4 weights,
+  so NVFP4 is the nosync backend on its own
+  (`MegaConfig(megakernel=Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(activation="nvfp4", ...))`);
+  `NosyncOptions.activation` accepts `"mxfp8"` and `"mxfp4"`.
+
+Rounding to E2M1 is nearest, ties to even, saturating at 6
+(`cvt.rn.satfinite.e2m1x2`); `quant.py` has the same rule in torch for the staged
+input and for references. Pre-quantized inputs (`quantize_input=False`) are the
+MXFP8 contract and are rejected for the FP4 formats.
+
+Four bits for both operands cost accuracy against W4A8: check the activation
+format on the model before using it. The tests compare against a reference with
+the format's own quantization (relative L2 below 1e-3 at the model shapes), so
+they check the kernel, not the format's accuracy.
+
+**Speed.** The weight stream dominates at decode sizes, so the format barely
+matters there; it pays at the larger batches, where the dispatched rows and the
+FC1 / FC2 activation traffic count. RTX 6000D, EP8 on one host (`"auto"`
+transport, every NIC), balanced routing, cold L2, µs per layer, mean of two runs
+in opposite order (`bench_megamoe_mxfp4_sm120.py --backend nosync-only
+--nosync-activation ...`; NVFP4 weight scales are random UE4M3):
+
+| Shape | Tokens / rank | W4A8 | MXFP4 | NVFP4 |
+| --- | --- | --- | --- | --- |
+| GLM-5.3-Flash (H 4096, I 2048, 288 experts, top-8) | 1 | 172.2 | 168.4 | 173.0 |
+| | 8 | 464.8 | 465.8 | 499.6 |
+| | 32 | 492.9 | 486.6 | 516.7 |
+| | 64 | 516.6 | 497.6 | 531.8 |
+| | 128 | 581.5 | 541.8 | 570.2 |
+| | 224 | 747.2 | 664.8 | 708.0 |
+| DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6) | 1 | 183.6 | 181.2 | 185.3 |
+| | 8 | 797.4 | 791.6 | 873.4 |
+| | 32 | 818.6 | 810.9 | 888.3 |
+| | 64 | 842.4 | 825.1 | 898.3 |
+| | 128 | 886.8 | 858.5 | 925.0 |
+| | 224 | 977.9 | 920.7 | 979.0 |
+
+MXFP4 is within run-to-run noise of W4A8 up to 32 tokens per rank and 2-11%
+faster from 64. NVFP4 is 1-10% slower than W4A8 up to 64 tokens (its scale bytes
+are twice the MXFP4 ones, which the weight stream pays for: most at
+DeepSeek-V4.1-Flash's larger experts) and level with or faster than it from 128.
 
 ## Kernel
 
@@ -129,18 +210,28 @@ every CTA is resident (CTAs wait on each other's flags). Phases:
    routing weights once every expert rank has signalled.
 
 **Work-item width (`tokens_per_item`).** An item multiplies 8, 16, 24, 32 or 64
-tokens per weight load. The default is 16 while the local experts average fewer
-than 16 routed rows each (e = `tokens * top_k / local_experts`), else 32.
+tokens per weight load. The default is 32 once the local experts average 16
+routed rows each (e = `tokens * top_k / local_experts`), else 16; beyond 8 ranks
+with hidden below 5120 (DeepSeek-V4-Flash, GLM-5.3-Flash) 32 only above e 32,
+where an expert's second pass of the weights costs less than the wider item's
+longer FC2 tail over the NIC. W4A8 and W4A4 take the same rule.
 **This is an empirical default, not the optimum:** it comes from forced
-8 / 16 / 32 / 64 sweeps on RTX 6000D (CX8 hosts, EP8 on one host and EP16 across
-two, cold L2, balanced routing, DeepSeek-V4.1-Flash and GLM-5.3-Flash, 1-1024
-tokens per rank), where 8 was never faster than 16 and 64 never faster than 32
-(32 is 4-17% faster from 256 tokens per rank). Re-sweep `tokens_per_item` for the
+16 / 32 / 64 sweeps on RTX 6000D (CX8 hosts, EP8 on one host and EP16 across two,
+cold L2, balanced routing, DeepSeek-V4-Flash, DeepSeek-V4.1-Flash and
+GLM-5.3-Flash, 1-224 tokens per rank, every activation format; earlier, 8 / 16 /
+24 / 32 / 64 up to 1024 tokens per rank), where 8 was never faster than 16 and
+64 never faster than 32 by more than 2%. Re-sweep `tokens_per_item` for the
 model, EP size, network and routing you deploy. Items wider than 8 stage their
-tokens' activations in shared memory once per CTA (the 8 warps share them, one K
-step ahead with `cp.async`) and skip the MMAs of their empty groups of 8, so the
-last, partly empty tile of an expert costs little. 64-token items run one CTA per
-SM with dynamic shared memory.
+tokens' activations in shared memory once per CTA (the 8 warps share them, with
+`cp.async`) and skip the MMAs of their empty groups of 8, so the last, partly
+empty tile of an expert costs little. 16- and 24-token items (and W4A4 32-token
+items) double-buffer the staged K steps, with the whole CTA meeting before and
+after each; W4A8 32- and 64-token items and W4A4 64-token items run an
+activation ring instead: 3 (W4A8) or 4 (W4A4) buffers, each with an mbarrier
+that every thread arrives on once its `cp.async` copies land and one that every
+warp arrives on once its MMAs are done with it, so a buffer is refilled as soon
+as all 8 warps have read it and a warp may run ahead of the slowest. 64-token
+items run one CTA per SM with dynamic shared memory.
 
 **GEMM core.** `mma.sync ... kind::mxf8f6f4.block_scale` with swap-AB: 16 weight
 rows × 8 tokens per MMA. Each lane loads 16 contiguous bytes of a weight row per
@@ -199,15 +290,31 @@ work.
 `"auto"`, `"nic"` and tables with GIN cells need NCCL 2.30.7 with the Device API and a GIN-capable
 network, and every rank must use the same value. The GIN path is a separate JIT
 module per GIN backend (proxy / GDAKI / GPI) with the NCCL device code in the
-device pass only. A token goes once to each GIN rank's inbox, whatever number of
-that rank's experts it routes to: the rows for one GIN rank are staged packed
-and put once after the dispatch (one put per token queued on the NIC with many
-GIN ranks), with the slot table mapping the rank's pool slots to the packed rows
-right before them in the same buffer, so one put carries both; partials come
-back one put per run of finished rows of an FC2 tile. A CTA posts its puts to one peer on one context
-and spreads peers over the contexts' queue pairs, so puts to several peers go
-out in parallel. The receiver counts GIN signals per source instead of polling
-a flag.
+device pass only. With few routes to a GIN rank a token goes once to its inbox,
+whatever number of that rank's experts it routes to: the rows for one GIN rank
+are staged packed and put once after the dispatch (one put per token queued on
+the NIC with many GIN ranks), with the slot table mapping the rank's pool slots
+to the packed rows right before them in the same buffer, so one put carries both.
+From `n * world_size` rows' worth of routes to a rank (`n` the routes, 512 MXFP8
+rows of hidden 5120 in bytes: about 86 tokens per rank for DeepSeek-V4.1-Flash at
+top-6, balanced; FP4 rows about twice that) the rows go instead as every routed
+copy, in the rank's (local expert, slot) order, straight into its expert pool, in
+four puts of a quarter of its local experts each with its own signal. In gated
+launches (`kGate`, chosen for 16 / 32 / 64-token items when this rank's own
+routes reach the chunk threshold), each FC1 item waits at its claim until the
+ready prefix from every chunked GIN source covers quarters `0` through its
+expert's quarter (so a later quarter does not proceed while an earlier quarter
+is still pending), allowing early FC1 items to start while later quarters still
+stream in; ungated launches wait for all four quarters from every chunked GIN
+source before entering the work queue (with the activation ring, RTX 6000D, CX8
+hosts, DeepSeek-V4.1-Flash at 224 tokens per rank: EP8 1006 -> 950 µs, EP16 766
+-> 674 µs). Partials come back one put per run of finished rows of an FC2 tile.
+A CTA posts its puts to one peer on one context and spreads peers over the
+contexts' queue pairs, so puts to several peers go out in parallel; buffers of
+at most 256 tokens per rank post on and poll only the session's first two GIN
+contexts (halving per-poll signal loads), and chunked dispatch puts use one
+deterministic context per `(source, dest)` pair. The receiver counts GIN signals
+per source instead of polling a flag.
 
 **Which pairs `"auto"` sends over the NIC depends on the host.** Three 8-GPU
 hosts measured during development:

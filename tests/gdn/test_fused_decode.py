@@ -1709,6 +1709,7 @@ def test_pdl_kernels_wait_before_their_first_launch_dependents():
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_dispatch_serves_a_call_on_a_non_ambient_device():
     """A call whose tensors live on a device other than the current one must
     still dispatch, and must not disturb the caller's ambient device.

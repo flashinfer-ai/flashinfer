@@ -1139,7 +1139,7 @@ def gated_delta_rule_decode_pretranspose(
           with an extra leading slot (``pool_size = num_real_slots + 1``)
           and keep real slots at indices ``1..pool_size-1``.
         - **float32 legacy path** (T=1): ``-1`` entries are skipped
-          entirely; neither the state pool nor the output are touched for
+          entirely; the state pool is not touched for
           that batch entry; the output slot is written as **zero**.
 
     Returns
@@ -1152,7 +1152,7 @@ def gated_delta_rule_decode_pretranspose(
     Notes
     -----
     - Requires SM90+ (Hopper, Blackwell, etc.).
-    - State is always updated in-place; the pool path writes directly into
+    - State is updated in-place unless ``disable_state_update=True``; the pool path writes directly into
       ``initial_state`` memory (no separate scatter step needed).
     - State layout is v-major (K-last): ``[B, HV, V, K]``.  When state is
       bfloat16 and ``K = V = 128``, the BF16 state kernel is used (T=1 or

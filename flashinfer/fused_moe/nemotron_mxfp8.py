@@ -20,6 +20,19 @@ def pack_nemotron_mxfp8_weights(fc1, fc1_scale, fc2, fc2_scale):
 
 
 @flashinfer_experimental_api
+def refit_nemotron_mxfp8_weights(weights, fc1, fc1_scale, fc2, fc2_scale):
+    """Update packed buffers shared by eager plans and captured graphs.
+
+    Quiesce all readers before calling. Order subsequent launches and graph
+    replays after the update on the current stream. Inputs use the packing
+    API's canonical layouts and must match the original device and shape.
+    """
+    from ..experimental.nemotron_mxfp8.plan import refit_weights
+
+    refit_weights(weights, fc1, fc1_scale, fc2, fc2_scale)
+
+
+@flashinfer_experimental_api
 def prepare_nemotron_mxfp8_local_experts(
     weights,
     *,
