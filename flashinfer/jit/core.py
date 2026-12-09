@@ -323,7 +323,10 @@ class JitSpec(abc.ABC):
       return an object retained in memory by `build` instead of
       re-reading from disk. It runs after the lock is released: loading
       CUDA code can wait on queued GPU work, which may in turn wait on
-      another process that is blocked on the lock.
+      another process that is blocked on the lock. For the same reason,
+      an artifact another process built while we waited for the lock is
+      detected under the lock with `is_compiled` and loaded with
+      `try_load` only after release.
     - Another process may rebuild the artifact once the lock is released.
       A spec whose `build` does not publish atomically must override
       `_prepare_load` so that `load` still reads this process's build.
@@ -400,15 +403,32 @@ class JitSpec(abc.ABC):
 
         with FileLock(self.lock_path, thread_local=False):
             # Another process may have built the artifact while we waited.
+            # Only check for it here: loading it waits until after release.
+            if self._built_while_waiting():
+                loader = self._load_built_while_waiting
+            else:
+                self._timed_build()
+                loader = self._prepare_load()
+                if loader is None:
+                    return self.load()
+        return loader()
+
+    def _built_while_waiting(self) -> bool:
+        """Called under the lock: whether a valid artifact now exists. Must not load it."""
+        return self.is_compiled
+
+    def _load_built_while_waiting(self) -> Any:
+        cached = self.try_load()
+        if cached is not None:
+            return cached
+        # Invalidated or unloadable after the lock was released. This is rare,
+        # so rebuild and load under the lock rather than retry.
+        with FileLock(self.lock_path, thread_local=False):
             cached = self.try_load()
             if cached is not None:
                 return cached
-
             self._timed_build()
-            loader = self._prepare_load()
-            if loader is None:
-                return self.load()
-        return loader()
+            return self.load()
 
     def _prepare_load(self) -> Optional[Callable[[], Any]]:
         """Called under the lock after build(); returns what to call after it.
@@ -637,6 +657,10 @@ class JitSpecNvcc(JitSpec):
                 loaded_modules, self._build_and_load_jit_fallback
             )
         return None
+
+    def _built_while_waiting(self) -> bool:
+        # The .so existing does not make it fresh: ninja decides that in build().
+        return False
 
     def _build_and_load_jit_fallback(self) -> Any:
         with FileLock(self.lock_path, thread_local=False):

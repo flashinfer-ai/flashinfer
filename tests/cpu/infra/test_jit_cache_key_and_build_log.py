@@ -351,6 +351,53 @@ def _lock_is_free(spec):
         return False
 
 
+class _BuiltWhileWaitingSpec(_FakeSpec):
+    """Another process finishes the build between our first check and the lock."""
+
+    def __init__(self, tmp_path, valid_after_release):
+        super().__init__(tmp_path)
+        self.valid_after_release = valid_after_release
+        self.lock_free_at_try_load = []
+        self.builds = 0
+
+    def try_load(self):
+        self.lock_free_at_try_load.append(_lock_is_free(self))
+        if len(self.lock_free_at_try_load) == 1:
+            self.built = True  # the other process publishes its artifact
+            return None
+        return "cached" if self.valid_after_release else None
+
+    def build(self):
+        self.builds += 1
+
+    def load(self):
+        return "built"
+
+
+@pytest.mark.cpu_only
+def test_artifact_built_while_waiting_loads_after_release(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = _BuiltWhileWaitingSpec(tmp_path, valid_after_release=True)
+    assert spec.build_and_load() == "cached"
+    assert spec.lock_free_at_try_load == [True, True]
+    assert spec.builds == 0
+
+
+@pytest.mark.cpu_only
+def test_artifact_invalidated_after_release_is_rebuilt(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = _BuiltWhileWaitingSpec(tmp_path, valid_after_release=False)
+    assert spec.build_and_load() == "built"
+    assert spec.lock_free_at_try_load == [True, True, False]
+    assert spec.builds == 1
+
+
+_needs_pinning = pytest.mark.skipif(
+    not jit_core._CAN_PIN_LOADED_LIBRARIES,
+    reason="loaded libraries are not pinned on Windows",
+)
+
+
 def _relink_unlink_and_write(so):
     # GNU ld and gold remove the output, then create a new file.
     so.unlink()
@@ -364,6 +411,7 @@ def _relink_write_and_rename(so):
     os.replace(tmp, so)
 
 
+@_needs_pinning
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("relink", [_relink_unlink_and_write, _relink_write_and_rename])
 def test_nvcc_load_survives_concurrent_relink(tmp_path, monkeypatch, relink):
@@ -382,6 +430,7 @@ def test_nvcc_load_survives_concurrent_relink(tmp_path, monkeypatch, relink):
     assert spec.build_and_load() == b"A"
 
 
+@_needs_pinning
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("entry", ["build_and_load", "_build_and_load_jit_fallback"])
 def test_nvcc_releases_lock_before_load(tmp_path, monkeypatch, entry):
@@ -425,6 +474,7 @@ def test_nvcc_loads_under_lock_when_it_cannot_pin(tmp_path, monkeypatch, cause):
     assert loaded == [spec.jit_library_path]
 
 
+@_needs_pinning
 @pytest.mark.cpu_only
 def test_nvcc_pin_is_reused_and_kept(tmp_path, monkeypatch):
     spec = _nvcc_spec(tmp_path, monkeypatch)
@@ -447,6 +497,7 @@ def test_nvcc_pin_is_reused_and_kept(tmp_path, monkeypatch):
     assert loaded[0].exists()  # a recent pin may still be about to be loaded
 
 
+@_needs_pinning
 @pytest.mark.cpu_only
 def test_nvcc_sweeps_only_old_pins(tmp_path, monkeypatch):
     spec = _nvcc_spec(tmp_path, monkeypatch)
