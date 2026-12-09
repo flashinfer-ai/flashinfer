@@ -94,6 +94,26 @@ SoftmaxChunk: TypeAlias = cutlass.Vector
 SoftmaxChunks: TypeAlias = list[SoftmaxChunk]
 SoftmaxRowSumContribution: TypeAlias = SoftmaxChunks | SoftmaxScalar
 
+
+def _causal_mask_chunk_ptx(width):
+    # A uniform branch skips every compare and select on interior tiles.
+    # Keep the score registers live across the branch for the partially masked tile.
+    lines = ["{", f".reg .f32 score<{width}>;", ".reg .pred p;"]
+    lines.extend(f"mov.f32 score{i}, {{$r{i + 2}}};" for i in range(width))
+    lines.extend((f"setp.ge.s32 p, {{$r0}}, {width};", "@p bra.uni DONE;"))
+    for i in range(width):
+        lines.extend(
+            (f"setp.le.s32 p, {{$r1}}, {i};", f"@p mov.b32 score{i}, 0xff7fffff;")
+        )
+    lines.append("DONE:")
+    lines.extend(f"mov.f32 {{$w{i}}}, score{i};" for i in range(width))
+    lines.append("}")
+    return "\n".join(lines)
+
+
+_CAUSAL_MASK_PTX = {width: _causal_mask_chunk_ptx(width) for width in (16, 32, 64, 128)}
+
+
 # Trace-time storage for TmemSP s_data vectors (S/P chunks).
 # Stored at module level (not on self) to avoid adding a non-dynamic-expression
 # field to the dataclass, which breaks the framework's scf.if handling.
@@ -571,6 +591,21 @@ class TmemSPResource(MemoryResource):
             + self.q_half * self.cfg.q_tile_m
         )
         k_max = kv_base + self.cfg.qk_mma_tiler[1] - Int32(1)
+        if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+            warp_valid = q_min - kv_base + warp_id_in_sg * cute.arch.WARP_SIZE + 1
+            if warp_valid < self.cfg.qk_mma_tiler[1]:
+                for chunk_idx in cutlass.range_constexpr(num_chunks):
+                    first = warp_valid - chunk_idx * tmem_x
+                    operands = [first, first + cute.arch.lane_idx()]
+                    for i in cutlass.range_constexpr(tmem_x):
+                        operands.append(s_data[chunk_idx][i])
+                    values = cute.arch.inline_ptx(
+                        _CAUSAL_MASK_PTX[tmem_x],
+                        write_only_types=[Float32] * tmem_x,
+                        read_only_args=operands,
+                    )
+                    s_data[chunk_idx] = cutlass.Vector.from_elements(values, Float32)
+            return s_data
         need_mask = q_min <= k_max
         if need_mask:
             q_idx = q_min + warp_id_in_sg * cute.arch.WARP_SIZE + cute.arch.lane_idx()

@@ -493,11 +493,21 @@ class FmhaConfig:
         )
 
     @property
+    def splits_v_by_tokens(self) -> bool:
+        """D256 clustered BF16/FP8 paged PV consumes 64 tokens × 256 columns per stage."""
+        return (
+            self.use_paged_kv
+            and self.clusters_query_heads
+            and self.is_bf16_q_fp8_kv
+            and self.logical_head_dim_qk == 256
+        )
+
+    @property
     def pv_n_per_cta(self) -> int:
         """V head-dim columns one CTA stages per tile."""
         columns = (
             self.head_dim_per_stage_kv
-            if self.stage_kv_by_head_dim
+            if self.stage_kv_by_head_dim and not self.splits_v_by_tokens
             else self.pv_mma_tiler[1]
         )
         return columns // self.cta_group_size

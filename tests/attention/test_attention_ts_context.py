@@ -6581,6 +6581,7 @@ def test_long_mixed_paged_dispatch(
         (False, 256, 4, 16, 511, 2, "base2"),
         (False, 128, 2, 32, -1, 2, "none"),
         (False, 256, 4, 32, -1, 2, "none"),
+        (False, 256, 4, 64, -1, 2, "base2"),
     ],
 )
 def test_long_mixed_paged_batch_replay(

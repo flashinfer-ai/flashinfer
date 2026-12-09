@@ -835,6 +835,7 @@ def create_kv_transform_task(
                         )
                     else:
                         dst.convert_fp8(
+                            head_dim_stage_idx=stage_id,
                             is_v=is_v,
                             offset_bytes=offset,
                             seqlen_k=seqlen_k,

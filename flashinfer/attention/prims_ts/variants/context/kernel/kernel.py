@@ -622,6 +622,10 @@ class FmhaTs:
             cfg.tma_copy_v_iters = 1
             cfg.tma_copy_v_granu_inner = cfg.pv_n_per_cta
             cfg.tma_copy_v_stage_iters = 1
+            if cfg.splits_v_by_tokens:
+                # Two 128-byte BF16 swizzle bands per CTA, over half the tokens.
+                cfg.tma_copy_v_granu_inner = 64
+                cfg.tma_copy_v_stage_iters = 2
         cfg.tma_copy_v_granu_elems = (
             cfg.tma_copy_kv_elements // cfg.tma_copy_v_stage_iters
         )
@@ -883,7 +887,12 @@ class FmhaTs:
                 1,
                 1,
                 cfg.num_tokens_per_page,
-                cfg.tma_copy_v_granu_inner // (2 if cfg.is_fp8_q_nvfp4_kv else 1),
+                (
+                    cfg.pv_n_per_cta
+                    if cfg.splits_v_by_tokens
+                    else cfg.tma_copy_v_granu_inner
+                )
+                // (2 if cfg.is_fp8_q_nvfp4_kv else 1),
             )
             tma_k_desc = cuda.create_tensor_map_tiled_from_view(
                 k_cute,

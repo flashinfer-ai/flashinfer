@@ -355,6 +355,10 @@ class SmemKVResource(MemoryResource):
             d_granu_inner = self.cfg.tma_copy_v_granu_inner
             d_iter_elems = self.cfg.tma_copy_v_granu_elems
             stage_iters = self.cfg.tma_copy_v_stage_iters
+            if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+                # Fetch both 64-column swizzle bands in one linear TMA per page.
+                d_granu_inner = self.cfg.pv_n_per_cta
+                stage_iters = 1
         else:
             d_granu_inner = self.cfg.tma_copy_kv_granu_inner
             d_iter_elems = self.cfg.tma_copy_kv_granu_elems
@@ -375,6 +379,9 @@ class SmemKVResource(MemoryResource):
                 rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
                 if cutlass.const_expr(is_v):
                     cta_column_offset = rank * self.cfg.pv_n_per_cta
+                    if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+                        pages_per_tile //= 2
+                        first_page += head_dim_stage_idx * pages_per_tile
                 elif cutlass.const_expr(not self.cfg.is_fp8_q_nvfp4_kv):
                     pages_per_tile //= 2
                     first_page += rank * pages_per_tile
@@ -473,6 +480,8 @@ class SmemKVResource(MemoryResource):
                                 )
                                 + cta_column_offset
                             )
+                            if cutlass.const_expr(is_v and self.cfg.splits_v_by_tokens):
+                                d_offset = cta_column_offset + i * d_granu_inner
                             smem_offset = Int32(
                                 i * d_iter_elems + local_page * page_d_elems
                             )
@@ -578,6 +587,7 @@ class SmemKVResource(MemoryResource):
         kv_tile_start: Int32,
         tile_offset: Constexpr[int],
         is_v: Constexpr[bool] = False,
+        head_dim_stage_idx: Constexpr[int] = 0,
     ) -> None:
         """Convert one linear TMA stage into the swizzled BF16 MMA operand."""
         src = cutlass.Pointer(
@@ -594,27 +604,14 @@ class SmemKVResource(MemoryResource):
         start = (
             kv_tile_start + stage_info.loop_offset + tile_offset
         ) * self.cfg.kv_tile_n
-        for packet in cutlass.range_constexpr(
-            self.cfg.tma_copy_kv_elements // (128 * 8)
-        ):
+        packets = self.cfg.tma_copy_kv_elements // (128 * 8)
+        raw = []
+        for packet in cutlass.range_constexpr(packets):
             offset = (packet * 128 + thread) * 8
-            words = (src + offset // 4).load(count=2, alignment=8)
-            if cutlass.const_expr(self.cfg.has_varlen or self.cfg.use_paged_kv):
-                row = (
-                    offset
-                    % self.cfg.tma_copy_kv_granu_elems
-                    // self.cfg.tma_copy_kv_granu_inner
-                )
-                if cutlass.const_expr(self.cfg.clusters_query_heads):
-                    if cutlass.const_expr(is_v):
-                        row = offset // self.cfg.pv_n_per_cta
-                    else:
-                        rank = cute.arch.make_warp_uniform(
-                            cute.arch.block_idx_in_cluster()
-                        )
-                        row += rank * self.cfg.kv_tile_rows_per_cta
-                if start + row >= seqlen_k:
-                    words = cutlass.vector.full([2], Int32(0), dtype=Int32)
+            raw.append((src + offset // 4).load(count=2, alignment=8))
+        for packet in cutlass.range_constexpr(packets):
+            offset = (packet * 128 + thread) * 8
+            words = raw[packet]
             # Convert eight E4M3 values as four packed pairs for one 128-bit store.
             packed = []
             for i in cutlass.range_constexpr(2):
@@ -622,11 +619,56 @@ class SmemKVResource(MemoryResource):
                 packed.append(e4m3x2_to_bf16x2(word))
                 packed.append(e4m3x2_to_bf16x2(word >> 16))
             values = cutlass.Vector.from_elements(tuple(packed), Int32)
+            if cutlass.const_expr(is_v and self.cfg.splits_v_by_tokens):
+                offset = self.v_swizzle_band_offset(offset)
             (dst + offset // 2).store_swizzled(
                 values, alignment=16, swizzle=pv_smem_swizzle(self.cfg)
             )
+        # Only the final partial tile needs padding cleanup. Each lane clears
+        # the same packets it stored, before publishing the converted stage.
+        if cutlass.const_expr(self.cfg.has_varlen or self.cfg.use_paged_kv):
+            if seqlen_k - start < self.cfg.kv_tile_n:
+                for packet in cutlass.range_constexpr(packets):
+                    offset = (packet * 128 + thread) * 8
+                    row = (
+                        offset
+                        % self.cfg.tma_copy_kv_granu_elems
+                        // self.cfg.tma_copy_kv_granu_inner
+                    )
+                    if cutlass.const_expr(self.cfg.clusters_query_heads):
+                        if cutlass.const_expr(is_v and self.cfg.splits_v_by_tokens):
+                            row = (
+                                offset // self.cfg.pv_n_per_cta
+                                + head_dim_stage_idx * self.cfg.kv_tile_rows_per_cta
+                            )
+                            offset = self.v_swizzle_band_offset(offset)
+                        elif cutlass.const_expr(is_v):
+                            row = offset // self.cfg.pv_n_per_cta
+                        else:
+                            rank = cute.arch.make_warp_uniform(
+                                cute.arch.block_idx_in_cluster()
+                            )
+                            row += rank * self.cfg.kv_tile_rows_per_cta
+                    if start + row >= seqlen_k:
+                        (dst + offset // 2).store_swizzled(
+                            cutlass.vector.full([4], Int32(0), dtype=Int32),
+                            alignment=16,
+                            swizzle=pv_smem_swizzle(self.cfg),
+                        )
         prims.fence_proxy(
             kind=prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta
+        )
+
+    @cute.jit
+    def v_swizzle_band_offset(self, offset: Int32) -> Int32:
+        """Map a raw 128-column row into the two BF16 MN-major swizzle bands."""
+        band_width = self.cfg.tma_copy_v_granu_inner
+        row = offset // self.cfg.pv_n_per_cta
+        col = offset % self.cfg.pv_n_per_cta
+        return (
+            col // band_width * self.cfg.tma_copy_v_granu_elems
+            + row * band_width
+            + col % band_width
         )
 
     @producer_work
@@ -1220,7 +1262,8 @@ def pv_smem_desc_offsets(cfg: FmhaConfig) -> SmemDescOffsets:
     """Return V descriptor leading and stride byte offsets for PV MMA."""
     if cfg.two_cta_umma:
         # One fragment of pv_n_per_cta columns per CTA.
-        return 0, cfg.tma_copy_v_granu_inner * cfg.v_mma_dtype.width
+        leading = cfg.tma_copy_v_bytes // 2 if cfg.splits_v_by_tokens else 0
+        return leading, cfg.tma_copy_v_granu_inner * cfg.v_mma_dtype.width
     leading_byte_offset = 0
     if cfg.tma_copy_v_iters != 1:
         tma_copy_v_iters = (

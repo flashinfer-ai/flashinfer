@@ -72,6 +72,11 @@ Plan with `q_dtype=torch.float8_e4m3fn`, `k_dtype=torch.uint8`, and the logical
 payload has width `D / 2` and both E4M3 scale tensors have width `D / 16`.
 K scales use linear token rows. V scales use TRT-LLM’s four-token interleave.
 
+After planning, use `flashinfer.fi_trace(wrapper.run, **run_kwargs)` to trace
+BF16 Q / FP8 KV with fixed, packed, or paged storage, or FP8 Q / NVFP4 KV
+with paged storage. For NVFP4, pass the same `kv_scale_factors` tuple in the
+same HND or NHD layout as for `run()`.
+
 On SM100, paged FP8 Q / NVFP4 KV uses native context for both HND and NHD,
 dense and causal masks, and plans with attention sinks. Q and KV capacities
 can differ. D128 uses one CTA; D256 requires an even head ratio, pages of at
@@ -203,7 +208,7 @@ Kernel notes (internal, not tunable):
 - No custom masks; Q and K share one dtype; paged plans reject INT8; MXFP8 needs fixed tensors and no window (not implemented).
 - Sage and VC-Attention run only dense fixed-length contiguous D128 plans; VC also needs `Hq == Hkv` and rejects SM107 (not implemented).
 - Extremely small effective QK scales, such as `softmax_scale=1e-38`, are outside the supported masking range (not implemented).
-- Context entry points are not registered with `fi_trace` (not implemented). SM107 is admitted but not measured (not yet validated).
+- SM107 is admitted but not measured (not yet validated).
 
 ## Source map
 

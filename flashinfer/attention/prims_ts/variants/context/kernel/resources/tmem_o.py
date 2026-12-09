@@ -440,7 +440,7 @@ class TmemOResource(MemoryResource):
                         self.cfg.pv_mma_tiler[1]
                         - head_dim_stage_idx * self.cfg.head_dim_per_stage_kv,
                     )
-                    if self.cfg.stage_kv_by_head_dim
+                    if self.cfg.stage_kv_by_head_dim and not self.cfg.splits_v_by_tokens
                     else self.cfg.pv_mma_tiler[1]
                 ),
                 m_dim=self.cfg.pv_mma_tiler[0] * self.cfg.cta_group_size,
@@ -558,6 +558,13 @@ class TmemOResource(MemoryResource):
             if cutlass.const_expr(self.cfg.stage_kv_by_head_dim):
                 tmem_ptr_o_stage = tmem_ptr_o.subview(head_dim_stage_start * pv_n_dim)
                 scale_d_stage = scale_d
+                if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+                    # Each V slice updates the full O tile with a different half of P.
+                    num_kphases_pv //= 2
+                    tmem_ptr_o_stage = tmem_ptr_o
+                    tmem_p_base += head_dim_stage_idx * num_kphases_pv * inc_tmem_p
+                    if cutlass.const_expr(head_dim_stage_idx != 0):
+                        scale_d_stage = True
                 for k_idx in cutlass.range_constexpr(num_kphases_pv):
                     dp = tmem_ptr_raw.subview(tmem_p_base + k_idx * inc_tmem_p)
                     increment = (inc_bytes_v * k_idx) >> 4

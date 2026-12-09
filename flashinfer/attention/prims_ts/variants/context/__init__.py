@@ -30,9 +30,7 @@ Causal windows are bottom-right aligned: for row ``q``, the inclusive right
 position is ``q + (S_kv - S_q)`` and ``window_left`` is measured from that
 position.
 
-PrimTS context entry points are intentionally excluded from ``fi_trace`` for
-now; unlike the decode APIs, their ``@flashinfer_experimental_api`` decorators do not
-register trace templates.
+Mixed-KV wrapper runs support ``fi_trace(wrapper.run, ...)`` after planning.
 """
 
 from dataclasses import dataclass, replace
@@ -55,6 +53,10 @@ from ..vc_attention import (
 )
 
 from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.trace.templates.attention import (
+    prims_ts_context_wrapper_trace_dispatch,
+    prims_ts_paged_context_wrapper_trace_dispatch,
+)
 from ...common.attention_args import (
     prepare_lse,
     validate_lse_mode,
@@ -385,7 +387,7 @@ class BatchPrefillTSWrapper:
             sage=sage_state,
         )
 
-    @flashinfer_experimental_api
+    @flashinfer_experimental_api(trace=prims_ts_context_wrapper_trace_dispatch)
     def run(
         self,
         q: torch.Tensor,
@@ -813,7 +815,7 @@ class BatchPrefillPagedTSWrapper:
             use_attention_sinks=use_attention_sinks,
         )
 
-    @flashinfer_experimental_api
+    @flashinfer_experimental_api(trace=prims_ts_paged_context_wrapper_trace_dispatch)
     def run(
         self,
         q: torch.Tensor,
