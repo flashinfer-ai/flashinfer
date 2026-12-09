@@ -133,7 +133,7 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S)
+kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -223,14 +223,14 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
     if (warp <= 3) {
         asm volatile("setmaxnreg.inc.sync.aligned.u32 240;");
         { // cons_main
-            long long q_row = (long long)row * 8192;
+            long long q_row = (long long)row * (long long)nh * 256;
             #pragma unroll
             for (int k = 0; k < 8; k++) {
                 int idx = tid + k * 128;
                 int m = idx >> 4;
                 int c = idx & 15;
                 int h = (m >> 4) * 8 + (m & 7);
-                bool qv = (m & 15) < 8;
+                bool qv = (m & 15) < 8 && h < nh;
                 unsigned int qsz = ((qv) ? 16 : 0);
                 long long qoff = ((qv) ? q_row + (long long)(h * 256 + c * 16) : 0);
                 asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
@@ -404,7 +404,7 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
             float ov[8];
             unsigned int ob[4];
             float inv = ((lrun > 0.0f) ? sc2s / lrun : 0.0f);
-            int out_row = (row * 32 + head) * 128;
+            int out_row = (row * nh + head) * 128;
             #pragma unroll
             for (int blk = 0; blk < 8; blk++) {
                 int I2o = blk >> 2;
@@ -420,7 +420,9 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                     ob[_lp] = *(uint32_t*)&_bf2;
                 }
                 int d0 = 128 * I2o + 16 * (2 * qd + eo) + 8 * hh;
-                reinterpret_cast<int4*>(out + (out_row + d0 / 2))[0] = reinterpret_cast<int4*>(ob)[0];
+                if (head < nh) {
+                    reinterpret_cast<int4*>(out + (out_row + d0 / 2))[0] = reinterpret_cast<int4*>(ob)[0];
+                }
             }
         }
     }

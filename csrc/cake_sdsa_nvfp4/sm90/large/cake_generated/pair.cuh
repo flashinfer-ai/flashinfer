@@ -142,7 +142,7 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S)
+kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -236,14 +236,16 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
     if (warp <= 3) {
         asm volatile("setmaxnreg.inc.sync.aligned.u32 240;");
         { // cons_main
-            long long q_row = (long long)rowA * 8192;
+            long long q_row = (long long)rowA * (long long)nh * 256;
             #pragma unroll
             for (int k = 0; k < 8; k++) {
                 int idx = tid + k * 128;
                 int m = idx >> 4;
                 int c = idx & 15;
-                asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(sQ_addr + (unsigned int)(c * 1024 + m * 16)), "l"(q + (q_row + (long long)(m * 256 + c * 16))));
+                bool qv = (m & 31) < nh;
+                long long qoff = ((qv) ? q_row + (long long)(((m >> 5) * nh + (m & 31)) * 256 + c * 16) : 0);
+                asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
+                    :: "r"(sQ_addr + (unsigned int)(c * 1024 + m * 16)), "l"(q + qoff), "r"(((qv) ? 16 : 0)));
             }
             asm volatile("cp.async.commit_group;");
             asm volatile("cp.async.wait_group 0;");
@@ -594,7 +596,7 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
             int vec_0 = vec0;
             float lrun_r_0 = lrun0;
             float inv_0 = ((lrun_r_0 > 0.0f) ? sc2s / lrun_r_0 : 0.0f);
-            int out_row_0 = (rowA * 32 + vec_0) * 128;
+            int out_row_0 = ((rowA + (vec_0 >> 5)) * nh + (vec_0 & 31)) * 128;
             #pragma unroll
             for (int blk_0 = 0; blk_0 < 8; blk_0++) {
                 int I2o_0 = blk_0 >> 2;
@@ -610,12 +612,14 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
                     ob[_lp] = *(uint32_t*)&_bf2;
                 }
                 int d0_0 = 128 * I2o_0 + 16 * (2 * qd + eo_0) + 8 * hh_0;
-                reinterpret_cast<int4*>(out + (out_row_0 + d0_0 / 2))[0] = reinterpret_cast<int4*>(ob)[0];
+                if ((vec_0 & 31) < nh) {
+                    reinterpret_cast<int4*>(out + (out_row_0 + d0_0 / 2))[0] = reinterpret_cast<int4*>(ob)[0];
+                }
             }
             int vec_1 = vec0 + 8;
             float lrun_r_1 = lrun1;
             float inv_1 = ((lrun_r_1 > 0.0f) ? sc2s / lrun_r_1 : 0.0f);
-            int out_row_1 = (rowA * 32 + vec_1) * 128;
+            int out_row_1 = ((rowA + (vec_1 >> 5)) * nh + (vec_1 & 31)) * 128;
             #pragma unroll
             for (int blk_1 = 0; blk_1 < 8; blk_1++) {
                 int I2o_1 = blk_1 >> 2;
@@ -631,7 +635,9 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
                     ob[_lp] = *(uint32_t*)&_bf2;
                 }
                 int d0_1 = 128 * I2o_1 + 16 * (2 * qd + eo_1) + 8 * hh_1;
-                reinterpret_cast<int4*>(out + (out_row_1 + d0_1 / 2))[0] = reinterpret_cast<int4*>(ob)[0];
+                if ((vec_1 & 31) < nh) {
+                    reinterpret_cast<int4*>(out + (out_row_1 + d0_1 / 2))[0] = reinterpret_cast<int4*>(ob)[0];
+                }
             }
         }
     }

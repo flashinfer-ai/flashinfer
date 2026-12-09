@@ -24,6 +24,8 @@ PAGE_BYTES = 2 * PAGE_SIZE * PAGE_ROW_BYTES  # [K data | K scales | V data | V s
 # The calls the cake kernels take: 32 query heads, Top-K 2048.
 _CAKE_HEADS = 32
 _CAKE_TOP_K = 2048
+# The sm90 kernels that also take fewer heads (tensor parallel shards), unpadded.
+_SM90_ANY_HEADS = (_cake.SMALL, _cake.LARGE)
 
 # The head of the workspace that must stay zero between calls: trtllm-gen's
 # multi-CTA counters, then the key bitmap of compact_nvfp4_kv_cache. Both kernels
@@ -85,9 +87,10 @@ def core_attention_nvfp4(
     trtllm-gen: the selected keys are converted to FP8 once per request
     (:func:`flashinfer.sdsa.token_sparse.compact_nvfp4_kv_cache`), then
     trtllm-gen token-sparse attention runs each row over its keys. Compute
-    capability 9.0 has no trtllm-gen: calls of fewer heads or a smaller
-    ``top_k`` run on its kernels padded to 32 heads and 2048 keys, and calls of
-    more raise ``ValueError``.
+    capability 9.0 has no trtllm-gen: its decode kernels take fewer heads as
+    they are; prefill chunks of fewer heads and calls of a smaller ``top_k``
+    run on its kernels padded to 32 heads and 2048 keys, and calls of more
+    raise ``ValueError``.
 
     Parameters
     ----------
@@ -114,8 +117,8 @@ def core_attention_nvfp4(
         every call leaves them zero. On compute capability 9.0 the prefill kernel
         converts each request's whole block-table row to FP8 (32 KB per page), so
         a request of ``max_pages`` pages needs ``max_pages * 32 KB`` of it; padded
-        calls (fewer than 32 heads or ``top_k`` below 2048) use the last 64 MB
-        for the padded rows.
+        calls (prefill chunks of fewer than 32 heads, or ``top_k`` below 2048)
+        use the last 64 MB for the padded rows.
     bmm1_scale : float
         The score scale: softmax scale times the query, K and NVFP4 global
         scales; positive.
@@ -294,12 +297,17 @@ def _route(
     if target == "sm90" and with_lse:
         raise ValueError("core_attention_nvfp4 does not support lse on Hopper")
     kernel = _cake.TRTLLM_GEN
-    # The cake kernels take 32 heads and Top-K 2048; other calls run on trtllm-gen.
-    if target is not None and num_heads == _CAKE_HEADS and top_k == _CAKE_TOP_K:
+    if (
+        target is not None
+        and top_k == _CAKE_TOP_K
+        and (num_heads == _CAKE_HEADS or (target == "sm90" and num_heads < _CAKE_HEADS))
+    ):
         if shared_block_table:
             kernel = _cake.select_kernel(target, 1, rows)
         else:
             kernel = _cake.select_kernel(target, rows // batch, batch, pages)
+        if num_heads < _CAKE_HEADS and kernel not in _SM90_ANY_HEADS:
+            kernel = _cake.TRTLLM_GEN  # sm90 prefill: padded below
     if shared_block_table and (target != "sm103" or kernel != _cake.MTP0):
         raise ValueError(
             "shared_block_table needs a one-row block_table, lse, and the Cake mtp0 kernel (sm103, 32 heads, top_k 2048)"

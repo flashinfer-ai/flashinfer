@@ -92,6 +92,7 @@ struct Params {
   float* mlpart;
   uint32_t* ulist;
   int rows, table_width, ngroups, log2s, range;
+  int nh;  // query heads (1-32); the MMA's other heads take a zero query and are not stored
   float c_scale, out_scale;
 };
 
@@ -354,10 +355,11 @@ DEVI void store_rows(const float (&o)[128], const Params& p, bool active, int qr
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int head = head0 + 8 * h;
+    if (head >= p.nh) continue;
     const float L = h ? L1 : L0;
     if (S == 1) {
       const float sc = p.out_scale / L;
-      __nv_bfloat16* dst = p.out + ((size_t)qrow * NH + head) * HD + 2 * q;
+      __nv_bfloat16* dst = p.out + ((size_t)qrow * p.nh + head) * HD + 2 * q;
 #pragma unroll
       for (int i = I0; i < I0 + NI; ++i) {
         __nv_bfloat162 v2 = __floats2bfloat162_rn(o[4 * i + 2 * h] * sc, o[4 * i + 2 * h + 1] * sc);
@@ -637,8 +639,8 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
       const int idx = it * 128 + ctid;
       const int mr = idx & 63, c = idx >> 6;
       const int lr = rbase + (mr >> 5), head = mr & 31;
-      const bool v = lr < nrows;
-      const uint8_t* src = v ? p.q + ((size_t)(row0 + lr) * NH + head) * HD + 16 * c : p.q;
+      const bool v = lr < nrows && head < p.nh;
+      const uint8_t* src = v ? p.q + ((size_t)(row0 + lr) * p.nh + head) * HD + 16 * c : p.q;
       cp16(qs + c * 1024 + (mr >> 3) * 128 + (mr & 7) * 16, src, v ? 16u : 0u);
     }
     cp_commit();
@@ -893,9 +895,9 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
 template <int S>
 __global__ void __launch_bounds__(64)
     merge_kernel(const float* __restrict__ opart, const float* __restrict__ mlpart,
-                 __nv_bfloat16* __restrict__ out, float out_scale) {
+                 __nv_bfloat16* __restrict__ out, float out_scale, int nh) {
   asm volatile("griddepcontrol.wait;" ::: "memory");
-  const int head = blockIdx.x & 31, row = blockIdx.x >> 5, t = threadIdx.x;
+  const int head = blockIdx.x % nh, row = blockIdx.x / nh, t = threadIdx.x;
   const size_t base = (size_t)row * S;
   float ms[S], ls[S];
   float4 v[S];
@@ -922,7 +924,7 @@ __global__ void __launch_bounds__(64)
   const float sc = out_scale / L;
   __nv_bfloat162 a = __floats2bfloat162_rn(acc.x * sc, acc.y * sc);
   __nv_bfloat162 c = __floats2bfloat162_rn(acc.z * sc, acc.w * sc);
-  reinterpret_cast<uint2*>(out + ((size_t)row * NH + head) * HD)[t] =
+  reinterpret_cast<uint2*>(out + ((size_t)row * nh + head) * HD)[t] =
       make_uint2(*reinterpret_cast<uint32_t*>(&a), *reinterpret_cast<uint32_t*>(&c));
 }
 
@@ -981,7 +983,7 @@ static void launch_attn(const sdsa::Params& p, int items, cudaStream_t stream) {
 }
 
 void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, void* out,
-                 uint32_t* scratch, int R, int B, int table_width, float bmm1, float bmm2,
+                 uint32_t* scratch, int R, int B, int table_width, int nh, float bmm1, float bmm2,
                  cudaStream_t stream) {
   using namespace sdsa;
   const int rows = R / B;
@@ -1004,6 +1006,7 @@ void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, v
   }
   p.ulist = pl.G > 2 ? scratch + off : nullptr;
   p.rows = rows;
+  p.nh = nh;
   p.table_width = table_width;
   p.ngroups = pl.ngroups;
   p.log2s = pl.log2s;
@@ -1020,7 +1023,7 @@ void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, v
   flashinfer::sdsa_nvfp4::CheckCuda(cudaGetLastError(), "small attention launch");
   if (S > 1) {
     cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(R * NH);
+    cfg.gridDim = dim3(R * nh);
     cfg.blockDim = dim3(64);
     cfg.dynamicSmemBytes = 0;
     cfg.stream = stream;
@@ -1033,19 +1036,19 @@ void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, v
     const float* ml = p.mlpart;
     switch (S) {
       case 2:
-        cudaLaunchKernelEx(&cfg, merge_kernel<2>, op, ml, p.out, p.out_scale);
+        cudaLaunchKernelEx(&cfg, merge_kernel<2>, op, ml, p.out, p.out_scale, nh);
         break;
       case 4:
-        cudaLaunchKernelEx(&cfg, merge_kernel<4>, op, ml, p.out, p.out_scale);
+        cudaLaunchKernelEx(&cfg, merge_kernel<4>, op, ml, p.out, p.out_scale, nh);
         break;
       case 8:
-        cudaLaunchKernelEx(&cfg, merge_kernel<8>, op, ml, p.out, p.out_scale);
+        cudaLaunchKernelEx(&cfg, merge_kernel<8>, op, ml, p.out, p.out_scale, nh);
         break;
       case 16:
-        cudaLaunchKernelEx(&cfg, merge_kernel<16>, op, ml, p.out, p.out_scale);
+        cudaLaunchKernelEx(&cfg, merge_kernel<16>, op, ml, p.out, p.out_scale, nh);
         break;
       default:
-        cudaLaunchKernelEx(&cfg, merge_kernel<32>, op, ml, p.out, p.out_scale);
+        cudaLaunchKernelEx(&cfg, merge_kernel<32>, op, ml, p.out, p.out_scale, nh);
         break;
     }
   }
