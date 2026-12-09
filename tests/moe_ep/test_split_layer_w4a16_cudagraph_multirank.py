@@ -3,7 +3,7 @@
 Launched via torchrun::
 
     torchrun --nproc_per_node=4 -m pytest \
-        tests/moe_ep/test_split_layer_w4a16_cudagraph_multirank.py -v -m "nvep and gpu_4"
+        tests/moe_ep/test_split_layer_w4a16_cudagraph_multirank.py -v -m "nvep and gpu_resources"
 
 ``test_split_layer_cudagraph_multirank.py`` captures the same layer with the
 *identity* inner kernel, which isolates the transport. This file captures the
@@ -36,7 +36,7 @@ from tests.moe_ep.test_helpers.w4a16_reference import assert_w4a16_bits
 
 pytestmark = [
     pytest.mark.nvep,
-    pytest.mark.gpu_4,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
     pytest.mark.skipif(
         not torch.cuda.is_available()
         or any(
@@ -212,7 +212,6 @@ def _make_tensors(rank):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 @pytest.mark.parametrize("backend", ["nccl_ep", "nixl_ep"])
 def test_w4a16_split_layer_chain_is_capturable(backend):
     """Capture dispatch -> NVFP4xBF16 MoE -> combine as one graph, then replay.
@@ -288,7 +287,6 @@ def test_w4a16_split_layer_chain_is_capturable(backend):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 # nixl_ep matters here specifically. Its graph-stable routing binding -- the
 # handle-owned cast buffer that update() funnels ids through -- is otherwise
 # untested: no other test rewrites topk_ids between replays, and the identity

@@ -22,8 +22,11 @@ from tests.comm.test_helpers.comm import (
 )
 
 
+pytestmark = pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4)
+
+
 class TestMNNVLUnsupportedPatterns:
-    """Test that MNNVL backend properly rejects unsupported fusion patterns."""
+    """Test that MNNVL rejects unsupported fusion patterns and scale layouts."""
 
     @pytest.fixture(autouse=True)
     def setup(self):
@@ -38,7 +41,6 @@ class TestMNNVLUnsupportedPatterns:
             max_token_num=128,
             hidden_dim=2880,
             dtype=torch.float16,
-            topology="single_node",
             gpus_per_node=self.gpus_per_node,
         )
 
@@ -61,14 +63,12 @@ class TestMNNVLUnsupportedPatterns:
     @pytest.mark.parametrize(
         "pattern",
         [
-            AllReduceFusionPattern.kARResidualRMSNormFP8Quant,
-            AllReduceFusionPattern.kARResidualRMSNormFP4Quant,
-            AllReduceFusionPattern.kARResidualRMSNormOutFP8Quant,
-            AllReduceFusionPattern.kARResidualRMSNormOutFP4Quant,
+            AllReduceFusionPattern.kMoEReductionARResidualRMSNorm,
+            AllReduceFusionPattern.kMoEFinalizeARResidualRMSNorm,
         ],
     )
-    def test_unsupported_quantization_patterns(self, pattern):
-        """Test that MNNVL rejects quantization fusion patterns."""
+    def test_unsupported_patterns(self, pattern):
+        """MoE reduction and finalize require another backend."""
         input_tensor, residual, rms_gamma = self._create_test_tensors()
 
         with pytest.raises(ValueError, match="does not support pattern"):
@@ -82,37 +82,25 @@ class TestMNNVLUnsupportedPatterns:
             )
 
     @pytest.mark.parametrize(
-        "layout_code",
+        "pattern",
         [
-            QuantizationSFLayout.LINEAR,
-            QuantizationSFLayout.SWIZZLED_128x4,
-            QuantizationSFLayout.SWIZZLED_8x4,
+            AllReduceFusionPattern.kARResidualRMSNormFP8Quant,
+            AllReduceFusionPattern.kARResidualRMSNormFP4Quant,
+            AllReduceFusionPattern.kARResidualRMSNormOutFP8Quant,
+            AllReduceFusionPattern.kARResidualRMSNormOutFP4Quant,
         ],
     )
-    def test_layout_code_not_supported(self, layout_code):
-        """Test that MNNVL rejects any layout_code specification."""
+    def test_layout_code_not_supported(self, pattern):
         input_tensor, residual, rms_gamma = self._create_test_tensors()
-
-        # Test with kAllReduce pattern
-        with pytest.raises(ValueError, match="does not support quantization fusion"):
+        with pytest.raises(ValueError, match="not SWIZZLED_8x4"):
             allreduce_fusion(
                 input=input_tensor,
                 workspace=self.workspace,
-                pattern=AllReduceFusionPattern.kAllReduce,
-                launch_with_pdl=True,
-                layout_code=layout_code,
-            )
-
-        # Test with kARResidualRMSNorm pattern
-        with pytest.raises(ValueError, match="does not support quantization fusion"):
-            allreduce_fusion(
-                input=input_tensor,
-                workspace=self.workspace,
-                pattern=AllReduceFusionPattern.kARResidualRMSNorm,
+                pattern=pattern,
                 launch_with_pdl=True,
                 residual_in=residual,
                 rms_gamma=rms_gamma,
-                layout_code=layout_code,
+                layout_code=QuantizationSFLayout.SWIZZLED_8x4,
             )
 
 
@@ -132,7 +120,6 @@ class TestMNNVLMissingRequiredParameters:
             max_token_num=128,
             hidden_dim=2880,
             dtype=torch.float16,
-            topology="single_node",
             gpus_per_node=self.gpus_per_node,
         )
 
@@ -202,9 +189,8 @@ class TestBufferSizeSufficient:
             max_token_num=self.max_token_num,
             hidden_dim=self.hidden_dim,
             dtype=self.dtype,
-            topology="single_node",
             gpus_per_node=self.gpus_per_node,
-            process_group=self.process_group,
+            group=self.process_group,
         )
 
         yield

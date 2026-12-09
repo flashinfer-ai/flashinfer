@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from flashinfer.jit.cute_dsl_core import _get_compile_arch
+from flashinfer.prims_ts.cutlass_dsl import clc_exit_cluster_barrier_required
 from flashinfer.prims_ts.utils import get_prims_ts_compile_options
 
 _DISK_MODULE_NAME = "prims_ts_moe_gemm"
@@ -72,7 +73,9 @@ class _CompiledGemm:
     prepare_descriptors: Any = None
 
 
-_COMPILED_GEMM_CACHE: dict[tuple[str, str, str, bool, int, str], _CompiledGemm] = {}
+_COMPILED_GEMM_CACHE: dict[
+    tuple[str, str, str, bool, bool, int, str], _CompiledGemm
+] = {}
 
 
 def clear_compiled_gemm_cache() -> None:
@@ -172,6 +175,7 @@ def _disk_kernel_name(cfg_hash: str, fc1_or_fc2: str, io: dict) -> str:
             # Read verbatim: the kernel and the compile entry point parse it
             # differently (line info, task-manager verification).
             "debug_checks": os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
+            "clc_exit_barrier": clc_exit_cluster_barrier_required(),
         },
         sort_keys=True,
     )
@@ -265,6 +269,7 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
         fc1_or_fc2,
         get_compile_options(),
         reencode_tma,
+        clc_exit_cluster_barrier_required(),
         device_index,
         compile_arch,
     )

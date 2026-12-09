@@ -770,7 +770,7 @@ EP_CASES = (
 )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind,wire,early,recipe", EP_CASES)
 def test_numerical_expert_parallel(kind, wire, early, recipe, request):
     import torch
@@ -869,7 +869,7 @@ def test_numerical_expert_parallel(kind, wire, early, recipe, request):
         moe_ep.finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("provider", ("legacy", "standard"))
 def test_numerical_expert_parallel_per_token_blackwell_only(provider, request):
     """Remote per-token scales are gathered independently of native pool rows."""
@@ -1053,7 +1053,7 @@ def _mxfp8_wire_reference(x, ids, scores, w13, w2, config, kind):
     return acc.bfloat16()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", ("mxfp8_e4m3", "mxfp8_e5m2"))
 def test_numerical_expert_parallel_blackwell_only_mxfp8_wire(kind, request):
     """Quantized return carriers publish the remote scale factors."""

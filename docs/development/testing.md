@@ -32,13 +32,133 @@ container or environment, not in a development environment you want unchanged.
 
 ### Scheduling and memory
 
-Scheduling markers apply to the whole source file:
+GPU requirements and isolation are independent. Declare physical GPUs and a
+launcher with the single `gpu_resources` marker:
 
-- `node_exclusive`: run alone across the allocation after parallel work, with
-  all GPUs visible. Use for multi-GPU requirements or host-memory OOM risk.
+```python
+@pytest.mark.parametrize("world_size", [
+    pytest.param(2, marks=pytest.mark.gpu_resources(count=2)),
+    pytest.param(4, marks=pytest.mark.gpu_resources(count=4)),
+])
+def test_collective(world_size):
+    ...  # One pytest parent starts its own ranks.
+```
+
+`launcher="self"` is the default and also permits multi-GPU work in one process.
+External launchers require an explicit rank count, for example
+`gpu_resources(count=4, launcher="torchrun", ranks=4)` or `launcher="mpi"`.
+GPU and rank counts are separate: ranks may intentionally share a device.
+The resource declaration replaces the older numbered GPU markers, which mixed
+physical-device and process-count requirements. Use `count=2` with the default
+self launcher for a single process accessing two devices; use an external
+launcher and `ranks` for a distributed group. Supported explicit single-GPU Gloo
+sharing retains its physical count of one independently of its rank count.
+`count` is the total number of distinct GPUs in the group. `nodes=(1,)` is the
+default placement. A declaration such as
+`gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))` permits either
+four GPUs on one host or one GPU on each of four hosts. Counts must divide
+evenly across supported node counts. Self-managed groups are single-node.
+Native local jobs select only declarations permitting one node.
+Optional `architecture=107` declares an exact compute capability; such batches
+set the matching CuTe DSL target and strict distributed-test environment, and
+skip unsupported architectures/CUDA versions before test setup.
+
+Requirements are per collected item. In files mixing host, single-GPU, and
+multi-GPU tests, mark only the cases that need extra devices; a module-wide
+GPU count also applies to otherwise unmarked host and single-GPU cases.
+Batches and logical units never mix
+incompatible resource declarations. Multi-GPU and externally launched batches
+run sequentially after ordinary workers drain, see only their reserved subset
+of the allocation, and retain their reservation through rank cleanup. An
+explicit one-GPU declaration also prevents sharing on that GPU. A declaration
+exceeding the allocation is reported as unavailable coverage; a capable declared
+case that skips for insufficient GPUs or a missing launcher fails.
+
+Isolation markers continue to apply to the whole source file:
+
+- `node_exclusive`: run alone across this allocation after parallel work. It
+  defaults to one GPU; additional devices require `gpu_resources`.
 - `gpu_exclusive`: run alone on the assigned GPU; other GPUs can keep working.
-- `host_memory_heavy`: prioritize this file and serialize its units with other
-  host-heavy work, while lighter files can overlap.
+- `host_memory_heavy`: prioritize and serialize this source with other host-heavy
+  work, while lighter work may overlap. This does not increase GPU visibility.
+
+The default worker count gives one worker per GPU. Sharing remains explicit:
+`--workers-per-gpu 2` (including the current H100 workflow) or a total `--workers`
+count greater than the allocation allows ordinary workers to share a device.
+Reservations are local to this coordinator, not host-wide locks against other
+jobs. Never widen the runner's allocation mask to obtain more GPUs.
+
+Direct pytest accepts `--gpu-resources-mode all|single|multi` to select cases
+using the same declarations. This only selects cases; it does not start ranks.
+A direct run skips a declared external group when its launcher is missing
+(or errors with `FAIL_ON_DISTRIBUTED_SKIP=1`). Native collection retains those
+requirements so the coordinator can start the declared group afterward.
+Native batches apply their node selection before strict launcher checks, so
+unselected distributed cases in the same file cannot reject a single-GPU batch.
+MPI world sizes are read from MPI launch variables as well as `WORLD_SIZE`.
+Rank artifact paths use the selected launcher's rank variables: MPI ranks take
+precedence over an inherited `RANK`, while torchrun retains its own `RANK`.
+
+The native runner accepts `--gpu-mode all|single|multi` (environment default:
+`UNIT_TEST_GPU_MODE`). `single` and `multi` partition declared distributed cases;
+`all` retains both in one lane. Plans freeze this choice and resource metadata;
+older schema manifests remain readable for reports but must be regenerated to
+resume. The dedicated multi-GPU wrapper discovers declarations throughout the
+requested test scope, retaining separate MegaMoE qualification commands.
+An explicit BI qualification scope belongs to that qualifier and is excluded
+from the native pass, so its distributed cases execute once. The wrapper passes
+the original scopes with `--exclude-test-path` for qualifier-owned files;
+discovery expansion does not consume the user-facing scope limit. The qualifier's
+single/multi split reads resource metadata rather than marker-name aliases.
+Internal CI selects `single` for ordinary unit-test jobs and `multi` for
+dedicated multi-GPU jobs. Both honor the requested test scope. A hardware/CUDA
+stream without a multi-GPU job has no multi-GPU coverage; the job role is
+independent of its hardware and CUDA version. Standalone native runs default
+to `all` unless configured otherwise.
+
+Static discovery reads marker declarations without importing test modules;
+collected metadata determines the actual cases and launchers. Keep declarations
+in the test source. The shared `gpu_cases` parameter helper is recognized too.
+Single mode rejects dynamically generated declarations that cannot be routed
+by discovery. Syntax/import failures are errors, not empty coverage.
+MPI flags come from `UNIT_TEST_MPI_PREFIX` (or the legacy
+`PYTEST_COMMAND_PREFIX`); torchrun uses `TORCHRUN_PREFIX`. Rank counts in those
+prefixes are replaced by the marker's declared rank count. Every expected rank must publish
+complete results; per-rank XML is retained and the logical verdict includes the
+worst rank outcome. Batch metadata records the declaration and assigned mask.
+
+For single-node self-spawning tests, use
+`tests.comm.test_helpers.distributed.file_rendezvous` and `run_processes`.
+The private FileStore path lives until all ranks stop; failures and timeouts
+terminate and reap peers. Do not select a TCPStore port by binding and closing
+a temporary socket. Multi-node groups require a reachable, retained store and
+cannot use a node-local file path. The migrated single-node communication suites
+use this helper; legacy unmarked tests still need a separate rendezvous audit.
+
+The multi-node wrapper discovers declarations permitting the current node
+count. CI launches one Slurm task per host and the executor joins those ranks;
+it does not invoke a nested torchrun or mpirun. This executor currently supports
+one GPU per rank, with one rank on each distinct host. MPI declarations require
+a matching MPI communicator, provided by Slurm PMI2 in internal CI. The pytest
+supervisor preserves Slurm's `PMI_FD` connection descriptor. Observed test
+outcomes and fallback JUnit XML are saved together in an atomic checkpoint
+before publishing an abort. On interruption, the supervisor restores both
+reports from that checkpoint; incomplete ranks retain their observed failures
+without claiming that unexecuted cases passed.
+
+Every task has a separate report directory on the shared report mount. The CI
+host can set one fresh `FLASHINFER_DISTRIBUTED_RUN_ID` for all tasks. Otherwise,
+the executor derives it from `SLURM_JOB_ID` (or `CI_JOB_ID`) and `SLURM_STEP_ID`;
+it rejects reuse. Rank exchanges under `distributed-<id>` compare
+collected node IDs/resource declarations and synchronize setup and verdicts.
+Different collection or skip decisions fail the group before peers can proceed.
+An abort or missing rank cannot produce complete coverage. Supervisors terminate
+and reap pytest process groups on peer failure, cancellation or deadline.
+`UNIT_TEST_DISTRIBUTED_STARTUP_TIMEOUT_SECONDS` bounds the initial collection
+exchange, including installation skew between ranks (default 1800 seconds).
+`UNIT_TEST_DISTRIBUTED_TIMEOUT_SECONDS` bounds subsequent peer waits (default 600 seconds);
+`UNIT_TEST_TIMEOUT_SECONDS` bounds each rank's complete run. Both local and
+cross-node reports retain the actual selected cases and outcomes.
 
 Host/GPU reservations are acquired together and cover setup through cleanup.
 Blocked units stay queued; workers can run other work or steal from another

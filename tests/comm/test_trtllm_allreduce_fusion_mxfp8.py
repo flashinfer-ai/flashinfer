@@ -13,6 +13,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import gpu_cases
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -373,7 +382,7 @@ def _multi_process(world_size, target, *args):
         mp.spawn(target, args=(world_size, *args, init_method), nprocs=world_size)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_trtllm_allreduce_fusion_mxfp8(world_size, dtype):
     if torch.cuda.device_count() < world_size:
@@ -384,6 +393,7 @@ def test_trtllm_allreduce_fusion_mxfp8(world_size, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.gpu_resources(count=2)
 def test_allreduce_fusion_mxfp8_unified_api(dtype):
     world_size = 2
     if torch.cuda.device_count() < world_size:
