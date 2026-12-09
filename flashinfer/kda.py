@@ -198,6 +198,7 @@ def recurrent_kda(
     correction_cache: Optional[torch.Tensor] = None,
     kg_cache: Optional[torch.Tensor] = None,
     cu_seqlens_host: Optional[Union[torch.Tensor, Sequence[int]]] = None,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Literal[
         "auto",
         "cute-dsl",
@@ -356,6 +357,10 @@ def recurrent_kda(
             with ``initial_state_source``.
         beta_is_logit (bool):
             If ``True``, apply sigmoid to ``beta`` inside the recurrent kernel.
+        verify_parents (Optional[torch.Tensor]):
+            State-updating spec decode only: int32 ``[N, 1+S]`` parent index of
+            each draft token for tree-structured drafts. See
+            :func:`flashinfer.kda_kernels.recurrent_kda.run_recurrent_kda`.
         disable_state_update (bool):
             Frozen / speculative-verify mode: compute outputs for up to 16
             tokens per sequence from the committed state and never write any
@@ -607,6 +612,7 @@ def recurrent_kda(
                 disable_state_update=disable_state_update,
                 correction_cache=correction_cache,
                 kg_cache=kg_cache,
+                verify_parents=verify_parents,
             ),
         )
     if backend == "cute-dsl-persistent":
@@ -628,6 +634,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -674,6 +681,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -719,6 +727,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -764,6 +773,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -802,6 +812,16 @@ def recurrent_kda(
         )
     if checkpoint_state_indices is not None and backend == "cake":
         raise ValueError("checkpoint_state_indices is supported only by CuTe DSL")
+    if verify_parents is not None and (
+        num_spec_tokens is None
+        or disable_state_update
+        or backend not in ("auto", "cute-dsl")
+    ):
+        raise ValueError(
+            "verify_parents requires state-updating spec decode "
+            "(num_spec_tokens set, disable_state_update=False) "
+            "on backend 'auto' or 'cute-dsl'"
+        )
 
     if (correction_cache is not None or kg_cache is not None) and (
         not disable_state_update
@@ -856,6 +876,7 @@ def recurrent_kda(
             disable_state_update=disable_state_update,
             correction_cache=correction_cache,
             kg_cache=kg_cache,
+            verify_parents=verify_parents,
             backend=backend,
         )
 
@@ -1363,6 +1384,7 @@ def recurrent_kda(
         disable_state_update=disable_state_update,
         correction_cache=correction_cache,
         kg_cache=kg_cache,
+        verify_parents=verify_parents,
         backend=backend,
     )
 
