@@ -325,20 +325,19 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     // (the activation dtype for bf16/fp16 activations, bf16 for MXFP8-scaled e4m3 activations),
     // the unfused finalize accumulates in fp32 and stores fp32 without the final rounding, and
     // finalize fusion is off because that epilogue writes the native type. Biases are read in the
-    // native type. Supported: bf16/fp16 activations without a quantized-activation mode, and
-    // e4m3 activations with MXFP8 activation scaling.
+    // native type. Supported: bf16/fp16 activations with weights of the same dtype, and e4m3
+    // activations with MXFP8 activation scaling.
     bool const fp32_output = mOutputDtype == dl_float32;
     mGemmOutputDtype = mOutputDtype;
     if (fp32_output) {
       bool const half_activations =
           mActivationDtype == dl_bfloat16 || mActivationDtype == dl_float16;
-      bool const plain_weights = mWeightDtype == dl_bfloat16 || mWeightDtype == dl_float16 ||
-                                 mWeightDtype == dl_float8_e4m3fn;
-      bool const plain_runner = half_activations && plain_weights && !mUseDeepSeekFP8BlockScaling &&
-                                !mUseW4GroupScaling && !mUseMxfp8ActScaling;
+      bool const plain_runner = half_activations && mWeightDtype == mActivationDtype &&
+                                !mUseDeepSeekFP8BlockScaling && !mUseW4GroupScaling &&
+                                !mUseMxfp8ActScaling;
       TVM_FFI_ICHECK(plain_runner || isWMxfp8AMxfp8Quant())
-          << "float32 output is supported for bfloat16/float16 activations without a quantized-"
-             "activation mode and for float8_e4m3fn activations with MXFP8 activation scaling; got "
+          << "float32 output is supported for bfloat16/float16 activations with weights of the "
+             "same dtype and for float8_e4m3fn activations with MXFP8 activation scaling; got "
              "activation "
           << DLDataTypeToString(mActivationDtype) << ", weight "
           << DLDataTypeToString(mWeightDtype);

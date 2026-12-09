@@ -442,7 +442,8 @@ __global__ void fusedBuildExpertMapsSortFirstTokenKernel(
   int64_t const num_live_tokens =
       num_active_tokens_ptr == nullptr
           ? num_tokens
-          : min(num_tokens, static_cast<int64_t>(*num_active_tokens_ptr));
+          : max(static_cast<int64_t>(0),
+                min(num_tokens, static_cast<int64_t>(*num_active_tokens_ptr)));
   bool is_valid_token = token < num_live_tokens;
 
 // build expert map
@@ -695,7 +696,8 @@ __global__ void blockExpertPrefixSumKernel(
   int64_t const num_live_tokens =
       num_active_tokens_ptr == nullptr
           ? num_tokens
-          : min(num_tokens, static_cast<int64_t>(*num_active_tokens_ptr));
+          : max(static_cast<int64_t>(0),
+                min(num_tokens, static_cast<int64_t>(*num_active_tokens_ptr)));
   int expanded_token_id = -1;
   if (token_id < num_live_tokens) {
     for (int i = 0; i < num_experts_per_token; i++) {
@@ -2259,9 +2261,11 @@ __global__ void finalizeMoeRoutingKernel(
   // Rows at or beyond the device token count hold no token: they are neither read nor written, so
   // the launcher sizes the grid by the SM count instead of the host-side buffer rows. The count is
   // written by an earlier kernel, so it is read after the PDL wait like every other input.
-  int64_t const num_live_rows = num_active_tokens_ptr == nullptr
-                                    ? num_rows
-                                    : min(num_rows, static_cast<int64_t>(*num_active_tokens_ptr));
+  int64_t const num_live_rows =
+      num_active_tokens_ptr == nullptr
+          ? num_rows
+          : max(static_cast<int64_t>(0),
+                min(num_rows, static_cast<int64_t>(*num_active_tokens_ptr)));
 
   for (int64_t original_row = blockIdx.x; original_row < num_live_rows; original_row += gridDim.x) {
     auto* reduced_row_ptr_v =

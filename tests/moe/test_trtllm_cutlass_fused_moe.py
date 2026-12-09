@@ -5659,25 +5659,26 @@ _NAT_HIDDEN, _NAT_INTER, _NAT_EXPERTS, _NAT_TOP_K = 256, 256, 8, 2
 
 
 def _num_active_tokens_case(
-    num_rows, num_active, *, seed=0, ep_size=2, ep_rank=1, bias=False
+    num_rows,
+    num_active,
+    *,
+    seed=0,
+    ep_size=2,
+    ep_rank=1,
+    bias=False,
+    dtype=torch.bfloat16,
 ):
-    """A bf16 expert-parallel case for the device token count. Rows at or beyond ``num_active``
+    """An expert-parallel case for the device token count. Rows at or beyond ``num_active``
     carry stale routing ids that name a local expert, so a kernel that reads them does extra
     work and writes those rows. The last live row routes only to the other rank's experts, so
     the finalize has to handle a live token without a local expert."""
     torch.manual_seed(seed)
     local = _NAT_EXPERTS // ep_size
-    x = torch.randn(num_rows, _NAT_HIDDEN, dtype=torch.bfloat16, device="cuda") / 5
+    x = torch.randn(num_rows, _NAT_HIDDEN, dtype=dtype, device="cuda") / 5
     w31 = (
-        torch.randn(
-            local, 2 * _NAT_INTER, _NAT_HIDDEN, dtype=torch.bfloat16, device="cuda"
-        )
-        / 5
+        torch.randn(local, 2 * _NAT_INTER, _NAT_HIDDEN, dtype=dtype, device="cuda") / 5
     )
-    w2 = (
-        torch.randn(local, _NAT_HIDDEN, _NAT_INTER, dtype=torch.bfloat16, device="cuda")
-        / 5
-    )
+    w2 = torch.randn(local, _NAT_HIDDEN, _NAT_INTER, dtype=dtype, device="cuda") / 5
     router_logits = torch.randn(
         num_rows, _NAT_EXPERTS, dtype=torch.float32, device="cuda"
     )
@@ -5691,10 +5692,10 @@ def _num_active_tokens_case(
     kwargs = dict(quant_scales=None, ep_size=ep_size, ep_rank=ep_rank)
     if bias:
         kwargs["fc1_expert_biases"] = (
-            torch.randn(local, 2 * _NAT_INTER, dtype=torch.bfloat16, device="cuda") / 5
+            torch.randn(local, 2 * _NAT_INTER, dtype=dtype, device="cuda") / 5
         )
         kwargs["fc2_expert_biases"] = (
-            torch.randn(local, _NAT_HIDDEN, dtype=torch.bfloat16, device="cuda") / 5
+            torch.randn(local, _NAT_HIDDEN, dtype=dtype, device="cuda") / 5
         )
     return dict(
         x=x,
@@ -5733,19 +5734,18 @@ def _nat_bounded(case, output_dtype, **overrides):
 
 
 def _nat_reference(case, **overrides):
-    """The unbounded kernel on the live prefix alone, bf16, unfused finalize, pre-filled."""
-    n = case["num_active"]
-    out = torch.full((n, _NAT_HIDDEN), _NAT_FILL, dtype=torch.bfloat16, device="cuda")
-    return _nat_call(
-        case, torch.bfloat16, out, rows=n, use_fused_finalize=False, **overrides
-    )
+    """The unbounded kernel on the live prefix alone, in the case's dtype, unfused finalize,
+    pre-filled."""
+    n, dtype = case["num_active"], case["x"].dtype
+    out = torch.full((n, _NAT_HIDDEN), _NAT_FILL, dtype=dtype, device="cuda")
+    return _nat_call(case, dtype, out, rows=n, use_fused_finalize=False, **overrides)
 
 
 def _nat_check(case, out, ref, *, enable_alltoall=False):
     """The contract: live rows match the unbounded kernel, rows past the count are untouched,
     and a live row without a local expert is zeroed (left alone under all-to-all)."""
     n = case["num_active"]
-    torch.testing.assert_close(out[:n].to(torch.bfloat16), ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out[:n].to(ref.dtype), ref, rtol=1e-2, atol=1e-2)
     assert torch.equal(out[n:], torch.full_like(out[n:], _NAT_FILL)), (
         "rows past the count written"
     )
@@ -5753,27 +5753,30 @@ def _nat_check(case, out, ref, *, enable_alltoall=False):
     assert torch.equal(out[n - 1], torch.full_like(out[n - 1], expected))
 
 
-@pytest.mark.parametrize("num_rows,num_active", [(128, 50), (512, 300)])
+@pytest.mark.parametrize(
+    "num_rows,num_active,dtype",
+    [(128, 50, torch.bfloat16), (512, 300, torch.bfloat16), (128, 50, torch.float16)],
+)
 @pytest.mark.parametrize("enable_alltoall", [False, True])
 @pytest.mark.parametrize("bias", [False, True])
 @_CUTLASS_MOE_ARCH_SKIP
-def test_moe_num_active_tokens(num_rows, num_active, enable_alltoall, bias):
+def test_moe_num_active_tokens(num_rows, num_active, dtype, enable_alltoall, bias):
     """Rows at or beyond ``num_active_tokens`` are ignored (stale routing ids included) and left
-    untouched, the live rows match the unbounded kernel, and the fp32 output is the bf16 output's
-    accumulation before its final rounding: both bounded calls take the default tactic and the
-    unfused finalize. (128, 50) takes the fused single-block expert-map prologue, (512, 300) the
-    three-step one. Biases are read in the GEMM dtype for both output dtypes."""
-    case = _num_active_tokens_case(num_rows, num_active, bias=bias)
+    untouched, the live rows match the unbounded kernel, and the fp32 output is the bf16 or fp16
+    output's accumulation before its final rounding: both bounded calls take the default tactic
+    and the unfused finalize. (128, 50) takes the fused single-block expert-map prologue,
+    (512, 300) the three-step one. Biases are read in the GEMM dtype for both output dtypes."""
+    case = _num_active_tokens_case(num_rows, num_active, bias=bias, dtype=dtype)
     ref = _nat_reference(case, enable_alltoall=enable_alltoall, profile_ids=[-1, -1])
-    out_bf16 = _nat_bounded(
-        case, torch.bfloat16, enable_alltoall=enable_alltoall, profile_ids=[-1, -1]
+    out_half = _nat_bounded(
+        case, dtype, enable_alltoall=enable_alltoall, profile_ids=[-1, -1]
     )
     out_fp32 = _nat_bounded(
         case, torch.float32, enable_alltoall=enable_alltoall, profile_ids=[-1, -1]
     )
-    _nat_check(case, out_bf16, ref, enable_alltoall=enable_alltoall)
+    _nat_check(case, out_half, ref, enable_alltoall=enable_alltoall)
     _nat_check(case, out_fp32, ref, enable_alltoall=enable_alltoall)
-    assert torch.equal(out_fp32[:num_active].to(torch.bfloat16), out_bf16[:num_active])
+    assert torch.equal(out_fp32[:num_active].to(dtype), out_half[:num_active])
 
 
 @_CUTLASS_MOE_ARCH_SKIP
@@ -5967,15 +5970,16 @@ def test_moe_num_active_tokens_mxfp8_fp32_output():
 def test_moe_num_active_tokens_zero(ep_size):
     """A zero count is a legitimate step (a rank without live tokens inside a replayed graph): the
     kernels run with no local row and leave the output untouched, on a single rank as on an
-    expert-parallel one. The grouped GEMMs take their problem shapes from the device offsets, so
-    no padding is involved."""
+    expert-parallel one. A negative count is clamped to zero. The grouped GEMMs take their
+    problem shapes from the device offsets, so no padding is involved."""
     case = _num_active_tokens_case(128, 1, ep_size=ep_size, ep_rank=ep_size - 1)
-    case["count"].fill_(0)
     case["num_active"] = 0
-    for output_dtype in (torch.bfloat16, torch.float32):
-        out = _nat_bounded(case, output_dtype, profile_ids=[-1, -1])
-        torch.cuda.synchronize()
-        assert torch.equal(out, torch.full_like(out, _NAT_FILL))
+    for count in (0, -5):
+        case["count"].fill_(count)
+        for output_dtype in (torch.bfloat16, torch.float32):
+            out = _nat_bounded(case, output_dtype, profile_ids=[-1, -1])
+            torch.cuda.synchronize()
+            assert torch.equal(out, torch.full_like(out, _NAT_FILL))
 
 
 @_CUTLASS_MOE_ARCH_SKIP

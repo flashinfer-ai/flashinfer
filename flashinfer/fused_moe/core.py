@@ -1612,10 +1612,9 @@ def cutlass_fused_moe(
     output_dtype : torch.dtype
         Dtype of ``output`` after finalization: ``torch.bfloat16``, ``torch.float16``, or
         ``torch.float32`` for the finalize's fp32 accumulation without the final rounding.
-        fp32 is supported for bfloat16/float16 activations with weights of the same dtype,
-        bfloat16 activations with float8_e4m3fn weights, and float8_e4m3fn activations with
-        ``use_mxfp8_act_scaling=True``; it forces the unfused finalize (see ``use_fused_finalize``)
-        and leaves the biases in the GEMM dtype.
+        fp32 is supported for bfloat16/float16 activations with weights of the same dtype and
+        for float8_e4m3fn activations with ``use_mxfp8_act_scaling=True``; it forces the unfused
+        finalize (see ``use_fused_finalize``) and leaves the biases in the GEMM dtype.
 
     quant_scales : List[torch.Tensor]
         Quantization scales for the operation.
@@ -1705,12 +1704,13 @@ def cutlass_fused_moe(
     num_active_tokens : Optional[torch.Tensor] = None
         Device int32 scalar: the number of leading rows of ``input`` that hold tokens. Rows at or
         beyond it are ignored by the expert routing (their ``token_selected_experts`` may be
-        stale) and are not written to ``output``, and the finalize runs a persistent grid sized
-        by the SM count instead of one block per row. Use it when a CUDA graph is captured over a
-        fixed-size buffer whose live prefix changes from step to step. ``None`` treats every row
-        as live. CUTLASS backend only: ``backend="cake"`` does not take it, and it is not
-        supported in ``min_latency_mode`` or with ``use_deepseek_fp8_block_scale``. The count
-        requires the unfused finalize:
+        stale) and are not written to ``output``: they keep the caller's values, and are
+        uninitialized when ``output`` is allocated internally. The finalize runs a persistent
+        grid sized by the SM count instead of one block per row. Use it when a CUDA graph is
+        captured over a fixed-size buffer whose live prefix changes from step to step. ``None``
+        treats every row as live. CUTLASS backend only: ``backend="cake"`` does not take it, and
+        it is not supported in ``min_latency_mode`` or with ``use_deepseek_fp8_block_scale``. The
+        count requires the unfused finalize:
         ``use_fused_finalize`` resolves to False (an explicit True raises), and a pre-allocated
         workspace must be sized with ``use_fused_finalize=False``.
 
