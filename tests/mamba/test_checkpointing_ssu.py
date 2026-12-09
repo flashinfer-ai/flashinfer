@@ -6150,6 +6150,7 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, mode, flus
     row's root path, starting from the state after the cached rows.  The ring
     appends and the state write must equal those of the chain run: all T rows
     are appended, and a flush step writes the state after the cached rows only.
+    Bits above a row's own bit and a missing own bit must change nothing.
     """
     nheads, head_dim, d_state, ngroups = _CONFIGS[0]
     max_window, pad_slot_id = 16, -1
@@ -6286,6 +6287,11 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, mode, flus
         _comb_tree_mask(batch, T) if tree == "comb" else _random_tree_mask(batch, T, T)
     )
     tree_out = _run(tree_mask.to(device))
+    own = torch.tensor([1 << t for t in range(T)], dtype=torch.int32)
+    for name, got in _run(((tree_mask | -2 * own) ^ own).to(device)).items():
+        torch.testing.assert_close(
+            got, tree_out[name], rtol=0, atol=0, msg=f"stray mask bits changed {name}"
+        )
     for name in chain:
         if name != "out":
             torch.testing.assert_close(
@@ -6334,6 +6340,109 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, mode, flus
                 atol=1.6 if quantized else 5e-1,
                 msg=f"row {t} (root path {path}) of sequence {b}",
             )
+
+
+@pytest.mark.parametrize("algorithm", ["monolith", "two-kernel"])
+def test_checkpointing_ssu_tree_mask_multistep(algorithm):
+    """The ``tree_mask`` caller contract over 12 tree steps, flushes included.
+
+    After each step the test accepts the root path of a random node, moves its
+    ring rows into chain order, counts them in ``prev_num_accepted_tokens`` and
+    advances ``ring_start`` on a flush, as the docstring asks of the caller.
+    Every accepted row must match ``selective_state_update`` run on the accepted
+    history.
+    """
+    nheads, head_dim, d_state, ngroups = _CONFIGS[0]
+    batch, T, max_window, num_steps = 2, 8, 16, 12
+    device = "cuda"
+    dtype = torch.bfloat16
+
+    torch.manual_seed(42)
+    A = repeat(
+        -torch.rand(nheads, device=device) - 0.5, "h -> h p n", p=head_dim, n=d_state
+    )
+    dt_bias = repeat(
+        torch.randn(nheads, device=device, dtype=dtype), "h -> h p", p=head_dim
+    )
+    D = repeat(torch.randn(nheads, device=device, dtype=dtype), "h -> h p", p=head_dim)
+    state = torch.randn(batch, nheads, head_dim, d_state, device=device, dtype=dtype)
+    ref_state = state.float()  # a copy, updated in place along the accepted rows
+    x_cache, B_cache, dt_cache, ring_start = _make_ring_caches(
+        batch, nheads, ngroups, head_dim, d_state, max_window, T, dtype, device
+    )
+    ring_len = x_cache.shape[2]
+    num_accepted = torch.zeros(batch, device=device, dtype=torch.int32)
+    gen = torch.Generator().manual_seed(0)
+    flushes = 0
+    for step in range(num_steps):
+        x = torch.randn(batch, T, nheads, head_dim, device=device, dtype=dtype)
+        dt_base = torch.randn(batch, T, nheads, device=device, dtype=dtype)
+        B = torch.randn(batch, T, ngroups, d_state, device=device, dtype=dtype)
+        C = torch.randn(batch, T, ngroups, d_state, device=device, dtype=dtype)
+        tree_mask = _random_tree_mask(batch, T, seed=step)
+        out = torch.empty_like(x)
+        checkpointing_ssu(
+            state,
+            x_cache,
+            B_cache,
+            dt_cache,
+            ring_start,
+            num_accepted,
+            x=x,
+            dt=repeat(dt_base, "b t h -> b t h p", p=head_dim),
+            A=A,
+            B=B,
+            C=C,
+            out=out,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            tree_mask=tree_mask.to(device),
+            **(
+                _two_kernel_scratch(batch, nheads, T, max_window, dtype, device)
+                if algorithm == "two-kernel"
+                else {"algorithm": algorithm}
+            ),
+        )
+
+        for b, leaf in enumerate(torch.randint(T, (batch,), generator=gen).tolist()):
+            path = [c for c in range(T) if (int(tree_mask[b, leaf]) >> c) & 1]
+            ref_out = torch.empty(
+                1, len(path), nheads, head_dim, device=device, dtype=dtype
+            )
+            selective_state_update(
+                ref_state[b : b + 1],
+                x[b : b + 1, path],
+                repeat(dt_base[b : b + 1, path], "b t h -> b t h p", p=head_dim),
+                A,
+                B[b : b + 1, path],
+                C[b : b + 1, path],
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=True,
+                out=ref_out,
+            )
+            torch.testing.assert_close(
+                out[b, path],
+                ref_out[0],
+                rtol=2e-2,
+                atol=5e-1,
+                msg=f"step {step}, sequence {b}, accepted path {path}",
+            )
+            # The caller's commit: the step appended its rows from ring row
+            # start + cached; the accepted rows move to the first len(path).
+            cached = int(num_accepted[b])
+            base = int(ring_start[b]) + cached
+            src = (base + torch.tensor(path, device=device)) % ring_len
+            dst = (base + torch.arange(len(path), device=device)) % ring_len
+            for cache in (x_cache, B_cache, dt_cache):
+                cache[b, :, dst] = cache[b, :, src]
+            if cached + T > max_window:  # the step flushed its cached rows
+                ring_start[b] = base % ring_len
+                cached = 0
+                flushes += 1
+            num_accepted[b] = cached + len(path)
+    assert flushes >= 2, "the steps must include flushes"
 
 
 @pytest.mark.parametrize(

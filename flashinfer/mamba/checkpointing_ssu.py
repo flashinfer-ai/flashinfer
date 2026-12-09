@@ -915,9 +915,11 @@ def checkpointing_ssu(
         new rows.  Before the next call, the caller moves the ring rows of
         the accepted path into chain order at the start of this step's
         appended rows and counts them in ``prev_num_accepted_tokens``.  The
-        kernel does not check that the mask is ancestor-closed or that row
-        ``t`` has bit ``t``: a malformed mask gives wrong outputs (possibly
-        inf), not an error.  The 32-bit mask covers the kernel limit
+        kernel reads only bits ``0..t-1`` of ``tree_mask[b, t]`` and takes bit
+        ``t`` as set, but it does not check that the mask is ancestor-closed:
+        such a mask gives wrong outputs, not an error.  As on the chain path, a
+        NaN or inf in the ``x`` of any new row, a rejected branch included,
+        reaches the outputs of all rows.  The 32-bit mask covers the kernel limit
         T <= max_window <= 16.  Not supported with ``cu_seqlens``.  Like
         ``dt``, the mask is read before the PDL wait, so with ``enable_pdl``
         it must not come from the upstream kernel.  A tree mask compiles its

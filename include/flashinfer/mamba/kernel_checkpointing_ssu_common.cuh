@@ -535,15 +535,19 @@ struct has_decay<T, std::void_t<decltype(std::declval<T&>().decay[0])>> : std::t
 }  // namespace detail
 
 // Draft-tree ancestor mask of new row `lane` (0 for lanes past seq_len): bit c
-// is set iff new row c is row `lane` or one of its ancestors.  Only TREE_MASK
-// modules call this (the host refuses tree masks under varlen, so seq indexes
-// the (batch, NPREDICTED) mask directly).  Like dt, the mask is read before the
-// PDL wait: it must not be produced by the immediately preceding kernel.
+// is set iff new row c is row `lane` or one of its ancestors.  Bits above `lane`
+// are dropped and bit `lane` is set, so a stray high bit or a missing own bit
+// cannot reach the output.  Only TREE_MASK modules call this (the host refuses
+// tree masks under varlen, so seq indexes the (batch, NPREDICTED) mask
+// directly).  Like dt, the mask is read before the PDL wait: it must not be
+// produced by the immediately preceding kernel.
 template <int NPREDICTED>
 __device__ __forceinline__ uint32_t load_tree_mask_row(CheckpointingSsuParams const& params,
                                                        int seq, int lane, int seq_len) {
+  if (lane >= seq_len) return 0u;
   auto const* __restrict__ tree_mask = reinterpret_cast<uint32_t const*>(params.tree_mask);
-  return (lane < seq_len) ? __ldg(&tree_mask[(int64_t)seq * NPREDICTED + lane]) : 0u;
+  uint32_t const own = 1u << lane;
+  return (__ldg(&tree_mask[(int64_t)seq * NPREDICTED + lane]) & (own - 1u)) | own;
 }
 
 // Steps of an inclusive scan over n lanes: ceil(log2(n)).
