@@ -2,7 +2,7 @@
 
 Launched via torchrun:
     torchrun --nproc_per_node=4 -m pytest \
-        tests/moe_ep/test_moe_ep_cudagraph_multirank.py -v -m "nvep and gpu_4"
+        tests/moe_ep/test_moe_ep_cudagraph_multirank.py -v -m "nvep and gpu_resources"
 
 This is the test ``Handle.update()`` exists for. Creating a Handle per forward
 cannot be captured: a graph records the device pointers it sees, so a handle
@@ -27,6 +27,8 @@ import os
 from datetime import timedelta
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
 
 _PG_TIMEOUT = timedelta(minutes=60)
 
@@ -160,7 +162,7 @@ class _Rig:
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("algo_name", ["low_latency", "high_throughput"])
 def test_round_trip_is_capturable_with_a_persistent_handle(algo_name):
     """Capture update+dispatch+combine, then replay it across changed routing.

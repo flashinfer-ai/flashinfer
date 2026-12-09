@@ -1,7 +1,7 @@
 """Multi-rank fused-launch tests for MoEEpMegaLayer (sm100_bf16_mxfp8_bf16_cutedsl).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_bf16_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_4 and arch_blackwell"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_bf16_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_resources and arch_blackwell"
 """
 
 from __future__ import annotations
@@ -491,7 +491,7 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
 
 
 @cuda_13_required
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_bf16_mxfp8_cutedsl_mega_layer_matches_reference():
     _require_cuda()
@@ -503,7 +503,7 @@ def test_moe_ep_bf16_mxfp8_cutedsl_mega_layer_matches_reference():
 
 
 @cuda_13_required
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_bf16_mxfp8_cutedsl_mega_layer_persistent_finalize():
     _require_cuda()
@@ -522,7 +522,7 @@ def test_moe_ep_bf16_mxfp8_cutedsl_mega_layer_persistent_finalize():
 
 
 @cuda_13_required
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("persistent_requested", [False, True])
 def test_moe_ep_bf16_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce(
@@ -545,7 +545,7 @@ def test_moe_ep_bf16_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce(
 
 
 @cuda_13_required
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("in_kernel_fc2_reduce", [False, True])
 def test_moe_ep_bf16_mxfp8_cutedsl_mega_multirank_torch_oracle(in_kernel_fc2_reduce):

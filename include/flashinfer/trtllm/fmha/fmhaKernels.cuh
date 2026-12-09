@@ -462,7 +462,8 @@ class TllmGenFmhaKernel {
     }
 
     int32_t totalNumCtas = 0;
-    if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, totalNumCtas)) {
+    if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, allowMultiWaveKvSplit,
+                                totalNumCtas)) {
       return false;
     }
 
@@ -529,7 +530,8 @@ class TllmGenFmhaKernel {
         FLASHINFER_CHECK(!selectKernelParams.mSelectNewKernel,
                          "trtllm-gen kernel selection did not converge after CgaSmemReduction "
                          "fallback to GmemReduction.");
-        if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, totalNumCtas)) {
+        if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, allowMultiWaveKvSplit,
+                                    totalNumCtas)) {
           return false;
         }
         // Rebuild kernelParams: setKernelParams uses kernelMeta (TMA descriptors, tile shapes)
@@ -562,16 +564,24 @@ class TllmGenFmhaKernel {
     return true;
   }
 
-  // Checks that the partials of a multi-wave KV split fit in the scratch. Partial stats are
-  // max(SMs, CTAs) x stepQ float2 and partial O is CTAs x stepQ x headDimPerCtaV (x2 for 2CtaMma)
-  // elements of 2 bytes (fmhaReduction.cu). The scratch capacity is taken after the LSE buffer and
-  // alignment, so they are not subtracted here. Products are checked in 64 bits before any
-  // narrowing. totalNumCtas is the CTA count to size the partial stats for: 0 (stock layout)
-  // unless the multi-wave rule changed the split.
+  // Checks that the split-KV partials fit in the scratch. Partial stats are max(SMs, CTAs) x stepQ
+  // float2 for a multi-wave split and SMs x stepQ float2 for the stock split (the stock layout of
+  // setKernelParams), and partial O is CTAs x stepQ x headDimPerCtaV (x2 for 2CtaMma) elements of
+  // 2 bytes (fmhaReduction.cu). The scratch capacity is taken after the LSE buffer and alignment,
+  // so they are not subtracted here. Products are checked in 64 bits before any narrowing.
+  // totalNumCtas is the CTA count to size the partial stats for: 0 (stock layout) unless the
+  // multi-wave rule changed the split. A split that does not fit returns false while
+  // allowMultiWaveKvSplit is set, so run() selects again with the stock rule. The stock split
+  // writes partials only with a GMEM reduction; the scratch is the rest of the workspace buffer,
+  // so a stock split that does not fit raises.
   bool fitsMultiCtasKvScratch(RunnerParams const& params, KernelMeta const& kernelMeta,
-                              CtaLaunchParams const& ctaLaunchParams, int32_t& totalNumCtas) const {
+                              CtaLaunchParams const& ctaLaunchParams, bool allowMultiWaveKvSplit,
+                              int32_t& totalNumCtas) const {
     totalNumCtas = 0;
-    if (!ctaLaunchParams.mMultiWaveKvSplit) {
+    bool const multiWave = ctaLaunchParams.mMultiWaveKvSplit;
+    auto const multiCtasKvMode = static_cast<MultiCtasKvMode>(kernelMeta.mMultiCtasKvMode);
+    if (!multiWave && !isGmemReduction(multiCtasKvMode) &&
+        !isGmemReductionWithSeparateKernel(multiCtasKvMode)) {
       return true;
     }
     // acc *= x; false on int64 overflow. Written without __builtin_mul_overflow, which
@@ -583,21 +593,37 @@ class TllmGenFmhaKernel {
       acc *= x;
       return true;
     };
+    // bytes stays -1 if a product overflows int64.
     int64_t numCtas = ctaLaunchParams.mNumCtasX;
-    if (!mulTo(numCtas, ctaLaunchParams.mNumCtasY) || !mulTo(numCtas, ctaLaunchParams.mNumCtasZ) ||
-        numCtas > INT32_MAX) {
-      return false;
+    int64_t bytes = -1;
+    if (mulTo(numCtas, ctaLaunchParams.mNumCtasY) && mulTo(numCtas, ctaLaunchParams.mNumCtasZ) &&
+        numCtas <= INT32_MAX) {
+      int64_t statsBytes = multiWave ? std::max<int64_t>(params.mMultiProcessorCount, numCtas)
+                                     : params.mMultiProcessorCount;
+      int64_t partialOBytes = numCtas;
+      if (mulTo(statsBytes, kernelMeta.mStepQ) && mulTo(statsBytes, sizeof(float2)) &&
+          mulTo(partialOBytes, kernelMeta.mStepQ) &&
+          mulTo(partialOBytes, kernelMeta.mHeadDimPerCtaV) &&
+          mulTo(partialOBytes, kernelMeta.m2CtaMma ? 2 : 1) &&
+          mulTo(partialOBytes, /*bytesPerPartialElt=*/2) &&
+          statsBytes <= INT64_MAX - partialOBytes) {
+        bytes = statsBytes + partialOBytes;
+      }
     }
-    int64_t statsBytes = std::max<int64_t>(params.mMultiProcessorCount, numCtas);
-    int64_t partialOBytes = numCtas;
-    int64_t bytes = 0;
-    if (!mulTo(statsBytes, kernelMeta.mStepQ) || !mulTo(statsBytes, sizeof(float2)) ||
-        !mulTo(partialOBytes, kernelMeta.mStepQ) ||
-        !mulTo(partialOBytes, kernelMeta.mHeadDimPerCtaV) ||
-        !mulTo(partialOBytes, kernelMeta.m2CtaMma ? 2 : 1) ||
-        !mulTo(partialOBytes, /*bytesPerPartialElt=*/2) || statsBytes > INT64_MAX - partialOBytes ||
-        static_cast<uint64_t>(bytes = statsBytes + partialOBytes) >
-            params.mMultiCtasKvScratchBytes) {
+    bool const fits = bytes >= 0 && static_cast<uint64_t>(bytes) <= params.mMultiCtasKvScratchBytes;
+    if (!multiWave) {
+      if (!fits && !allowMultiWaveKvSplit) {
+        std::ostringstream oss;
+        oss << "Buffer overflow when allocating memory for trtllm_gen_scratch_workspace (the "
+               "split-KV partials of "
+            << numCtas << " CTAs) with size " << bytes << ", but only "
+            << params.mMultiCtasKvScratchBytes
+            << " bytes available in AlignedAllocator. Increase the workspace buffer size.";
+        FLASHINFER_ERROR(oss.str());
+      }
+      return fits;
+    }
+    if (!fits) {
       return false;
     }
     totalNumCtas = static_cast<int32_t>(numCtas);

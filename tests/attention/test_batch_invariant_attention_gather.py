@@ -652,6 +652,24 @@ def test_gather_sliding_window(D, page, window_left, launches):
 
 @needs_device
 @pytest.mark.parametrize("D,page", SHAPES)
+def test_gather_sliding_window_ignores_nan_pages_before_the_window(D, page, launches):
+    """NaN K and V in every page before a request's window (flashinfer#10195): the window-start tile reads keys before the window,
+    and their V rows are zeroed on the gather body and on the box path, so output and LSE keep the bits of the clean cache."""
+    kv = [1000, 1201, 2000, 601, 129, 5000]
+    pr = _problem(kv, 16, 8, D, page, seed=81)
+    for window_left in (127, 600):
+        lo = [max(0, n - 1 - window_left) for n in kv]
+        # a NaN page between the window-start tile's first key and the window's first key, in most requests
+        assert sum(x // page * page > x // 128 * 128 for x in lo) >= 4
+        bad = base._nan_before(pr, lo)
+        for body in ("gather", "swaps"):
+            want = launches.run(body, _decode, pr, window_left=window_left, **LSE)
+            got = launches.run(body, _decode, bad, window_left=window_left, **LSE)
+            launches.same(got, want, f"{body}, window {window_left}", kv)
+
+
+@needs_device
+@pytest.mark.parametrize("D,page", SHAPES)
 @pytest.mark.parametrize("with_sinks", [False, True], ids=["plain", "sinks"])
 def test_gather_requests_without_keys(D, page, with_sinks, launches):
     """Requests without keys in a batch on the gather body: zeros and an LSE of ``-inf`` (with sinks: of the sink alone),

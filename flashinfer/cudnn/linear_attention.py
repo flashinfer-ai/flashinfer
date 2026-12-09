@@ -1201,8 +1201,9 @@ def cudnn_recurrent_kda(
     ordinary multi-token prefill subset: no speculative decode,
     no ``initial_state_source``, no state checkpoints.
 
-    Requires cudnn-frontend 1.31.0+ with the ``cutedsl`` extra. Everything else
-    the engine decides for itself.
+    Requires cudnn-frontend 1.31.0+ with the ``cutedsl`` extra. The wrapper
+    also refuses ``use_gate_in_kernel`` without ``lower_bound`` (see
+    ``lower_bound``); everything else the engine decides for itself.
 
     Parameters
     ----------
@@ -1238,6 +1239,10 @@ def cudnn_recurrent_kda(
         Read ``beta`` as logits and apply the sigmoid in the kernel.
     lower_bound : float, optional
         Safe-gate lower bound, forwarded as cuDNN's ``gate_lower_bound``.
+        Required with ``use_gate_in_kernel``: cuDNN's in-kernel KDA gate is
+        ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`` and has no
+        unbounded ``-exp(A_log) * softplus(g + dt_bias)`` form, so ``None``
+        raises ``ValueError``.
     cu_seqlens : torch.Tensor
         ``[num_seqs + 1]`` int32 or int64. Required.
     initial_state, output_state : torch.Tensor, optional
@@ -1277,6 +1282,15 @@ def cudnn_recurrent_kda(
     if use_gate_in_kernel and (A_log is None or dt_bias is None):
         raise ValueError(
             "cudnn_recurrent_kda: use_gate_in_kernel requires both A_log and dt_bias"
+        )
+    if use_gate_in_kernel and lower_bound is None:
+        raise ValueError(
+            "cudnn_recurrent_kda: use_gate_in_kernel requires a lower_bound: "
+            "cuDNN's in-kernel KDA gate is lower_bound * sigmoid(exp(A_log) * "
+            "(g + dt_bias)) and has no unbounded -exp(A_log) * softplus(g + dt_bias) "
+            "form. To keep the softplus gate, pass it precomputed in log space "
+            "as g with use_gate_in_kernel=False; pass a negative lower_bound "
+            "only for a model that uses the bounded sigmoid gate."
         )
 
     out_shape = tuple(v.shape)

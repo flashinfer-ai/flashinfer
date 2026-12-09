@@ -1,7 +1,7 @@
 """Multi-rank smoke + correctness tests for MoEEpMegaLayer (sm90_fp8_fp8_bf16_pull_cutedsl).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm90_pull_fp8_mega_multirank.py -v -m "gpu_4 and arch_hopper"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm90_pull_fp8_mega_multirank.py -v -m "gpu_resources and arch_hopper"
 
 Requires Hopper (exactly sm_90), >=4 GPUs, and CuTeDSL runtime deps
 (``nvidia-cutlass-dsl[cu13]``, ``nvshmem4py-cu13``).  Kernels ship in-tree under
@@ -679,7 +679,7 @@ def _run_mega_layer(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
 def test_moe_ep_sm90_pull_fp8_mega_layer_matches_reference(fp8_scale_mode):
@@ -697,7 +697,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_matches_reference(fp8_scale_mode):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_fp8_mega_layer_swap_ab_matches_reference():
     """Swap-AB geometry ((256, 32, 128) token-N tile) on the per_tensor mode."""
@@ -717,7 +717,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_swap_ab_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,token_back_mode",
@@ -753,7 +753,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_token_back_matches_reference(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab,token_back_mode,dispatch_pull_rotate",
@@ -797,7 +797,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,combine_format",
@@ -836,7 +836,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("swap_ab", [False, True])
 @pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
@@ -861,7 +861,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_canonical_fc1_weights(fp8_scale_mode, s
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("rank_dedup", ["dispatch", "both"])
 @pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
@@ -885,7 +885,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_rank_dedup(fp8_scale_mode, rank_dedup):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("combine_format", ["bf16", "32e4m3xe8m0"])
 def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back_small_hidden(
@@ -921,7 +921,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back_small_hidden(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "active_dispatch_warps,dispatch_pull_batch", [(2, None), (4, None), (2, 2)]
@@ -955,7 +955,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_active_dispatch_warps(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab,dispatch_pull",
@@ -999,7 +999,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_fold_producer_warps(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("cluster_shape_mnk", [(1, 1, 1), (2, 2, 1)])
 def test_moe_ep_sm90_pull_fp8_mega_layer_blockwise_coop_n256(cluster_shape_mnk):
@@ -1030,7 +1030,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_blockwise_coop_n256(cluster_shape_mnk):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "case",
@@ -1116,7 +1116,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_recalibrated_heuristic_rows(case):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "case",
@@ -1173,7 +1173,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_tail_split_pairs(case):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
 def test_moe_ep_sm90_pull_fp8_mega_layer_graph_replay(fp8_scale_mode):
@@ -1200,7 +1200,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_graph_replay(fp8_scale_mode):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "case",
@@ -1258,7 +1258,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_swapab_token_tile_8(case):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_multi_waiter():
     """Dispatch dedup with several local rows per source token.
@@ -1285,7 +1285,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_multi_waiter():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_fp8_mega_layer_prestaged_inputs_matches_reference():
     """Pre-staged FP8 activations + blockwise fp32 scales through MoEEpTensors."""
@@ -1302,7 +1302,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_prestaged_inputs_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_fp8_mega_layer_in_kernel_fc2_reduce():
     """In-flight top-k combine (``in_kernel_fc2_reduce=True``) for SM90 FP8.
@@ -1637,7 +1637,7 @@ def _run_mega_torch_oracle(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab",
@@ -1710,7 +1710,7 @@ def test_sm90_pull_fp8_mega_kernel_is_registered():
     assert kernel.kernel_name() == "sm90_fp8_fp8_bf16_pull_cutedsl"
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab",
@@ -1739,7 +1739,7 @@ def test_moe_ep_sm90_pull_fp8_mega_multirank_generate_c(fp8_scale_mode, swap_ab)
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "fp8_scale_mode,swap_ab,active_dispatch_warps",

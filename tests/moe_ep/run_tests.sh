@@ -58,7 +58,7 @@ PY="${PYTHON:-python}"
 TORCHRUN="${TORCHRUN:-torchrun}"
 NPROC_MULTIRANK="${NPROC_MULTIRANK:-4}"
 NPROC_SMOKE="${NPROC_SMOKE:-4}"
-# NOTE: no --confcutdir. The moe_ep pytest hooks (--backend option, nvep/gpu_*/
+# NOTE: no --confcutdir. The moe_ep pytest hooks (--backend option, nvep/gpu_resources/
 # arch_blackwell markers, env/GPU/arch auto-skips) live in the root
 # tests/conftest.py. Cutting conftest discovery at tests/moe_ep would drop them
 # and break --backend / marker-based selection below.
@@ -218,30 +218,30 @@ run_multirank() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_layer_multirank.py -v \
-    -m "nvep and gpu_4" --backend=nccl_ep || rc=1
+    --gpu-resources-mode multi -m "nvep and gpu_resources" --backend=nccl_ep || rc=1
 
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_split_kernels.py -v \
-    -m "nvep and gpu_4" --backend=nccl_ep || rc=1
+    --gpu-resources-mode multi -m "nvep and gpu_resources" --backend=nccl_ep || rc=1
 
   # CUDA-graph capture of the split path (Handle.update). nccl_ep only --
   # nixl_ep has no update()/InitHandle split to capture.
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_cudagraph_multirank.py -v \
-    -m "nvep and gpu_4" || rc=1
+    --gpu-resources-mode multi -m "nvep and gpu_resources" || rc=1
 
   if have_nixl_ep; then
     "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
       "${MOE_EP_PYTEST_FLAGS[@]}" \
       tests/moe_ep/test_moe_ep_layer_multirank.py -v \
-      -m "nvep and gpu_4" --backend=nixl_ep || rc=1
+      --gpu-resources-mode multi -m "nvep and gpu_resources" --backend=nixl_ep || rc=1
 
     "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
       "${MOE_EP_PYTEST_FLAGS[@]}" \
       tests/moe_ep/test_split_kernels.py -v \
-      -m "nvep and gpu_4" --backend=nixl_ep || rc=1
+      --gpu-resources-mode multi -m "nvep and gpu_resources" --backend=nixl_ep || rc=1
   else
     echo "nixl_ep not built; skipping NIXL multirank (rebuild with BUILD_NIXL_EP=1 pip install -e .)"
   fi
@@ -256,7 +256,7 @@ run_split_path_correctness_bf16() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_CORRECTNESS}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_compute_correctness.py -v \
-    -m "nvep and gpu_4 and arch_blackwell" --backend=nccl_ep
+    --gpu-resources-mode multi -m "nvep and gpu_resources and arch_blackwell" --backend=nccl_ep
 }
 
 run_split_path_correctness_nvfp4() {
@@ -266,7 +266,7 @@ run_split_path_correctness_nvfp4() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_CORRECTNESS}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_compute_correctness_nvfp4.py -v \
-    -m "nvep and gpu_4 and arch_blackwell" --backend=nccl_ep
+    --gpu-resources-mode multi -m "nvep and gpu_resources and arch_blackwell" --backend=nccl_ep
 }
 
 run_split_path_correctness_ht() {
@@ -276,7 +276,7 @@ run_split_path_correctness_ht() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_CORRECTNESS}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_ht_correctness.py -v \
-    -m "nvep and gpu_4 and arch_blackwell" --backend=nccl_ep
+    --gpu-resources-mode multi -m "nvep and gpu_resources and arch_blackwell" --backend=nccl_ep
 }
 
 # Single-GPU torch-oracle correctness: every compute path (split trtllm
@@ -356,13 +356,13 @@ run_mega() {
     tests/moe_ep/test_moe_ep_mxfp8_cutedsl_mega_multirank.py \
     tests/moe_ep/test_moe_ep_bf16_mxfp8_cutedsl_mega_multirank.py \
     tests/moe_ep/test_mega_native_topk_reduce_multirank.py -v \
-    -m "gpu_4 and arch_blackwell" || rc=1
+    --gpu-resources-mode multi -m "gpu_resources and arch_blackwell" || rc=1
 
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_mega_cuda_graph_multirank.py -v \
     -k "tail_reset_multirank_graph or sparse_dispatch_graph or sparse_to_dense_graph or blackwell_genphase_graph" \
-    -m "gpu_2 and arch_blackwell" || rc=1
+    --gpu-resources-mode multi -m "gpu_resources and arch_blackwell" || rc=1
 
   MEGA_NO_DIST=1 "${TORCHRUN}" --nproc_per_node=1 -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
@@ -416,7 +416,7 @@ for device in range(nproc):
   fi
   "${TORCHRUN}" "${launch[@]}" --nproc_per_node="${nproc}" \
     -m pytest "${MOE_EP_PYTEST_FLAGS[@]}" \
-    tests/moe_ep/test_moe_ep_bf16_rank_major_cuda_multirank.py -v -m gpu_8
+    tests/moe_ep/test_moe_ep_bf16_rank_major_cuda_multirank.py -v --gpu-resources-mode multi -m gpu_resources
 }
 
 # Single-GPU Rubin oracle and kernel-boundary tests.
@@ -442,11 +442,11 @@ run_mega_sm90() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_sm90_pull_fp8_mega_multirank.py -v \
-    -m "gpu_4 and arch_hopper" || rc=1
+    --gpu-resources-mode multi -m "gpu_resources and arch_hopper" || rc=1
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_sm90_pull_bf16_mega_multirank.py -v \
-    -m "gpu_4 and arch_hopper" || rc=1
+    --gpu-resources-mode multi -m "gpu_resources and arch_hopper" || rc=1
   return "${rc}"
 }
 
@@ -478,7 +478,7 @@ run_mega_sm107() {
     tests/moe_ep/test_moe_ep_sm107_block_scaled_mega_multirank.py -v \
     tests/moe_ep/test_sm107_routing_graph_multirank.py \
     tests/moe_ep/test_sm107_shared_expert.py \
-    -m "gpu_2 and arch_rubin"
+    --gpu-resources-mode multi -m "gpu_resources and arch_rubin"
 }
 
 # 2-GPU Hopper push-style FP8 (sm90_fp8_fp8_bf16_push_cuda) kernel + backend.
@@ -517,7 +517,7 @@ run_mega_sm120() {
   "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
     "${MOE_EP_PYTEST_FLAGS[@]}" \
     tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v \
-    -m "gpu_4 and arch_sm120"
+    --gpu-resources-mode multi -m "gpu_resources and arch_sm120"
 }
 
 # 4- or 8-GPU Blackwell-consumer sm120_mxfp4_mxfp8_bf16_cake persistent
@@ -538,7 +538,7 @@ run_mega_sm120_cake() {
     tests/moe_ep/test_moe_ep_sm120_w4a8_cake_eplb.py; do
     "${TORCHRUN}" --nproc_per_node="${NPROC_CAKE_SM120}" -m pytest \
       "${MOE_EP_PYTEST_FLAGS[@]}" "${test_file}" -v \
-      -m "gpu_4 and arch_sm120" || rc=1
+      --gpu-resources-mode multi -m "gpu_resources and arch_sm120" || rc=1
   done
   return "${rc}"
 }
@@ -561,7 +561,7 @@ run_ft() {
     "${TORCHRUN}" --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
       "${MOE_EP_PYTEST_FLAGS[@]}" \
       tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \
-      -m "nvep and gpu_4" --backend="${backend}" || rc=1
+      --gpu-resources-mode multi -m "nvep and gpu_resources" --backend="${backend}" || rc=1
 
     local out
     out="$("${TORCHRUN}" --nproc_per_node="${NPROC_SMOKE}" --max-restarts=0 \

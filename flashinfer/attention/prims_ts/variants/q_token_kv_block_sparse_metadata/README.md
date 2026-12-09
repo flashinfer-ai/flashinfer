@@ -56,14 +56,14 @@ out = wrapper.run(q, (k, v), block_table, indexer_block_ids, seq_lens=seq_lens)
 
 | Feature | Support |
 | --- | --- |
-| GPU | SM100a, SM103a, SM107a; PDL handoff on SM90 and newer |
+| GPU | SM100a, SM103a, SM107a; PDL handoff under `enable_pdl` (default on where supported) |
 | Q | Packed `[total_q, Hq, D]` with Int32 `qo_indptr` routes, or fixed `[B, Nq, G, Hq, D]` (plan `batch_size = B * Nq`) |
 | Indexer IDs | Int32 `indexer_block_ids` `[total_q, block_topk]` (shared pattern, default) or `[total_q, Hkv, block_topk]`, last dim contiguous |
-| K/V cache | Separate HND `(K, V)`, each `[num_pages, Hkv, page_size, D]`; dense Int32 `block_table[num_requests, max_storage_pages]` |
+| K/V cache | Separate HND `(K, V)` `[num_pages, Hkv, page_size, D]` or transposed NHD views (NVFP4 `prims/` supports both compact HND and compact NHD); dense Int32 `block_table[num_requests, max_storage_pages]` |
 | `kv_block_size` | 4, 8, 16, 32, 64, 128 (semantic indexer block) |
 | `page_size` | Positive multiple of 4; blocks may cross pages, resolved per fragment of `gcd(kv_block_size, page_size)` tokens |
 | Head dim | 64, 128, 192, 256 |
-| Dtypes | Matching FP16 or BF16 Q/K/V/O; FP8-E4M3 Q/K/V with FP16/BF16 O; D256 NVFP4 K/V (`torch.uint8`) with BF16 or FP8 Q and BF16 O |
+| Dtypes | Matching FP16 or BF16 Q/K/V/O; FP8-E4M3 Q/K/V with FP16/BF16 O; D256 NVFP4 K/V (`torch.uint8`) with BF16 or FP8 Q and BF16 O; D256 BF16 Q with FP8-E4M3 K/V and BF16 O |
 | `group_size` G | 1-8, 16, 32 with `G * Hq/Hkv <= 128`; G16/G32 need packed Q and fragments of at most 16 tokens |
 | Mask | Causal, no sliding window |
 | Tiles | KV128; Swaps up to Q32 rows, Keeps Q64/Q128 |
@@ -75,7 +75,35 @@ NVFP4 K/V comes as `[pages, Hkv, page_size, D/2]` with
 FP8 MMA on K/V rounded to E4M3. A transform task converts NVFP4 into TMEM
 (Swaps) or into SMEM K/V tiles (Keeps). The policy takes Keeps for BF16 Q,
 for G > 8 or more than 32 rows per KV head, and for FP8 Q with G >= 5 or more
-than 16 rows.
+than 16 rows. Calls that satisfy the full eligibility rules in
+[`supports_nvfp4_prims`](prims/config.py) (including BF16 Q, D256 NVFP4 K/V,
+`kv_block_size = 4`, `page_size % 4 == 0`, compact HND or NHD, and
+`count_current_block_in_topk = True` for direct G1) dispatch from
+[`decode/launch.py`](../decode/launch.py) to the dedicated 16-warp `tcgen05`
+kernel in [`prims/`](prims/README.md); ineligible calls fall back to the
+`TaskManager` decode kernel. For split-KV launches, the launcher selects
+in-kernel Cluster-DSMEM (`S = 2..8`, and `S = 16` for direct G1), adaptive
+water-filling, or ordinary 1-pass L2 reduction (for eligible `S > 8` up to
+`32`); non-split launches write outputs directly without a reducer.
+
+D256 also accepts FP8 E4M3 K/V (`torch.float8_e4m3fn`, separate HND caches
+`[pages, Hkv, page_size, D]`, no `kv_scale_factors`) with BF16 Q and BF16
+output. E4M3 is the second transform-KV storage dtype: every E4M3 value is a
+BF16 value, so the task expands each 128-channel E4M3 band of a KV128 tile
+(the loader's SW128 band layout, 16 KB) into one BF16 D128-band SMEM stage of
+the Keeps recipe, and QK and PV run the BF16 route's MMAs with FP32
+accumulation. The sparse policy takes the one-instance Keeps recipe for it,
+as for BF16 Q over NVFP4. Against the BF16 route over the upcast cache the
+result is bit-identical where that route takes the same recipe (more than
+`SWAPS_MAX_ROWS_D256` = 16 Q rows per KV head). With fewer rows that route
+takes a Swaps recipe, which rounds intermediate values differently: about
+half the output elements then differ, by at most two BF16 ulps of the largest
+output in the measured geometries, and both results are about equally close
+to the FP32 reference. The caller composes per-tensor FP8 dequantization scales as for FP8
+Q/K/V: the K scale multiplies `sm_scale`, the V scale is `v_scale`. The
+combination is qualified for fixed queries of at most 64 Q rows per KV head
+(one Q64 Keeps tile); FP16 Q, other head dimensions, packed queries and wider
+groups are refused by `plan()`.
 
 ## Lifecycle and ownership
 
@@ -119,14 +147,24 @@ sequenceDiagram
   participant A as Decode attention kernel
   participant R as Split-KV reducer
   H->>M: indexer IDs, block_table, request IDs, positions
-  Note over M: one CTA per route, G1 skips this kernel
+  Note over M: one CTA per route, G1 skips this kernel; wait for the preceding grid
   M->>M: write page locators, memberships, seq lens to workspace
-  M-->>A: griddepcontrol.launch_dependents after last store
+  M-->>A: griddepcontrol.launch_dependents after the per-route stores
+  Note over M: with a longest-first route order, the last CTA then writes it
   Note over A: init barriers, SMEM, TMEM, then wait
   A->>A: read metadata, attend
   A-->>R: release after task completion and TMEM teardown
   Note over R: init, then wait before reading partials
 ```
+
+With `enable_pdl`
+([programmatic dependent launch](../../docs/runtime_contract.md#programmatic-dependent-launch)),
+the metadata kernel, attention and the split-KV reducer are programmatic
+dependent launches; `enable_pdl=False` keeps them in stream order. The
+metadata kernel waits for the preceding grid before reading its inputs, and
+attention's wait covers every metadata store, including a route order the last
+metadata CTA writes after its release. The standalone metadata builders launch
+without PDL unless the caller passes `enable_pdl`.
 
 G1 routes resolve selected blocks, the causal tail and physical locators
 inside attention, with no metadata launch. G2 and wider routes union at most
@@ -158,6 +196,7 @@ tile. Nonsplit grids larger than one wave use the CLC persistent scheduler.
 flowchart TD
   API["__init__.py"] --> META["metadata.py"]
   API --> DPLAN["../decode/plan.py"]
+  DPLAN --> PRIMS["prims/ (NVFP4 direct kernels)"]
   META --> GRP["grouping.py"]
   GRP --> POL["selection.py"]
   META --> JIT["flashinfer/jit/q_token_kv_block_sparse_metadata.py"]
@@ -176,6 +215,7 @@ flowchart TD
 | [`prims_ts_q_token_kv_block_sparse_metadata.cu`](../../../../../csrc/prims_ts_q_token_kv_block_sparse_metadata.cu) | TVM-FFI host entry points that check geometry and call the launchers |
 | [`q_token_kv_block_sparse_metadata.cuh`](../../../../../include/flashinfer/attention/prims_ts/q_token_kv_block_sparse_metadata.cuh) | Metadata kernels, their launchers and the PDL release |
 | [`direct_sparse_metadata.py`](../decode/kernel/device/direct_sparse_metadata.py) | G1 metadata resolved inside attention |
+| [`prims/`](prims/README.md) | Direct CuTe-DSL + primitives NVFP4 attention kernels (`config.py`, `ptx_intrinsics.py`, `kv_loader.py`, `kv_transform.py`, `split_kv_reduce.py`, `nvfp4_tcgen05_kernel.py`, `launch.py`) |
 
 ## Tests
 
