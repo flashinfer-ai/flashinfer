@@ -36,10 +36,10 @@ def _visible_nvml_handles(pynvml) -> list:
     either NVML indices or ``GPU-``/``MIG-`` UUIDs, and CUDA drops the first
     entry it cannot resolve together with everything after it.
 
-    Without ``CUDA_VISIBLE_DEVICES`` the NVML order is used. That matches CUDA
-    for ``CUDA_DEVICE_ORDER=PCI_BUS_ID``; under the default ``FASTEST_FIRST``
-    the order can differ on heterogeneous hosts, but the set of devices — all
-    that :attr:`CompilationContext.TARGET_CUDA_ARCHS` needs — is the same.
+    Numeric entries, and the order without ``CUDA_VISIBLE_DEVICES``, are NVML
+    indices. They match CUDA's ordinals only under
+    ``CUDA_DEVICE_ORDER=PCI_BUS_ID``; :func:`_nvml_order_matches_cuda` says
+    when the result can be trusted.
     """
     all_handles = [
         pynvml.nvmlDeviceGetHandleByIndex(i) for i in range(pynvml.nvmlDeviceGetCount())
@@ -77,6 +77,34 @@ def _visible_nvml_handles(pynvml) -> list:
     return handles
 
 
+def _nvml_order_matches_cuda(pynvml, visible: str | None) -> bool:
+    """Whether NVML indices name the devices CUDA would.
+
+    NVML indexes GPUs in PCI bus order. CUDA does so only under
+    ``CUDA_DEVICE_ORDER=PCI_BUS_ID``; under the default ``FASTEST_FIRST`` it puts
+    the device it guesses is fastest first. On a GB300 + RTX PRO 6000 host that
+    made ``CUDA_VISIBLE_DEVICES=0`` the GB300 to CUDA and the RTX to NVML. CUDA's
+    order cannot be read without initializing CUDA, so NVML's answer is trusted
+    only when the order cannot matter: PCI bus order, devices named by UUID
+    alone, or GPUs that all share one compute capability.
+    """
+    if os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID":
+        return True
+    if visible is not None and all(
+        entry.strip().startswith(("GPU-", "MIG-")) for entry in visible.split(",")
+    ):
+        return True
+    caps = {
+        tuple(
+            pynvml.nvmlDeviceGetCudaComputeCapability(
+                pynvml.nvmlDeviceGetHandleByIndex(i)
+            )
+        )
+        for i in range(pynvml.nvmlDeviceGetCount())
+    }
+    return len(caps) <= 1
+
+
 def _as_str(value) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
@@ -87,8 +115,11 @@ def _as_str(value) -> str:
 # hosts that made `flashinfer show-config` spend 0.15-0.6 s per registered
 # module, 8-23 minutes per CI job. A device's capability never changes, so a
 # non-empty answer is kept; an empty one is not, so callers that retry empty
-# detection still probe again.
-_nvml_capabilities: dict[str | None, tuple[tuple[int, int], ...]] = {}
+# detection still probe again. CUDA_DEVICE_ORDER is part of the key because it
+# decides whether NVML's order can be used at all.
+_nvml_capabilities: dict[
+    tuple[str | None, str | None], tuple[tuple[int, int], ...]
+] = {}
 
 
 def get_visible_device_capabilities() -> list[tuple[int, int]]:
@@ -98,13 +129,17 @@ def get_visible_device_capabilities() -> list[tuple[int, int]]:
     context. Import-time callers (JIT workspace naming, availability probes)
     must not do that — it breaks frameworks that need to control when and where
     the context is created (#4889). NVML answers the same question with no
-    context, so it is used until CUDA is initialized.
+    context, so it is used until CUDA is initialized, except on hosts with
+    mixed GPUs where NVML's device order may not be CUDA's
+    (:func:`_nvml_order_matches_cuda`). There a wrong answer would build
+    kernels for the wrong GPU, so torch answers and CUDA is initialized.
     """
     if torch.cuda.is_initialized():
         return _torch_capabilities()
 
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    cached = _nvml_capabilities.get(visible)
+    key = (visible, os.environ.get("CUDA_DEVICE_ORDER"))
+    cached = _nvml_capabilities.get(key)
     if cached is not None:
         return list(cached)
 
@@ -116,12 +151,18 @@ def get_visible_device_capabilities() -> list[tuple[int, int]]:
         logger.debug("NVML unavailable (%s); querying capabilities through torch", e)
         return _torch_capabilities()
     try:
+        if not _nvml_order_matches_cuda(pynvml, visible):
+            logger.debug(
+                "Mixed GPUs without CUDA_DEVICE_ORDER=PCI_BUS_ID; NVML order may "
+                "differ from CUDA's, so querying capabilities through torch"
+            )
+            return _torch_capabilities()
         caps = []
         for handle in _visible_nvml_handles(pynvml):
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
             caps.append((int(major), int(minor)))
         if caps:
-            _nvml_capabilities[visible] = tuple(caps)
+            _nvml_capabilities[key] = tuple(caps)
         return caps
     except pynvml.NVMLError as e:
         logger.debug("NVML query failed (%s); querying capabilities through torch", e)

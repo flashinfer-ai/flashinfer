@@ -52,8 +52,22 @@ def _fresh_nvml_capabilities(monkeypatch):
     monkeypatch.setattr(cc, "_nvml_capabilities", {})
 
 
+@pytest.fixture
+def pci_bus_order(monkeypatch):
+    """CUDA numbers devices as NVML does, so mixed fake GPUs can use NVML."""
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+
+def _set_env(monkeypatch, name, value):
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+
+
 class _FakeNvml:
-    """Two GPUs, NVML order: index 0 = GPU-aaaa..., index 1 = GPU-b152...; MIG on 1."""
+    """Two mixed GPUs, NVML order: index 0 = GPU-aaaa... (8.0), index 1 =
+    GPU-b152... (9.0); MIG on 1."""
 
     class NVMLError(Exception):
         pass
@@ -98,6 +112,7 @@ class _FakeNvml:
         ("0,-1", [(8, 0)]),
     ],
 )
+@pytest.mark.usefixtures("pci_bus_order")
 def test_visible_device_capabilities_follow_cuda_visible_devices(
     monkeypatch, visible, expected
 ):
@@ -105,10 +120,7 @@ def test_visible_device_capabilities_follow_cuda_visible_devices(
 
     monkeypatch.setitem(sys.modules, "pynvml", _FakeNvml())
     monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
-    if visible is None:
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    else:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    _set_env(monkeypatch, "CUDA_VISIBLE_DEVICES", visible)
     assert cc.get_visible_device_capabilities() == expected
 
 
@@ -120,6 +132,7 @@ class _CountingNvml(_FakeNvml):
         self.inits += 1
 
 
+@pytest.mark.usefixtures("pci_bus_order")
 def test_visible_device_capabilities_reuse_one_nvml_answer(monkeypatch):
     # CompilationContext() probes on every construction; show-config builds one
     # per registered module, so each probe must not pay an NVML init.
@@ -142,6 +155,7 @@ def test_visible_device_capabilities_reuse_one_nvml_answer(monkeypatch):
     assert nvml.inits == 2
 
 
+@pytest.mark.usefixtures("pci_bus_order")
 def test_empty_visible_device_capabilities_are_probed_again(monkeypatch):
     # check_cuda_arch() and refresh_current_compilation_context() retry an
     # empty detection, so it must not be cached.
@@ -153,6 +167,66 @@ def test_empty_visible_device_capabilities_are_probed_again(monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     assert cc.get_visible_device_capabilities() == []
     assert cc.get_visible_device_capabilities() == []
+    assert nvml.inits == 2
+
+
+class _SameModelNvml(_FakeNvml):
+    _caps = [(10, 0), (10, 0)]
+
+
+@pytest.mark.parametrize("order", [None, "FASTEST_FIRST"])
+@pytest.mark.parametrize("visible", [None, "0", "1,0", "GPU-b152ded7,0"])
+def test_mixed_gpus_ask_torch_when_nvml_order_may_differ(monkeypatch, order, visible):
+    # On a GB300 + RTX PRO 6000 host under FASTEST_FIRST, CUDA_VISIBLE_DEVICES=0
+    # was the GB300 to CUDA and the RTX to NVML; only CUDA knows its order.
+    import flashinfer.compilation_context as cc
+
+    monkeypatch.setitem(sys.modules, "pynvml", _FakeNvml())
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(cc, "_torch_capabilities", lambda: [(12, 1)])
+    _set_env(monkeypatch, "CUDA_DEVICE_ORDER", order)
+    _set_env(monkeypatch, "CUDA_VISIBLE_DEVICES", visible)
+    assert cc.get_visible_device_capabilities() == [(12, 1)]
+
+
+@pytest.mark.parametrize(
+    "nvml, order, visible, expected",
+    [
+        (_FakeNvml, "PCI_BUS_ID", "0", [(8, 0)]),
+        (_FakeNvml, None, "GPU-b152ded7", [(9, 0)]),  # UUIDs name one device
+        (_FakeNvml, None, "MIG-0001", [(9, 0)]),
+        (_SameModelNvml, None, None, [(10, 0), (10, 0)]),  # any order, same answer
+        (_SameModelNvml, "FASTEST_FIRST", "1", [(10, 0)]),
+    ],
+)
+def test_nvml_answers_when_its_order_cannot_matter(
+    monkeypatch, nvml, order, visible, expected
+):
+    import flashinfer.compilation_context as cc
+
+    def no_torch():
+        raise AssertionError("must not initialize CUDA")
+
+    monkeypatch.setitem(sys.modules, "pynvml", nvml())
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(cc, "_torch_capabilities", no_torch)
+    _set_env(monkeypatch, "CUDA_DEVICE_ORDER", order)
+    _set_env(monkeypatch, "CUDA_VISIBLE_DEVICES", visible)
+    assert cc.get_visible_device_capabilities() == expected
+
+
+def test_cached_nvml_answer_is_per_device_order(monkeypatch):
+    import flashinfer.compilation_context as cc
+
+    nvml = _CountingNvml()
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(cc, "_torch_capabilities", lambda: [(12, 1)])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    assert cc.get_visible_device_capabilities() == [(8, 0)]
+    monkeypatch.delenv("CUDA_DEVICE_ORDER")
+    assert cc.get_visible_device_capabilities() == [(12, 1)]
     assert nvml.inits == 2
 
 
