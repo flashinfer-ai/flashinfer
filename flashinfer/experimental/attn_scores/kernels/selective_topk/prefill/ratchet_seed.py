@@ -183,6 +183,7 @@ class RatchetSeedSelector:
         deterministic: bool = False,
         has_prior_bounds: bool = False,
         enable_jump: bool = False,
+        prev_wave_jumped: bool = False,
     ):
         assert num_banks in (4, 8)
         assert k in (512, 1024, 2048)
@@ -193,6 +194,7 @@ class RatchetSeedSelector:
         self.deterministic = bool(deterministic)
         self.has_prior_bounds = bool(has_prior_bounds)
         self.enable_jump = bool(enable_jump)
+        self.prev_wave_jumped = bool(prev_wave_jumped)
         self.threads = 512
         self.bins = 1024
         self.barrier_id = 13
@@ -300,7 +302,7 @@ class RatchetSeedSelector:
         n = counts[row]
         unchanged = (
             (n == required)
-            if cutlass.const_expr(self.has_prior_bounds)
+            if cutlass.const_expr(self.has_prior_bounds and not self.prev_wave_jumped)
             else cutlass.Boolean(False)
         )
 
@@ -1003,6 +1005,7 @@ def compile_ratchet_seed_selector(
     deterministic: bool = False,
     has_prior_bounds: bool = False,
     enable_jump: bool = False,
+    prev_wave_jumped: bool = False,
 ):
     def _cand():
         return cute.runtime.make_fake_tensor(
@@ -1032,6 +1035,7 @@ def compile_ratchet_seed_selector(
             deterministic=deterministic,
             has_prior_bounds=has_prior_bounds,
             enable_jump=enable_jump,
+            prev_wave_jumped=prev_wave_jumped,
         ),
         _cand(),
         _vec(cutlass.Int32),
