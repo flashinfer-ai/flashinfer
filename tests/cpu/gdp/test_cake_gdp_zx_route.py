@@ -204,6 +204,47 @@ def test_the_class_match(arch):
             assert hit is None or hit[1] != cls, (lengths, hit)
 
 
+@pytest.mark.parametrize("arch", ARCHES)
+def test_the_route_pre_check_skips_no_class(arch):
+    """``_zx_may_match`` is True for every batch of a class (each class at its bounds, its 1-token sequences around the
+    long one, offsets that start above 0 and a total below the last offset) and False for every batch of no class
+    whose key or long-sequence length no class takes; a False never hides a match."""
+    rng = random.Random(23)
+    heads = sorted({c[0] for c in loader.ZX_CLASSES[arch]} | {12, 80})
+    for cls in loader.ZX_CLASSES[arch]:
+        H, lo, hi, dmin, dmax = cls[:5]
+        for L in (lo, hi):
+            for d in (dmin, dmax):
+                lengths = [1] * rng.randint(0, d) + [L]
+                lengths += [1] * (d + 1 - len(lengths))
+                cu = _cu(lengths)
+                assert loader._zx_match(_bytes(cu), 8, H, arch, cu[-1]) is not None
+                assert loader._zx_may_match(_bytes(cu), 8, H, arch, cu[-1]), lengths
+        for lengths in (
+            [1] * dmin + [hi + 1],
+            [1] * dmin + [lo - 1],
+            [1] * (dmax + 1) + [hi],
+        ):
+            cu = _cu(lengths)
+            if loader._zx_match(_bytes(cu), 8, H, arch, cu[-1]) is None:
+                continue
+            assert loader._zx_may_match(_bytes(cu), 8, H, arch, cu[-1]), lengths
+    skipped = 0
+    for _ in range(3000):
+        H = rng.choice(heads)
+        lengths = [rng.choice((0, 1, 1, 1, 2, 64)) for _ in range(rng.randint(0, 5))]
+        lengths.insert(rng.randint(0, len(lengths)), rng.randint(1, 40000))
+        cu = _cu(lengths)
+        shift = rng.choice((0, 0, 7))
+        cu = [c + shift for c in cu]
+        total = cu[-1] - rng.choice((0, 0, 0, 1, 300))
+        may = loader._zx_may_match(_bytes(cu), 8, H, arch, total)
+        hit = loader._zx_match(_bytes(cu), 8, H, arch, total)
+        assert may or hit is None, (H, lengths, shift, total, hit)
+        skipped += not may
+    assert skipped >= 1000, skipped
+
+
 def _rand_classes(rng, arch):
     for cls in loader.ZX_CLASSES[arch]:
         yield cls

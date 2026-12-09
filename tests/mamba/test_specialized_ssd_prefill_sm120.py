@@ -736,6 +736,7 @@ def _retry_worker(a, b, nh):
 
 @requires_toolkit
 @pytest.mark.parametrize("nh", [64, 128])
+@pytest.mark.gpu_resources(count=2)
 def test_failed_first_submission_retries_on_another_device(nh):
     import multiprocessing
 
@@ -1887,6 +1888,7 @@ def test_sequence_form_refusals(monkeypatch, case):
 
 @requires_toolkit
 @pytest.mark.parametrize("nh", [64, 128])
+@pytest.mark.gpu_resources(count=2)
 def test_capture_guard_uses_operand_device(nh, monkeypatch):
     from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
 

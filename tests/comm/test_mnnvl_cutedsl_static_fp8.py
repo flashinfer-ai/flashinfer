@@ -57,7 +57,9 @@ from tests.comm.test_mnnvl_cutedsl_numerical_contract import (
     distributed_group as distributed_group,
 )
 
-pytestmark = pytest.mark.gpu_4
+pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+]
 
 CAPACITY = 64
 FP8_MAX = 448.0

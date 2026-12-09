@@ -3194,6 +3194,7 @@ def test_sm12x_nvfp4_reads_the_shared_cutile_view(activation):
     _assert_w4a4_close(runner.forward(inputs), reference(act))
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("num_tokens", (8, 257))
 def test_sm12x_nvfp4_native_layer_on_noncurrent_device(monkeypatch, num_tokens):
     if torch.cuda.device_count() < 2:

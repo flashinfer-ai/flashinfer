@@ -313,6 +313,185 @@ def test_q_token_kv_block_sparse_recommendation_rejects_invalid_recipe(kwargs):
 
 
 @pytest.mark.parametrize(
+    ("batch", "seq_len_q", "num_qo_heads", "num_kv_heads"),
+    (
+        # 152 requests of 8 tokens, 16 Q heads per KV head, 152 SMs: the BF16
+        # coverage rule returns G8, 128 Q rows per KV head.
+        (152, 8, 16, 1),
+        (1, 8, 64, 1),
+        (64, 8, 12, 1),
+        (16, 3, 96, 2),
+        (2, 8, 8, 1),
+    ),
+)
+def test_q_token_kv_block_sparse_recommendation_for_fp8_kv_is_accepted_by_planning(
+    monkeypatch, batch: int, seq_len_q: int, num_qo_heads: int, num_kv_heads: int
+) -> None:
+    """The group suggested for BF16 Q over E4M3 K/V is one planning accepts."""
+    _mock_decode_hardware(monkeypatch)
+    heads_q_per_kv = num_qo_heads // num_kv_heads
+
+    group = suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        batch,
+        seq_len_q,
+        2048,
+        num_qo_heads,
+        num_kv_heads,
+        152,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+
+    assert 1 <= group <= min(8, seq_len_q)
+    assert group * heads_q_per_kv <= 64
+    spec = _resolve_q_token_kv_block_sparse_policy_for_test(
+        monkeypatch,
+        batch_size=batch,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        group_size=group,
+        max_kv_len=2048,
+        kv_dtype="float8_e4m3fn",
+    )
+    assert spec.config.use_keeps_mma_ab
+    assert spec.config.tile_size_q == 64
+
+
+def test_q_token_kv_block_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
+    monkeypatch,
+) -> None:
+    """Without ``kv_dtype`` the BF16 rule suggests a group E4M3 K/V refuses."""
+    _mock_decode_hardware(monkeypatch)
+    arguments = (152, 8, 2048, 16, 1, 152)
+
+    bf16_group = suggest_prims_ts_q_token_kv_block_sparse_group_size(*arguments)
+    fp8_kv_group = suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, kv_dtype=torch.float8_e4m3fn
+    )
+
+    assert bf16_group == 8
+    assert fp8_kv_group == 4
+    assert bf16_group == suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, kv_dtype=torch.bfloat16
+    )
+    with pytest.raises(ValueError, match="at most 64 Q rows per KV head"):
+        _resolve_q_token_kv_block_sparse_policy_for_test(
+            monkeypatch,
+            batch_size=152,
+            num_qo_heads=16,
+            group_size=bf16_group,
+            max_kv_len=2048,
+            kv_dtype="float8_e4m3fn",
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    (
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "head_dim": 128},
+            "only with head_dim=256, fixed queries",
+            id="fp8-kv-d128",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "packed_query": True},
+            "got head_dim=256, packed queries",
+            id="fp8-kv-packed",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "num_qo_heads": 65},
+            "65 Q heads per KV head",
+            id="fp8-kv-65-heads",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "q_dtype": torch.float16},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="fp16-q-fp8-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "q_dtype": torch.float8_e4m3fn},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="fp8-q-bf16-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="fp8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="bf16-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.uint8, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="uint8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.uint8},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="uint8-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": "float8_e4m3fn"},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="kv-dtype-string",
+        ),
+    ),
+)
+def test_q_token_kv_block_sparse_recommendation_rejects_unplannable_kv_dtype(
+    kwargs: dict[str, object], message: str
+) -> None:
+    arguments: dict[str, object] = {"num_qo_heads": 12, **kwargs}
+    num_qo_heads = arguments.pop("num_qo_heads")
+    with pytest.raises(ValueError, match=message):
+        suggest_prims_ts_q_token_kv_block_sparse_group_size(
+            8, 4, 2048, num_qo_heads, 1, 152, **arguments
+        )
+
+
+@pytest.mark.parametrize("head_dim", (128, 256))
+@pytest.mark.parametrize(
+    "q_dtype", (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+)
+def test_q_token_kv_block_sparse_recommendation_takes_kv_dtype_equal_to_q_dtype_as_default(
+    q_dtype: torch.dtype, head_dim: int
+) -> None:
+    """``kv_dtype=q_dtype`` gives the ``kv_dtype=None`` suggestion for every Q dtype."""
+    arguments = (152, 8, 2048, 16, 1, 152)
+    assert suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, head_dim=head_dim, q_dtype=q_dtype, kv_dtype=q_dtype
+    ) == suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, head_dim=head_dim, q_dtype=q_dtype
+    )
+
+
+def test_q_token_kv_block_sparse_latency_rule_honours_max_tile_size_q() -> None:
+    """The NVFP4 latency rule keeps every candidate within ``max_tile_size_q``."""
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.selection import (
+        suggest_sparse_group,
+    )
+
+    arguments = dict(
+        batch_size=1,
+        seq_len_q=4096,
+        selected_kv_tokens=2051,
+        heads_q_per_kv=16,
+        num_kv_heads=1,
+        multi_processor_count=152,
+        head_dim=256,
+        q_dtype_key="bfloat16",
+        split_kv=True,
+        nvfp4_kv=True,
+        kv_tokens=4096,
+        packed_query=True,
+    )
+    # 16 Q rows per KV head leave room for one query token only.
+    assert suggest_sparse_group(**arguments) > 1
+    assert suggest_sparse_group(**arguments, max_tile_size_q=16) == 1
+
+
+@pytest.mark.parametrize(
     ("query_starts", "num_query_tokens", "group_size", "expected"),
     [
         ([0, 4, 7], 7, 4, [0, 4, 7]),
@@ -6786,6 +6965,7 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
     max_kv_len: int = 2051,
     qkv_dtype: str = "bfloat16",
     out_dtype: str = "bfloat16",
+    kv_dtype: str | None = None,
     packed_query: bool = False,
     head_dim: int = 256,
     page_size: int = 4,
@@ -6793,10 +6973,16 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
     window_left: int = -1,
     split_kv: bool = True,
 ):
-    """Resolve QToken-KvBlock-Sparse-Attention policy without requiring a CUDA device in host tests."""
+    """Resolve QToken-KvBlock-Sparse-Attention policy without requiring a CUDA device in host tests.
+
+    ``kv_dtype`` overrides the K/V storage dtype key (``qkv_dtype`` names Q
+    and, by default, K/V).
+    """
 
     from contextlib import nullcontext
 
+    if kv_dtype is None:
+        kv_dtype = qkv_dtype
     _patch_decode_config(
         monkeypatch,
         "get_max_active_clusters_for_cluster_size",
@@ -6815,8 +7001,8 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
             max_kv_len,
             group_size,
             qkv_dtype,
-            qkv_dtype,
-            qkv_dtype,
+            kv_dtype,
+            kv_dtype,
             out_dtype,
             "HND",
             mask_type,
@@ -6944,6 +7130,54 @@ def test_attention_ts_decode_q_token_kv_block_sparse_policy_is_structural(
             "matching output",
             id="mismatched-output-dtype",
         ),
+        pytest.param(
+            {
+                "qkv_dtype": "float16",
+                "kv_dtype": "float8_e4m3fn",
+                "out_dtype": "float16",
+            },
+            "BF16 Q with FP8 E4M3 K/V",
+            id="fp16-q-fp8-kv",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "out_dtype": "float16",
+            },
+            "BF16 Q with FP8 E4M3 K/V",
+            id="bf16-q-fp8-kv-fp16-out",
+        ),
+        pytest.param(
+            {"qkv_dtype": "float8_e4m3fn", "kv_dtype": "bfloat16"},
+            "BF16 Q with FP8 E4M3 K/V",
+            id="fp8-q-bf16-kv",
+        ),
+        pytest.param(
+            {"qkv_dtype": "bfloat16", "kv_dtype": "float8_e4m3fn", "head_dim": 128},
+            "only with head_dim=256",
+            id="fp8-kv-d128",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "packed_query": True,
+            },
+            "only for fixed queries with at most 64 Q rows",
+            id="fp8-kv-packed",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "num_qo_heads": 65,
+                "num_kv_heads": 1,
+                "group_size": 1,
+            },
+            "at most 64 Q rows per KV head",
+            id="fp8-kv-65-rows",
+        ),
     ),
 )
 def test_attention_ts_decode_q_token_kv_block_sparse_rejects_unsupported_contracts(
@@ -6956,6 +7190,76 @@ def test_attention_ts_decode_q_token_kv_block_sparse_rejects_unsupported_contrac
 
     with pytest.raises(ValueError, match=message):
         _resolve_q_token_kv_block_sparse_policy_for_test(monkeypatch, **overrides)
+
+
+@pytest.mark.parametrize(
+    (
+        "batch_size",
+        "num_qo_heads",
+        "num_kv_heads",
+        "expected_splits",
+        "expected_persistent",
+    ),
+    (
+        (64, 3, 1, 2, False),
+        (128, 12, 1, 1, False),
+        (256, 6, 1, 1, True),
+        (64, 24, 2, 1, False),
+        # 32 and 64 Q rows per KV head fill the Q64 tile; 65 and more are refused.
+        (16, 32, 1, 9, False),
+        (8, 64, 1, 16, False),
+    ),
+)
+def test_attention_ts_decode_q_token_kv_block_sparse_fp8_kv_bf16_q_takes_keeps_transform(
+    monkeypatch,
+    batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    expected_splits: int,
+    expected_persistent: bool,
+) -> None:
+    """BF16 Q over E4M3 K/V resolves to the one-instance Keeps band transform.
+
+    The raw E4M3 ring stages 128-channel bands (16 KB), TransformKvTask expands
+    each into one BF16 D128-band ring stage, and both MMAs run BF16 with FP32
+    accumulation (the BF16 route's arithmetic on the exactly expanded cache).
+    """
+    _mock_decode_hardware(monkeypatch)
+
+    spec = _resolve_q_token_kv_block_sparse_policy_for_test(
+        monkeypatch,
+        batch_size=batch_size,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        group_size=1,
+        max_kv_len=2051,
+        qkv_dtype="bfloat16",
+        kv_dtype="float8_e4m3fn",
+        out_dtype="bfloat16",
+        page_size=4,
+        split_kv=True,
+    )
+    cfg = spec.config
+    assert cfg.use_q_token_kv_block_sparse_route and cfg.use_keeps_mma_ab
+    assert cfg.tile_size_q == 64 and cfg.tile_size_kv == 128
+    assert cfg.num_insts_kv == 1 and cfg.o_stages == 1
+    assert cfg.use_transform_kv and cfg.use_fp8_kv and not cfg.use_nvfp4_kv
+    assert cfg.uses_keeps_transformed_kv and not cfg.store_transformed_kv_in_tmem
+    assert not cfg.uses_nvfp4_raw_register_capture
+    assert cfg.qk_dtype == cfg.pv_dtype == cutlass.BFloat16
+    assert cfg.head_dim_per_stage_kv == 128 and cfg.raw_kv_head_dim_stage == 128
+    assert cfg.num_raw_kv_head_dim_stages == cfg.num_head_dim_stages_kv == 2
+    assert cfg.smem_kv_tile_bytes == 128 * 128
+    assert cfg.smem_transformed_kv_tile_bytes == 128 * 128 * 2
+    assert cfg.transformed_kv_stages == 2 and cfg.kv_stages == 3
+    assert cfg.transform_kv_warp_idx == 16 and cfg.transform_kv_num_warps == 8
+    assert cfg.load_warp_idx == 8 and cfg.load_num_warps == 4
+    assert cfg.splits_kv == expected_splits
+    assert cfg.use_persistent_scheduler is expected_persistent
+    # The rings have the plain BF16 D128-band Keeps geometry.
+    ring_cfg = cfg.keeps_transformed_kv_ring_cfg
+    assert ring_cfg.k_dtype == ring_cfg.v_dtype == cutlass.BFloat16
+    assert ring_cfg.smem_k_tile_bytes == 128 * 128 * 2
 
 
 def test_attention_ts_decode_fixed_storage_subpages_do_not_infer_q_token_kv_block_sparse(

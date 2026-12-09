@@ -18936,7 +18936,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": True,
         },
     },
-    "cake_gdp_0b7627d1b3b2bad48c4c": {
+    "cake_gdp_6c898d140623c154a030": {
         "arches": [
             "sm_100a",
         ],
@@ -18969,6 +18969,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "body": "prefill_bw_v6",
         "build": {
             "alt": "warm",
+            "alt_grid": True,
             "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+sepk+sepa+ubeta",
             "arm": "full",
             "cg0": "lock",
@@ -18999,8 +19000,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_0b7627d1b3b2bad48c4c",
-        "kernel_symbol": "kernel_cake_gdp_0b7627d1b3b2bad48c4c",
+        "kernel": "cake_gdp_6c898d140623c154a030",
+        "kernel_symbol": "kernel_cake_gdp_6c898d140623c154a030",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19008,7 +19009,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_0b7627d1b3b2bad48c4c",
+        "library": "cake_gdp_6c898d140623c154a030",
         "logical": {
             "K": "k",
             "O": "o",
@@ -19673,7 +19674,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": True,
         },
     },
-    "cake_gdp_d69340d191df1f103985": {
+    "cake_gdp_59c544fefc841e110b3f": {
         "arches": [
             "sm_103a",
         ],
@@ -19706,6 +19707,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "body": "prefill_bw_v6",
         "build": {
             "alt": "warm",
+            "alt_grid": True,
             "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+sepk+sepa+ubeta",
             "arm": "full",
             "cg0": "lock",
@@ -19736,8 +19738,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_d69340d191df1f103985",
-        "kernel_symbol": "kernel_cake_gdp_d69340d191df1f103985",
+        "kernel": "cake_gdp_59c544fefc841e110b3f",
+        "kernel_symbol": "kernel_cake_gdp_59c544fefc841e110b3f",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19745,7 +19747,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_d69340d191df1f103985",
+        "library": "cake_gdp_59c544fefc841e110b3f",
         "logical": {
             "K": "k",
             "O": "o",
@@ -21757,7 +21759,7 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_88158dcb4de4c98685ac",
             "cake_gdp_8475e181158798c9d4a5",
             "cake_gdp_ba36d48fad7bab1f4e83",
-            "cake_gdp_0b7627d1b3b2bad48c4c",
+            "cake_gdp_6c898d140623c154a030",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -21828,7 +21830,7 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_6693e8af41c5607179c8",
             "cake_gdp_93dcd8eaa220f747ea03",
             "cake_gdp_32f15e1a1b2e2ffc9980",
-            "cake_gdp_d69340d191df1f103985",
+            "cake_gdp_59c544fefc841e110b3f",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -23142,10 +23144,19 @@ V6_FLAG_INITIAL_STATE = 1
 V6_FLAG_FINAL_STATE = 2
 # the split launch takes the cuts of record in every sequence (no near-start rule; see CUT RULES OF A LAUNCH)
 V6_FLAG_RECORD_CUTS = 8
+# the alt program's slow-gate probe in its grid (SLOW-GATE PROBE): set on the launch of a dual table that carries the
+# probe's words (THE TABLE'S TAIL), unless E2_PROBE is False
+V6_FLAG_E2_PROBE = 16
 # a launch's split word -> (split, flags of its prefill launch, slow-gate launch): bit 0 the split program, bit 1 the
-# cuts of record, bit 2 the slow-gate launch of the native chooser (V6_NATIVE_E2_TAKEN, SLOW-GATE LAYOUT)
+# cuts of record, bit 2 the slow-gate launch of the native chooser (V6_NATIVE_E2_TAKEN, SLOW-GATE LAYOUT), bit 4 a
+# dual table with the probe's words (V6_FLAG_E2_PROBE); bit 3 (V6_NATIVE_SEQ_SLOTS_TAKEN) maps to nothing here
 _V6_SPLIT_WORD = tuple(
-    (bool(w & 1), V6_FLAG_RECORD_CUTS if w & 2 else 0, bool(w & 4)) for w in range(8)
+    (
+        bool(w & 1),
+        (V6_FLAG_RECORD_CUTS if w & 2 else 0) | (V6_FLAG_E2_PROBE if w & 16 else 0),
+        bool(w & 4),
+    )
+    for w in range(32)
 )
 # The state forms of the Blackwell body's programs: the state dtype as the records' builds spell it (``state_dtype``;
 # an FP32 record spells none) and whether the program addresses slot pools (``use_state_indices``).
@@ -25278,7 +25289,30 @@ def _v6_hybrid_params(arch: str) -> bytes:
 # row per head: 7 % faster there, 1.6 % slower under ``exp(-softplus(x / 2 - 2))`` gates, measured on SM103a).
 # ``E2_MODE``: "auto" (the dual table where the band applies), "off" (the plan alone), "force" (the slow-gate rows
 # alone on the ``alt`` program with ``wsw`` 0, so they run whatever the gates: a measurement arm).
+# The SLOW-GATE PROBE (E2_PROBE): the alt program's CTAs read the mode windows of the batch's longest sequence (the
+# table's probe window, ``_e2_window``) of every head at their start, each CTA its own heads, and meet at a word of the
+# launch's split workspace (zero before and after every launch): every CTA then knows which heads are slow throughout
+# their windows. When some head is slow, every head runs its slow-gate rows (the "force" layout's work, bit for bit)
+# if every head is slow or the per-head layout of this call's heads is modeled slower than the forced one (THE PROBE'S
+# LOAD MODEL, ``_e2_loads``); else each head picks its rows as the dual table says.  A call whose heads mix slow and
+# fast gates otherwise runs the fast heads' plan rows beside the slow heads' rows on the same CTAs: measured 12-30 %
+# slower than every head on its slow-gate rows (one slow head is enough).  Exact either way: the probe only chooses
+# between the two layouts of the same table, from this call's gates.  The launch's grid is resident (at most one CTA
+# per SM, as the split's seed-done waits already need), so its CTAs may wait for each other.  Only a table whose
+# slow-gate rows all start their sequence (the WHOLE-SEQUENCE layout and the like) and whose load model can force for
+# some slow-head set (``_e2_can_force``: else the probe could only force a call whose every head is slow, where each
+# head's own window already picks its slow-gate rows, and costs a short call 2-5 %: measured at H 24 and 4096 tokens)
+# carries the probe's words and its launch flag (THE TABLE'S TAIL, ``_e2_emit``); any other table runs each head's
+# rows as the table says.
+# ``E2_PROBE`` False drops the flag from every launch (a measurement arm: each head picks its rows as the table says).
 E2_MODE = "auto"
+E2_PROBE = True
+# the mode window's most chunks (the alt program's ALT_PROBE_CHUNKS) and the probe's words of the split workspace (zero
+# words before the launch's seed-done words: the alt program's ``split_ws`` minus E2_PROBE_WORDS words)
+E2_PROBE_CHUNKS = 12
+E2_PROBE_WORDS = 32
+# the words of a dual table's tail without the probe (K, the forced time, the window: zero, so no window is probed)
+E2_PROBE_HEAD = 4
 E2_W_SLOW = 168
 E2_NEEDS = (128, 168, 192, 256)
 E2_SW_NEEDS = (
@@ -25419,8 +25453,20 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
         ]
     else:
         long = [whole]
-    if not long:
+    force = E2_MODE == "force"
+
+    def plain_alt():
+        if not force and max(bt.chunks, default=0) >= E2_PLAIN_ALT_MIN_CHUNKS:
+            return (
+                grid,
+                count,
+                words + array.array("i", [0] * (1 + E2_PROBE_HEAD)).tobytes(),
+                kflags,
+            )
         return None
+
+    if not long:
+        return plain_alt()
     w = array.array("i", words)
     rows = [tuple(w[4 * i : 4 * i + 4]) for i in range(count)]
     offsets = list(w[4 * count : 4 * count + grid + 1])
@@ -25436,7 +25482,6 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
                 load0[b] += _v6_split_row_cost(
                     row, bt.chunks[row[0]], bt.lens[row[0]], n, c
                 )
-    force = E2_MODE == "force"
     if whole is not None:
         # the whole-sequence layout: one row per head, no search, no band
         S = bt.chunks[whole]
@@ -25444,11 +25489,24 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
         at = _e2_place(load0, [0] * len(alt))
         wsw = 0 if force else E2_WHOLE_WSW
         return _e2_emit(
-            rows, offsets, guard, longset, alt, at, S, S, wsw, force, grid, kflags
+            rows,
+            offsets,
+            guard,
+            longset,
+            alt,
+            at,
+            S,
+            S,
+            wsw,
+            force,
+            grid,
+            kflags,
+            n,
+            bt,
         )
     layouts = _e2_layouts(bt, long)
     if not layouts:
-        return None
+        return plain_alt()
     cands = []
     for S, lead in layouts:
         alt = _e2_alt_rows(bt, long, S, lead)
@@ -25478,7 +25536,7 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
             return _e2_alt_time(bt, load0, alt, at, W) * (100 + percent) <= 100 * t_plan
 
         if not faster(E2_W_SLOW, E2_BAND_PERCENT):
-            return None
+            return plain_alt()
         # the least need from which the slow-gate layout is modeled faster (the models' gap only grows with the need:
         # the plan pays each warm-up past its few chunks at the cuts of a CTA's every row, the slow-gate layout once)
         lo, hi = 0, E2_SW_NEEDS.index(E2_W_SLOW)
@@ -25490,14 +25548,18 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
                 lo = mid + 1
         wsw = max(E2_SW_NEEDS[lo], E2_WSW_MIN)
     return _e2_emit(
-        rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags
+        rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags, n, bt
     )
 
 
-def _e2_emit(rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags):
+def _e2_emit(
+    rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags, n, bt
+):
     """The ``alt`` program's launch of a slow-gate layout: per CTA the plan's rows (those of the layout's sequences
-    ``longset`` kind ALT_FAST, or dropped under "force"), then the slow-gate rows ``alt`` on their CTAs ``at``; the csr
-    offsets, the plan guard and ``wsw``."""
+    ``longset`` kind ALT_FAST, or dropped under "force"), then the slow-gate rows ``alt`` on their CTAs ``at``; the
+    csr offsets, the plan guard, ``wsw`` and THE TABLE'S TAIL: the probe's words (``_e2_loads``, the launch flag
+    V6_FLAG_E2_PROBE) when every slow-gate row starts its sequence, the table is not forced, ``wsw`` is not 0 and the
+    probe's load model can force (``_e2_can_force``), else E2_PROBE_HEAD zero words."""
     G2 = max(grid, 1, max(at) + 1)
     lists = [[] for _ in range(G2)]
     for b in range(grid):
@@ -25510,10 +25572,111 @@ def _e2_emit(rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, 
     tag = E2_KIND_SLOW << E2_KIND_SHIFT | (lead if lead != S else 0) << E2_LEAD_SHIFT
     for row, b in zip(alt, at, strict=True):
         lists[b].append((row[0], row[1] | tag, row[2], row[3]))
+    probe = (
+        not force
+        and wsw != 0
+        and (all(row[2] == 0 for row in alt) or len(alt) >= E2_SPLIT_PROBE_MIN_ROWS)
+    )
     out_rows = [r for x in lists for r in x]
     out_offsets = [0, *itertools.accumulate(len(x) for x in lists)]
-    out = [w for r in out_rows for w in r] + out_offsets + guard + [wsw]
-    return G2, len(out_rows), array.array("i", out).tobytes(), kflags
+    tail = (
+        _e2_loads(bt, out_rows, out_offsets, _e2_window(guard[1:], n, wsw))
+        if probe
+        else [0] * E2_PROBE_HEAD
+    )
+    if probe and not _e2_can_force(tail, len(out_offsets) - 1):
+        probe, tail = False, [0] * E2_PROBE_HEAD
+    out = [w for r in out_rows for w in r] + out_offsets + guard + [wsw, *tail]
+    return (
+        G2,
+        len(out_rows),
+        array.array("i", out).tobytes(),
+        kflags | (V6_FLAG_E2_PROBE if probe else 0),
+    )
+
+
+# THE PROBE'S LOAD MODEL: the probe forces the slow-gate rows when every head is slow (the forced rows skip the rows' own
+# mode scans) or when the per-head layout of the call's heads is modeled more than E2_FORCE_PERCENT slower than the
+# forced one (measured: a call whose slow heads share the CTAs
+# evenly with the fast heads' rows, e.g. every other head slow, runs the per-head layout 2-4 % faster than the forced
+# one; a call whose slow heads crowd some CTAs runs it 12-30 % slower). The native plan's kE2ForcePercent.
+E2_FORCE_PERCENT = 5
+E2_SPLIT_PROBE_MIN_ROWS = 24
+E2_PLAIN_ALT_MIN_CHUNKS = 1024
+
+
+def _e2_loads(bt, rows, offsets, window) -> list[int]:
+    """The SLOW-GATE PROBE's words of a dual table, the words after its ``wsw`` (the native plan's ``E2Loads``), from
+    its CTAs' rows: K (the most layout rows of a CTA), the forced layout's modeled time (per CTA its ALT_ANY and
+    ALT_SLOW rows) times (100 + E2_FORCE_PERCENT) / 100, the probe's ``window`` (``_e2_window``), then per CTA the
+    modeled cost of its ALT_ANY rows (the plan's split-row cost), then per CTA ``K`` entries, one per ALT_FAST row (its
+    split-row cost, counted when its head is fast) or ALT_SLOW row (its cost at the need E2_W_SLOW, counted when its
+    head is slow): ``cost << 8 | slow << 7 | head``, 0 the padding."""
+    c = bt.costs
+    G2 = len(offsets) - 1
+    per = []
+    for b in range(G2):
+        base = forced = 0
+        ent = []
+        for q, hw, cut, span in rows[offsets[b] : offsets[b + 1]]:
+            kind = (hw & 0xFFFFFFFF) >> E2_KIND_SHIFT
+            head = hw & 0xFFFF
+            if kind == E2_KIND_SLOW:
+                x = _e2_row_cost(c, bt.chunks[q], cut, span, E2_W_SLOW)
+                forced += x
+            else:
+                x = _v6_split_row_cost(
+                    (q, head, cut, span), bt.chunks[q], bt.lens[q], bt.n, c
+                )
+            if kind == E2_KIND_ANY:
+                base += x
+            else:
+                ent.append(
+                    min(x, _E2_COST_MAX) << 8
+                    | (kind == E2_KIND_SLOW) << 7
+                    | (head & 127)
+                )
+        per.append((base, forced, ent))
+    K = max((len(e) for _b, _f, e in per), default=0)
+    top = max((b + f for b, f, _e in per), default=0)
+    return (
+        [K, min(top * (100 + E2_FORCE_PERCENT) // 100, 2**31 - 1), *window]
+        + [min(b, 2**31 - 1) for b, _f, _e in per]
+        + [x for _b, _f, e in per for x in e + [0] * (K - len(e))]
+    )
+
+
+_E2_COST_MAX = (1 << 23) - 1
+
+
+def _e2_can_force(tail, G2: int) -> bool:
+    """Whether the probe's LOAD MODEL can force the slow-gate rows of a table whose tail (``_e2_loads``, ``G2`` CTAs) is
+    ``tail`` (the native plan's ``E2CanForce``): some CTA's per-head load over some slow-head set, at most its ALT_ANY
+    cost plus, per head, the larger of the head's ALT_FAST and ALT_SLOW entries there, above the forced time
+    ``tail[1]`` (the alt program's own test).  Otherwise the probe forces only a call whose every head is slow, where
+    each head's own mode window already picks its slow-gate rows: no layout to gain, so the table keeps no probe."""
+    K, top = tail[0], tail[1]
+    for b in range(G2):
+        per: dict[int, tuple[int, int]] = {}
+        for e in tail[E2_PROBE_HEAD + G2 + b * K : E2_PROBE_HEAD + G2 + (b + 1) * K]:
+            if e:
+                f, s = per.get(e & 127, (0, 0))
+                per[e & 127] = (f, s + (e >> 8)) if e >> 7 & 1 else (f + (e >> 8), s)
+        if tail[E2_PROBE_HEAD + b] + sum(max(f, s) for f, s in per.values()) > top:
+            return True
+    return False
+
+
+def _e2_window(cu, n: int, wsw: int) -> tuple[int, int]:
+    """The SLOW-GATE PROBE's window, words 3 - 4 after ``wsw`` of a dual table: the first token of the batch's
+    longest sequence (the first of them) and the tokens of its mode window (min(wsw, E2_PROBE_CHUNKS) chunks, as the
+    alt program's rows scan theirs, within the sequence); ``cu`` the planned offsets."""
+    lens = [b - a for a, b in itertools.pairwise(cu)]
+    if not lens:
+        return 0, 0
+    best = max(lens)
+    pm = min(max(wsw, 0), E2_PROBE_CHUNKS)
+    return cu[lens.index(best)], max(min((pm * 64 + n - 1) // n, best), 0)
 
 
 def e2_alt_program(arch: str) -> str | None:
@@ -25644,6 +25807,7 @@ def prefill_v6_launch(
         and state_dtype == "f32"
         and not pool
         and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
+        and _zx_may_match(data, width, H, arch, total)
     ):
         route, joint_fn = _zx_native_route(native)
         if joint_fn is not None:
@@ -25717,7 +25881,7 @@ def prefill_v6_launch(
         # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH); bit 3: the
         # whole batch's launch runs the SEQUENCE SLOTS plan
         sq = bool(split & V6_NATIVE_SEQ_SLOTS_TAKEN)
-        split, kflags, taken = _V6_SPLIT_WORD[split & 7]
+        split, kflags, taken = _V6_SPLIT_WORD[split & 23]
         if ones:
             launch = _v6_hybrid_launch(
                 arch,
@@ -25744,7 +25908,7 @@ def prefill_v6_launch(
         cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
         candidate, words = V6_PLAN_CANDIDATES[cand], out[4 * V6_NATIVE_HEAD :]
         sq = bool(split & V6_NATIVE_SEQ_SLOTS_TAKEN)
-        split, kflags, taken = _V6_SPLIT_WORD[split & 7]
+        split, kflags, taken = _V6_SPLIT_WORD[split & 23]
     else:
         cu = array.array("q" if width == 8 else "i", data).tolist()
         candidate, plan, sq = _v6_reference_sq(tuple(cu), H, n, sm, arch, total)
@@ -26654,6 +26818,21 @@ def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
         if c[1] <= length <= c[2]:
             return q, c
     return None
+
+
+def _zx_may_match(data: bytes, width: int, H: int, arch: str, total: int) -> bool:
+    """Whether some ZX_CLASSES class of ``arch`` may hold the call (False: ``_zx_match`` and the native route find
+    none, so the call skips them).  A class holds one sequence of more than one token beside ``N - 1`` 1-token ones;
+    every sequence then has a length of at least 1, so the clamped offsets rise at each sequence and the long one's
+    length is the clamped span of the offsets less ``N - 1``."""
+    ones = len(data) // width - 2
+    cls = _ZX_BY_KEY.get(arch, {}).get((H, ones))
+    if not cls:
+        return False
+    lo = min(max(int.from_bytes(data[:width], "little", signed=True), 0), total)
+    hi = min(max(int.from_bytes(data[-width:], "little", signed=True), 0), total)
+    length = hi - lo - ones
+    return any(c[1] <= length <= c[2] for c in cls)
 
 
 def _zx_layout(blocks: int, P: int, cls, arch: str):

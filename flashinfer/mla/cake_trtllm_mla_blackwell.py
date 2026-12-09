@@ -29,8 +29,8 @@ limitations under the License.
 # the host-known geometries whose production route keys on them
 # (``exact_route_candidate``).
 #
-# The value-split, generic CLC, FP8 page-64 and split-KV programs derive each query
-# row's request (``row // q_len``), causal KV length
+# The value-split, generic CLC, FP8 page-64, split-KV and one-split direct programs
+# derive each query row's request (``row // q_len``), causal KV length
 # (``max(seq_lens[b] - q_len + row % q_len + 1, 0)``) and pages from the caller's
 # ``seq_lens`` and ``block_tables`` on the device, after their programmatic
 # dependency wait, so nothing about the request values is cached on the host; a
@@ -44,7 +44,10 @@ limitations under the License.
 # its dependency wait and merges only the splits that hold KV tiles, with the bits
 # of merging every split; it must see the lengths the mainloop read, so it runs as the
 # mainloop's dependent on one stream or in one CUDA graph, and no other writer of
-# ``seq_lens`` may run in between.
+# ``seq_lens`` may run in between.  The one-split direct program (many query rows
+# with sinks) is a build of the split-KV mainloop that takes each query row whole:
+# it applies the sink and ``bmm2_scale`` itself and writes the output, with no
+# reducer, no scratch and no LSE.
 # Ragged value-split calls, the exact-geometry and native split-KV programs and
 # the generic tails read
 # per-row metadata (row -> request, causal KV length, page rows, work order) that
@@ -191,6 +194,11 @@ MODULES: dict[str, dict[str, Any]] = {
     },
     "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b": {
         "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_a310b2fcce209bd2556b_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_100a", "sm_103a"],
+    },
+    "cake_trtllm_mla_blackwell_fc05888047d534767968": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_fc05888047d534767968_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
@@ -347,6 +355,18 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_vquarter",
     },
+    "cake_trtllm_mla_blackwell_family_9257b2d1dd527699d8a4": {
+        "arch": "sm_103a",
+        "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1_binding.cu",
+        "binding_flags": [
+            "-DCAKE_FAMILY_NAME=cake_trtllm_mla_blackwell_family_9257b2d1dd527699d8a4",
+            "-DCAKE_PROGRAM_SHIM=cake_host_shim_6e2c12106416ab6e",
+            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_fc05888047d534767968_sm_103a_32a1975e851a",
+        ],
+        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
+        "compile_flags": ["-std=c++17"],
+        "domain": "mla_bf16_splitkv_direct",
+    },
     "cake_trtllm_mla_blackwell_family_964007a10127ad82351f": {
         "arch": "sm_103a",
         "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_df17a573e48e469242d2_binding.cu",
@@ -405,6 +425,13 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "dependencies": ["cake_trtllm_mla_blackwell_be26fb2478234a5b59c4"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_fp8_tail",
+    },
+    "cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1": {
+        "arch": "sm_100a",
+        "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1_binding.cu",
+        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
+        "compile_flags": ["-std=c++17"],
+        "domain": "mla_bf16_splitkv_direct",
     },
     "cake_trtllm_mla_blackwell_family_c461bee2a4bb9454ff11": {
         "arch": "sm_100a",
@@ -516,6 +543,8 @@ ROUTES: dict[str, str] = {
     "mla_bf16_native_split8_pdl__sm_103a": "cake_trtllm_mla_blackwell_family_3fa9fe12db6254809466",
     "mla_bf16_splitkv__sm_100a": "cake_trtllm_mla_blackwell_family_737d83afed0e56250f2a",
     "mla_bf16_splitkv__sm_103a": "cake_trtllm_mla_blackwell_family_d5290af7ebbae835455a",
+    "mla_bf16_splitkv_direct__sm_100a": "cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1",
+    "mla_bf16_splitkv_direct__sm_103a": "cake_trtllm_mla_blackwell_family_9257b2d1dd527699d8a4",
     "mla_bf16_tail__sm_100a": "cake_trtllm_mla_blackwell_family_69765950411de111b0b4",
     "mla_bf16_tail__sm_103a": "cake_trtllm_mla_blackwell_family_6e7d2a25e57e51cfa70f",
     "mla_bf16_vhalf__sm_100a": "cake_trtllm_mla_blackwell_family_964aa840394fcd0656c0",
@@ -710,23 +739,53 @@ _ORDER_ROWS_PER_CTA = 64
 # Split-KV partials, KV-length reads and the row plans of recent request identities.
 _WORKSPACE_CACHE_CAPACITY = 32
 # Devices on which the split-KV program serves aligned BF16 decode, keyed by
-# (arch, SM count): the smallest max_seq_len and the largest query-row count
-# (batch * q_len) at which it measured faster than the value-split program it
-# replaces on that device.  The smallest max_seq_len is a tuning-bucket edge
-# (``_round_to_seq_len_bucket``), so every max_seq_len of a bucket selects one
-# domain.  A device that is not listed never selects it.  Change a range by
-# editing its entry below (the auto offer table's units must keep their domain;
-# its consistency test checks both edges of every listed max_seq_len bucket).
-_SPLITKV_RANGE: dict[tuple[str, int], tuple[int, int]] = {
-    # B200 and GB300: every measured cell of max_seq_len buckets 4096 to 16384
-    # (1 to 18 query rows, page 32 and 64, uniform, varied, padded and sink
-    # lengths) ran faster than the value-split program beyond noise; bucket 2048
-    # had slower cells up to its upper edge, so the range starts at bucket 4096.
-    # Measured with q_len 1 and 2 and KV lengths 4096, 8192 and 16384 only: other
-    # q_len values and KV lengths 2049 to 4095 are not measured yet.
-    ("sm_100a", 148): (2049, 18),
-    ("sm_103a", 152): (2049, 18),
+# (arch, SM count): a sequence of ``(min_seq_len, max_rows)`` bands (or a
+# single ``(min_seq_len, max_rows)`` pair), each giving the largest query-row
+# count (batch * q_len) served from ``min_seq_len`` on where split-KV measured
+# faster than the value-split program it replaces with no regression on short
+# mixed-length requests.  A device that is not listed never selects it.  Change
+# a range by editing its entry below (the auto offer table's units must keep
+# their domain; its consistency test checks both edges of every listed
+# max_seq_len bucket).
+_SPLITKV_RANGE: dict[
+    tuple[str, int],
+    tuple[int, int] | tuple[tuple[int, int], ...],
+] = {
+    # B200 (148 SMs, 74 resident clusters): 1 to 18 rows (>= 4 splits) from
+    # 2049 (bucket 4096); 19 to 24 rows (3 splits) from 8192; 25 to 37 rows
+    # (2 splits) from 16384.  Below 8192 (19-24 rows) and below 16384 (25-37
+    # rows), requests with short actual KV lengths at max_seq_len 4096/8192
+    # measured slower than value-split.
+    ("sm_100a", 148): ((2049, 18), (8192, 24), (16384, 37)),
+    # GB300 (152 SMs, 76 resident clusters): 1 to 18 rows (>= 4 splits) from
+    # 2049; 19 to 24 rows (3 splits) from 8192; 25 to 38 rows (2 splits, plus
+    # 25 rows where short actual lengths at max_seq_len 8192 measured slower
+    # than value-split) from 16384.
+    ("sm_103a", 152): ((2049, 18), (8192, 24), (16384, 38)),
 }
+
+
+def _splitkv_max_rows(
+    limits: tuple[int, int] | tuple[tuple[int, int], ...],
+    max_seq_len: int,
+) -> int:
+    """Largest query-row count served by split-KV at ``max_seq_len`` (0 if none)."""
+    if not limits:
+        return 0
+    first = limits[0]
+    if isinstance(first, int):
+        second = limits[1]
+        assert isinstance(second, int)
+        return second if max_seq_len >= first else 0
+    cap = 0
+    for band in limits:
+        assert isinstance(band, tuple)
+        min_seq, max_rows = band
+        if max_seq_len >= min_seq and max_rows > cap:
+            cap = max_rows
+    return cap
+
+
 # Most KV splits the split-KV reducers merge (the binding's CAKE_SPLITKV_MAX_SPLIT).
 _SPLITKV_MAX_SPLIT = 64
 # Most KV splits of a launch the wide rule below does not cover (the binding's
@@ -749,6 +808,35 @@ _SPLITKV_WIDE_MIN_SEQ_LEN: dict[tuple[str, int], dict[int, int]] = {
     ("sm_103a", 152): {1: 131072, 2: 262144},
 }
 
+
+class _SplitKvDirectFrom(NamedTuple):
+    """Where a device's one-split direct program starts serving sink requests:
+    from ``max_seq_len`` on and from ``rows`` query rows on (both included)."""
+
+    max_seq_len: int
+    rows: int
+
+
+# Devices on which the one-split direct program serves aligned BF16 decode with
+# sinks, keyed by (arch, SM count).  The rows start where a request without sinks
+# leaves the value-split programs (``rows * 2`` above the resident clusters: 38 on
+# 148 SMs, 39 on 152).  Below the max_seq_len start a request with sinks keeps the
+# quarter-value split.  The start need not be a tuning-bucket edge: the
+# ``backend="auto"`` memo keys keep the side of it a max_seq_len is on.  A device
+# that is not listed never selects the program.
+# Same-node 6-round CUPTI cold-L2 A/B on B200 (sm_100a, 148 SMs) and GB300
+# (sm_103a, 152 SMs) across kv=128..16384 (92 sink cells each, FP64 acc 92/92)
+# measured the direct program faster than both vquarter and vhalf at every KV
+# length down to kv=128 (0 regressions; B200 2.19x vs vquarter / 1.44x vs vhalf,
+# GB300 2.06x vs vquarter / 1.39x vs vhalf), so it starts at max_seq_len=1.
+_SPLITKV_DIRECT_FROM: dict[tuple[str, int], _SplitKvDirectFrom] = {
+    ("sm_100a", 148): _SplitKvDirectFrom(max_seq_len=1, rows=38),
+    ("sm_103a", 152): _SplitKvDirectFrom(max_seq_len=1, rows=39),
+}
+# Most query rows of a one-split direct launch (the binding's
+# CAKE_SPLITKV_DIRECT_MAX_ROWS): the program's output element offsets are 32-bit.
+_SPLITKV_DIRECT_MAX_ROWS = 32768
+
 DOMAIN_BF16_NATIVE_SPLIT8 = "mla_bf16_native_split8_pdl"
 DOMAIN_BF16_VQUARTER = "mla_bf16_vquarter"
 DOMAIN_BF16_VHALF = "mla_bf16_vhalf"
@@ -762,6 +850,10 @@ DOMAIN_BF16_CLC_ORDER = "mla_bf16_clc_order"
 # Stateless split-KV decode of long KV with few query rows: a mainloop deriving its
 # rows on the device and a reducer applying the sink and bmm2_scale.
 DOMAIN_BF16_SPLITKV = "mla_bf16_splitkv"
+# One-split decode of many query rows with sinks: the split-KV mainloop's direct-output
+# build writes each query row's output with the sink and bmm2_scale, with no reducer
+# and no scratch.
+DOMAIN_BF16_SPLITKV_DIRECT = "mla_bf16_splitkv_direct"
 _CLC_DOMAINS = (
     DOMAIN_BF16_CLC,
     DOMAIN_BF16_CLC_EXACT007790,
@@ -796,11 +888,12 @@ def _binding(name: str) -> str:
 # the generic CLC binding (also serving the exact-geometry routes of the sm_100a and
 # 152-SM sm_103a modules) and the FP8 page-64 binding take the caller's ``seq_lens``
 # and ``block_tables``; the value-split bindings (mapped to their value-split count)
-# take them too, plus the per-row metadata of a ragged call; the split-KV binding
-# takes them (non-ragged only); every other aligned binding takes the host-built
-# row plan.
+# take them too, plus the per-row metadata of a ragged call; the split-KV and the
+# one-split direct bindings take them (non-ragged only); every other aligned binding
+# takes the host-built row plan.
 _CLC_BINDING = _binding("df17a573e48e469242d2")
 _SPLITKV_BINDING = _binding("737d83afed0e56250f2a")
+_SPLITKV_DIRECT_BINDING = _binding("c45064bd9e15229c63e1")
 _FP8_PAGE64_BINDING = _binding("c461bee2a4bb9454ff11")
 _VALUE_SPLIT_BINDINGS = {
     _binding("5b3d4b45f82fac17edbd"): 4,
@@ -928,6 +1021,7 @@ def select_domain(
     kv_lens: Optional[tuple[int, ...]],
     num_sms: int,
     arch: Optional[str] = None,
+    out_aligned_32: bool = True,
 ) -> str:
     """Pick the generated domain in the production dispatcher's order.
 
@@ -936,8 +1030,12 @@ def select_domain(
     stream capture, where the runtime-shape domains serve the request.
 
     ``arch`` (with ``num_sms``) names the device; the split-KV domain serves only
-    the devices ``_SPLITKV_RANGE`` lists, so a call without ``arch`` never selects
-    it.
+    the devices ``_SPLITKV_RANGE`` lists and the one-split direct domain only the
+    devices ``_SPLITKV_DIRECT_FROM`` lists, so a call without ``arch`` never
+    selects either.  The split-KV domain comes first: a request inside both takes
+    the split-KV program.  ``out_aligned_32`` says whether the output is 32-byte
+    aligned: the one-split direct program stores the output in 32-byte accesses,
+    so an output that is not takes the domain the request selects without it.
     """
     # Of the aligned programs only FP8 page 64 writes the LSE (base 2, from both
     # its one-split producer and its reducer); every other one leaves LSE
@@ -972,12 +1070,23 @@ def select_domain(
             # Long KV with few query rows: one wave of clusters splits each row's
             # KV tiles.  Sinks, page 64, bmm2_scale != 1 and any q_len included.
             limits = _SPLITKV_RANGE.get((arch, num_sms))
-            if limits is not None and max_seq_len >= limits[0] and total_q <= limits[1]:
+            if limits is not None and total_q <= _splitkv_max_rows(limits, max_seq_len):
                 return DOMAIN_BF16_SPLITKV
+            # Many query rows with sinks: one split per row, the sink and
+            # bmm2_scale in the mainloop's epilogue, which writes the output.
+            direct = _SPLITKV_DIRECT_FROM.get((arch, num_sms))
+            if (
+                enable_sink
+                and out_aligned_32
+                and direct is not None
+                and max_seq_len >= direct.max_seq_len
+                and direct.rows <= total_q <= _SPLITKV_DIRECT_MAX_ROWS
+            ):
+                return DOMAIN_BF16_SPLITKV_DIRECT
         resident = max(1, num_sms // _CLUSTER_SIZE)
-        if enable_sink or total_q * 4 <= resident:
+        if total_q * 4 <= resident:
             return DOMAIN_BF16_VQUARTER
-        if total_q * 2 <= resident:
+        if enable_sink or total_q * 2 <= resident:
             return DOMAIN_BF16_VHALF
         if (
             page_size == 32
@@ -1474,14 +1583,15 @@ _LAUNCH_CLC = 0
 _LAUNCH_VALUE_SPLIT = 1
 _LAUNCH_FP8_PAGE64 = 2
 _LAUNCH_SPLITKV = 3
+_LAUNCH_SPLITKV_DIRECT = 4
 
 
 class DeviceRowLaunch(NamedTuple):
     """The host-known part of a launch of a binding that derives its rows on the
-    device (generic CLC, value-split, FP8 page 64, split-KV): the families and
-    the scalar kernel arguments, a pure function of the request's sizes and
-    scales (``device_row_launch``). ``launch_device_rows`` adds the tensors,
-    the per-call scratch and the stream."""
+    device (generic CLC, value-split, FP8 page 64, split-KV, one-split direct):
+    the families and the scalar kernel arguments, a pure function of the
+    request's sizes and scales (``device_row_launch``). ``launch_device_rows``
+    adds the tensors, the per-call scratch and the stream."""
 
     kind: int
     family: str
@@ -1498,7 +1608,8 @@ class DeviceRowLaunch(NamedTuple):
     # Value split: 1 for page 64 (two 32-token halves per page), else 0.
     page_shift: int
     # FP8 page 64: (work items, split-K count) of the scratch; split-KV:
-    # (query rows, KV split count).
+    # (query rows, KV split count); every other launch (one-split direct
+    # included) takes no scratch.
     scratch: Optional[tuple]
 
 
@@ -1521,9 +1632,9 @@ def device_row_launch(
 ) -> Optional[DeviceRowLaunch]:
     """The launch of ``family`` (serving ``domain``) when its binding derives
     the rows on the device, else ``None`` (the binding reads a host-built row
-    plan). The branch order is the dispatcher's: the generic CLC, value-split
-    and split-KV bindings by binding, FP8 page 64 after the exact-length
-    domains."""
+    plan). The branch order is the dispatcher's: the generic CLC, value-split,
+    split-KV and one-split direct bindings by binding, FP8 page 64 after the
+    exact-length domains."""
     binding = FAMILIES[family]["binding"]
     if binding == _CLC_BINDING:
         # One persistent work item per query row (non-ragged, page 32).  A launch of
@@ -1613,6 +1724,33 @@ def device_row_launch(
             page_shift=1 if page_size == 64 else 0,
             scratch=(total_q, num_split),
         )
+    if binding == _SPLITKV_DIRECT_BINDING:
+        # One split: the program derives each row's request, causal KV length and
+        # pages on the device (non-ragged) as the split-KV mainloop does, one work
+        # item per query row, and writes the row's output with the sink and
+        # bmm2_scale; no reducer, no scratch, no LSE.
+        resident = max(1, num_sms // _CLUSTER_SIZE)
+        return DeviceRowLaunch(
+            kind=_LAUNCH_SPLITKV_DIRECT,
+            family=family,
+            order_family=None,
+            order_ctas=0,
+            args=(
+                softmax_scale_log2,
+                bmm2,
+                total_q,
+                q_len,
+                1 if page_size == 64 else 0,
+                table_width,
+                int(has_sink),
+                min(total_q, resident) * _CLUSTER_SIZE,
+            ),
+            num_heads=num_heads,
+            q_len=q_len,
+            total_q=total_q,
+            page_shift=1 if page_size == 64 else 0,
+            scratch=None,
+        )
     if (
         binding == _FP8_PAGE64_BINDING
         and domain != DOMAIN_BF16_NATIVE_SPLIT8
@@ -1665,9 +1803,10 @@ def launch_device_rows(
 ) -> None:
     """Launch ``launch`` on ``stream``.
 
-    ``sink_arg`` is the sink tensor, or the placeholder the generic CLC and
-    value-split bindings take without a sink (the head prefix of the FP8 decode
-    table), or ``None`` for that placeholder. ``row_batches`` and
+    ``sink_arg`` is the sink tensor, or the placeholder the generic CLC,
+    value-split, split-KV and one-split direct bindings take without a sink
+    (the head prefix of the FP8 decode table), or ``None`` for that
+    placeholder. ``row_batches`` and
     ``row_seq_lens`` are the per-row metadata of a ragged value-split call
     (``None``: the program derives them from ``seq_lens`` and ``q_len``).
     ``stateless`` allocates the work order and the FP8 split-K scratch on the
@@ -1707,6 +1846,18 @@ def launch_device_rows(
             sink_arg if sink_arg is not None else _fp8_lut(device)[: launch.num_heads],
             state["partial_output"],
             state["partial_lse"],
+            *launch.args,
+            stream,
+        )
+        return
+    if kind == _LAUNCH_SPLITKV_DIRECT:
+        run(
+            query.reshape(-1, _ALIGNED_QK_DIM),
+            kv_cache.reshape(-1, 32, _ALIGNED_QK_DIM),
+            out.reshape(-1, _ALIGNED_VALUE_DIM),
+            seq_lens,
+            block_tables,
+            sink_arg if sink_arg is not None else _fp8_lut(device)[: launch.num_heads],
             *launch.args,
             stream,
         )
@@ -1869,15 +2020,24 @@ def trtllm_mla_blackwell_decode(
     plan: a ragged value-split or tail call rebuilds its plan on the current
     stream.  It allocates the split-KV scratch and the work order of a generic
     CLC launch on the current stream per call, so graphs it is captured into
-    own their buffers.  On the value-split, generic CLC, FP8 page-64 and
-    split-KV programs it launches the same kernels as the default mode, so
-    in-place input updates and CUDA-graph replay with updated inputs stay
-    correct.  The split-KV program allocates its scratch per call under stream
-    capture in the default mode too.  Where
+    own their buffers.  On the value-split, generic CLC, FP8 page-64, split-KV
+    and one-split direct programs it launches the same kernels as the default
+    mode, so in-place input updates and CUDA-graph replay with updated inputs
+    stay correct.  The split-KV program allocates its scratch per call under
+    stream capture in the default mode too; the one-split direct program (BF16
+    with sinks, many query rows, on the devices ``_SPLITKV_DIRECT_FROM`` lists)
+    takes no scratch in either mode; it serves only a 32-byte aligned ``out``
+    (another one takes the program selected without it).  Where
     ``exact_route_candidate`` holds and the KV lengths select an exact-length
     program in the default mode, the stateless mode launches the value-split,
     split-KV or generic CLC program instead, so the two modes can run different
     kernels on the same inputs.
+
+    A program launched with programmatic dependent launch may let its
+    dependents start before it finishes: a kernel launched after this call with
+    programmatic stream serialization must execute ``griddepcontrol.wait``
+    before it reads ``out``.  The one-split direct program triggers its
+    dependents right after its own dependency wait, before it writes ``out``.
     """
     if backend != "cake":
         raise ValueError(f"backend must be 'cake', got {backend!r}")
@@ -2023,6 +2183,7 @@ def trtllm_mla_blackwell_decode(
         kv_lens=_host_kv_lens(seq_lens) if candidate and not stateless else None,
         num_sms=num_sms,
         arch=arch,
+        out_aligned_32=out.data_ptr() % 32 == 0,
     )
     if domain in (DOMAIN_BF16_TAIL, DOMAIN_FP8_TAIL):
         _warn_generic_tail(
@@ -2080,9 +2241,9 @@ def trtllm_mla_blackwell_decode(
         # The launched binding, not the domain, decides the row inputs
         # (``device_row_launch``): the exact-geometry routes of the sm_100a and
         # 152-SM sm_103a modules launch the generic CLC binding. Generic CLC
-        # (non-ragged, page 32), value split, split-KV (non-ragged) and FP8 page
-        # 64 derive each row on the device; a ragged value-split call passes each
-        # row's request and causal KV length.
+        # (non-ragged, page 32), value split, split-KV and one-split direct
+        # (non-ragged) and FP8 page 64 derive each row on the device; a ragged
+        # value-split call passes each row's request and causal KV length.
         row_batches = row_seq_lens = None
         if ragged_query and device_rows.kind == _LAUNCH_VALUE_SPLIT:
             plan = row_plan("rows")

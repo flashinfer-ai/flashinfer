@@ -5049,6 +5049,7 @@ def test_moe_fp8_mxfp4_humming_tiny_amax_stays_finite(tiny_stage):
 W4A8_CORRECTNESS_CONFIGS = [
     (1, 512, 2, 2, 512),
     (4, 512, 2, 2, 512),
+    (4097, 512, 2, 2, 512),  # expanded_num_rows=8194 -> kProcessRows=4 tail check
 ]
 
 
@@ -5371,6 +5372,7 @@ def test_workspace_cpu_tensor_rejected():
     reason="workspace device-guard test requires two CUDA devices",
 )
 @_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.gpu_resources(count=2)
 def test_workspace_device_tracks_input_not_current_device():
     with torch.cuda.device(1):
         inputs = _make_ws_inputs(64)
@@ -5513,6 +5515,140 @@ def test_vectorized_kernel_rejects_misaligned_input():
             quant_scales=None,
             output=torch.empty_like(x),
         )
+
+
+def _load_prequant_scale_test_module():
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.core import gen_jit_spec
+    from flashinfer.jit.utils import write_if_different
+
+    gen_dir = jit_env.FLASHINFER_GEN_SRC_DIR / "test_prequant_scale_bounds"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    binding = gen_dir / "prequant_scale_test_binding.cu"
+    src = r"""
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <tvm/ffi/container/tensor.h>
+#include "tvm_ffi_utils.h"
+#include "tensorrt_llm/kernels/preQuantScaleKernel.h"
+
+using tvm::ffi::Optional;
+using tvm::ffi::TensorView;
+
+void run_prequant_scale(TensorView out, TensorView act, TensorView scale,
+                        int64_t rows, int64_t cols, Optional<TensorView> valid_tokens) {
+  cudaStream_t stream = get_stream(act.device());
+  int64_t const* valid_ptr =
+      valid_tokens.has_value() ? static_cast<int64_t const*>(valid_tokens.value().data_ptr())
+                               : nullptr;
+  auto in_dt = act.dtype();
+  auto out_dt = out.dtype();
+  if (in_dt.code == kDLBfloat && in_dt.bits == 16 && out_dt.code == kDLBfloat && out_dt.bits == 16) {
+    tensorrt_llm::kernels::apply_per_channel_scale_kernel_launcher<__nv_bfloat16, __nv_bfloat16>(
+        static_cast<__nv_bfloat16*>(out.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(act.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(scale.data_ptr()),
+        static_cast<int>(rows), static_cast<int>(cols), valid_ptr, stream);
+  } else if (in_dt.code == kDLFloat && in_dt.bits == 16 && out_dt.code == kDLFloat && out_dt.bits == 16) {
+    tensorrt_llm::kernels::apply_per_channel_scale_kernel_launcher<half, half>(
+        static_cast<half*>(out.data_ptr()),
+        static_cast<half const*>(act.data_ptr()),
+        static_cast<half const*>(scale.data_ptr()),
+        static_cast<int>(rows), static_cast<int>(cols), valid_ptr, stream);
+  } else {
+    tensorrt_llm::kernels::apply_per_channel_scale_kernel_launcher<__nv_bfloat16, __nv_fp8_e4m3>(
+        static_cast<__nv_fp8_e4m3*>(out.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(act.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(scale.data_ptr()),
+        static_cast<int>(rows), static_cast<int>(cols), valid_ptr, stream);
+  }
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_prequant_scale, run_prequant_scale);
+"""
+    write_if_different(binding, src)
+    spec = gen_jit_spec(
+        "test_prequant_scale_bounds",
+        [
+            binding,
+            jit_env.FLASHINFER_CSRC_DIR
+            / "nv_internal/tensorrt_llm/kernels/preQuantScaleKernel.cu",
+        ],
+        extra_cuda_cflags=["-DENABLE_BF16", "-DENABLE_FP8"],
+        extra_include_paths=[
+            jit_env.FLASHINFER_CSRC_DIR / "nv_internal",
+            jit_env.FLASHINFER_CSRC_DIR / "nv_internal/include",
+        ],
+    )
+    return spec.build_and_load()
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize(
+    "rows,cols",
+    [
+        (1025, 4096),  # kProcessRows = 4, 1 valid row in last block
+        (4099, 4096),  # kProcessRows = 8, 3 valid rows in last block
+        (16389, 4096),  # kProcessRows = 16, 5 valid rows in last block
+    ],
+)
+@pytest.mark.parametrize(
+    "in_dtype,out_dtype",
+    [
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float8_e4m3fn),
+    ],
+)
+def test_prequant_scale_kernel_row_bounds(rows, cols, in_dtype, out_dtype):
+    """Regression test for #23011: apply_per_channel_scale must not read or
+    write past `rows` or `*num_valid_tokens_ptr` when kProcessRows > 1."""
+    if out_dtype == torch.float8_e4m3fn and get_compute_capability(
+        torch.device("cuda")
+    ) < (8, 9):
+        pytest.skip("FP8 E4M3 requires SM89+")
+    torch.manual_seed(0)
+    mod = _load_prequant_scale_test_module()
+    guard_rows = 16
+    act = torch.randn(rows, cols, dtype=in_dtype, device="cuda")
+    scale = torch.rand(cols, dtype=in_dtype, device="cuda") * 0.5 + 0.75
+
+    # 1. Exact `rows` bound with 16 canary rows immediately past `rows`.
+    canary_val = 7.0
+    out_full = torch.full(
+        (rows + guard_rows, cols), canary_val, dtype=in_dtype, device="cuda"
+    )
+    if out_dtype == torch.float8_e4m3fn:
+        out_full = out_full.to(out_dtype)
+    mod.run_prequant_scale(out_full[:rows], act, scale, rows, cols, None)
+    expected_canary = torch.full(
+        (guard_rows, cols), canary_val, dtype=in_dtype, device="cuda"
+    )
+    if out_dtype == torch.float8_e4m3fn:
+        expected_canary = expected_canary.to(out_dtype)
+        assert torch.equal(
+            out_full[rows:].view(torch.uint8), expected_canary.view(torch.uint8)
+        )
+        ref = (act * scale).to(out_dtype)
+        assert torch.equal(out_full[:rows].view(torch.uint8), ref.view(torch.uint8))
+    else:
+        assert torch.equal(out_full[rows:], expected_canary)
+        ref = act * scale
+        assert torch.equal(out_full[:rows], ref)
+
+    # 2. Dynamic `*num_valid_tokens_ptr` smaller than `rows` and non-multiple of kProcessRows.
+    valid_n = rows - 2
+    valid_tensor = torch.tensor([valid_n], dtype=torch.int64, device="cuda")
+    out_dyn = expected_canary[:1].expand(rows, cols).clone()
+    mod.run_prequant_scale(out_dyn, act, scale, rows, cols, valid_tensor)
+    tail_ref = expected_canary[:1].expand(rows - valid_n, cols)
+    if out_dtype == torch.float8_e4m3fn:
+        assert torch.equal(
+            out_dyn[valid_n:].view(torch.uint8), tail_ref.view(torch.uint8)
+        )
+    else:
+        assert torch.equal(out_dyn[valid_n:], tail_ref)
 
 
 if __name__ == "__main__":
