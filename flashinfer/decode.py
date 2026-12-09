@@ -73,6 +73,7 @@ from .utils import (
     _check_cached_qkv_data_type,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_trtllm_gen_fmha_io,
     _check_workspace_buffer_alignment,
     check_shape_dtype_device,
     check_has_sinks_undeclared,
@@ -4682,7 +4683,7 @@ def trtllm_batch_decode_with_kv_cache(
         default split raises ``RuntimeError``.
 
     block_tables : torch.Tensor
-        Page table of kv cache.
+        Page table of kv cache. Must be contiguous for the ``trtllm-gen`` backend.
         When ``uses_shared_paged_kv_idx`` is True (default): shape ``[batch_size, max_num_pages_per_seq]``.
         When ``uses_shared_paged_kv_idx`` is False: shape ``[batch_size, 2, max_num_pages_per_seq]``
         where dim 1 distinguishes K (0) and V (1) page indices.
@@ -4692,7 +4693,7 @@ def trtllm_batch_decode_with_kv_cache(
         front of the row in ascending original order; the remaining entries are ignored.
 
     seq_lens : torch.Tensor
-        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``.
+        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``. Must be contiguous for the ``trtllm-gen`` backend.
         When ``enable_block_sparse_attention`` is True: shape ``[num_kv_heads, batch_size]``
         (contiguous), holding the number of *surviving* kv tokens per (kv head, sequence) pair
         after dropping the non-selected pages. Since selected pages are packed in ascending
@@ -4703,7 +4704,7 @@ def trtllm_batch_decode_with_kv_cache(
 
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for bmm1 input.
-        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
 
     bmm1_scale_log2 : Optional[torch.Tensor] = None
         Optional precomputed log2-form bmm1 scale for ``trtllm-gen``. When provided,
@@ -4712,7 +4713,7 @@ def trtllm_batch_decode_with_kv_cache(
 
     bmm2_scale : Union[float, torch.Tensor]
         fused scale for bmm2 input.
-        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
 
     window_left : int = -1
         The left (inclusive) window size for the attention window, when set to ``-1``, the window
@@ -4720,6 +4721,7 @@ def trtllm_batch_decode_with_kv_cache(
 
     out :  Optional[Union[torch.Tensor, FP4Tensor]] = None
         output tensor, if not provided, will be allocated with ``out_dtype``, if ``out_dtype`` is not provided, will use the type of ``query``.
+        With the ``trtllm-gen`` backend it must be contiguous; the output allocated when it is not provided is contiguous whatever the strides of ``query``.
 
     out_dtype : Optional[Union[torch.dtype, str]] = None
         output dtype, if not provided, will use the type of ``out`` when given, otherwise the type of ``query``.
@@ -4732,7 +4734,7 @@ def trtllm_batch_decode_with_kv_cache(
         vector size for nvfp4 output tensor scale factor.
 
     sinks : Optional[List[torch.Tensor]] = None
-        additional value per head in the denominator of the softmax.
+        additional value per head in the denominator of the softmax. Must be contiguous for the ``trtllm-gen`` backend.
 
     kv_layout : str = "HND"
         The layout of the input k/v tensors, could be either ``NHD`` or ``HND``.
@@ -4772,7 +4774,7 @@ def trtllm_batch_decode_with_kv_cache(
         When None, all requests use uniform query length specified by ``q_len_per_req``.
 
     cum_seq_lens_q : Optional[torch.Tensor] = None
-        Cumulative query sequence lengths for variable-length query support, shape: ``[batch_size + 1]``, dtype: ``torch.int32``.
+        Cumulative query sequence lengths for variable-length query support, shape: ``[batch_size + 1]``, dtype: ``torch.int32``. Must be contiguous.
         Only supported by trtllm-gen backend. Must be provided together with ``max_q_len``.
         When None, all requests use uniform query length specified by ``q_len_per_req``.
 
@@ -5270,7 +5272,12 @@ def trtllm_batch_decode_with_kv_cache(
             o_sf_start_index = 0
             if out_dtype is None:
                 out_dtype = out.dtype if out is not None else query.dtype
-            out = out if out is not None else torch.empty_like(query, dtype=out_dtype)
+            if out is None:
+                if backend == "cake":
+                    out = torch.empty_like(query, dtype=out_dtype)
+                else:
+                    # The kernel writes a packed output even for a permuted query.
+                    out = torch.empty(query.shape, dtype=out_dtype, device=query.device)
             if out_dtype not in (query.dtype, torch.float16, torch.bfloat16):
                 raise ValueError(f"Unsupported out_dtype: {out_dtype}")
             check_shape_dtype_device(out, query.shape, out_dtype, query.device, "out")
@@ -5327,6 +5334,20 @@ def trtllm_batch_decode_with_kv_cache(
                     "block-sparse attention requires contiguous seq_lens and "
                     "block_tables tensors"
                 )
+        if backend == "trtllm-gen":
+            _check_trtllm_gen_fmha_io(
+                query.device,
+                (
+                    ("out", out),
+                    ("out_scale_factor", out_scale_factor),
+                    ("workspace_buffer", workspace_buffer),
+                    ("block_tables", block_tables),
+                    ("seq_lens", seq_lens),
+                    ("cum_seq_lens_q", cum_seq_lens_q),
+                    ("sinks", sinks),
+                ),
+                (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)),
+            )
 
         num_qo_heads = query.size(1)
         lse_shape = (query.size(0), num_qo_heads)

@@ -105,6 +105,7 @@ from .utils import (
     _check_head_dim,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_trtllm_gen_fmha_io,
     _check_workspace_buffer_alignment,
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
@@ -11398,26 +11399,26 @@ def trtllm_batch_context_with_kv_cache(
     workspace_buffer : torch.Tensor
         Workspace used for trtllm-gen softmax stats/scratch.
     block_tables : torch.Tensor
-        Page table of kv cache.
+        Page table of kv cache. Must be contiguous for the ``trtllm-gen`` backend.
         When ``uses_shared_paged_kv_idx`` is True (default): shape ``[batch_size, max_num_pages_per_seq]``.
         When ``uses_shared_paged_kv_idx`` is False: shape ``[batch_size, 2, max_num_pages_per_seq]``
         where dim 1 distinguishes K (0) and V (1) page indices.
     seq_lens : torch.Tensor
-        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``
+        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``. Must be contiguous for the ``trtllm-gen`` backend.
     max_q_len : int
         max sequence length for query
     max_kv_len : int
         max sequence length for kv_cache
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for bmm1 input.
-        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
     bmm2_scale : Union[float, torch.Tensor]
         fused scale for bmm2 input.
-        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
     batch_size : int
         batch size
     cum_seq_lens_q : torch.Tensor
-        cumulative sequence length for query. shape: ``[batch_size + 1]``
+        cumulative sequence length for query. shape: ``[batch_size + 1]``. Must be contiguous for the ``trtllm-gen`` backend.
     cum_seq_lens_kv : torch.Tensor
         cumulative sequence length for kv_cache. shape: ``[batch_size + 1]``
     window_left : int = -1
@@ -11442,6 +11443,7 @@ def trtllm_batch_context_with_kv_cache(
         define the complete attention mask and the ``causal`` flag is ignored.
     out : Optional[Union[torch.Tensor, FP4Tensor]] = None
         output tensor, if not provided, will be allocated with ``out_dtype``, if ``out_dtype`` is not provided, will use the type of ``query``.
+        With the ``trtllm-gen`` backend it must be contiguous; the output allocated when it is not provided is contiguous whatever the strides of ``query``.
     out_dtype : Optional[Union[torch.dtype, str]] = None
         output dtype, if not provided, will use the type of ``out``. For nvfp4, use string ``nvfp4``.
     o_sf_scale : Optional[float] = None
@@ -11458,7 +11460,7 @@ def trtllm_batch_context_with_kv_cache(
         tensors to convert them to HND layout. This incurs extra memory allocation and
         data copy overhead. Use ``HND`` for better performance.
     sinks : Optional[List[torch.Tensor]] = None
-        additional value per head in the denominator of the softmax.
+        additional value per head in the denominator of the softmax. Must be contiguous for the ``trtllm-gen`` backend.
     kv_cache_sf : Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = None
         Per-block scale factors for NVFP4 KV cache. Accepts the same formats as
         ``kv_cache``:
@@ -11723,7 +11725,12 @@ def trtllm_batch_context_with_kv_cache(
         o_sf_start_index = 0
         if out_dtype is None:
             out_dtype = out.dtype if out is not None else query.dtype
-        out = out if out is not None else torch.empty_like(query, dtype=out_dtype)
+        if out is None:
+            if backend == "cake":
+                out = torch.empty_like(query, dtype=out_dtype)
+            else:
+                # The kernel writes a packed output even for a permuted query.
+                out = torch.empty(query.shape, dtype=out_dtype, device=query.device)
         if out_dtype not in (query.dtype, torch.float16, torch.bfloat16):
             raise ValueError(f"Unsupported out_dtype: {out_dtype}")
         check_shape_dtype_device(out, query.shape, out_dtype, query.device, "out")
@@ -11740,6 +11747,20 @@ def trtllm_batch_context_with_kv_cache(
     if isinstance(bmm2_scale, torch.Tensor):
         assert bmm2_scale.dtype == torch.float32
     _check_block_tables_shape(block_tables, uses_shared_paged_kv_idx)
+    if backend != "cake":
+        _check_trtllm_gen_fmha_io(
+            query.device,
+            (
+                ("out", out),
+                ("out_scale_factor", out_scale_factor),
+                ("workspace_buffer", workspace_buffer),
+                ("block_tables", block_tables),
+                ("seq_lens", seq_lens),
+                ("cum_seq_lens_q", cum_seq_lens_q),
+                ("sinks", sinks),
+            ),
+            (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)),
+        )
     workspace_size = workspace_buffer.numel() * workspace_buffer.element_size()
 
     num_qo_heads = query.size(1)
