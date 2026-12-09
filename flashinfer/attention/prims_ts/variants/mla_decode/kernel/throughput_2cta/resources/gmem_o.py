@@ -464,9 +464,9 @@ class GmemOResource(HighThroughputMlaResource):
             row += (
                 Int64(blk_coord[2]) * self.logical_num_heads_q * self.logical_seq_len_q
             )
-        # Invalid rows (padded heads, rows past a request's live queries) never
-        # rotate: read a row that always exists, and load cos/sin row 0 for
-        # them rather than that row's position.
+        # Invalid rows (padded heads) never rotate. They read row 0, a live
+        # token whenever the kernel runs (a zero-row run dispatches nothing),
+        # and use position 0, so cos/sin is read at row 0 for them.
         valid = row_in_tile < Int32(cfg.mma_qk_tiler[0]) and query_is_valid
         position = self.output_quant.rope_position(
             self.output_quant_args, row if valid else Int64(0)
@@ -832,7 +832,10 @@ class GmemOResource(HighThroughputMlaResource):
             # loads no longer wait for a dependent position load between the
             # two TMEM loads. Every lane loads (column clamped in bounds) so
             # the coefficients need no merge across branches; only valid rows
-            # at channels 448..511 apply them.
+            # at channels 448..511 apply them. Skipping the loads on the warps
+            # without rotary channels, even behind a warp-uniform branch, was
+            # up to 18% slower (B200 fused FP8 output, capacity 256, 8192
+            # rows: 429 -> 502 us).
             self.output_quant.load_rotation(
                 self.output_quant_args,
                 position,

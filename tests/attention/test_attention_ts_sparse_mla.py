@@ -284,6 +284,9 @@ def _dequant_output(output, scales, block_size):
         (128, 1, 16, 513, 128, "ue8m0", False),
         (32, 1, 32, 513, 32, "ue8m0", False),
         (32, 1, 32, 513, 128, "fp32", False),
+        # H64 on the padded 2CTA tile: heads 64..127 are inactive rows of the
+        # fused-output epilogue (FP8 Q).
+        (32, 1, 64, 513, 128, "fp32", False),
         (1, 1, 16, 513, 128, "ue8m0", False),
         (1, 1, 8, 8193, 32, "fp32", False),
         (2, 2, 24, 513, 32, "ue8m0", True),
@@ -358,8 +361,15 @@ def test_rope_quant_graph(
         kv_scale=0.5 if dtype == torch.float8_e4m3fn else 1.0,
         output_scale=0.75,
     )
-    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
-        shape[:-2]
+    # Positions past the run's last token must never be read: an out-of-range
+    # sentinel follows the live positions, so such a read (for example an
+    # off-by-one in the row mapping) faults instead of passing silently.
+    position_storage = torch.full(
+        (rows + 1,), 1 << 30, device="cuda", dtype=torch.int32
+    )
+    positions = position_storage[:rows].view(shape[:-2])
+    positions.copy_(
+        (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(shape[:-2])
     )
     theta = torch.randn(rows * 3 + 64, 32, device="cuda")
     # Vectorized RoPE loads must honor the public 16-byte alignment contract.
