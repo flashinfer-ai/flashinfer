@@ -64,8 +64,12 @@ def test_current_cuda_stream_matches_torch_stream():
     assert int(current_cuda_stream()) == torch.cuda.current_stream().cuda_stream
 
 
-def test_current_cuda_stream_under_torch_compile():
+@pytest.mark.parametrize("preinitialized", [False, True])
+def test_current_cuda_stream_under_torch_compile(monkeypatch, preinitialized):
     """current_cuda_stream works inside @torch.compile without Dynamo errors."""
+    monkeypatch.setattr(cute_dsl_utils, "_current_cuda_stream_disabled", None)
+    if preinitialized:
+        current_cuda_stream()
 
     @torch.compile
     def fn(x):
