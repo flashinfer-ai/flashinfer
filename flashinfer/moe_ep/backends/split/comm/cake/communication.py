@@ -24,6 +24,7 @@ from ..nvlink_common import (
     nvlink_platform_supported,
     remap_mnnvl_memory,
     unmap_mnnvl_memory,
+    validate_extra_payloads,
 )
 from .config import CakeAlltoAllConfig
 
@@ -249,6 +250,9 @@ class CakeAlltoAll(MoEEpCommunication):
                 f"{tuple(eplb_local_stats.shape)}"
             )
         self._check_rank_mask(active_rank_mask)
+        extras = validate_extra_payloads(
+            extra_payloads, hidden_states, topk_ids.shape[0]
+        )
         if topk_ids.dtype != torch.int32:
             topk_ids = topk_ids.to(torch.int32)
 
@@ -260,7 +264,7 @@ class CakeAlltoAll(MoEEpCommunication):
         if topk_weights is not None:
             payloads.append(topk_weights)
         extra_index = len(payloads)
-        payloads.extend(extra_payloads)
+        payloads.extend(extras)
         dispatch_end = state["payload_offset"] + self.ep_size * tokens_per_rank * sum(
             p.shape[1] * p.element_size() for p in payloads
         )
@@ -271,9 +275,18 @@ class CakeAlltoAll(MoEEpCommunication):
                 "(MoEEpCommParams.dispatch_format, extra_payload_bytes_per_token)"
             )
 
-        recv, combine_offset, eplb_gathered_stats = kernels.dispatch(
+        # The Cake dispatch op packs receive buffers back to back and requires
+        # each cumulative end to stay aligned to its element size; sorting
+        # descending by element size guarantees alignment without padding.
+        order = sorted(
+            range(len(payloads)),
+            key=lambda i: payloads[i].element_size(),
+            reverse=True,
+        )
+        ordered_payloads = [payloads[i] for i in order]
+        ordered_recv, combine_offset, eplb_gathered_stats = kernels.dispatch(
             topk_ids,
-            payloads,
+            ordered_payloads,
             self.workspace,
             self.metainfo,
             tokens_per_rank,
@@ -287,6 +300,9 @@ class CakeAlltoAll(MoEEpCommunication):
             enable_pdl=self.config.enable_pdl,
             recv_view_cache=state["views"],
         )
+        recv: list[torch.Tensor] = [ordered_recv[0]] * len(payloads)
+        for pos, orig_idx in enumerate(order):
+            recv[orig_idx] = ordered_recv[pos]
         kernels.sanitize_expert_ids(
             recv[expert_id_index],
             self.workspace,

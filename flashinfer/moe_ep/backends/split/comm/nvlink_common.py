@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 if TYPE_CHECKING:
+    import torch
+
     from .....comm.abstractions import CommBackend
     from .....comm.mapping import Mapping
     from .....comm.mnnvl import MnnvlConfig, MnnvlMemory
@@ -185,3 +187,38 @@ def check_round_owner(instance: Any, state: dict[str, Any]) -> None:
             "dispatch awaiting its combine; instances that share a workspace "
             "must run their rounds one after another"
         )
+
+
+def validate_extra_payloads(
+    extra_payloads: Sequence["torch.Tensor"],
+    hidden_states: "torch.Tensor",
+    local_num_tokens: int,
+) -> tuple["torch.Tensor", ...]:
+    """Validate ``extra_payloads`` before any collective or kernel launch.
+
+    Every extra payload must be a contiguous 2-D tensor with ``local_num_tokens``
+    rows on the same device as ``hidden_states``.
+    """
+    extras = tuple(extra_payloads)
+    for index, payload in enumerate(extras):
+        if payload.dim() != 2:
+            raise ValueError(
+                f"extra_payloads[{index}] must be a 2-D tensor, got shape "
+                f"{tuple(payload.shape)}"
+            )
+        if payload.shape[0] != local_num_tokens:
+            raise ValueError(
+                f"extra_payloads[{index}] must have {local_num_tokens} rows "
+                f"to match hidden_states, got {payload.shape[0]}"
+            )
+        if payload.device != hidden_states.device:
+            raise ValueError(
+                f"extra_payloads[{index}] must be on {hidden_states.device}, "
+                f"got {payload.device}"
+            )
+        if not payload.is_contiguous():
+            raise ValueError(
+                f"extra_payloads[{index}] must be contiguous, got shape "
+                f"{tuple(payload.shape)} and stride {tuple(payload.stride())}"
+            )
+    return extras

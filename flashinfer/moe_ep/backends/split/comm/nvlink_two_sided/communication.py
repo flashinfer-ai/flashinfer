@@ -17,7 +17,11 @@ from .....core.comm.communication import (
     MoEEpDispatchResult,
     register_communication,
 )
-from ..nvlink_common import mnnvl_mapping_and_config, nvlink_platform_supported
+from ..nvlink_common import (
+    mnnvl_mapping_and_config,
+    nvlink_platform_supported,
+    validate_extra_payloads,
+)
 from .config import NVLinkTwoSidedConfig
 
 if TYPE_CHECKING:
@@ -151,6 +155,9 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
         tokens_per_rank = self._resolve_runtime_max_tokens_per_rank(
             runtime_max_tokens_per_rank
         )
+        extras = validate_extra_payloads(
+            extra_payloads, hidden_states, topk_ids.shape[0]
+        )
         if topk_ids.dtype != torch.int32:
             topk_ids = topk_ids.to(torch.int32)
         if topk_weights is not None and topk_weights.dtype != torch.float32:
@@ -202,7 +209,7 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
         recv_scale = None
         if hidden_states_scale is not None:
             recv_scale = receive(hidden_states_scale)
-        recv_extra = tuple(receive(payload) for payload in extra_payloads)
+        recv_extra = tuple(receive(payload) for payload in extras)
 
         self._state = {
             "send_cumsum": send_cumsum,
