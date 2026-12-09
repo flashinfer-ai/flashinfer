@@ -26,6 +26,9 @@ from ...common.hardware import get_max_active_clusters
 from ...common.scales import fake_scale
 from ...compile_cache import build_and_load_attention_kernel
 from .geometry import (
+    two_cta_umma_geometry_eligible,
+    ContextPlanDtypes,
+    context_cutlass_dtype,
     ContextPlanGeometry,
     ContextScheduler,
     PagedContextPlanGeometry,
@@ -39,12 +42,10 @@ from .geometry import (
     make_context_value_fake,
     resolve_context_scheduler,
     resolve_paged_context_scheduler,
-    two_cta_umma_geometry_eligible,
 )
 from .validation import (
     CONTEXT_KV_TILE_N,
     CONTEXT_TILE_SIZE_Q,
-    context_dtype_key,
     fixed_kv_rows,
     validate_query_work_tile_span,
     variable_window_q_tile_size,
@@ -65,7 +66,7 @@ COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
 
 
 @dataclass(frozen=True)
-class ContextCompileSpec:
+class ContextCompileSpec(ContextPlanDtypes):
     """Batch-independent identity for one contiguous context compile."""
 
     device_index: int
@@ -74,9 +75,7 @@ class ContextCompileSpec:
     num_qo_heads: int
     num_kv_heads: int
     head_dim: int
-    qk_dtype_key: str
-    pv_dtype_key: str
-    out_dtype_key: str
+    out_dtype: torch.dtype
     mask_type: str
     window_left: int
     packed_query: bool
@@ -99,7 +98,7 @@ class ContextCompileSpec:
 
 
 @dataclass(frozen=True)
-class PagedContextCompileSpec:
+class PagedContextCompileSpec(ContextPlanDtypes):
     """Batch-independent identity for one paged context compile."""
 
     device_index: int
@@ -109,9 +108,7 @@ class PagedContextCompileSpec:
     num_qo_heads: int
     num_kv_heads: int
     head_dim: int
-    qk_dtype_key: str
-    pv_dtype_key: str
-    out_dtype_key: str
+    out_dtype: torch.dtype
     mask_type: str
     window_left: int
     head_paired: bool
@@ -120,6 +117,7 @@ class PagedContextCompileSpec:
     paged_v_tail_is_zero: bool
     packed_dense_k_mask: bool
     scheduler: ContextScheduler
+    two_cta_umma: bool = False
     lse_mode: str = "none"
     use_attention_sinks: bool = False
     runtime_lengths: bool = False
@@ -166,9 +164,10 @@ def context_compile_spec(
         num_kv_heads=geometry.num_kv_heads,
         head_dim=geometry.head_dim,
         head_dim_vo=geometry.head_dim_vo,
-        qk_dtype_key=context_dtype_key(geometry.qk_dtype),
-        pv_dtype_key=context_dtype_key(geometry.pv_dtype),
-        out_dtype_key=context_dtype_key(geometry.out_dtype),
+        qk_dtype=geometry.qk_dtype,
+        k_dtype=geometry.k_dtype,
+        v_dtype=geometry.v_dtype,
+        out_dtype=geometry.out_dtype,
         mask_type=geometry.mask_type,
         window_left=geometry.window_left,
         packed_query=geometry.packed_query,
@@ -236,9 +235,6 @@ def get_compiled_context(
     num_kv_heads = compile_spec.num_kv_heads
     head_dim = compile_spec.head_dim
     head_dim_vo = compile_spec.head_dim_vo or head_dim
-    qk_dtype_key = compile_spec.qk_dtype_key
-    pv_dtype_key = compile_spec.pv_dtype_key
-    out_dtype_key = compile_spec.out_dtype_key
     mask_type = compile_spec.mask_type
     window_left = compile_spec.window_left
     packed_query = compile_spec.packed_query
@@ -251,33 +247,27 @@ def get_compiled_context(
     two_cta_umma = compile_spec.two_cta_umma
     vc_attention = compile_spec.vc is not None
     sage_scale_layout = compile_spec.sage_scale_layout
-    vc_qk8 = vc_attention and qk_dtype_key in ("float8_e4m3fn", "int8")
+    vc_qk8 = vc_attention and compile_spec.qk_dtype in (torch.float8_e4m3fn, torch.int8)
 
     import cutlass
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda_drv
 
-    dtype_map = {
-        "float16": cutlass.Float16,
-        "bfloat16": cutlass.BFloat16,
-        "float8_e4m3fn": cutlass.Float8E4M3FN,
-        "int8": cutlass.Int8,
-        "float8_e8m0fnu": cutlass.Float8E8M0FNU,
-    }
-    input_qk_dtype = dtype_map[qk_dtype_key]
+    input_qk_dtype = context_cutlass_dtype(compile_spec.qk_dtype)
     # MXFP8 Q/K names the E8M0 scale dtype; the Q and K tensors hold E4M3.
-    qk_data_dtype = (
-        cutlass.Float8E4M3FN if qk_dtype_key == "float8_e8m0fnu" else input_qk_dtype
-    )
-    input_pv_dtype = dtype_map[pv_dtype_key]
-    out_dtype = dtype_map[out_dtype_key]
+    qk_data_dtype = context_cutlass_dtype(compile_spec.q_data_dtype)
+    pv_mma_dtype = context_cutlass_dtype(compile_spec.pv_dtype)
+    input_k_dtype = context_cutlass_dtype(compile_spec.k_dtype)
+    input_v_dtype = context_cutlass_dtype(compile_spec.v_dtype)
+    out_dtype = context_cutlass_dtype(compile_spec.out_dtype)
     has_variable_window = mask_type == "variable_window"
     with torch.cuda.device(device_index):
         max_active_clusters = get_max_active_clusters(1)
     fmha = make_context_kernel(
+        input_k_dtype=input_k_dtype,
         device_index=device_index,
         input_qk_dtype=input_qk_dtype,
-        input_pv_dtype=input_pv_dtype,
+        input_pv_dtype=input_v_dtype,
         out_dtype=out_dtype,
         head_dim=head_dim,
         head_dim_vo=head_dim_vo,
@@ -291,11 +281,11 @@ def get_compiled_context(
         scheduler=scheduler,
         two_cta_umma=two_cta_umma,
         uses_ldtm_stat=default_uses_ldtm_stat(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+            device_index, input_qk_dtype.width, pv_mma_dtype.width
         ),
         fp8_psmem_early_token=default_fp8_psmem_early_token(device_index),
         kv_ring_stages=default_kv_ring_stages(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+            device_index, input_qk_dtype.width, pv_mma_dtype.width
         ),
         umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
         vc_attention=("means" if compile_spec.vc.demean else "outliers")
@@ -356,6 +346,7 @@ def get_compiled_context(
         kv_indptr: cute.Tensor,
         q_scales: cute.Tensor | None,
         k_scales: cute.Tensor | None,
+        v_scales: cute.Tensor | None,
         variable_window_token_starts: cute.Tensor,
         variable_window_token_ends: cute.Tensor,
         variable_window_cta_starts: cute.Tensor,
@@ -408,6 +399,7 @@ def get_compiled_context(
                 stream,
                 q_scales=q_scales,
                 k_scales=k_scales,
+                v_scales=v_scales,
                 variable_window_token_starts=variable_window_token_starts,
                 variable_window_token_ends=variable_window_token_ends,
                 variable_window_cta_starts=variable_window_cta_starts,
@@ -456,8 +448,8 @@ def get_compiled_context(
         qo_indptr_shape = (1,)
         kv_indptr_shape = (1,)
     q_fake = fake_compact(qk_data_dtype, q_shape, 16)
-    k_fake = fake_compact(qk_data_dtype, kv_shape, 16)
-    v_fake = make_context_value_fake(input_pv_dtype, (*kv_shape[:-1], head_dim_vo))
+    k_fake = fake_compact(input_k_dtype, kv_shape, 16)
+    v_fake = make_context_value_fake(input_v_dtype, (*kv_shape[:-1], head_dim_vo))
     out_fake = fake_compact(out_dtype, out_shape, 16)
     lse_fake = (
         fake_compact(cutlass.Float32, out_fake.shape[:-1], 4)
@@ -538,7 +530,7 @@ def get_compiled_context(
     # MXFP8 Q/K scale atoms, one 512-byte 128x4 atom per tile and head. The
     # tile counts follow the Q and K/V extents, symbolic under runtime lengths.
     q_scales_fake = k_scales_fake = None
-    if qk_dtype_key == "float8_e8m0fnu":
+    if compile_spec.qk_dtype == torch.float8_e8m0fnu:
         q_scales_fake = fake_compact(
             cutlass.Uint8,
             (
@@ -587,6 +579,7 @@ def get_compiled_context(
                 kv_indptr_fake,
                 q_scales_fake,
                 k_scales_fake,
+                None,
                 variable_window_starts_fake,
                 variable_window_ends_fake,
                 variable_window_cta_starts_fake,
@@ -606,11 +599,15 @@ def get_compiled_context(
         )
     policy = (
         ("scheduler", scheduler),
-        ("pairing", "head" if head_paired else "query"),
+        (
+            "pairing",
+            "head" if head_paired or fmha.cfg.clusters_query_heads else "query",
+        ),
         ("uniform_packed_lengths", uniform_packed_lengths),
         ("causal_single_kv_tile", causal_single_kv_tile),
         ("packed_dense_k_mask", packed_dense_k_mask),
         ("vc_attention", vc_attention),
+        ("cluster_ctas", fmha.cfg.cta_group_size),
     )
     return compiled, policy
 
@@ -628,9 +625,6 @@ def get_compiled_paged_context(
     num_qo_heads = compile_spec.num_qo_heads
     num_kv_heads = compile_spec.num_kv_heads
     head_dim = compile_spec.head_dim
-    qk_dtype_key = compile_spec.qk_dtype_key
-    pv_dtype_key = compile_spec.pv_dtype_key
-    out_dtype_key = compile_spec.out_dtype_key
     mask_type = compile_spec.mask_type
     window_left = compile_spec.window_left
     head_paired = compile_spec.head_paired
@@ -644,20 +638,19 @@ def get_compiled_paged_context(
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda_drv
 
-    dtype_map = {
-        "float16": cutlass.Float16,
-        "bfloat16": cutlass.BFloat16,
-        "float8_e4m3fn": cutlass.Float8E4M3FN,
-    }
-    input_qk_dtype = dtype_map[qk_dtype_key]
-    input_pv_dtype = dtype_map[pv_dtype_key]
-    out_dtype = dtype_map[out_dtype_key]
+    input_qk_dtype = context_cutlass_dtype(compile_spec.qk_dtype)
+    pv_mma_dtype = context_cutlass_dtype(compile_spec.pv_dtype)
+    input_k_dtype = context_cutlass_dtype(compile_spec.k_dtype)
+    input_v_dtype = context_cutlass_dtype(compile_spec.v_dtype)
+    out_dtype = context_cutlass_dtype(compile_spec.out_dtype)
     with torch.cuda.device(device_index):
         max_active_clusters = get_max_active_clusters(1)
     fmha = make_context_kernel(
+        input_k_dtype=input_k_dtype,
+        two_cta_umma=compile_spec.two_cta_umma,
         device_index=device_index,
         input_qk_dtype=input_qk_dtype,
-        input_pv_dtype=input_pv_dtype,
+        input_pv_dtype=input_v_dtype,
         out_dtype=out_dtype,
         head_dim=head_dim,
         mask_type=mask_type,
@@ -669,11 +662,11 @@ def get_compiled_paged_context(
         causal_single_kv_tile=False,
         scheduler=scheduler,
         uses_ldtm_stat=default_uses_ldtm_stat(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+            device_index, input_qk_dtype.width, pv_mma_dtype.width
         ),
         fp8_psmem_early_token=default_fp8_psmem_early_token(device_index),
         kv_ring_stages=default_kv_ring_stages(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+            device_index, input_qk_dtype.width, pv_mma_dtype.width
         ),
         umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
         page_size=page_size,
@@ -716,6 +709,8 @@ def get_compiled_paged_context(
         static_max_active_clusters: cutlass.Constexpr[int],
         max_q_len: cutlass.Int32,
         runtime_max_kv_len: cutlass.Int32,
+        k_scales: cute.Tensor | None,
+        v_scales: cute.Tensor | None,
     ) -> None:
         fmha(
             q,
@@ -733,6 +728,8 @@ def get_compiled_paged_context(
             seq_lens_kv=seq_lens_kv,
             lse_output=lse,
             attention_sinks=attention_sinks,
+            k_scales=k_scales,
+            v_scales=v_scales,
         )
 
     # Describe compact metadata or Q/O storage with byte-aligned pointers.
@@ -753,7 +750,7 @@ def get_compiled_paged_context(
         runtime_num_pages,
         num_kv_heads,
         page_size,
-        head_dim,
+        head_dim // 2 if compile_spec.is_fp8_q_nvfp4_kv else head_dim,
     )
 
     # Keep page/head/token strides dynamic while each head dimension is contiguous.
@@ -765,8 +762,19 @@ def get_compiled_paged_context(
             assumed_align=16,
         )
 
-    k_fake = fake_paged_cache(input_qk_dtype)
-    v_fake = fake_paged_cache(input_pv_dtype)
+    def fake_block_scales():
+        if not compile_spec.is_fp8_q_nvfp4_kv:
+            return None
+        # Pages may have padding between them. The per-head scale rows are compact.
+        return cute.runtime.make_fake_tensor(
+            cutlass.Float8E4M3FN,
+            (runtime_num_pages, num_kv_heads, page_size, head_dim // 16),
+            stride=(cute.sym_int64(), page_size * (head_dim // 16), head_dim // 16, 1),
+            assumed_align=16,
+        )
+
+    k_fake = fake_paged_cache(input_k_dtype)
+    v_fake = fake_paged_cache(input_v_dtype)
     out_fake = fake_compact(out_dtype, (runtime_total_q, num_qo_heads, head_dim), 16)
     lse_fake = (
         fake_compact(cutlass.Float32, out_fake.shape[:-1], 4)
@@ -815,11 +823,13 @@ def get_compiled_paged_context(
                 max_active_clusters,
                 cutlass.Int32(0),
                 cutlass.Int32(0),
+                fake_block_scales(),
+                fake_block_scales(),
                 options=COMPILE_OPTIONS,
             ),
             extra=(max_active_clusters,),
         )
-    policy = (
+    policy: tuple[tuple[str, object], ...] = (
         ("scheduler", scheduler),
         ("pairing", "head" if head_paired else "query"),
         ("kv_layout", "paged_hnd"),
@@ -830,6 +840,12 @@ def get_compiled_paged_context(
         ("causal_single_kv_tile", False),
         ("packed_dense_k_mask", packed_dense_k_mask),
     )
+    if compile_spec.two_cta_umma or compile_spec.is_fp8_q_nvfp4_kv:
+        policy += (
+            ("cluster_ctas", fmha.cfg.cta_group_size),
+            ("tile_size_q", fmha.cfg.cta_tiler[0]),
+            ("tile_size_kv", fmha.cfg.kv_tile_n),
+        )
     return compiled, policy
 
 
@@ -837,6 +853,7 @@ def get_compiled_paged_context(
 def paged_context_compile_spec(
     geometry: PagedContextPlanGeometry,
     *,
+    two_cta_umma: bool = False,
     lse_mode: str = "none",
     use_attention_sinks: bool = False,
     scale_types: tuple[bool, bool] = (False, False),
@@ -850,12 +867,14 @@ def paged_context_compile_spec(
         num_qo_heads=geometry.num_qo_heads,
         num_kv_heads=geometry.num_kv_heads,
         head_dim=geometry.head_dim,
-        qk_dtype_key=context_dtype_key(geometry.qk_dtype),
-        pv_dtype_key=context_dtype_key(geometry.pv_dtype),
-        out_dtype_key=context_dtype_key(geometry.out_dtype),
+        qk_dtype=geometry.qk_dtype,
+        k_dtype=geometry.k_dtype,
+        v_dtype=geometry.v_dtype,
+        out_dtype=geometry.out_dtype,
         mask_type=geometry.mask_type,
         window_left=geometry.window_left,
-        head_paired=geometry.head_paired,
+        # A cluster pairs heads across CTAs. Each CTA masks its own Q head.
+        head_paired=geometry.head_paired and not two_cta_umma,
         uniform_packed_lengths=False,
         has_q_offset=geometry.has_q_offset,
         paged_v_tail_is_zero=geometry.paged_v_tail_is_zero,
@@ -865,5 +884,8 @@ def paged_context_compile_spec(
         lse_mode=lse_mode,
         use_attention_sinks=use_attention_sinks,
         scale_types=scale_types,
-        scheduler=resolve_paged_context_scheduler(geometry),
+        two_cta_umma=two_cta_umma,
+        scheduler="nonpersistent"
+        if two_cta_umma
+        else resolve_paged_context_scheduler(geometry),
     )

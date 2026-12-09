@@ -30,7 +30,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from . import ContextPlanState
-    from .geometry import ContextGeometry, ContextPlanGeometry, PagedContextPlanGeometry
+    from .geometry import (
+        ContextPlanDtypes,
+        ContextGeometry,
+        ContextPlanGeometry,
+        PagedContextPlanGeometry,
+    )
     from .kernel.config import FmhaConfig
 
 
@@ -214,6 +219,7 @@ def validate_base_tensors(
     v: torch.Tensor,
     *,
     allow_mla: bool = False,
+    plan_dtypes: ContextPlanDtypes | None = None,
 ) -> None:
     for tensor, name in ((q, "q"), (k, "k"), (v, "v")):
         validate_tensor(tensor, name)
@@ -223,7 +229,18 @@ def validate_base_tensors(
             "Q, K, and V must be on one CUDA device; "
             f"got {q.device}, {k.device}, and {v.device}"
         )
-    validate_qkv_dtype(q, k, v)
+    if plan_dtypes is None:
+        validate_qkv_dtype(q, k, v)
+    else:
+        for name, tensor, expected in (
+            ("q", q, plan_dtypes.q_data_dtype),
+            ("k", k, plan_dtypes.k_dtype),
+            ("v", v, plan_dtypes.v_dtype),
+        ):
+            if tensor.dtype != expected:
+                raise ValueError(
+                    f"{name} must have dtype {expected}, got {tensor.dtype}"
+                )
     mla_shape = (
         allow_mla
         and k.ndim >= 1
@@ -498,9 +515,9 @@ def validate_paged_dtype_pair(
         if not isinstance(dtype, torch.dtype):
             raise TypeError(f"{name} must be a torch.dtype")
         context_dtype_key(dtype)
-        if dtype == torch.int8:
+        if dtype in (torch.int8, torch.float8_e8m0fnu):
             raise NotImplementedError(
-                "attention-ts paged context does not support int8 tensors"
+                f"attention-ts paged context does not support {dtype} tensors"
             )
     if k_dtype != q_dtype:
         raise NotImplementedError(
@@ -540,19 +557,9 @@ def validate_paged_runtime_inputs(
 ) -> None:
     """Validate per-run data tensors without fixing packed/page extents."""
 
-    validate_base_tensors(q, k_cache, v_cache)
+    validate_base_tensors(q, k_cache, v_cache, plan_dtypes=geometry)
     if q.device != geometry.device:
         raise ValueError(f"q must be on {geometry.device}, got {q.device}")
-    if q.dtype != geometry.qk_dtype:
-        raise ValueError(f"q must have dtype {geometry.qk_dtype}, got {q.dtype}")
-    if k_cache.dtype != geometry.qk_dtype:
-        raise ValueError(
-            f"k_cache must have dtype {geometry.qk_dtype}, got {k_cache.dtype}"
-        )
-    if v_cache.dtype != geometry.pv_dtype:
-        raise ValueError(
-            f"v_cache must have dtype {geometry.pv_dtype}, got {v_cache.dtype}"
-        )
     if q.ndim != 3 or tuple(q.shape[1:]) != (
         geometry.num_qo_heads,
         geometry.head_dim,
@@ -564,7 +571,7 @@ def validate_paged_runtime_inputs(
     expected_kv_tail = (
         geometry.num_kv_heads,
         geometry.page_size,
-        geometry.head_dim,
+        geometry.head_dim // 2 if geometry.is_fp8_q_nvfp4_kv else geometry.head_dim,
     )
     if k_cache.ndim != 4 or tuple(k_cache.shape[1:]) != expected_kv_tail:
         raise ValueError(
@@ -720,21 +727,15 @@ def validate_runtime_inputs(
 ) -> tuple[int, int]:
     """Validate contiguous data and request metadata against one plan."""
 
-    validate_base_tensors(q, k, v, allow_mla=True)
+    validate_base_tensors(
+        q,
+        k,
+        v,
+        allow_mla=True,
+        plan_dtypes=geometry,
+    )
     if q.device != geometry.device:
         raise ValueError(f"q must be on {geometry.device}, got {q.device}")
-    # MXFP8 Q/K plans name the E8M0 scale dtype, but the data is actually E4M3.
-    qk_dtype = (
-        torch.float8_e4m3fn
-        if geometry.qk_dtype == torch.float8_e8m0fnu
-        else geometry.qk_dtype
-    )
-    if q.dtype != qk_dtype:
-        raise ValueError(f"q must have dtype {qk_dtype}, got {q.dtype}")
-    if k.dtype != qk_dtype:
-        raise ValueError(f"k must have dtype {qk_dtype}, got {k.dtype}")
-    if v.dtype != geometry.pv_dtype:
-        raise ValueError(f"v must have dtype {geometry.pv_dtype}, got {v.dtype}")
     v_shape = (*k.shape[:-1], geometry.head_dim_vo or geometry.head_dim)
     if tuple(v.shape) != v_shape:
         raise ValueError(f"v must have shape {v_shape}, got {tuple(v.shape)}")

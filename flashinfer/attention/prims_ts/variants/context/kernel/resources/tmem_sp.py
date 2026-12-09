@@ -447,9 +447,13 @@ class TmemSPResource(MemoryResource):
         )
 
     @property
-    def uses_head_paired_causal_tail_mask(self) -> bool:
-        """Return whether TAIL should use head-paired causal masking."""
-        return self.cfg.is_causal and self.cfg.head_paired
+    def uses_same_q_tile_causal_tail_mask(self) -> bool:
+        """Head-paired peers and windowed clusters share a Q tile origin."""
+        return self.cfg.is_causal and (
+            self.cfg.head_paired
+            or self.cfg.clusters_query_heads
+            and self.cfg.window_size_left > 0
+        )
 
     @property
     def uses_left_window_loop_mask(self) -> bool:
@@ -988,7 +992,7 @@ class TmemSPResource(MemoryResource):
         if cutlass.const_expr(chunk_hi is None):
             chunk_hi = num_chunks
         partial = chunk_lo > 0 or chunk_hi < num_chunks
-        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_dtype.width
+        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_mma_dtype.width
         scale = scale_softmax_log2
         if cutlass.const_expr(self.cfg.vc_attention):
             # The row-max pass kept row_max in log2 units of the scaled scores.
@@ -1013,7 +1017,7 @@ class TmemSPResource(MemoryResource):
         p_data_packed = cutlass.Array(
             p_data_f32.data_ptr(),
             shape=(tmem_x * p_packing_ratio,),
-            dtype=self.cfg.v_dtype,
+            dtype=self.cfg.v_mma_dtype,
         )
         p_scale_log2 = Float32(self.cfg.pv_p_scale_log2)
         if cutlass.const_expr(self.cfg.vc_attention):
@@ -1124,7 +1128,7 @@ class TmemSPResource(MemoryResource):
             )
         use_fused_d128_fp8x4_pack = (
             not self.cfg.single_qkv_instance
-            and self.cfg.v_dtype == cutlass.Float8E4M3FN
+            and self.cfg.v_mma_dtype == cutlass.Float8E4M3FN
         )
         # One word holds four fp8 P values, so a pair of chunks is tmem_x words
         # and a chunk range inside a pair is a word sub-range of its store.
@@ -1160,8 +1164,8 @@ class TmemSPResource(MemoryResource):
             else:
                 for slice_idx in cutlass.range_constexpr(p_packing_ratio):
                     chunk_idx = pair_idx * p_packing_ratio + slice_idx
-                    p_chunk_dtype = s_data[chunk_idx].to(self.cfg.v_dtype)
-                    if cutlass.const_expr(self.cfg.v_dtype.width == 8):
+                    p_chunk_dtype = s_data[chunk_idx].to(self.cfg.v_mma_dtype)
+                    if cutlass.const_expr(self.cfg.v_mma_dtype.width == 8):
                         p_chunk_i8 = p_chunk_dtype.bitcast(cutlass.Int8)
                         p_data_packed[slice_idx * tmem_x : tmem_x] = p_chunk_i8
                     else:
@@ -1564,7 +1568,7 @@ class TmemSPResource(MemoryResource):
         """exp2 softmax P in f16x2 words with one MUFU op per score pair. The row
         sum adds the packed halves and the fp8 P is packed from the words. Returns
         the tile sum."""
-        assert self.cfg.v_dtype.width == 8
+        assert self.cfg.v_mma_dtype.width == 8
         tmem_x = self.cfg.tmem_x_load_s
         num_chunks = self.cfg.qk_mma_tiler[1] // tmem_x
         partial = chunk_lo > 0 or chunk_hi < num_chunks
@@ -1593,7 +1597,7 @@ class TmemSPResource(MemoryResource):
                     sums[pair_idx % 4] = add_f16x2_to_f32x2(sums[pair_idx % 4], word)
                 words += (word,)
             p_words[chunk_idx] = words
-        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_dtype.width
+        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_mma_dtype.width
         for pair_idx in cutlass.range_constexpr(
             chunk_lo // p_packing_ratio,
             (chunk_hi + p_packing_ratio - 1) // p_packing_ratio,

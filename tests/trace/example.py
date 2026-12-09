@@ -115,6 +115,8 @@ mla_paged_decode_h16_ckv512_kpe64_ps1.json
 mla_paged_decode_h16_ckv512_kpe64_ps64.json
 mla_swa_decode_sq1_h64_d1088_dv1024_ps64.json
 attention_ts_decode_tuple_multi_q_sq4_h32_kv4_d128_ps32.json
+prims_ts_context_fixed_bf16_q_fp8_kv_bfloat16_causal_h4_kv2_d128_wl-1.json
+prims_ts_context_nhd_fp8_q_nvfp4_kv_bfloat16_causal_h4_kv2_d128_wl-1_ps32.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_sq4_maxq4_maxk2048_wl-1_pf0_um0_h32_kv4_d128_ps32.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_sq4_maxq4_maxk2048_wl-1_pf0_um0_h32_kv4_d128_ps32_scales_ft.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_plan_seq_lens_sq4_maxq4_maxk2048_wl-1_pf1_um1_h32_kv4_d128_ps32.json
@@ -2922,6 +2924,48 @@ with contextlib.suppress(Exception):
         bmm1_scale=1.0 / _math.sqrt(_tmla_D_qk),
         bmm2_scale=1.0,
         is_var_seq=False,
+    )
+
+# Mixed-KV context is traced through the live planned wrapper.
+if torch.cuda.get_device_capability() == (10, 0):
+    from flashinfer.attention.prims_ts import (
+        BatchPrefillTSWrapper,
+        BatchPrefillPagedTSWrapper,
+    )
+
+    _ctx_plan = dict(
+        device=device,
+        batch_size=1,
+        max_q_len=32,
+        max_kv_len=128,
+        num_qo_heads=4,
+        num_kv_heads=2,
+        head_dim=128,
+        out_dtype=torch.bfloat16,
+        mask_type="causal",
+    )
+    _ctx_q = torch.empty((1, 32, 4, 128), device=device, dtype=torch.bfloat16)
+    _ctx_kv = torch.empty((1, 128, 2, 128), device=device, dtype=torch.float8_e4m3fn)
+    _ctx_fixed = BatchPrefillTSWrapper()
+    _ctx_fixed.plan(**_ctx_plan, q_dtype=_ctx_q.dtype, k_dtype=_ctx_kv.dtype)
+    fi_trace(_ctx_fixed.run, q=_ctx_q, k=_ctx_kv, v=_ctx_kv, save_dir=SAVE_DIR)
+
+    _ctx_paged = BatchPrefillPagedTSWrapper("NHD")
+    _ctx_paged.plan(
+        **_ctx_plan, page_size=32, q_dtype=torch.float8_e4m3fn, k_dtype=torch.uint8
+    )
+    _ctx_pages = torch.empty((4, 32, 2, 64), device=device, dtype=torch.uint8)
+    _ctx_sf = torch.empty((4, 32, 2, 8), device=device, dtype=torch.float8_e4m3fn)
+    fi_trace(
+        _ctx_paged.run,
+        q=_ctx_q[0].to(torch.float8_e4m3fn),
+        k_cache=_ctx_pages,
+        v_cache=_ctx_pages,
+        kv_scale_factors=(_ctx_sf, _ctx_sf),
+        qo_indptr=torch.tensor([0, 32], device=device, dtype=torch.int32),
+        block_tables=torch.arange(4, device=device, dtype=torch.int32)[None],
+        seq_lens_kv=torch.tensor([128], device=device, dtype=torch.int32),
+        save_dir=SAVE_DIR,
     )
 
 # PrimTS FMHA decode: causal SQ4 through the one-shot, caller-workspace, and

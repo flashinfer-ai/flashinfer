@@ -33,6 +33,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+import torch
+
 
 def attention_kernel_identity(
     kind: str, spec: object, options: str, extra: tuple
@@ -48,7 +50,6 @@ def attention_kernel_identity(
     key = compile_cache_key(spec, options, extra)
     if key is None:
         return None
-    import torch
 
     # A family target such as sm100f can cover physical GPUs with different
     # host-selected tuning defaults. The module metadata keys the target;
@@ -154,6 +155,8 @@ def stable_value(value: object) -> object:
         return (type(value).__module__, type(value).__qualname__, value.name)
     if value is None or type(value) in (bool, int, float, str):
         return value
+    if isinstance(value, torch.dtype):
+        return ("torch.dtype", str(value))
     if isinstance(value, type):
         return (value.__module__, value.__qualname__)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
