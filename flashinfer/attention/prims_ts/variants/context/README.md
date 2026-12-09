@@ -93,7 +93,9 @@ block scales and actual per-request lengths, including during graph replay.
 The cluster grid uses one Y coordinate per request, up to 65,535 requests.
 BF16 Q / FP8 KV selects a single persistent CTA for binding windows with fewer
 than 512 visible keys per row (`window_left + 1`). At 512 keys the two-CTA
-cluster amortizes its coordination cost. A sliding window uses its
+cluster amortizes its coordination cost. For BF16 Q / FP8 KV sliding windows,
+the cluster uses static persistent scheduling when the planned grid exceeds
+one resident wave of two-CTA clusters. A sliding window uses its
 request-local bottom-right Q/K offset. A left
 window at least `max_kv_len - 1` covers every possible causal key and shares
 the full-causal specialization.

@@ -2631,7 +2631,7 @@ def test_attention_ts_context_paged_plan_uses_conservative_dynamic_facts(
     _patch_context(
         monkeypatch,
         "resolve_paged_context_scheduler",
-        lambda _geometry: "static_persistent",
+        lambda _geometry, two_cta_umma=False: "static_persistent",
     )
     common = dict(
         device="cuda:0",
@@ -6548,6 +6548,18 @@ def test_long_mixed_paged_dispatch(
         assert_plan_rejected()
         return
     assert select(g, "HND") == expected
+    if expected == 2 and g.is_bf16_q_fp8_kv and g.window_left > 0:
+        # At exactly one resident wave, the static grid already covers all work.
+        resident_clusters = g.batch_size * (g.num_qo_heads // 2) * 2
+        monkeypatch.setattr(
+            context_geometry, "query_max_active_clusters", lambda *_: resident_clusters
+        )
+        schedule = context_geometry.resolve_paged_context_scheduler
+        assert schedule(replace(g, max_q_len=256), True) == "nonpersistent"
+        assert (
+            schedule(replace(g, max_q_len=257), two_cta_umma=True)
+            == "static_persistent"
+        )
     assert select(g, "NHD") == (expected if nvfp4 else 1)
     assert select(replace(g, mask_type="dense"), "HND") == (expected if nvfp4 else 1)
     for q_len, kv_len in ((1024, 1024), (4096, 8192), (32768, 32768)):
@@ -6636,11 +6648,14 @@ def test_long_mixed_paged_batch_replay(
         sf = None
         poison = (k, v)
     sinks = torch.arange(q.shape[1], device=device, dtype=torch.float32)
+    # Overplan the windowed D256 case so replay exercises a persistent
+    # cluster skipping padded tiles as the active request moves across batches.
+    multiple_waves = not nvfp4 and dim == 256 and window == 511
     wrapper = BatchPrefillPagedTSWrapper("HND")
     wrapper.plan(
         device=device,
         batch_size=batch,
-        max_q_len=159,
+        max_q_len=capacity if multiple_waves else 159,
         max_kv_len=capacity,
         num_qo_heads=q.shape[1],
         num_kv_heads=kv_heads,
@@ -6655,6 +6670,9 @@ def test_long_mixed_paged_batch_replay(
         use_attention_sinks=True,
     )
     assert dict(wrapper.plan_state.policy).get("cluster_ctas", 1) == cluster_ctas
+
+    if multiple_waves:
+        assert dict(wrapper.plan_state.policy)["scheduler"] == "static_persistent"
 
     def run():
         wrapper.run(

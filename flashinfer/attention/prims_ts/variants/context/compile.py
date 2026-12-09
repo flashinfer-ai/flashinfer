@@ -644,7 +644,9 @@ def get_compiled_paged_context(
     input_v_dtype = context_cutlass_dtype(compile_spec.v_dtype)
     out_dtype = context_cutlass_dtype(compile_spec.out_dtype)
     with torch.cuda.device(device_index):
-        max_active_clusters = get_max_active_clusters(1)
+        max_active_clusters = get_max_active_clusters(
+            2 if compile_spec.two_cta_umma else 1
+        )
     fmha = make_context_kernel(
         input_k_dtype=input_k_dtype,
         two_cta_umma=compile_spec.two_cta_umma,
@@ -885,7 +887,5 @@ def paged_context_compile_spec(
         use_attention_sinks=use_attention_sinks,
         scale_types=scale_types,
         two_cta_umma=two_cta_umma,
-        scheduler="nonpersistent"
-        if two_cta_umma
-        else resolve_paged_context_scheduler(geometry),
+        scheduler=resolve_paged_context_scheduler(geometry, two_cta_umma=two_cta_umma),
     )

@@ -426,7 +426,15 @@ class FmhaTs:
             if not (
                 (cfg.is_bf16_q_fp8_kv or (cfg.is_fp8_q_nvfp4_kv and d == 256))
                 and (is_causal or not use_paged_kv or cfg.is_fp8_q_nvfp4_kv)
-                and not is_persistent
+                and (
+                    not is_persistent
+                    or (
+                        cfg.is_bf16_q_fp8_kv
+                        and use_paged_kv
+                        and window_size_left > 0
+                        and not is_clc_dynamic
+                    )
+                )
                 and not head_paired
                 and h_r % 2 == 0
                 and d == d_v

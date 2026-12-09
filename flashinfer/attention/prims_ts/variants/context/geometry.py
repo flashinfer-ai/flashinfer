@@ -18,7 +18,7 @@
 import math
 import torch
 from dataclasses import dataclass
-from ...common.hardware import get_max_active_clusters
+from ...common.hardware import get_max_active_clusters, query_max_active_clusters
 from ...common.paged_kv import validate_native_hnd_tma_strides
 from .validation import (
     CONTEXT_KV_TILE_N,
@@ -895,8 +895,19 @@ def resolve_geometry(
 
 def resolve_paged_context_scheduler(
     geometry: PagedContextPlanGeometry,
+    two_cta_umma: bool = False,
 ) -> ContextScheduler:
     """Select paged-context scheduling from plan work, not JIT identity."""
+
+    if two_cta_umma:
+        if geometry.is_bf16_q_fp8_kv and geometry.window_left > 0:
+            # FmhaAutoTuner uses persistence once the grid exceeds one resident
+            # wave. A windowed cluster covers two Q heads and 128 query rows.
+            q_tiles = math.ceil(geometry.max_q_len / CONTEXT_TILE_SIZE_Q)
+            clusters = geometry.batch_size * q_tiles * (geometry.num_qo_heads // 2)
+            if clusters > query_max_active_clusters(geometry.device_index, 2):
+                return "static_persistent"
+        return "nonpersistent"
 
     probe = make_context_scheduler_probe(
         geometry,
