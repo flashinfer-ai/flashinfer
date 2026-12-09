@@ -597,6 +597,40 @@ def test_cache_read_discards_a_replaced_generation(cute_dsl_cache, monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("engine_less_export", [False, True])
+def test_failed_export_does_not_retry_an_unloadable_object(
+    cute_dsl_cache, monkeypatch, engine_less_export
+):
+    """A failed export returns the in-process kernel, not the old object's error."""
+    cache = cute_dsl_cache
+    cache.JitSpecCuteDsl(
+        "shared", "a", lambda: _ExportedKernel(b"old"), "source"
+    ).compile_and_persist()
+
+    compiled = object()
+    spec = cache.JitSpecCuteDsl(
+        "shared",
+        "a",
+        lambda: compiled,
+        "source",
+        export_compile_fn=(
+            (lambda: _ExportedKernel(b"engine-less")) if engine_less_export else None
+        ),
+    )
+
+    def unloadable():
+        raise RuntimeError("corrupt cached object")
+
+    def deny_export(path):
+        raise PermissionError("read-only cache")
+
+    monkeypatch.setattr(spec, "_load_from_disk", unloadable)
+    monkeypatch.setattr(spec, "_export_object", deny_export)
+    assert spec.build_and_load() is compiled
+    assert spec.object_path.read_bytes() == b"old"
+
+
+@pytest.mark.cpu_only
 def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch):
     cache = cute_dsl_cache
     exporting, release = Event(), Event()
