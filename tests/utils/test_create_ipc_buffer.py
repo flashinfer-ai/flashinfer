@@ -29,6 +29,7 @@ def _run_ipc_test():
 
     cudart = CudaRTLibrary()
     cudart.cudaSetDevice(rank)
+    torch.cuda.set_device(rank)
 
     buffer_size_in_bytes = 1024
     byte_value = rank
