@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 // The sm_90a module: kernels tuned on H100. "small" (CUDA) serves decode calls of few query rows,
-// "large" (Cake) the other decode calls, "prefill" (Cake) prefill chunks. It has no "mtp0".
+// "large" (Cake) the other decode calls, "prefill" (Cake) prefill chunks. It has no "mtp0". small
+// and large take 1 to 32 query heads (tensor parallel shards) with no padding copy.
 #include "../binding.cuh"
 
 SDSA_NVFP4_DECLARE_KERNEL(small)
@@ -37,8 +38,8 @@ using tvm::ffi::TensorView;
 
 const Kernel kKernels[] = {
     {nullptr, nullptr},
-    {small_run, small_workspace_bytes, small_run_sized},
-    {large_run, large_workspace_bytes},
+    {small_run, small_workspace_bytes, small_run_sized, true},
+    {large_run, large_workspace_bytes, nullptr, true},
     {prefill_run, prefill_workspace_bytes, prefill_run_sized},
 };
 

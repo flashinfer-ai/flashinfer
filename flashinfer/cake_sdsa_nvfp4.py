@@ -27,8 +27,9 @@ query row, BF16 output. Each target has the kernels tuned on one GPU:
 * ``sm103`` (compute capability 10.3, tuned on GB300): ``mtp0``, ``large`` and
   ``prefill``.
 
-Every kernel takes exactly 32 query heads; calls with another head count are
-the caller's to run on trtllm-gen.
+Every kernel takes exactly 32 query heads, except the sm90 ``small`` and
+``large``, which take 1 to 32; calls with another head count are the caller's
+to run on trtllm-gen (or padded to 32 heads on sm90).
 
 A call's choice is a function of its rows per request and requests
 (:func:`select_kernel`, tables in :data:`ROUTING`): a kernel, or trtllm-gen
@@ -235,7 +236,7 @@ def run(
     out: torch.Tensor,
 ) -> None:
     """Launch one kernel on the current stream. ``query`` and ``out`` have 32
-    heads; ``workspace`` holds at
+    heads (1 to 32 for the sm90 ``small`` and ``large``); ``workspace`` holds at
     least the kernel's ``workspace_bytes`` (sm103 and sm90 ``prefill`` use more
     of it when it is larger). ``query``, ``kv_cache``, ``workspace`` and ``out`` start
     at 32-byte aligned addresses (the kernels' widest vector accesses)."""

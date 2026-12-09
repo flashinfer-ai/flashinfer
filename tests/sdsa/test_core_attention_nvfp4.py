@@ -595,6 +595,39 @@ def _sm90():
 
 
 @pytest.mark.parametrize(
+    "kernel, heads, case",
+    [(k, h, c) for k in ("small", "large") for h in (1, 4, 8) for c in DECODE_CASES],
+    ids=lambda x: _case_id(x) if isinstance(x, tuple) else str(x),
+)
+def test_sm90_native_heads(kernel, heads, case):
+    """The sm90 decode kernels take fewer than 32 heads unpadded: correct, the
+    same bits as the call padded to 32 heads with zeros, and no store past the
+    real heads."""
+    target = _sm90()
+    a = make_inputs(case, heads=heads)
+    rows = a["query"].shape[0]
+    scratch = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
+    args = (a["kv_cache"], a["positions"], a["block_table"], scratch, BMM1, BMM2)
+    # a guard row past the end of out: a store past the real heads lands in it
+    buffer = torch.full(
+        (rows + 1, heads, HEAD_DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    out = buffer[:rows]
+    cake.run(target, kernel, a["query"], *args, out)
+    padded_query = torch.zeros(
+        rows, HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    padded_query[:, :heads] = a["query"]
+    padded = torch.empty(rows, HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    cake.run(target, kernel, padded_query, *args, padded)
+    torch.cuda.synchronize()
+    assert buffer[rows].isnan().all()
+    live = (case[1] - case[5]) * case[2]
+    torch.testing.assert_close(out[:live], padded[:live, :heads], rtol=0, atol=0)
+    assert_close(case, a, out)
+
+
+@pytest.mark.parametrize(
     "heads, top_k, case",
     [
         (4, TOP_K, decode(3, 2, 30000)),
@@ -606,8 +639,9 @@ def _sm90():
     ],
 )
 def test_sm90_padded(heads, top_k, case):
-    """Compute capability 9.0 has no trtllm-gen: calls of fewer heads or keys
-    run on its kernels, padded to 32 heads and 2048 keys; more heads raise."""
+    """Compute capability 9.0 has no trtllm-gen: decode calls of fewer heads run
+    on its decode kernels as they are, prefill chunks of fewer heads and calls of
+    fewer keys padded to 32 heads and 2048 keys; more heads raise."""
     _sm90()
     a = make_inputs(case, heads=heads)
     a["positions"] = a["positions"][:, :top_k].contiguous()
@@ -667,7 +701,7 @@ def test_kernel_prefill_sm90_workspace(case, requests_per_pass):
 
 
 def test_sm90_padded_cuda_graph():
-    """A padded call after calls of other head counts and top_k on one
+    """A call of 8 heads after calls of other head counts and top_k on one
     workspace, captured and replayed with new inputs, gives the eager bits."""
     _sm90()
     for heads, top_k in ((16, TOP_K), (HEADS, TOP_K), (4, 512)):

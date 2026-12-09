@@ -140,7 +140,7 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S)
+kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -228,14 +228,14 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
     if (warp <= 3) {
         asm volatile("setmaxnreg.inc.sync.aligned.u32 240;");
         { // cons_main
-            long long q_row = (long long)row * 8192;
+            long long q_row = (long long)row * (long long)nh * 256;
             #pragma unroll
             for (int k = 0; k < 8; k++) {
                 int idx = tid + k * 128;
                 int m = idx >> 4;
                 int c = idx & 15;
                 int h = (m >> 4) * 8 + (m & 7);
-                bool qv = (m & 15) < 8;
+                bool qv = (m & 15) < 8 && h < nh;
                 unsigned int qsz = ((qv) ? 16 : 0);
                 long long qoff = ((qv) ? q_row + (long long)(h * 256 + c * 16) : 0);
                 asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
@@ -407,16 +407,20 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                     ov[kq] = o[4 * (16 * I2o + 8 * hh + kq) + eo];
                 }
                 int d0 = 128 * I2o + 16 * (2 * qd + eo) + 8 * hh;
-                {
-                    float4 _v4 = make_float4(ov[0 + 0], ov[0 + 1], ov[0 + 2], ov[0 + 3]);
-                    *reinterpret_cast<float4*>(ws + wsc + (long long)(head * 256 + d0)) = _v4;
+                if (head < nh) {
+                    {
+                        float4 _v4 = make_float4(ov[0 + 0], ov[0 + 1], ov[0 + 2], ov[0 + 3]);
+                        *reinterpret_cast<float4*>(ws + wsc + (long long)(head * 256 + d0)) = _v4;
+                    }
                 }
-                {
-                    float4 _v4 = make_float4(ov[4 + 0], ov[4 + 1], ov[4 + 2], ov[4 + 3]);
-                    *reinterpret_cast<float4*>(ws + wsc + (long long)(head * 256 + d0 + 4)) = _v4;
+                if (head < nh) {
+                    {
+                        float4 _v4 = make_float4(ov[4 + 0], ov[4 + 1], ov[4 + 2], ov[4 + 3]);
+                        *reinterpret_cast<float4*>(ws + wsc + (long long)(head * 256 + d0 + 4)) = _v4;
+                    }
                 }
             }
-            if (qd == 0) {
+            if (qd == 0 && head < nh) {
                 ws[wsc + (long long)(8192 + head)] = mrun;
                 ws[wsc + (long long)(8224 + head)] = lrun;
             }
@@ -1143,9 +1147,9 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
         }
     }
     __syncthreads();
-    int rper = (32 + S - 1) / S;
-    int r_lo = ((32) < (jsplit * rper) ? (32) : (jsplit * rper));
-    int r_hi = ((32) < (r_lo + rper) ? (32) : (r_lo + rper));
+    int rper = (nh + S - 1) / S;
+    int r_lo = ((nh) < (jsplit * rper) ? (nh) : (jsplit * rper));
+    int r_hi = ((nh) < (r_lo + rper) ? (nh) : (r_lo + rper));
     int nq = (S + 7) / 8;
     int ntask = (r_hi - r_lo) * nq;
     long long wsg = (long long)(row * S) * 8256;
@@ -1237,7 +1241,7 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc[_lp*2 + 0], acc[_lp*2+1 + 0]));
                 ob2[_lp] = *(uint32_t*)&_bf2;
             }
-            reinterpret_cast<int4*>(out + (((row * 32 + mh) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
+            reinterpret_cast<int4*>(out + (((row * nh + mh) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
         } else {
             #pragma unroll
             for (int d_2 = 0; d_2 < 8; d_2++) {
@@ -1270,7 +1274,7 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc2[_lp*2 + 0], acc2[_lp*2+1 + 0]));
                 ob2[_lp] = *(uint32_t*)&_bf2;
             }
-            reinterpret_cast<int4*>(out + (((row * 32 + r_lo + rr) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
+            reinterpret_cast<int4*>(out + (((row * nh + r_lo + rr) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
         }
     }
     __syncthreads();
