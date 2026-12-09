@@ -21,7 +21,6 @@
 // keys for 2-4 rows from 32 requests). Small calls split keys over CTAs and merge in a second
 // kernel.
 #include "../../common.cuh"
-#include "../scratch.cuh"
 
 using namespace flashinfer::sdsa_nvfp4;
 
@@ -44,7 +43,7 @@ constexpr int64_t kMaxWarpSpecializedPages = 1 << 22;
 bool WarpSpecialized(int B, int rows) { return rows == 1 ? B > 16 && B <= 128 : B * rows > 8; }
 }  // namespace
 
-int64_t small_workspace_bytes() { return sm90::kCounterBytes + kScratchBytes; }
+int64_t small_workspace_bytes() { return kScratchBytes; }
 
 void small_run_sized(TensorView query, TensorView kv_cache, TensorView positions,
                      TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
@@ -53,24 +52,22 @@ void small_run_sized(TensorView query, TensorView kv_cache, TensorView positions
   const int B = static_cast<int>(block_table.size(0));
   const int table_width = static_cast<int>(block_table.size(1));
   const int nh = static_cast<int>(query.size(1));
-  const int64_t budget = workspace_bytes - sm90::kCounterBytes;
   // Calls the warp-specialized kernel cannot take (more pages than it indexes, more key lists than
   // the workspace holds) run per row, whose scratch kScratchBytes always holds.
   const bool warp_specialized =
       WarpSpecialized(B, R / B) && kv_cache.size(0) <= kMaxWarpSpecializedPages &&
-      4 * static_cast<int64_t>(sdsa_scratch_words(R, B, table_width)) <= budget;
-  char* scratch = workspace + sm90::kCounterBytes;
+      4 * static_cast<int64_t>(sdsa_scratch_words(R, B, table_width)) <= workspace_bytes;
   const cudaStream_t stream = Stream(query.device().device_id);
   const float bmm1 = static_cast<float>(bmm1_scale);
   const float bmm2 = static_cast<float>(bmm2_scale);
   if (warp_specialized) {
     sdsa_launch(Ptr<uint8_t>(query), Ptr<uint8_t>(kv_cache), Ptr<int>(positions),
-                Ptr<int>(block_table), Ptr<uint8_t>(out), reinterpret_cast<uint32_t*>(scratch), R,
+                Ptr<int>(block_table), Ptr<uint8_t>(out), reinterpret_cast<uint32_t*>(workspace), R,
                 B, table_width, nh, bmm1, bmm2, stream);
   } else {
     sdsa1_launch(Ptr<uint8_t>(query), Ptr<uint8_t>(kv_cache), Ptr<int>(positions),
-                 Ptr<int>(block_table), Ptr<uint8_t>(out), reinterpret_cast<float*>(scratch), R, B,
-                 table_width, nh, bmm1, bmm2, stream);
+                 Ptr<int>(block_table), Ptr<uint8_t>(out), reinterpret_cast<float*>(workspace), R,
+                 B, table_width, nh, bmm1, bmm2, stream);
   }
   CheckCuda(cudaGetLastError(), "small launch");
 }
