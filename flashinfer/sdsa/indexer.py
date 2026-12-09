@@ -6,6 +6,7 @@ head and no head weights. These APIs score its keys, select the keys that score
 above a threshold, set the thresholds from a key sample, write the Top-K keys of
 the selection, and quantize its keys and queries to NVFP4."""
 
+import functools
 from typing import Optional
 
 import torch
@@ -43,8 +44,9 @@ def indexer_scores(
     consecutive rows, such as a decode step's token and its draft tokens.
     It runs as one launch without host synchronization, so it can be captured in a
     CUDA graph (run it once before capture to compile it). Queries, keys, pages and lengths can change between replays.
-    On SM10x it runs a CuTe DSL kernel. On SM90 a Triton kernel scores BF16, FP8
-    and NVFP4 keys with the same arithmetic; on other GPUs it scores BF16 keys.
+    On SM10x it runs a CuTe DSL kernel. On SM90 a CUDA kernel scores NVFP4 keys
+    and a Triton kernel BF16 and FP8 keys (and NVFP4 keys whose rows are not 16-byte
+    aligned), with the same arithmetic; on other GPUs Triton scores BF16 keys.
 
     Parameters
     ----------
@@ -91,13 +93,21 @@ def indexer_scores(
     major = get_compute_capability(query.device)[0]
     if major != 10:
         # The CuTe scorer needs SM10x (tcgen05); elsewhere a Triton kernel scores
-        # BF16 keys, and on SM90 FP8 and NVFP4 keys too: one program per request
-        # group and 64-key page.
+        # BF16 keys, and on SM90 FP8 keys too: one program per request group and
+        # 64-key page. SM90 NVFP4 runs a CUDA kernel (mma.sync, keys decoded in
+        # registers).
         fmt = _key_format(query, query_scales, key_cache, key_scales)
         if fmt != "bf16" and major != 9:
             raise ValueError(
                 "Off SM10x and SM90, queries and keys must be BF16 (FP8 and NVFP4 "
                 "need SM10x or SM90)"
+            )
+        if scores.dtype != torch.float32 or any(
+            t.dtype != torch.int32 for t in (block_table, context_lengths, requests)
+        ):
+            raise ValueError(
+                "scores must be float32, and the block table, lengths and requests "
+                "int32"
             )
         strides = (
             query.stride(1),
@@ -114,6 +124,22 @@ def indexer_scores(
                 "Queries, keys, scores, lengths, requests and the block table "
                 "must have contiguous rows"
             )
+        if (
+            fmt == "nvfp4"
+            and major == 9
+            and _sm90_cuda_fits(query, query_scales, key_cache, key_scales)
+        ):
+            _sm90_module().score_nvfp4(
+                query,
+                query_scales,
+                key_cache,
+                key_scales,
+                block_table,
+                context_lengths,
+                requests,
+                scores,
+            )
+            return
         from .indexer_triton import sdsa_scorer_kernel
 
         query_scales, key_scales, key_scale_stride = _scale_args(
@@ -298,12 +324,16 @@ def indexer_threshold_select(
 
     With ``arrivals`` and ``ranges``, and a ``capacity`` of at least
     ``top_k - 1``, every row fits. Any threshold then gives the same result, and
-    only decides how often a repair runs: the last CTA of a query tile to finish
-    sweeps the tile again for each row that does not fit, and selects it again
-    at its radix-selected ``min(row_ends[r], top_k)``-th largest score. It runs as one launch without host synchronization, so it can be captured in a
-    CUDA graph (run it once before capture to compile it). On SM90 it runs in
-    Triton as two launches: the sweep, then a CTA per query tile repairs the
-    rows that miss, and ``arrivals`` stays zeroed.
+    only decides how often a repair runs: on SM10x, the last CTA of a query tile
+    to finish sweeps the tile again for each row that does not fit, and selects
+    it again at its radix-selected ``min(row_ends[r], top_k)``-th largest score,
+    in the same launch. It runs without host synchronization, so it can be
+    captured in a CUDA graph (run it once before capture to compile it). On SM90
+    the sweep is a
+    CUDA wgmma kernel for NVFP4 (packed query rows, 16-byte aligned values and
+    8-byte aligned scales) and a Triton kernel otherwise. With ``ranges``, a
+    second launch (Triton, a CTA per query tile) repairs the rows that miss, and
+    ``arrivals`` stays zeroed.
 
     Parameters
     ----------
@@ -340,16 +370,7 @@ def indexer_threshold_select(
         int32 ``[2, rows]``, output: the range of slots holding each row's
         candidates and ties. Other slots are unspecified.
     """
-    if not is_cute_dsl_experimental_available():
-        raise RuntimeError("Threshold select needs CuTe DSL 4.7 or newer")
-    from .indexer_sm100 import (
-        COUNTERS,
-        PAGE,
-        SELECT_CTAS_PER_TILE,
-        SELECT_MIN_TILES,
-        SELECT_TILES_PER_CTA,
-        TILE,
-    )
+    from .shapes import COUNTERS, PAGE, TILE
 
     tiles, width = tile_requests.shape[0], block_table.shape[1]
     key_tiles = (max_context + TILE - 1) // TILE
@@ -386,6 +407,22 @@ def indexer_threshold_select(
         )
     if ranges is not None and candidates.shape[1] - top_k < top_k - 1:
         raise ValueError("The repair needs candidate slots for top_k - 1 keys")
+    keys = (query, query_scales, key_cache, key_scales)
+    tables = (row_ends, tile_requests, block_table)
+    outputs = (thresholds, counters, arrivals, ranges, candidates)
+    if get_compute_capability(query.device)[0] == 9:
+        # The sweep and the Triton repair on the inputs' device and its stream.
+        with torch.cuda.device(query.device):
+            _select_sm90(keys, tables, outputs, max_context, top_k)
+        return
+    if not is_cute_dsl_experimental_available():
+        raise RuntimeError("Threshold select needs CuTe DSL 4.7 or newer")
+    from .indexer_sm100 import (
+        SELECT_CTAS_PER_TILE,
+        SELECT_MIN_TILES,
+        SELECT_TILES_PER_CTA,
+    )
+
     # CTAs per query tile: enough that each CTA's run stays within
     # SELECT_TILES_PER_CTA, and at least SELECT_CTAS_PER_TILE while each keeps
     # SELECT_MIN_TILES key tiles, since one CTA per SM leaves the SM idle on
@@ -397,22 +434,17 @@ def indexer_threshold_select(
         min(SELECT_CTAS_PER_TILE, key_tiles // SELECT_MIN_TILES),
     )
     workers, wide = divmod(sms * -(-tiles * runs // sms), tiles)
-    keys = (query, query_scales, key_cache, key_scales)
-    tables = (row_ends, tile_requests, block_table)
-    outputs = (thresholds, counters, arrivals, ranges, candidates)
-    if get_compute_capability(query.device)[0] == 9:
-        _select_sm90(keys, tables, outputs, max_context, top_k)
-        return
     _score("select", TILE, keys, (*tables, *outputs, max_context, workers, wide, top_k))
 
 
 def _select_sm90(
     keys: tuple, tables: tuple, outputs: tuple, max_context: int, top_k: int
 ) -> None:
-    """indexer_threshold_select on SM90, in Triton: a sweep in which the CTAs of
-    each query tile share its key tiles and reserve slots by atomic adds, then,
-    with `ranges`, a launch in which a CTA per query tile repairs the rows that
-    miss and stores every row's range (`arrivals` stays zeroed)."""
+    """indexer_threshold_select on SM90: a sweep in which the CTAs of each query
+    tile share its key tiles and reserve slots by atomic adds (CUDA for NVFP4,
+    one CTA per SM; Triton otherwise), then, with `ranges`, a Triton launch in
+    which a CTA per query tile repairs the rows that miss and stores every row's
+    range (`arrivals` stays zeroed)."""
     from .indexer_triton import sdsa_repair_kernel, sdsa_select_kernel
     from .shapes import CTAS_PER_SM
 
@@ -427,11 +459,32 @@ def _select_sm90(
         raise ValueError("Keys and the block table must have contiguous rows")
     if not _scales_are_rows(key_scales):
         raise ValueError("A page's keys and their scales must be contiguous rows")
-    tiles = tile_requests.shape[0]
-    steps = -(-max_context // 32)
-    # CTAs per query tile: CTAS_PER_SM per SM over all tiles, at most a step each.
-    sms = get_device_sm_count(query.device)
-    workers = max(1, min(steps, -(-CTAS_PER_SM * sms // tiles)))
+    tiles, sms = tile_requests.shape[0], get_device_sm_count(query.device)
+    cuda = fmt == "nvfp4" and _sm90_cuda_fits(
+        query, query_scales, key_cache, key_scales
+    )
+    if cuda:
+        # One CTA per SM: CTAs per query tile split each tile's 128-key steps
+        # (at most 512 steps each, the page indices a CTA stages).
+        steps = -(-max_context // 128)
+        workers = max(-(-steps // 512), min(steps, sms // tiles))
+        _sm90_module().select_nvfp4(
+            query,
+            query_scales,
+            key_cache,
+            key_scales,
+            row_ends,
+            tile_requests,
+            block_table,
+            thresholds,
+            counters,
+            candidates,
+            max_context,
+            top_k,
+            workers,
+        )
+        if ranges is None:
+            return
     query_scales, key_scales, key_scale_stride = _scale_args(
         query_scales, key_scales, key_cache
     )
@@ -452,9 +505,13 @@ def _select_sm90(
         candidates.view(torch.int64),
     )
     slots = candidates.shape[1]
-    sdsa_select_kernel[(tiles, workers)](
-        *args, slots, max_context, workers, top_k, FMT=fmt, num_warps=4
-    )
+    if not cuda:
+        # CTAS_PER_SM per SM over all tiles, at most a 32-key step each.
+        steps = -(-max_context // 32)
+        workers = max(1, min(steps, -(-CTAS_PER_SM * sms // tiles)))
+        sdsa_select_kernel[(tiles, workers)](
+            *args, slots, max_context, workers, top_k, FMT=fmt, num_warps=4
+        )
     if ranges is not None:
         sdsa_repair_kernel[(tiles,)](
             *args,
@@ -466,6 +523,33 @@ def _select_sm90(
             FMT=fmt,
             num_warps=8,
         )
+
+
+@functools.cache
+def _sm90_module():
+    from ..jit.sdsa_indexer import gen_sdsa_indexer_sm90_module
+
+    return gen_sdsa_indexer_sm90_module().build_and_load()
+
+
+def _sm90_cuda_fits(
+    query: torch.Tensor,
+    query_scales: torch.Tensor,
+    key_cache: torch.Tensor,
+    key_scales: torch.Tensor,
+) -> bool:
+    """The SM90 CUDA kernels read packed query rows and a key's values in
+    16-byte loads, and a query's or key's scales in loads of up to 8 bytes."""
+    return (
+        query.stride(0) == query.shape[1]
+        and query.data_ptr() % 16 == 0
+        and query_scales.data_ptr() % 8 == 0
+        and key_cache.data_ptr() % 16 == 0
+        and key_cache.stride(0) % 16 == 0
+        and key_cache.stride(1) % 16 == 0
+        and key_scales.data_ptr() % 8 == 0
+        and key_scales.stride(0) % 8 == 0
+    )
 
 
 @flashinfer_api(trace=top_k_from_candidates_trace)
@@ -582,18 +666,9 @@ def quantize_write_index_qk_nvfp4(
     query_scales : torch.Tensor
         float8_e4m3fn ``[rows, 8]``, output: a query's 8 scales go to row ``r``.
     """
-    if not is_cute_dsl_experimental_available():
-        raise RuntimeError("quantize_write_index_qk_nvfp4 needs CuTe DSL 4.7 or newer")
-    from ..cute_dsl.launch import launch
-    from . import indexer_sm100
-    from .indexer_sm100 import (
-        DIM,
-        PACKED_DIM,
-        PAGE,
-        SCALES_PER_KEY,
-        TILE,
-        WRITE_ROWS_PER_CTA,
-    )
+    from .shapes import DIM, PAGE, TILE
+
+    PACKED_DIM, SCALES_PER_KEY = DIM // 2, DIM // 16
 
     if (
         key.shape[1:] != (DIM,)
@@ -665,6 +740,14 @@ def quantize_write_index_qk_nvfp4(
             BLOCK=block,
         )
     elif rows:
+        if not is_cute_dsl_experimental_available():
+            raise RuntimeError(
+                "quantize_write_index_qk_nvfp4 needs CuTe DSL 4.7 or newer"
+            )
+        from ..cute_dsl.launch import launch
+        from . import indexer_sm100
+        from .indexer_sm100 import WRITE_ROWS_PER_CTA
+
         args = (key, slots, query, query_rows, key_cache, key_scales)
         launch(
             indexer_sm100.index_qk_write_kernel,

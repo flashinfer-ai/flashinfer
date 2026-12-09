@@ -29,7 +29,7 @@ from ..cute_dsl.fp4_common import (
     fp8_e4m3_to_f32,
 )
 from ..topk_varlen.kernels import block_scan
-from .shapes import CTAS_PER_SM, DIM, MAX_ROWS, PAGE, TILE
+from .shapes import COUNTERS, CTAS_PER_SM, DIM, MAX_ROWS, PAGE, TILE
 
 # Keys come in block-table pages of PAGE keys and are scored in tiles of TILE
 # keys (PAGES_PER_TILE pages); see shapes.py.
@@ -77,7 +77,6 @@ VALUES = {
 SELECT_THREADS = 512
 KEY_GROUP = TILE // (SELECT_THREADS // TILE)
 PAIR_BYTES = 8
-COUNTERS = 2  # a select row's candidate and tie counts
 # index_qk_write_kernel: KEY_LANES lanes quantize a key or query, LANE_VALUES
 # values each, so LANES_PER_SCALE lanes share a scale; a CTA of TILE threads
 # writes WRITE_ROWS_PER_CTA keys or queries.
