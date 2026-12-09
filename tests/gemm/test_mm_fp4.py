@@ -527,15 +527,22 @@ def test_mm_fp4_b12x_small_m_tiles(m, n, k, out_dtype, use_nvfp4):
     tactics = runner.get_valid_tactics(inputs, None)
     small = [t for t in tactics if t[0] in _FP4_SMALL_M_TILES]
     assert small, "the default small-M tile must be offered to the tuner"
-    # A tuned small-M tactic can reach a larger live M through the tuner's
-    # bucket mapping; every small-M tile must stay correct for this M.
     small += [
         (tile, (1, 1), False, False, "sm120", None)
         for tile in _FP4_SMALL_M_TILES
         if tile != small[0][0]
     ]
+    base = ((64, 128), (1, 1), False, False, "sm120", None)
+    # The autotuner rejects a cached small tile that cannot hold M and falls
+    # back to the default plan.
+    assert runner.validate_tactic(inputs, -1)
+    assert runner.validate_tactic(inputs, base)
+    for tactic in small:
+        assert runner.validate_tactic(inputs, tactic) == (m <= tactic[0][0])
+    # Called directly, every small tile still runs, over several M tiles
+    # when it is shorter than M, and must stay exact.
     # 64-row kernel first: it is the behaviour before small-M tiles.
-    for tactic in [((64, 128), (1, 1), False, False, "sm120", None)] + small:
+    for tactic in [base] + small:
         out.fill_(float("nan"))
         runner.forward(inputs, tactic=tactic)
         check_output()

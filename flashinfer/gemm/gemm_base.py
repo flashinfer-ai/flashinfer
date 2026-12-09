@@ -11329,6 +11329,16 @@ def _b12x_gemm_fp4_runner(
             allow_small_m_fp4=True,
         )
 
+    def _small_m_tile_fits(tactic, m):
+        # The default plan gives a 16- or 32-row tile only to a batch that
+        # fits in one M tile. A tactic tuned for a smaller M (a cache tuned
+        # with a lower token cap, a foreign config file) is rejected here, and
+        # the autotuner falls back to the default plan for this M.
+        if tactic is None or tactic == -1:
+            return True
+        tile_m = tactic[0][0]
+        return tile_m >= 64 or m <= tile_m
+
     class B12xFp4GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled FP4 dense GEMM on SM120.
 
@@ -11390,6 +11400,16 @@ def _b12x_gemm_fp4_runner(
             _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
             return valid_tactics
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            """Reject a cached small-M tactic for a batch taller than its tile."""
+            return _small_m_tile_fits(tactic, int(inputs[0].shape[0]))
+
+        def validate_tactic_for_profile(
+            self, inputs: List[torch.Tensor], tactic, profile: OptimizationProfile
+        ) -> bool:
+            """Validate a warm bucket against its profiled row count."""
+            return _small_m_tile_fits(tactic, int(profile.get_opt_shapes()[0][0]))
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -11428,13 +11448,6 @@ def _b12x_gemm_fp4_runner(
                 kernel_type,
                 use_tma_store,
             ) = tactic
-
-            # A small-M tile holds the whole batch in one M tile. The tuner maps
-            # a live M down to its bucket, so the winner of bucket 16 or 32 is
-            # also handed M up to 31 or 63; those use the default plan for M.
-            if mma_tiler_mn[0] < 64 and m > mma_tiler_mn[0]:
-                plan = _default_dense_plan(m, n, real_k, a.device)
-                mma_tiler_mn, swap_ab = plan.mma_tiler_mn, plan.swap_ab
 
             # TMA requires 16-byte output rows, also for cached/tuned tactics.
             use_tma_store = (

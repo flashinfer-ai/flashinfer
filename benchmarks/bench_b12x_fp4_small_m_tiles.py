@@ -187,8 +187,8 @@ def main():
             ]
             if args.grid:
                 for tile in GRID_TILES:
-                    # The runner swaps a small tile that cannot hold M for the
-                    # default plan, so such a cell would time another kernel.
+                    # Neither the default plan nor the autotuner runs a small
+                    # tile that cannot hold M (validate_tactic), so skip it.
                     if tile[0] < 64 and m > tile[0]:
                         continue
                     # K need not be a whole number of stages: the mainloop
