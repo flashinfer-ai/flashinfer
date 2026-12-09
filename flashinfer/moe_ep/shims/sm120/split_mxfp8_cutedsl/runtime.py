@@ -263,6 +263,7 @@ def select_xnuma_record_flags(
 def select_xnuma_early_forwarder(
     kernel_config: Any,
     tokens_per_rank: Optional[int] = None,
+    n_cross: Optional[int] = None,
 ) -> bool:
     """``p2p_split`` forwarder placement: forked at graph start on K2's Green
     Context (vendored ``heuristic.select_xnuma_early_forwarder``) instead of
@@ -277,7 +278,7 @@ def select_xnuma_early_forwarder(
         select_xnuma_early_forwarder as select,
     )
 
-    return bool(select(kernel_config, tokens_per_rank=tokens_per_rank))
+    return bool(select(kernel_config, tokens_per_rank=tokens_per_rank, n_cross=n_cross))
 
 
 def select_graph_compile_bucket(
@@ -1100,10 +1101,52 @@ class MegaMoESm120W8A8Frontend:
         )
         compile_k1 = dict(runtime_k1, max_active_clusters=k1_launch_clusters)
         k2_ctas_per_sm = 2 if spec.kernel.k2_warps == 12 else 1
+        xnuma_preview = execution.xnuma
+        early_fwd_enabled = bool(
+            xnuma_preview is not None
+            and (
+                is_fused
+                or select_xnuma_early_forwarder(
+                    spec.kernel,
+                    tokens_per_rank=self.compile_bucket,
+                    n_cross=xnuma_preview.layout.n_cross,
+                )
+            )
+        )
+        pack_fwd_default = bool(
+            xnuma_preview is not None
+            and early_fwd_enabled
+            and xnuma_preview.layout.rlc
+            and xnuma_preview.layout.n_cross <= 7
+            and spec.kernel.k2_sms >= 16
+            and not is_fused
+        )
+        pack_fwd_env = os.environ.get("MEGAMOE_XNUMA_PACK_FWD_SM", "").strip().lower()
+        pack_fwd_sm = (
+            pack_fwd_default
+            if not pack_fwd_env
+            else (pack_fwd_env not in ("0", "false", "off"))
+        )
+        res_env = os.environ.get("MEGAMOE_K2_RESERVE_FWD_SMS", "").strip()
+        if res_env:
+            k2_res_fwd = int(res_env)
+        elif pack_fwd_sm and xnuma_preview is not None:
+            # forwarder_rlc_kernel fits 3 CTAs/SM on SM120; reserve
+            # ceil(n_cross * fsplit / 3) SMs so all forwarder CTAs co-reside
+            # without starving behind persistent K2.
+            fwd_ctas = int(xnuma_preview.layout.n_cross) * int(xnuma_preview.layout.fsplit)
+            k2_res_fwd = max(1, (fwd_ctas + 2) // 3)
+        else:
+            k2_res_fwd = 0
         k2_launch_clusters = (
             0
             if is_fused
-            else spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
+            else max(
+                1,
+                (spec.kernel.k2_sms - k2_res_fwd)
+                * k2_ctas_per_sm
+                * spec.kernel.k2_launch_factor,
+            )
         )
         compile_k2 = (
             None
@@ -1257,13 +1300,7 @@ class MegaMoESm120W8A8Frontend:
         # start and bound to K2's Green Context beside the K2 workers.
         early_forwarder = (
             xnuma.compiled_forwarder
-            if xnuma is not None
-            and (
-                is_fused
-                or select_xnuma_early_forwarder(
-                    spec.kernel, tokens_per_rank=self.compile_bucket
-                )
-            )
+            if xnuma is not None and early_fwd_enabled
             else None
         )
         graph = NativeGreenContextGraph.capture(
@@ -1338,6 +1375,7 @@ class MegaMoESm120W8A8Frontend:
             k2_grid_blocks=k2_launch_clusters,
             xnuma=xnuma,
             early_forwarder=early_forwarder is not None,
+            pack_fwd_sm=pack_fwd_sm,
             xnuma_t0_pf=(
                 (
                     int(inputs.fc1_weight.data_ptr()),

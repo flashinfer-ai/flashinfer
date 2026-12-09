@@ -496,3 +496,11 @@ kernel source.
   - Full `p2p_direct` (same-NUMA) + `p2p_split` (cross-NUMA GIN) transport parity, Green Context K1/K2 SM partitioning, B3 `fused_single_kernel` decode, PDL, M=128 prefill tiles, `p2p_split` `rank_local_combine` (`xnuma_rlc`), and `H % 128 == 0` chunked dispatch tail copy (including `H=2944`).
   - Wires `gate_up_clamp` / `activation_clamp` and supports both BF16 `MoEWeightPack` (quantized on the fly) and pre-quantized MXFP8 `PrequantizedMoEWeights`.
 - Added offline tuning & persistent knob cache (`python -m flashinfer.moe_ep.tune --dtype sm120_mxfp8_mxfp8_cutedsl`, `knob_cache.py`, `tuner.py`, `tuning_space.py`) mirroring W4A8 (`sm120_mxfp4_mxfp8_cutedsl`).
+
+### 2026-12-09 EP8 Large-T Prefill Sync (W4A8 `c5d3d5f9`, W8A8 `f15d6d68`)
+- Synced EP8 large-T prefill optimizations (`T >= 512`) for both W4A8 (`moe_sm120_mxfp4mxfp8_split`, standalone `c5d3d5f9`) and W8A8 (`moe_sm120_mxfp8_split`, standalone `f15d6d68`):
+  - `select_p2p_domain`: route EP8 `T >= 512` prefill to `"self"` (keeps decode `T <= 256` on `"numa"`).
+  - `select_xnuma_compact_rec`: lower EP8 compact dispatch record threshold from `8192` to `4096`.
+  - `select_xnuma_early_forwarder`: unlock `n_cross <= 7` for M=128/N=128 prefill tiles (keeps decode `<= 4` and EP16+ off).
+  - `runtime/green_context.py` + shims (`shims/sm120/split_cutedsl/runtime.py`, `shims/sm120/split_mxfp8_cutedsl/runtime.py`): unlock `pack_fwd_sm` for `n_cross <= 7` with SM120-accurate forwarder SM reserve `ceil(n_cross * fsplit / 3)` (EP4=1, EP8=2..3 SMs) and forward `n_cross` into `select_xnuma_early_forwarder`.
+  - Updated `tuned_table.json` (`dsv41` EP8 `T=512..8192` for W4A8; `m2944` EP8 `T=512..4096` + `generic_prefill_knobs` RLC@`T>=512` / 72-38 SM split@`T>=2048` for W8A8).

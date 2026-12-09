@@ -529,9 +529,9 @@ class NativeGreenContextGraph:
                     sender_done.record(k2_stream)
             forwarder_done = None
             if pack_fwd_sm and xnuma is not None and early_forwarder:
-                # Launch K2 FIRST (with k2_sms - 1 CTAs) so K2 claims
-                # k2_sms - 1 SMs and all N lightweight forwarder CTAs co-reside
-                # on the single remaining SM (giving K2 +2 SMs while keeping N NIC QPs).
+                # Launch K2 FIRST (with k2_sms - reserve_fwd_sms CTAs) so K2 claims
+                # those SMs and all N*fsplit lightweight forwarder CTAs co-reside
+                # on the reserved SMs (3 CTAs/SM on SM120) without starving behind K2.
                 if launch_k2 is not None:
                     launch_k2()
                 forwarder_done = xnuma.launch_forwarder_from(

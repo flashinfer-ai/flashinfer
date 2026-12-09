@@ -1483,146 +1483,186 @@
      "tokens": 512,
      "knobs": {
       "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 64,
+      "k2_m": 128,
+      "k2_n": 64,
+      "k1_stages": 3,
       "k2_stages": 3,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
        72,
        0,
        0,
        38
-      ],
-      "rank_local_combine": "off",
-      "dispatch_warps": 2
+      ]
      },
-     "p50_us": 1721.3,
+     "p50_us": 1450.0,
      "default_us": 1763.3,
      "routes": {
       "balanced": {
-       "best_us": 1721.3,
+       "best_us": 1450.0,
        "default_us": 1763.3
       },
       "power_law": {
-       "best_us": 2607.1,
+       "best_us": 2180.6,
        "default_us": 2605.0
       }
      },
-     "note": "DSv4.1-Flash EP8 large-T opt: p2p_split + chunk_pace (numa)"
+     "note": "DSv4.1-Flash EP8 prefill ablation (2026-12-09): M=128 128x64x128 s3, dispatch_warps=1, self + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 1024,
      "knobs": {
       "backend": "p2p_split",
-      "k2_stages": 3,
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
        72,
        0,
        0,
        38
-      ],
-      "rank_local_combine": "on",
-      "dispatch_warps": 2
+      ]
      },
-     "p50_us": 2713.6,
+     "p50_us": 2099.2,
      "default_us": 3077.1,
      "routes": {
       "balanced": {
-       "best_us": 2713.6,
+       "best_us": 2099.2,
        "default_us": 3077.1
       },
       "power_law": {
-       "best_us": 4348.9,
+       "best_us": 3480.6,
        "default_us": 4747.3
       }
      },
-     "note": "DSv4.1-Flash EP8 large-T opt: p2p_split pxb + chunk_pace + RLC + fused scatter+K3"
+     "note": "DSv4.1-Flash EP8 prefill ablation (2026-12-09): M=128 128x128x128 s2, dispatch_warps=1, self + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 2048,
      "knobs": {
       "backend": "p2p_split",
-      "k2_stages": 3,
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
        72,
        0,
        0,
        38
-      ],
-      "rank_local_combine": "on",
-      "dispatch_warps": 2
+      ]
      },
-     "p50_us": 4320.3,
+     "p50_us": 3446.8,
      "default_us": 5731.3,
      "routes": {
       "balanced": {
-       "best_us": 4320.3,
+       "best_us": 3446.8,
        "default_us": 5731.3
       },
       "power_law": {
-       "best_us": 7525.3,
+       "best_us": 7112.7,
        "default_us": 9409.5
       }
      },
-     "note": "DSv4.1-Flash EP8 large-T opt: p2p_split self + chunk_pace + RLC + fused scatter+K3"
+     "note": "DSv4.1-Flash EP8 prefill ablation (2026-12-09): M=128 128x128x128 s2, dispatch_warps=1, self + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 4096,
      "knobs": {
       "backend": "p2p_split",
-      "k2_stages": 3,
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
        72,
        0,
        0,
        38
-      ],
-      "rank_local_combine": "on",
-      "dispatch_warps": 2
+      ]
      },
-     "p50_us": 7557.1,
+     "p50_us": 6151.2,
      "default_us": 12894.2,
      "routes": {
       "balanced": {
-       "best_us": 7557.1,
+       "best_us": 6151.2,
        "default_us": 12894.2
       },
       "power_law": {
-       "best_us": 14394.4,
+       "best_us": 12902.9,
        "default_us": 21529.6
       }
      },
-     "note": "DSv4.1-Flash EP8 large-T opt: p2p_split self + chunk_pace + RLC + fused scatter+K3"
+     "note": "DSv4.1-Flash EP8 prefill ablation (2026-12-09): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 8192,
      "knobs": {
       "backend": "p2p_split",
-      "k2_stages": 3,
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
        72,
        0,
        0,
        38
-      ],
-      "rank_local_combine": "on",
-      "dispatch_warps": 2
+      ]
      },
-     "p50_us": 14357.0,
+     "p50_us": 11725.8,
      "default_us": 25057.3,
      "routes": {
       "balanced": {
-       "best_us": 14357.0,
+       "best_us": 11725.8,
        "default_us": 25057.3
       },
       "power_law": {
-       "best_us": 28699.6,
+       "best_us": 25351.7,
        "default_us": 42628.1
       }
      },
-     "note": "DSv4.1-Flash EP8 large-T opt: p2p_split self + chunk_pace + compact_rec + RLC + fused scatter+K3"
+     "note": "DSv4.1-Flash EP8 prefill ablation (2026-12-09): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 24576,

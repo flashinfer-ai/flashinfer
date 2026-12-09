@@ -357,14 +357,16 @@
       "k1_stages": 2,
       "k2_stages": 2,
       "k2_warps": 8,
-      "k2_ready_queue_bundle": 8,
-      "weight_eviction_policy": "evict_first"
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on"
      },
-     "p50_us": 2246.56,
+     "p50_us": 1723.4,
      "routes": {
-      "balanced": 1778.69,
-      "power_law": 2837.49
-     }
+      "balanced": 1488.9,
+      "power_law": 1994.8
+     },
+     "note": "W8A8 EP8 prefill opt (2026-12-09): self + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 80/30 SMs"
     },
     {
      "tokens": 1024,
@@ -379,13 +381,20 @@
       "k2_warps": 8,
       "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
-      "rank_local_combine": "on"
+      "rank_local_combine": "on",
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
      },
-     "p50_us": 2757.88,
+     "p50_us": 2582.7,
      "routes": {
-      "balanced": 2237.42,
-      "power_law": 3399.41
-     }
+      "balanced": 2039.8,
+      "power_law": 3270.1
+     },
+     "note": "W8A8 EP8 prefill opt (2026-12-09): self + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 2048,
@@ -400,13 +409,20 @@
       "k2_warps": 8,
       "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
-      "rank_local_combine": "on"
+      "rank_local_combine": "on",
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
      },
-     "p50_us": 5175.05,
+     "p50_us": 4486.6,
      "routes": {
-      "balanced": 4193.28,
-      "power_law": 6386.69
-     }
+      "balanced": 3551.2,
+      "power_law": 5668.4
+     },
+     "note": "W8A8 EP8 prefill opt (2026-12-09): self + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     },
     {
      "tokens": 4096,
@@ -421,13 +437,20 @@
       "k2_warps": 8,
       "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
-      "rank_local_combine": "on"
+      "rank_local_combine": "on",
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
      },
-     "p50_us": 10278.5,
+     "p50_us": 8560.3,
      "routes": {
-      "balanced": 8294.9,
-      "power_law": 12736.5
-     }
+      "balanced": 6627.3,
+      "power_law": 11057.2
+     },
+     "note": "W8A8 EP8 prefill opt (2026-12-09): self + compact_rec + RLC + early_forwarder + pack_fwd_sm (reserve=3 SMs), 72/38 SMs"
     }
    ]
   }

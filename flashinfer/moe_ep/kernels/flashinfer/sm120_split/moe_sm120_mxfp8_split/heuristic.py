@@ -367,9 +367,8 @@ def select_p2p_domain(
     On 2x4 PCIe Gen5 hosts (RTX PRO 5000 + ConnectX-8 400G NIC/GPU), intra-NUMA
     P2P saturates the 4-GPU PCIe root complex at large prefill batch sizes while
     the dedicated 400G RDMA NICs sit idle. Switching to ``self`` (all peers over
-    ConnectX-8 RDMA) at EP4 T>=512 (when experts_per_rank <= 128), ``pxb`` at
-    EP8 T=1024, and ``self`` at EP8 T>=2048 wins strongly on both balanced and
-    power-law routing.
+    ConnectX-8 RDMA) at EP4 T>=512 (when experts_per_rank <= 128) and EP8 T>=512
+    wins strongly on both balanced and power-law routing.
     """
     env = os.environ.get("MEGAMOE_P2P_DOMAIN", "").strip().lower()
     if env:
@@ -378,11 +377,8 @@ def select_p2p_domain(
     t = int(tokens_per_rank)
     if ep == 4 and t >= 512 and (experts_per_rank is None or int(experts_per_rank) <= 128):
         return "self"
-    if ep == 8:
-        if t >= 2048:
-            return "self"
-        if t >= 1024:
-            return "pxb"
+    if ep == 8 and t >= 512:
+        return "self"
     return "numa"
 
 
@@ -403,7 +399,9 @@ def select_xnuma_compact_rec(
     env = os.environ.get("MEGAMOE_XNUMA_COMPACT_REC", "").strip().lower()
     if env:
         return env not in ("0", "false", "off")
-    return int(tokens_per_rank) >= (512 if int(expert_parallel_size) == 4 else 8192)
+    ep = int(expert_parallel_size)
+    min_t = 512 if ep == 4 else (4096 if ep == 8 else 8192)
+    return int(tokens_per_rank) >= min_t
 
 
 @dataclass(frozen=True)
@@ -1323,7 +1321,8 @@ def generic_decode_knobs(shape) -> Optional[dict]:
 
 
 GENERIC_PREFILL_MIN_TOKENS = 512
-GENERIC_PREFILL_RLC_MIN_TOKENS = 1024
+GENERIC_PREFILL_RLC_MIN_TOKENS = 512
+GENERIC_PREFILL_REBALANCE_MIN_TOKENS = 2048
 GENERIC_PREFILL_MIN_INTERMEDIATE = 4096
 
 
@@ -1332,8 +1331,10 @@ def generic_prefill_knobs(shape) -> Optional[dict]:
 
     W8A8 FC1/FC2 weights are 2x larger than W4A8, so wide M=128 K1/K2 tiles
     (128x128 K1 + 128x64 K2, 2-stage) with K2 tail reclaim and rank-local
-    combine dramatically cut weight-load bandwidth and cross-NUMA return traffic
-    at large prefill token counts (T >= 1024: ~42-45% faster than M=64).
+    combine (paired with EP8 self + early_forwarder + pack_fwd_sm reserving
+    ceil(n_cross * fsplit / 3) SMs) dramatically cut weight-load bandwidth
+    and cross-NUMA return traffic from T >= 512. At T >= 2048 on 110-SM GPUs,
+    72/38 SMs balances K1:K2 (~2:1 after reserving 3 forwarder SMs).
     """
     from . import tuned_table
 
@@ -1350,21 +1351,7 @@ def generic_prefill_knobs(shape) -> Optional[dict]:
     if os.environ.get("MEGAMOE_TUNED_TABLE", "1").strip().lower() not in ("0", "false", "off") and tuned_table.has_table(
             signature, topology, tuned_table.device_of(shape)):
         return None
-    if shape.tokens_per_rank >= GENERIC_PREFILL_RLC_MIN_TOKENS:
-        return dict(
-            backend="p2p_split",
-            k1_m=128,
-            k1_n=128,
-            k2_m=128,
-            k2_n=64,
-            k1_stages=2,
-            k2_stages=2,
-            k2_warps=8,
-            k2_ready_queue_bundle=2,
-            k2_tail_reclaim="on",
-            rank_local_combine="on",
-        )
-    return dict(
+    knobs = dict(
         backend="p2p_split",
         k1_m=128,
         k1_n=128,
@@ -1373,9 +1360,13 @@ def generic_prefill_knobs(shape) -> Optional[dict]:
         k1_stages=2,
         k2_stages=2,
         k2_warps=8,
-        k2_ready_queue_bundle=8,
-        weight_eviction_policy="evict_first",
+        k2_ready_queue_bundle=2,
+        k2_tail_reclaim="on",
+        rank_local_combine="on",
     )
+    if shape.tokens_per_rank >= GENERIC_PREFILL_REBALANCE_MIN_TOKENS and int(shape.num_sms) == 110:
+        knobs["sms"] = [72, 0, 0, 38]
+    return knobs
 
 
 def _with_tuned_table(shape, overrides):
@@ -1817,11 +1808,20 @@ def select_xnuma_early_forwarder(
         and bool(config.k2_tail_reclaim)
     ):
         return False
-    # At EP16+ (n_cross > 4, e.g. 12 cross-NUMA peers -> 12..24 forwarder CTAs),
+    is_large_tile = 128 in (
+        config.k1_tile[0],
+        config.k2_tile[0],
+        config.k1_tile[1],
+        config.k2_tile[1],
+    )
+    # At EP16+ (n_cross >= 8, e.g. 12 cross-NUMA peers -> 12..24 forwarder CTAs),
     # co-scheduling spinning forwarders on K2's Green Context starves K2 workers.
-    if n_cross is not None and int(n_cross) > 4:
+    # For EP8 pxb/self (n_cross = 6..7) with M=128/N=128 prefill tiles, early
+    # forwarder pairs with pack_fwd_sm (reserving ceil(n_cross * fsplit / 3) SMs)
+    # to avoid K2 starvation and win on both balanced and power-law routes.
+    if n_cross is not None and int(n_cross) > (7 if is_large_tile else 4):
         return False
-    if 128 in (config.k1_tile[0], config.k2_tile[0], config.k1_tile[1], config.k2_tile[1]):
+    if is_large_tile:
         return True
     if (
         tokens_per_rank is not None
