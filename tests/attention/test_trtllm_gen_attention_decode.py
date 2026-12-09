@@ -2900,3 +2900,30 @@ def test_trtllm_batch_decode_wave_fill_flag_values(flag: str, wave_fill_flag_run
     assert len({runs[None][4:], runs["1"][4:], runs["2"][4:]}) == 3
     assert runs[flag][4:] == runs[None][4:]
     assert torch.equal(runs[flag][0], runs[None][0])
+
+
+def test_trtllm_batch_decode_rejects_undersized_workspace():
+    # The stock split writes its split-KV partials to the rest of the workspace. With 8
+    # head groups one wave gives SMs // 8 > 16 KV splits, and 98304 tokens are too long
+    # for the 16-split CGA clamp, so they are reduced through global memory. A workspace
+    # too small for them raises before the launch instead of being written past its end;
+    # the size the error names is enough and is the smallest that is.
+    if _multi_wave_sm_count() // 8 <= 16:
+        pytest.skip("needs more than 16 one-wave KV splits")
+    if os.environ.get(MULTI_WAVE_KV_SPLIT_ENV):
+        pytest.skip("checks the stock split")
+    inp = _multi_wave_inputs(1, 1, 8, 4, 128, "bf16", "bf16", 98304)
+    reference = _multi_wave_decode(inp, create_workspace_buffers(GPU_DEVICE)[0])
+    storage, workspace_buffer = _sentinel_workspace(4096)
+    with pytest.raises(RuntimeError, match="Increase the workspace buffer size") as e:
+        _multi_wave_decode(inp, workspace_buffer)
+    torch.cuda.synchronize()
+    assert _untouched(storage[4096:]), "decode wrote past the workspace"
+    need = int(re.search(r"with size (\d+),", str(e.value)).group(1))
+    storage, workspace_buffer = _sentinel_workspace(need)
+    output = _multi_wave_decode(inp, workspace_buffer)
+    torch.cuda.synchronize()
+    assert _untouched(storage[need:]), "decode wrote past the workspace"
+    assert torch.equal(output, reference)
+    with pytest.raises(RuntimeError, match="Increase the workspace buffer size"):
+        _multi_wave_decode(inp, _sentinel_workspace(need - 1)[1])
