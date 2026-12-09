@@ -20,11 +20,14 @@ PyTorch for your CUDA version and the development dependencies, then run
 
 ## Run tests locally
 
-Before opening a PR, run the tests that do not need datacenter hardware:
+Before opening a PR, run the tests that do not need datacenter hardware. Run
+pytest as `python -m pytest` from the repository root: the test configuration
+imports helpers from the repository's `scripts` package, which a bare `pytest`
+command cannot find.
 
 ```bash
 # Tests that can run without a GPU. Public CI runs these on every test run.
-pytest tests/cpu -q
+python -m pytest tests/cpu -q
 ```
 
 Do not collect the entire `tests` tree on a host without a GPU: some modules
@@ -34,7 +37,7 @@ If you have a GPU, also run the tests for the code you changed, skipping the
 ones that need hardware you do not have:
 
 ```bash
-pytest tests/<area-you-changed> -q --gpu-resources-mode single \
+python -m pytest tests/<area-you-changed> -q --gpu-resources-mode single \
     -m "not (arch_hopper or arch_blackwell or arch_rubin)"
 ```
 
