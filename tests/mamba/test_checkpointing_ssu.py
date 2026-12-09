@@ -6094,37 +6094,55 @@ def _chain_tree_mask(batch, T):
 
 @pytest.mark.parametrize("flush", [False, True], ids=["no_flush", "flush"])
 @pytest.mark.parametrize(
-    "T,state_dtype,algorithm,tree,paged",
+    "T,state_dtype,algorithm,tree,mode",
     [
-        pytest.param(4, torch.bfloat16, "monolith", "random", False, id="T4-bf16-mono"),
-        pytest.param(4, torch.bfloat16, "two-kernel", "random", False, id="T4-bf16-2k"),
-        pytest.param(8, torch.float32, "monolith", "random", False, id="T8-f32-mono"),
-        pytest.param(8, torch.float32, "two-kernel", "random", False, id="T8-f32-2k"),
         pytest.param(
-            16, torch.bfloat16, "monolith", "random", False, id="T16-bf16-mono"
+            4, torch.bfloat16, "monolith", "random", "dense", id="T4-bf16-mono"
         ),
         pytest.param(
-            16, torch.bfloat16, "two-kernel", "random", False, id="T16-bf16-2k"
+            4, torch.bfloat16, "two-kernel", "random", "dense", id="T4-bf16-2k"
+        ),
+        pytest.param(8, torch.float32, "monolith", "random", "dense", id="T8-f32-mono"),
+        pytest.param(8, torch.float32, "two-kernel", "random", "dense", id="T8-f32-2k"),
+        pytest.param(
+            16, torch.bfloat16, "monolith", "random", "dense", id="T16-bf16-mono"
+        ),
+        pytest.param(
+            16, torch.bfloat16, "two-kernel", "random", "dense", id="T16-bf16-2k"
         ),
         # 8-bit state has no two-kernel path.
-        pytest.param(8, torch.int8, "monolith", "random", False, id="T8-int8-mono"),
+        pytest.param(8, torch.int8, "monolith", "random", "dense", id="T8-int8-mono"),
         # A spine of 8 rows with a leaf on each spine row.
         pytest.param(
-            16, torch.bfloat16, "monolith", "comb", False, id="T16-bf16-mono-comb"
+            16, torch.bfloat16, "monolith", "comb", "dense", id="T16-bf16-mono-comb"
         ),
         pytest.param(
-            16, torch.bfloat16, "two-kernel", "comb", False, id="T16-bf16-2k-comb"
+            16, torch.bfloat16, "two-kernel", "comb", "dense", id="T16-bf16-2k-comb"
+        ),
+        # T not a power of 2: padding rows t >= seq_len inside the m16n8 tiles.
+        pytest.param(
+            6, torch.bfloat16, "monolith", "random", "dense", id="T6-bf16-mono"
+        ),
+        pytest.param(
+            6, torch.bfloat16, "two-kernel", "random", "dense", id="T6-bf16-2k"
         ),
         # Paged state with a padded batch row: the batch row is not the cache slot.
         pytest.param(
-            4, torch.bfloat16, "monolith", "random", True, id="T4-bf16-mono-paged"
+            4, torch.bfloat16, "monolith", "random", "paged", id="T4-bf16-mono-paged"
         ),
         pytest.param(
-            4, torch.bfloat16, "two-kernel", "random", True, id="T4-bf16-2k-paged"
+            4, torch.bfloat16, "two-kernel", "random", "paged", id="T4-bf16-2k-paged"
+        ),
+        # enable_pdl=True: the split load around the PDL wait.
+        pytest.param(
+            4, torch.bfloat16, "monolith", "random", "pdl", id="T4-bf16-mono-pdl"
+        ),
+        pytest.param(
+            4, torch.bfloat16, "two-kernel", "random", "pdl", id="T4-bf16-2k-pdl"
         ),
     ],
 )
-def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, paged, flush):
+def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, mode, flush):
     """Draft-tree verification with ``tree_mask``.
 
     A chain mask must reproduce ``tree_mask=None`` bit for bit.  With a random
@@ -6140,7 +6158,7 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, paged, flu
     device = "cuda"
     dtype = torch.bfloat16
     quantized = state_dtype == torch.int8
-    if paged:
+    if mode == "paged":
         # Batch rows 0 and 2 use cache slots 2 and 0; row 1 is padding.
         batch, cache_size = 3, 4
         state_batch_indices = torch.tensor(
@@ -6243,6 +6261,7 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, paged, flu
             state_batch_indices=state_batch_indices,
             pad_slot_id=pad_slot_id,
             state_scale=scale,
+            enable_pdl=mode == "pdl",
             tree_mask=tree_mask,
             **path_kwargs,
         )
@@ -6317,7 +6336,9 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, paged, flu
             )
 
 
-@pytest.mark.parametrize("case", ["dtype", "shape", "device", "varlen"])
+@pytest.mark.parametrize(
+    "case", ["dtype", "shape", "device", "non_contiguous", "varlen"]
+)
 def test_checkpointing_ssu_tree_mask_rejects(case):
     """The wrapper refuses a tree mask it cannot honour, before any kernel runs.
     T beyond the kernel limit (T <= max_window <= 16) fails the window checks."""
@@ -6347,6 +6368,9 @@ def test_checkpointing_ssu_tree_mask_rejects(case):
         match = "must have shape"
     elif case == "device":
         tree_mask, match = tree_mask.cpu(), "must be on"
+    elif case == "non_contiguous":
+        tree_mask = torch.ones(batch, 2 * T, device=device, dtype=torch.int32)[:, ::2]
+        match = "must be contiguous"
     else:
         kwargs = dict(
             cu_seqlens=torch.arange(
