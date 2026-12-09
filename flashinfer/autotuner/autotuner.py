@@ -210,6 +210,42 @@ def _op_entry(table: Mapping[str, Any], custom_op: str) -> Any:
     return entry
 
 
+def _merge_op_tuning_buckets(
+    op: str,
+    old: tuple[tuple[int, ...], bool] | None,
+    buckets: Iterable[int],
+    round_up: bool,
+) -> tuple[tuple[int, ...], bool]:
+    """The bucket record of ``op`` once ``buckets`` join its record ``old``.
+
+    A list within ``old`` changes nothing, and one that only adds buckets
+    beyond its range (above it when rounding up, below it when rounding down)
+    extends it, as no size that maps to an ``old`` bucket moves. A bucket
+    inside the range would move such sizes away from the winners tuned for
+    them, so it raises ``ValueError``, as does another ``round_up``.
+    """
+    new = set(buckets)
+    if old is None:
+        return tuple(sorted(new)), bool(round_up)
+    old_buckets, old_round_up = old
+    added = new.difference(old_buckets)
+    if round_up:
+        extends = not added or min(added) > old_buckets[-1]
+    else:
+        extends = not added or max(added) < old_buckets[0]
+    if old_round_up != round_up or not extends:
+        raise ValueError(
+            f"{op!r} is already tuned with tuning_buckets={tuple(old_buckets)}, "
+            f"round_up={old_round_up}; it cannot also be tuned or loaded "
+            f"with tuning_buckets={tuple(sorted(new))}, round_up={round_up}"
+            ": an op keeps one rounding, and new buckets may only extend "
+            "the tuned range (AutoTuner.clear_cache() resets it)."
+        )
+    if not added:
+        return old
+    return tuple(sorted(new.union(old_buckets))), old_round_up
+
+
 def _with_buckets(
     gen: tuple[int, ...] | Callable[[int], Iterable[int]], buckets: tuple[int, ...]
 ) -> tuple[int, ...] | Callable[[int], Iterable[int]]:
@@ -1318,7 +1354,14 @@ def autotune(
             op: (tuple(sorted(set(b))), new_round_up)
             for op, b in tuning_buckets.items()
         }
-        new_op_buckets = {**current_op_buckets, **op_buckets}
+        # An inner "X" entry also covers "X_pdl", so it replaces an outer
+        # "X_pdl" entry (which would otherwise win the exact-name lookup).
+        new_op_buckets = {
+            op: entry
+            for op, entry in current_op_buckets.items()
+            if op == _base_op(op) or _base_op(op) not in op_buckets
+        }
+        new_op_buckets.update(op_buckets)
         new_round_up = current_round_up
     elif tuning_buckets is not None:
         new_buckets = tuple(sorted(set(tuning_buckets)))
@@ -3383,32 +3426,13 @@ class AutoTuner:
         winners tuned for them, so it raises, as does another ``round_up``.
         """
         op = _base_op(custom_op)
-        new = set(buckets)
         with self._lock:
             old = self._op_tuning_buckets.get(op)
-            if old is None:
-                self._op_tuning_buckets[op] = (tuple(sorted(new)), bool(round_up))
-                return True
-            old_buckets, old_round_up = old
-            added = new.difference(old_buckets)
-            if round_up:
-                extends = not added or min(added) > old_buckets[-1]
-            else:
-                extends = not added or max(added) < old_buckets[0]
-            if old_round_up != round_up or not extends:
-                raise ValueError(
-                    f"{op!r} is already tuned with tuning_buckets={old_buckets}, "
-                    f"round_up={old_round_up}; it cannot also be tuned or loaded "
-                    f"with tuning_buckets={tuple(sorted(new))}, round_up={round_up}"
-                    ": an op keeps one rounding, and new buckets may only extend "
-                    "the tuned range (AutoTuner.clear_cache() resets it)."
-                )
-            if added:
-                self._op_tuning_buckets[op] = (
-                    tuple(sorted(new.union(old_buckets))),
-                    old_round_up,
-                )
-            return bool(added)
+            merged = _merge_op_tuning_buckets(op, old, buckets, round_up)
+            if merged == old:
+                return False
+            self._op_tuning_buckets[op] = merged
+            return True
 
     def _effective_tuning_config(
         self, custom_op: str, tuning_config: TuningConfig, register: bool = False
@@ -5632,6 +5656,12 @@ class AutoTuner:
               environment sharing this path; the save is skipped with a
               warning so that environment's configs survive.
 
+        When merging, per-op tuning buckets (``autotune(tuning_buckets={op:
+        ...})``) merge as one op's sequential passes do; buckets that would
+        move the file's winners of an op raise ``ValueError`` and nothing is
+        written.  Loading the file first (``autotune(cache=...)`` does)
+        makes the buckets of this process agree with it.
+
         Note:
             This is called automatically on exit from
             ``with autotune(True, cache=path):``. Direct calls are only needed
@@ -5772,10 +5802,38 @@ class AutoTuner:
                         isinstance(disk_buckets, dict)
                         and _TUNING_BUCKETS_NAMESPACE in namespaced_records
                     ):
-                        namespaced_records[_TUNING_BUCKETS_NAMESPACE] = {
-                            **disk_buckets,
-                            **namespaced_records[_TUNING_BUCKETS_NAMESPACE],
-                        }
+                        merged_buckets = dict(disk_buckets)
+                        ours = namespaced_records[_TUNING_BUCKETS_NAMESPACE]
+                        for op, record in ours.items():
+                            disk_record = disk_buckets.get(op)
+                            if disk_record is None:
+                                merged_buckets[op] = record
+                                continue
+                            # The file's winners of ``op`` are keyed by its
+                            # buckets: refuse a record that would move them.
+                            try:
+                                buckets, round_up = _merge_op_tuning_buckets(
+                                    op,
+                                    (
+                                        tuple(disk_record["buckets"]),
+                                        disk_record["round_up"],
+                                    ),
+                                    record["buckets"],
+                                    record["round_up"],
+                                )
+                            except ValueError as e:
+                                raise ValueError(
+                                    f"[Autotuner]: Not saving configs to {path}: "
+                                    f"its tuning buckets of {op!r} conflict with "
+                                    f"this process's ({e}). Load the file first "
+                                    "(autotune(cache=...) or load_configs()), or "
+                                    "save to another path."
+                                ) from None
+                            merged_buckets[op] = {
+                                "buckets": list(buckets),
+                                "round_up": round_up,
+                            }
+                        namespaced_records[_TUNING_BUCKETS_NAMESPACE] = merged_buckets
                     disk_namespaced_records.update(namespaced_records)
                     namespaced_records = disk_namespaced_records
             # else: the on-disk entries were tuned in an environment the

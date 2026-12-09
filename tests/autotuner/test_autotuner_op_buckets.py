@@ -433,3 +433,233 @@ def test_new_buckets_are_saved_when_every_lookup_hits(profiled, tmp_path, monkey
     for m, tactic in ((20, 3), (9, 2), (40, -1)):  # saved rounding, no context
         assert _choose(loaded, "bf16_gemm", m) == tactic, m
     assert len(profiled["bf16_gemm"]) == calls
+
+
+def test_inner_base_entry_overrides_outer_pdl_entry(profiled):
+    """An inner "bf16_gemm" entry covers "bf16_gemm_pdl", so it replaces an
+    outer "bf16_gemm_pdl" entry; leaving the inner context restores it."""
+    tuner = reset_autotuner()
+    with autotune(False, tuning_buckets={"bf16_gemm_pdl": (8, 24)}, round_up=True):
+        with autotune(True, tuning_buckets={"bf16_gemm": BUCKETS}, round_up=True):
+            mapper = tuner.get_effective_map_to_tuning_buckets(
+                CONFIG, custom_op="bf16_gemm_pdl"
+            )
+            assert mapper(12) == 16
+            _choose(tuner, "bf16_gemm_pdl", 32)
+        mapper = tuner.get_effective_map_to_tuning_buckets(
+            CONFIG, custom_op="bf16_gemm_pdl"
+        )
+        assert mapper(12) == 24
+    assert sorted(set(profiled["bf16_gemm_pdl"])) == list(BUCKETS)
+
+
+def _save_tuned(path, buckets, round_up=True):
+    tuner = reset_autotuner()
+    _tune(tuner, ["bf16_gemm"], {"bf16_gemm": buckets}, round_up=round_up, m=24)
+    tuner.save_configs(str(path))
+    return tuner
+
+
+def test_save_refuses_buckets_that_move_the_file_winners(
+    profiled, tmp_path, monkeypatch
+):
+    """A process that did not load the file saves to it: buckets that would
+    move the file's winners raise and write nothing; buckets the file's
+    record covers or extends merge into it."""
+    monkeypatch.setattr(autotuner_module, "_collect_metadata", lambda: {"gpu": "test"})
+    path = tmp_path / "schedule.json"
+    _save_tuned(path, BUCKETS)
+    saved = path.read_text()
+    for buckets, round_up in (((8, 20), True), (BUCKETS, False)):
+        with pytest.raises(ValueError, match="Not saving configs"):
+            _save_tuned(path, buckets, round_up)
+        assert path.read_text() == saved
+
+    def saved_buckets():
+        records = json.loads(path.read_text())["_records"]
+        return records["autotuner.tuning_buckets"]["bf16_gemm"]["buckets"]
+
+    _save_tuned(path, (8, 16))  # within the file's record: kept whole
+    assert saved_buckets() == list(BUCKETS)
+    _save_tuned(path, (32, 48))  # extends it
+    assert saved_buckets() == [*BUCKETS, 48]
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.fixture
+def runner_buckets(monkeypatch):
+    """(op, bucket) of every internal bucketing a runner does; the bucketing
+    raises _Stop so no kernel, graph or algorithm is built."""
+    from flashinfer.gemm import gemm_base
+
+    seen = []
+    real = AutoTuner.get_effective_map_to_tuning_buckets
+
+    def spy(self, tuning_config, spec_idx=0, custom_op=None):
+        mapper = real(self, tuning_config, spec_idx, custom_op)
+
+        def stop(m):
+            seen.append((custom_op, mapper(m)))
+            raise _Stop
+
+        return stop
+
+    monkeypatch.setattr(AutoTuner, "get_effective_map_to_tuning_buckets", spy)
+    monkeypatch.setattr(gemm_base, "_torch_data_type_to_cudnn_data_type", str)
+    monkeypatch.setenv("FLASHINFER_DISABLE_CAKE_BF16_BMM_SWAP_AB", "1")
+    return seen
+
+
+def _cublaslt_runner(monkeypatch, getter, generator, factory):
+    """A cuBLASLt runner of ``getter`` without building its module."""
+    from types import SimpleNamespace
+
+    from flashinfer.gemm import gemm_base
+
+    module = SimpleNamespace(build_and_load=lambda: None)
+    monkeypatch.setattr(gemm_base, generator, lambda: module)
+    monkeypatch.setattr(gemm_base, "register_custom_op", lambda *a, **k: lambda f: f)
+    monkeypatch.setattr(gemm_base, "register_fake_op", lambda *a, **k: lambda f: f)
+    return getattr(getattr(gemm_base, getter).__wrapped__(), factory)()
+
+
+def _runner_cases(monkeypatch):
+    """(op, tuning config, call that buckets M=20 inside a runner)."""
+    from flashinfer.gemm import gemm_base, gemm_bf16_fp4_cudnn, gemm_svdquant
+
+    e = torch.empty
+    bf16 = gemm_base._BF16_GEMM_SM100_TUNING_CONFIG
+    fp8 = gemm_base._FP8_GEMM_SM100_TUNING_CONFIG
+    cases = [
+        (
+            "fp8_gemm",
+            fp8,
+            lambda: gemm_base._cudnn_gemm_fp8_runner()._get_override_graph(
+                e(1, 20, 64), e(1, 64, 32), e(1, 20, 32)
+            ),
+        ),
+        (
+            "fp8_gemm",
+            fp8,
+            lambda: _cublaslt_runner(
+                monkeypatch,
+                "get_gemm_module",
+                "gen_gemm_module",
+                "cublas_fp8_gemm_runner",
+            )._get_algos([e(1, 20, 64), e(1, 64, 32), None, None, e(1, 20, 32), e(8)]),
+        ),
+        (
+            "mxfp8_gemm",
+            gemm_base._MM_MXFP8_TUNING_CONFIG,
+            lambda: gemm_base._cudnn_mm_mxfp8_runner()._get_override_graph(
+                e(20, 64), e(64, 32), e(20, 32)
+            ),
+        ),
+        (
+            "mxfp8_gemm",
+            fp8,
+            lambda: gemm_base._cudnn_gemm_mxfp8_runner()._get_override_graph(
+                e(1, 20, 64), e(1, 64, 32), e(1, 20, 32)
+            ),
+        ),
+        (
+            "fp4_gemm",
+            CONFIG,
+            lambda: gemm_base._cudnn_gemm_fp4_runner(CONFIG)._get_override_graph(
+                e(20, 32, dtype=torch.uint8),
+                e(32, 32, dtype=torch.uint8),
+                None,
+                torch.bfloat16,
+                16,
+                True,
+            ),
+        ),
+        (
+            "bf16_fp4_gemm",
+            CONFIG,
+            lambda: gemm_bf16_fp4_cudnn._cudnn_bf16_fp4_runner(
+                CONFIG
+            )._get_override_graph(e(20, 64), e(32, 32), None, torch.bfloat16, 16, True),
+        ),
+        (
+            "nvfp4_svdquant_gemm",
+            gemm_svdquant._NVFP4_SVDQUANT_GEMM_TUNING_CONFIG,
+            lambda: gemm_svdquant._cake_nvfp4_svdquant_offered(20, None, None),
+        ),
+    ]
+    for pdl in (False, True):
+        op = "bf16_gemm_pdl" if pdl else "bf16_gemm"
+        bf16_inputs = [e(20, 64), e(64, 32), None, pdl, e(20, 32), e(8)]
+        cases += [
+            (
+                op,
+                bf16,
+                lambda inputs=bf16_inputs: gemm_base._cudnn_gemm_bf16_runner(
+                    True, True
+                )._get_override_graph(*inputs[:5]),
+            ),
+            (
+                op,
+                bf16,
+                lambda inputs=bf16_inputs: _cublaslt_runner(
+                    monkeypatch,
+                    "get_mm_bf16_cublaslt_module",
+                    "gen_mm_bf16_cublaslt_module",
+                    "cublaslt_bf16_gemm_runner",
+                )._get_algos(inputs),
+            ),
+            (
+                op,
+                bf16,
+                lambda pdl=pdl: gemm_base._cake_bf16_bmm_offered(
+                    e(1, 20, 64), e(1, 64, 32), None, pdl, e(1, 20, 32)
+                ),
+            ),
+        ]
+    return cases
+
+
+def test_runners_bucket_with_the_op_they_are_chosen_as(runner_buckets, monkeypatch):
+    """Each runner that buckets M itself (cuDNN override-shape cache_m,
+    cuBLASLt algorithm lists, CAKE offers) passes the op its call site gives
+    choose_one, PDL included, and gets the bucket the tuner keys with."""
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(gemm_base, "_cake_bf16_bmm_serves", lambda *args: True)
+    tuner = reset_autotuner()
+    # 20 maps to 24 under these buckets; the configs' own mappings differ, and
+    # bf16_gemm and bf16_gemm_pdl get different buckets.
+    buckets = {
+        op: (8, 24)
+        for op in (
+            "fp8_gemm",
+            "mxfp8_gemm",
+            "fp4_gemm",
+            "bf16_fp4_gemm",
+            "nvfp4_svdquant_gemm",
+            "bf16_gemm_pdl",
+        )
+    }
+    buckets["bf16_gemm"] = (8, 20, 32)
+    for op, config, call in _runner_cases(monkeypatch):
+        with autotune(False, tuning_buckets=buckets, round_up=True):
+            expected = tuner._effective_tuning_config(op, config)
+            expected = expected.dynamic_tensor_specs[0].map_to_tuning_buckets(20)
+            runner_buckets.clear()
+            with pytest.raises(_Stop):
+                call()
+        assert runner_buckets == [(op, expected)], op
+        assert expected == (20 if op == "bf16_gemm" else 24), op
+
+
+def test_bf16_gemm_op_follows_pdl_and_skip_ops():
+    from flashinfer.gemm.gemm_base import _bf16_gemm_op
+
+    reset_autotuner()
+    assert _bf16_gemm_op(False) == "bf16_gemm"
+    assert _bf16_gemm_op(True) == "bf16_gemm_pdl"
+    with autotune(False, skip_ops={"bf16_gemm"}):
+        assert _bf16_gemm_op(True) == "bf16_gemm"

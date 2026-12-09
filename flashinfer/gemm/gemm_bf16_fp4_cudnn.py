@@ -402,7 +402,9 @@ def _cudnn_bf16_fp4_runner(tuning_config):
         ):
             actual_m, k = int(a.shape[0]), int(a.shape[1])
             n = int(b.shape[0])
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op="bf16_fp4_gemm"
+            )
             return _get_cudnn_override_graph(
                 build_cudnn_bf16_fp4_graph_override_shape,
                 tactic,
