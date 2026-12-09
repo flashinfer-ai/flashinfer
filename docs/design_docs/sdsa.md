@@ -140,8 +140,12 @@ needs them, so that the pages of each CTA run fit in its shared memory.
 FP8 keys and queries have no scales: a score is the dot product of the stored
 values, so keys compared within a query row must share one key scale.
 
-On other GPUs, such as Hopper, a Triton kernel scores BF16 keys. FP8 and NVFP4
-keys need SM10x.
+On SM90 (Hopper), a Triton kernel scores BF16, FP8 and NVFP4 keys. It keeps the
+SM10x arithmetic: FP8 and NVFP4 values become FP16 exactly (an E2M1 value times
+its E4M3 scale has at most 6 significant bits), and the MMA adds exact products
+in FP32. An E2M1 code `s e1 e0 m` is the E4M3 code `s 0 0 e1 e0 m 0 0` times
+2**6, so the FP8 to FP16 conversion decodes four bytes at a time. On other GPUs
+the Triton kernel scores BF16 keys only.
 
 #### Selection
 
@@ -203,9 +207,14 @@ quantized the same way, so their scores stay comparable.
 - Decode takes 1 to 8 query rows for each request. Selection takes tiles of 128
   query rows.
 - The block table must cover `max_context`.
-- The CuTe-DSL kernels need CuTe DSL 4.7 or newer. The scorer and the select
-  need SM10x. Off SM10x, `indexer_scores` runs the Triton kernel,
-  which takes only BF16 queries and keys, with contiguous rows.
+- The CuTe-DSL kernels need CuTe DSL 4.7 or newer. On SM90, Triton kernels run
+  the scorer, the select and its repair, and `quantize_write_index_qk_nvfp4`;
+  the select runs as two launches (sweep, then repair) and leaves `arrivals`
+  zeroed. On other GPUs, `indexer_scores` takes only BF16 queries and keys, and
+  the other APIs need SM10x or SM90.
+- The repair is one CTA per query tile, as on SM10x. A tile whose rows all miss
+  (for example, thresholds from garbage in a dummy pass) costs 9 sweeps of its
+  keys on one CTA: about 16 ms per 128 rows at 128K keys on H100.
 - `gather_key_sample` takes sample rows of whole 128-key tiles.
 - `top_k_from_candidates` takes `top_k` below 65536.
 
@@ -224,14 +233,14 @@ Each API records a trace template, with the op type `sdsa_<api>`.
 
 `tests/sdsa/test_indexer.py` covers:
 
-- decode scores: BF16, BF16 through the Triton kernel, FP8, NVFP4, and NVFP4
-  keys and scales in one cache; 1, 3 and 8 rows for each request; lengths that end on a
+- decode scores: BF16, FP8 and NVFP4, each also through the SM90 Triton kernel,
+  and NVFP4 keys and scales in one cache; 1, 3 and 8 rows for each request; lengths that end on a
   page, in a key tile, at 0, and in runs of several CTAs. The values are exact in
   FP32, so the scores must equal an FP64 reference bit for bit. The pages are
   shuffled, block-table entries past a length are invalid, and the scores past a
   length must stay as they are. A CUDA graph replay then uses new lengths.
-- selection: BF16, FP8 and NVFP4; `top_k` 64, 512 and 2048; with and without the
-  repair; query and key lengths that end on a page or in a key tile, and tiles
+- selection: BF16, FP8 and NVFP4, BF16 and NVFP4 also through the SM90 Triton
+  kernels; `top_k` 64, 512 and 2048; with and without the repair; query and key lengths that end on a page or in a key tile, and tiles
   with runs of several CTAs, some short and some empty; a CUDA graph replay.
   After the repair, `top_k_from_candidates` must give the Top-K keys of each
   row's scores.
@@ -247,6 +256,9 @@ Each API records a trace template, with the op type `sdsa_<api>`.
   shuffled slots and rows, with negative ones skipped.
 - the checks that reject bad shapes, bad layouts off SM10x, bad counters, and
   CuTe DSL older than 4.7.
+
+On SM90 the tests run the Triton kernels; on SM10x the `_triton` cases run them
+too, by routing as SM90.
 
 ## Token-sparse attention
 
