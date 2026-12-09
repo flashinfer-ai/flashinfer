@@ -373,5 +373,83 @@ def test_paged_recovery_replays_duplicate_rows_at_shifted_slots():
     )
 
 
+def test_paged_recovery_clamps_incomplete_final_request():
+    """Paged recovery stays in bounds when num_q_tokens is not a multiple of next_n."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_queue_recovery import (
+        FP8PrefillMQALogitsKernel,
+    )
+
+    page_size, next_n, rows, heads, k = 64, 2, 3, 64, 512
+    batch = (rows + next_n - 1) // next_n
+    max_keys = 1024
+    pages_per_request = max_keys // page_size
+    num_pages = 2 * batch * pages_per_request
+    q, weights, pages, scales = _quantized_inputs(rows, heads, (num_pages, page_size))
+    scales = scales[:, :1].expand_as(scales).contiguous()
+    table = torch.arange(
+        batch * pages_per_request, dtype=torch.int32, device="cuda"
+    ).reshape(batch, pages_per_request)
+    lengths = torch.full((batch,), max_keys, dtype=torch.int32, device="cuda")
+    lower = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    upper = torch.full((rows,), max_keys, dtype=torch.int32, device="cuda")
+    marks = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    counts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    out = torch.full((rows, k), -17, dtype=torch.int32, device="cuda")
+    queue = torch.tensor([1, 2, 0], dtype=torch.int32, device="cuda")
+    kernel = FP8PrefillMQALogitsKernel(
+        num_heads=heads,
+        mode="recover",
+        top_k=k,
+        capacity=4 * k,
+        splits=1,
+        paged_kv=True,
+        page_size=page_size,
+        next_n=next_n,
+        request_recovery=False,
+        math_registers=208,
+        store_registers=88,
+        max_umma_pipeline=True,
+    )
+    operands = (
+        pages.view(torch.uint8).permute(1, 2, 0),
+        scales.T,
+        q.view(torch.uint8).flatten(0, 1),
+        weights.flatten(),
+        torch.empty((rows, max_keys), device="cuda"),
+        lower,
+        upper,
+        torch.zeros(rows, device="cuda"),
+        counts,
+        torch.empty((rows, 8 + 4 * k), dtype=torch.int64, device="cuda"),
+        out,
+        torch.zeros_like(marks),
+        queue,
+        torch.empty((rows, 288), device="cuda"),
+    )
+    metadata = (table, lengths, marks)
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    specs = tuple(from_dlpack(x, assumed_align=16) for x in operands)
+    meta_specs = tuple(from_dlpack(x, assumed_align=16) for x in metadata)
+    recover = cute.compile(
+        kernel.paged,
+        *specs,
+        cutlass.Int32(rows),
+        cutlass.Int32(max_keys),
+        stream,
+        meta_specs,
+        options="--enable-tvm-ffi",
+    )
+    recover(*operands, rows, max_keys, metadata)
+    torch.cuda.synchronize()
+    paged_k = pages[table[1]].reshape(-1, 128)
+    paged_s = scales[table[1]].reshape(-1)
+    ref = _dense_scores(q[2:3], weights[2:3], paged_k, paged_s)
+    _assert_topk(out[2:3], ref, lower[2:3])
+
+
 if __name__ == "__main__":
     _check_pooled_selection(1, 1, 512)

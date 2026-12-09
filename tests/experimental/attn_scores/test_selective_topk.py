@@ -7228,3 +7228,62 @@ def test_sorted_score_permutation(words):
     compile_output_sort(k, words, cutlass.BFloat16)(ids, scores)
     assert torch.equal(ids, expected_ids)
     assert torch.equal(scores, expected_scores)
+
+
+def test_return_scores_select_stream_matches_k2_fp16_ranking():
+    """Streaming K3 fallback must emit K2 ranking scores directly."""
+    _blackwell()
+    rows, heads, top_k, n = 64, 4, 512, 16384
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        max_context_length=n,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=n,
+        device="cuda",
+        num_heads=heads,
+        head_dim=128,
+        top_k=top_k,
+        compression_ratio=1,
+        qkv_dtype="fp8",
+        math_mode="native_fp16",
+        logits_dtype=torch.float16,
+        weights_dtype=torch.float32,
+        acc_dtype=torch.float16,
+        return_topk_scores=True,
+    )
+    # K2 rescales Q by 2**-9 in E4M3FN: 2.5 -> 2.0, 3.5 -> 4.0.
+    q = torch.zeros((rows, heads, 128), device="cuda", dtype=torch.float32)
+    q[:, 0, 0] = 2.5
+    q[:, 0, 1] = 3.5
+    q[:, 0, 2] = 64.0
+    q[:, 1, 3] = 16.0
+    q = q.to(torch.float8_e4m3fn)
+    k = torch.zeros((n, 128), device="cuda", dtype=torch.float32)
+    # High max widens histogram bins so >128 candidates share the cutoff bin,
+    # forcing crossing_precounted into select_stream.
+    k[:350, 2] = 64.0
+    k[350:450, 1] = 16.0  # K2=64.0, unrescaled FP32=56.0
+    k[450:650, 0] = 30.0  # K2=60.0, unrescaled FP32=75.0
+    k[650:, 3] = 16.0
+    k = k.to(torch.float8_e4m3fn)
+    ks = torch.ones(n, device="cuda", dtype=torch.float32)
+    ks[650:] = torch.linspace(1.0, 20.0, n - 650, device="cuda")
+    w = torch.zeros((rows, heads), device="cuda", dtype=torch.float32)
+    w[:, 0] = 1.0
+    w[:, 1] = -1.0
+    op.prepare_pool(k, k_scale=ks)
+    assert op._capacity_plan._engine.fp16_acc
+    qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, n], dtype=torch.int32, device="cuda")
+    op.plan(qo, kv, num_query_rows=rows)
+    ids, scores = op.run(q, w, k, k_scale=ks)
+    r = rows - 1
+    assert op._capacity_plan._engine.counts[r].item() >= top_k
+    assert op._capacity_plan._score_ready[r].item() == 1
+    row_ids, row_sc = ids[r], scores[r].float()
+    mask_a = (row_ids >= 350) & (row_ids < 450)
+    mask_b = (row_ids >= 450) & (row_ids < 650)
+    assert int(mask_a.sum().item()) == 100 and int(mask_b.sum().item()) == 62
+    assert torch.equal(row_sc[mask_a], torch.full((100,), 64.0, device="cuda"))
+    assert torch.equal(row_sc[mask_b], torch.full((62,), 60.0, device="cuda"))

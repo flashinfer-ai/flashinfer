@@ -139,7 +139,8 @@ class FP8MQATopKWrapper:
     factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
     range because values with ``|q| < 8`` round to integers. Exception:
     ``model_config="Qwen3.8-Flash-Next"`` uses unscaled unit-scale FP8 inputs
-    (``k_scale=1``) and skips the ``2**-9`` Q rescale.
+    (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
+    ``Q . K`` dot products to stay within FP16 range (``<= 65504``).
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.

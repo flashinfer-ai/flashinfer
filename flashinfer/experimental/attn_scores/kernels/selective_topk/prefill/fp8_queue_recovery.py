@@ -663,7 +663,8 @@ class FP8PrefillMQALogitsKernel:
                 if cutlass.const_expr(self.paged_kv):
                     row_base = task * self.next_n + query_block * self.task_queries
                     row_limit = min(
-                        (task + 1) * self.next_n, row_base + self.task_queries
+                        num_q_tokens,
+                        min((task + 1) * self.next_n, row_base + self.task_queries),
                     )
                     scratch_queries = self.task_queries
                 delta = cutlass.Int64(
@@ -686,14 +687,17 @@ class FP8PrefillMQALogitsKernel:
                 subset_barrier(barrier_id=14, number_of_threads=384)
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
-                first = mCuSeqLenKStart[row_base]
-                for token in cutlass.range_constexpr(1, self.block_q):
-                    first = min(
-                        first, mCuSeqLenKStart[min(row_limit - 1, row_base + token)]
-                    )
-                last_row = min(row_limit - 1, row_base + self.block_q - 1)
-                lo = (first // 256) * 2 + partition * 2
-                hi = (mCuSeqLenKEnd[last_row] + 127) // 128
+                lo = cutlass.Int32(0)
+                hi = cutlass.Int32(0)
+                if row_base < row_limit:
+                    first = mCuSeqLenKStart[row_base]
+                    for token in cutlass.range_constexpr(1, self.block_q):
+                        first = min(
+                            first, mCuSeqLenKStart[min(row_limit - 1, row_base + token)]
+                        )
+                    last_row = min(row_limit - 1, row_base + self.block_q - 1)
+                    lo = (first // 256) * 2 + partition * 2
+                    hi = (mCuSeqLenKEnd[last_row] + 127) // 128
                 if lo < hi:
                     if cutlass.const_expr(self.paged_kv):
                         self._gemm_body(

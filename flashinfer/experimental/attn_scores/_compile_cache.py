@@ -37,14 +37,18 @@ _MODULE = "attn_scores_selective"
 
 @functools.cache
 def _source_files() -> Tuple[str, ...]:
-    """Every Python source of the selective package.
+    """Every Python source of the selective package and its external CuTe-DSL deps.
 
-    The kernels import helpers across the package, so editing any file
-    invalidates every cached kernel of this module rather than risking a stale
-    one.
+    The kernels import helpers across the package (plus GvrMainKernel for FP32
+    block publication), so editing any of those files invalidates every cached
+    kernel of this module rather than risking a stale one.
     """
     root = Path(__file__).resolve().parent
-    return tuple(sorted(str(path) for path in root.rglob("*.py")))
+    files = [str(path) for path in root.rglob("*.py")]
+    gvr = root.parents[1] / "topk_varlen" / "kernels" / "gvr2_topk_decode.py"
+    if gvr.is_file():
+        files.append(str(gvr))
+    return tuple(sorted(files))
 
 
 @functools.cache

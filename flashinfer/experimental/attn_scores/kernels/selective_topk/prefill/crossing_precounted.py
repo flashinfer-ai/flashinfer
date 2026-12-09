@@ -1550,7 +1550,10 @@ class Crossing:
                         self.threads,
                         self.barrier_id,
                         banks=4,
+                        scores=scores,
                     )
+                    if cutlass.const_expr(self.with_scores):
+                        row_scored = cutlass.Int32(1)
 
         if cutlass.const_expr(self.with_scores):
             if tid == 0:

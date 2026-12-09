@@ -890,16 +890,34 @@ def test_benchmark_cli_fp16_accumulation(tmp_path):
     assert recall["full_gvr2"] >= 0.999 and 0.99 <= recall["selective"] <= 1.0
 
 
-@pytest.mark.parametrize("flag", [1, "true"])
+@pytest.mark.parametrize("flag", [0, 1, "true"])
 def test_return_topk_scores_requires_bool(flag):
     from flashinfer.attn_scores import FP8MQATopKWrapper
 
-    with pytest.raises(TypeError, match="return_topk_scores"):
-        FP8MQATopKWrapper(
-            max_context_length=8192,
-            num_heads=32,
-            max_chunk_size=64,
-            max_batch_size=1,
-            device="cuda",
-            return_topk_scores=flag,
-        )
+    for backend, heads, ratio in (("cutedsl", 32, 1), ("auto", 4, 4)):
+        with pytest.raises(TypeError, match="return_topk_scores"):
+            FP8MQATopKWrapper(
+                max_context_length=8192,
+                num_heads=heads,
+                top_k=512,
+                compression_ratio=ratio,
+                max_chunk_size=64,
+                max_batch_size=1,
+                device="cuda",
+                backend=backend,
+                return_topk_scores=flag,
+            )
+
+
+def test_selective_compile_cache_includes_gvr_source():
+    from pathlib import Path
+    from flashinfer.experimental.attn_scores._compile_cache import _source_files
+
+    gvr = str(
+        Path(__file__).resolve().parents[3]
+        / "flashinfer"
+        / "topk_varlen"
+        / "kernels"
+        / "gvr2_topk_decode.py"
+    )
+    assert gvr in _source_files()

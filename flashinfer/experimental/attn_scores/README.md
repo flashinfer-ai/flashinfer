@@ -62,7 +62,8 @@ range because the filter multiplies its Q tiles by `2**-9` before the tensor
 cores read them. That step rounds Q elements below 8 in magnitude to integers,
 so Q must fill the range as the 448 / amax quantization does; a much smaller
 range loses recall silently. `model_config="Qwen3.8-Flash-Next"` uses unscaled
-unit-scale FP8 inputs and skips the `2**-9` Q rescale. See `FP8MQATopKWrapper`.
+unit-scale FP8 inputs, skips the `2**-9` Q rescale, and requires raw `Q . K`
+dot products to remain within FP16 range (`<= 65504`). See `FP8MQATopKWrapper`.
 
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` requires weights of

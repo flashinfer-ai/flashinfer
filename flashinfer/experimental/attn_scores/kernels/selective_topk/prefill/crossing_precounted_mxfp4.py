@@ -993,7 +993,10 @@ class Crossing:
                         banks=self.banks,
                         bank_local=self.bank_local,
                         pooled_cursors=pooled_cursors,
+                        scores=scores,
                     )
+                    if cutlass.const_expr(self.with_scores):
+                        row_scored = cutlass.Int32(1)
         else:
             if cutlass.const_expr(self.recover_failed_row):
                 # This CTA owns the row and already classified its prefix.

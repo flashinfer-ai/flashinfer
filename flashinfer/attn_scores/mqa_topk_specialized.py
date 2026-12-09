@@ -221,6 +221,8 @@ class SpecializedTopKPlan:
             not deterministic and not sort,
             "backend='specialized' supports deterministic=False and sort=False",
         )
+        if type(return_topk_scores) is not bool:
+            raise TypeError("return_topk_scores must be bool")
         _require(
             not return_topk_scores,
             "backend='specialized' supports return_topk_scores=False",

@@ -68,6 +68,7 @@ def select_stream(
     storage_banks: cutlass.Constexpr = 0,
     warp_uniform_counts: cutlass.Constexpr = False,
     pooled_cursors=None,
+    scores=None,
 ):
     if cutlass.const_expr(storage_banks == 0):
         storage_banks = banks
@@ -192,6 +193,8 @@ def select_stream(
         hist[1] = above
     for i in cutlass.range(required + tid, k, threads):
         out[row, i] = -1
+        if cutlass.const_expr(scores is not None):
+            scores[row, i] = scores.element_type(-float("inf"))
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)
     for base in cutlass.range(0, loop_count, bank_threads):
         offset = base + local
@@ -228,10 +231,24 @@ def select_stream(
             out[row, pos] = bank_index(
                 entry, source.element_type == cutlass.Int32, bank, bank_local
             )
+            if cutlass.const_expr(scores is not None):
+                value = candidate_score(
+                    entry, dtype, source.element_type == cutlass.Int32
+                )
+                scores[row, pos] = scores.element_type(
+                    value if value == value else cutlass.Float32(-float("inf"))
+                )
         if tie:
             pos = tie_base + cutlass.Int32(cute.arch.popc(mt & lower))
             if pos < required:
                 out[row, pos] = bank_index(
                     entry, source.element_type == cutlass.Int32, bank, bank_local
                 )
+                if cutlass.const_expr(scores is not None):
+                    value = candidate_score(
+                        entry, dtype, source.element_type == cutlass.Int32
+                    )
+                    scores[row, pos] = scores.element_type(
+                        value if value == value else cutlass.Float32(-float("inf"))
+                    )
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)
