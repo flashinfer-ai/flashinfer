@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from .attention.cute_dsl.rubin import RubinPrefillPlan
 
 from .api_logging import flashinfer_api, flashinfer_experimental_api
+from .external_cuda import bind_external_cuda_ffi, resolve_attention_backend
 from .cudnn import cudnn_batch_prefill_with_kv_cache
 from .cudnn.prefill import (
     CUDNN_AVAILABLE as _CUDNN_GRAPH_AVAILABLE,
@@ -586,7 +587,7 @@ class _LazyBatchPrefillIndependentModule(_LazyPagedKVStrideModule):
 
 
 @functools.cache
-def get_batch_prefill_module(backend, *args):
+def get_batch_prefill_module(backend, *args, external_cuda_device_type=None):
     lazy_independent_module: Optional[_LazyBatchPrefillIndependentModule] = None
     if backend == "trtllm-gen":
         uri = "trtllm_gen_context"
@@ -595,6 +596,7 @@ def get_batch_prefill_module(backend, *args):
         workspace_size_func = None
         ragged_run_func = module.ragged_run
         paged_run_func = module.paged_run
+
     elif backend == "fa2":
         uri = get_batch_prefill_uri(backend, *args)
         module = _gen_batch_prefill_primary_module(backend, *args).build_and_load()
@@ -612,6 +614,13 @@ def get_batch_prefill_module(backend, *args):
         workspace_size_func = getattr(module, "workspace_size", None)
         ragged_run_func = module.ragged_run
         paged_run_func = module.paged_run
+
+    plan_func = bind_external_cuda_ffi(plan_func, external_cuda_device_type)
+    workspace_size_func = bind_external_cuda_ffi(
+        workspace_size_func, external_cuda_device_type
+    )
+    ragged_run_func = bind_external_cuda_ffi(ragged_run_func, external_cuda_device_type)
+    paged_run_func = bind_external_cuda_ffi(paged_run_func, external_cuda_device_type)
 
     # torch library for ragged_run
 
@@ -901,7 +910,10 @@ def get_batch_prefill_module(backend, *args):
                 routed_paged_run_func = paged_run_func
             else:
                 assert lazy_independent_module is not None
-                routed_paged_run_func = lazy_independent_module.get(q.device).paged_run
+                routed_paged_run_func = bind_external_cuda_ffi(
+                    lazy_independent_module.get(q.device).paged_run,
+                    external_cuda_device_type,
+                )
             routed_paged_run_func(
                 float_workspace_buffer,
                 int_workspace_buffer,
@@ -4400,6 +4412,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
             ``use_cuda_graph=True``. Every plan must stay within this capacity;
             each captured graph still requires compatible query/output buffers.
         """
+        backend, self._external_cuda_device_type = resolve_attention_backend(
+            float_workspace_buffer.device,
+            backend,
+            custom_jit=jit_args is not None,
+            batch_invariant=batch_invariant,
+        )
         if max_total_num_rows is not None:
             if not use_cuda_graph:
                 raise ValueError("max_total_num_rows requires use_cuda_graph=True")
@@ -4476,6 +4494,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
             * self._float_workspace_buffer.element_size()
         )
         self.device = float_workspace_buffer.device
+        self._device_module = (
+            torch.get_device_module(self.device)
+            if self._external_cuda_device_type is not None
+            else torch.cuda
+        )
         self._trtllm_gen_multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
 
         self._kv_lens_buffer = torch.empty(
@@ -4494,9 +4517,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
             )
             for _ in range(2)
         ]
-        with torch.cuda.device(self.device):
+        with self._device_module.device(self.device):
             self._pin_memory_copy_events = [
-                torch.cuda.Event(enable_timing=False) for _ in range(2)
+                self._device_module.Event(enable_timing=False) for _ in range(2)
             ]
         self._pin_buffer_idx = 0
         self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
@@ -4598,7 +4621,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
     def __del__(self) -> None:
         try:
-            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+            if (
+                hasattr(self, "_pin_memory_copy_events")
+                and self._device_module.is_initialized()
+            ):
                 for ev in self._pin_memory_copy_events:
                     if not ev.query():
                         ev.synchronize()
@@ -5908,7 +5934,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 or bool((paged_kv_indptr_host.diff() < 0).any())
             ):
                 raise ValueError("invalid verify page offsets")
-            with torch.cuda.device(self.device):
+            with self._device_module.device(self.device):
                 if torch.cuda.is_current_stream_capturing():
                     raise ValueError("plan outside CUDA graph capture")
                 _gqa_dec_fp8q_sm90_prepare(
@@ -6222,7 +6248,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
 
                 self._cached_module = get_batch_prefill_module(
-                    self._backend, *get_module_args
+                    self._backend,
+                    *get_module_args,
+                    external_cuda_device_type=self._external_cuda_device_type,
                 )
             else:
                 # A previous FA2 plan must not execute after auto selects cuDNN.
@@ -6312,9 +6340,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 if accepted is not None:
                     # A later builder may fail and discard this staged pinned
                     # buffer while the planner's H2D copy is still in flight.
-                    torch.cuda.current_stream(self.device).synchronize()
+                    self._device_module.current_stream(self.device).synchronize()
             self._pin_memory_copy_events[buf_idx].record(
-                torch.cuda.current_stream(self.device)
+                self._device_module.current_stream(self.device)
             )
             self._pin_buffer_idx += 1
             if getattr(self, "_verify_fa2_capture", False) and (
@@ -6380,7 +6408,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 try:
                     info = native.plan(fbuf, ibuf, pin, *args[3:16])
                 finally:
-                    torch.cuda.current_stream(self.device).synchronize()
+                    self._device_module.current_stream(self.device).synchronize()
                 if getattr(self, "_verify_native_capture", False) and (
                     prior is None
                     or prior[0] is not native
@@ -6618,7 +6646,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 f"got backend={self._backend!r}."
             )
         assert self._cached_module is not None
-        with torch.cuda.device(self.device):
+        with self._device_module.device(self.device):
             self._cached_module.prewarm_paged_kv_stride_variant(variant)
 
     begin_forward = plan
@@ -7550,7 +7578,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 native, run_args[0], run_args[1], run_args[2] = native_plan
                 native.paged_run(*run_args)
             if getattr(self, "_gqa_dec_fp8q_sm90_requested", False):
-                with torch.cuda.device(q.device):
+                with self._device_module.device(q.device):
                     if torch.cuda.is_current_stream_capturing():
                         self._verify_stock_capture = True
                         if native_plan is None:
@@ -7880,6 +7908,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             (multi-item scoring), which selects a different mask mode.
             Defaults to ``False``.
         """
+        backend, self._external_cuda_device_type = resolve_attention_backend(
+            float_workspace_buffer.device,
+            backend,
+            custom_jit=jit_args is not None,
+            batch_invariant=batch_invariant,
+        )
         self._batch_invariant = None
         if batch_invariant:
             from .attention.batch_invariant.wrappers import BatchInvariantAttention
@@ -7955,6 +7989,11 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._kv_layout = kv_layout
         self._float_workspace_buffer = float_workspace_buffer
         self.device = float_workspace_buffer.device
+        self._device_module = (
+            torch.get_device_module(self.device)
+            if self._external_cuda_device_type is not None
+            else torch.cuda
+        )
         self._int_workspace_buffer = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
@@ -7968,9 +8007,9 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
             for _ in range(2)
         ]
-        with torch.cuda.device(self.device):
+        with self._device_module.device(self.device):
             self._pin_memory_copy_events = [
-                torch.cuda.Event(enable_timing=False) for _ in range(2)
+                self._device_module.Event(enable_timing=False) for _ in range(2)
             ]
         self._pin_buffer_idx = 0
         self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
@@ -8044,7 +8083,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
 
     def __del__(self) -> None:
         try:
-            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+            if (
+                hasattr(self, "_pin_memory_copy_events")
+                and self._device_module.is_initialized()
+            ):
                 for ev in self._pin_memory_copy_events:
                     if not ev.query():
                         ev.synchronize()
@@ -9045,7 +9087,9 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 self._cached_module = get_fmha_module(*new_get_module_args)
             elif self._backend != "cudnn":
                 self._cached_module = get_batch_prefill_module(
-                    self._backend, *get_module_args
+                    self._backend,
+                    *get_module_args,
+                    external_cuda_device_type=self._external_cuda_device_type,
                 )
 
         if (
@@ -9244,7 +9288,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 *args,
             )
             self._pin_memory_copy_events[buf_idx].record(
-                torch.cuda.current_stream(self.device)
+                self._device_module.current_stream(self.device)
             )
             self._pin_buffer_idx += 1
 
