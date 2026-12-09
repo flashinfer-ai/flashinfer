@@ -242,7 +242,8 @@ def run_gmem_reduction_kernel(
     requested_splits=None,
 ):
     """Preserve inactive output and never consume stale split scratch."""
-    prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
+    if cutlass.const_expr(cfg.use_pdl):
+        prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
     _, _, batch_idx = cute.arch.block_idx()
     if cache_seqs[batch_idx] > Int32(0):
         _run_active_gmem_reduction_kernel(
