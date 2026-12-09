@@ -23,6 +23,16 @@ Hopper Humming MXFP4 fused (the scale ABI is selected automatically)::
 ``--intermediate`` is the width after activation. Use ``MEGA_NO_DIST=1`` for
 single-rank tuning.
 
+``--dtype sm120_mxfp4_mxfp8_cutedsl`` and ``--dtype sm120_mxfp8_mxfp8_cutedsl``
+tune the SM120 CuTeDSL split MegaMoE backends (W4A8 MXFP4xMXFP8 and W8A8
+MXFP8xMXFP8) on the launched topology and record the winning knobs into
+``FLASHINFER_MOE_EP_KNOB_CACHE``::
+
+    torchrun --nproc_per_node=8 -m flashinfer.moe_ep.tune \
+        --dtype sm120_mxfp8_mxfp8_cutedsl \
+        --hidden 2944 --intermediate 14592 --num-experts 128 --topk 4 \
+        --max-tokens 16 64 128 256 512 1024 2048 4096
+
 ``--dtype sm120_mxfp4_mxfp8`` tunes the transport table of the SM120 Cake MegaMoE
 backend (``transport_table="tuned"``) on the launched topology::
 
@@ -64,6 +74,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "mxfp4_mxfp8",
             "sm120_mxfp4_mxfp8",
             "sm120_mxfp4_mxfp8_cutedsl",
+            "sm120_mxfp8_mxfp8_cutedsl",
             "sm90_fp8_e4m3",
             "sm90_fp8_e5m2",
             "sm90_bf16",
@@ -379,7 +390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_tuner", __package__
         )
         return tuner.run_tuning(args)
-    if args.dtype == "sm120_mxfp4_mxfp8_cutedsl":
+    if args.dtype in ("sm120_mxfp4_mxfp8_cutedsl", "sm120_mxfp8_mxfp8_cutedsl"):
         if args.implementation != "default":
             print(
                 f"--implementation {args.implementation} requires SM100",
@@ -388,7 +399,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         if args.arch not in ("auto", "sm120"):
             print(
-                "sm120_mxfp4_mxfp8_cutedsl requires --arch auto or sm120",
+                f"{args.dtype} requires --arch auto or sm120",
                 file=sys.stderr,
             )
             return 2
@@ -400,7 +411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         if args.kernel_variant != "inference":
             print(
-                "sm120_mxfp4_mxfp8_cutedsl requires --kernel-variant inference",
+                f"{args.dtype} requires --kernel-variant inference",
                 file=sys.stderr,
             )
             return 2
@@ -410,9 +421,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.max_candidates is not None and args.max_candidates < 1:
             print("--max-candidates must be positive", file=sys.stderr)
             return 2
-        tuner = importlib.import_module(
-            ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.tuner", __package__
+        pkg_name = (
+            ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.tuner"
+            if args.dtype == "sm120_mxfp4_mxfp8_cutedsl"
+            else ".backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.tuner"
         )
+        tuner = importlib.import_module(pkg_name, __package__)
         return tuner.run_tuning(args)
     if args.shared_expert:
         print("--shared-expert requires --dtype sm120_mxfp4_mxfp8", file=sys.stderr)

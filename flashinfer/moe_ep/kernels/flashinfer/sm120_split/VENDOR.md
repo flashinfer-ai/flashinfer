@@ -489,3 +489,10 @@ kernel source.
   - `b2536ac1` / `a8a446b6` / `80b9a932`: EP8 & EP4 large-T prefill optimizations (`T=512..8192`), `CHUNK_PACE` / `SMEM_CHUNK_REC` / `COALESCED_AUX` / `compact_rec`, `overlap_sender`, K2 M128 tiler support, `fsplit=1` for `T>=512`, and updated `tuned_table.json`.
   - `971d60b0`: VRAM reduction — P0 `-DNDEBUG` device bitcode + stack-limit fix (`src/ptx_helpers.py` + rebuilt `prebuilt/megamoe_nccl_device_23203.{bc,json}`), P1 `ret` & `stage` compaction (`XnumaLayout.ret_cta_slots` / `ret_stride` with `tile_fwd`), and opt-in P1-b direct RDMA return (`MEGAMOE_XNUMA_DIRECT_RET=1`).
 - Wired `tile_fwd`, `direct_ret`, `compact_rec`, and prefill `fsplit=1` into `shims/sm120/split_cutedsl/runtime.py`; ordered `tile_fwd` before `ocomb`/`rlc` in `XnumaLayout.ret_cta_slots` for mixed-bucket shared regions.
+
+### 2026-12-09 SM120 W8A8 (`moe_sm120_mxfp8_split`, ABI 59)
+- Vendored the split SM120 W8A8 (MXFP8 x MXFP8, `Float8E4M3FN` weights and activations) kernel tree into `moe_sm120_mxfp8_split/`, sharing `common/` and `src/` with W4A8 (`moe_sm120_mxfp4mxfp8_split`).
+- Replaces the legacy swap-AB NVSHMEM W8A8 backend (`sm120_mxfp8_mxfp8_bf16_cutedsl`) with the NCCL 2.30.7 symmetric-memory split backend (`shims/sm120/split_mxfp8_cutedsl`):
+  - Full `p2p_direct` (same-NUMA) + `p2p_split` (cross-NUMA GIN) transport parity, Green Context K1/K2 SM partitioning, B3 `fused_single_kernel` decode, PDL, M=128 prefill tiles, `p2p_split` `rank_local_combine` (`xnuma_rlc`), and `H % 128 == 0` chunked dispatch tail copy (including `H=2944`).
+  - Wires `gate_up_clamp` / `activation_clamp` and supports both BF16 `MoEWeightPack` (quantized on the fly) and pre-quantized MXFP8 `PrequantizedMoEWeights`.
+- Added offline tuning & persistent knob cache (`python -m flashinfer.moe_ep.tune --dtype sm120_mxfp8_mxfp8_cutedsl`, `knob_cache.py`, `tuner.py`, `tuning_space.py`) mirroring W4A8 (`sm120_mxfp4_mxfp8_cutedsl`).

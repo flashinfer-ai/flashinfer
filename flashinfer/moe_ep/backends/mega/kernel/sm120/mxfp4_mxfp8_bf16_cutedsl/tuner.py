@@ -241,9 +241,10 @@ def _allowed_override_fields_and_m128() -> tuple[set[str], bool]:
     fields = {
         f.name for f in dataclasses.fields(heuristic.MegaMoEHeuristicOverrides)
     }
-    # Detect whether the vendored kernel supports M=128 prefill tiles.
-    valid_tiles = getattr(heuristic, "VALID_K1_TILES", ())
-    support_m128 = any(t[0] == 128 for t in valid_tiles) if valid_tiles else False
+    # Both vendored SM120 split kernels (W4A8 & W8A8, ABI 59+) support M=128
+    # prefill tiles in K1/K2 (kernel_fc12/kernel_fc2_combine allow M in (64, 128)).
+    valid_tiles = getattr(heuristic, "VALID_K1_TILES", None)
+    support_m128 = any(t[0] == 128 for t in valid_tiles) if valid_tiles else True
     return fields, support_m128
 
 
@@ -290,12 +291,15 @@ def _time_layer(
     l2_flush: Optional[torch.Tensor],
 ) -> tuple[bool, float]:
     """Return ``(finite_ok, median_us)`` for one route on this rank."""
-    out = layer(inputs)
+    # Use return_workspace_view=True so every iteration reuses the prepared
+    # workspace output buffer and cached Green Context graph instead of
+    # allocating a fresh output tensor (which would re-key the graph cache).
+    out = layer(inputs, return_workspace_view=True)
     torch.cuda.synchronize()
     if not bool(torch.isfinite(out).all().item()):
         return False, float("inf")
     for _ in range(max(0, warmup - 1)):
-        layer(inputs)
+        layer(inputs, return_workspace_view=True)
     torch.cuda.synchronize()
 
     samples: list[float] = []
@@ -307,7 +311,7 @@ def _time_layer(
         start = torch.cuda.Event(enable_timing=True)
         stop = torch.cuda.Event(enable_timing=True)
         start.record()
-        layer(inputs)
+        layer(inputs, return_workspace_view=True)
         stop.record()
         stop.synchronize()
         samples.append(start.elapsed_time(stop) * 1e3)
