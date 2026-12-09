@@ -26,6 +26,7 @@ support for recurrent KDA prefill.  The stable public dispatcher remains in
 import functools
 import heapq
 import math
+import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -96,6 +97,12 @@ _FLASH_KDA_H12_DIRECT_N32_EARLY_STATE_PACK_MAX_SEQUENCE_LENGTH = 128
 _FLASH_KDA_N32_REGISTER_INVERSE_MIN_SEQUENCE_LENGTH = 256
 _FLASH_KDA_N32_PREDICTION_FIRST_MIN_HEADS = 24
 _FLASH_KDA_N32_PREDICTION_FIRST_MIXED_MIN_SEQUENCE_LENGTH = 512
+# The SM103 tensor-core state-decay schedule (the m128_tensor_state_decay
+# variant and the generated tensor_state_decay specialization) returns wrong
+# outputs from the second 32-token chunk on whenever the recurrent state
+# outlives a chunk. It passes only when the gates decay the state to nearly
+# zero within each chunk. Keep it off; the plain N32 schedule runs instead.
+_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED = False
 _FLASH_KDA_INDEPENDENT_DVSPLIT_CTAS = 2
 _FLASH_KDA_INDEPENDENT_DVSPLIT_MIN_SEQUENCE_LENGTH = 512
 _FLASH_KDA_SOURCE_VTILE_PERSISTENT_WORKERS = 128
@@ -522,6 +529,20 @@ class _RecurrentKDAPrefillWorkspaceBase:
         self._packed_metadata: Optional[_PackedTaskMetadata] = None
         self._bound_stream_ptr: Optional[int] = None
         self._captured = False
+        # The prepared Cake launches of the calls that
+        # ``_prepared_kda_bridge_compute_dtype`` hands to them, created on the
+        # first such call; a hit rebinds addresses only, so a warmed workspace
+        # captures them.
+        self._prepared_plan_cache: Optional["KDAPrefillPlanCache"] = None
+        # The FP32 and BF16 copies of a BF16 state's slots, and the int64
+        # slots, through which a bridged BF16-state call runs; see
+        # ``_prepared_kda_bridge_staging``.
+        self._prepared_bridge_state_f32: Optional[torch.Tensor] = None
+        self._prepared_bridge_state_bf16: Optional[torch.Tensor] = None
+        self._prepared_bridge_slots: Optional[torch.Tensor] = None
+        self._prepared_bridge_views: Optional[
+            tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None
         # The SM120 backend's per-workspace state, created on first use by
         # ``_sm120_prefill_resources``. A Cake-only caller carries this one
         # ``None`` field and never imports CuTe DSL; composing rather than
@@ -792,6 +813,14 @@ def _flash_kda_prefill_is_eligible(
         # Compact FP32 state has no metadata-backed product route, so accepting
         # it here would let dispatch invent an unobserved physical contract.
         if initial_state.dtype == torch.float32 and ssm_state_indices is None:
+            return False
+        # Only the prepared launch serves an FP32 state with lower_bound=None,
+        # and the standard AOT build has none of its modules.
+        if (
+            initial_state.dtype == torch.float32
+            and lower_bound is None
+            and _FLASHINFER_JIT_DISABLED
+        ):
             return False
         if ssm_state_indices is None and initial_state.shape[0] != num_sequences:
             return False
@@ -1598,10 +1627,14 @@ def _should_use_n32_tensor_state_decay(
     total_tasks: int,
     max_sequence_length: int,
 ) -> bool:
-    """Select the measured full-tile tensor-core state-decay schedule."""
+    """Select the measured full-tile tensor-core state-decay schedule.
+
+    Off unless ``_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED`` is set.
+    """
 
     return (
-        compute_capability == (10, 3)
+        _FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED
+        and compute_capability == (10, 3)
         and route == _FLASH_KDA_ROUTE_DIRECT_M128
         and uniform_sequences
         and num_heads >= 64
@@ -5759,6 +5792,364 @@ def _get_cake_kda_prefill_module(variant: "CakeKDAVariant", target: "CakeKDATarg
     return get_cake_kda_prefill_module(variant, target)
 
 
+# Plans one workspace keeps for the calls that the prepared bridge serves.
+_PREPARED_KDA_BRIDGE_PLAN_CAPACITY = 8
+# The prepared launch takes calls of at most this many sequence x head tasks
+# with a BF16 state or a lower bound; with more, the routes of
+# ``_run_flash_kda_prefill`` keep up with it.
+_PREPARED_KDA_BRIDGE_MAX_TASKS = 64
+# With ``lower_bound=None``, a BF16 state takes the prepared launch through FP32
+# copies of its slots where the owner/helper split of the prepared direct body
+# pays the copies back. With an explicit workspace, that is from this sequence
+# length on at up to this many tasks,
+_PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS = 1024
+_PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS = 32
+# and from this length on at up to the task limit;
+_PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS = 2048
+# without one, from this length on and up to this many tasks, where it also
+# pays back one launch build per eager forward step.
+_PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS = 3072
+_PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS = 32
+# With a lower bound and an explicit workspace, an FP32 state pool takes the
+# prepared launch from this sequence length on, for the bounds that the
+# prepared launches take.
+_PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS = 512
+_PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND = -5.0
+
+
+# Whether ``FLASHINFER_DISABLE_JIT`` limits the modules to the AOT build.
+# flashinfer.jit then raises ``MissingJITCacheError`` for any module that the
+# JIT cache lacks, and the standard AOT build has no module of the prepared
+# launch, so the calls it would serve keep their other routes. Read once at
+# import: a read per call costs up to 1% of a host-bound eager forward step
+# on GB300.
+_FLASHINFER_JIT_DISABLED = bool(os.environ.get("FLASHINFER_DISABLE_JIT"))
+
+
+def _prepared_kda_bridge_compute_dtype(
+    *,
+    compute_capability: tuple[int, int],
+    lower_bound: Optional[float],
+    initial_state: Optional[torch.Tensor],
+    has_checkpoints: bool,
+    fixed_layout: bool,
+    num_sequences: int,
+    num_heads: int,
+    max_sequence_length: int,
+    has_affine_plan: bool,
+    explicit_workspace: bool,
+) -> Optional[str]:
+    """The compute dtype of the prepared Cake launch that serves this call, or None.
+
+    A prepared launch (:func:`prepare_bf16_kda_prefill`) is built once per call
+    structure, which takes 1 to 5 ms of host time on GB300, and the workspace
+    keeps the last ``_PREPARED_KDA_BRIDGE_PLAN_CAPACITY`` of them. A call with
+    an explicit workspace, which CUDA graph capture warms once per structure,
+    takes the prepared launch wherever its kernels are faster. The layers of
+    an eager forward share their stream's workspace, and serving changes the
+    sequence lengths on most steps, so an eager call without a workspace pays
+    one build per forward step and takes the prepared launch only where its
+    kernels pay that back. It also keeps the sequential body of the prepared
+    launch where the affine split composite serves a call with a workspace,
+    since the composite takes longer to build than its kernels save.
+
+    The prepared BF16 launch serves a call with a state and without state
+    checkpoints in three regions:
+
+    * ``lower_bound=None`` with an FP32 state, which the routes of
+      :func:`_run_flash_kda_prefill` lack;
+    * ``lower_bound=None`` with a BF16 state, through FP32 copies of its
+      slots: with an explicit workspace from
+      ``_PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS`` tokens at up to
+      ``_PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS`` sequence x head tasks
+      and from ``_PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS`` tokens at up to
+      ``_PREPARED_KDA_BRIDGE_MAX_TASKS``, and without one from
+      ``_PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS`` tokens and up to
+      ``_PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS`` tasks, unless the sealed
+      affine export takes the eager call, whose 20-layer eager steps it runs
+      2 to 15% faster on GB300. A packed sequence of 8192 tokens
+      takes 108 to 320 us at 1 to 48 heads on GB300 and 117 to 346 us on
+      B200, where the BF16-state route takes 674 to 677 us and 717 to 727 us.
+      With an explicit workspace, one fixed sequence of 8192 tokens, which
+      that export takes at up to 19 heads on GB300 and 18 on B200, takes 107
+      to 334 us there on GB300 and 116 to 366 us on B200, where the export
+      takes 1.02 to 2.8 times as long. Two 1024-token sequences at 32 heads
+      take 102 us on GB300, where the BF16-state route takes 95 us. A 20-layer
+      eager forward step of one 4096-token sequence at 16 heads, with new
+      sequence lengths every step, takes 4.6 ms on GB300 and B200, instead of
+      6.9 ms and 7.3 ms;
+    * with an explicit workspace, a lower bound of at least
+      ``_PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND`` with an FP32 state pool, from
+      ``_PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS`` tokens, up to
+      ``_PREPARED_KDA_BRIDGE_MAX_TASKS`` tasks, or fewer in the fixed layout,
+      where the M64 schedule serves 64 heads. One sequence of 8192 tokens
+      takes 92 to 283 us at 1 to 48 heads on GB300, where the FP32-state
+      routes take 205 to 406 us, and 96 to 313 us on B200, where they take 219
+      to 436 us. Eager calls keep those routes: the prepared split launches
+      there take up to 5 ms to build, more than a forward step saves.
+
+    The kernel times are CUDA-graph replays. A prepared launch orders its own
+    tasks, so it ignores the ``seq_order`` hint.
+
+    The standard AOT build has no module of the prepared launch, so with
+    ``FLASHINFER_DISABLE_JIT`` set when FlashInfer is imported, the BF16-state
+    and lower-bound calls keep their other Cake routes, and
+    :func:`_flash_kda_prefill_is_eligible` keeps the FP32-state calls with
+    ``lower_bound=None`` off Cake.
+    """
+    if (
+        compute_capability not in _FLASH_KDA_SUPPORTED_COMPUTE_CAPABILITIES
+        or initial_state is None
+        or has_checkpoints
+    ):
+        return None
+    fp32_state = initial_state.dtype == torch.float32
+    tasks = num_sequences * num_heads
+    if lower_bound is None:
+        if fp32_state:
+            return "bf16"
+        if explicit_workspace:
+            min_tokens = (
+                _PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS
+                if tasks <= _PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS
+                else _PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS
+            )
+            max_tasks = _PREPARED_KDA_BRIDGE_MAX_TASKS
+        else:
+            min_tokens = _PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS
+            max_tasks = _PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS
+        if (
+            (explicit_workspace or not has_affine_plan)
+            and tasks <= max_tasks
+            and max_sequence_length >= min_tokens
+            and not _FLASHINFER_JIT_DISABLED
+        ):
+            return "bf16"
+        return None
+    if (
+        explicit_workspace
+        and fp32_state
+        and float(lower_bound) >= _PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND
+        and (
+            tasks < _PREPARED_KDA_BRIDGE_MAX_TASKS
+            if fixed_layout
+            else tasks <= _PREPARED_KDA_BRIDGE_MAX_TASKS
+        )
+        and max_sequence_length >= _PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS
+        and not _FLASHINFER_JIT_DISABLED
+    ):
+        return "bf16"
+    return None
+
+
+def _prepared_kda_bridge_staging(
+    workspace: "_RecurrentKDAPrefillWorkspaceBase",
+    *,
+    shape: tuple[int, int, int, int],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FP32 and BF16 copies of a staged call's states, and its int64 slots.
+
+    The workspace keeps the views of the last shape, so a repeated call builds
+    none.
+    """
+
+    views = workspace._prepared_bridge_views
+    if views is not None and views[0] == shape:
+        return views[1], views[2], views[3]
+    numel = math.prod(shape)
+    capture_error = (
+        "recurrent_kda prefill state staging is not large enough for CUDA "
+        "graph capture; warm the largest shape on this stream before capture"
+    )
+    state_f32 = _workspace_buffer(
+        workspace=workspace,
+        attribute="_prepared_bridge_state_f32",
+        device=device,
+        numel=numel,
+        capture_error=capture_error,
+        dtype=torch.float32,
+    ).view(shape)
+    state_bf16 = _workspace_buffer(
+        workspace=workspace,
+        attribute="_prepared_bridge_state_bf16",
+        device=device,
+        numel=numel,
+        capture_error=capture_error,
+    ).view(shape)
+    slots = _workspace_buffer(
+        workspace=workspace,
+        attribute="_prepared_bridge_slots",
+        device=device,
+        numel=shape[0],
+        capture_error=capture_error,
+        dtype=torch.int64,
+    )
+    workspace._prepared_bridge_views = (shape, state_f32, state_bf16, slots)
+    return state_f32, state_bf16, slots
+
+
+def _run_prepared_kda_bridge(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: Optional[float],
+    initial_state: torch.Tensor,
+    final_state: Optional[torch.Tensor],
+    output_final_state: bool,
+    lower_bound: Optional[float],
+    cu_seqlens: Optional[torch.Tensor],
+    sequence_lengths: tuple[int, ...],
+    state_indices: Optional[torch.Tensor],
+    output: Optional[torch.Tensor],
+    workspace: "_RecurrentKDAPrefillWorkspaceBase",
+    explicit_workspace: bool,
+    capturing: bool,
+    compute_dtype: str,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Run a call with a state on the prepared Cake launch of ``compute_dtype``.
+
+    The workspace keeps the prepared launches in a :class:`KDAPrefillPlanCache`
+    keyed by the call's structure, so a repeated call rebinds the tensor
+    addresses and uploads the descriptors only. An explicit workspace can hold
+    the tensors of each launch's last call until its next call; the stream's
+    own workspace holds those of its last call at most. A BF16 state runs from
+    an FP32 copy of its slots in the workspace, and the final states are
+    rounded back into the BF16 slots. A capture therefore needs a workspace
+    warmed on the capture stream with the exact tensors of the captured call.
+
+    The launch takes the tensors without autograd history, as the kernels of
+    the other routes do, so an ``A_log`` or ``dt_bias`` parameter that requires
+    grad runs. The launch and the state copies run in inference mode: they
+    record no history and also write a state or an output made in inference
+    mode.
+    """
+    if final_state is not None and not output_final_state:
+        raise ValueError(
+            "a separate final_state requires initial_state and output_final_state=True"
+        )
+    if output is None:
+        if capturing:
+            raise RuntimeError(
+                "CUDA graph capture requires a preallocated output tensor for "
+                "recurrent_kda prefill"
+            )
+        out_buf = torch.empty_like(q)
+    else:
+        out_buf = output
+    _check_output_does_not_overlap_inputs(
+        output,
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+    )
+    num_heads = q.shape[2]
+    num_sequences = len(sequence_lengths)
+    final_state_arg = initial_state if final_state is None else final_state
+    staged = initial_state.dtype != torch.float32
+    stream_ptr = int(torch.cuda.current_stream(q.device).cuda_stream)
+    with workspace._lock:
+        _bind_workspace(
+            workspace,
+            device=q.device,
+            stream_ptr=stream_ptr,
+            capturing=capturing,
+            explicit=explicit_workspace,
+        )
+        if workspace._prepared_plan_cache is None:
+            workspace._prepared_plan_cache = KDAPrefillPlanCache(
+                capacity=_PREPARED_KDA_BRIDGE_PLAN_CAPACITY
+            )
+        if staged:
+            launch_state, state_bf16, slots = _prepared_kda_bridge_staging(
+                workspace,
+                shape=(
+                    num_sequences,
+                    num_heads,
+                    _FLASH_KDA_HEAD_DIM,
+                    _FLASH_KDA_HEAD_DIM,
+                ),
+                device=q.device,
+            )
+            with torch.inference_mode():
+                if state_indices is None:
+                    launch_state.copy_(initial_state)
+                else:
+                    torch.index_select(initial_state, 0, state_indices, out=state_bf16)
+                    launch_state.copy_(state_bf16)
+            launch_final_state = launch_state
+            launch_state_indices = _identity_seq_order(
+                device=q.device, num_sequences=num_sequences
+            )
+        else:
+            launch_state = _detached(initial_state)
+            launch_final_state = (
+                launch_state
+                if final_state_arg is initial_state
+                else _detached(final_state_arg)
+            )
+            launch_state_indices = state_indices
+        prepared = _prepare_kda_prefill(
+            _detached(q),
+            _detached(k),
+            _detached(v),
+            _detached(g),
+            _detached(beta),
+            A_log=_detached(A_log),
+            dt_bias=_detached(dt_bias).view(num_heads, _FLASH_KDA_HEAD_DIM),
+            out=_detached(out_buf),
+            initial_state=launch_state,
+            final_state=launch_final_state,
+            scale=scale,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens,
+            sequence_lengths=None if cu_seqlens is None else sequence_lengths,
+            state_indices=launch_state_indices,
+            state_checkpoints=None,
+            checkpoint_cu_starts=None,
+            checkpoint_every_n_tokens=0,
+            beta_is_logit=True,
+            compute_dtype=compute_dtype,
+            plan_cache=workspace._prepared_plan_cache,
+            # An eager call builds its launch once per forward step, where the
+            # affine split composite costs more host time to build than its
+            # kernels save: an eager 20-layer step of one 4352-token sequence
+            # at 16 heads takes 4.4 ms with the sequential body and 7.6 ms on
+            # B200 and 9.9 ms on GB300 with the composite.
+            affine_split=explicit_workspace,
+        )
+        with torch.inference_mode():
+            prepared.launch()
+            if staged:
+                if state_indices is None:
+                    final_state_arg.copy_(launch_state)
+                else:
+                    state_bf16.copy_(launch_state)
+                    slots.copy_(state_indices)
+                    final_state_arg.index_copy_(0, slots, state_bf16)
+        if not explicit_workspace:
+            # The stream's own workspace outlives every call, so it holds the
+            # tensors of its last call at most; the layers of a forward that
+            # share a structure still rebind just the inputs that moved.
+            workspace._prepared_plan_cache.release_other_inputs(prepared)
+        if capturing and explicit_workspace:
+            workspace._captured = True
+    return (out_buf, final_state_arg if output_final_state else None)
+
+
+def _detached(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` without autograd history, as the other routes take it."""
+    return tensor.detach() if tensor.requires_grad else tensor
+
+
 def _run_flash_kda_prefill(
     *,
     q: torch.Tensor,
@@ -5922,6 +6313,66 @@ def _run_flash_kda_prefill(
                 or checkpoint_cu_starts is not None
             ),
             lower_bound=lower_bound,
+        )
+    bridge_compute_dtype = _prepared_kda_bridge_compute_dtype(
+        compute_capability=compute_capability,
+        lower_bound=lower_bound,
+        initial_state=initial_state,
+        has_checkpoints=(
+            checkpoint_every_n_tokens != 0
+            or state_checkpoints is not None
+            or checkpoint_cu_starts is not None
+        ),
+        fixed_layout=fixed_layout,
+        num_sequences=len(sequence_lengths),
+        num_heads=num_heads,
+        max_sequence_length=max_sequence_length,
+        has_affine_plan=affine_plan is not None,
+        explicit_workspace=prefill_workspace is not None,
+    )
+    if bridge_compute_dtype is not None:
+        assert initial_state is not None
+        if scale is not None and not math.isfinite(float(scale)):
+            raise ValueError(f"scale must be finite, got {float(scale)}")
+        if seq_order is not None:
+            # The prepared launch orders its own tasks and ignores the hint;
+            # the hint is still checked as on the other routes.
+            _validate_prefill_seq_order(
+                seq_order,
+                fixed_layout=fixed_layout,
+                num_sequences=len(sequence_lengths),
+                device=q.device,
+            )
+        return _run_prepared_kda_bridge(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            initial_state=initial_state,
+            final_state=final_state,
+            output_final_state=output_final_state,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens_i64,
+            sequence_lengths=tuple(sequence_lengths),
+            state_indices=state_indices,
+            output=output,
+            workspace=metadata_workspace,
+            explicit_workspace=prefill_workspace is not None,
+            capturing=capturing,
+            compute_dtype=bridge_compute_dtype,
+        )
+    if (
+        lower_bound is None
+        and initial_state is not None
+        and initial_state.dtype == torch.float32
+    ):
+        raise ValueError(
+            "backend='cake' takes an FP32 state with lower_bound=None only "
+            "without state checkpoints"
         )
     use_exact_n16 = (
         checkpoint_every_n_tokens != 0
@@ -6580,6 +7031,76 @@ def _run_flash_kda_prefill(
             if flash_target is not None
             else False
         )
+        state_dtype_is_fp32 = (
+            initial_state is not None and initial_state.dtype == torch.float32
+        )
+        if (
+            not generated_route_launched
+            and state_dtype_is_fp32
+            and flash_target is not None
+            and route != _FLASH_KDA_ROUTE_DIRECT_M128
+            and variant not in ("m128_n16", "m128_n16_checkpoint", "m128_n16_short")
+            and _direct_m128_route(
+                num_heads=num_heads,
+                max_sequence_length=max_sequence_length,
+            )
+            == _FLASH_KDA_ROUTE_DIRECT_M128
+        ):
+            # The established public kernels below take BF16 state only. As an
+            # M64 miss runs on the generic M128 ABI below, an FP32 miss runs on
+            # the generated direct M128 family.
+            generated_route_launched = _run_generated_single_route(
+                workspace=workspace,
+                target=flash_target,
+                route=_FLASH_KDA_ROUTE_DIRECT_M128,
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                beta_tma=beta_tma,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cu_seqlens=cu_seqlens_i64,
+                seq_order=seq_order_i32,
+                state_indices=(
+                    launch_state_indices
+                    if launch_state_indices is not None
+                    else _dummy_i32(q.device)
+                ),
+                initial_state=initial_state_arg,
+                out=out_buf,
+                final_state=final_state_arg,
+                state_checkpoints=generated_state_checkpoints,
+                checkpoint_cu_starts=generated_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+                sequence_lengths=sequence_lengths,
+                fixed_layout=fixed_layout,
+                uniform_sequences=uniform_sequences,
+                num_heads=num_heads,
+                sm_count=sm_count,
+                use_state_indices=use_state_indices,
+                use_initial_state=use_initial_state,
+                store_final_state=store_final_state,
+                state_slot_stride=state_slot_stride,
+                state_dtype_is_fp32=True,
+                scale=scale_value,
+                lower_bound=float(lower_bound),
+                persistent_task_ids=None,
+                persistent_task_offsets=None,
+                piece_task_token_starts=None,
+                piece_task_token_counts=None,
+                piece_task_state_sources=None,
+                piece_task_state_destinations=None,
+                piece_mid_state=None,
+                piece_mid_state_ready=None,
+                packet_workspace=None,
+                packet_ready=None,
+                packet_consumed=None,
+                helper_done=None,
+                stream_ptr=stream_ptr,
+                capturing=capturing,
+            )
         if generated_route_launched:
             if capturing and explicit_workspace:
                 workspace._captured = True
@@ -6588,11 +7109,20 @@ def _run_flash_kda_prefill(
                 assert state_checkpoints is not None
                 return (*result, state_checkpoints)
             return result
+        if state_dtype_is_fp32:
+            from .jit.flash_kda import _GeneratedFlashKDASelectorNotFoundError
 
-        if variant == "m64" and num_heads != 64:
-            # The legacy M64 ABI is specialized for exactly 64 heads. If an
-            # otherwise valid small-head M64 schedule is outside the sealed
-            # generated selector portfolio, use the established generic ABI.
+            raise _GeneratedFlashKDASelectorNotFoundError(
+                "backend='cake' has no FP32-state prefill kernel for this "
+                f"{route} call with {num_heads} heads; the remaining kernels "
+                "take a BF16 state"
+            )
+
+        if variant == "m64" and (num_heads != 64 or use_state_indices):
+            # The legacy M64 ABI is specialized for exactly 64 heads and a
+            # compact state without a slot map. If an otherwise valid M64
+            # schedule is outside the sealed generated selector portfolio,
+            # use the established generic ABI.
             variant = "m128"
             dummy_i32 = _dummy_i32(q.device)
             dummy_i64 = _dummy_i64(q.device)
@@ -7406,11 +7936,12 @@ def prepare_bf16_kda_prefill(
 
     With ``plan_cache`` (a :class:`KDAPrefillPlanCache`), a previously prepared
     launch with the same structural signature (shapes, strides, dtypes,
-    alignment, aliasing, ``sequence_lengths`` and checkpoint plan) is rebound
-    to the new tensor addresses instead of being prepared again; only the TMA
-    descriptors are re-encoded and uploaded on the current stream.  Cached
-    launches are owned by the cache: do not ``close()`` them, and do not use
-    the same cache concurrently from several streams.
+    alignment, which tensors share a storage and at which byte offsets,
+    ``sequence_lengths`` and checkpoint plan) is rebound to the new tensor
+    addresses instead of being prepared again; only the TMA descriptors are
+    re-encoded and uploaded on the current stream.  Cached launches are owned
+    by the cache: do not ``close()`` them, and do not use the same cache
+    concurrently from several streams.
     """
     return _prepare_kda_prefill(
         q,
@@ -7663,6 +8194,23 @@ class KDAPrefillPlanCache:
             self._evict_oldest()
         return True
 
+    def release_other_inputs(self, prepared):
+        """Drop the caller tensors of every cached launch but ``prepared``.
+
+        The released launches stay cached; the next hit of one re-points all
+        of its inputs and re-encodes its descriptors.
+        """
+        from .cake_kda_tf32_runtime import release_prepared_launch
+
+        released = [key for key in self._facts if self._entries[key][0] is not prepared]
+        for key in released:
+            entry = self._entries[key]
+            release_prepared_launch(getattr(entry[0], "_impl", entry[0]), entry[1])
+            del self._facts[key]
+            if self._last_entry is entry:
+                self._last_fast = None
+                self._last_entry = None
+
 
 def _prepare_kda_prefill(
     q,
@@ -7687,6 +8235,7 @@ def _prepare_kda_prefill(
     beta_is_logit,
     compute_dtype,
     plan_cache=None,
+    affine_split=True,
 ):
     from .cake_kda_tf32_runtime import (
         FlashKDABlackwellLaunch,
@@ -7784,7 +8333,9 @@ def _prepare_kda_prefill(
     )
     with torch.cuda.device(q.device):
         if beta_is_logit:
-            prepared = FlashKDABlackwellLaunch(*args, **kwargs)
+            prepared = FlashKDABlackwellLaunch(
+                *args, affine_split=affine_split, **kwargs
+            )
         elif compute_dtype == "bf16":
             prepared = PreparedBF16ActiveBetaKDA(*args, **kwargs)
         else:
@@ -7825,6 +8376,10 @@ def _retained_device_bytes(prepared, inputs) -> int:
     seen_storage: set[int] = set()
     seen_obj: set[int] = set()
     total = 0
+    # Values that hold no tensor.  The packed metadata of a launch is mostly
+    # tuples of ints, so the loops below test these inline instead of calling
+    # ``visit`` on each: that call was most of the walk's cost on a plan miss.
+    leaves = (int, float, str, bytes, type(None), torch.dtype, torch.device)
 
     def visit(obj, depth):
         nonlocal total
@@ -7842,13 +8397,15 @@ def _retained_device_bytes(prepared, inputs) -> int:
             total += int(storage.nbytes())
             return
         if isinstance(obj, dict):
-            for value in obj.values():
-                visit(value, depth + 1)
+            values = obj.values()
         elif isinstance(obj, (tuple, list, set, frozenset)):
-            for value in obj:
-                visit(value, depth + 1)
+            values = obj
         elif type(obj).__module__.startswith("flashinfer") and hasattr(obj, "__dict__"):
-            for value in vars(obj).values():
+            values = vars(obj).values()
+        else:
+            return
+        for value in values:
+            if not isinstance(value, leaves):
                 visit(value, depth + 1)
 
     visit(prepared, 0)

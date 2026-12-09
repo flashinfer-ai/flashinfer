@@ -252,6 +252,22 @@ std::vector<int64_t> prioritizePredefinedConfigs(
   return prioritizedIndices;
 }
 
+static inline bool skipQuirks(BatchedGemmConfig const& config) {
+  // Skip kernels that are known to hang/crash (mirrors TensorRT-LLM KernelRunner.cpp).
+  auto const& options = config.mOptions;
+
+  // BatchM 2CTA m256 kernel hangs randomly.
+  bool const hang_c2x1_bM = options.mTileM == 128 && options.mClusterDimX == 2 &&
+                            options.mClusterDimY == 1 && options.mClusterDimZ == 1 &&
+                            !options.mTransposeMmaOutput;
+
+  // Static scheduler + TmaOobOpt + TileN=64 hangs on Blackwell MoE cubins.
+  bool const hang_schedS_tmaOob_tileN64 = options.mTileScheduler == TileScheduler::Static &&
+                                          options.mUseTmaOobOpt && options.mTileN == 64;
+
+  return hang_c2x1_bM || hang_schedS_tmaOob_tileN64;
+}
+
 TrtllmGenBatchedGemmRunner::TrtllmGenBatchedGemmRunner(
     TrtllmGenBatchedGemmRunnerOptions const& options_)
     : mOptions(options_) {
@@ -265,6 +281,10 @@ TrtllmGenBatchedGemmRunner::TrtllmGenBatchedGemmRunner(
   for (size_t i = 0; i < bmm.getNumBatchedGemmConfigs(); ++i) {
     auto const config = configs[i];
     auto const options = config.mOptions;
+    if (skipQuirks(config)) continue;
+    // The host runner does not wire multicast completion barrier pointers; reject any cubin
+    // that enables C multicast instead of launching with null barriers.
+    if (options.mUseCMultiCast) continue;
     auto const tileSize = mOptions.transposeMmaOutput ? options.mTileN : options.mTileM;
     // When we include low-latency kernels we can set transposeMmaOutput via constructor
     if (options.mDtypeA == mOptions.dtypeA && options.mDtypeB == mOptions.dtypeB &&

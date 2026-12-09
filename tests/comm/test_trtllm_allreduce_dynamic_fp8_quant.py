@@ -1,25 +1,24 @@
-import multiprocessing as mp
-import socket
-
 import pytest
+
+from tests.comm.test_helpers.distributed import (
+    gpu_cases,
+    file_rendezvous,
+    run_processes,
+)
 import torch
 import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.fp8 import assert_fp8_dequant_close
+
+pytestmark = pytest.mark.gpu_resources(count=4)
 
 
 FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 # E4M3FN's smallest positive subnormal is 2^-9.
 FP8_MIN_SUBNORMAL = 2.0**-9
 MIN_FP8_SCALE = FP8_MIN_SUBNORMAL / FP8_MAX
-
-
-def _get_open_port() -> int:
-    """Return a free localhost port for a spawned NCCL process group."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _reference(
@@ -50,37 +49,10 @@ def _reference(
     return h, y, scale
 
 
-def _e4m3_step(x: torch.Tensor) -> torch.Tensor:
-    """Spacing of float8_e4m3fn values at magnitude ``x`` (3 mantissa bits)."""
-    exponent = torch.floor(torch.log2(x.abs().clamp(min=2.0**-6)))
-    return torch.exp2(exponent - 3)
-
-
-def _assert_dynamic_fp8_dequant_close(
-    quant_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    y_ref: torch.Tensor,
-    scale_ref: torch.Tensor,
-) -> None:
-    """The dequantized output is within FP8 rounding of the unquantized reference.
-
-    Rounding to e4m3 moves a value by at most half a step. The further 0.1 step
-    covers the kernel's intermediate rounding to the input dtype. Comparing two
-    quantized tensors instead fails on any element that sits on a rounding
-    boundary, since one code is 6.25% to 12.5% of the value.
-    """
-    step = _e4m3_step(y_ref / scale_ref) * scale_ref
-    error = (quant_out.float() * scale_out - y_ref).abs()
-    worst = (error / step).max().item()
-    assert worst <= 0.6, (
-        f"dequantized output is {worst:.3f} FP8 steps from the reference"
-    )
-
-
 def _worker(
     rank: int,
     world_size: int,
-    port: int,
+    init_method: str,
     with_residual: bool,
     num_tokens: int,
     hidden_size: int,
@@ -92,7 +64,7 @@ def _worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -167,7 +139,7 @@ def _worker(
         )
         torch.testing.assert_close(scale_out, scale_ref, atol=1e-3, rtol=1e-3)
 
-        _assert_dynamic_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
+        assert_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
     finally:
         if workspace is not None:
             workspace.destroy()
@@ -178,7 +150,7 @@ def _worker(
 def _worker_cuda_graph(
     rank: int,
     world_size: int,
-    port: int,
+    init_method: str,
     num_tokens: int,
     hidden_size: int,
     dtype: torch.dtype,
@@ -189,7 +161,7 @@ def _worker_cuda_graph(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -264,7 +236,7 @@ def _worker_cuda_graph(
                 residual_out.float(), h_ref.float(), atol=8e-1, rtol=1e-2
             )
             torch.testing.assert_close(scale_out, scale_ref, atol=1e-3, rtol=1e-3)
-            _assert_dynamic_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
+            assert_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
     finally:
         if workspace is not None:
             workspace.destroy()
@@ -288,7 +260,8 @@ _TEST_CASES = [
 
 @pytest.mark.parametrize("with_residual", [False, True])
 @pytest.mark.parametrize(
-    "world_size,num_tokens,hidden_size,dtype,use_oneshot", _TEST_CASES
+    "world_size,num_tokens,hidden_size,dtype,use_oneshot",
+    gpu_cases(_TEST_CASES, index=0),
 )
 def test_trtllm_allreduce_dynamic_fp8_quant(
     with_residual: bool,
@@ -301,56 +274,37 @@ def test_trtllm_allreduce_dynamic_fp8_quant(
     """Spawn ranks and validate TRT-LLM dynamic FP8 fusion correctness."""
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    port = _get_open_port()
-    ctx = mp.get_context("spawn")
-    procs = [
-        ctx.Process(
-            target=_worker,
-            args=(
-                rank,
-                world_size,
-                port,
-                with_residual,
-                num_tokens,
-                hidden_size,
-                dtype,
-                use_oneshot,
-            ),
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [
+                (
+                    rank,
+                    world_size,
+                    init_method,
+                    with_residual,
+                    num_tokens,
+                    hidden_size,
+                    dtype,
+                    use_oneshot,
+                )
+                for rank in range(world_size)
+            ],
         )
-        for rank in range(world_size)
-    ]
-    for proc in procs:
-        proc.start()
-    for rank, proc in enumerate(procs):
-        proc.join()
-        assert proc.exitcode == 0, f"rank {rank} failed with exit code {proc.exitcode}"
 
 
 @pytest.mark.parametrize("use_oneshot", [True, False])
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> None:
     """Spawn ranks and validate TRT-LLM dynamic FP8 CUDA Graph replay."""
     world_size = 2
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    port = _get_open_port()
-    ctx = mp.get_context("spawn")
-    procs = [
-        ctx.Process(
-            target=_worker_cuda_graph,
-            args=(
-                rank,
-                world_size,
-                port,
-                16,
-                4096,
-                torch.bfloat16,
-                use_oneshot,
-            ),
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker_cuda_graph,
+            [
+                (rank, world_size, init_method, 16, 4096, torch.bfloat16, use_oneshot)
+                for rank in range(world_size)
+            ],
         )
-        for rank in range(world_size)
-    ]
-    for proc in procs:
-        proc.start()
-    for rank, proc in enumerate(procs):
-        proc.join()
-        assert proc.exitcode == 0, f"rank {rank} failed with exit code {proc.exitcode}"

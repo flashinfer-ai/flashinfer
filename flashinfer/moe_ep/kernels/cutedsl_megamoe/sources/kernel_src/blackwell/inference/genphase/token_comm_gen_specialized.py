@@ -1266,6 +1266,7 @@ class GenphaseTokenComm(KernelComponent):
         peer_rank_ptr_mapper_host,
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
+        tmp_buffer: Optional[cute.Pointer] = None,
     ) -> None:
         """Launch the communication kernel ahead of the dependent main kernel."""
         if cutlass.const_expr(self.apply_topk_at_fc1 and args.topk_scores is None):
@@ -1305,6 +1306,7 @@ class GenphaseTokenComm(KernelComponent):
             local_rank,
             local_workspace,
             shared_workspace,
+            tmp_buffer,
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
         ).launch(
@@ -1326,6 +1328,7 @@ class GenphaseTokenComm(KernelComponent):
         local_rank: Int32,
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
+        tmp_buffer: Optional[cute.Pointer],
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
     ) -> None:
@@ -1370,7 +1373,7 @@ class GenphaseTokenComm(KernelComponent):
         storage = cutlass.utils.SmemAllocator().allocate(self._smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
 
-        device_workspace.assign_device_members(local_workspace, shared_workspace)
+        device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
         if cutlass.const_expr(self.pdl_first):
             # Launched as a programmatic dependent: the previous kernel on the stream (the producer of this
             # call's inputs, or the previous call's last kernel) is complete from here on.

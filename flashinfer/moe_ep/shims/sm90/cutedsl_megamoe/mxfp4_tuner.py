@@ -367,7 +367,7 @@ def validate_hopper_mxfp4_tactic(tactic: Mapping[str, Any]) -> dict[str, Any]:
     m, n, k = tile
     if (
         m not in (128, 256)
-        or n not in (16, 32, 64, 72, 80, 128)
+        or n not in (8, 16, 32, 64, 72, 80, 128)
         or k
         not in (
             128,

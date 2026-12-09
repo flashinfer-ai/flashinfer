@@ -64,7 +64,9 @@ class NosyncOptions:
     :meth:`MoEEpNosyncLayer.warmup` or the first call: configure the default workspace
     (``create_workspace``) before either. ``top_k`` and
     ``swiglu_limit`` (``inf`` for unclamped SwiGLU) default to the configured backend's when it
-    is the cake or cutedsl SM120 MXFP4 backend; set them for any other backend.
+    is the cake or cutedsl SM120 MXFP4 backend; set them for any other backend. ``activation`` is
+    the nosync kernel's activation format, ``"mxfp8"`` (default) or ``"mxfp4"`` (W4A4); the
+    configured backend's large calls keep their own.
     """
 
     max_tokens_per_rank: int = 224
@@ -73,6 +75,7 @@ class NosyncOptions:
     tokens_per_item: int | None = None
     top_k: int | None = None
     swiglu_limit: float | None = None
+    activation: str = "mxfp8"
 
 
 def nosync_token_limit(
@@ -178,6 +181,12 @@ class MoEEpNosyncLayer(nn.Module):
             )
         if options.max_tokens_per_expert < 1:
             raise MoEEpConfigError("NosyncOptions.max_tokens_per_expert must be >= 1")
+        if options.activation not in ("mxfp8", "mxfp4"):
+            raise MoEEpConfigError(
+                f"NosyncOptions.activation must be 'mxfp8' or 'mxfp4', got "
+                f"{options.activation!r} ('nvfp4' needs NVFP4 weights, which the cake and cutedsl "
+                "backends this option follows do not take: configure the nosync backend itself)"
+            )
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
             12,
             0,
@@ -188,6 +197,12 @@ class MoEEpNosyncLayer(nn.Module):
         if _configured(backend, "shared_expert") is not None:
             # the nosync kernel computes the routed experts only
             return "the configured backend adds a shared expert, which the nosync kernel does not"
+        quantize_input = _configured_quantize_input(self.base, backend)
+        if not quantize_input and options.activation != "mxfp8":
+            return (
+                "the configured backend takes pre-quantized inputs (quantize_input=False), "
+                f"which requires activation='mxfp8', not {options.activation!r}"
+            )
         top_k = (
             options.top_k
             if options.top_k is not None
@@ -225,6 +240,7 @@ class MoEEpNosyncLayer(nn.Module):
             swiglu_limit=limit,
             transport="p2p" if options.transport is None else options.transport,
             tokens_per_item=options.tokens_per_item,
+            activation=options.activation,
         )
         params = FleetParams(
             num_experts=fleet_params.num_experts,
@@ -255,7 +271,7 @@ class MoEEpNosyncLayer(nn.Module):
         self._limit = token_limit
         mega = MegaConfig(
             megakernel=config,
-            quantize_input=_configured_quantize_input(self.base, backend),
+            quantize_input=quantize_input,
             preprocess_weights=False,
             transformed_weights=nosync_weights,
         )
