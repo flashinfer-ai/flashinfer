@@ -1,3 +1,4 @@
+#include <cooperative_groups.h>
 typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
@@ -215,20 +216,27 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
     __syncthreads();
 
     // Kernel post-init ops
-    int row = blockIdx.x / S;
-    int jsplit = blockIdx.x - row * S;
-    int b = row / rows;
-    int per = (2048 + S - 1) / S + 3 & -4;
-    int lo = ((2048) < (jsplit * per) ? (2048) : (jsplit * per));
-    int hi = ((2048) < (lo + per) ? (2048) : (lo + per));
-    int n = hi - lo;
-    int ntiles = (n + 64 - 1) / 64;
+    int row = ((0) ? 0 : blockIdx.x / S);
+    int jsplit = ((0) ? blockIdx.x : blockIdx.x - row * S);
+    int b = ((0) ? 0 : row / rows);
+    int per = ((0) ? 64 : (2048 + S - 1) / S + 3 & -4);
+    int _min_0 = ((2048) < (jsplit * per) ? (2048) : (jsplit * per));
+    int lo = ((0) ? jsplit * 64 : _min_0);
+    int _min_1 = ((2048) < (lo + per) ? (2048) : (lo + per));
+    int hi = ((0) ? lo + 64 : _min_1);
+    int n = ((0) ? 64 : hi - lo);
+    int ntiles = ((0) ? 1 : (n + 64 - 1) / 64);
+    int splits = ((0) ? 32 : S);
 
     // ---- Role: cons ----
     if (warp <= 3) {
         asm volatile("setmaxnreg.inc.sync.aligned.u32 240;");
         { // cons_main
             long long q_row = (long long)row * (long long)nh * 256;
+            int wq = warp;
+            int g = lane >> 2;
+            int qd = lane & 3;
+            unsigned int qa[32] = {0};
             #pragma unroll
             for (int k = 0; k < 8; k++) {
                 int idx = tid + k * 128;
@@ -245,10 +253,6 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
             asm volatile("cp.async.wait_group 0;");
             asm volatile("barrier.sync 2, 128;" ::: "memory");
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            int wq = warp;
-            int g = lane >> 2;
-            int qd = lane & 3;
-            unsigned int qa[32] = {0};
             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&qa[0])) : "r"(sQ_addr + (unsigned int)((16 * wq + g) * 16 + 4 * qd)));
             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&qa[2])) : "r"(sQ_addr + (unsigned int)(1024 + (16 * wq + g) * 16 + 4 * qd)));
             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&qa[4])) : "r"(sQ_addr + (unsigned int)(2048 + (16 * wq + g) * 16 + 4 * qd)));
@@ -332,9 +336,10 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 tmax = fmaxf(tmax, _shfl_xor_sync_0);
                 float _shfl_xor_sync_1 = __shfl_xor_sync(0xFFFFFFFF, tmax, 2);
                 tmax = fmaxf(tmax, _shfl_xor_sync_1);
-                float mnew = fmaxf(mrun, tmax);
+                float mnew = ((0) ? tmax : fmaxf(mrun, tmax));
                 float muse = ((mnew == -CUDART_INF_F) ? 0.0f : mnew);
-                float alpha = approx_exp2(mrun - muse);
+                float _exp2_2 = approx_exp2(mrun - muse);
+                float alpha = ((0) ? 0.0f : _exp2_2);
                 mrun = mnew;
                 float mb = muse - 8.807355f;
                 float ls = 0.0f;
@@ -347,23 +352,23 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                         ls += pv;
                     }
                 }
-                lrun = lrun * alpha + ls;
+                lrun = ((0) ? ls : lrun * alpha + ls);
                 #pragma unroll
                 for (int kb = 0; kb < 2; kb++) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_2;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_2) : "f"(sacc[16 * kb + 1]), "f"(sacc[16 * kb]));
                     uint16_t _cvt_satfinite_e4m3x2_f32_3;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_3) : "f"(sacc[16 * kb + 5]), "f"(sacc[16 * kb + 4]));
-                    pr[4 * kb] = (unsigned int)_cvt_satfinite_e4m3x2_f32_2 | (unsigned int)_cvt_satfinite_e4m3x2_f32_3 << 16;
-                    pr[4 * kb + 1] = 0;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_3) : "f"(sacc[16 * kb + 1]), "f"(sacc[16 * kb]));
                     uint16_t _cvt_satfinite_e4m3x2_f32_4;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_4) : "f"(sacc[16 * kb + 9]), "f"(sacc[16 * kb + 8]));
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_4) : "f"(sacc[16 * kb + 5]), "f"(sacc[16 * kb + 4]));
+                    pr[4 * kb] = (unsigned int)_cvt_satfinite_e4m3x2_f32_3 | (unsigned int)_cvt_satfinite_e4m3x2_f32_4 << 16;
+                    pr[4 * kb + 1] = 0;
                     uint16_t _cvt_satfinite_e4m3x2_f32_5;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_5) : "f"(sacc[16 * kb + 13]), "f"(sacc[16 * kb + 12]));
-                    pr[4 * kb + 2] = (unsigned int)_cvt_satfinite_e4m3x2_f32_4 | (unsigned int)_cvt_satfinite_e4m3x2_f32_5 << 16;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_5) : "f"(sacc[16 * kb + 9]), "f"(sacc[16 * kb + 8]));
+                    uint16_t _cvt_satfinite_e4m3x2_f32_6;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_6) : "f"(sacc[16 * kb + 13]), "f"(sacc[16 * kb + 12]));
+                    pr[4 * kb + 2] = (unsigned int)_cvt_satfinite_e4m3x2_f32_5 | (unsigned int)_cvt_satfinite_e4m3x2_f32_6 << 16;
                     pr[4 * kb + 3] = 0;
                 }
-                if (alpha != 1.0f) {
+                if (1 && alpha != 1.0f) {
                     #pragma unroll
                     for (int jj = 0; jj < 32; jj++) {
                         o[4 * jj] = o[4 * jj] * alpha;
@@ -389,10 +394,10 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 stage += 1;
                 if (stage == 2) { stage = 0; _phase_full ^= 1; }
             }
-            float _shfl_xor_sync_6 = __shfl_xor_sync(0xFFFFFFFF, lrun, 1);
-            lrun += _shfl_xor_sync_6;
-            float _shfl_xor_sync_7 = __shfl_xor_sync(0xFFFFFFFF, lrun, 2);
+            float _shfl_xor_sync_7 = __shfl_xor_sync(0xFFFFFFFF, lrun, 1);
             lrun += _shfl_xor_sync_7;
+            float _shfl_xor_sync_8 = __shfl_xor_sync(0xFFFFFFFF, lrun, 2);
+            lrun += _shfl_xor_sync_8;
             int head = 8 * wq + g;
             float ov[8];
             unsigned int ob[4];
@@ -434,11 +439,11 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
             int cw = ct >> 5;
             int lane_1 = lane;
             long long pos_row = (long long)row * 2048 + (long long)lo;
+            long long bt_row = (long long)b * (long long)tw;
             for (int c_1 = ct; c_1 < n / 4; c_1 += 256) {
                 asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                     :: "r"(sList_addr + (unsigned int)(c_1 * 16)), "l"(pos + (pos_row + (long long)(c_1 * 4))));
             }
-            long long bt_row = (long long)b * (long long)tw;
             bool bt_smem = tw <= 4096;
             if (bt_smem) {
                 if ((tw & 3) == 0) {
@@ -476,11 +481,11 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 uint16_t _cvt_satfinite_e4m3x2_f32_1;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_1) : "f"(tb), "f"(ta));
                 unsigned int tab_lo = (unsigned int)_cvt_satfinite_e4m3x2_f32_0 | (unsigned int)_cvt_satfinite_e4m3x2_f32_1 << 16;
-                uint16_t _cvt_satfinite_e4m3x2_f32_2_1;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_2_1) : "f"(tb * 2.0f), "f"(ta * 2.0f));
+                uint16_t _cvt_satfinite_e4m3x2_f32_2;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_2) : "f"(tb * 2.0f), "f"(ta * 2.0f));
                 uint16_t _cvt_satfinite_e4m3x2_f32_3_1;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_3_1) : "f"(tb * 4.0f), "f"(ta * 4.0f));
-                unsigned int tab_hi = (unsigned int)_cvt_satfinite_e4m3x2_f32_2_1 | (unsigned int)_cvt_satfinite_e4m3x2_f32_3_1 << 16;
+                unsigned int tab_hi = (unsigned int)_cvt_satfinite_e4m3x2_f32_2 | (unsigned int)_cvt_satfinite_e4m3x2_f32_3_1 << 16;
                 #pragma unroll
                 for (int rc = 0; rc < 1; rc++) {
                     int cpy = rc + lane_1 & 0;
@@ -1135,24 +1140,13 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
     }
 
     // Kernel teardown ops
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-        atomicAdd(&cnt[row], 1);
-        {
-        unsigned int _acquire_observed;
-        do {
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_acquire_observed) : "l"((reinterpret_cast<unsigned int*>(cnt) + (row))) : "memory");
-        } while (_acquire_observed < static_cast<unsigned int>((unsigned int)S));
-        }
-    }
-    __syncthreads();
-    int rper = (nh + S - 1) / S;
+    ::cooperative_groups::this_grid().sync();
+    int rper = (nh + splits - 1) / splits;
     int r_lo = ((nh) < (jsplit * rper) ? (nh) : (jsplit * rper));
     int r_hi = ((nh) < (r_lo + rper) ? (nh) : (r_lo + rper));
-    int nq = (S + 7) / 8;
+    int nq = (splits + 7) / 8;
     int ntask = (r_hi - r_lo) * nq;
-    long long wsg = (long long)(row * S) * 8256;
+    long long wsg = (long long)(row * splits) * 8256;
     int mlane = lane;
     unsigned int ob2[4];
     for (int t = warp; t < ntask; t += 12) {
@@ -1161,7 +1155,7 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
         float ml[2] = {0};
         float mr = -CUDART_INF_F;
         float lr = 0.0f;
-        if (mlane < S) {
+        if (mlane < splits) {
             {
                 uint32_t _scalar_bits_0;
                 asm volatile("ld.global.cg.b32 %0, [%1];"
@@ -1181,8 +1175,8 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
             mx = max_noftz(mx, __shfl_xor_sync(0xFFFFFFFF, mx, offset));
-        float _exp2_2 = approx_exp2(mr - mx);
-        float wgt = ((mr == -CUDART_INF_F) ? 0.0f : _exp2_2);
+        float _exp2_2_1 = approx_exp2(mr - mx);
+        float wgt = ((mr == -CUDART_INF_F) ? 0.0f : _exp2_2_1);
         float lsum = wgt * lr;
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
@@ -1192,7 +1186,7 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
         #pragma unroll
         for (int kq_1 = 0; kq_1 < 8; kq_1++) {
             int sp = qg * 8 + kq_1;
-            if (sp < S) {
+            if (sp < splits) {
                 {
                     unsigned _v4_3_0;
                     unsigned _v4_3_1;
@@ -1222,7 +1216,7 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
         #pragma unroll
         for (int kq_2 = 0; kq_2 < 8; kq_2++) {
             float wsp = __shfl_sync(0xFFFFFFFF, wgt, qg * 8 + kq_2 & 31);
-            if (qg * 8 + kq_2 >= S) {
+            if (qg * 8 + kq_2 >= splits) {
                 wsp = 0.0f;
             }
             #pragma unroll
@@ -1275,14 +1269,6 @@ kernel_kf_cake_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 ob2[_lp] = *(uint32_t*)&_bf2;
             }
             reinterpret_cast<int4*>(out + (((row * nh + r_lo + rr) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        unsigned int left = atomicAdd(&cnt[32768 + row], 1);
-        if (left == (unsigned int)(S - 1)) {
-            cnt[row] = 0;
-            cnt[32768 + row] = 0;
         }
     }
 
