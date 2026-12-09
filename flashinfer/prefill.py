@@ -105,6 +105,7 @@ from .utils import (
     _check_head_dim,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_pos_encoding_mode_supported,
     _check_workspace_buffer_alignment,
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
@@ -1660,6 +1661,9 @@ def single_prefill_with_kv_cache(
             head_dim_qk=q.shape[-1],
             head_dim_vo=out_head_dim,
         )
+    _check_pos_encoding_mode_supported(
+        backend, pos_encoding_mode, "single prefill", ("fa3",)
+    )
     _check_head_dim(q.shape[-1], out_head_dim, backend)
 
     # Unpack NVFP4 scale factors
@@ -5082,6 +5086,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             # Re-check once "auto" has resolved to a concrete backend, before the
             # module build.
+            _check_pos_encoding_mode_supported(
+                backend, pos_encoding_mode, "paged prefill", ("trtllm-gen", "fa3")
+            )
             _check_head_dim(head_dim_qk, head_dim_vo, backend)
             if backend == "cudnn":
                 raise NotImplementedError(
@@ -5594,6 +5601,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._cached_o_data_type = o_data_type
             return
         check_has_sinks_undeclared(has_sinks)
+
+        _check_pos_encoding_mode(pos_encoding_mode)
+        if self._jit_module is None:
+            _check_pos_encoding_mode_supported(
+                self._requested_backend,
+                pos_encoding_mode,
+                "paged prefill",
+                ("trtllm-gen", "fa3"),
+            )
 
         # Reject this during planning so an unsupported request cannot reach the
         # lower-level trtllm-gen launcher if wrapper setup changes later.
@@ -6205,6 +6221,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     head_dim_vo=head_dim_vo,
                 )
             # Before the module build, which fails first for some invalid head dims.
+            _check_pos_encoding_mode_supported(
+                self._backend,
+                pos_encoding_mode,
+                "paged prefill",
+                ("trtllm-gen", "fa3"),
+            )
             _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
             if self._backend != "cudnn":
                 get_module_args = (
@@ -8399,6 +8421,14 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._cached_o_data_type = o_data_type
             return
         check_has_sinks_undeclared(has_sinks)
+        _check_pos_encoding_mode(pos_encoding_mode)
+        if self._jit_module is None:
+            _check_pos_encoding_mode_supported(
+                self._requested_backend,
+                pos_encoding_mode,
+                "ragged prefill",
+                ("fa3", "cutlass", "fmha_v2"),
+            )
         if head_dim_vo is None:
             head_dim_vo = head_dim_qk
         if fixed_split_size is None:
@@ -9010,6 +9040,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                         self._backend = upgraded
 
             # Before the module build, which fails first for some invalid head dims.
+            _check_pos_encoding_mode_supported(
+                self._backend,
+                pos_encoding_mode,
+                "ragged prefill",
+                ("fa3", "cutlass", "fmha_v2"),
+            )
             _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
             get_module_args = (
                 q_data_type,

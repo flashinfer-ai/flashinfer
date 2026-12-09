@@ -73,6 +73,7 @@ from .utils import (
     _check_cached_qkv_data_type,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_pos_encoding_mode_supported,
     _check_workspace_buffer_alignment,
     check_shape_dtype_device,
     check_has_sinks_undeclared,
@@ -2006,7 +2007,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         )
         user_block_tables = block_tables is not None
         del block_tables, rope_scale, rope_theta, sm_scale
-        backend = self._backend
+        backend = self._requested_backend
         batch_size = len(last_page_len)
         if logits_soft_cap is None:
             logits_soft_cap = 0.0
@@ -2154,6 +2155,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
                         "q_len_per_req > 1 is currently only supported on the "
                         "fa2 tensor-core backend."
                     )
+                _check_pos_encoding_mode_supported(
+                    backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
+                )
                 module = get_batch_prefill_module(
                     backend,
                     q_data_type,
@@ -2542,6 +2546,21 @@ class BatchDecodeWithPagedKVCacheWrapper:
         _check_workspace_buffer_alignment(
             self._int_workspace_buffer, "int_workspace_buffer"
         )
+        _check_pos_encoding_mode(pos_encoding_mode)
+        if (
+            self._batch_invariant is None
+            and self._jit_module is None
+            and (
+                self._requested_backend == "trtllm-gen"
+                or (self.use_tensor_cores and self._requested_backend == "fa3")
+            )
+        ):
+            _check_pos_encoding_mode_supported(
+                self._requested_backend,
+                pos_encoding_mode,
+                "decode",
+                ("trtllm-gen", "fa3"),
+            )
         self._workspace_size = (
             self._float_workspace_buffer.numel()
             * self._float_workspace_buffer.element_size()
@@ -3025,6 +3044,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 non_blocking=non_blocking,
             )
         elif self._backend == "trtllm-gen":
+            _check_pos_encoding_mode_supported(
+                self._backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
+            )
             assert logits_soft_cap == 0.0
             self._max_kv_len = kv_lens_arr_host.max().item()
             # Allocated once per plan and reused across run() launches. The
@@ -3068,12 +3090,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
             if self._jit_module is not None:
                 self._cached_module = self._jit_module
             else:
-                if self._backend == "auto":
+                backend = self._requested_backend
+                if use_token_head_sf and backend == "auto":
+                    backend = "fa2"
+                elif backend == "auto":
                     if {
                         torch.float8_e4m3fn,
                         torch.float8_e5m2,
                     } & {q_data_type, kv_data_type}:
-                        self._backend = determine_attention_backend(
+                        backend = determine_attention_backend(
                             self.device,
                             PosEncodingMode[pos_encoding_mode].value,
                             False,  # use_fp16_qk_reductions
@@ -3084,14 +3109,17 @@ class BatchDecodeWithPagedKVCacheWrapper:
                             head_dim_vo=head_dim,
                         )
                     else:
-                        self._backend = "fa2"
-                if q_len_per_req > 1 and self._backend == "fa3":
+                        backend = "fa2"
+                if q_len_per_req > 1 and backend == "fa3":
                     raise NotImplementedError(
                         "q_len_per_req > 1 is currently only supported on the "
                         "fa2 tensor-core backend."
                     )
+                _check_pos_encoding_mode_supported(
+                    backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
+                )
                 if (
-                    self._backend == "fa2"
+                    backend == "fa2"
                     and q_data_type == torch.float8_e4m3fn
                     and not (
                         get_compute_capability(self.device) == (12, 0)
@@ -3110,6 +3138,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                         "output, head_dim 256, no RoPE or soft cap, and 1, 2, 4 or 8 "
                         "query heads per KV head."
                     )
+                self._backend = backend
                 self._cached_module = get_batch_prefill_module(
                     self._backend,
                     q_data_type,
@@ -6086,6 +6115,14 @@ def fast_decode_plan(
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
             q_len_per_req=q_len_per_req,
+        )
+    _check_pos_encoding_mode(pos_encoding_mode)
+    if self._jit_module is None and (
+        getattr(self, "_backend", None) == "trtllm-gen"
+        or (self.use_tensor_cores and getattr(self, "_backend", None) == "fa3")
+    ):
+        _check_pos_encoding_mode_supported(
+            self._backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
         )
     if disable_split_kv and not self.use_tensor_cores:
         raise ValueError(
