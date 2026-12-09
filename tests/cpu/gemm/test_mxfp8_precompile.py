@@ -236,15 +236,16 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic, c
     assert compiled[0]["swap_ab"] == swap
 
 
-def test_preparation_compiles_clc_kernel_only_past_one_wave(cpu_cache, monkeypatch):
+def test_preparation_compiles_clc_kernel_from_ten_waves(cpu_cache, monkeypatch):
     pools = []
     monkeypatch.setattr(
         precompile,
         "_run_mm_mxfp8_precompile_pool",
         lambda payloads, workers: pools.append(payloads),
     )
-    prepare([PERSISTENT, SPLITK], m=8)
-    prepare([PERSISTENT, SPLITK], m=16384)
+    # Four N tiles per M tile and 148 active clusters: 370 M tiles fill ten waves.
+    prepare([PERSISTENT, SPLITK], m=369 * 128)
+    prepare([PERSISTENT, SPLITK], m=370 * 128)
     assert [sorted(p["cache_key"][-2:] for p in payloads) for payloads in pools] == [
         [(1, False), (2, False)],
         [(1, True), (2, False)],

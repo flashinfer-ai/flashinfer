@@ -193,10 +193,9 @@ def _mm_mxfp8_use_clc_scheduler(
     split_k_slices,
     max_active_clusters,
 ):
-    """CLC scheduling only when the static scheduler would give a cluster more
-    than one tile: otherwise both give each cluster one tile, and the static one
-    skips the CLC round trips. The CLC grid launches every tile, so its N extent
-    must fit CUDA's grid.y limit. Split-K tactics use their own kernel."""
+    """Use CLC from ten cluster waves, where uncontended GEMM starts to benefit.
+    Its per-tile grid must fit CUDA's grid.y limit. Split-K uses its own kernel.
+    """
     if split_k_slices > 1:
         return False
     cta_tile_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
@@ -207,7 +206,7 @@ def _mm_mxfp8_use_clc_scheduler(
     clusters_n = (ctas_n + cluster_n - 1) // cluster_n
     if clusters_n * cluster_n > 65535:
         return False
-    return clusters_m * clusters_n > max_active_clusters
+    return clusters_m * clusters_n >= 10 * max_active_clusters
 
 
 def _mm_mxfp8_cache_key(
