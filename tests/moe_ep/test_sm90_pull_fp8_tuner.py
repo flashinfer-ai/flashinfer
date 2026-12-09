@@ -1280,6 +1280,45 @@ class TestHopperPushDispatchPolicy:
         assert cfg_nv.mma_tiler_mnk == (256, 8, 256)
         assert cfg_nv.nvfp4_fc1_k256_overlap is True
 
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_int4 import (
+            _resolve_hopper_int4_mega_moe_config,
+        )
+
+        cfg_i4 = _resolve_hopper_int4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_i4.dispatch_mode == "push"
+        assert cfg_i4.mma_tiler_mnk == (256, 8, 256)
+        cfg_i4_pull = _resolve_hopper_int4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, dispatch_mode="pull"
+        )
+        assert cfg_i4_pull.dispatch_mode == "pull"
+        # INT4 e_local=32 on H200: T<=4 Push for narrow (H<=4096), T=8 Pull; EP4 keeps T<=1.
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(4, 8, 8, 256, 3072, 1024),
+                weight_format="int4",
+                device_name="NVIDIA H200",
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(8, 8, 8, 256, 3072, 1024),
+                weight_format="int4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 8, 4, 128, 4096, 1536),
+                weight_format="int4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+
         monkeypatch.setenv("FLASHINFER_MOE_EP_DISPATCH_MODE", "pull")
         cfg_nv_pull = _resolve_hopper_nvfp4_mega_moe_config(
             128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0

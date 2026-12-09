@@ -391,8 +391,10 @@ def select_hopper_fp4_push_policy(
     """
     if workload is None or generate_c or deterministic or workload.world_size <= 1:
         return None
-    if weight_format.lower() not in ("mxfp4", "nvfp4"):
+    fmt = weight_format.lower()
+    if fmt not in ("mxfp4", "nvfp4", "int4"):
         raise ValueError(f"Unsupported Hopper FP4 weight_format {weight_format!r}")
+    is_int4 = fmt == "int4"
     if workload.hidden % 128 != 0 or (2 * workload.intermediate) % 256 != 0:
         return None
     mu = workload.mean_tokens_per_expert
@@ -407,7 +409,7 @@ def select_hopper_fp4_push_policy(
         tile_k = 256
         board = classify_hopper_board(device_name)
         if workload.hidden * workload.intermediate >= 20_000_000:
-            if board != "h100" or t > 1:
+            if board != "h100" or t > 1 or (is_int4 and workload.world_size < 8):
                 return None
             token_tile = 8
         else:
@@ -417,7 +419,15 @@ def select_hopper_fp4_push_policy(
                     return None
                 token_tile = 8 if mu <= 4.0 else (16 if mu <= 8.0 else 32)
             elif e_local <= 32:
-                if t > 8 or mu > 2.0:
+                if is_int4 and workload.world_size < 8:
+                    max_t = 1
+                elif is_int4 and board != "h100":
+                    if workload.hidden > 4096:
+                        return None
+                    max_t = 4
+                else:
+                    max_t = 8
+                if t > max_t or mu > 2.0:
                     return None
                 token_tile = 8
             else:
