@@ -480,12 +480,15 @@ def testGemmFp8NtGroupwise(args):
         print(f"[VVERBOSE] {a_val.shape = }")
         print(f"[VVERBOSE] {b_val.shape = }")
 
+    m_scales = (m + scale_granularity_m - 1) // scale_granularity_m
+    n_scales = (n + tile_size - 1) // tile_size
+    k_scales = (k + tile_size - 1) // tile_size
     if scale_major_mode == "K":
-        a_scale_shape = (m // scale_granularity_m, k // tile_size)
-        b_scale_shape = (n // tile_size, k // tile_size)
+        a_scale_shape = (m_scales, k_scales)
+        b_scale_shape = (n_scales, k_scales)
     else:
-        a_scale_shape = (k // tile_size, m // scale_granularity_m)
-        b_scale_shape = (k // tile_size, n // tile_size)
+        a_scale_shape = (k_scales, m_scales)
+        b_scale_shape = (k_scales, n_scales)
 
     a_tile_shape = (scale_granularity_m, tile_size)
     b_tile_shape = (tile_size, tile_size)
@@ -504,9 +507,9 @@ def testGemmFp8NtGroupwise(args):
         print(f"[VVERBOSE] {a_scale.shape = }")
         print(f"[VVERBOSE] {b_scale.shape = }")
 
-    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode)
-    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode)
-    # trtllm consumes the MN-major b_scale transposed, (n // 128, k // 128),
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode, a_tile_shape)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode, b_tile_shape)
+    # trtllm consumes the MN-major b_scale transposed, (ceil(n / 128), ceil(k / 128)),
     # as tests/gemm/test_groupwise_scaled_gemm_fp8.py does. Without it most
     # outputs are wrong.
     b_scale_trtllm = b_scale.t().contiguous() if "trtllm" in backends else None
@@ -759,8 +762,8 @@ def testGroupGemmFp8NtGroupwise(args):
         raise ValueError(f"Unsupported output dtype: {args.out_dtype}")
     ## Done parsing input arguments
     ## Prepare input tensors
-    a_val = torch.randn((group_size * m, k), dtype=torch.float, device="cuda")
-    b_val = torch.randn((group_size, n, k), dtype=torch.float, device="cuda") / np.sqrt(
+    a_val = torch.randn((group_size * m, k), dtype=torch.float, device=device)
+    b_val = torch.randn((group_size, n, k), dtype=torch.float, device=device) / np.sqrt(
         k
     )
 
@@ -768,12 +771,14 @@ def testGroupGemmFp8NtGroupwise(args):
         print(f"[VVERBOSE] {a_val.shape = }")
         print(f"[VVERBOSE] {b_val.shape = }")
 
+    n_scales = (n + tile_size - 1) // tile_size
+    k_scales = (k + tile_size - 1) // tile_size
     if scale_major_mode == "K":
-        a_scale_shape = (group_size * m, k // tile_size)
-        b_scale_shape = (group_size, n // tile_size, k // tile_size)
+        a_scale_shape = (group_size * m, k_scales)
+        b_scale_shape = (group_size, n_scales, k_scales)
     else:
-        a_scale_shape = (k // tile_size, m * group_size)
-        b_scale_shape = (group_size, k // tile_size, n // tile_size)
+        a_scale_shape = (k_scales, m * group_size)
+        b_scale_shape = (group_size, k_scales, n_scales)
 
     a_tile_shape = (1, tile_size)
     b_tile_shape = (1, tile_size, tile_size)
@@ -781,14 +786,14 @@ def testGroupGemmFp8NtGroupwise(args):
     a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
     b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
 
-    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode)
-    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode)
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode, a_tile_shape)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode, b_tile_shape)
 
-    m_indptr = torch.arange(0, group_size + 1, dtype=torch.int32, device="cuda") * m
+    m_indptr = torch.arange(0, group_size + 1, dtype=torch.int32, device=device) * m
     # deepgemm / cute-dsl take the contiguous layout: one expert index per row
     # of a instead of segment offsets.
     m_indices = torch.repeat_interleave(
-        torch.arange(group_size, dtype=torch.int32, device="cuda"), m
+        torch.arange(group_size, dtype=torch.int32, device=device), m
     )
     # DeepGEMM repacks fp32 scales into its UE8M0 int layout on every call
     # (several small kernels plus host work); serving stacks pass pre-packed
@@ -3943,15 +3948,19 @@ def testMaskedGroupedGemm(args):
             if backend == "deepgemm":
                 a_val = torch.randn(G, max_m, k, device=device)
                 b_val = torch.randn(G, n, k, device=device) / np.sqrt(k)
-                a_q, a_s = quantize_fp8(a_val, (G, max_m, k // 128), (1, 1, 128), "K")
+                n_scales = (n + 127) // 128
+                k_scales = (k + 127) // 128
+                a_tile_shape = (1, 1, 128)
+                b_tile_shape = (1, 128, 128)
+                a_q, a_s = quantize_fp8(a_val, (G, max_m, k_scales), a_tile_shape, "K")
                 b_q, b_s = quantize_fp8(
-                    b_val, (G, n // 128, k // 128), (1, 128, 128), "K"
+                    b_val, (G, n_scales, k_scales), b_tile_shape, "K"
                 )
                 ref = (
                     torch.einsum(
                         "gmk,gnk->gmn",
-                        dequantize_fp8(a_q, a_s, "K"),
-                        dequantize_fp8(b_q, b_s, "K"),
+                        dequantize_fp8(a_q, a_s, "K", a_tile_shape),
+                        dequantize_fp8(b_q, b_s, "K", b_tile_shape),
                     )
                     if args.refcheck
                     else None
