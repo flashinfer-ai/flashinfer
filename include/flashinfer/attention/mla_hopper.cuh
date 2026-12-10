@@ -687,8 +687,7 @@ __device__ __forceinline__ void write_o(
   __syncwarp();
 
   if (partial_o != nullptr) {
-    // NOTE(Zihao): o_smem is not used if write to partial_o, and we can avoid the barrier
-    // write to partial_o
+    // write to partial_o (reads o_smem via store_128b; requires the __syncwarp() above)
 
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
