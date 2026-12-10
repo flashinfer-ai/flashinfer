@@ -19,11 +19,19 @@ SM90 (Hopper) CuTe-DSL MoE kernels.
 from .contiguous_gather_grouped_gemm_act_fusion import (
     Sm90ContiguousGatherGroupedGemmActFusionKernel,
 )
+from .contiguous_gather_grouped_gemm_act_fusion_fp8 import (
+    Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel,
+)
 from .contiguous_grouped_gemm_finalize_fusion import (
     Sm90ContiguousGroupedGemmFinalizeFusionKernel,
+)
+from .contiguous_grouped_gemm_finalize_fusion_fp8 import (
+    Sm90Fp8ContiguousGroupedGemmFinalizeFusionKernel,
 )
 
 __all__ = [
     "Sm90ContiguousGatherGroupedGemmActFusionKernel",
+    "Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel",
     "Sm90ContiguousGroupedGemmFinalizeFusionKernel",
+    "Sm90Fp8ContiguousGroupedGemmFinalizeFusionKernel",
 ]
