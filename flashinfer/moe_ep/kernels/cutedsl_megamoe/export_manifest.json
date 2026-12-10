@@ -209,7 +209,7 @@
     "pre_unification/comm/relaunch_protocol.py": "5f20b3c818f0524bbaeb04550b14e5e1a24590a1122d49a78abc3c8d65864573",
     "pre_unification/comm/sf_swizzle.py": "9695288cbfdaccc8f665d92c867253121c3c06324a36b5bec6981900c7f9a5e4",
     "pre_unification/comm/sym_buffer.py": "283980f1a90d0c6c786c633ab36163ee9a62731b1a3fc67847a47592a6f752d0",
-    "pre_unification/comm/token_comm.py": "78402b09ed12fcd26cfedf2be2701a6d648933fce442b344bdb31a9744b2d112",
+    "pre_unification/comm/token_comm.py": "6e34faf7dfe963d9a42f57f8fc82bb7bce235e72f411a81cd78ccd007370f4b9",
     "pre_unification/comm/token_segments.py": "b20035fc29e28867b0ab74e92b76246ffd5afe55bf5a9af9610e8646c98e0ff8",
     "pre_unification/common/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "pre_unification/common/direct_meta.py": "507d881e261094a8b2498d985cae803e6f5ac9e24eee65244621fce2d0fd7228",

@@ -213,6 +213,7 @@ IKET_MEGA_GRID_SYNC_WAIT_PACK_FLAT = 10
 # warp bases are final.
 IKET_MEGA_GRID_SYNC_WAIT_DET_SLOTS_HIST = 11
 IKET_MEGA_GRID_SYNC_WAIT_DET_SLOTS_SCAN = 12
+IKET_MEGA_GRID_SYNC_WAIT_SINGLE_BARRIER_TAIL = 15
 
 # IKET range emission is an instance property (``self.iket_enabled``,
 # ``self.iket_detailed_ranges``) set from ``MegaMoEDiagnostics``: production
@@ -13019,6 +13020,10 @@ class TokenInPullTokenBackPush:
                 )
             else:
                 # Every CTA of this rank has finished its roles.
+                if cutlass.const_expr(self.iket_enabled):
+                    tail_grid_sync_range = _iket.range_start(
+                        "megamoe_grid_sync_wait", IKET_MEGA_GRID_SYNC_WAIT_SINGLE_BARRIER_TAIL
+                    )
                 software_grid_sync(
                     token_comm_args.grid_sync_counter,
                     cta_linear_id,
@@ -13026,6 +13031,10 @@ class TokenInPullTokenBackPush:
                     local_warp_idx * Int32(self.warp_threads) + lane_idx,
                     num_threads=self.num_dispatch_threads,
                 )
+                if cutlass.const_expr(self.iket_enabled):
+                    _iket.range_end(
+                        tail_grid_sync_range, IKET_MEGA_GRID_SYNC_WAIT_SINGLE_BARRIER_TAIL
+                    )
                 # Shared reset by CTA 0, published before warp 0 signals the peers.
                 if cta_linear_id == Int32(0):
                     self.tail_reset_counters(
