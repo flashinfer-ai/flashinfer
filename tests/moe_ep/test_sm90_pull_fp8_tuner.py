@@ -1412,6 +1412,13 @@ class TestHopperPushDispatchPolicy:
         )
         assert get_stream_max_active_clusters(2) == 32
 
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import comm
+
+        for green_key in ((0xCAFE, 7), (0xCAFE, -1)):
+            monkeypatch.setattr(comm, "_stream_green_ctx_cache_key", lambda _: green_key)
+            with pytest.raises(RuntimeError, match="stream-aware"):
+                get_stream_max_active_clusters(2)
+
     def test_cluster_scale_forwarding_and_validation(self, monkeypatch):
         import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner as mxfp4_tuner
         from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_bf16 import (

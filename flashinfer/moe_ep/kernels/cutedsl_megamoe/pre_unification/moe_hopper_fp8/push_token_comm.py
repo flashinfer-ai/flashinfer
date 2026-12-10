@@ -1671,6 +1671,11 @@ class HopperFp8PushTokenComm:
             cnt_addr = ready_counter.iterator.toint()
             peer_cnt_addr = peer_rank_ptr_mapper.map(cnt_addr, lane_idx, Int64(0))
             red_add_relaxed_sys_s32_raw(peer_cnt_addr, Int32(1))
+            if cutlass.const_expr(self.world_size > 32):
+                next_rank = lane_idx + Int32(32)
+                if next_rank < Int32(self.world_size):
+                    peer_cnt_addr = peer_rank_ptr_mapper.map(cnt_addr, next_rank, Int64(0))
+                    red_add_relaxed_sys_s32_raw(peer_cnt_addr, Int32(1))
 
     @cute.jit
     def _run_data_pusher(

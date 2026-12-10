@@ -308,12 +308,16 @@ def _stream_green_ctx_cache_key(stream_ptr: int) -> Optional[Tuple[int, int]]:
         gctx_int = int(gctx)
         if gctx_int == 0:
             return (0, 0)
+    except Exception:
+        return None
+    try:
         err_id, gctx_id = cuda_drv.cuGreenCtxGetId(gctx)
         if err_id == cuda_drv.CUresult.CUDA_SUCCESS:
             return (gctx_int, int(gctx_id))
-        return None
     except Exception:
-        return None
+        pass
+    # The handle identifies a partition but may later be reused. Skip caching.
+    return (gctx_int, -1)
 
 
 def get_stream_max_active_clusters(cluster_size: int) -> int:
@@ -336,7 +340,7 @@ def get_stream_max_active_clusters(cluster_size: int) -> int:
     gc_key = _stream_green_ctx_cache_key(stream_ptr) if cuda_ready else None
     cache_key = (
         (id(cutlass_utils.HardwareInfo), device_id, int(cluster_size), *gc_key)
-        if gc_key is not None
+        if gc_key is not None and gc_key[1] >= 0
         else None
     )
     if cache_key is not None:
@@ -358,8 +362,11 @@ def get_stream_max_active_clusters(cluster_size: int) -> int:
                     cluster_size, stream=cuda_drv.CUstream(stream_ptr)
                 )
             )
-        except TypeError:
-            pass
+        except TypeError as exc:
+            if gc_key is not None and gc_key[0] != 0:
+                raise RuntimeError(
+                    "Green Context occupancy requires stream-aware CUTLASS HardwareInfo"
+                ) from exc
     if result is None:
         result = int(hw.get_max_active_clusters(cluster_size))
     if cache_key is not None:
