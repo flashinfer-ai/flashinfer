@@ -1178,18 +1178,38 @@ def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
     ``key_files`` are the kernel's own sources; edits to them or to the shared
     norm and CuTe helper sources invalidate the module.
     """
-    from ..jit.core import MissingJITCacheError
+    from ..jit.core import MissingJITCacheError, logger
     from ..jit.cute_dsl_core import _compile_in_process, build_and_load_cute_dsl_kernel
 
     kernel_name = "_".join(f"{k}{_norm_key_part(v)}" for k, v in config.items())
+    compile_failed = False
+
+    def tracked_compile():
+        nonlocal compile_failed
+        try:
+            return compile_fn()
+        except BaseException:
+            compile_failed = True
+            raise
+
     try:
         return build_and_load_cute_dsl_kernel(
             module_name,
             kernel_name,
-            compile_fn,
+            tracked_compile,
             extra_key_files=(*key_files, *_NORM_SHARED_KEY_FILES),
         )
     except MissingJITCacheError:
         # FLASHINFER_DISABLE_JIT with nothing cached: the jit-cache wheels ship no
         # CuTe-DSL kernels, so compile in-process as the norm ops always have.
+        return _compile_in_process(compile_fn)
+    except OSError as error:
+        if compile_failed:
+            raise
+        # The cache's lock files and directories need a writable
+        # FLASHINFER_JIT_DIR; without one, compile in-process as before.
+        logger.warning(
+            f"CuTe-DSL disk cache unavailable for {module_name}/{kernel_name} "
+            f"({error}); compiling in-process."
+        )
         return _compile_in_process(compile_fn)

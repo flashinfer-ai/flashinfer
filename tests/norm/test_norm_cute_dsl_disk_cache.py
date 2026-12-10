@@ -89,6 +89,38 @@ def test_disabled_disk_cache_compiles_without_artifacts(monkeypatch, tmp_path):
     assert not any(tmp_path.rglob("*.o"))
 
 
+def test_unwritable_cache_dir_compiles_in_process(monkeypatch, tmp_path):
+    """A JIT dir where the cache cannot create its lock files still compiles."""
+    _use_tmp_jit_dir(monkeypatch, tmp_path)
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+
+    def unwritable():
+        raise PermissionError(13, "Permission denied", str(tmp_path / "tmp"))
+
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", unwritable)
+    compiled = norm_utils.build_and_load_norm_kernel(
+        "cute_rmsnorm", lambda: "compiled", (__file__,), kind="rmsnorm", h=256
+    )
+    assert compiled == "compiled"
+
+
+def test_compile_os_error_propagates(monkeypatch, tmp_path):
+    """An OSError raised by the compiler itself is not retried or swallowed."""
+    _use_tmp_jit_dir(monkeypatch, tmp_path)
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    calls = []
+
+    def failing_compile():
+        calls.append(1)
+        raise OSError("compiler failed")
+
+    with pytest.raises(OSError, match="compiler failed"):
+        norm_utils.build_and_load_norm_kernel(
+            "cute_rmsnorm", failing_compile, (__file__,), kind="rmsnorm", h=512
+        )
+    assert len(calls) == 1
+
+
 _NORM_SCRIPT = textwrap.dedent(
     """
     import sys, torch
