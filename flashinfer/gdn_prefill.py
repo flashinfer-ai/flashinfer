@@ -21,7 +21,7 @@ import warnings
 import collections
 import functools
 from collections.abc import Sequence
-from typing import Callable, Literal, Optional, Tuple, Union, cast
+from typing import Callable, Literal, NamedTuple, Optional, Tuple, Union, cast
 import torch
 
 from .api_logging import flashinfer_api
@@ -1565,6 +1565,226 @@ def _is_cudnn_gdn_auto_eligible(
     return True
 
 
+class GDNPrefillBackend(NamedTuple):
+    """One concrete stable backend route selectable on :func:`chunk_gated_delta_rule`.
+
+    Pass ``backend=route.backend, use_cp=route.use_cp`` to invoke the route
+    explicitly.
+    """
+
+    name: str
+    backend: Literal["flashinfer", "cake_gdn", "cudnn"]
+    use_cp: bool
+    implementation: str
+
+
+def _parse_cuda_version(
+    cuda_version: Optional[tuple[int, int]] = None,
+) -> tuple[int, int]:
+    if cuda_version is not None:
+        return (int(cuda_version[0]), int(cuda_version[1]))
+    parts = torch.version.cuda.split(".") if torch.version.cuda else []
+    return (int(parts[0]), int(parts[1])) if len(parts) >= 2 else (0, 0)
+
+
+@functools.cache
+def _cudnn_gdn_frontend_available() -> bool:
+    try:
+        from .cudnn.linear_attention import CUDNN_AVAILABLE
+    except (ImportError, RuntimeError):
+        return False
+    return bool(CUDNN_AVAILABLE)
+
+
+def gdn_prefill_supported_backends(
+    device: Optional[Union[torch.device, int, str]] = None,
+    *,
+    device_capability: Optional[tuple[int, int]] = None,
+    cuda_version: Optional[tuple[int, int]] = None,
+    checkpoint_every_n_tokens: int = 0,
+    use_cp: Literal["auto"] | bool = "auto",
+    check_runtime_availability: bool = True,
+) -> tuple[GDNPrefillBackend, ...]:
+    """Enumerate concrete stable :func:`chunk_gated_delta_rule` routes eligible for a contract.
+
+    Host-only: performs no device synchronization and launches no kernels.
+    Pass ``device_capability=(major, minor)`` to query without a CUDA device.
+    Only stable routes (``flashinfer``, ``cake_gdn``, ``cudnn``) are enumerated;
+    experimental backends (such as ``sm120_cute``) are excluded.
+
+    On SM90 (Hopper), checkpointed chunked prefill (``checkpoint_every_n_tokens > 0``)
+    has two eligible native CuTe-DSL routes:
+
+    - ``flashinfer_non_cp`` (``backend="flashinfer", use_cp=False`` ->
+      ``chunk_gated_delta_rule_sm90``)
+    - ``flashinfer_cp`` (``backend="flashinfer", use_cp=True`` ->
+      ``cp_delta_rule_dsl_sm90``)
+
+    ``cake_gdn`` is excluded on SM90 (SM100a/SM103a/SM107a only), and ``cudnn``
+    is excluded whenever ``checkpoint_every_n_tokens > 0`` or ``use_cp=True``.
+
+    Parameters
+    ----------
+    device : torch.device, int, or str, optional
+        CUDA device to query when ``device_capability`` is omitted. Defaults to
+        the current CUDA device.
+    device_capability : tuple[int, int], optional
+        Explicit ``(major, minor)`` compute capability override for host-only
+        queries.
+    cuda_version : tuple[int, int], optional
+        Explicit ``(major, minor)`` CUDA version override. Defaults to
+        ``torch.version.cuda``.
+    checkpoint_every_n_tokens : int
+        Checkpointing interval (``0`` disables checkpointing; positive values
+        must be multiples of 64).
+    use_cp : {"auto"} or bool
+        Filter routes by context-parallel mode: ``"auto"`` includes both non-CP
+        and CP routes, ``False`` keeps non-CP routes only, and ``True`` keeps CP
+        routes only.
+    check_runtime_availability : bool
+        When ``True`` (default), filter out routes whose optional runtime
+        module, CuTe-DSL architecture target, or compiled backend is
+        unavailable in the current environment. Set ``False`` to inspect the
+        pure architectural/contract matrix.
+
+    Returns
+    -------
+    tuple[GDNPrefillBackend, ...]
+        Ordered tuple of eligible concrete stable backend routes.
+    """
+    if (
+        isinstance(checkpoint_every_n_tokens, bool)
+        or not isinstance(checkpoint_every_n_tokens, int)
+        or checkpoint_every_n_tokens < 0
+    ):
+        raise ValueError(
+            "checkpoint_every_n_tokens must be a non-negative integer, "
+            f"got {checkpoint_every_n_tokens!r}"
+        )
+    if checkpoint_every_n_tokens > 0 and checkpoint_every_n_tokens % 64 != 0:
+        raise ValueError(
+            "checkpoint_every_n_tokens must be a multiple of the chunk size (64), "
+            f"got {checkpoint_every_n_tokens}"
+        )
+    if use_cp not in ("auto", True, False):
+        raise ValueError(f'use_cp must be "auto", True, or False, got {use_cp!r}')
+
+    if device_capability is None:
+        target_device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if device is None
+            else torch.device(device)
+        )
+        capability = tuple(int(x) for x in get_compute_capability(target_device))
+    else:
+        capability = (int(device_capability[0]), int(device_capability[1]))
+    arch_major = capability[0]
+    parsed_cuda = _parse_cuda_version(cuda_version)
+    cuda_major = parsed_cuda[0]
+    checkpointing = checkpoint_every_n_tokens > 0
+    allow_non_cp = use_cp in ("auto", False)
+    allow_cp = use_cp in ("auto", True)
+    cute_dsl_ready = not check_runtime_availability or is_cute_dsl_arch_supported(
+        capability[0], capability[1]
+    )
+
+    routes: list[GDNPrefillBackend] = []
+
+    non_cp_native = {
+        8: ("chunk_gated_delta_rule_sm80", chunk_gated_delta_rule_sm80, 0),
+        9: ("chunk_gated_delta_rule_sm90", chunk_gated_delta_rule_sm90, 0),
+        10: ("chunk_gated_delta_rule_sm100", chunk_gated_delta_rule_sm100, 13),
+        11: ("chunk_gated_delta_rule_sm100", chunk_gated_delta_rule_sm100, 13),
+        12: ("chunk_gated_delta_rule_sm120", chunk_gated_delta_rule_sm120, 0),
+    }
+    cp_native = {
+        8: ("cp_delta_rule_dsl_sm80", cp_delta_rule_dsl_sm80, 0),
+        9: ("cp_delta_rule_dsl_sm90", cp_delta_rule_dsl_sm90, 0),
+        10: ("cp_delta_rule_dsl_sm100", cp_delta_rule_dsl_sm100, 13),
+        11: ("cp_delta_rule_dsl_sm100", cp_delta_rule_dsl_sm100, 13),
+        12: ("cp_delta_rule_dsl_sm120", cp_delta_rule_dsl_sm120, 0),
+    }
+
+    if allow_non_cp and arch_major in non_cp_native:
+        impl_name, impl_fn, min_cuda_major = non_cp_native[arch_major]
+        if (
+            cuda_major >= min_cuda_major
+            and cute_dsl_ready
+            and (not check_runtime_availability or impl_fn is not None)
+        ):
+            routes.append(
+                GDNPrefillBackend(
+                    name="flashinfer_non_cp",
+                    backend="flashinfer",
+                    use_cp=False,
+                    implementation=impl_name,
+                )
+            )
+
+    if allow_cp and arch_major in cp_native:
+        impl_name, impl_fn, min_cuda_major = cp_native[arch_major]
+        if (
+            cuda_major >= min_cuda_major
+            and cute_dsl_ready
+            and (not check_runtime_availability or impl_fn is not None)
+        ):
+            routes.append(
+                GDNPrefillBackend(
+                    name="flashinfer_cp",
+                    backend="flashinfer",
+                    use_cp=True,
+                    implementation=impl_name,
+                )
+            )
+
+    if capability in _CAKE_GDN_CP_CAPABILITIES:
+        if allow_non_cp and (
+            not check_runtime_availability
+            or (_CAKE_GDN_AVAILABLE and _cake_gdn is not None)
+        ):
+            routes.append(
+                GDNPrefillBackend(
+                    name="cake_gdn_non_cp",
+                    backend="cake_gdn",
+                    use_cp=False,
+                    implementation="_run_cake_gdn_prefill",
+                )
+            )
+        if (
+            allow_cp
+            and parsed_cuda >= (12, 8)
+            and (
+                not check_runtime_availability
+                or _chunk_gated_delta_rule_gdn_cp_sm100 is not None
+            )
+        ):
+            routes.append(
+                GDNPrefillBackend(
+                    name="cake_gdn_cp",
+                    backend="cake_gdn",
+                    use_cp=True,
+                    implementation="_chunk_gated_delta_rule_gdn_cp_sm100",
+                )
+            )
+
+    if (
+        allow_non_cp
+        and not checkpointing
+        and capability == (10, 0)
+        and (not check_runtime_availability or _cudnn_gdn_frontend_available())
+    ):
+        routes.append(
+            GDNPrefillBackend(
+                name="cudnn",
+                backend="cudnn",
+                use_cp=False,
+                implementation="cudnn_chunk_gated_delta_rule",
+            )
+        )
+
+    return tuple(routes)
+
+
 @flashinfer_api(trace=gdn_prefill_trace)
 def chunk_gated_delta_rule(
     q: torch.Tensor,
@@ -1696,10 +1916,16 @@ def chunk_gated_delta_rule(
     use_cp : Literal["auto"] | bool, optional:
         Whether to use the architecture-specific context-parallel DSL
         implementation on SM8x, SM90, SM100/SM103/SM107, SM110 or SM120, where
-        it is supported and low-parallelism heuristics match. SM110 uses the
-        SM100 CuTe-DSL implementation, and its ``"auto"`` rule takes CP only
-        for at most 4 parallel states on a long enough longest sequence: at
-        least 2048 tokens for 1, 3072 for 2-3 and 4096 for 4 (see
+        it is supported and low-parallelism heuristics match. On SM90 (Hopper),
+        ``use_cp="auto"`` routes to ``cp_delta_rule_dsl_sm90`` when
+        ``2 * num_seqs * max(num_q_heads, num_v_heads) < num_sms`` and to
+        ``chunk_gated_delta_rule_sm90`` otherwise; both routes accept
+        ``checkpoint_every_n_tokens > 0`` with slot-offset
+        ``checkpoint_cu_starts``, and ``use_cp=True`` / ``use_cp=False`` select
+        either route explicitly (see :func:`gdn_prefill_supported_backends`).
+        SM110 uses the SM100 CuTe-DSL implementation, and its ``"auto"`` rule
+        takes CP only for at most 4 parallel states on a long enough longest
+        sequence: at least 2048 tokens for 1, 3072 for 2-3 and 4096 for 4 (see
         ``max_seqlen``). SM100/SM103/SM107 uses
         the generated GDN CP-only four-stage implementation for structurally
         supported shapes; other legal configurations retain the CuTe-DSL
@@ -1738,7 +1964,19 @@ def chunk_gated_delta_rule(
         tuning. ``None`` lets the CP backend select the length automatically;
         an explicit value must be a multiple of 64.
     backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"}
-        ``auto`` uses the native SM90/SM100/SM120 kernels and context-parallel
+        Use :func:`gdn_prefill_supported_backends` to enumerate the concrete
+        stable ``(backend, use_cp)`` routes (``flashinfer``, ``cake_gdn``,
+        ``cudnn``; experimental backends are excluded) eligible on a device for
+        a given checkpointing contract.
+        ``flashinfer`` selects the native CuTe-DSL kernels directly (non-CP via
+        ``use_cp=False``, context-parallel via ``use_cp=True``, or heuristic
+        selection via ``use_cp="auto"``). On SM90 (Hopper), both
+        ``chunk_gated_delta_rule_sm90`` (``use_cp=False``) and
+        ``cp_delta_rule_dsl_sm90`` (``use_cp=True``) serve the full
+        checkpointed chunked-prefill contract (``cake_gdn`` is
+        SM100a/SM103a/SM107a-only and ``cudnn`` rejects
+        ``checkpoint_every_n_tokens``).
+        ``auto`` uses the native SM8x/SM90/SM100/SM110/SM120 kernels and context-parallel
         routing, and may select cuDNN for measured SM100 raw-gate inference
         workloads. Automatic cuDNN selection requires both gate-fusion flags,
         BF16 inputs/gates, caller-normalized Q/K, separate compact float32
@@ -1809,8 +2047,11 @@ def chunk_gated_delta_rule(
         grid does not depend on the bound: it follows the per-sequence lengths
         of ``cu_seqlens_cpu`` when given (see below), else the residency rule.
     gate_domain : {"linear", "log"}
-        Domain of precomputed ``g``: linear alpha (default) or natural-log
-        alpha. ``None`` still means no decay. Ignored when use_gate_in_kernel
+        Domain of precomputed ``g``: linear alpha in ``(0, 1]`` (default) or
+        natural-log alpha ``<= 0`` (converted via ``exp(g)`` before launch).
+        Passing negative log-decay values with the default
+        ``gate_domain="linear"`` produces non-finite outputs. ``None`` still
+        means no decay. Ignored when use_gate_in_kernel
         is set, since that flag makes ``g`` a raw gate input.
     use_gate_in_kernel : bool
         Interpret ``g`` as raw logits and compute
