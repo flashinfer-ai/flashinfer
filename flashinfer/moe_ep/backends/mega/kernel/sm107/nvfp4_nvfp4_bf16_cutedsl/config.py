@@ -80,7 +80,19 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # and the layer runs GenPhase's decode schedule, the only schedule of these
     # forms: kernel_variant "genphase", no shared expert, not batch invariant.
     # Placed weights slow the die-blind schedules (they read each tile from one
-    # die's memory), so the option suits layers that run GenPhase only.
+    # die's memory), so the option suits layers that run GenPhase only. Weights
+    # this backend already placed for the mode (another layer's
+    # get_transformed_weights()) are used as they are. "on" needs a resident
+    # cluster on each die: it refuses a stream that cannot use every SM (a green
+    # context, an MPS share), and concurrent work holding one die's SMs delays
+    # its launch until that work ends.
+    # The placed weights are driver memory (flashinfer.locality_domain):
+    # MoEEpMegaLayer.destroy() returns the layer's own copy. Memory that other
+    # references kept alive (aliases from get_transformed_weights()) returns at
+    # the next placement on the device, or with
+    # flashinfer.locality_domain.release_deferred(device), called after those
+    # references are dropped and the CUDA graphs reading them have retired (not
+    # from a finalizer).
     die_aware: Literal["off", "on", "expert_half"] = "off"
 
     def __post_init__(self) -> None:

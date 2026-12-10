@@ -149,9 +149,12 @@ def sm107_candidates(
     sweep them with :func:`sm107_schedule_candidates` instead.  An ikr winner
     makes the output accumulation order nondeterministic; it stays opt-in.
     """
+    if die_aware not in ("off", "on", "expert_half"):
+        raise ValueError(f"unknown die_aware {die_aware!r}")
     if die_aware != "off":
         # The die-aware forms run on GenPhase's decode scheduler only: its tiles
-        # and epilogue flag batches.
+        # and epilogue flag batches; in-kernel FC2 reduction only on opt-in, as
+        # for the die-blind GenPhase candidates.
         if kernel_variant != "genphase" or batch_invariant or combine_dedup:
             raise ValueError(
                 "die-aware candidates require GenPhase without batch invariance or dedup"
@@ -169,10 +172,11 @@ def sm107_candidates(
                 "epi_flag_batches": epi,
                 "token_in_flag_batch": 1,
                 "token_back_mode": "epi_warps",
-                "reduce_topk_in_kernel": False,
+                "reduce_topk_in_kernel": ikr,
             }
             for tile_n in (128, 256)
             for epi in ((1, 4), (2, 4))
+            for ikr in ((False, True) if allow_in_kernel_fc2_reduce else (False,))
         ]
     if combine_dedup and (
         kernel_variant != "inference"

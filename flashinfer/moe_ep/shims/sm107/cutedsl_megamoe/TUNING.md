@@ -554,13 +554,27 @@ NVFP4 backend config:
   routed the two dies get unequal work.
 
 Pass standard-layout weights as usual: the backend copies them into the
-placement when it prepares them. The layer then runs GenPhase with
+placement when it prepares them. Weights it already placed for the mode, such
+as another layer's `get_transformed_weights()`, are used as they are (one copy
+shared by the layers). The layer then runs GenPhase with
 `schedule_policy=('decode', lead)` (a cached or explicit non-decode schedule is
 replaced by `('decode', None)`), so `kernel_variant="genphase"`, no shared expert
 and `batch_invariant=False` are required, and automatic tuning searches the
 decode tiles. Each CTA's die comes from `cute.arch.locality_domain_id`; where
 the CuTe DSL lacks it, from `%smid` and the SM-to-die table probed once per
 device. Outputs are bit-identical to the die-blind decode schedule's.
+
+`"on"` needs a resident cluster on each die, because a die never takes the
+other's FC1 work: it refuses a launching stream that cannot use every SM (a
+green context, an MPS share), and work running concurrently on one die delays
+its launch until that work ends. `"expert_half"` has no such requirement.
+
+The placed weights are driver memory (`flashinfer.locality_domain`), outside
+PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the
+layer's own copy; memory that other references kept alive (aliases from
+`get_transformed_weights()`) returns at the next placement on the device, or
+with `flashinfer.locality_domain.release_deferred(device)` once those
+references are gone and the CUDA graphs reading them have retired.
 
 On DeepSeek-V3-sized experts at EP4, `"on"` ran 5-14% faster than the tuned
 GenPhase configuration from 1 to 512 tokens per rank. Placed weights slow the

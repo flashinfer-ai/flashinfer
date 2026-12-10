@@ -169,9 +169,29 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         bootstrap: BootstrapConfig,
         fleet_params: FleetParams,
     ) -> TransformedMegaWeights:
-        """Validate standard-layout weights; with ``die_aware``, place copies by die."""
+        """Validate the weights. With ``die_aware``, weights already placed by die
+        (:func:`.weights.placed_by_die`, e.g. another layer's
+        ``get_transformed_weights()``) are used as they are, in the mode's layout;
+        standard-layout weights are copied into the placement."""
+        mode = self._kernel_config.die_aware
+        if mode != "off":
+            from .weights import placed_by_die
+
+            if placed_by_die(transformed_weights):
+                self.validate_transformed_weights(
+                    transformed_weights, bootstrap, fleet_params, die_major=mode == "on"
+                )
+                return transformed_weights
         self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
         return self._place_by_die(transformed_weights)
+
+    def release_weights(self) -> None:
+        """Weights placed by die are driver memory: release the mappings on this
+        device whose tensors are gone (``flashinfer.locality_domain``)."""
+        if self._kernel_config.die_aware != "off" and torch.cuda.is_available():
+            from flashinfer.locality_domain import release_deferred
+
+            release_deferred(torch.cuda.current_device())
 
     def _place_by_die(
         self, transformed: TransformedMegaWeights
@@ -187,6 +207,8 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         transformed_weights: TransformedMegaWeights,
         bootstrap: BootstrapConfig,
         fleet_params: FleetParams,
+        *,
+        die_major: bool = False,
     ) -> None:
         transformed_weights = validate_shared_weights(
             self._kernel_config, transformed_weights, fleet_params
@@ -197,6 +219,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             hidden_size=fleet_params.token_hidden_size,
             world_size=self.ep_world_size,
             num_experts=fleet_params.num_experts,
+            die_major=die_major,
         )
 
     def _resolved_config(self, fleet_params: FleetParams):
@@ -241,6 +264,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             epilogue_warpgroups=k.epilogue_warpgroups,
             shared_expert=k.shared_expert,
             combine_dedup=k.combine_dedup,
+            die_aware=k.die_aware,
             gate_up_clamp=k.gate_up_clamp,
             batch_invariant=k.batch_invariant,
             batch_invariant_version=NVFP4_BATCH_INVARIANT_VERSION

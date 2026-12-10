@@ -476,6 +476,12 @@ class MegaKernelBackend(ABC):
         self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
         return transformed_weights
 
+    def release_weights(self) -> None:  # noqa: B027 - intentional no-op default
+        """Return memory the backend allocated for prepared weights outside
+        PyTorch's allocator, where nothing references it any more. The layer
+        calls this from ``destroy()`` after dropping its own references to the
+        weights, with no CUDA graph capture underway on the device."""
+
     def set_compile_tokens_per_rank(  # noqa: B027 - intentional no-op default
         self,
         workspace: Any,

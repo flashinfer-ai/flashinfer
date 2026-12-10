@@ -187,6 +187,10 @@ class MoEEpMegaLayer(nn.Module):
                 self._bootstrap,
                 self._fleet_params,
             )
+            # Execution reads only the prepared weights; where the backend
+            # copied the caller's tensors (e.g. into a die placement), the
+            # caller decides whether to keep them.
+            self._mega_config = dataclasses.replace(backend, transformed_weights=None)
         elif backend.preprocess_weights:
             self._preprocess_weights()
 
@@ -1282,6 +1286,12 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_kernel = None
         self._staged_workspace = None
         self._staged_transformed = None
+        # The layer's own weight references; aliases a caller took with
+        # get_transformed_weights() stay valid. Then the backend returns memory
+        # it allocated outside PyTorch that only these references held.
+        self._transformed = None
+        self._weights = None
+        self._kernel.release_weights()
         if self._runtime is not None:
             finalize_moe_ep_runtime(self._runtime)
             self._runtime = None
