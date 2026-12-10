@@ -41,7 +41,8 @@ it, two sequences that name one slot in a step share its state (undefined rows f
 int32 / int64 CPU tensor, or a list or tuple of Python ints; anything else is refused) for a prefill or decode call on a
 pool: the call checks them on the host and runs from them, so the device tensor of the same name is not read and the
 two cannot disagree; a prefill then reads nothing back, and its host-to-device copies do not wait for the stream while
-each stays under 64 KB (8191 sequences). They are refused inside a CUDA graph capture. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
+each stays under 64 KB (8191 sequences; a ragged prefill also copies one row index per whole-chunk token it gathers, so
+8191 such tokens per call), after the pool's first call. They are refused inside a CUDA graph capture. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
 
 Without ``initial_state`` the call is stateless (the form a trainer's forward pass takes): every sequence is whole and
 runs from the zero state through the pinned prefill kernel alone, also a sequence of one token, so no call shape is a
@@ -235,8 +236,10 @@ def _host_ints(src, name: str) -> List[int]:
             and src.dtype in (torch.int32, torch.int64)
         ):
             values = src.tolist()
-    elif isinstance(src, (list, tuple)) and all(type(x) is int for x in src):
-        values = list(src)
+    elif isinstance(src, (list, tuple)):
+        taken = list(src)
+        if all(type(x) is int for x in taken):
+            values = taken
     if values is None:
         raise unsupported(
             CLASS,

@@ -377,7 +377,9 @@ def recurrent_kda(
             int64 inference tensor per object and miss in-place refills.
             Serving frameworks that already hold the batch
             offsets on the host should pass them. The values are trusted, not
-            checked against the device tensor. Keyword-only. Default: ``None``.
+            checked against the device tensor. With ``batch_invariant=True``
+            they are checked instead; see ``ssm_state_indices_host``.
+            Keyword-only. Default: ``None``.
         seq_order (Optional[torch.Tensor]):
             Optional packed-prefill sequence order, as a contiguous CUDA int32
             permutation of shape ``[N]``. CuTe DSL packed engine calls generate

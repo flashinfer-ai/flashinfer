@@ -1377,6 +1377,27 @@ def test_host_copies_win_over_the_device_tensors():
     assert same_bits(out[0], ref) and same_bits(pool, ref_pool)
 
 
+class _TwoFaced(list):
+    """A list whose later iterations yield other values than the first."""
+
+    def __init__(self, first, later):
+        super().__init__(first)
+        self._later, self._seen = later, False
+
+    def __iter__(self):
+        if self._seen:
+            return iter(self._later)
+        self._seen = True
+        return super().__iter__()
+
+
+def test_host_copy_values_are_the_ones_that_were_checked():
+    from flashinfer.batch_invariant.kda.api import _host_ints
+
+    got = _host_ints(_TwoFaced([0, 32, 64], [0.0, 32.5, 64.0]), "cu_seqlens_host")
+    assert got == [0, 32, 64] and all(type(x) is int for x in got)
+
+
 @needs_device
 def test_host_copies_that_cannot_be_honoured_are_refused():
     h = 16
