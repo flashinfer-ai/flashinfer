@@ -76,7 +76,12 @@ def _groupwise_gemm_regular(axes):
         else:
             k_valid = [k for k in k_axis if backend != "trtllm" or k % 256 == 0]
             modes = ["MN", "K"] if backend == "cutlass" else ["MN"]
-            sub = pairwise_product_cases([m_axis, n_axis, k_valid, modes])
+            # Scale layout changes scale indexing: cover shape pairs per mode.
+            sub = [
+                case
+                for mode in modes
+                for case in pairwise_product_cases([m_axis, n_axis, k_valid, [mode]])
+            ]
         cases += [(*case, backend) for case in sub]
     return cases
 
