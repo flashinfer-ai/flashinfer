@@ -542,12 +542,13 @@ class RatchetTopK:
 
         # Deterministic CPU-seeded random tile permutation.
         # For FP8 when all wave boundaries align to 8 (2,048-key super-tiles = 16 KV-128
-        # blocks), keep prefix waves at fine 256-key granularity (stratified across the full
-        # sequence so contiguous tie blocks never miss W0/W1) and run heavy trailing waves
-        # at 2,048-key super-tile granularity (hoisted sTiles LDS + 256 KiB contiguous TMA):
-        #   - H64: final wave on all aligned configs, plus W2+W3 on >=1M 4-wave configs.
+        # blocks), keep ALL prefix waves W0..W_{W-2} at fine 256-key granularity (stratified
+        # across the full sequence so 16K buried needles & contiguous tie blocks never miss
+        # the prefix) and run the giant final wave W_{W-1} at 2,048-key super-tile granularity
+        # (hoisted sTiles LDS + 256 KiB contiguous TMA):
+        #   - H64: final wave on all aligned configs (W2 super-tile opt-in only via env var).
         #   - H32 (top_k < 2048, i.e. non-pair_queries): final wave when prefix >= 160 tiles
-        #     (H32 K=2048 pair_queries stays at tile_mult=1 to avoid register pressure).
+        #     (H32 K=2048 pair_queries stays at tile_mult=1).
         aligned_8 = (
             (not is_mxfp4)
             and (len(self.wave_ranges) >= 2)
@@ -556,7 +557,7 @@ class RatchetTopK:
             and (os.environ.get("FLASHINFER_RATCHET_SUPERTILE", "1") != "0")
         )
         h32_st_on = os.environ.get("FLASHINFER_RATCHET_H32_SUPERTILE", "1") != "0"
-        h64_w2_on = os.environ.get("FLASHINFER_RATCHET_H64_W2_SUPERTILE", "1") != "0"
+        h64_w2_on = os.environ.get("FLASHINFER_RATCHET_H64_W2_SUPERTILE", "0") != "0"
         if aligned_8 and heads == 64:
             if (
                 h64_w2_on
