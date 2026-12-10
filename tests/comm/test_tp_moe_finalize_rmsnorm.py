@@ -1514,7 +1514,7 @@ def _per_expert_h8192_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]))
 @pytest.mark.parametrize("path", ["auto", "expert", "token", "token1"])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
 def test_tp_moe_finalize_rmsnorm_hidden8192_per_expert_fp32(

@@ -29,6 +29,7 @@ import flashinfer.attention.prims_ts.variants.decode.plan as decode_plan
 import flashinfer.attention.prims_ts.variants.decode.validation as decode_validation
 from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
     QTokenKvBlockSparsePagedTSWrapper,
+    get_q_token_kv_block_sparse_max_workspace_size,
     prepare_q_token_kv_block_sparse_attention as prepare_prims_ts_q_token_kv_block_sparse_attention,
     get_q_token_kv_block_sparse_workspace_size,
     q_token_kv_block_sparse_attention_with_paged_kv_cache,
@@ -348,6 +349,7 @@ def test_q_token_kv_block_sparse_apis_are_available_from_flashinfer_decode() -> 
 
     public_names = (
         "QTokenKvBlockSparsePagedTSWrapper",
+        "get_q_token_kv_block_sparse_max_workspace_size",
         "get_q_token_kv_block_sparse_workspace_size",
         "make_q_token_kv_block_sparse_qo_indptr",
         "q_token_kv_block_sparse_attention_with_paged_kv_cache",
@@ -424,6 +426,7 @@ def test_q_token_kv_block_sparse_wrapper_matches_plan_run_grammar() -> None:
 @pytest.mark.parametrize(
     "api",
     (
+        get_q_token_kv_block_sparse_max_workspace_size,
         get_q_token_kv_block_sparse_workspace_size,
         q_token_kv_block_sparse_attention_with_paged_kv_cache,
     ),
@@ -462,6 +465,7 @@ def test_q_token_kv_block_sparse_default_routes_do_not_group_queries() -> None:
 @pytest.mark.parametrize(
     "api",
     (
+        get_q_token_kv_block_sparse_max_workspace_size,
         get_q_token_kv_block_sparse_workspace_size,
         q_token_kv_block_sparse_attention_with_paged_kv_cache,
     ),
@@ -2202,7 +2206,7 @@ def _run_private_q_token_kv_block_sparse_decode(
             q_token_kv_block_sparse_page_memberships if group_size > 1 else None
         ),
     )
-    return plan.run(query, out=prepared_out)
+    return plan.run(query, (k_cache, v_cache), out=prepared_out)
 
 
 @_REQUIRES_PRIMS_TS_ATTENTION
@@ -2406,7 +2410,11 @@ def test_q_token_kv_block_sparse_attention_hides_workspace_metadata(
     class FakeAttentionPlan:
         direct_q1_inputs = ()
         flat_locator_heads = 1
+        flat_kv_scales = False
         uses_route_order = False
+
+        def check_kv(self, kv_cache, kv_scale_factors=None):
+            return (*kv_cache, *(kv_scale_factors or ()))
 
         def run_unchecked(
             self,
@@ -2415,6 +2423,7 @@ def test_q_token_kv_block_sparse_attention_hides_workspace_metadata(
             scale_qk: float,
             scale_v: float,
             direct_q1_inputs=None,
+            **_launch_overrides,
         ) -> torch.Tensor:
             expected_query = _as_lower_level_decode_view(query)
             expected_output = _as_lower_level_decode_view(output)
@@ -2559,7 +2568,11 @@ def test_q_token_kv_block_sparse_fixed_5d_layout_flattens_route_axes_without_cop
     class FakeAttentionPlan:
         direct_q1_inputs = ()
         flat_locator_heads = 1
+        flat_kv_scales = False
         uses_route_order = False
+
+        def check_kv(self, kv_cache, kv_scale_factors=None):
+            return (*kv_cache, *(kv_scale_factors or ()))
 
         def run_unchecked(
             self,
@@ -2568,6 +2581,7 @@ def test_q_token_kv_block_sparse_fixed_5d_layout_flattens_route_axes_without_cop
             scale_qk: float,
             scale_v: float,
             direct_q1_inputs=None,
+            **_launch_overrides,
         ) -> torch.Tensor:
             expected_shape = (
                 (batch_size, 12, 256)
@@ -2663,7 +2677,11 @@ def test_prepared_q_token_kv_block_sparse_fixed_5d_plan_flattens_runtime_views(
     class FakeAttentionPlan:
         direct_q1_inputs = ()
         flat_locator_heads = 1
+        flat_kv_scales = False
         uses_route_order = False
+
+        def check_kv(self, kv_cache, kv_scale_factors=None):
+            return (*kv_cache, *(kv_scale_factors or ()))
 
         def run_unchecked(
             self,
@@ -2672,6 +2690,7 @@ def test_prepared_q_token_kv_block_sparse_fixed_5d_plan_flattens_runtime_views(
             _scale_qk: float,
             _scale_v: float,
             direct_q1_inputs=None,
+            **_launch_overrides,
         ) -> torch.Tensor:
             expected_shape = (
                 (2, 12, 256) if group_size == 1 else (2, group_size, 12, 256)
@@ -2722,6 +2741,7 @@ def test_prepared_q_token_kv_block_sparse_fixed_5d_plan_flattens_runtime_views(
             table,
             requests,
             positions,
+            kv_tensors=(k_cache, v_cache),
             out=output,
         )
         is output
@@ -3048,7 +3068,11 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
     class FakeAttentionPlan:
         direct_q1_inputs = ()
         flat_locator_heads = 1
+        flat_kv_scales = False
         uses_route_order = False
+
+        def check_kv(self, kv_cache, kv_scale_factors=None):
+            return (*kv_cache, *(kv_scale_factors or ()))
 
         def run_unchecked(
             self,
@@ -3057,6 +3081,7 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
             scale_qk: float,
             scale_v: float,
             direct_q1_inputs=None,
+            **_launch_overrides,
         ) -> torch.Tensor:
             expected_query = _as_lower_level_decode_view(query)
             assert actual_query.shape == expected_query.shape
@@ -3114,6 +3139,7 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
             table,
             requests,
             positions,
+            kv_tensors=(k_cache, v_cache),
             out=output,
         )
         is output
@@ -3161,6 +3187,7 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
             replacement_table,
             replacement_requests,
             replacement_positions,
+            kv_tensors=(k_cache, v_cache),
             out=replacement_output,
         )
         is replacement_output
@@ -3212,7 +3239,7 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
     for name, args in invalid_inputs:
         invalid_out = replacement_output[:-1] if name == "out" else replacement_output
         with pytest.raises(ValueError, match=name):
-            plan.run(*args, out=invalid_out)
+            plan.run(*args, kv_tensors=(k_cache, v_cache), out=invalid_out)
 
     wrong_stride_query = torch.empty(
         (
@@ -3224,7 +3251,12 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
         device=replacement_query.device,
     ).transpose(-1, -2)
     with pytest.raises(ValueError, match="strides"):
-        plan.run(wrong_stride_query, *valid_args[1:], out=replacement_output)
+        plan.run(
+            wrong_stride_query,
+            *valid_args[1:],
+            kv_tensors=(k_cache, v_cache),
+            out=replacement_output,
+        )
 
     misaligned_query = torch.empty(
         replacement_query.numel() + 1,
@@ -3233,7 +3265,12 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
     )[1:].view(replacement_query.shape)
     assert misaligned_query.data_ptr() % 16
     with pytest.raises(ValueError, match="16-byte aligned"):
-        plan.run(misaligned_query, *valid_args[1:], out=replacement_output)
+        plan.run(
+            misaligned_query,
+            *valid_args[1:],
+            kv_tensors=(k_cache, v_cache),
+            out=replacement_output,
+        )
 
     misaligned_output = torch.empty(
         replacement_output.numel() + 1,
@@ -3242,7 +3279,7 @@ def test_prepared_q_token_kv_block_sparse_plan_keeps_metadata_and_attention_scra
     )[1:].view(replacement_output.shape)
     assert misaligned_output.data_ptr() % 16
     with pytest.raises(ValueError, match="16-byte aligned"):
-        plan.run(*valid_args, out=misaligned_output)
+        plan.run(*valid_args, kv_tensors=(k_cache, v_cache), out=misaligned_output)
 
 
 @_REQUIRES_PRIMS_TS_ATTENTION
@@ -3399,6 +3436,7 @@ def test_prepared_q_token_kv_block_sparse_plan_replays_without_counter_reset(
             table,
             requests,
             positions,
+            kv_tensors=(k_cache, v_cache),
             out=output,
         )
 
@@ -3571,6 +3609,7 @@ def test_prepared_q_token_kv_block_sparse_bf16_q1_tileq8_split8_matches_oracle_a
         block_table,
         token_to_request,
         query_positions,
+        kv_tensors=(k_cache, v_cache),
         out=output,
     )
     torch.cuda.synchronize()
@@ -3602,6 +3641,7 @@ def test_prepared_q_token_kv_block_sparse_bf16_q1_tileq8_split8_matches_oracle_a
             block_table,
             token_to_request,
             query_positions,
+            kv_tensors=(k_cache, v_cache),
             out=output,
         )
     # Contract the runtime union from all five configured splits to two.
@@ -3705,6 +3745,7 @@ def test_prepared_q_token_kv_block_sparse_fp8_q1_small_cuda_graph(
             table,
             requests,
             positions,
+            kv_tensors=(k_cache, v_cache),
             out=output,
         )
 
@@ -3874,6 +3915,7 @@ def test_prepared_q_token_kv_block_sparse_fp8_grouped_tp4_bs256_cuda_graph(
             block_table,
             token_to_request,
             query_positions,
+            kv_tensors=(k_cache, v_cache),
             out=prepared_output,
         )
 
@@ -4097,17 +4139,7 @@ def test_q_token_kv_block_sparse_attention_unified_workspace_matches_two_step_cu
         kv_dtype=k_cache.dtype,
         out_dtype=graph_output.dtype,
     )
-    with pytest.raises(RuntimeError, match="validate=True"):
-        graph_wrapper.run(
-            query,
-            (k_cache, v_cache),
-            table,
-            blocks,
-            requests,
-            positions,
-            out=graph_output,
-            validate=False,
-        )
+    # Preparing always validates, so validate=False works on the first run.
     graph_wrapper.run(
         query,
         (k_cache, v_cache),
@@ -4116,6 +4148,7 @@ def test_q_token_kv_block_sparse_attention_unified_workspace_matches_two_step_cu
         requests,
         positions,
         out=graph_output,
+        validate=False,
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -5183,7 +5216,12 @@ def test_wide_group_suggestion_needs_small_blocks() -> None:
 def test_grouped_cache_stride_rebinding_graph(
     dtype: torch.dtype, kv_heads: int, share_pattern: bool, multi_wave: bool
 ) -> None:
-    """Compact and padded page strides must not share incompatible TensorMaps."""
+    """Compact and padded page strides must not share incompatible TensorMaps.
+
+    Padded caches with different strides, page counts, contents and storage
+    share one preparation, as layers' caches do; a compact-cache preparation
+    rejects them.
+    """
     torch.manual_seed(82173)
     group, dim, page, context, topk = 8, 256, 20, 1280, 16
     heads = 12 * kv_heads
@@ -5205,15 +5243,21 @@ def test_grouped_cache_stride_rebinding_graph(
         ).to(query.dtype)
         for _ in range(2)
     )
-    padded = tuple(
-        torch.zeros(
-            2 * pages, kv_heads, page + 4, dim, device="cuda", dtype=torch.bfloat16
-        ).to(query.dtype)[:, :, :page]
-        for _ in range(2)
+    padded, padded_wider = (
+        tuple(
+            torch.randn(
+                num_pages,
+                kv_heads,
+                page + pad,
+                dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            ).to(query.dtype)[:, :, :page]
+            for _ in range(2)
+        )
+        for pad, num_pages in ((4, 3 * pages), (8, 4 * pages))
     )
-    for target, source in zip(padded, cache, strict=True):
-        target.copy_(source)
-        assert not target.is_contiguous()
+    assert not any(t.is_contiguous() for t in (*padded, *padded_wider))
     if multi_wave:
         table = torch.stack(
             [
@@ -5272,36 +5316,39 @@ def test_grouped_cache_stride_rebinding_graph(
         device="cuda",
         dtype=torch.uint8,
     )
-    wrapper = QTokenKvBlockSparsePagedTSWrapper()
-    wrapper.plan(
-        qo_indptr.numel() - 1,
-        heads,
-        kv_heads,
-        dim,
-        4,
-        page,
-        topk,
-        context,
-        group_size=group,
-        device=query.device,
-        workspace_buffer=workspace,
-        packed_query=True,
-        split_kv=False,
-        q_dtype=query.dtype,
-        out_dtype=output.dtype,
-        share_pattern_across_kv_heads=share_pattern,
-    )
+
+    def planned_wrapper() -> QTokenKvBlockSparsePagedTSWrapper:
+        wrapper = QTokenKvBlockSparsePagedTSWrapper()
+        wrapper.plan(
+            qo_indptr.numel() - 1,
+            heads,
+            kv_heads,
+            dim,
+            4,
+            page,
+            topk,
+            context,
+            group_size=group,
+            device=query.device,
+            workspace_buffer=workspace,
+            packed_query=True,
+            split_kv=False,
+            q_dtype=query.dtype,
+            out_dtype=output.dtype,
+            share_pattern_across_kv_heads=share_pattern,
+        )
+        return wrapper
+
+    wrapper = planned_wrapper()
     tokens = torch.arange(context, device="cuda")
     physical = table[requests.long()[:, None], tokens[None, :] // page].long()
     head = torch.arange(kv_heads, device="cuda")
-    keys = cache[0][
-        physical[:, :, None], head, (tokens[None, :] % page)[:, :, None]
-    ].float()
-    values = cache[1][
-        physical[:, :, None], head, (tokens[None, :] % page)[:, :, None]
-    ].float()
 
-    def check():
+    def check(bound_cache):
+        keys, values = (
+            t[physical[:, :, None], head, (tokens[None, :] % page)[:, :, None]].float()
+            for t in bound_cache
+        )
         per_head = blocks[:, None, :] if share_pattern else blocks
         visible = (tokens[None, None, :, None] // 4 == per_head[:, :, None, :]).any(-1)
         visible |= tokens[None, None, :] // 4 == (positions[:, None, None] + 1) // 4
@@ -5321,9 +5368,29 @@ def test_grouped_cache_stride_rebinding_graph(
             output.float(), expected, rtol=tolerance, atol=tolerance
         )
 
-    for bound_cache in (cache, padded, cache):
+    for bound_cache in (cache, padded, padded_wider, cache):
+        if bound_cache is padded:
+            # Flat K/V TensorMaps and compact storage are compiled in: a plan
+            # prepared for compact caches rejects padded ones, so plan again.
+            # The padded plan serves compact caches too (final iteration).
+            attention_plan = wrapper.prepared_plan.attention_plan
+            if attention_plan.flat_kv or attention_plan.kv_cache_layout is not None:
+                with pytest.raises(ValueError, match="prepared for"):
+                    wrapper.run(
+                        query,
+                        padded,
+                        table,
+                        blocks,
+                        requests,
+                        positions,
+                        qo_indptr=qo_indptr,
+                        out=output,
+                    )
+            wrapper = planned_wrapper()
 
-        def run(cache_view=bound_cache):
+        # padded_wider differs from padded only in strides and page count, which
+        # validate=False may change.
+        def run(cache_view=bound_cache, validate=bound_cache is not padded_wider):
             wrapper.run(
                 query,
                 cache_view,
@@ -5333,10 +5400,15 @@ def test_grouped_cache_stride_rebinding_graph(
                 positions,
                 qo_indptr=qo_indptr,
                 out=output,
+                validate=validate,
             )
 
         run()
-        check()
+        check(bound_cache)
+        if bound_cache is padded:
+            padded_plan = wrapper.prepared_plan
+        elif bound_cache is padded_wider:
+            assert wrapper.prepared_plan is padded_plan
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             run()
@@ -5344,7 +5416,26 @@ def test_grouped_cache_stride_rebinding_graph(
         positions.sub_(4)
         output.fill_(torch.nan)
         graph.replay()
-        check()
+        check(bound_cache)
+
+    # A fresh wrapper may prepare inside capture once this configuration ran
+    # eagerly on the workspace (frameworks rebuild metadata after warmup).
+    fresh = planned_wrapper()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fresh.run(
+            query,
+            cache,
+            table,
+            blocks,
+            requests,
+            positions,
+            qo_indptr=qo_indptr,
+            out=output,
+        )
+    output.fill_(torch.nan)
+    graph.replay()
+    check(cache)
 
     blocks.fill_(-1)
     positions.fill_(-1)
@@ -5568,6 +5659,7 @@ def test_packed_q_token_kv_block_sparse_groups_match_packed_q1_attention(
             table,
             requests,
             positions,
+            kv_tensors=(k_cache, v_cache),
             out=prepared_output,
         )
 
@@ -5867,13 +5959,19 @@ def _check_current_block_budget_case(
     split_kv,
     dtype,
     output_dtype=torch.bfloat16,
+    kv_dtype=None,
 ):
     torch.manual_seed(19)
     device = "cuda"
     heads, kv_heads, page_size, block_size = 32, 2, 16, 8
     tokens = max(4, group_size)
+    kv_dtype = dtype if kv_dtype is None else kv_dtype
+    # FP8 Q quantizes the query and the probabilities; an FP8 cache under BF16
+    # Q is expanded exactly, so only its K/V dequantization scales apply.
     fp8 = dtype == torch.float8_e4m3fn
-    q_scale, k_scale, v_scale = (0.5, 0.25, 2.0) if fp8 else (1.0, 1.0, 1.0)
+    fp8_kv = kv_dtype == torch.float8_e4m3fn
+    q_scale = 0.5 if fp8 else 1.0
+    k_scale, v_scale = (0.25, 2.0) if fp8_kv else (1.0, 1.0)
     # FP8 also quantizes probabilities; bound local errors and global L2.
     atol, rtol = (0.05, 0.05) if fp8 else (0.003, 0.02)
     start = 22 if context == 32 else 4102
@@ -5884,7 +5982,7 @@ def _check_current_block_budget_case(
     storage = torch.randn(pages, page_size, kv_heads, 2 * dim, device=device).bfloat16()
     storage[..., :dim].div_(k_scale)
     storage[..., dim:].div_(v_scale)
-    cache = storage.to(dtype).transpose(1, 2)
+    cache = storage.to(kv_dtype).transpose(1, 2)
     key, value = cache[..., :dim], cache[..., dim:]
     q = torch.randn(tokens, heads, dim, device=device).bfloat16()
     q = (q / q_scale).to(dtype)
@@ -5942,6 +6040,7 @@ def _check_current_block_budget_case(
         device=device,
         workspace_buffer=workspace,
         q_dtype=dtype,
+        kv_dtype=kv_dtype,
         out_dtype=output_dtype,
         split_kv=split_kv,
         share_pattern_across_kv_heads=False,
@@ -6132,6 +6231,391 @@ def test_sparse_d192_fp16_output(dtype):
     _check_current_block_budget_case(
         4, 192, False, 4128, 512, True, dtype, output_dtype=torch.float16
     )
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("group_size", "count_current_block_in_topk", "split_kv"),
+    ((1, True, True), (1, False, False), (4, True, True)),
+)
+def test_bf16_q_fp8_kv_follows_the_current_block_budget(
+    group_size, count_current_block_in_topk, split_kv
+):
+    """BF16 Q over E4M3 K/V on the shared budget grid: explicit metadata and views.
+
+    Sliced K/V views of one storage tensor, per-head block patterns, request
+    and position metadata instead of ``seq_lens``, 8-token fragments, both
+    current-block modes and the K/V dequantization scales, as the FP8 Q/K/V
+    grid runs them; the BF16 tolerances apply because the cache is expanded
+    exactly. G4 over 16 heads per KV head fills the Q64 tile with grouped
+    tokens.
+    """
+    _check_current_block_budget_case(
+        group_size,
+        256,
+        count_current_block_in_topk,
+        4128,
+        512,
+        split_kv,
+        torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+
+
+def _bf16_q_fp8_kv_case(
+    *,
+    heads_q: int,
+    heads_kv: int,
+    seq_lens: list[int],
+    k_scale: float,
+    v_scale: float,
+    seed: int,
+    block_size: int = 4,
+    block_topk: int = 512,
+    page_size: int = 64,
+    head_dim: int = 256,
+    context: int = 8192,
+):
+    """BF16 queries over an E4M3 HND cache with shuffled physical pages.
+
+    Stored values are ``real / scale`` rounded to E4M3, so the kernel's
+    ``sm_scale = head_dim**-0.5 * k_scale`` and ``v_scale`` reproduce the real
+    attention. Each request selects ``min(block_topk, visible)`` distinct
+    completed blocks in random order, ``-1`` padded, plus the causal tail.
+    """
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(seed)
+    rows = len(seq_lens)
+    pages_per_request = context // page_size
+    total_pages = rows * pages_per_request
+    fp8 = torch.float8_e4m3fn
+
+    def stored(shape, scale):
+        # Generated in BF16: the 64-request cases would otherwise hold two
+        # 1 GB FP32 temporaries per tensor.
+        real = torch.randn(
+            shape, device=device, generator=generator, dtype=torch.bfloat16
+        )
+        return (real * (0.5 / scale)).to(fp8)
+
+    k_logical = stored((rows, context, heads_kv, head_dim), k_scale)
+    v_logical = stored((rows, context, heads_kv, head_dim), v_scale)
+    query = (
+        torch.randn((rows, heads_q, head_dim), device=device, generator=generator) * 0.5
+    ).to(torch.bfloat16)
+    page_of = torch.randperm(total_pages, device=device, generator=generator).view(
+        rows, pages_per_request
+    )
+
+    def paged(logical):
+        cache = torch.empty(
+            (total_pages, heads_kv, page_size, head_dim), dtype=fp8, device=device
+        )
+        cache[page_of.reshape(-1)] = (
+            logical.view(rows, pages_per_request, page_size, heads_kv, head_dim)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(total_pages, heads_kv, page_size, head_dim)
+        )
+        return cache
+
+    lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    ids = torch.full((rows, block_topk), -1, dtype=torch.int32, device=device)
+    for row, length in enumerate(seq_lens):
+        chosen = torch.randperm(
+            length // block_size, device=device, generator=generator
+        )
+        chosen = chosen[:block_topk]
+        ids[row, : chosen.numel()] = chosen.int()
+    return dict(
+        heads_q=heads_q,
+        heads_kv=heads_kv,
+        head_dim=head_dim,
+        block_size=block_size,
+        block_topk=block_topk,
+        page_size=page_size,
+        context=context,
+        k_logical=k_logical,
+        v_logical=v_logical,
+        query=query,
+        k_cache=paged(k_logical),
+        v_cache=paged(v_logical),
+        block_table=page_of.to(torch.int32),
+        seq_lens=lengths,
+        ids=ids,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+
+
+def _bf16_q_fp8_kv_reference(case) -> torch.Tensor:
+    """FP32 attention of every query head over its selected blocks and tail."""
+    heads_q, heads_kv = case["heads_q"], case["heads_kv"]
+    ratio = heads_q // heads_kv
+    block_size, head_dim = case["block_size"], case["head_dim"]
+    rows = case["query"].shape[0]
+    expected = torch.zeros(
+        (rows, heads_q, head_dim), dtype=torch.float32, device=case["query"].device
+    )
+    for row in range(rows):
+        length = int(case["seq_lens"][row])
+        if length <= 0:
+            continue
+        selected = case["ids"][row]
+        selected = selected[selected >= 0].long()
+        tokens = (
+            selected[:, None] * block_size
+            + torch.arange(block_size, device=selected.device)
+        ).reshape(-1)
+        tail = torch.arange(
+            (length // block_size) * block_size, length, device=tokens.device
+        )
+        tokens = torch.cat((tokens, tail))
+        for head in range(heads_kv):
+            keys = case["k_logical"][row, tokens, head].float() * case["k_scale"]
+            values = case["v_logical"][row, tokens, head].float() * case["v_scale"]
+            queries = case["query"][row, head * ratio : (head + 1) * ratio].float()
+            scores = queries @ keys.T * head_dim**-0.5
+            expected[row, head * ratio : (head + 1) * ratio] = (
+                scores.softmax(-1) @ values
+            )
+    return expected
+
+
+def _plan_bf16_q_fp8_kv_wrapper(case, *, kv_dtype, k_cache, split_kv):
+    rows = case["query"].shape[0]
+    query = case["query"].view(rows, 1, 1, case["heads_q"], case["head_dim"])
+    workspace = torch.empty(
+        get_q_token_kv_block_sparse_workspace_size(
+            query,
+            k_cache,
+            case["block_table"],
+            block_topk=case["block_topk"],
+            max_seq_len_kv=case["context"],
+            out_dtype=torch.bfloat16,
+            group_size=1,
+            kv_block_size=case["block_size"],
+            split_kv=split_kv,
+        ),
+        dtype=torch.uint8,
+        device=query.device,
+    )
+    wrapper = QTokenKvBlockSparsePagedTSWrapper()
+    wrapper.plan(
+        rows,
+        case["heads_q"],
+        case["heads_kv"],
+        case["head_dim"],
+        case["block_size"],
+        case["page_size"],
+        case["block_topk"],
+        case["context"],
+        device=query.device,
+        workspace_buffer=workspace,
+        group_size=1,
+        packed_query=False,
+        split_kv=split_kv,
+        q_dtype=torch.bfloat16,
+        kv_dtype=kv_dtype,
+        out_dtype=torch.bfloat16,
+    )
+    out = torch.empty_like(query, dtype=torch.bfloat16)
+    return wrapper, workspace, query, out
+
+
+_BF16_Q_FP8_KV_LENGTHS = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    63,
+    64,
+    65,
+    127,
+    128,
+    2047,
+    2048,
+    2049,
+    2052,
+    4096,
+    8191,
+    8192,
+    3000,
+]
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("heads_q", "heads_kv", "rows", "split_kv", "k_scale", "v_scale", "block_size"),
+    (
+        (3, 1, 4, True, 1.0, 1.0, 4),
+        (3, 1, 18, True, 0.25, 2.0, 4),
+        (3, 1, 18, False, 1.0, 1.0, 64),
+        (3, 1, 64, False, 1.0, 1.0, 4),
+        (6, 1, 18, True, 0.25, 2.0, 4),
+        (12, 1, 18, True, 1.0, 1.0, 4),
+        (24, 2, 18, True, 0.25, 2.0, 4),
+        (24, 2, 64, False, 1.0, 1.0, 4),
+        (64, 1, 8, True, 0.25, 2.0, 4),
+    ),
+)
+def test_q_token_kv_block_sparse_bf16_q_fp8_kv_matches_upcast_reference(
+    heads_q, heads_kv, rows, split_kv, k_scale, v_scale, block_size
+):
+    """BF16 Q over E4M3 K/V matches the BF16 route over the upcast cache.
+
+    The kernel expands each raw E4M3 band exactly into BF16 (KeepsMmaAb band
+    transform), so against the FP32 reference it carries the BF16 route's
+    error. Against the BF16 route planned on ``k_cache.to(bfloat16)`` it is
+    bit-identical where that route also takes Keeps (more than 16 Q rows per
+    KV head) and otherwise, where that route takes Swaps, differs by BF16
+    rounding of intermediate values, with or without split-KV. The head
+    ratios run from 3 to 64 Q rows per KV head (the full Q64 tile) and the
+    K/V fragments are 4 or 64 tokens (the latter leaves loader warps idle).
+    Rows cover tail-only requests, exact block multiples, fewer blocks than
+    the top-k budget (``-1`` padded ids) and full budgets; a CUDA graph
+    replays the route on new queries, lengths and ids, and an inactive
+    request (length 0) publishes a zero output like every inert QToken route.
+    """
+    lengths = [
+        _BF16_Q_FP8_KV_LENGTHS[i % len(_BF16_Q_FP8_KV_LENGTHS)] for i in range(rows)
+    ]
+    if rows >= 64:
+        lengths = [8191 - (i % 7) for i in range(rows)]
+        lengths[: len(_BF16_Q_FP8_KV_LENGTHS)] = _BF16_Q_FP8_KV_LENGTHS
+    case = _bf16_q_fp8_kv_case(
+        heads_q=heads_q,
+        heads_kv=heads_kv,
+        seq_lens=lengths,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        seed=rows * 131 + heads_q,
+        block_size=block_size,
+    )
+    head_dim = case["head_dim"]
+    sm_scale = head_dim**-0.5 * k_scale
+    expected = _bf16_q_fp8_kv_reference(case)
+
+    wrapper, _, query, out = _plan_bf16_q_fp8_kv_wrapper(
+        case, kv_dtype=torch.float8_e4m3fn, k_cache=case["k_cache"], split_kv=split_kv
+    )
+    caches = (case["k_cache"], case["v_cache"])
+    args = (query, caches, case["block_table"], case["ids"])
+    wrapper.run(
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        seq_lens=case["seq_lens"],
+        sm_scale=sm_scale,
+        v_scale=v_scale,
+        out=out,
+    )
+    torch.cuda.synchronize()
+    actual = out.view(rows, heads_q, head_dim).float()
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+    # The BF16 route over the exactly upcast cache is the numerics contract.
+    k_up, v_up = case["k_cache"].to(torch.bfloat16), case["v_cache"].to(torch.bfloat16)
+    bf16_wrapper, _, bf16_query, bf16_out = _plan_bf16_q_fp8_kv_wrapper(
+        case, kv_dtype=torch.bfloat16, k_cache=k_up, split_kv=split_kv
+    )
+    bf16_wrapper.run(
+        bf16_query,
+        (k_up, v_up),
+        case["block_table"],
+        case["ids"],
+        seq_lens=case["seq_lens"],
+        sm_scale=sm_scale,
+        out=bf16_out,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        actual,
+        bf16_out.view(rows, heads_q, head_dim).float() * v_scale,
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+    # Graph replay follows new queries, lengths and ids; an inactive request
+    # publishes a zero output.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            seq_lens=case["seq_lens"],
+            sm_scale=sm_scale,
+            v_scale=v_scale,
+            out=out,
+        )
+    generator = torch.Generator(device="cuda").manual_seed(rows + 7)
+    case["query"].copy_(
+        (torch.randn(case["query"].shape, device="cuda", generator=generator) * 0.5).to(
+            torch.bfloat16
+        )
+    )
+    new_lengths = [min(length + 1, case["context"]) for length in lengths]
+    new_lengths[0] = 0
+    case["seq_lens"].copy_(torch.tensor(new_lengths, dtype=torch.int32, device="cuda"))
+    case["ids"].fill_(-1)
+    for row, length in enumerate(new_lengths):
+        # Only completed blocks are selectable; a request shorter than one
+        # block (or inactive) keeps every id at -1 and is tail-only.
+        chosen = torch.randperm(
+            length // case["block_size"], device="cuda", generator=generator
+        )
+        chosen = chosen[: case["block_topk"]]
+        case["ids"][row, : chosen.numel()] = chosen.int()
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    replayed = out.view(rows, heads_q, head_dim).float()
+    expected = _bf16_q_fp8_kv_reference(case)
+    assert torch.count_nonzero(replayed[0]).item() == 0
+    torch.testing.assert_close(replayed[1:], expected[1:], atol=2e-2, rtol=2e-2)
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_q_token_kv_block_sparse_fp8_kv_rejects_scale_factors_and_fp16_query():
+    """E4M3 K/V carry per-tensor scales through sm_scale/v_scale only, with BF16 Q."""
+    case = _bf16_q_fp8_kv_case(
+        heads_q=3, heads_kv=1, seq_lens=[2051, 35], k_scale=1.0, v_scale=1.0, seed=3
+    )
+    wrapper, _, query, out = _plan_bf16_q_fp8_kv_wrapper(
+        case, kv_dtype=torch.float8_e4m3fn, k_cache=case["k_cache"], split_kv=True
+    )
+    scales = torch.ones(
+        (*case["k_cache"].shape[:3], case["head_dim"] // 16),
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    with pytest.raises(
+        ValueError, match="kv_scale_factors are accepted only with packed NVFP4"
+    ):
+        wrapper.run(
+            query,
+            (case["k_cache"], case["v_cache"]),
+            case["block_table"],
+            case["ids"],
+            seq_lens=case["seq_lens"],
+            out=out,
+            kv_scale_factors=(scales, scales),
+        )
+    with pytest.raises(ValueError, match="BF16 Q with FP8 E4M3 K/V"):
+        get_q_token_kv_block_sparse_workspace_size(
+            query.to(torch.float16),
+            case["k_cache"],
+            case["block_table"],
+            block_topk=case["block_topk"],
+            max_seq_len_kv=case["context"],
+            out_dtype=torch.float16,
+            group_size=1,
+            kv_block_size=case["block_size"],
+            split_kv=True,
+        )
 
 
 def _global_scale_qtoken_case(
@@ -6871,3 +7355,315 @@ def test_nvfp4_prims_direct_q1_fixed_query_len_cache_reuse() -> None:
                 atol=2e-2,
                 rtol=2e-2,
             )
+
+
+def test_q_token_kv_block_sparse_workspace_size_scalar_overload_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scalar and tensor overloads reject mixed/incomplete calls and match arguments."""
+    from types import SimpleNamespace
+
+    from flashinfer.attention.prims_ts.variants import (
+        q_token_kv_block_sparse_metadata as q_token_pkg,
+    )
+
+    recorded: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    def fake_from_scalars(*args, **kwargs):
+        recorded.append(("scalar", args, kwargs))
+        return SimpleNamespace(total_bytes=4096)
+
+    def fake_from_tensors(*args, **kwargs):
+        recorded.append(("tensor", args, kwargs))
+        return SimpleNamespace(total_bytes=2048)
+
+    monkeypatch.setattr(
+        q_token_pkg, "get_workspace_layout_from_scalars", fake_from_scalars
+    )
+    monkeypatch.setattr(
+        q_token_pkg, "get_workspace_layout_from_tensors", fake_from_tensors
+    )
+
+    # Positional and keyword scalar forms dispatch to get_workspace_layout_from_scalars.
+    assert (
+        get_q_token_kv_block_sparse_workspace_size(
+            4,
+            16,
+            2,
+            256,
+            16,
+            block_topk=8,
+            max_seq_len_kv=1024,
+            q_dtype=torch.bfloat16,
+            kv_dtype=torch.uint8,
+            out_dtype=torch.bfloat16,
+            packed_query=True,
+            group_size=4,
+            split_kv=False,
+        )
+        == 4096
+    )
+    assert (
+        get_q_token_kv_block_sparse_workspace_size(
+            batch_size=4,
+            num_qo_heads=16,
+            num_kv_heads=2,
+            head_dim=256,
+            page_size=16,
+            block_topk=8,
+            max_seq_len_kv=1024,
+            q_dtype=torch.bfloat16,
+            kv_dtype=torch.uint8,
+            out_dtype=torch.bfloat16,
+            packed_query=True,
+            group_size=4,
+            split_kv=False,
+        )
+        == 4096
+    )
+    assert recorded[0] == recorded[1]
+
+    dummy = torch.empty(1)
+    assert (
+        get_q_token_kv_block_sparse_workspace_size(
+            dummy, dummy, dummy, block_topk=8, max_seq_len_kv=1024
+        )
+        == 2048
+    )
+    assert (
+        get_q_token_kv_block_sparse_workspace_size(
+            q=dummy, k_cache=dummy, block_table=dummy, block_topk=8, max_seq_len_kv=1024
+        )
+        == 2048
+    )
+    assert recorded[2] == recorded[3]
+
+    with pytest.raises(TypeError, match="cannot mix tensor and scalar"):
+        get_q_token_kv_block_sparse_workspace_size(
+            dummy,
+            dummy,
+            dummy,
+            block_topk=8,
+            max_seq_len_kv=1024,
+            q_dtype=torch.bfloat16,
+        )
+    with pytest.raises(TypeError, match="cannot mix tensor and scalar"):
+        get_q_token_kv_block_sparse_workspace_size(
+            4, 16, 2, 256, 16, block_topk=8, max_seq_len_kv=1024, qo_indptr=dummy
+        )
+    with pytest.raises(TypeError, match="missing required scalar"):
+        get_q_token_kv_block_sparse_workspace_size(
+            batch_size=4, num_qo_heads=16, block_topk=8, max_seq_len_kv=1024
+        )
+    with pytest.raises(TypeError, match="multiple values"):
+        get_q_token_kv_block_sparse_workspace_size(
+            4, 16, 2, 256, 16, batch_size=4, block_topk=8, max_seq_len_kv=1024
+        )
+    with pytest.raises(TypeError, match="requires either"):
+        get_q_token_kv_block_sparse_workspace_size(block_topk=8, max_seq_len_kv=1024)
+
+    with pytest.raises(TypeError, match="split_kv must be a bool or None"):
+        get_q_token_kv_block_sparse_max_workspace_size(
+            64,
+            8,
+            16,
+            2,
+            128,
+            16,
+            block_topk=8,
+            max_seq_len_kv=256,
+            split_kv="yes",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="group_sizes must be non-empty"):
+        get_q_token_kv_block_sparse_max_workspace_size(
+            64,
+            8,
+            16,
+            2,
+            128,
+            16,
+            block_topk=8,
+            max_seq_len_kv=256,
+            group_sizes=(),
+        )
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_q_token_kv_block_sparse_scalar_max_workspace_and_shared_tail() -> None:
+    """Scalar sizing matches tensor sizing; max_workspace_size bounds all plans
+    and anchors every plan's tail control state to identical shared-buffer bytes."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_qo_heads, num_kv_heads, head_dim = 16, 2, 256
+    page_size, kv_block_size, block_topk, max_seq_len_kv = 16, 4, 16, 4096
+    max_num_tokens, max_num_requests = 128, 32
+
+    for q_dtype, kv_dtype, out_dtype in (
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16),
+        (torch.bfloat16, torch.uint8, torch.bfloat16),
+    ):
+        cache_dim = (
+            head_dim // 2 + head_dim // 16 if kv_dtype == torch.uint8 else head_dim
+        )
+        k_stub = torch.empty(1, dtype=kv_dtype, device=device).expand(
+            1, num_kv_heads, page_size, cache_dim
+        )
+        table_stub = torch.empty(1, dtype=torch.int32, device=device).expand(
+            1, max_seq_len_kv // page_size
+        )
+
+        # Packed & fixed scalar sizing must match tensor sizing byte-for-byte.
+        for packed_query, group_size, routes, split_kv in (
+            (True, 1, 8, True),
+            (True, 8, 16, False),
+            (False, 4, 8, True),
+        ):
+            if packed_query:
+                q_stub = torch.empty(1, dtype=q_dtype, device=device).expand(
+                    routes * group_size, num_qo_heads, head_dim
+                )
+                qo_indptr = torch.empty(routes + 1, dtype=torch.int32, device=device)
+            else:
+                q_stub = torch.empty(1, dtype=q_dtype, device=device).expand(
+                    routes, 1, group_size, num_qo_heads, head_dim
+                )
+                qo_indptr = None
+            tensor_bytes = get_q_token_kv_block_sparse_workspace_size(
+                q_stub,
+                k_stub,
+                table_stub,
+                block_topk=block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                out_dtype=out_dtype,
+                qo_indptr=qo_indptr,
+                group_size=group_size,
+                kv_block_size=kv_block_size,
+                split_kv=split_kv,
+            )
+            scalar_bytes = get_q_token_kv_block_sparse_workspace_size(
+                routes,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                block_topk=block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                device=device,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                out_dtype=out_dtype,
+                packed_query=packed_query,
+                group_size=group_size,
+                kv_block_size=kv_block_size,
+                split_kv=split_kv,
+            )
+            assert scalar_bytes == tensor_bytes
+
+        max_bytes = get_q_token_kv_block_sparse_max_workspace_size(
+            max_num_tokens,
+            max_num_requests,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            block_topk=block_topk,
+            max_seq_len_kv=max_seq_len_kv,
+            device=device,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            out_dtype=out_dtype,
+            kv_block_size=kv_block_size,
+            packed_query=True,
+        )
+        assert max_bytes % 256 == 0
+        shared_buf = torch.zeros(max_bytes, dtype=torch.uint8, device=device)
+
+        # Verify shared tail-state alignment and non-overlap across prefill/decode plans.
+        attn_views = []
+        metadata_ends = []
+        for group_size in (1, 4, 8):
+            segments = min(max_num_requests + 1, max_num_tokens)
+            max_routes = segments + (max_num_tokens - segments) // group_size
+            for split_kv in (False, True):
+                for routes in (1, 4, 16, min(32, max_routes), max_routes):
+                    layout = get_workspace_layout(
+                        routes * group_size,
+                        block_topk,
+                        max_seq_len_kv // page_size,
+                        page_size,
+                        group_size,
+                        max_seq_len_kv=max_seq_len_kv,
+                        num_qo_heads=num_qo_heads,
+                        num_kv_heads=num_kv_heads,
+                        head_dim=head_dim,
+                        q_dtype=q_dtype,
+                        kv_dtype=kv_dtype,
+                        out_dtype=out_dtype,
+                        device=device,
+                        num_query_groups=routes,
+                        packed_query=True,
+                        sparse_block_size=kv_block_size,
+                        split_kv=split_kv,
+                    )
+                    assert layout.total_bytes <= max_bytes
+                    ws_views = layout.bind(shared_buf)
+                    spec = decode_launch.resolve_decode_launch_spec(
+                        device.index,
+                        routes,
+                        num_qo_heads,
+                        num_kv_heads,
+                        head_dim,
+                        math.gcd(kv_block_size, page_size),
+                        layout.max_seq_len,
+                        group_size,
+                        str(q_dtype).removeprefix("torch."),
+                        "float4_e2m1fn"
+                        if kv_dtype == torch.uint8
+                        else str(kv_dtype).removeprefix("torch."),
+                        "float4_e2m1fn"
+                        if kv_dtype == torch.uint8
+                        else str(kv_dtype).removeprefix("torch."),
+                        str(out_dtype).removeprefix("torch."),
+                        "HND",
+                        "causal",
+                        True,
+                        -1,
+                        page_size,
+                        use_q_token_kv_block_sparse_route=True,
+                        use_pdl=False,
+                        split_kv=split_kv,
+                    )
+                    attn_layout = decode_launch.make_decode_workspace_layout(
+                        spec.scratch_shapes,
+                        out_dtype,
+                        use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
+                        use_split_kv=spec.config.use_split_kv,
+                        scratch_reserve=spec.scratch_reserve,
+                    )
+                    attn_views.append(
+                        decode_launch.bind_decode_workspace(
+                            ws_views.attention_workspace_buffer, attn_layout
+                        )
+                    )
+                    metadata_ends.append(
+                        shared_buf.data_ptr() + layout.attention_workspace_byte_offset
+                    )
+
+        assert len({v.cu_seqlens_q.data_ptr() for v in attn_views}) == 1
+        assert len({v.attention_sinks.data_ptr() for v in attn_views}) == 1
+        assert len({v.split_kv_counter.data_ptr() for v in attn_views}) == 1
+        assert len({v.route_order_counter.data_ptr() for v in attn_views}) == 1
+        state_begin = min(
+            t.data_ptr()
+            for v in attn_views
+            for t in (
+                v.cu_seqlens_q,
+                v.attention_sinks,
+                v.split_kv_counter,
+                v.route_order_counter,
+            )
+        )
+        for v, meta_end in zip(attn_views, metadata_ends, strict=True):
+            assert meta_end <= state_begin
+            for partial in (v.partial_o, v.partial_stats):
+                assert partial.data_ptr() + partial.nbytes <= state_begin

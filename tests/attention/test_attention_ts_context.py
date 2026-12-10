@@ -956,7 +956,9 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
         "sage",
         "has_q_offset",
         "enable_pdl",
+        "workspace_buffer",
     )
+    assert plan_parameters["workspace_buffer"].default is None
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
         for name, parameter in plan_parameters.items()

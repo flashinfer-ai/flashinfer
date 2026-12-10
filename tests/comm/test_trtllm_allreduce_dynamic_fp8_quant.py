@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.fp8 import assert_fp8_dequant_close
 
 pytestmark = pytest.mark.gpu_resources(count=4)
 
@@ -46,33 +47,6 @@ def _reference(
         min=MIN_FP8_SCALE,
     )
     return h, y, scale
-
-
-def _e4m3_step(x: torch.Tensor) -> torch.Tensor:
-    """Spacing of float8_e4m3fn values at magnitude ``x`` (3 mantissa bits)."""
-    exponent = torch.floor(torch.log2(x.abs().clamp(min=2.0**-6)))
-    return torch.exp2(exponent - 3)
-
-
-def _assert_dynamic_fp8_dequant_close(
-    quant_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    y_ref: torch.Tensor,
-    scale_ref: torch.Tensor,
-) -> None:
-    """The dequantized output is within FP8 rounding of the unquantized reference.
-
-    Rounding to e4m3 moves a value by at most half a step. The further 0.1 step
-    covers the kernel's intermediate rounding to the input dtype. Comparing two
-    quantized tensors instead fails on any element that sits on a rounding
-    boundary, since one code is 6.25% to 12.5% of the value.
-    """
-    step = _e4m3_step(y_ref / scale_ref) * scale_ref
-    error = (quant_out.float() * scale_out - y_ref).abs()
-    worst = (error / step).max().item()
-    assert worst <= 0.6, (
-        f"dequantized output is {worst:.3f} FP8 steps from the reference"
-    )
 
 
 def _worker(
@@ -165,7 +139,7 @@ def _worker(
         )
         torch.testing.assert_close(scale_out, scale_ref, atol=1e-3, rtol=1e-3)
 
-        _assert_dynamic_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
+        assert_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
     finally:
         if workspace is not None:
             workspace.destroy()
@@ -262,7 +236,7 @@ def _worker_cuda_graph(
                 residual_out.float(), h_ref.float(), atol=8e-1, rtol=1e-2
             )
             torch.testing.assert_close(scale_out, scale_ref, atol=1e-3, rtol=1e-3)
-            _assert_dynamic_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
+            assert_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
     finally:
         if workspace is not None:
             workspace.destroy()

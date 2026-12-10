@@ -2171,8 +2171,8 @@ def test_fp32_pool_runs_the_prepared_bf16_launch(
     flash_kda_device, monkeypatch, packed, lower_bound
 ):
     """An FP32 pool runs on the prepared BF16 launch with ``lower_bound=None``,
-    and on SM103 with a lower bound, an explicit workspace and at most 64
-    sequence x head tasks.
+    and with a lower bound, an explicit workspace and at most 64 sequence x
+    head tasks.
 
     ``backend="cake"`` gives the bits of
     :func:`flashinfer.prepare_bf16_kda_prefill` on the same tensors, and so
@@ -2184,10 +2184,6 @@ def test_fp32_pool_runs_the_prepared_bf16_launch(
     the FP32-state routes.
     """
 
-    if lower_bound is not None and torch.cuda.get_device_capability(
-        flash_kda_device
-    ) != (10, 3):
-        pytest.skip("the bounded FP32 pool takes the prepared launch on SM103")
     seq_lens = [17, 33, 1056] if packed else [1056, 1056]
     num_heads = 6
     inputs = _make_inputs(
@@ -2399,11 +2395,16 @@ _EXPLICIT = {"explicit_workspace": True}
             id="bf16-wide",
         ),
         pytest.param(
-            {**_BF16, **_EXPLICIT, "has_affine_plan": True}, None, id="bf16-affine"
+            {**_BF16, **_EXPLICIT, "has_affine_plan": True}, "bf16", id="bf16-affine"
+        ),
+        pytest.param(
+            {**_BF16, "max_sequence_length": 8192, "has_affine_plan": True},
+            None,
+            id="bf16-eager-affine",
         ),
         pytest.param(
             {**_BF16, **_EXPLICIT, "compute_capability": (10, 0)},
-            None,
+            "bf16",
             id="bf16-sm100",
         ),
         pytest.param(
@@ -2463,19 +2464,19 @@ _EXPLICIT = {"explicit_workspace": True}
         pytest.param({**_BOUNDED, **_EXPLICIT, **_BF16}, None, id="bounded-bf16"),
         pytest.param(
             {**_BOUNDED, **_EXPLICIT, "compute_capability": (10, 0)},
-            None,
+            "bf16",
             id="bounded-sm100",
         ),
     ],
 )
 def test_prepared_launch_serves_the_measured_regions(monkeypatch, overrides, expected):
-    """The prepared launch serves an FP32 state with ``lower_bound=None``. On
-    SM103 it also serves a BF16 state, unless the affine export takes the call,
-    from 3072 tokens and up to 32 sequence x head tasks, or with an explicit
-    workspace from 1024 tokens at up to 32 tasks and from 2048 tokens at up
-    to 64; and with an explicit
-    workspace, an FP32 pool with a bound in [-5, 0) from 512 tokens, up to 64
-    tasks (fewer in the fixed layout). State checkpoints keep the other
+    """On SM100 and SM103 the prepared launch serves an FP32 state with
+    ``lower_bound=None``, and with an explicit workspace an FP32 pool with a
+    bound in [-5, 0) from 512 tokens, up to 64 tasks (fewer in the fixed
+    layout). It also serves a BF16 state with ``lower_bound=None``: eagerly from
+    3072 tokens and up to 32 sequence x head tasks, unless the affine export
+    takes the call, and with an explicit workspace from 1024 tokens at up to 32
+    tasks and from 2048 tokens at up to 64. State checkpoints keep the other
     routes."""
 
     monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", False)
@@ -2567,9 +2568,9 @@ def test_cake_takes_an_unbounded_fp32_state_pool_only_with_jit(
 def test_unbounded_bf16_state_runs_the_prepared_launch_on_fp32_slots(
     flash_kda_device, packed, indexed, explicit
 ):
-    """With ``lower_bound=None``, a BF16 state runs on SM103 on the prepared
-    BF16 launch through FP32 copies of its slots: eagerly with a 4128-token
-    sequence, and with an explicit workspace from a 1056-token one.
+    """With ``lower_bound=None``, a BF16 state runs on the prepared BF16 launch
+    through FP32 copies of its slots: eagerly with a 4128-token sequence, and
+    with an explicit workspace from a 1056-token one.
 
     ``backend="cake"`` and ``backend="auto"`` give the output of
     :func:`flashinfer.prepare_bf16_kda_prefill` on FP32 copies of the selected
@@ -2578,10 +2579,10 @@ def test_unbounded_bf16_state_runs_the_prepared_launch_on_fp32_slots(
     recurrence.
     """
 
-    if torch.cuda.get_device_capability(flash_kda_device) != (10, 3):
-        pytest.skip("a BF16 state takes the prepared launch on SM103")
     longest = 1056 if explicit else 4128
-    seq_lens = [17, 33, longest] if packed else [longest, longest]
+    # 18 sequence x head tasks: at up to 16, the prepared API takes the affine
+    # split composite for the long fixed sequences, which an eager call skips.
+    seq_lens = [17, 33, longest] if packed else [longest] * 3
     num_sequences = len(seq_lens)
     num_heads = 6
     inputs = _make_inputs(
@@ -2681,10 +2682,6 @@ def test_unbounded_pool_prepared_launch_replays_in_a_cuda_graph(
     with the FP32 copies of a BF16 state's slots, and a replay gives the bits
     of an eager call."""
 
-    if state_dtype == torch.bfloat16 and (
-        torch.cuda.get_device_capability(flash_kda_device) != (10, 3)
-    ):
-        pytest.skip("a BF16 state takes the prepared launch on SM103")
     num_heads = 4
     inputs = _make_inputs(
         seq_lens=[1056], num_heads=num_heads, packed=True, seed=23_063
@@ -2817,10 +2814,6 @@ def test_stream_workspace_keeps_the_tensors_of_its_last_call_only(
     them and gives the bits of its first call.
     """
 
-    if state_dtype == torch.bfloat16 and (
-        torch.cuda.get_device_capability(flash_kda_device) != (10, 3)
-    ):
-        pytest.skip("a BF16 state takes the prepared launch on SM103")
     num_heads = 6
     pool = _make_padded_state_pool(
         slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
@@ -2947,10 +2940,6 @@ def test_bridge_calls_take_parameters_and_inference_states(
     that requires grad and matches an FP64 recurrence.
     """
 
-    if state_dtype == torch.bfloat16 and (
-        torch.cuda.get_device_capability(flash_kda_device) != (10, 3)
-    ):
-        pytest.skip("a BF16 state takes the prepared launch on SM103")
     num_heads = 6
     # Sequence lengths that no other test uses: the first call builds a launch.
     inputs = _make_inputs(
@@ -3089,6 +3078,78 @@ def test_bridge_beta_off_the_tma_address_grid_matches_an_aligned_beta(
 
 
 @pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_composite_beta_off_the_tma_address_grid_matches_an_aligned_beta(
+    flash_kda_device,
+):
+    """With an explicit workspace, a beta that starts off the 16-byte grid of a
+    TMA descriptor runs through the affine split composite from one padded
+    carrier that its parts share.
+
+    One 4352-token sequence at 16 heads with ``lower_bound=None`` and an FP32
+    pool takes the composite (``AFFINE_OWNER_HELPER_REGIONS``). A beta slice at
+    element 7 of a wider row gives the bits of the same values in the slice at
+    element 8, which every part reads in place, and both match an FP64
+    recurrence.
+    """
+
+    num_heads = 16
+    inputs = _make_inputs(
+        seq_lens=[4352], num_heads=num_heads, packed=True, seed=23_076
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=2, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([1], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=None
+    )
+
+    def call(start):
+        wide = torch.zeros(
+            (*inputs["beta"].shape[:2], 32),
+            dtype=inputs["beta"].dtype,
+            device=flash_kda_device,
+        )
+        beta = wide[..., start : start + num_heads].copy_(inputs["beta"])
+        state_pool = _make_padded_state_pool(
+            slots=2, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+        ).copy_(pool)
+        workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+        output, _ = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "beta": beta, "initial_state": state_pool},
+                lower_bound=None,
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            prefill_workspace=workspace,
+            backend="cake",
+        )
+        prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+        return output, state_pool, beta.data_ptr() % 16, str(prepared.schedule)
+
+    aligned_output, aligned_pool, aligned_offset, aligned_schedule = call(8)
+    output, state_pool, offset, schedule = call(7)
+    assert (aligned_offset, offset) == (0, 14)
+    assert "affine" in aligned_schedule, aligned_schedule
+    assert "affine" in schedule, schedule
+    # Only the beta off the grid takes a carrier, which the parts share.
+    assert "_shared_beta" not in aligned_schedule, aligned_schedule
+    assert "_shared_beta" in schedule, schedule
+    assert torch.equal(output, aligned_output)
+    assert torch.equal(state_pool, aligned_pool)
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
 def test_bridge_calls_check_scale_and_seq_order(flash_kda_device):
     """Calls on the prepared launch check ``scale`` and ``seq_order`` as the
     other routes do. The launch orders its own tasks, so a valid
@@ -3135,6 +3196,70 @@ def test_bridge_calls_check_scale_and_seq_order(flash_kda_device):
     hinted_output, hinted_pool = call(True, seq_order=order(torch.int32))
     assert torch.equal(hinted_output, output)
     assert torch.equal(hinted_pool, state_pool)
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "composite", "scan_ctas"),
+    [([2048], True, 11), ([2048, 2048], True, 8), ([1024, 1024], False, None)],
+    ids=["one-sequence", "two-sequences", "two-short-sequences"],
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_bounded_bridge_calls_take_the_faster_measured_schedule(
+    flash_kda_device, seq_lens, composite, scan_ctas
+):
+    """A bounded call on an FP32 pool with an explicit workspace takes the
+    affine split composite where the ``lower_bound_fp32_pool`` cost model
+    finds it faster than the sequential body, and the composite's scan takes
+    the body with the cheapest modelled window at the call's load.
+
+    At 8 heads, one 2048-token sequence takes the composite with the 11-CTA
+    banded scan (63.6 us instead of 71.5 on GB300, 67.5 instead of 74.7 on
+    B200), and two take it with the 8-CTA banded scan (67.2 instead of 71.9,
+    72.1 instead of 75.0). Two 1024-token sequences keep the sequential body
+    (41.2 instead of 60.2, 43.3 instead of 63.9). All match an FP64
+    recurrence.
+    """
+
+    num_heads = 8
+    slots = len(seq_lens) + 1
+    inputs = _make_inputs(
+        seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_073
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=slots, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.arange(1, slots, dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=-5.0
+    )
+
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+    state_pool = _make_padded_state_pool(
+        slots=slots, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    )
+    state_pool.copy_(pool)
+    output, _ = recurrent_kda(
+        **_strict_prefill_kwargs(
+            {**inputs, "initial_state": state_pool}, lower_bound=-5.0
+        ),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        prefill_workspace=workspace,
+        backend="cake",
+    )
+    prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+    assert ("affine" in str(prepared.schedule)) == composite, prepared.schedule
+    if composite:
+        assert prepared._scan_ctas_per_head == scan_ctas
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])

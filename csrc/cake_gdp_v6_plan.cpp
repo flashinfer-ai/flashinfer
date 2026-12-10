@@ -2425,14 +2425,22 @@ struct E2ProbeWords {
   }
 };
 
-// Whether a dual table of ``best`` is written with the probe's words (THE TABLE'S TAIL): every
-// ALT_SLOW row starts its sequence, not forced, a switch need (the emitter then keeps them only
-// where ``E2CanForce``)
-bool E2Probed(const E2Layout& best, bool force, i64 wsw) {
+// Minimum slow-gate rows for a split dual table to carry the grid-wide probe (amortizes the probe
+// barrier inside the fast-gate budget); whole-sequence dual tables always carry the probe when not
+// forced and wsw != 0.  Minimum sequence chunks for a non-E2 split launch to take the alt build's
+// fast warm-up scan as a plain table (wsw = 0, no probe).
+constexpr i64 kE2SplitProbeMinRows = 24, kE2PlainAltMinChunks = 1024;
+
+// Whether a dual table of ``best`` is written with the probe's words (THE TABLE'S TAIL): not
+// forced, a switch need, and either every ALT_SLOW row starts its sequence (whole-sequence layout)
+// or the split slow-gate layout spans at least kE2SplitProbeMinRows rows (the emitter then keeps
+// them only where ``E2CanForce``)
+bool E2Probed(const E2Layout& best, i64 H, bool force, i64 wsw) {
   if (force || wsw == 0) return false;
+  bool all_whole = true;
   for (const auto& pc : best.pieces)
-    if (pc[1] != 0) return false;
-  return true;
+    if (pc[1] != 0) all_whole = false;
+  return all_whole || H * static_cast<i64>(best.pieces.size()) >= kE2SplitProbeMinRows;
 }
 
 // Whether the probe's LOAD MODEL can force the slow-gate rows of a table with THE TABLE'S TAIL
@@ -2512,7 +2520,7 @@ tvm::ffi::Bytes E2Emit(const Params& P, const Vec<i64>& E, const Batch& bt, cons
   TVM_FFI_ICHECK(nw - guard_at >= 2 && w[guard_at] == nw - guard_at - 2)
       << "cake_gdp_v6_plan: the slow-gate table needs the plan guard";
   // THE TABLE'S TAIL: the probe's words (``K`` the most layout rows of a CTA), or the zero head
-  const bool probe = E2Probed(best, force, pick.wsw);
+  const bool probe = E2Probed(best, H, force, pick.wsw);
   i64 K = 0;
   if (probe)
     for (i64 b = 0; b < G2; ++b) {
@@ -2607,7 +2615,7 @@ tvm::ffi::Bytes E2EmitPlan(const Params& P, const Vec<i64>& E, const Batch& bt,
   const i64 nrows = count - dropped + R;
   TVM_FFI_ICHECK(guard) << "cake_gdp_v6_plan: the slow-gate table needs the plan guard";
   // THE TABLE'S TAIL: the probe's words (``K`` the most layout rows of a CTA), or the zero head
-  const bool probe = E2Probed(best, force, pick.wsw);
+  const bool probe = E2Probed(best, H, force, pick.wsw);
   i64 K = 0;
   if (probe)
     for (i64 b = 0; b < G2; ++b) {
@@ -2747,12 +2755,25 @@ E2Route RouteE2(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t fla
 // launch in the band takes the ``alt`` program's item table, its grid and rows, and the split
 // word's bit 2.  A batch of the whole-sequence classes (``E2Whole``) always takes its layout;
 // otherwise the pick's own pass (``E2FromPlan``) decides when it could, else ``E2Decide``.
+bool PlainAlt(const Batch& bt, int64_t flags, const Vec<int32_t>& words, tvm::ffi::Bytes& result) {
+  if (!(flags & kE2) || !(flags & 1) || !(words[1] & 1) || (flags & kE2Force)) return false;
+  i64 max_c = 0;
+  for (i64 c : bt.chunks) max_c = std::max(max_c, c);
+  if (max_c < kE2PlainAltMinChunks) return false;
+  Vec<int32_t> out = words;
+  out[1] |= 4;
+  out[4] += static_cast<int32_t>(1 + kE2ProbeHead);
+  out.resize(out.size() + 1 + kE2ProbeHead, 0);
+  result = Words(out);
+  return true;
+}
+
 bool SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags,
               const E2Route& route, const Choice& choice, const Vec<int32_t>& words, size_t head,
               tvm::ffi::Bytes& result) {
-  if (route.kind == kE2None || !(words[1] & 1)) return false;
+  if (route.kind == kE2None || !(words[1] & 1)) return PlainAlt(bt, flags, words, result);
   const i64 whole = route.kind == kE2Whole ? route.q : -1;
-  if (whole < 0 && choice.e2 == 0) return false;
+  if (whole < 0 && choice.e2 == 0) return PlainAlt(bt, flags, words, result);
   TVM_FFI_ICHECK(flags & 1) << "cake_gdp_v6_plan: the slow-gate layout runs a csr split build";
   const int32_t* w = words.data() + head;
   const i64 nw = static_cast<i64>(words.size() - head), grid = words[2], count = words[3];
@@ -2763,7 +2784,8 @@ bool SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags
     E2WholePick(P, E, bt, w, nw, grid, count, whole, force, local);
     pick = &local;
   } else if (choice.e2 < 0) {
-    if (!E2Decide(P, E, bt, w, nw, grid, count, (words[1] & 2) != 0, force, local)) return false;
+    if (!E2Decide(P, E, bt, w, nw, grid, count, (words[1] & 2) != 0, force, local))
+      return PlainAlt(bt, flags, words, result);
     pick = &local;
   }
   result = E2Emit(P, E, bt, *pick, words, head, force);

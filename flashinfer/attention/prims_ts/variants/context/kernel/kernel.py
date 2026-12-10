@@ -301,7 +301,7 @@ class FmhaTs:
     enable_pdl : bool, optional
         Launch with programmatic dependent launch (PDL): every CTA waits for
         the preceding grid before it reads global memory and releases the
-        dependent grid after its last global write (default: False).
+        dependent grid once its TMEM is deallocated (default: False).
     """
 
     def __init__(
@@ -1390,16 +1390,14 @@ class FmhaTs:
             tmem_alloc_cols = Int32(cfg.tmem_alloc_cols)
             tmem_ptr = prims.make_tmem_ptr(tmem_ptr_i32.load(), cutlass.Int8)
             prims.tcgen05_dealloc(tmem_ptr, tmem_alloc_cols, group=tmem_cta_group)
-
-        if cutlass.const_expr(cfg.enable_pdl):
-            # Every CTA, including one whose request is empty, releases the
-            # dependent grid once all of its warps have issued their last
-            # global write.
-            prims.barrier_cta_sync(
-                cfg.tmem_bar_id,
-                thread_count=cfg.block_warps * cute.arch.WARP_SIZE,
-            )
-            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+            if cutlass.const_expr(cfg.enable_pdl):
+                # Every CTA, including one whose request is empty, deallocates
+                # here; one thread then releases the dependent grid. No
+                # CTA-wide sync: a dependent's griddepcontrol.wait returns only
+                # after this whole grid has completed and its stores are
+                # visible.
+                if prims.elect_sync():
+                    prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
 def build_context_task_manager(

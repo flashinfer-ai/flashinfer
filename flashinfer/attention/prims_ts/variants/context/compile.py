@@ -136,9 +136,12 @@ class PagedContextCompileSpec:
 
 
 def build_context_sage_state(
-    geometry: ContextPlanGeometry, *, enable_pdl: bool
+    geometry: ContextPlanGeometry,
+    *,
+    enable_pdl: bool,
+    scales_buffer: Optional[torch.Tensor] = None,
 ) -> SagePreparedScales:
-    """Allocate a plan's prepared scale buffer and compile its prepare launch.
+    """Bind or allocate a plan's prepared scale buffer and compile its prepare launch.
 
     The prepare launch takes the attention launch's ``enable_pdl``.
     """
@@ -155,6 +158,7 @@ def build_context_sage_state(
         device=geometry.device,
         device_index=geometry.device_index,
         enable_pdl=enable_pdl,
+        scales_buffer=scales_buffer,
     )
 
 

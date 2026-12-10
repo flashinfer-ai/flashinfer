@@ -7,6 +7,8 @@ import os
 import pytest
 import torch
 
+from ._sm120_prerequisites import runtime_prerequisite_reason
+
 
 def _packed_e2m1(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
     return torch.randint(
@@ -125,6 +127,10 @@ def test_sm120_nvfp4_single_rank_replay_and_outer_cuda_graph() -> None:
         pytest.skip("needs CUDA")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         pytest.skip("single-rank test")
+
+    reason = runtime_prerequisite_reason(torch.cuda.current_device())
+    if reason:
+        pytest.skip("Unsupported MegaMoE integration environment: " + reason)
 
     problem = _problem(0, 1, tokens=16, capacity=16)
     layer = _make_layer(0, 1, problem)
@@ -706,6 +712,10 @@ def test_sm120_nvfp4_explicit_workspace_handles_and_output_view():
         pytest.skip("needs CUDA")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         pytest.skip("single-rank test")
+    reason = runtime_prerequisite_reason(torch.cuda.current_device())
+    if reason:
+        pytest.skip("Unsupported MegaMoE integration environment: " + reason)
+
     problem = _problem(0, 1, tokens=16, capacity=16)
     layer = _make_layer(0, 1, problem)
     graphs = []

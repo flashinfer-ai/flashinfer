@@ -341,7 +341,9 @@ def test_the_cuts_of_record_and_the_near_start_rule_agree(gate_shift, monkeypatc
     launch = loader.prefill_v6_launch(
         cu, num_heads=H, num_householder=N_HH, sm_count=sm, arch=arch
     )
-    assert launch.split and launch.flags == loader.V6_FLAG_RECORD_CUTS
+    assert launch.split and launch.flags == (
+        loader.V6_FLAG_RECORD_CUTS | loader.V6_FLAG_E2_PROBE
+    )
     inputs = _inputs(lengths, H, [1] * 4 + [0], seed=17, gate_shift=gate_shift)
     out, state = _call(inputs, "cake")
     ref_out, ref_state = _call(inputs, "cudnn")
@@ -690,6 +692,52 @@ def test_the_split_workspace_is_resident_and_left_zero():
         held = _resident(stream)[0].data_ptr()
 
 
+def test_the_tensormap_workspace_is_resident():
+    """Eager launches of batches of growing and shrinking grids on one stream take the stream's resident tensormap
+    workspace (the same buffer once it fits every grid, the same view for the same grid) and give bit for bit the
+    output and state of the same call on a fresh workspace."""
+    stream = torch.cuda.current_stream(_device())
+    key = (_device().index or 0, stream.cuda_stream)
+    batches = [
+        (10, [8192]),
+        (20, [1] * 15 + [4085]),
+        (40, [8192]),
+        (24, [4096]),
+        (80, [4096]),
+    ]
+    runs = [
+        _inputs(lengths, H, [1] * len(lengths), seed=90 + i, gate_shift=4.0)
+        for i, (H, lengths) in enumerate(batches)
+    ]
+    fresh = []
+    for inputs in runs:
+        backend._TMAP_WS_EAGER.clear()
+        fresh.append(_call(inputs, "cake"))
+        torch.cuda.synchronize()
+    backend._TMAP_WS_EAGER.clear()
+    held, views = None, {}
+    for sweep in range(2):
+        for i, inputs in enumerate(runs):
+            got = _call(inputs, "cake")
+            torch.cuda.synchronize()
+            assert torch.equal(got[0], fresh[i][0]), f"batch {i}: output"
+            assert torch.equal(got[1], fresh[i][1]), f"batch {i}: state"
+            if key not in backend._TMAP_WS_EAGER:
+                continue  # a routed call (ZX ROUTE) takes the route's buffers
+            buf, kept = backend._TMAP_WS_EAGER[key]
+            if sweep == 1:
+                # the first sweep took the buffer and a view for every grid: the second takes the same ones
+                assert buf.data_ptr() == held, f"batch {i}: the workspace was replaced"
+                assert all(views[n] is v for n, v in kept.items()), (
+                    f"batch {i}: a new view"
+                )
+        assert key in backend._TMAP_WS_EAGER, (
+            "no eager launch took the resident workspace"
+        )
+        held = backend._TMAP_WS_EAGER[key][0].data_ptr()
+        views = dict(backend._TMAP_WS_EAGER[key][1])
+
+
 def test_split_workspaces_of_streams_and_graphs_are_their_own():
     """Two streams run split batches concurrently (no synchronization between them) while a graph captured on a third
     stream replays: each stream has its own resident workspace, the capture took its stream's warmed one (an eager
@@ -957,20 +1005,12 @@ def _e2_probe_pick(gates, launch):
     guard_at = 4 * count + grid + 1
     at = guard_at + w[guard_at] + 2
     wsw, k, forced, rs, win = w[at : at + 5]
-    # the table carries the probe (its words, the launch flag) iff every slow-gate row starts its sequence (a
-    # whole-sequence table), wsw is not 0 and the probe's load model can force: of E2_SHAPES the whole-sequence
-    # tables of H 80 (a slow-gate row's CTA also holds another head's plan rows), not that of H 24 (no slow-head set
-    # but every head makes its per-head layout slower than the forced one); any other table four zero words: no
-    # window, its own rows
-    whole = all(
-        w[4 * i + 2] == 0
-        for i in range(count)
-        if w[4 * i + 1] >> loader.E2_KIND_SHIFT == loader.E2_KIND_SLOW
-    )
+    # the table carries the probe (its words, the launch flag) iff wsw is not 0 and the probe's load model can force:
+    # of E2_SHAPES every dual table except H 24 (where no slow-head set but every head makes its per-head layout
+    # slower than the forced one); any other table four zero words: no window, its own rows
     probed = bool(launch.flags & loader.V6_FLAG_E2_PROBE)
-    assert probed == (whole and wsw != 0 and gates.shape[1] == 80), (
+    assert probed == (wsw != 0 and gates.shape[1] != 24), (
         probed,
-        whole,
         wsw,
         gates.shape[1],
     )
@@ -1112,9 +1152,8 @@ def test_the_slow_gate_probe_runs_the_layout_its_window_picks(
     first half of every sequence and slow on the second (time-varying gates: the window sees fast gates) -> unprobed;
     slow then fast (the window sees slow gates) -> force; one head slow throughout, and slow gates with a fast first
     half on the first heads and a fast second half on the others (the last heads slow in the window) -> the layout of
-    the probe's load model (``_e2_probe_pick``). A table without the probe (some slow-gate row cuts its sequence, or
-    its load model cannot force: the whole-sequence class of H 24) runs each head's own rows in every case. All match
-    cuDNN."""
+    the probe's load model (``_e2_probe_pick``). A table whose load model cannot force (the whole-sequence class of
+    H 24) carries no probe and runs each head's own rows in every case. All match cuDNN."""
     launch = _e2_band(lengths, H, monkeypatch)
     fast = _inputs(lengths, H, with_state, seed=43, gate_shift=2.0)
     slow = _inputs(lengths, H, with_state, seed=43, gate_shift=6.0)
@@ -1406,3 +1445,221 @@ def test_qk_l2norm_in_kernel_captures_into_a_graph():
     torch.cuda.synchronize()
     eager_out, eager_state = _call(inputs, "cake", use_qk_l2norm_in_kernel=True)
     assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+
+
+@needs_cudnn
+@pytest.mark.parametrize(
+    "mode,state_dtype,use_l2norm",
+    [
+        ("dense", torch.float32, False),
+        ("dense", torch.float32, True),
+        ("dense", torch.bfloat16, False),
+        ("pool_inplace", torch.float32, False),
+        ("pool_disjoint", torch.float32, True),
+        ("pool_inplace", torch.bfloat16, False),
+        ("pool_inplace", torch.bfloat16, True),
+    ],
+    ids=[
+        "dense_fp32",
+        "dense_fp32_l2norm",
+        "dense_bf16",
+        "pool_fp32_inplace",
+        "pool_fp32_disjoint_l2norm",
+        "pool_bf16_inplace",
+        "pool_bf16_inplace_l2norm",
+    ],
+)
+def test_auto_routes_qualified_calls_to_cake_bitwise(
+    monkeypatch, mode, state_dtype, use_l2norm
+):
+    """On SM100 / SM103, ``backend="auto"`` with ``cu_seqlens_cpu`` routes qualified dense, state-pool and
+    in-kernel L2-norm calls to Cake: bitwise equal to ``backend="cake"`` and within tolerance of ``backend="cudnn"``."""
+    import flashinfer.cudnn as cudnn_mod
+
+    lengths, H = [1, 1, 1024], 8
+    inputs = _inputs(lengths, H, [1, 1, 0], seed=301 + int(use_l2norm))
+    if use_l2norm:
+        inputs = _raw_qk(inputs, seed=302)
+    device = _device()
+
+    extra: dict = {
+        "cu_seqlens_cpu": inputs["cu_seqlens_cpu"],
+        "output_final_state": True,
+        "use_qk_l2norm_in_kernel": use_l2norm,
+    }
+    base = {k: v for k, v in inputs.items() if k != "cu_seqlens_cpu"}
+
+    if mode == "dense":
+        init = inputs["initial_state"].to(state_dtype).contiguous()
+
+        def run(bname):
+            out_s = torch.empty_like(init)
+            return chunk_gated_delta_product(
+                **{**base, "initial_state": init},
+                output_state=out_s,
+                backend=bname,
+                **extra,
+            )
+
+    else:
+        n_pool = 7
+        slot_stride = H * V * K + 16
+        gen = torch.Generator(device=device).manual_seed(303)
+        raw = (
+            0.1 * torch.randn(n_pool * slot_stride, generator=gen, device=device)
+        ).to(state_dtype)
+        slots = torch.tensor([5, 2, 4], dtype=torch.int32, device=device)
+
+        def run(bname):
+            init_p = raw.clone().as_strided(
+                (n_pool, H, V, K), (slot_stride, V * K, K, 1)
+            )
+            out_p = (
+                init_p
+                if mode == "pool_inplace"
+                else torch.zeros_like(raw).as_strided(
+                    (n_pool, H, V, K), (slot_stride, V * K, K, 1)
+                )
+            )
+            return chunk_gated_delta_product(
+                **{**base, "initial_state": init_p},
+                output_state=out_p,
+                state_indices=slots,
+                backend=bname,
+                **extra,
+            )
+
+    ref_out, ref_state = run("cudnn")
+    cake_out, cake_state = run("cake")
+
+    called: list[str] = []
+    orig_cake = backend.cake_chunk_gated_delta_product
+
+    def spy_cake(*a, **kw):
+        called.append("cake")
+        return orig_cake(*a, **kw)
+
+    monkeypatch.setattr(backend, "cake_chunk_gated_delta_product", spy_cake)
+    monkeypatch.setattr(
+        cudnn_mod,
+        "cudnn_chunk_gated_delta_product",
+        lambda *a, **kw: pytest.fail("qualified auto call must not reach cuDNN"),
+    )
+    auto_out, auto_state = run("auto")
+    assert called == ["cake"]
+    assert torch.equal(auto_out, cake_out) and torch.equal(auto_state, cake_state)
+    _check_close("auto output vs cudnn", auto_out, ref_out, lengths)
+    _check_close("auto state vs cudnn", auto_state, ref_state, lengths)
+
+
+@needs_cudnn
+def test_auto_falls_back_to_cudnn_when_unqualified(monkeypatch):
+    """Calls omitting ``cu_seqlens_cpu`` or outside Cake's qualified contract stay on cuDNN, including dense BF16
+    ``initial_state`` without ``output_state`` (whose return dtype stays bfloat16)."""
+    import flashinfer.cudnn as cudnn_mod
+
+    lengths, H = [128, 64], 4
+    inputs = _inputs(lengths, H, [1, 1], seed=401)
+    base = {k: v for k, v in inputs.items() if k != "cu_seqlens_cpu"}
+    host = inputs["cu_seqlens_cpu"]
+
+    called: list[str] = []
+    orig_cudnn = cudnn_mod.cudnn_chunk_gated_delta_product
+
+    def spy_cudnn(*a, **kw):
+        called.append("cudnn")
+        return orig_cudnn(*a, **kw)
+
+    monkeypatch.setattr(cudnn_mod, "cudnn_chunk_gated_delta_product", spy_cudnn)
+    monkeypatch.setattr(
+        backend,
+        "cake_chunk_gated_delta_product",
+        lambda *a, **kw: pytest.fail("unqualified auto call must not reach Cake"),
+    )
+
+    # 1. Missing cu_seqlens_cpu
+    chunk_gated_delta_product(**base, output_final_state=True, backend="auto")
+    # 2. Both g and beta omitted
+    chunk_gated_delta_product(
+        **{**base, "g": None, "beta": None},
+        cu_seqlens_cpu=host,
+        output_final_state=True,
+        backend="auto",
+    )
+    # 3. FP16 activations
+    half = {k: base[k].to(torch.float16) for k in ("q", "k", "v")}
+    chunk_gated_delta_product(
+        **{**base, **half},
+        cu_seqlens_cpu=host,
+        output_final_state=True,
+        backend="auto",
+    )
+    # 4. Dense BF16 initial_state with output_state=None keeps bfloat16 return dtype
+    _, bf16_state = chunk_gated_delta_product(
+        **{**base, "initial_state": base["initial_state"].to(torch.bfloat16)},
+        cu_seqlens_cpu=host,
+        output_final_state=True,
+        backend="auto",
+    )
+    assert bf16_state.dtype == torch.bfloat16
+    # 5. num_householder != 3
+    inputs_n2 = _inputs(lengths, H, [1, 1], seed=402, n=2)
+    base_n2 = {k: v for k, v in inputs_n2.items() if k != "cu_seqlens_cpu"}
+    chunk_gated_delta_product(
+        **base_n2,
+        cu_seqlens_cpu=inputs_n2["cu_seqlens_cpu"],
+        output_final_state=True,
+        backend="auto",
+    )
+    assert len(called) == 5
+
+
+@needs_cudnn
+@pytest.mark.parametrize("with_cu_cpu", [True, False], ids=["cake_auto", "cudnn_auto"])
+def test_auto_cuda_graph_capture_is_consistent(with_cu_cpu):
+    """Warm-up and CUDA graph capture under ``backend="auto"`` stay on the same backend: Cake with
+    ``cu_seqlens_cpu`` (zero D2H sync) and cuDNN without it."""
+    lengths, H = [1, 1, 1024], 8
+    inputs = _inputs(lengths, H, [1, 1, 0], seed=501)
+    base = {k: v for k, v in inputs.items() if k != "cu_seqlens_cpu"}
+    extra = {"cu_seqlens_cpu": inputs["cu_seqlens_cpu"]} if with_cu_cpu else {}
+    out = torch.empty(sum(lengths), H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.empty(len(lengths), H, V, K, dtype=torch.float32, device=_device())
+
+    def invoke():
+        return chunk_gated_delta_product(
+            **base,
+            output=out,
+            output_state=state,
+            output_final_state=True,
+            backend="auto",
+            **extra,
+        )
+
+    stream = torch.cuda.Stream(device=_device())
+    stream.wait_stream(torch.cuda.current_stream(_device()))
+    with torch.cuda.stream(stream):
+        invoke()
+    stream.synchronize()
+    eager_out, eager_state = out.clone(), state.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        invoke()
+
+    out.fill_(float("nan"))
+    state.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+    if with_cu_cpu:
+        old_sync = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            invoke()
+        finally:
+            torch.cuda.set_sync_debug_mode(old_sync)
+        torch.cuda.synchronize()
+    expected_backend = "cake" if with_cu_cpu else "cudnn"
+    ref_out, ref_state = _call(inputs, expected_backend)
+    assert torch.equal(out, ref_out) and torch.equal(state, ref_state)

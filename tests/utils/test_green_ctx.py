@@ -255,6 +255,7 @@ def test_locality_domain_helpers_accept_unindexed_device():
     assert t.sum().item() == t.numel()
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_split_by_locality_domain_on_non_current_device():
     """Streams of a device other than the current one belong to that device."""
     if torch.cuda.device_count() < 2:

@@ -2659,6 +2659,7 @@ def cute_dsl_fused_moe(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             swap_ab=swap_ab,
+            use_cuda_graph=autotune_use_cuda_graph or swap_ab,
         )
         runners = [runner]
         inputs = [

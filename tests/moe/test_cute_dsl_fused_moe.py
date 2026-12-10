@@ -762,19 +762,31 @@ def test_localized_runner_uses_shard_shapes_and_separate_cache_key():
     )
 
 
-def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
-    from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoERunner
+@pytest.mark.parametrize(
+    "runner_name",
+    ["CuteDslFusedMoERunner", "CuteDslFusedMoEW4A16Runner"],
+)
+def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning(runner_name: str):
+    from flashinfer.fused_moe.cute_dsl.tuner import (
+        CuteDslFusedMoERunner,
+        CuteDslFusedMoEW4A16Runner,
+    )
 
     kwargs = dict(
-        forward_impl=lambda **kwargs: None,
         num_experts=8,
         top_k=2,
         num_local_experts=8,
     )
-    default_runner = CuteDslFusedMoERunner(**kwargs)
-    swap_ab_runner = CuteDslFusedMoERunner(**kwargs, swap_ab=True)
-    swap_ab_eager = CuteDslFusedMoERunner(**kwargs, swap_ab=True, use_cuda_graph=False)
-    explicit_cg = CuteDslFusedMoERunner(**kwargs, swap_ab=False, use_cuda_graph=True)
+    if runner_name == "CuteDslFusedMoERunner":
+        runner_cls = CuteDslFusedMoERunner
+        kwargs["forward_impl"] = lambda **kwargs: None
+    else:
+        runner_cls = CuteDslFusedMoEW4A16Runner
+
+    default_runner = runner_cls(**kwargs)
+    swap_ab_runner = runner_cls(**kwargs, swap_ab=True)
+    swap_ab_eager = runner_cls(**kwargs, swap_ab=True, use_cuda_graph=False)
+    explicit_cg = runner_cls(**kwargs, swap_ab=False, use_cuda_graph=True)
 
     assert not default_runner.use_cuda_graph
     assert not default_runner.tuning_config.use_cuda_graph
@@ -793,6 +805,82 @@ def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
 
     assert explicit_cg.use_cuda_graph
     assert explicit_cg.tuning_config.use_cuda_graph
+    assert explicit_cg.get_cache_key_extras([]) != default_runner.get_cache_key_extras(
+        []
+    )
+    assert hash(explicit_cg) != hash(default_runner)
+
+
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("autotune_use_cuda_graph", [False, True])
+def test_w4a16_cuda_graph_autotune_forwarding(
+    monkeypatch, swap_ab: bool, autotune_use_cuda_graph: bool
+):
+    from flashinfer.fused_moe.cute_dsl import fused_moe as fused_moe_module
+    from flashinfer.fused_moe import prepare as prepare_module
+
+    monkeypatch.setattr(
+        fused_moe_module, "_require_cute_dsl_arch_for", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        prepare_module, "_cute_dsl_gated_weight_group_size", lambda *a, **k: 16
+    )
+
+    created = []
+
+    class RecordingW4A16Runner:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            self.tuning_config = object()
+
+        def __call__(self, inputs, **kwargs):
+            return inputs[-1]
+
+    class StubTuner:
+        is_tuning_mode = False
+
+        def choose_one(self, op_name, runners, tuning_config, inputs, **kwargs):
+            return runners[0], ("selected",)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fused_moe_module, "CuteDslFusedMoEW4A16Runner", RecordingW4A16Runner)
+        mp.setattr(fused_moe_module.AutoTuner, "get", staticmethod(lambda: StubTuner()))
+
+        fused_moe_module.cute_dsl_fused_moe(
+            x=torch.empty((2, 16), dtype=torch.bfloat16),
+            x_sf=None,
+            token_selected_experts=torch.zeros((2, 1), dtype=torch.int32),
+            token_final_scales=torch.ones((2, 1), dtype=torch.float32),
+            w1_weight=torch.empty((1, 32, 8), dtype=torch.uint8),
+            w1_weight_sf=torch.empty((1, 32, 1), dtype=torch.uint8),
+            w1_alpha=torch.ones(1, dtype=torch.float32),
+            fc2_input_scale=None,
+            w2_weight=torch.empty((1, 16, 8), dtype=torch.uint8),
+            w2_weight_sf=torch.empty((1, 16, 1), dtype=torch.uint8),
+            w2_alpha=torch.ones(1, dtype=torch.float32),
+            num_experts=1,
+            top_k=1,
+            quant_mode="w4a16",
+            swap_ab=swap_ab,
+            autotune_use_cuda_graph=autotune_use_cuda_graph,
+        )
+
+    assert len(created) == 1
+    assert created[0]["use_cuda_graph"] is (autotune_use_cuda_graph or swap_ab)
+
+    wrapper = fused_moe_module.CuteDslMoEWrapper(
+        num_experts=8,
+        top_k=2,
+        hidden_size=16,
+        intermediate_size=16,
+        use_cuda_graph=False,
+        quant_mode="w4a16",
+        swap_ab=swap_ab,
+        device="cpu",
+    )
+    assert wrapper._w4a16_runner is not None
+    assert wrapper._w4a16_runner.use_cuda_graph is swap_ab
+    assert wrapper._w4a16_runner.tuning_config.use_cuda_graph is swap_ab
 
 
 def test_localized_runner_injects_localized_execution_resources():
@@ -4115,6 +4203,88 @@ class TestCuteDslMoEWrapper:
         )
 
         _assert_moe_quant_mode_reference(result, ref_output, quant_mode)
+
+    @pytest.mark.parametrize("quant_mode", ["w4a4", "w4a16"])
+    def test_wrapper_swap_ab_with_autotune(self, quant_mode: str):
+        """Test SwapAB wrapper API with autotune (CUDA-graph cold-L2 replay)."""
+        if is_sm107():
+            pytest.skip("swap_ab requires Blackwell SM100 or SM103")
+        from flashinfer import CuteDslMoEWrapper, autotune
+        from flashinfer.autotuner import AutoTuner
+
+        num_tokens, hidden_size, intermediate_size = 256, 256, 512
+        num_experts, top_k = 256, 2
+
+        tensors = create_moe_tensors(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_local_experts=num_experts,
+            top_k=top_k,
+            swap_ab=True,
+        )
+        api_inputs, reference_inputs = _prepare_moe_quant_mode_inputs(
+            tensors, quant_mode
+        )
+
+        moe = CuteDslMoEWrapper(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            use_cuda_graph=False,
+            activation_type=ActivationType.Swiglu,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            use_fused_finalize=_use_fused_finalize_for_quant_mode(
+                quant_mode, swap_ab=True
+            ),
+            quant_mode=quant_mode,
+            swap_ab=True,
+        )
+        runner = moe._w4a16_runner if quant_mode == "w4a16" else moe._runner
+        assert runner is not None
+        assert runner.use_cuda_graph
+        assert runner.tuning_config.use_cuda_graph
+
+        AutoTuner.get().clear_cache()
+        with autotune(True):
+            result = moe.run(
+                token_selected_experts=tensors["token_selected_experts"],
+                token_final_scales=tensors["token_final_scales"],
+                w1_weight=tensors["w1_weight"],
+                w1_weight_sf=tensors["w1_weight_sf"],
+                w1_alpha=tensors["w1_alpha"],
+                w2_weight=tensors["w2_weight"],
+                w2_weight_sf=tensors["w2_weight_sf"],
+                w2_alpha=tensors["w2_alpha"],
+                **api_inputs,
+            )
+
+        assert result.shape == (num_tokens, hidden_size)
+        assert not torch.isnan(result).any()
+
+        ref_output = _compute_moe_quant_mode_reference(
+            tensors,
+            quant_mode,
+            swap_ab=True,
+            token_selected_experts=tensors["token_selected_experts"],
+            token_final_scales=tensors["token_final_scales"],
+            num_tokens=num_tokens,
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation_type=ActivationType.Swiglu,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            **reference_inputs,
+        )
+
+        _assert_moe_quant_mode_reference(result, ref_output, quant_mode, swap_ab=True)
 
     def test_cuda_graph_wrapper_lifetime_before_autotune(self):
         """Dropped CUDA graph wrappers should not wait for cyclic GC."""
