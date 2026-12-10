@@ -1431,17 +1431,55 @@ values it was verified with:
   dispatch warps without `dedup_dispatch` or 4 dispatch warps with it;
 - M256 N32 K128 tile with the FC1 store offload: one CTA per cluster, 2 or 4
   dispatch warps, no `dedup_dispatch`;
+- M256 N32 K256 tile with the FC1 store offload: one CTA per cluster, 1 or 2
+  dispatch warps, no `dedup_dispatch`;
 - M256 N80 K256 tile: two CTAs per cluster, folded producer warps (one
-  dispatch warp, no FC1 store offload), no `dedup_dispatch`; NVFP4 only with
-  `nvfp4_fc1_k256_overlap` off and without the scale ring.
+  dispatch warp, no FC1 store offload), no `dedup_dispatch`.
+
+NVFP4 builds it on the K256 tiles only with `nvfp4_fc1_k256_overlap` off and
+without the scale ring.
 
 On any other layout or option value the kernel is unchanged. The effective
 tactic reports the field as requested, not whether the kernel built the row
 store: its normalized form carries `fc2_row_store: false` only after an
 explicit opt-out, so applying or caching an effective tactic never changes the
-request. No default table or tuning candidate names the field, so their
-identities and the cache provenance are unchanged; cached tactics and the
-per-bucket defaults below were measured with the per-token-group stores.
+request. The two EP4 defaults on the M256 N32 K256 tile (129..256 tokens, MXFP4
+and NVFP4) carry `fc2_row_store: false`, so admitting that tile does not change
+their kernels; the other October per-bucket defaults below were also measured
+with the per-token-group stores.
+
+The decode-form fields are optional like the pull fields above (omitted at
+their default) and leave every output byte unchanged. A kernel layout that
+cannot take a field is built without it; the effective tactic reports these
+fields as requested.
+
+| field | default | effect |
+|---|---|---|
+| `solo_dispatch_preamble` | `false` | CTA 0 alone prepares the dispatch, pushes the counts and passes the first NVLink barrier; the other CTAs wait at a one-sided gate, so the launch does not need every SM at its start. Workspaces up to 64 tokens and at most 13 preparation passes, `ceil(capacity / ((32 // top_k) * active_dispatch_warps))` (top-10 with one dispatch warp: up to 39 tokens); not with `warpgroup_reg_budget`. |
+| `early_cta_exit` | `false` | Every CTA but CTA 0 returns after its roles; CTA 0 runs the cross-rank tail. Workspaces up to 128 tokens. |
+| `warpgroup_reg_budget` | `null` | `[math, producers, dispatch]` registers per thread of the unfolded layout (e.g. `[184, 96, 48]`; multiples of 8, math 128..256, the others 24..128, `8 * math + 4 * producers + 4 * dispatch <= 2048`) in place of the fitted warpgroup plan, with the FC1 store offload as requested; `null` keeps the fitted plan. |
+| `k128_mainloop_prefetch` | `true` | Load the next K128 stage while the current WGMMAs run (N64 / N72 / N80 tiles); off in the Qwen3.8 8192-token entry, as measured. With `warpgroup_reg_budget` it is built up to 1024 tokens per rank only. |
+| `skip_empty_epilogue` | `false` | Skip FC1 store chunks of a task without a valid token (MXFP4, K128 tiles). |
+| `dispatch_choose_unroll` | `-1` | `0`: the row choose of the serial pull is one run-time loop. |
+| `dispatch_count_loop` | `false` | The count push of CTA 0 is one run-time loop. Built only on the non-zero count push (not with `dedup_dispatch`) and when that push takes 2 to 31 passes, `ceil(experts / (32 * active_dispatch_warps))` over the experts of all ranks. |
+| `tail_width_select` | `false` | A task whose valid tokens fit 8 or 16 runs FC1 and FC2 with that WGMMA token width (MXFP4, M256 N32 K128 tile). |
+| `dispatch_count_exchange` | `false` | The send-count atomics of the dispatch preparation are issued back to back instead of one per store. Workspaces up to 64 tokens, N8 / N16 / N32 tiles, not with the solo preamble. |
+
+The solo preamble, the early exit and the count exchange need more than one
+rank on one node, the unfolded layout with the FC1 store offload, one
+scheduler stage, the serial dispatch pull on the full pull buffer, epilogue
+token-back without `dedup_dispatch`, grouped token-back or tail pairs, and
+static load balance with a 2x1 cluster or `atomic_counter` with a 1x1 cluster.
+
+The MXFP4 / NVFP4 kernels use, wherever the layout takes each part: one
+NVLink barrier in the kernel tail (more than one rank on one node; CTA 0
+clears the shared count prefix before it signals), lane-parallel reads of the
+expert counts by the scheduler and, up to 64 experts per rank with pull batch
+1, by the dispatch pull, and a count push that writes only non-zero counts (not
+with `dedup_dispatch`). Every MXFP4 / NVFP4 kernel therefore differs from the
+previous version (`MXFP4_OPTIMIZATION_VERSION` v5: both tuning caches
+re-tune); all ranks of a fleet run the same FlashInfer build, as before. FP8
+kernels are unchanged.
 
 Untuned launches use per-bucket defaults measured on H200 with
 block-permutation routing in October 2026
@@ -1479,6 +1517,37 @@ the same row rule as MXFP4. Against their N64 tiles that measured 0.61x at
 at 8192, 16384 and 32768 tokens (N80); capacities with equal tile counts,
 such as 2048 and 4096 tokens, keep N64. The tail-pair candidates are still
 derived from the legacy table.
+
+`_FUSED_DEFAULTS` has three more tables, selected in November 2026 in 8 x H200
+serving runs (they are registered under the block-permutation profile), for
+Qwen3.8 (2560 / 640 / 512 experts / top-10), DeepSeek-V4-Pro (7168 / 3072 /
+384 / top-6) and DeepSeek-V4-Flash (4096 / 2048 / 256 / top-6) at 8 ranks.
+They yield to the shared FP4 defaults: a workspace in a bucket those serve
+(DeepSeek-V4-Pro at 8 ranks: 65..128 tokens) takes the shared entry, for MXFP4
+and NVFP4.
+Their keys are the workspace capacities they ran at, not the token buckets: a
+workspace takes the entry of the smallest key at or above its capacity, and
+`MoEEpMegaLayer.default_workspace_capacities` returns the keys. A capacity
+above the largest key (512 for DeepSeek-V4-Pro, 8192 for the other two) takes
+that key's entry; the entries were tuned at the keys, not above them. NVFP4
+takes the same entries with lockstep scales (`NVFP4_EP8_OVERRIDES` lists the
+differences) at `nvfp4_kperm=64`, its default; with another K order it does
+not take them and `default_workspace_capacities` returns `None`. NV autotuning
+does not measure them, so a winner it caches replaces them.
+The DeepSeek-V4-Pro 512 entry sets `compact_pull_buffer`, and NVFP4 sets
+`nvfp4_lut_replicas` to 1 in the three DeepSeek-V4-Pro entries (H200 kernel
+timing in December 2026, same output bytes).
+
+NVFP4 uses one LUT replica at capacities 32, 48, 160, and 8192 for Qwen3.8
+and at capacities 8, 32, 48, and 128 for DeepSeek-V4-Flash. Both models use
+two replicas at capacity 1024. At capacity 8192, DeepSeek-V4-Flash uses
+the compact pull buffer and four LUT replicas.
+
+With `dedup_dispatch` (the Qwen3.8 8192 entry, and any tactic that names it)
+the MXFP4 / NVFP4 kernels interleave an expert's pool rows across the source
+ranks (stripe width 1), build the route table on all dispatch warps and store
+the scale words lane-parallel (same output bytes); the INT4 kernels keep the
+serial form.
 
 Online `knobs="auto"` and offline `flashinfer.moe_ep.tune` use the same
 `hopper_mxfp4_candidates` list. The default public scorer takes

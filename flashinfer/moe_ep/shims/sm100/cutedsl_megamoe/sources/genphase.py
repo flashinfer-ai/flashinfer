@@ -120,10 +120,12 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
                 f"Restart Python with CUTE_DSL_ARCH={target} before importing CuTe DSL."
             )
 
-    def __init__(self, config: Sm100GenphaseMoeConfig, *, process_group=None) -> None:
+    def __init__(
+        self, config: Sm100GenphaseMoeConfig, *, process_group=None, _prepared=None
+    ) -> None:
         if not isinstance(config, Sm100GenphaseMoeConfig):
             raise TypeError("Blackwell GenPhase requires Sm100GenphaseMoeConfig.")
-        super().__init__(config, process_group=process_group)
+        super().__init__(config, process_group=process_group, _prepared=_prepared)
 
     def retune(self, knobs) -> None:
         """Collectively replace kernel storage before capture, preserving I/O views.
@@ -138,6 +140,10 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
 
         def prepare_replacement():
             comm.ensure_not_capturing("Blackwell GenPhase retune")
+            if self._shared_scratch:
+                raise RuntimeError(
+                    "cannot retune a Blackwell workspace with shared scratch"
+                )
             if self._destroyed or self._tuning_state.graph_captured:
                 raise RuntimeError("cannot retune a destroyed or captured workspace")
             if not is_valid_sm100_genphase_knobs(knobs, self.config):

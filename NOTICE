@@ -38,6 +38,11 @@ revision, the per-file digests and the declared patches are listed in that direc
 VENDOR_MANIFEST.json.
 Source: https://github.com/NVIDIA/cudnn-frontend/tree/6b21be0e01ffe408c62399b4381d88639c06ddcd
 
+The DeCo attention kernels (flashinfer/cute_dsl/attention/deco_attention/) are DeCo-Attention (arXiv 2611.32035)
+from NVIDIA TensorRT-LLM, Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, under Apache-2.0, copied unchanged but
+for one logger import. Commit and the edit: that directory's PROVENANCE.md.
+Source: https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77/tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention
+
 The SM120 DSA indexer's single-CTA decode selection
 (flashinfer/experimental/sm120_dsa_indexer/csrc/decode_select_row.cuh) is
 adapted from SGLang's DeepSeek-V4 top-k (TopKRegister and
@@ -59,3 +64,10 @@ fork revision is be2582ffe69b5e7d61c3bc9bf7a5316bc48261f9.
 Copyright (c) 2025 DeepSeek, under the MIT License (LICENSE.deepep.txt).
 Original project: https://github.com/deepseek-ai/DeepEP
 Source provenance and adaptation notes: include/flashinfer/comm/rdma_moe_alltoall/VENDOR.md
+
+The persistent block-scaled grouped GEMM of the specialized SM103 FP8 MoE prefill
+path (flashinfer/fused_moe/cute_dsl/blackwell/fp8_block_scale_moe_prefill.py) is
+adapted from the CUTLASS CuTe DSL Blackwell blockwise contiguous grouped GEMM example,
+Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES, under the BSD-3-Clause
+License (licenses/LICENSE.cutlass.txt).
+Source: https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/blackwell/blockwise_gemm

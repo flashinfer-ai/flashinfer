@@ -264,6 +264,31 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/reference_fp8bs.py",
         ),
     ),
+    # the GDN class's step, span and stash kernels: their own sources and the mode's fp primitives
+    "batch_invariant_gdn": (
+        {
+            "batch_invariant/gdn/step.py",
+            "batch_invariant/gdn/ptx.py",
+            "batch_invariant/gdn/cute_ext.py",
+            "batch_invariant/fp_interface/cute.py",
+            "batch_invariant/fp_interface/term.py",
+            "batch_invariant/jit.py",
+            "gdn_kernels/device_target.py",
+        },
+        (
+            "batch_invariant/gdn/pool.py",
+            "batch_invariant/gdn/spec.py",
+            "batch_invariant/gdn/classes.py",
+            "batch_invariant/gdn/train.py",
+            "batch_invariant/gdn/api.py",
+            "batch_invariant/kda/",
+            "batch_invariant/sampling/",
+            "batch_invariant/quantization/",
+            "attention/",
+            "gemm/",
+            "fused_moe/",
+        ),
+    ),
     # the NVFP4 MoE classes' row-mapped quantizer: the quantization kernel sources and nothing of the GEMM or MoE bodies
     "batch_invariant_moe_nvfp4_quant": (
         {

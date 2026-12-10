@@ -52,6 +52,13 @@ from .cascade import (
 from .cascade import merge_state as merge_state
 from .cascade import merge_state_in_place as merge_state_in_place
 from .cascade import merge_states as merge_states
+from .cake_deco_fp8_attention import (
+    DecoFP8AttentionRunner as DecoFP8AttentionRunner,
+)
+from .cake_deco_fp8_attention import (
+    deco_fp8_attention_workspace_bytes as deco_fp8_attention_workspace_bytes,
+)
+from .prefill import deco_fp8_attention as deco_fp8_attention
 from .cake_fmha import (
     cake_batch_context_with_kv_cache as cake_batch_context_with_kv_cache,
 )
@@ -402,6 +409,11 @@ from .topk import top_k_page_table_transform as top_k_page_table_transform
 from .topk import top_k_ragged_transform as top_k_ragged_transform
 from .topk import TopKTieBreak as TopKTieBreak
 from .topk_varlen.topk_varlen import top_k_varlen as top_k_varlen
+from .deco import DecoAttentionOperands as DecoAttentionOperands
+from .deco import deco_attention as deco_attention
+from .deco import deco_attention_prepare as deco_attention_prepare
+from .deco import deco_attention_run as deco_attention_run
+from .deco import deco_attention_workspace_size as deco_attention_workspace_size
 from .sparse import BlockSparseAttentionWrapper as BlockSparseAttentionWrapper
 from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,

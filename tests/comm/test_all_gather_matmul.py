@@ -25,6 +25,7 @@ import torch.multiprocessing as mp
 
 from flashinfer.comm import all_gather_matmul
 from flashinfer.utils import get_compute_capability
+from tests.comm.test_helpers.distributed import gpu_cases
 
 HID = 8192
 OUT_HID = 2048
@@ -74,6 +75,7 @@ def unit_test(rank: int, world_size: int, port: int, dtype: torch.dtype):
     dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.skipif(
     torch.cuda.device_count() < 2,
     reason="Tests require at least 2 CUDA devices",
@@ -83,9 +85,10 @@ def unit_test(rank: int, world_size: int, port: int, dtype: torch.dtype):
     reason="Tests runs only on SM90+ devices",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_all_gather_matmul(dtype: torch.dtype):
+def test_all_gather_matmul(world_size, dtype: torch.dtype):
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires {world_size} GPUs")
     port = random.randint(30000, 60000)
-    world_size = torch.cuda.device_count()
     mp.spawn(unit_test, args=(world_size, port, dtype), nprocs=world_size, join=True)
 
 

@@ -1,7 +1,7 @@
 """Multi-rank smoke + correctness tests for MoEEpMegaLayer (sm90_bf16_bf16_bf16_pull_cutedsl).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm90_pull_bf16_mega_multirank.py -v -m "gpu_4 and arch_hopper"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm90_pull_bf16_mega_multirank.py -v -m "gpu_resources and arch_hopper"
 
 Requires Hopper (exactly sm_90), >=4 GPUs, and CuTeDSL runtime deps
 (``nvidia-cutlass-dsl[cu13]``, ``nvshmem4py-cu13``).  Kernels ship in-tree under
@@ -542,7 +542,7 @@ def _run_mega_layer(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_bf16_mega_layer_matches_reference():
     """MoEEpMegaLayer (sm90_bf16_bf16_bf16_pull_cutedsl), default heuristic geometry."""
@@ -557,7 +557,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_bf16_mega_layer_swap_ab_matches_reference():
     """Swap-AB geometry (manual-mode default (256, 32, 64) token-N tile)."""
@@ -572,7 +572,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_swap_ab_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "token_back_mode", ["reuse_dispatch_warps", "standalone_warps"]
@@ -602,7 +602,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_token_back_matches_reference(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "rank_dedup,fc1_weight_layout",
@@ -634,7 +634,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_rank_dedup_and_layout(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("active_dispatch_warps", [2, 4])
 def test_moe_ep_sm90_pull_bf16_mega_layer_active_dispatch_warps(active_dispatch_warps):
@@ -661,7 +661,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_active_dispatch_warps(active_dispatch_
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_ep_sm90_pull_bf16_mega_layer_fold_producer_warps(swap_ab):
@@ -687,7 +687,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_fold_producer_warps(swap_ab):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("cluster_shape_mnk", [(1, 1, 1), (2, 2, 1)])
 def test_moe_ep_sm90_pull_bf16_mega_layer_coop_n256(cluster_shape_mnk):
@@ -717,7 +717,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_coop_n256(cluster_shape_mnk):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "case",
@@ -776,7 +776,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_heuristic_rows(case):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "case",
@@ -831,7 +831,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_tail_split_pairs(case):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
     "case",
@@ -865,7 +865,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_swapab_token_tile_8(case):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_bf16_mega_layer_prestaged_inputs_matches_reference():
     """``quantize_input=False``: pre-staged bf16 activations, ``scales=None``."""
@@ -880,7 +880,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_prestaged_inputs_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("in_kernel_fc2_reduce", [False, True])
 def test_moe_ep_sm90_pull_bf16_mega_layer_zero_token_rank(in_kernel_fc2_reduce):
@@ -1006,7 +1006,7 @@ def _run_frontend_direct_zero_token_rank(rank, world_size, *, in_kernel_fc2_redu
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("in_kernel_fc2_reduce", [False, True])
 def test_moe_ep_sm90_pull_bf16_frontend_direct_zero_token_rank(in_kernel_fc2_reduce):
@@ -1027,7 +1027,7 @@ def test_moe_ep_sm90_pull_bf16_frontend_direct_zero_token_rank(in_kernel_fc2_red
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_bf16_mega_layer_in_kernel_fc2_reduce():
     """In-flight top-k combine (``in_kernel_fc2_reduce=True``) for SM90 BF16.
@@ -1381,7 +1381,7 @@ def _run_mega_torch_oracle(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_ep_sm90_pull_bf16_mega_multirank_deterministic(swap_ab):
@@ -1403,7 +1403,7 @@ def test_moe_ep_sm90_pull_bf16_mega_multirank_deterministic(swap_ab):
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_ep_sm90_pull_bf16_mega_multirank_torch_oracle(swap_ab):
@@ -1458,7 +1458,7 @@ def test_sm90_pull_bf16_mega_kernel_is_registered():
     assert kernel.kernel_name() == "sm90_bf16_bf16_bf16_pull_cutedsl"
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_ep_sm90_pull_bf16_mega_multirank_generate_c(swap_ab):
@@ -1473,7 +1473,7 @@ def test_moe_ep_sm90_pull_bf16_mega_multirank_generate_c(swap_ab):
     _run_mega_torch_oracle(rank, world_size, swap_ab=swap_ab, generate_c=True)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_ep_sm90_pull_bf16_mega_multirank_generate_c_shrinking_routing(swap_ab):
