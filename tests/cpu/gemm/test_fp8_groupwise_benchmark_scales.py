@@ -432,3 +432,51 @@ def test_benchmark_masked_grouped_gemm_deepgemm_partial_tiles(
     assert seen_scale_shapes == [
         ((group_size, max_m, _cdiv(k, 128)), (group_size, _cdiv(n, 128), _cdiv(k, 128)))
     ]
+
+
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+def test_group_gemm_fp8_nt_groupwise_validates_ceil_scale_shapes(
+    monkeypatch, scale_major_mode
+):
+    from flashinfer.gemm import gemm_base
+
+    called = []
+
+    class _DummyMod:
+        def group_gemm_fp8_nt_groupwise(self, *args):
+            called.append(args)
+
+    monkeypatch.setattr(
+        gemm_base, "_get_stream_cache_buf", lambda name, size, dev: torch.empty(0)
+    )
+    monkeypatch.setattr(gemm_base, "is_sm12x_supported", lambda _dev: False)
+    monkeypatch.setattr(gemm_base, "is_sm100a_supported", lambda _dev: True)
+    monkeypatch.setattr(gemm_base, "get_gemm_sm100_module", lambda: _DummyMod())
+
+    group_size, cum_m, n, k = 2, 128, 192, 128
+    a = torch.zeros((cum_m, k), dtype=torch.float8_e4m3fn)
+    b = torch.zeros((group_size, n, k), dtype=torch.float8_e4m3fn)
+    m_indptr = torch.tensor([0, 64, 128], dtype=torch.int32)
+    a_scale = (
+        torch.ones((1, cum_m), dtype=torch.float32)
+        if scale_major_mode == "MN"
+        else torch.ones((cum_m, 1), dtype=torch.float32)
+    )
+    # Floor-divided (2, 1, 1) must be rejected before launch
+    bad_b_scale = torch.ones((group_size, 1, 1), dtype=torch.float32)
+    with pytest.raises(ValueError, match="b_scale shape mismatch"):
+        gemm_base.group_gemm_fp8_nt_groupwise(
+            a, b, a_scale, bad_b_scale, m_indptr, scale_major_mode=scale_major_mode
+        )
+    assert not called
+
+    # Ceil-divided shape passes validation and dispatches
+    good_b_scale = (
+        torch.ones((group_size, 1, 2), dtype=torch.float32)
+        if scale_major_mode == "MN"
+        else torch.ones((group_size, 2, 1), dtype=torch.float32)
+    )
+    gemm_base.group_gemm_fp8_nt_groupwise(
+        a, b, a_scale, good_b_scale, m_indptr, scale_major_mode=scale_major_mode
+    )
+    assert len(called) == 1
