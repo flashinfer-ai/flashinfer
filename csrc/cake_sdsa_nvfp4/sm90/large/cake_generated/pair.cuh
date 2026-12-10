@@ -855,6 +855,8 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
                     dpage = bt[bt_row + (long long)(p0 >> 6)];
                 }
             }
+            // All conversion warps must read sList[0] before any warp rewrites it.
+            asm volatile("barrier.sync 1, 256;" ::: "memory");
             #pragma unroll 1
             for (int k0 = 0; k0 < 16; k0 += 8) {
                 int pg[8];
