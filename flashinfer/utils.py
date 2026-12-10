@@ -333,6 +333,16 @@ _stream_cache_buf: Dict[Tuple[str, torch.device, int], torch.Tensor] = {}
 _stream_cache_mem_pools: Dict[int, torch.cuda.MemPool] = {}
 
 
+def _supports_private_mem_pool() -> bool:
+    """Whether ``torch.cuda.MemPool()`` works with the active CUDA allocator.
+
+    The ``cudaMallocAsync`` backend has no private pools and its ``MemPool()``
+    raises (flashinfer-ai/flashinfer#10623). Not cached: callers query it only
+    on the slow path that creates a pool or buffer.
+    """
+    return torch.cuda.memory.get_allocator_backend() != "cudaMallocAsync"
+
+
 def _get_stream_cache_buf(
     name: str, num_bytes: int, device: torch.device, zero_init: bool = False
 ) -> torch.Tensor:
@@ -364,11 +374,16 @@ def _get_stream_cache_buf(
     if buf is None or buf.size(0) < num_bytes:
         if buf is not None:
             _cache_buf_retired.append(buf)
-        pool = _stream_cache_mem_pools.get(index)
-        if pool is None:
-            with torch.cuda.device(index):
-                pool = _stream_cache_mem_pools[index] = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(pool, device=index):
+        pool_ctx: contextlib.AbstractContextManager = contextlib.nullcontext()
+        # cudaMallocAsync has no private pools, so there is none to keep the
+        # buffer out of; allocate it directly.
+        if _supports_private_mem_pool():
+            pool = _stream_cache_mem_pools.get(index)
+            if pool is None:
+                with torch.cuda.device(index):
+                    pool = _stream_cache_mem_pools[index] = torch.cuda.MemPool()
+            pool_ctx = torch.cuda.use_mem_pool(pool, device=index)
+        with pool_ctx:
             if zero_init:
                 buf = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
             else:
