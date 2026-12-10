@@ -1177,57 +1177,57 @@ def mxfp4_quantize_cute_dsl(
     # On GPUs with few SMs (DGX Spark), 4T/SF's coalesced access is needed.
     use_4t = num_sm <= _LOW_SM_THRESHOLD
 
-    # Get or compile kernel (device-independent)
-    kernel_fn, block_unit = _get_compiled_kernel_mxfp4(
-        is_bfloat16, k, sf_layout, enable_pdl, use_4t
-    )
-
-    if sf_layout == SF_LAYOUT_LINEAR:
-        total_sf_blocks = m * num_sf_blocks_per_row
-        scale_output_size = total_sf_blocks
-
-        sf_blocks_per_tb = block_unit
-        num_blocks = min(
-            (total_sf_blocks + sf_blocks_per_tb - 1) // sf_blocks_per_tb,
-            target_grid,
+    with torch.cuda.device(input.device):
+        kernel_fn, block_unit = _get_compiled_kernel_mxfp4(
+            is_bfloat16, k, sf_layout, enable_pdl, use_4t
         )
 
-        fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
-        scale_output = torch.empty(
-            scale_output_size, dtype=torch.uint8, device=input.device
-        )
+        if sf_layout == SF_LAYOUT_LINEAR:
+            total_sf_blocks = m * num_sf_blocks_per_row
+            scale_output_size = total_sf_blocks
 
-        kernel_fn(input, fp4_output, scale_output, m, total_sf_blocks, num_blocks)
-    else:
-        scale_output_size = padded_m * padded_sf_cols
-
-        use_tile = (
-            is_sm107
-            and sf_layout == SF_LAYOUT_128x4
-            and _use_sm107_tile128x4(m, k, input.element_size())
-        )
-        if use_tile:
-            # SM107 only: 128-row tiles with shared-memory-staged scales.
-            kernel_fn, col_tiles = _get_compiled_kernel_mxfp4_tile128x4(
-                is_bfloat16, k, enable_pdl, _TILE128X4_COL_GROUPS
-            )
+            sf_blocks_per_tb = block_unit
             num_blocks = min(
-                (padded_m // ROW_TILE_SIZE) * col_tiles,
-                num_sm * _TILE128X4_BLOCKS_PER_SM,
-            )
-        else:
-            rows_per_block = block_unit
-            num_blocks = min(
-                (padded_m + rows_per_block - 1) // rows_per_block,
+                (total_sf_blocks + sf_blocks_per_tb - 1) // sf_blocks_per_tb,
                 target_grid,
             )
 
-        fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
-        scale_output = torch.empty(
-            scale_output_size, dtype=torch.uint8, device=input.device
-        )
+            fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
+            scale_output = torch.empty(
+                scale_output_size, dtype=torch.uint8, device=input.device
+            )
 
-        kernel_fn(input, fp4_output, scale_output, m, padded_m, num_blocks)
+            kernel_fn(input, fp4_output, scale_output, m, total_sf_blocks, num_blocks)
+        else:
+            scale_output_size = padded_m * padded_sf_cols
+
+            use_tile = (
+                is_sm107
+                and sf_layout == SF_LAYOUT_128x4
+                and _use_sm107_tile128x4(m, k, input.element_size())
+            )
+            if use_tile:
+                # SM107 only: 128-row tiles with shared-memory-staged scales.
+                kernel_fn, col_tiles = _get_compiled_kernel_mxfp4_tile128x4(
+                    is_bfloat16, k, enable_pdl, _TILE128X4_COL_GROUPS
+                )
+                num_blocks = min(
+                    (padded_m // ROW_TILE_SIZE) * col_tiles,
+                    num_sm * _TILE128X4_BLOCKS_PER_SM,
+                )
+            else:
+                rows_per_block = block_unit
+                num_blocks = min(
+                    (padded_m + rows_per_block - 1) // rows_per_block,
+                    target_grid,
+                )
+
+            fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
+            scale_output = torch.empty(
+                scale_output_size, dtype=torch.uint8, device=input.device
+            )
+
+            kernel_fn(input, fp4_output, scale_output, m, padded_m, num_blocks)
 
     scale_output = scale_output.reshape(padded_m, padded_sf_cols)
 

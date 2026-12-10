@@ -3016,12 +3016,40 @@ def test_fp4_quantize_non_current_device():
             is_sf_swizzled_layout=True,
             backend="cuda",
         )
+        ref_nvfp4_wrap = nvfp4_quantize(
+            x, gs, sfLayout=SfLayout.layout_128x4, backend="cuda"
+        )
+        ref_mxfp4_wrap = mxfp4_quantize(
+            x, sfLayout=SfLayout.layout_128x4, backend="cuda"
+        )
+        ref_pt_wrap = nvfp4_quantize(
+            x,
+            gs,
+            sfLayout=SfLayout.layout_128x4,
+            per_token_activation=True,
+            backend="cuda",
+        )
         ref_pt = module.nvfp4_quant_and_per_token_scale_sm100(
             x, 1.0, None, SfLayout.layout_128x4.value
         )
         ref_batched = nvfp4_batched_quantize(bx, bgs)
         ref_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
         ref_interleave = block_scale_interleave(raw_sf)
+        has_cute = _is_cute_dsl_available()
+        if has_cute:
+            ref_nvfp4_cute = nvfp4_quantize(
+                x, gs, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+            )
+            ref_mxfp4_cute = mxfp4_quantize(
+                x, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+            )
+            ref_pt_cute = nvfp4_quantize(
+                x,
+                gs,
+                sfLayout=SfLayout.layout_128x4,
+                per_token_activation=True,
+                backend="cute-dsl",
+            )
 
     non_default_stream = torch.cuda.Stream(device=dev1)
     for stream_ctx in (
@@ -3045,27 +3073,82 @@ def test_fp4_quantize_non_current_device():
                 is_sf_swizzled_layout=True,
                 backend="cuda",
             )
+            got_nvfp4_wrap = nvfp4_quantize(
+                x, gs, sfLayout=SfLayout.layout_128x4, backend="cuda"
+            )
+            got_mxfp4_wrap = mxfp4_quantize(
+                x, sfLayout=SfLayout.layout_128x4, backend="cuda"
+            )
+            got_pt_wrap = nvfp4_quantize(
+                x,
+                gs,
+                sfLayout=SfLayout.layout_128x4,
+                per_token_activation=True,
+                backend="cuda",
+            )
             got_pt = module.nvfp4_quant_and_per_token_scale_sm100(
                 x, 1.0, None, SfLayout.layout_128x4.value
             )
             got_batched = nvfp4_batched_quantize(bx, bgs)
             got_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
             got_interleave = block_scale_interleave(raw_sf)
+            if has_cute:
+                got_nvfp4_cute = nvfp4_quantize(
+                    x, gs, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+                )
+                got_mxfp4_cute = mxfp4_quantize(
+                    x, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+                )
+                got_pt_cute = nvfp4_quantize(
+                    x,
+                    gs,
+                    sfLayout=SfLayout.layout_128x4,
+                    per_token_activation=True,
+                    backend="cute-dsl",
+                )
 
         torch.cuda.synchronize(0)
         torch.cuda.synchronize(1)
 
-        for got_tuple, ref_tuple in (
+        pairs = [
             (got_nvfp4, ref_nvfp4),
             (got_mxfp4, ref_mxfp4),
+            (got_nvfp4_wrap, ref_nvfp4_wrap),
+            (got_mxfp4_wrap, ref_mxfp4_wrap),
+            (got_pt_wrap, ref_pt_wrap),
             (got_pt, ref_pt),
             (got_batched, ref_batched),
             (got_experts, ref_experts),
             ((got_interleave,), (ref_interleave,)),
-        ):
+        ]
+        if has_cute:
+            pairs.extend(
+                [
+                    (got_nvfp4_cute, ref_nvfp4_cute),
+                    (got_mxfp4_cute, ref_mxfp4_cute),
+                    (got_pt_cute, ref_pt_cute),
+                ]
+            )
+        for got_tuple, ref_tuple in pairs:
             for g, r in zip(got_tuple, ref_tuple, strict=True):
                 assert g.device == dev1
                 assert torch.equal(g.view(torch.uint8), r.view(torch.uint8))
+
+    # Verify the launch actually uses dev1's active non-default stream (not stream 0).
+    delayed_gs = torch.full_like(gs, gs.item() / 4)
+    torch.cuda.synchronize(1)
+    with torch.cuda.stream(non_default_stream), torch.cuda.device(0):
+        late_store(delayed_gs, gs.item())
+        stream_q, stream_sf = nvfp4_quantize(
+            x,
+            delayed_gs,
+            sfLayout=SfLayout.layout_128x4,
+            enable_pdl=False,
+            backend="cuda",
+        )
+    non_default_stream.synchronize()
+    assert torch.equal(stream_q.view(torch.uint8), ref_nvfp4_wrap[0].view(torch.uint8))
+    assert torch.equal(stream_sf.view(torch.uint8), ref_nvfp4_wrap[1].view(torch.uint8))
 
     with torch.cuda.device(0), pytest.raises((RuntimeError, ValueError)):
         module.fp4_quantize_sm100(x, gs.to("cuda:0"))

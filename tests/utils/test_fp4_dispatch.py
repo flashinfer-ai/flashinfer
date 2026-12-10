@@ -167,7 +167,7 @@ def test_fp8_recipe_validation_before_unsupported_arch(
         _quantize(name, x, backend, kwargs)
 
     if legacy_cuda_env:
-        capability_query.assert_called_once_with(torch.device("cuda:0"))
+        capability_query.assert_called_once_with(x.device)
     else:
         capability_query.assert_not_called()
     copy.assert_not_called()
@@ -204,9 +204,7 @@ def test_unsupported_quantizer_arch_rejected_before_backend(
     monkeypatch, capability, backend, name, kwargs
 ):
     device = torch.device("cuda:3")
-    monkeypatch.setattr(
-        torch.cuda, "current_device", lambda: 0 if name == "fp4_quantize" else 3
-    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     x = SimpleNamespace(device=device, shape=(2, 32), is_cuda=True)
     capability_query = Mock(
         side_effect=lambda queried: capability if queried == device else (10, 0)
@@ -298,9 +296,8 @@ _WRAPPER_CASES = [
 
 
 def _wrapper_target(name, backend):
-    return torch.device(
-        "cuda:3" if name == "mxfp4_quantize" and backend == "cute-dsl" else "cuda:0"
-    )
+    del name, backend
+    return torch.device("cuda:3")
 
 
 @pytest.mark.cpu_only
@@ -335,7 +332,7 @@ def test_wrapper_preserves_supported_launch_device(monkeypatch, name, backend, k
     monkeypatch.setattr(fp4, "get_compute_capability", capability_query)
     monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
     x = SimpleNamespace(device=torch.device("cuda:3"), is_cuda=True)
-    x.cuda = Mock(return_value=SimpleNamespace(device=torch.device("cuda:0")))
+    x.cuda = Mock(side_effect=AssertionError("CUDA input must not be copied"))
     backend_call = Mock(side_effect=_BackendReached)
     monkeypatch.setattr(fp4, "fp4_quantize", backend_call)
     monkeypatch.setattr(fp4, "get_fp4_quantization_module", backend_call)

@@ -1661,6 +1661,17 @@ def shuffle_matrix_sf_a(
     return block_scale_interleave(w_shuffled)
 
 
+def _quantize_target_device(a: torch.Tensor) -> torch.device:
+    dev = getattr(a, "device", None)
+    if isinstance(dev, torch.device) and dev.type == "cuda":
+        return dev
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+def _as_cuda(a: torch.Tensor) -> torch.Tensor:
+    return a if getattr(a, "is_cuda", False) else a.cuda()
+
+
 @flashinfer_api(trace=nvfp4_quantize_trace)
 def nvfp4_quantize(
     a,
@@ -1855,7 +1866,7 @@ def nvfp4_quantize(
 
     if backend in ("cuda", "cute-dsl"):
         _check_block_scale_quantization_support(
-            torch.device("cuda", torch.cuda.current_device()), "nvfp4_quantize"
+            _quantize_target_device(a), "nvfp4_quantize"
         )
 
     if per_token_activation:
@@ -1872,9 +1883,9 @@ def nvfp4_quantize(
             # Free: this path already materialized the scale on the host above.
             if nvfp4_4over6_is_explicit and isinstance(a_global_sf, torch.Tensor):
                 _check_per_token_global_scale(scale_inv, nvfp4_4over6_config)
-            a_cuda = a.cuda()
+            a_cuda = _as_cuda(a)
             expanded_idx_to_permuted_idx_cuda = (
-                expanded_idx_to_permuted_idx.cuda()
+                expanded_idx_to_permuted_idx.to(device=a_cuda.device)
                 if expanded_idx_to_permuted_idx is not None
                 else None
             )
@@ -1912,12 +1923,8 @@ def nvfp4_quantize(
             # Device-tensor scales remain unchecked: reading them would add a
             # stream synchronization and be illegal under CUDA graph capture.
             a_fp4, a_sf, per_token_scale = nvfp4_quantize_per_token_cute_dsl(
-                a.cuda(),
-                (
-                    a_global_sf.cuda()
-                    if isinstance(a_global_sf, torch.Tensor)
-                    else a_global_sf
-                ),
+                _as_cuda(a),
+                a_global_sf,
                 sf_layout=_sf_layout_map[sf_layout],
                 enable_pdl=enable_pdl,
                 out_scale=out_scale,
@@ -1949,7 +1956,7 @@ def nvfp4_quantize(
 
             warn_experimental_backend_once("nvfp4_quantize", "cake")
             a_fp4, a_sf, per_token_scale = _cake_nvfp4_quantize_per_token(
-                a.cuda(),
+                _as_cuda(a),
                 a_global_sf,
                 out_scale=out_scale,
                 enable_pdl=enable_pdl,
@@ -1971,8 +1978,8 @@ def nvfp4_quantize(
         # is a public boundary that resolves for itself, and only an explicit
         # recipe makes fp8 input an error there.
         a_fp4, a_sf = fp4_quantize(
-            a.cuda(),
-            a_global_sf.cuda(),
+            _as_cuda(a),
+            a_global_sf,
             sf_vec_size,
             sf_use_ue8m0=False,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
@@ -2007,7 +2014,7 @@ def nvfp4_quantize(
             sf_layout_int = _sf_layout_map[sfLayout]
 
         a_fp4, a_sf = nvfp4_quantize_cute_dsl(
-            a.cuda(),
+            _as_cuda(a),
             a_global_sf,
             sf_layout=sf_layout_int,
             enable_pdl=enable_pdl,
@@ -2113,12 +2120,9 @@ def mxfp4_quantize(
     if backend == "auto":
         backend = "cuda"
     if backend in ("cuda", "cute-dsl"):
-        device = (
-            torch.device("cuda", torch.cuda.current_device())
-            if backend == "cuda"
-            else a.device
+        _check_block_scale_quantization_support(
+            _quantize_target_device(a), "mxfp4_quantize"
         )
-        _check_block_scale_quantization_support(device, "mxfp4_quantize")
     if backend == "cute-dsl":
         from ..cute_dsl import is_cute_dsl_available
 
@@ -2141,18 +2145,19 @@ def mxfp4_quantize(
         }
 
         return mxfp4_quantize_cute_dsl(
-            a, sf_layout=_sf_layout_map[sfLayout], enable_pdl=enable_pdl
+            _as_cuda(a), sf_layout=_sf_layout_map[sfLayout], enable_pdl=enable_pdl
         )
     elif backend == "cuda":
         is_sf_swizzled_layout = sfLayout != SfLayout.layout_linear
         is_sf_8x4_layout = sfLayout == SfLayout.layout_8x4
         a_fp4, a_sf = fp4_quantize(
-            a.cuda(),
+            _as_cuda(a),
             global_scale=None,
             sf_vec_size=32,
             sf_use_ue8m0=True,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             is_sf_8x4_layout=is_sf_8x4_layout,
+            enable_pdl=enable_pdl,
         )
         return a_fp4, a_sf
     else:
