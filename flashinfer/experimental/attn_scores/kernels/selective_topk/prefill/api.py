@@ -88,6 +88,22 @@ def _row_sampling_policy(
     )
 
 
+def _dense_route_max_keys(top_k):
+    """Largest physical key count served by the dense route for a large top_k.
+
+    Measured on B200 (H64 FP8, FP32 logits, Q 1024..8192), dense route time over
+    sampled route time:
+
+        top_k  4096: 0.84-0.99 at 2.5-3 K keys, 0.99-1.05 at 4 K
+        top_k  8192: 0.95-0.98 at 2.5 K keys,   1.01-1.04 at 3 K
+        top_k 16384: 1.02 at 2.5 K keys,        1.08-1.10 at 3 K
+
+    The crossover follows the dense top-k backend (top_k_varlen), so re-measure
+    when that gains a faster path for these top_k values.
+    """
+    return 2 * top_k + 4096
+
+
 class ThrowawayTopK:
     """Prepare prefill stages over device bounds supplied by the caller.
 
@@ -125,14 +141,15 @@ class ThrowawayTopK:
         _request_kv=None,
         deterministic=False,
         sort=False,
+        _prefix_rows=False,
     ):
         self.deterministic = deterministic
         self.sort = sort
         self.pdl = bool(pdl)
         if phase != "prefill":
             raise ValueError("this backend implements prefill")
-        if top_k not in (512, 1024, 2048):
-            raise ValueError("top_k must be 512, 1024, or 2048")
+        if top_k not in (512, 1024, 2048, 4096, 8192, 16384):
+            raise ValueError("top_k must be 512, 1024, 2048, 4096, 8192, or 16384")
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError("unsupported logits dtype")
         self.qkv_dtype = (
@@ -167,10 +184,50 @@ class ThrowawayTopK:
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"
+        # top_k above 2048 on the generic H64 FP8 path.
+        #
+        # Dense route (n <= 2 * top_k + 4096, FP32 logits): once K is a
+        # large fraction of the keys, 8-byte candidate records outweigh a dense
+        # 4-byte score row, the sampled threshold prunes little and K3 dominates
+        # the K-dependent cost. K2 then stores dense scores and an exact dense
+        # top-k replaces K1's sampling, K3 and K4.
+        #
+        # Sampled route (longer contexts): unchanged kernels, except that K1
+        # publishes -inf for rows barely wider than K instead of sending them
+        # to K4, and K3 keeps a finite histogram range for those rows.
+        large_k = (
+            top_k > 2048
+            and heads == 64
+            and self.qkv_dtype == "fp8"
+            and not (native_bf16 or native_fp16)
+            and not (_filter_config or {}).get("dsv4", False)
+        )
+        # The dense buffer holds m rows of ceil256(n) scores; keep its element
+        # count within the 32-bit offsets of the dense top-k kernels.
+        # The dense top-k selects within the prefix [0, end - start) of a row, so
+        # the route also needs the caller's promise that every row's visible keys
+        # are a prefix (start == 0) or empty (start == end). The single-request
+        # adapter's step metadata publishes exactly that; packed plans and raw
+        # callers may pass any window and keep the sampled route. Its dense top-k
+        # does not prefer smaller indices at the cutoff, so deterministic plans
+        # keep the candidate chain as well.
+        dense_route = (
+            large_k
+            and _prefix_rows
+            and not deterministic
+            and logits_dtype == torch.float32
+            and n <= _dense_route_max_keys(top_k)
+            and m * ((n + 255) // 256 * 256) < 2**31
+        )
+        open_clamped_rank = large_k and not dense_route and not deterministic
+        self.dense_route = dense_route
         # Exhaustive selection stores every key. Native H32/K2048 block-scaled
-        # inputs use sampling to limit FP32 candidate reads.
-        exhaustive = (
-            not (
+        # inputs use sampling to limit FP32 candidate reads. The dense route
+        # reuses that short-domain K1 only to reset per-run state and prepare
+        # the head weights; it never reads a threshold.
+        exhaustive = dense_route or (
+            not open_clamped_rank
+            and not (
                 (native_bf16 or native_fp16)
                 and self.qkv_dtype in ("mxfp4", "mxfp8")
                 and heads == 32
@@ -507,6 +564,9 @@ class ThrowawayTopK:
             candidate_cols = cols
         if policy.get("wide_bf16_candidates"):
             candidate_cols = min(candidate_cols, 4 * top_k)
+        # The dense route publishes no candidates; keep the arena minimal.
+        if dense_route:
+            candidate_cols = 256
         recovery_words = 32 * top_k + 8
         words_per_recovery_row = cols * score_bytes // 8 + recovery_words
         ds41_sample_count, ds41_sample_sigma = _ds41_sampling(
@@ -830,6 +890,12 @@ class ThrowawayTopK:
             else None
         )
         filter_storage = self.block_scores if self.block_scores is not None else dense
+        if dense_route:
+            # One FP32 score per (row, key); half the bytes of the candidate arena
+            # this shape would otherwise allocate.
+            self.dense_scores = empty((m, cols), torch.float32)
+            self.dense_lengths = empty((m,), torch.int32)
+            filter_storage = self.dense_scores
         filter_args = (
             *filter_inputs,
             filter_storage,
@@ -926,6 +992,7 @@ class ThrowawayTopK:
             prepare_filter_weights=prepare_filter_weights,
             native_bf16=native_bf16,
             native_fp16=native_fp16,
+            open_clamped_rank=open_clamped_rank,
             cache_native_weights=short_publisher,
             separate_span_loops=separate_span_loops,
             pair_native_queries=(
@@ -1162,7 +1229,16 @@ class ThrowawayTopK:
                 and n >= 256 * top_k
             )
             else 8,
+            dense_scores=dense_route,
         )
+        if dense_route:
+            self._finish_dense_route(
+                sampler, sample_args, sample_logits, filt, filter_args, starts, ends, top_k
+            )
+            self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+            if sort:
+                self._append_output_sort(n)
+            return
         # Dtype-specific epilogues; every KV length uses the same device code.
         compile_selection = (
             compile_precounted_selector
@@ -1210,6 +1286,8 @@ class ThrowawayTopK:
             if compile_selection is compile_precounted_selector
             else {}
         )
+        if open_clamped_rank and compile_selection is compile_precounted_selector:
+            capacity_policy["open_low"] = True
         if (
             compile_selection is compile_precounted_selector
             and policy.get("ds41")
@@ -1424,6 +1502,50 @@ class ThrowawayTopK:
 
         if sort and not deterministic:
             self._append_output_sort(n)
+
+    def _finish_dense_route(
+        self, sampler, sample_args, sample_logits, filt, filter_args, starts, ends, top_k
+    ):
+        """Stages of the dense route: state reset, dense scoring, dense exact top-k.
+
+        ``top_k_varlen`` is exact and pads rows shorter than top_k with -1, which
+        is the selective output contract. Row lengths are recomputed on device at
+        every run, so plan changes reach a captured graph.
+        """
+        from ......topk_varlen.topk_varlen import top_k_varlen
+
+        # top_k_varlen may route to gvr_2, whose default workspace is tied to the
+        # stream of its first eager call. A wrapper-owned slab keeps the stage
+        # capturable on any stream, whichever backend auto resolves to.
+        from ......topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+
+        self.dense_topk_workspace = torch.zeros(
+            workspace_bytes(), device=self.output.device, dtype=torch.uint8
+        ).view(torch.int32)
+        workspace = {"gvr2_workspace": self.dense_topk_workspace}
+
+        def dense_topk(scores, row_starts, row_ends, lengths, out):
+            torch.sub(row_ends, row_starts, out=lengths)
+            top_k_varlen(
+                scores,
+                lengths,
+                top_k,
+                next_n=1,
+                compress_ratio=1,
+                backend="auto",
+                return_values=False,
+                out_indices=out,
+                workspace=workspace,
+            )
+
+        topk_args = (self.dense_scores, starts, ends, self.dense_lengths, self.output)
+        self.stages = [
+            ("K1", KernelLaunch(sampler, testing.JitArguments(*sample_args), sample_logits)),
+            ("K2", KernelLaunch(filt, testing.JitArguments(*filter_args), self.dense_scores)),
+            # Named K3 so the pool rebinding in the public adapter leaves it alone:
+            # it takes no K or scale argument.
+            ("K3", KernelLaunch(dense_topk, testing.JitArguments(*topk_args), self.dense_scores)),
+        ]
 
     def _append_output_sort(self, capacity):
         from .deterministic import compile_output_sort

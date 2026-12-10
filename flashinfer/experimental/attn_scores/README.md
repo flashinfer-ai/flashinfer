@@ -4,8 +4,8 @@
 It uses `backend="cutedsl"`, the only supported backend.
 
 Selective prefill accepts
-H4/H32/H64, D128, TopK 512/1024/2048, compression ratio 1, 2 or 4, and FP8,
-MXFP8 or MXFP4 inputs. Full-domain prefill supports packed requests with up to
+H4/H32/H64, D128, TopK 512/1024/2048/4096/8192/16384, compression ratio 1, 2
+or 4, and FP8, MXFP8 or MXFP4 inputs. Full-domain prefill supports packed requests with up to
 1,048,576 keys per request after pooling. Each request may contribute any number
 of Q rows within its capacity, including zero or one. There is no dedicated
 decode backend. Candidate consumption
@@ -34,6 +34,25 @@ of FP32/FP16/BF16 logits storage. `relu_strict` uses FP32 head accumulation. The
 MXFP4, and `relu_strict` for MXFP8. Candidate publication and consumption
 default to `relu_strict` and reject explicit `relu_fast`. MXFP8 also rejects
 `relu_fast`.
+
+TopK above 2048 has no named model policy. On the single-request H64 FP8
+path it is routed by the physical key count N of the wrapper (`num_keys`):
+
+- N <= 2 TopK + 4096 with FP32 logits and without `deterministic`: the
+  filter stores dense FP32 scores and `top_k_varlen` selects exactly. With
+  TopK a large fraction of the keys a sampled threshold prunes little, so
+  this route skips sampling, candidate records and recovery, and holds one
+  FP32 score per (query row, key) instead of the candidate arena.
+- longer contexts, half-precision logits and packed plans: the sampled chain.
+  Outside the native half-precision math modes, rows barely wider than TopK
+  are selected in place instead of through recovery.
+
+H4/H32 and block-scaled inputs run the generic sampled chain for these TopK
+values. They are exact but not tuned. Measured on B200 with FP8 inputs and
+TopK 8192, relative to `fp8_paged_mqa_logits` followed by `top_k_varlen`:
+H32 is about 0.9x at N = 2 TopK and ahead from about 4 TopK keys; H4 stays
+behind (0.5x at N = 2 TopK, 0.7x at N = 8 TopK), so prefer the full route for
+H4 at these TopK values.
 
 Fast mode requires finite weights, either zero or at least `2**-125` in
 magnitude. MXFP4 scale bytes must be at most 159. The plan checks these
@@ -156,7 +175,7 @@ positions in the candidate table.
 Calling `FP8MQATopKWrapper` is explicit opt-in and emits `ExperimentalWarning`.
 It is not chosen by automatic routing; this API accepts `backend="cutedsl"`,
 not `backend="auto"`. It supports packed prefill on SM100/SM103, H4/H32/H64,
-D128, TopK 512/1024/2048, and compression ratios 1, 2 or 4. The full-domain
+D128, TopK 512/1024/2048/4096/8192/16384, and compression ratios 1, 2 or 4. The full-domain
 capacity limit is 1,048,576 keys per request after pooling; candidate consumption allows
 an additional `max_chunk_size` keys in the source pool. A table produced by this
 wrapper is limited to the publisher capacity. A consumer can also use an externally

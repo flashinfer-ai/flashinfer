@@ -120,8 +120,10 @@ class _CapacitySelectiveTopKPlan:
             )
         if weights_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("cutedsl weights_dtype must be float32 or bfloat16")
-        if top_k not in (512, 1024, 2048):
-            raise ValueError("backend='cutedsl' supports top_k=512/1024/2048")
+        if top_k not in (512, 1024, 2048, 4096, 8192, 16384):
+            raise ValueError(
+                "backend='cutedsl' supports top_k=512/1024/2048/4096/8192/16384"
+            )
         from .indexer_config import resolve_model_config
 
         model_config = resolve_model_config(
@@ -452,6 +454,12 @@ class _CapacitySelectiveTopKPlan:
                         ),
                         # Validate live rows/scales on replay; capacity padding is inactive.
                         _validate_numerics=False,
+                        # Single-request step metadata publishes start = 0 for live
+                        # rows and start = end for inactive ones; packed plans start
+                        # each row at its request's offset.
+                        _prefix_rows=not (
+                            self._supports_packed or self._candidate_capacity
+                        ),
                         _kv_base_pointers=self._packed_kv_addresses,
                         _request_kv=self._request_kv,
                         _local_ends=self._state.row_ends

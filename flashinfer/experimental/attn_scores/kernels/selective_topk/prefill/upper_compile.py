@@ -49,6 +49,7 @@ def compile_sampler(
     inline_extrema=False,
     async_gather=False,
     prepare_filter_weights=False,
+    open_clamped_rank=False,
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -226,6 +227,11 @@ def compile_sampler(
         attrs.update(num_epi_subtiles=1 if heads == 4 else 4)
     if block_fp8:
         attrs.update(input_dtype=cutlass.Float8E4M3FN, num_q_stages=2)
+    # Large top_k: publish -inf for rows whose proposal rank clamps to the sample count.
+    if open_clamped_rank:
+        if qkv != "fp8" or heads != 64 or dsv4 or exhaustive:
+            raise ValueError("open_clamped_rank requires the sampled H64 FP8 path")
+        attrs.update(open_clamped_rank=True)
     weight_dtype = DTYPES[signature[4 if qkv == "mxfp4" else 3][0]]
     if weight_dtype == cutlass.BFloat16:
         if qkv == "mxfp4":

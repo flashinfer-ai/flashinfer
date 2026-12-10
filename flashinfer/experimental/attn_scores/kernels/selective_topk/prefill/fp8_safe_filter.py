@@ -185,6 +185,7 @@ class FP8PrefillMQALogitsKernel:
         h4_fast: bool = False,
         static_main_loop: bool = False,
         monotone_starts: bool = False,
+        dense_scores: bool = False,
     ):
         self.pdl = bool(pdl)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
@@ -230,6 +231,19 @@ class FP8PrefillMQALogitsKernel:
         self.mode, self.top_k, self.capacity = mode, top_k, capacity
         self.splits, self.packed = splits, packed
         self.offsets32 = offsets32
+        # Dense short-context route for large top_k: store every visible score
+        # at its key column instead of compacting (score, index) candidates.
+        # With K a large fraction of the keys a dense FP32 row is smaller than
+        # the candidate records, needs no sampled threshold, and feeds a dense
+        # exact top-k. The epilogue loses its ballot and cursor work.
+        assert not dense_scores or (
+            num_heads == 64
+            and output_dtype == cutlass.Float32
+            and splits == 1
+            and not packed
+            and not (native_bf16 or native_fp16)
+        )
+        self.dense_scores = bool(dense_scores)
         self.dsv4_direct_sync = dsv4_direct_sync
         self.dsv4_full_tiles = dsv4_full_tiles
         self.dsv4_aligned_k = dsv4_aligned_k
@@ -1731,45 +1745,53 @@ class FP8PrefillMQALogitsKernel:
                         ):
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
                             if kv_idx % 2 == 0:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
+                                if cutlass.const_expr(self.dense_scores):
+                                    if valid:
+                                        mLogits[outrow, kv_pos] = dense_score(score)
+                                else:
+                                    cursor_even = publish_bank(
+                                        score,
+                                        valid,
+                                        tau,
+                                        0,
+                                        kv_pos,
+                                        cursor_even,
+                                        bank_rows,
+                                        self.output_dtype,
+                                        pred_store=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                        raw_half=self.dsv4_cast,
+                                        pro_raw_packed=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                    )
                             else:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
+                                if cutlass.const_expr(self.dense_scores):
+                                    if valid:
+                                        mLogits[outrow, kv_pos] = dense_score(score)
+                                else:
+                                    cursor_even = publish_bank(
+                                        score,
+                                        valid,
+                                        tau,
+                                        0,
+                                        kv_pos,
+                                        cursor_even,
+                                        bank_rows,
+                                        self.output_dtype,
+                                        pred_store=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                        raw_half=self.dsv4_cast,
+                                        pro_raw_packed=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                    )
                         kv_idx = kv_idx + 1
                     if cutlass.const_expr(self.dsv4_full_tiles):
                         while (kv_idx < num_kv) & (kv_idx * 128 < kv_start):
@@ -1905,45 +1927,53 @@ class FP8PrefillMQALogitsKernel:
                             ):
                                 valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
                                 if kv_idx % 2 == 0:
-                                    cursor_even = publish_bank(
-                                        score,
-                                        valid,
-                                        tau,
-                                        0,
-                                        kv_pos,
-                                        cursor_even,
-                                        bank_rows,
-                                        self.output_dtype,
-                                        pred_store=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                        raw_half=self.dsv4_cast,
-                                        pro_raw_packed=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                    )
+                                    if cutlass.const_expr(self.dense_scores):
+                                        if valid:
+                                            mLogits[outrow, kv_pos] = dense_score(score)
+                                    else:
+                                        cursor_even = publish_bank(
+                                            score,
+                                            valid,
+                                            tau,
+                                            0,
+                                            kv_pos,
+                                            cursor_even,
+                                            bank_rows,
+                                            self.output_dtype,
+                                            pred_store=(
+                                                self.pro_packed_store
+                                                and bank_rows.element_type == cutlass.Int32
+                                            ),
+                                            raw_half=self.dsv4_cast,
+                                            pro_raw_packed=(
+                                                self.pro_packed_store
+                                                and bank_rows.element_type == cutlass.Int32
+                                            ),
+                                        )
                                 else:
-                                    cursor_even = publish_bank(
-                                        score,
-                                        valid,
-                                        tau,
-                                        0,
-                                        kv_pos,
-                                        cursor_even,
-                                        bank_rows,
-                                        self.output_dtype,
-                                        pred_store=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                        raw_half=self.dsv4_cast,
-                                        pro_raw_packed=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                    )
+                                    if cutlass.const_expr(self.dense_scores):
+                                        if valid:
+                                            mLogits[outrow, kv_pos] = dense_score(score)
+                                    else:
+                                        cursor_even = publish_bank(
+                                            score,
+                                            valid,
+                                            tau,
+                                            0,
+                                            kv_pos,
+                                            cursor_even,
+                                            bank_rows,
+                                            self.output_dtype,
+                                            pred_store=(
+                                                self.pro_packed_store
+                                                and bank_rows.element_type == cutlass.Int32
+                                            ),
+                                            raw_half=self.dsv4_cast,
+                                            pro_raw_packed=(
+                                                self.pro_packed_store
+                                                and bank_rows.element_type == cutlass.Int32
+                                            ),
+                                        )
                             kv_idx = kv_idx + 1
                     while (
                         (
@@ -2140,49 +2170,57 @@ class FP8PrefillMQALogitsKernel:
                                             & (kv_pos < kv_end)
                                         )
                                         if cutlass.const_expr(kv_unroll % 2 == 0):
-                                            cursor_even = publish_bank(
-                                                score,
-                                                valid,
-                                                tau,
-                                                0,
-                                                kv_pos,
-                                                cursor_even,
-                                                bank_rows,
-                                                self.output_dtype,
-                                                pred_store=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                                raw_half=self.dsv4_cast,
-                                                pro_raw_packed=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                            )
+                                            if cutlass.const_expr(self.dense_scores):
+                                                if valid:
+                                                    mLogits[outrow, kv_pos] = dense_score(score)
+                                            else:
+                                                cursor_even = publish_bank(
+                                                    score,
+                                                    valid,
+                                                    tau,
+                                                    0,
+                                                    kv_pos,
+                                                    cursor_even,
+                                                    bank_rows,
+                                                    self.output_dtype,
+                                                    pred_store=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                    raw_half=self.dsv4_cast,
+                                                    pro_raw_packed=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                )
                                         else:
-                                            cursor_even = publish_bank(
-                                                score,
-                                                valid,
-                                                tau,
-                                                0,
-                                                kv_pos,
-                                                cursor_even,
-                                                bank_rows,
-                                                self.output_dtype,
-                                                pred_store=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                                raw_half=self.dsv4_cast,
-                                                pro_raw_packed=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                            )
+                                            if cutlass.const_expr(self.dense_scores):
+                                                if valid:
+                                                    mLogits[outrow, kv_pos] = dense_score(score)
+                                            else:
+                                                cursor_even = publish_bank(
+                                                    score,
+                                                    valid,
+                                                    tau,
+                                                    0,
+                                                    kv_pos,
+                                                    cursor_even,
+                                                    bank_rows,
+                                                    self.output_dtype,
+                                                    pred_store=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                    raw_half=self.dsv4_cast,
+                                                    pro_raw_packed=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                )
                                     kv_idx = kv_idx + 1
                             else:
                                 for kv_unroll in cutlass.range_constexpr(16):
@@ -2350,49 +2388,57 @@ class FP8PrefillMQALogitsKernel:
                                             & (kv_pos < kv_end)
                                         )
                                         if cutlass.const_expr(kv_unroll % 2 == 0):
-                                            cursor_even = publish_bank(
-                                                score,
-                                                valid,
-                                                tau,
-                                                0,
-                                                kv_pos,
-                                                cursor_even,
-                                                bank_rows,
-                                                self.output_dtype,
-                                                pred_store=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                                raw_half=self.dsv4_cast,
-                                                pro_raw_packed=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                            )
+                                            if cutlass.const_expr(self.dense_scores):
+                                                if valid:
+                                                    mLogits[outrow, kv_pos] = dense_score(score)
+                                            else:
+                                                cursor_even = publish_bank(
+                                                    score,
+                                                    valid,
+                                                    tau,
+                                                    0,
+                                                    kv_pos,
+                                                    cursor_even,
+                                                    bank_rows,
+                                                    self.output_dtype,
+                                                    pred_store=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                    raw_half=self.dsv4_cast,
+                                                    pro_raw_packed=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                )
                                         else:
-                                            cursor_even = publish_bank(
-                                                score,
-                                                valid,
-                                                tau,
-                                                0,
-                                                kv_pos,
-                                                cursor_even,
-                                                bank_rows,
-                                                self.output_dtype,
-                                                pred_store=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                                raw_half=self.dsv4_cast,
-                                                pro_raw_packed=(
-                                                    self.pro_packed_store
-                                                    and bank_rows.element_type
-                                                    == cutlass.Int32
-                                                ),
-                                            )
+                                            if cutlass.const_expr(self.dense_scores):
+                                                if valid:
+                                                    mLogits[outrow, kv_pos] = dense_score(score)
+                                            else:
+                                                cursor_even = publish_bank(
+                                                    score,
+                                                    valid,
+                                                    tau,
+                                                    0,
+                                                    kv_pos,
+                                                    cursor_even,
+                                                    bank_rows,
+                                                    self.output_dtype,
+                                                    pred_store=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                    raw_half=self.dsv4_cast,
+                                                    pro_raw_packed=(
+                                                        self.pro_packed_store
+                                                        and bank_rows.element_type
+                                                        == cutlass.Int32
+                                                    ),
+                                                )
                                     kv_idx = kv_idx + 1
                         else:
                             for kv_unroll in cutlass.range_constexpr(
@@ -2541,49 +2587,57 @@ class FP8PrefillMQALogitsKernel:
                                         else (kv_pos >= kv_start) & (kv_pos < kv_end)
                                     )
                                     if cutlass.const_expr(kv_unroll % 2 == 0):
-                                        cursor_even = publish_bank(
-                                            score,
-                                            valid,
-                                            tau,
-                                            0,
-                                            kv_pos,
-                                            cursor_even,
-                                            bank_rows,
-                                            self.output_dtype,
-                                            pred_store=(
-                                                self.pro_packed_store
-                                                and bank_rows.element_type
-                                                == cutlass.Int32
-                                            ),
-                                            raw_half=self.dsv4_cast,
-                                            pro_raw_packed=(
-                                                self.pro_packed_store
-                                                and bank_rows.element_type
-                                                == cutlass.Int32
-                                            ),
-                                        )
+                                        if cutlass.const_expr(self.dense_scores):
+                                            if valid:
+                                                mLogits[outrow, kv_pos] = dense_score(score)
+                                        else:
+                                            cursor_even = publish_bank(
+                                                score,
+                                                valid,
+                                                tau,
+                                                0,
+                                                kv_pos,
+                                                cursor_even,
+                                                bank_rows,
+                                                self.output_dtype,
+                                                pred_store=(
+                                                    self.pro_packed_store
+                                                    and bank_rows.element_type
+                                                    == cutlass.Int32
+                                                ),
+                                                raw_half=self.dsv4_cast,
+                                                pro_raw_packed=(
+                                                    self.pro_packed_store
+                                                    and bank_rows.element_type
+                                                    == cutlass.Int32
+                                                ),
+                                            )
                                     else:
-                                        cursor_even = publish_bank(
-                                            score,
-                                            valid,
-                                            tau,
-                                            0,
-                                            kv_pos,
-                                            cursor_even,
-                                            bank_rows,
-                                            self.output_dtype,
-                                            pred_store=(
-                                                self.pro_packed_store
-                                                and bank_rows.element_type
-                                                == cutlass.Int32
-                                            ),
-                                            raw_half=self.dsv4_cast,
-                                            pro_raw_packed=(
-                                                self.pro_packed_store
-                                                and bank_rows.element_type
-                                                == cutlass.Int32
-                                            ),
-                                        )
+                                        if cutlass.const_expr(self.dense_scores):
+                                            if valid:
+                                                mLogits[outrow, kv_pos] = dense_score(score)
+                                        else:
+                                            cursor_even = publish_bank(
+                                                score,
+                                                valid,
+                                                tau,
+                                                0,
+                                                kv_pos,
+                                                cursor_even,
+                                                bank_rows,
+                                                self.output_dtype,
+                                                pred_store=(
+                                                    self.pro_packed_store
+                                                    and bank_rows.element_type
+                                                    == cutlass.Int32
+                                                ),
+                                                raw_half=self.dsv4_cast,
+                                                pro_raw_packed=(
+                                                    self.pro_packed_store
+                                                    and bank_rows.element_type
+                                                    == cutlass.Int32
+                                                ),
+                                            )
                                 kv_idx = kv_idx + 1
                     while kv_idx < num_kv:
                         kv_pos = kv_idx * 128 + m_coord
@@ -2709,60 +2763,71 @@ class FP8PrefillMQALogitsKernel:
                         ):
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
                             if kv_idx % 2 == 0:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
+                                if cutlass.const_expr(self.dense_scores):
+                                    if valid:
+                                        mLogits[outrow, kv_pos] = dense_score(score)
+                                else:
+                                    cursor_even = publish_bank(
+                                        score,
+                                        valid,
+                                        tau,
+                                        0,
+                                        kv_pos,
+                                        cursor_even,
+                                        bank_rows,
+                                        self.output_dtype,
+                                        pred_store=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                        raw_half=self.dsv4_cast,
+                                        pro_raw_packed=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                    )
                             else:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
+                                if cutlass.const_expr(self.dense_scores):
+                                    if valid:
+                                        mLogits[outrow, kv_pos] = dense_score(score)
+                                else:
+                                    cursor_even = publish_bank(
+                                        score,
+                                        valid,
+                                        tau,
+                                        0,
+                                        kv_pos,
+                                        cursor_even,
+                                        bank_rows,
+                                        self.output_dtype,
+                                        pred_store=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                        raw_half=self.dsv4_cast,
+                                        pro_raw_packed=(
+                                            self.pro_packed_store
+                                            and bank_rows.element_type == cutlass.Int32
+                                        ),
+                                    )
                         kv_idx = kv_idx + 1
-                    if (
-                        cutlass.const_expr(self.full_q_blocks) or outrow < num_q_tokens
-                    ) and cute.arch.lane_idx() == 0:
-                        candidates[outrow, bank_id] = candidates.element_type(
-                            cursor_even
-                        )
-                        candidates[outrow, bank_id + 4] = candidates.element_type(0)
-                        cute.arch.atomic_add(
-                            (counts.iterator + outrow).llvm_ptr,
-                            cursor_even
-                            - cutlass.Int32(cursor_even > bank_span) * 16777216,
-                            sem="relaxed",
-                            scope="gpu",
-                        )
+                    # The dense route publishes scores only: no candidate header or count.
+                    if cutlass.const_expr(not self.dense_scores):
+                        if (
+                            cutlass.const_expr(self.full_q_blocks)
+                            or outrow < num_q_tokens
+                        ) and cute.arch.lane_idx() == 0:
+                            candidates[outrow, bank_id] = candidates.element_type(
+                                cursor_even
+                            )
+                            candidates[outrow, bank_id + 4] = candidates.element_type(0)
+                            cute.arch.atomic_add(
+                                (counts.iterator + outrow).llvm_ptr,
+                                cursor_even
+                                - cutlass.Int32(cursor_even > bank_span) * 16777216,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
                     q_pipeline.consumer_release(q_cons_state)
                     q_cons_state.advance()
                     next_q_block_idx = q_block_idx - cute.arch.grid_dim()[2]
@@ -5117,6 +5182,20 @@ from .qsa_publish import publish_pair as fused_publish_pair
 from .weighted_heads import weighted_pair_partial_cached
 
 from .fp4_safe_filter import _uniform_weight
+
+
+
+@cute.jit
+def dense_score(score):
+    """Score stored by the dense route.
+
+    Candidate selection ranks a NaN score as -inf (score_key, numeric_bucket).
+    A dense top-k orders the stored values themselves, so the same rule is
+    applied here, once per key, before the store."""
+    value = cutlass.Float32(score)
+    if value != value:
+        value = cutlass.Float32(float("-inf"))
+    return value
 
 
 @cute.jit

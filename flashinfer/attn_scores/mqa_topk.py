@@ -37,6 +37,11 @@ class FP8MQATopKWrapper:
     scales for FP8. Head arithmetic (``math_mode``) and logits precision are
     independent. ``logits_dtype`` defines score ordering, including ties.
 
+    ``top_k`` values above 2048 (4096, 8192 or 16384) have no named model
+    policy. On the single-request H64 FP8 path with FP32 logits and at most
+    ``2 * top_k + 4096`` physical keys they score densely and select with
+    ``top_k_varlen`` instead of sampling a threshold.
+
     ``run`` returns shared int32 token indices local to each request, padded
     with -1. ``deterministic=True`` favors smaller indices at the cutoff.
     NaNs rank with -inf. ``sort=True`` orders the selected indices by token
@@ -64,7 +69,7 @@ class FP8MQATopKWrapper:
     head_dim : int
         Width of each head (128).
     top_k : int
-        Selected token count per row (512, 1024 or 2048).
+        Selected token count per row (512, 1024, 2048, 4096, 8192 or 16384).
     math_mode : str, optional
         Head reduction mode. The default depends on the Q/K encoding.
     compression_ratio : int

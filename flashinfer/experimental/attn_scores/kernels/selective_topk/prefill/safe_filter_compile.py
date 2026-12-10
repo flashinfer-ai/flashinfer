@@ -61,6 +61,7 @@ def compile_filter(
     pair_unaligned=False,
     monotone_starts=False,
     split_block_epilogue=False,
+    dense_scores=False,
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -398,6 +399,16 @@ def compile_filter(
         ):
             raise ValueError("persistent grid scaling requires shared H32 native BF16 with K=512")
         attrs["num_sms"] = sms * persistent_grid_multiplier
+    # Dense short-context route for large top_k (H64 FP8, FP32 scores).
+    if dense_scores:
+        if (
+            qkv != "fp8"
+            or heads != 64
+            or dtype != cutlass.Float32
+            or not GEMM.__module__.endswith(".fp8_safe_filter")
+        ):
+            raise ValueError("dense_scores requires the H64 FP8 FP32-logit filter")
+        attrs.update(dense_scores=True)
     # Unrolled groups require aligned K tiles for unclamped scale loads.
     if GEMM.__module__.endswith(".fp8_safe_filter") and (
         heads == 64 or (heads == 32 and (native_bf16 or native_fp16))
