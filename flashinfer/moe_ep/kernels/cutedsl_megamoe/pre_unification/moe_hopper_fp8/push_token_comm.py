@@ -1381,8 +1381,10 @@ class HopperFp8PushTokenComm:
         cute.arch.sync_threads()
         self._exclusive_prefix_smem(totals, prefix_smem, warp_totals, tidx, lane_idx, warp_idx)
         refine_block_prefix = self._view_local(local_workspace, "refine_block_prefix")
-        if tidx <= Int32(E):
+        if tidx < Int32(E):
             refine_block_prefix[tidx] = prefix_smem[tidx]
+        if tidx == Int32(0):
+            refine_block_prefix[E] = prefix_smem[E]
 
         # Deterministic per-(source_rank, expert) base in data row space.
         src_expert_base = self._view_local(local_workspace, "source_expert_base")
@@ -1927,12 +1929,13 @@ class HopperFp8PushTokenComm:
         data_expert_base = self._view_local(local_workspace, "data_expert_base")
         sf_expert_base = self._view_local(local_workspace, "sf_expert_base")
 
-        if tidx <= Int32(E):
-            prefix_smem[tidx] = refine_block_prefix[tidx]
         if tidx < Int32(E):
+            prefix_smem[tidx] = refine_block_prefix[tidx]
             sizes_smem[tidx] = expert_sizes[tidx]
             data_base_smem[tidx] = data_expert_base[tidx]
             sf_base_smem[tidx] = sf_expert_base[tidx]
+        if tidx == Int32(0):
+            prefix_smem[E] = refine_block_prefix[E]
         cute.arch.sync_threads()
 
         total_blocks = prefix_smem[E]

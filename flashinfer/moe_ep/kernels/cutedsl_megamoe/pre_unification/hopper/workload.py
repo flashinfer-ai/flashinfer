@@ -291,7 +291,9 @@ def select_hopper_fp8_push_policy(
         return None
     if generate_c or deterministic:
         return None
-    if workload.world_size <= 1:
+    if workload.world_size <= 1 or workload.world_size > 64:
+        return None
+    if workload.experts_per_rank < 1 or workload.experts_per_rank > 256:
         return None
     if workload.hidden % 128 != 0 or (2 * workload.intermediate) % 256 != 0:
         return None
@@ -346,7 +348,15 @@ def select_hopper_bf16_push_policy(
     and ``tokens_per_rank <= 4`` uses M=256 N=8 K=64 Push + PDL. Wide rows
     (hidden > 4096) keep Push only at one token; larger batches use Pull.
     """
-    if workload is None or generate_c or deterministic or workload.world_size <= 1:
+    if (
+        workload is None
+        or generate_c
+        or deterministic
+        or workload.world_size <= 1
+        or workload.world_size > 64
+        or workload.experts_per_rank < 1
+        or workload.experts_per_rank > 256
+    ):
         return None
     if (workload.hidden * 2) % 128 != 0 or (2 * workload.intermediate) % 256 != 0:
         return None
@@ -389,7 +399,15 @@ def select_hopper_fp4_push_policy(
       <=16 local experts -> T<=64; <=32 -> T<=8 (mu<=2.0); >32 -> T<=4
       (H100 wide) or T<=1.
     """
-    if workload is None or generate_c or deterministic or workload.world_size <= 1:
+    if (
+        workload is None
+        or generate_c
+        or deterministic
+        or workload.world_size <= 1
+        or workload.world_size > 64
+        or workload.experts_per_rank < 1
+        or workload.experts_per_rank > 256
+    ):
         return None
     fmt = weight_format.lower()
     if fmt not in ("mxfp4", "nvfp4", "int4"):

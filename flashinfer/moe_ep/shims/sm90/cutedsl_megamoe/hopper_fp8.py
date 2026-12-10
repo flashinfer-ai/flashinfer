@@ -937,6 +937,7 @@ class MegaMoEHopperFp8Frontend:
             t.fc2_activation_dequant_scale.data_ptr(),
             t.fc2_weight_dequant_scale.data_ptr(),
             t.output_activation.data_ptr(),
+            t.output_activation.shape[0],
             num_tokens,
             _current_stream_handle(t.activation.device.index),
         )
@@ -1508,7 +1509,6 @@ class MegaMoEHopperFp8Frontend:
             ("activation_sf", inputs.activation_sf),
             ("topk_idx", inputs.topk_idx),
             ("topk_weights", inputs.topk_weights),
-            ("output_activation", inputs.output_activation),
         )
         for name, tensor in token_tensors:
             _require_cuda(name, tensor)
@@ -1518,7 +1518,23 @@ class MegaMoEHopperFp8Frontend:
                     f"activation.shape[0] ({buf_tokens})."
                 )
 
-        if inputs.output_activation.shape != (buf_tokens, c.hidden):
+        _require_cuda("output_activation", inputs.output_activation)
+        out_shape = tuple(inputs.output_activation.shape)
+        allow_partial_output = (
+            not c.in_kernel_fc2_reduce
+            and not c.enable_nccl_gin
+            and c.effective_rank_dedup == "off"
+            and not c.whole_token_inference
+        )
+        if (
+            allow_partial_output
+            and len(out_shape) == 2
+            and 0 < out_shape[0] <= buf_tokens
+        ):
+            # Direct output: the standalone TopkReduce grid follows
+            # output_activation.shape[0], so a partial-batch caller buffer is valid.
+            out_shape = (buf_tokens, out_shape[1])
+        if out_shape != (buf_tokens, c.hidden):
             raise ValueError(
                 "output_activation must have shape "
                 f"({buf_tokens}, {c.hidden}), "

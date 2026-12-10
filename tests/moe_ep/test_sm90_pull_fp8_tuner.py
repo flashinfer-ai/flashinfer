@@ -1501,3 +1501,201 @@ class TestHopperPushDispatchPolicy:
                     128, 8, 8, 3072, 1024, 0, 8, cluster_scale=bad
                 )
 
+    def test_push_policy_respects_constructor_caps_and_partial_direct_output(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        import torch
+
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            HopperMoeWorkload,
+            select_hopper_bf16_push_policy,
+            select_hopper_fp4_push_policy,
+            select_hopper_fp8_push_policy,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_bf16 import (
+            MegaMoEHopperBf16Config,
+            MegaMoEHopperBf16Frontend,
+            MegaMoEHopperBf16Inputs,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
+            MegaMoEHopperFp8Config,
+            MegaMoEHopperFp8Frontend,
+            MegaMoEHopperFp8Inputs,
+            resolve_hopper_fp8_mega_moe_config,
+        )
+
+        # 1. Auto Push policy must reject experts_per_rank > 256 and world_size > 64.
+        over_e = HopperMoeWorkload(8, 8, 2, 1024, 256, 256)
+        assert over_e.experts_per_rank == 512
+        assert select_hopper_fp8_push_policy(over_e, scale_mode="blockwise") is None
+        assert select_hopper_fp8_push_policy(over_e, scale_mode="per_tensor") is None
+        assert select_hopper_bf16_push_policy(
+            HopperMoeWorkload(1, 8, 2, 1024, 256, 256)
+        ) is None
+        for fmt in ("mxfp4", "nvfp4", "int4"):
+            assert (
+                select_hopper_fp4_push_policy(
+                    HopperMoeWorkload(1, 8, 2, 1024, 256, 256), weight_format=fmt
+                )
+                is None
+            )
+
+        over_ws = HopperMoeWorkload(1, 4, 128, 256, 256, 256)
+        assert select_hopper_fp8_push_policy(over_ws, scale_mode="blockwise") is None
+        assert select_hopper_bf16_push_policy(over_ws) is None
+        assert select_hopper_fp4_push_policy(over_ws, weight_format="mxfp4") is None
+
+        # Boundary E_per_rank == 256 remains eligible for Push.
+        at_256 = HopperMoeWorkload(4, 8, 2, 512, 256, 256)
+        assert at_256.experts_per_rank == 256
+        assert select_hopper_fp8_push_policy(at_256, scale_mode="blockwise") is not None
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 8, 2, 512, 256, 256))
+            is not None
+        )
+
+        # End-to-end FP8 config resolution keeps Pull instead of raising later.
+        cfg_pull = resolve_hopper_fp8_mega_moe_config(
+            1024, 8, 8, 256, 256, 0, 2, fp8_scale_mode="blockwise"
+        )
+        assert cfg_pull.dispatch_mode == "pull"
+
+        # 2. Partial-batch direct_output validation for FP8 and BF16 frontends.
+        class _FakeCudaTensor:
+            def __init__(
+                self, shape, dtype, *, contiguous=True, ptr=0x1000, strides=None
+            ):
+                self.shape = tuple(shape)
+                self.ndim = len(self.shape)
+                self.dtype = dtype
+                self.is_cuda = True
+                self.device = SimpleNamespace(index=0)
+                self._contiguous = contiguous
+                self._ptr = ptr
+                self._strides = strides
+
+            def is_contiguous(self):
+                return self._contiguous
+
+            def data_ptr(self):
+                return self._ptr
+
+            def numel(self):
+                n = 1
+                for d in self.shape:
+                    n *= d
+                return n
+
+            def stride(self, dim=None):
+                if self._strides is not None:
+                    s = self._strides
+                else:
+                    s = []
+                    acc = 1
+                    for d in reversed(self.shape):
+                        s.append(acc)
+                        acc *= d
+                    s.reverse()
+                    s = tuple(s)
+                return s[dim] if dim is not None else s
+
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            "flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8.torch.Tensor",
+            _FakeCudaTensor,
+            raising=False,
+        )
+
+        # Verify FP8 _validate_inputs accepts (16, H) output_activation for buf_tokens=128.
+        cfg_fp8 = MegaMoEHopperFp8Config(
+            rank=0,
+            world_size=4,
+            num_tokens_per_rank=128,
+            num_topk=4,
+            num_total_experts=16,
+            hidden=256,
+            intermediate=256,
+            fp8_scale_mode="blockwise",
+            swap_ab=True,
+            mma_tiler_mnk=(256, 32, 128),
+        )
+        fe_fp8 = MegaMoEHopperFp8Frontend(cfg_fp8)
+        e_loc = cfg_fp8.num_experts_per_rank
+        fp8_base = dict(
+            activation=_FakeCudaTensor((128, 256), torch.float8_e4m3fn),
+            activation_sf=_FakeCudaTensor((128, 4), torch.float32),
+            topk_idx=_FakeCudaTensor((128, 4), torch.int64),
+            topk_weights=_FakeCudaTensor((128, 4), torch.float32),
+            fc1_weight=_FakeCudaTensor(
+                (e_loc, 256, 512), torch.float8_e4m3fn, strides=(256 * 512, 1, 256)
+            ),
+            fc1_weight_sf=_FakeCudaTensor((e_loc, 4, 2), torch.float32),
+            fc1_activation_dequant_scale=_FakeCudaTensor((1,), torch.float32),
+            fc1_weight_dequant_scale=_FakeCudaTensor((e_loc,), torch.float32),
+            fc2_weight=_FakeCudaTensor(
+                (e_loc, 256, 256), torch.float8_e4m3fn, strides=(256 * 256, 1, 256)
+            ),
+            fc2_weight_sf=_FakeCudaTensor((e_loc, 2, 2), torch.float32),
+            fc2_activation_dequant_scale=_FakeCudaTensor((1,), torch.float32),
+            fc2_weight_dequant_scale=_FakeCudaTensor((e_loc,), torch.float32),
+        )
+        # Valid partial output (16 < 128) succeeds:
+        fe_fp8._validate_inputs(
+            MegaMoEHopperFp8Inputs(
+                **fp8_base,
+                output_activation=_FakeCudaTensor((16, 256), torch.bfloat16),
+            ),
+            num_tokens=128,
+        )
+        # Oversized output (129 > 128) still fails:
+        with pytest.raises(ValueError, match="output_activation"):
+            fe_fp8._validate_inputs(
+                MegaMoEHopperFp8Inputs(
+                    **fp8_base,
+                    output_activation=_FakeCudaTensor((129, 256), torch.bfloat16),
+                ),
+                num_tokens=128,
+            )
+
+        # Verify BF16 _validate_inputs accepts (16, H) output_activation for buf_tokens=128.
+        cfg_bf16 = MegaMoEHopperBf16Config(
+            rank=0,
+            world_size=4,
+            num_tokens_per_rank=128,
+            num_topk=4,
+            num_total_experts=16,
+            hidden=256,
+            intermediate=256,
+            swap_ab=True,
+            mma_tiler_mnk=(256, 32, 64),
+        )
+        fe_bf16 = MegaMoEHopperBf16Frontend(cfg_bf16)
+        bf16_base = dict(
+            activation=_FakeCudaTensor((128, 256), torch.bfloat16),
+            topk_idx=_FakeCudaTensor((128, 4), torch.int64),
+            topk_weights=_FakeCudaTensor((128, 4), torch.float32),
+            fc1_weight=_FakeCudaTensor(
+                (e_loc, 256, 512), torch.bfloat16, strides=(256 * 512, 1, 256)
+            ),
+            fc2_weight=_FakeCudaTensor(
+                (e_loc, 256, 256), torch.bfloat16, strides=(256 * 256, 1, 256)
+            ),
+        )
+        fe_bf16._validate_inputs(
+            MegaMoEHopperBf16Inputs(
+                **bf16_base,
+                output_activation=_FakeCudaTensor((16, 256), torch.bfloat16),
+            ),
+            num_tokens=128,
+        )
+        with pytest.raises(ValueError, match="output_activation"):
+            fe_bf16._validate_inputs(
+                MegaMoEHopperBf16Inputs(
+                    **bf16_base,
+                    output_activation=_FakeCudaTensor((129, 256), torch.bfloat16),
+                ),
+                num_tokens=128,
+            )
+
