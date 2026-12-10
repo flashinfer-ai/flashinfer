@@ -1078,15 +1078,21 @@ class RatchetDenseW0Selector:
         deterministic: bool = False,
         fast_w0k3: bool = True,
         min_blocks_override: int = 0,
+        enable_jump: bool = False,
+        jump_cert_mode: str = "centered",
     ):
         assert num_banks in (4, 8)
         assert k in (512, 1024, 2048)
+        assert jump_cert_mode in ("centered", "uncentered")
+        assert not (enable_jump and not fast_w0k3)
         self.k = k
         self.num_banks = num_banks
         self.qblock = qblock
         self.pdl = bool(pdl)
         self.deterministic = bool(deterministic)
         self.fast_w0k3 = bool(fast_w0k3)
+        self.enable_jump = bool(enable_jump)
+        self.jump_cert_mode = str(jump_cert_mode)
         self.threads = 512
         self.bins = 1024
         self.barrier_id = 13
@@ -1111,6 +1117,8 @@ class RatchetDenseW0Selector:
         samples: cute.Tensor,
         fb_queue: cute.Tensor,
         next_counts: cute.Tensor,
+        jump_rank: cutlass.Int32,
+        jump_cert_cfg: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1123,6 +1131,8 @@ class RatchetDenseW0Selector:
             samples,
             fb_queue,
             next_counts,
+            jump_rank,
+            jump_cert_cfg,
         ).launch(
             grid=(starts.shape[0], 1, 1),
             block=(self.threads, 1, 1),
@@ -1143,6 +1153,8 @@ class RatchetDenseW0Selector:
         samples: cute.Tensor,
         fb_queue: cute.Tensor,
         next_counts: cute.Tensor,
+        jump_rank: cutlass.Int32,
+        jump_cert_cfg: cutlass.Int32,
     ):
         pdl_prologue(self.pdl)
         row = cute.arch.block_idx()[0]
@@ -1156,6 +1168,7 @@ class RatchetDenseW0Selector:
             cute.make_layout(self.max_keys),
             byte_alignment=128,
         )
+        tile_cnt = cute.recast_tensor(cached_f32, cutlass.Int32)
         staged = mem.allocate_tensor(
             cutlass.Int64,
             cute.make_layout(self.k),
@@ -1226,7 +1239,11 @@ class RatchetDenseW0Selector:
             hist[tid + self.threads] = cutlass.Int32(0)
             if cutlass.const_expr(self.fast_w0k3):
                 if tid < 6:
-                    state[tid] = cutlass.Int32(0)
+                    state[tid] = (
+                        cutlass.Int32(self.bins)
+                        if ((tid == 4) | (tid == 5))
+                        else cutlass.Int32(0)
+                    )
                 if warp == 0:
                     t_min = cutlass.Int32(0x7FFFFFFF)
                     t_max = cutlass.Int32(-1)
@@ -1242,7 +1259,11 @@ class RatchetDenseW0Selector:
                         state[7] = t_max
             else:
                 if tid < 8:
-                    state[tid] = cutlass.Int32(0)
+                    state[tid] = (
+                        cutlass.Int32(self.bins)
+                        if ((tid == 4) | (tid == 5))
+                        else cutlass.Int32(0)
+                    )
             cute.arch.cp_async_wait_group(0)
             cute.arch.barrier(
                 barrier_id=self.barrier_id, number_of_threads=self.threads
@@ -1377,6 +1398,10 @@ class RatchetDenseW0Selector:
                 done_fast = cutlass.Boolean(False)
 
                 if use_linear:
+                    if cutlass.const_expr(self.enable_jump):
+                        if tid == 0:
+                            state[6] = cutlass.Int32(bits32(lo_val))
+                            state[7] = cutlass.Int32(bits32(span_f))
                     inv_span = cutlass.Float32(0.0)
                     if (span_f >= cutlass.Float32(1.2037062152420224e-35)) & (
                         span_f <= cutlass.Float32(8.307674973655724e34)
@@ -1466,6 +1491,40 @@ class RatchetDenseW0Selector:
                         state[0] = cutlass.Int32(2 * tid + 1)
                         state[1] = excl1
                         state[2] = c1
+                    if cutlass.const_expr(self.enable_jump):
+                        jump_r1 = jump_rank & cutlass.Int32(0xFFFF)
+                        jump_r2 = cutlass.Int32(
+                            (cutlass.Uint32(jump_rank) >> cutlass.Uint32(16))
+                            & cutlass.Uint32(0xFFFF)
+                        )
+                        if (
+                            (jump_r1 > cutlass.Int32(0))
+                            & (excl0 < jump_r1)
+                            & (incl0 >= jump_r1)
+                            & (c0 <= cutlass.Int32(self.k // 4))
+                        ):
+                            state[4] = cutlass.Int32(2 * tid)
+                        elif (
+                            (jump_r1 > cutlass.Int32(0))
+                            & (excl1 < jump_r1)
+                            & (incl1 >= jump_r1)
+                            & (c1 <= cutlass.Int32(self.k // 4))
+                        ):
+                            state[4] = cutlass.Int32(2 * tid + 1)
+                        if (
+                            (jump_r2 > cutlass.Int32(0))
+                            & (excl0 < jump_r2)
+                            & (incl0 >= jump_r2)
+                            & (c0 <= cutlass.Int32(self.k // 4))
+                        ):
+                            state[5] = cutlass.Int32(2 * tid)
+                        elif (
+                            (jump_r2 > cutlass.Int32(0))
+                            & (excl1 < jump_r2)
+                            & (incl1 >= jump_r2)
+                            & (c1 <= cutlass.Int32(self.k // 4))
+                        ):
+                            state[5] = cutlass.Int32(2 * tid + 1)
                     cute.arch.barrier(
                         barrier_id=self.barrier_id, number_of_threads=self.threads
                     )
@@ -1580,6 +1639,50 @@ class RatchetDenseW0Selector:
                     next_span = (next_candidates.shape[1] - 8) // self.num_banks
                     bank_slots = self.k // self.num_banks
                     if cutlass.const_expr(self.fast_w0k3):
+                        jump1_ok = cutlass.Int32(0)
+                        jump2_ok = cutlass.Int32(0)
+                        cand_tau1 = cutlass.Float32(float("inf"))
+                        cand_tau2 = cutlass.Float32(float("inf"))
+                        my_strict2 = cutlass.Int32(0)
+                        if cutlass.const_expr(self.enable_jump):
+                            # Zero only the <= 32 touched physical tile slots in aliased dead cached_f32 SMEM
+                            if tid < num_tiles:
+                                tile_cnt[
+                                    sTiles[tid] & cutlass.Int32(4095)
+                                ] = cutlass.Int32(0)
+                            crossing_j = state[0]
+                            b_j1 = state[4]
+                            b_j2 = state[5]
+                            j_lo = float32(cutlass.Uint32(state[6]))
+                            j_step = float32(
+                                cutlass.Uint32(state[7])
+                            ) / cutlass.Float32(self.bins - 1)
+                            if b_j1 + cutlass.Int32(1) < crossing_j:
+                                jump1_ok = cutlass.Int32(1)
+                                cand_tau1 = j_lo + (
+                                    cutlass.Float32(
+                                        max(
+                                            cutlass.Int32(0),
+                                            cutlass.Int32(self.bins - 2) - b_j1,
+                                        )
+                                    )
+                                    * j_step
+                                )
+                            if b_j2 + cutlass.Int32(1) < crossing_j:
+                                jump2_ok = cutlass.Int32(1)
+                                cand_tau2 = j_lo + (
+                                    cutlass.Float32(
+                                        max(
+                                            cutlass.Int32(0),
+                                            cutlass.Int32(self.bins - 2) - b_j2,
+                                        )
+                                    )
+                                    * j_step
+                                )
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
                         win_lo_f = cutlass.Float32(float("inf"))
                         has_nan = cutlass.Boolean(False)
                         if cutlass.const_expr(self.k >= 1024):
@@ -1604,6 +1707,33 @@ class RatchetDenseW0Selector:
                                     win_lo_f = min(win_lo_f, s1)
                                 else:
                                     has_nan = cutlass.Boolean(True)
+                                if cutlass.const_expr(self.enable_jump):
+                                    if (jump1_ok != 0) & (s0 > cand_tau1):
+                                        tb0 = (
+                                            candidate_index(e0, False)
+                                            >> cutlass.Int32(8)
+                                        ) & cutlass.Int32(4095)
+                                        cute.arch.atomic_add(
+                                            (tile_cnt.iterator + tb0).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                    if (jump2_ok != 0) & (s0 > cand_tau2):
+                                        my_strict2 += cutlass.Int32(1)
+                                    if (jump1_ok != 0) & (s1 > cand_tau1):
+                                        tb1 = (
+                                            candidate_index(e1, False)
+                                            >> cutlass.Int32(8)
+                                        ) & cutlass.Int32(4095)
+                                        cute.arch.atomic_add(
+                                            (tile_cnt.iterator + tb1).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                    if (jump2_ok != 0) & (s1 > cand_tau2):
+                                        my_strict2 += cutlass.Int32(1)
                                 bank_id = pos // bank_slots
                                 slot = pos % bank_slots
                                 src = cute.make_tensor(
@@ -1632,6 +1762,20 @@ class RatchetDenseW0Selector:
                                     win_lo_f = min(win_lo_f, win_score)
                                 else:
                                     has_nan = cutlass.Boolean(True)
+                                if cutlass.const_expr(self.enable_jump):
+                                    if (jump1_ok != 0) & (win_score > cand_tau1):
+                                        tb = (
+                                            candidate_index(win_entry, False)
+                                            >> cutlass.Int32(8)
+                                        ) & cutlass.Int32(4095)
+                                        cute.arch.atomic_add(
+                                            (tile_cnt.iterator + tb).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                    if (jump2_ok != 0) & (win_score > cand_tau2):
+                                        my_strict2 += cutlass.Int32(1)
                                 next_candidates[
                                     row,
                                     8
@@ -1645,8 +1789,12 @@ class RatchetDenseW0Selector:
                         if not has_nan:
                             k_wlo = score_key(win_lo_f)
                         k_wlo = cute.arch.warp_redux_sync(k_wlo, "umax")
+                        if cutlass.const_expr(self.enable_jump):
+                            my_strict2 = cute.arch.warp_redux_sync(my_strict2, "add")
                         if lane == 0:
                             hist[warp] = cutlass.Int32(k_wlo)
+                            if cutlass.const_expr(self.enable_jump):
+                                hist[1184 + warp] = my_strict2
                         cute.arch.barrier(
                             barrier_id=self.barrier_id, number_of_threads=self.threads
                         )
@@ -1655,12 +1803,134 @@ class RatchetDenseW0Selector:
                             c_wlo = cutlass.Uint32(hist[lane])
                         c_wlo = cute.arch.warp_redux_sync(c_wlo, "umax")
                         win_lo = key_score(c_wlo)
+                        out_tau = win_lo
+                        out_cnt = cutlass.Int32(self.k)
+                        if cutlass.const_expr(self.enable_jump):
+                            c_t = cutlass.Int32(0)
+                            if lane < num_tiles:
+                                c_t = tile_cnt[sTiles[lane] & cutlass.Int32(4095)]
+                            strict1 = cute.arch.warp_redux_sync(c_t, "add")
+                            c_max = cute.arch.warp_redux_sync(c_t, "max")
+                            emp_s2 = cute.arch.warp_redux_sync(c_t * c_t, "add")
+                            s2_part = cutlass.Int32(0)
+                            if lane < self.threads // 32:
+                                s2_part = hist[1184 + lane]
+                            strict2 = cute.arch.warp_redux_sync(s2_part, "add")
+                            if tid == 0:
+                                jump_mu = jump_cert_cfg & cutlass.Int32(0xFFFF)
+                                jump_z2_1mf = cutlass.Int32(
+                                    (
+                                        cutlass.Uint32(jump_cert_cfg)
+                                        >> cutlass.Uint32(16)
+                                    )
+                                    & cutlass.Uint32(0xFFFF)
+                                )
+                                t1_cert = cutlass.Boolean(False)
+                                t2_cert = cutlass.Boolean(False)
+                                if cutlass.const_expr(
+                                    self.jump_cert_mode == "centered"
+                                ):
+                                    if num_tiles >= cutlass.Int32(2):
+                                        z2_1mf_f = cutlass.Float32(
+                                            jump_z2_1mf
+                                        ) * cutlass.Float32(1.0 / 1024.0)
+                                        nt_f = cutlass.Float32(num_tiles)
+                                        ss_c = max(
+                                            cutlass.Float32(0.0),
+                                            cutlass.Float32(emp_s2)
+                                            - cutlass.Float32(strict1 * strict1) / nt_f,
+                                        )
+                                        var_req = (
+                                            z2_1mf_f
+                                            * (nt_f / cutlass.Float32(num_tiles - 1))
+                                            * ss_c
+                                        )
+                                        bennett = (
+                                            z2_1mf_f * cutlass.Float32(1.0 / 3.0)
+                                        ) * cutlass.Float32(c_max)
+                                        m1_f = (
+                                            cutlass.Float32(strict1 - jump_mu)
+                                            - bennett
+                                        )
+                                        t1_cert = (jump_z2_1mf == cutlass.Int32(0)) | (
+                                            (m1_f > cutlass.Float32(0.0))
+                                            & (m1_f * m1_f >= var_req)
+                                        )
+                                        m2_f = (
+                                            cutlass.Float32(strict2 - jump_mu)
+                                            - bennett
+                                        )
+                                        t2_cert = (
+                                            (jump1_ok != 0)
+                                            & (strict1 > cutlass.Int32(0))
+                                            & (
+                                                (jump_z2_1mf == cutlass.Int32(0))
+                                                | (
+                                                    (m2_f > cutlass.Float32(0.0))
+                                                    & (m2_f * m2_f >= var_req)
+                                                )
+                                            )
+                                        )
+                                else:
+                                    rhs = (
+                                        cutlass.Int64(jump_z2_1mf)
+                                        * cutlass.Int64(jump_mu)
+                                        * cutlass.Int64(emp_s2)
+                                    )
+                                    m1 = strict1 - jump_mu - c_max
+                                    t1_cert = (jump_z2_1mf == cutlass.Int32(0)) | (
+                                        (m1 > cutlass.Int32(0))
+                                        & (
+                                            cutlass.Int64(m1)
+                                            * cutlass.Int64(m1)
+                                            * cutlass.Int64(strict1)
+                                            * cutlass.Int64(1024)
+                                            >= rhs
+                                        )
+                                    )
+                                    m2 = strict2 - jump_mu - cutlass.Int32(2) * c_max
+                                    t2_cert = (
+                                        (jump1_ok != 0)
+                                        & (strict1 > cutlass.Int32(0))
+                                        & (m2 > cutlass.Int32(0))
+                                        & (
+                                            cutlass.Int64(m2)
+                                            * cutlass.Int64(m2)
+                                            * cutlass.Int64(strict1)
+                                            * cutlass.Int64(1024)
+                                            >= rhs
+                                        )
+                                    )
+                                t1_ok = (
+                                    (jump1_ok != 0)
+                                    & t1_cert
+                                    & (cand_tau1 > win_lo)
+                                    & (strict1 > cutlass.Int32(0))
+                                    & (strict1 < cutlass.Int32(self.k))
+                                    & (vis_len >= cutlass.Int32(self.k * 8))
+                                    & (num_tiles >= cutlass.Int32(2))
+                                )
+                                t2_ok = (
+                                    (jump2_ok != 0)
+                                    & t2_cert
+                                    & (cand_tau2 > win_lo)
+                                    & (strict2 > cutlass.Int32(0))
+                                    & (strict2 < cutlass.Int32(self.k))
+                                    & (vis_len >= cutlass.Int32(self.k * 8))
+                                    & (num_tiles >= cutlass.Int32(2))
+                                )
+                                if t1_ok:
+                                    out_tau = cand_tau1
+                                    out_cnt = strict1
+                                elif t2_ok:
+                                    out_tau = cand_tau2
+                                    out_cnt = strict2
                         if tid == 0:
-                            thresholds[row] = win_lo
+                            thresholds[row] = out_tau
                             samples[row, samples.shape[1] - 32] = hi_val
-                            samples[row, samples.shape[1] - 31] = win_lo
+                            samples[row, samples.shape[1] - 31] = out_tau
                             samples[row, samples.shape[1] - 30] = hi_val
-                            next_counts[row] = cutlass.Int32(self.k)
+                            next_counts[row] = out_cnt
                     else:
                         win_lo = cutlass.Float32(float("inf"))
                         win_hi = cutlass.Float32(float("-inf"))
@@ -2248,6 +2518,8 @@ def compile_ratchet_dense_w0_selector(
     deterministic: bool = False,
     fast_w0k3: bool = True,
     min_blocks_override: int = 0,
+    enable_jump: bool = False,
+    jump_cert_mode: str = "centered",
 ):
     return cute.compile(
         RatchetDenseW0Selector(
@@ -2258,8 +2530,12 @@ def compile_ratchet_dense_w0_selector(
             deterministic=deterministic,
             fast_w0k3=fast_w0k3,
             min_blocks_override=min_blocks_override,
+            enable_jump=enable_jump,
+            jump_cert_mode=jump_cert_mode,
         ),
         *_dense_w0_fake_args(),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )

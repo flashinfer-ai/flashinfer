@@ -457,6 +457,26 @@ class RatchetTopK:
             eff_schedule == "safe_jump"
             and os.environ.get("FLASHINFER_RATCHET_MULTIJUMP", "1") != "0"
         )
+        w0_jump_min_k = int(
+            os.environ.get("FLASHINFER_RATCHET_W0_JUMP_MIN_K", "2048") or "2048"
+        )
+        self.w0_jump_cert = (
+            os.environ.get("FLASHINFER_RATCHET_W0_JUMP_CERT", "centered")
+            .strip()
+            .lower()
+        )
+        if self.w0_jump_cert not in ("centered", "uncentered"):
+            raise ValueError(
+                f"Unsupported FLASHINFER_RATCHET_W0_JUMP_CERT={self.w0_jump_cert!r}"
+            )
+        self.use_w0_jump = (
+            eff_schedule == "safe_jump"
+            and os.environ.get("FLASHINFER_RATCHET_W0_JUMP", "1") != "0"
+            and os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
+            and len(self.wave_ranges) >= 3
+            and top_k >= w0_jump_min_k
+            and (self.wave_ranges[0][1] * 256) <= (4096 if top_k == 512 else 8192)
+        )
         self.jump_cfgs = {}
         if self.use_jump:
             self.jump_wave_idx = len(self.wave_ranges) - 2
@@ -472,6 +492,8 @@ class RatchetTopK:
                 if (self.use_multijump and len(self.wave_ranges) >= 4)
                 else [self.jump_wave_idx]
             )
+            if self.use_w0_jump and 0 not in jump_waves:
+                jump_waves = [0] + jump_waves
             for jw in jump_waves:
                 scanned_tiles = sum(c for _, c in self.wave_ranges[: jw + 1])
                 target_tiles = sum(c for _, c in self.wave_ranges[: jw + 2])
@@ -741,7 +763,8 @@ class RatchetTopK:
         k2_w0_fn = _compile_mxfp4_ratchet_k2(0, False, max_smem_tiles, cols0, prepare_sf, sms, _sig(k2_w0_args[:-2]), use_relu_trick=use_relu_trick, pdl=self.pdl, w0_dense=self.use_w0_dense)
         k2_filt_fn = _compile_mxfp4_ratchet_k2(64, True, max_smem_tiles, cols_filt, prepare_sf, sms, _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])), use_relu_trick=use_relu_trick, pdl=self.pdl)
 
-        w0_jump = self.use_jump and self.jump_wave_idx == 0
+        w0_jump = 0 in self.jump_cfgs
+        w0_j_rcfg, w0_j_ccfg = self.jump_cfgs.get(0, (0, 0))
         if self.use_w0_dense:
             w0k3_fast = os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
             w0k3_mb = int(os.environ.get("FLASHINFER_RATCHET_W0K3_MIN_BLOCKS", "0") or "0")
@@ -753,11 +776,14 @@ class RatchetTopK:
                 deterministic=self.deterministic,
                 fast_w0k3=w0k3_fast,
                 min_blocks_override=w0k3_mb,
+                enable_jump=w0_jump,
+                jump_cert_mode=self.w0_jump_cert,
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
                 512, 8, 4, pdl=self.pdl, deterministic=self.deterministic
             )
-            k3_w0_args = (self.w0_dense, self.waves[0], self.starts, self.ends, self.buf, self.thresholds, self.samples, self.dummy_queue, self.counts_a)
+            k3_w0_fb_args = (self.w0_dense, self.waves[0], self.starts, self.ends, self.buf, self.thresholds, self.samples, self.dummy_queue, self.counts_a)
+            k3_w0_args = (*k3_w0_fb_args, cutlass.Int32(w0_j_rcfg), cutlass.Int32(w0_j_ccfg))
         else:
             k3_w0_fn = compile_ratchet_seed_selector(
                 512,
@@ -769,6 +795,7 @@ class RatchetTopK:
                 enable_jump=w0_jump,
             )
             k3_w0_fb_fn = None
+            k3_w0_fb_args = None
             k3_w0_args = (
                 self.buf_0,
                 self.counts_0,
@@ -779,8 +806,8 @@ class RatchetTopK:
                 self.samples,
                 self.dummy_queue,
                 self.counts_a,
-                cutlass.Int32(self.jump_rank_cfg if w0_jump else 0),
-                cutlass.Int32(self.jump_cert_cfg if w0_jump else 0),
+                cutlass.Int32(w0_j_rcfg),
+                cutlass.Int32(w0_j_ccfg),
             )
         k3_merge_fn = compile_ratchet_seed_selector(
             512,
@@ -790,6 +817,25 @@ class RatchetTopK:
             deterministic=self.deterministic,
             has_prior_bounds=True,
             enable_jump=False,
+            prev_wave_jumped=False,
+        )
+        need_merge_prev = any(
+            (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
+            for wi in range(1, len(self.waves) - 1)
+        )
+        k3_merge_prev_fn = (
+            compile_ratchet_seed_selector(
+                512,
+                8,
+                4,
+                pdl=self.pdl,
+                deterministic=self.deterministic,
+                has_prior_bounds=True,
+                enable_jump=False,
+                prev_wave_jumped=True,
+            )
+            if need_merge_prev
+            else k3_merge_fn
         )
         k3_jump_fn = (
             compile_ratchet_seed_selector(
@@ -816,7 +862,7 @@ class RatchetTopK:
                 enable_jump=True,
                 prev_wave_jumped=True,
             )
-            if (self.use_multijump and len(self.jump_cfgs) > 1)
+            if len(self.jump_cfgs) > 1
             else k3_jump_fn
         )
 
@@ -871,7 +917,7 @@ class RatchetTopK:
         ]
         if k3_w0_fb_fn is not None:
             self.stages.append(
-                ("W0_K3_fb", KernelLaunch(k3_w0_fb_fn, testing.JitArguments(*k3_w0_args), self.buf))
+                ("W0_K3_fb", KernelLaunch(k3_w0_fb_fn, testing.JitArguments(*k3_w0_fb_args), self.buf))
             )
         cc, nc = self.counts_a, self.counts_b
         for wi in range(1, len(self.waves)):
@@ -887,7 +933,7 @@ class RatchetTopK:
                 k3_fn = (
                     (k3_jump_prev_fn if prev_jw else k3_jump_fn)
                     if is_jw
-                    else k3_merge_fn
+                    else (k3_merge_prev_fn if prev_jw else k3_merge_fn)
                 )
                 self.stages.append((
                     f"W{wi}_K3",
@@ -981,7 +1027,8 @@ class RatchetTopK:
             else k2_filt_fn
         )
 
-        w0_jump = self.use_jump and self.jump_wave_idx == 0
+        w0_jump = 0 in self.jump_cfgs
+        w0_j_rcfg, w0_j_ccfg = self.jump_cfgs.get(0, (0, 0))
         if self.use_w0_dense:
             w0k3_fast = os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
             w0k3_mb = int(os.environ.get("FLASHINFER_RATCHET_W0K3_MIN_BLOCKS", "0") or "0")
@@ -993,11 +1040,14 @@ class RatchetTopK:
                 deterministic=self.deterministic,
                 fast_w0k3=w0k3_fast,
                 min_blocks_override=w0k3_mb,
+                enable_jump=w0_jump,
+                jump_cert_mode=self.w0_jump_cert,
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
                 top_k, num_banks, qtile, pdl=self.pdl, deterministic=self.deterministic
             )
-            k3_w0_args = (self.w0_dense, self.waves[0], self.starts, self.ends, self.buf, self.thresholds, self.samples, self.dummy_queue, self.counts_a)
+            k3_w0_fb_args = (self.w0_dense, self.waves[0], self.starts, self.ends, self.buf, self.thresholds, self.samples, self.dummy_queue, self.counts_a)
+            k3_w0_args = (*k3_w0_fb_args, cutlass.Int32(w0_j_rcfg), cutlass.Int32(w0_j_ccfg))
         else:
             k3_w0_fn = compile_ratchet_seed_selector(
                 top_k,
@@ -1009,6 +1059,7 @@ class RatchetTopK:
                 enable_jump=w0_jump,
             )
             k3_w0_fb_fn = None
+            k3_w0_fb_args = None
             k3_w0_args = (
                 self.buf_0,
                 self.counts_0,
@@ -1019,8 +1070,8 @@ class RatchetTopK:
                 self.samples,
                 self.dummy_queue,
                 self.counts_a,
-                cutlass.Int32(self.jump_rank_cfg if w0_jump else 0),
-                cutlass.Int32(self.jump_cert_cfg if w0_jump else 0),
+                cutlass.Int32(w0_j_rcfg),
+                cutlass.Int32(w0_j_ccfg),
             )
         k3_merge_fn = compile_ratchet_seed_selector(
             top_k,
@@ -1030,6 +1081,25 @@ class RatchetTopK:
             deterministic=self.deterministic,
             has_prior_bounds=True,
             enable_jump=False,
+            prev_wave_jumped=False,
+        )
+        need_merge_prev = any(
+            (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
+            for wi in range(1, len(self.waves) - 1)
+        )
+        k3_merge_prev_fn = (
+            compile_ratchet_seed_selector(
+                top_k,
+                num_banks,
+                qtile,
+                pdl=self.pdl,
+                deterministic=self.deterministic,
+                has_prior_bounds=True,
+                enable_jump=False,
+                prev_wave_jumped=True,
+            )
+            if need_merge_prev
+            else k3_merge_fn
         )
         k3_jump_fn = (
             compile_ratchet_seed_selector(
@@ -1056,7 +1126,7 @@ class RatchetTopK:
                 enable_jump=True,
                 prev_wave_jumped=True,
             )
-            if (self.use_multijump and len(self.jump_cfgs) > 1)
+            if len(self.jump_cfgs) > 1
             else k3_jump_fn
         )
 
@@ -1129,7 +1199,7 @@ class RatchetTopK:
         ]
         if k3_w0_fb_fn is not None:
             self.stages.append(
-                ("W0_K3_fb", KernelLaunch(k3_w0_fb_fn, testing.JitArguments(*k3_w0_args), self.buf))
+                ("W0_K3_fb", KernelLaunch(k3_w0_fb_fn, testing.JitArguments(*k3_w0_fb_args), self.buf))
             )
         cc, nc = self.counts_a, self.counts_b
         for wi in range(1, len(self.waves)):
@@ -1146,7 +1216,7 @@ class RatchetTopK:
                 k3_fn = (
                     (k3_jump_prev_fn if prev_jw else k3_jump_fn)
                     if is_jw
-                    else k3_merge_fn
+                    else (k3_merge_prev_fn if prev_jw else k3_merge_fn)
                 )
                 self.stages.append((
                     f"W{wi}_K3",
