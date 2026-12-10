@@ -970,11 +970,12 @@ def test_pooled_and_paged_geometry_validation():
         PooledSelector(5, 1, 2)
     with pytest.raises(ValueError, match="pooled capacity"):
         compile_pooled_selector(512, 1, 2, arena_cols=10)
-    with pytest.raises(ValueError, match="invalid paged recovery geometry"):
-        FP8PrefillMQALogitsKernel(
-            num_heads=64, mode="recover", paged_kv=True, page_size=128, block_kv=64
-        )
-    with pytest.raises(ValueError, match="invalid paged recovery geometry"):
-        FP8PrefillMQALogitsKernel(
-            num_heads=64, mode="recover", paged_kv=True, page_size=64, block_kv=96
-        )
+    for page_size, block_kv in ((128, 64), (64, 64), (64, 96)):
+        with pytest.raises(ValueError, match="invalid paged recovery geometry"):
+            FP8PrefillMQALogitsKernel(
+                num_heads=64,
+                mode="recover",
+                paged_kv=True,
+                page_size=page_size,
+                block_kv=block_kv,
+            )

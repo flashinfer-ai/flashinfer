@@ -298,7 +298,7 @@ paged-KV decode recovery:
   optional request-level recovery queueing (`request_recovery=True`, `qblock=1`).
 - `FP8PrefillMQALogitsKernel.paged` (`kernels/selective_topk/prefill/fp8_queue_recovery.py`):
   direct FP8 recovery kernel (`mode="recover"`, `paged_kv=True`,
-  `page_size in (32, 64, 128)`, `block_kv % page_size == 0`, `next_n >= 1`)
+  `page_size in (32, 64, 128)`, `block_kv=128`, `next_n >= 1`)
   accepting a `(block_table, lengths, marks)` or chained 4-tuple
   `(block_table, lengths, marks, (row_queue, reset_counts))` metadata argument
   that retires queue headers, cleanup tickets, claim marks, and counts in-kernel
