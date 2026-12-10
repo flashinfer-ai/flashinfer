@@ -697,6 +697,18 @@ def launch_w4a16_moe(
         activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
     )
     validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
+    # Both GEMMs read the weights as compact (experts, rows, k) tensors and the
+    # alphas as dense per-expert vectors from their base pointers, so a strided
+    # view would give an expert another expert's weights or scale. The weight
+    # scale factors are left out: the MMA layout is a non-contiguous view.
+    for name, tensor in (
+        ("w1_weight", w1_weight),
+        ("w1_alpha", w1_alpha),
+        ("w2_weight", w2_weight),
+        ("w2_alpha", w2_alpha),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
     gemm1_output_size = intermediate_size * (2 if gated else 1)
     if int(w1_weight.size(1)) != gemm1_output_size:
         raise ValueError(
