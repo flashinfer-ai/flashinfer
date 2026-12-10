@@ -43,7 +43,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Optional, overload
 
 import torch
-from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.api_logging import flashinfer_api
 from flashinfer.utils import resolve_enable_pdl
 
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
@@ -311,7 +311,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
             raise RuntimeError("plan() must be called before run()")
         return config
 
-    @flashinfer_experimental_api
+    @flashinfer_api
     def run(
         self,
         q: torch.Tensor,
@@ -474,7 +474,10 @@ class QTokenKvBlockSparsePagedTSWrapper:
             Caller-owned output with Q's logical shape and the planned output
             dtype. When omitted, the wrapper retains and reuses its output.
             Must not overlap any input or workspace storage; this is not checked.
-
+        kv_scale_factors : tuple[torch.Tensor, torch.Tensor], optional
+            Optional separate NVFP4 K/V block scale factors ``(k_sf, v_sf)``
+            for non-interleaved NVFP4 caches; omit for interleaved NVFP4 or
+            non-NVFP4 dtypes.
         validate : bool, optional
             Validate tensor metadata and prepare changed bindings (default True).
             False skips the checks on runs that reuse the prepared plan;
@@ -689,7 +692,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         )
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def get_q_token_kv_block_sparse_max_workspace_size(
     max_num_tokens: int,
     max_num_requests: int,
@@ -844,7 +847,7 @@ def get_q_token_kv_block_sparse_workspace_size(
 ) -> int: ...
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def get_q_token_kv_block_sparse_workspace_size(
     *args: Any,
     block_topk: int,
@@ -908,6 +911,54 @@ def get_q_token_kv_block_sparse_workspace_size(
     one metadata row per query group; independent patterns use one per group
     and KV head. Storage-page crossings increase the number of physical
     fragments, not the number of logical candidates sorted.
+
+    Parameters
+    ----------
+    *args : Any
+        Positional arguments for either the tensor form ``(q, k_cache, block_table)``
+        or the scalar form ``(batch_size, num_qo_heads, num_kv_heads, head_dim, page_size)``.
+    block_topk : int
+        Number of selected logical sparse blocks supplied per query token.
+    max_seq_len_kv : int
+        Static maximum visible logical KV length in tokens.
+    out_dtype : torch.dtype, optional
+        Output dtype; defaults to ``q.dtype`` (tensor form) or ``q_dtype`` (scalar form).
+    qo_indptr : torch.Tensor, optional
+        Tensor-form packed query-route offsets ``[num_routes + 1]`` (Int32).
+    group_size : int, optional
+        Maximum query tokens per sparse metadata route (default 1).
+    kv_block_size : int, optional
+        Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128 (default 4).
+    split_kv : bool, optional
+        Whether automatic split-KV is enabled (default True).
+    share_pattern_across_kv_heads : bool, optional
+        Whether KV heads share one sparse pattern per query route (default True).
+    count_current_block_in_topk : bool, optional
+        Whether the query token's current block counts toward ``block_topk`` (default True).
+    q : torch.Tensor, optional
+        Tensor-form query tensor.
+    k_cache : torch.Tensor, optional
+        Tensor-form paged key cache tensor.
+    block_table : torch.Tensor, optional
+        Tensor-form page-ID table ``[B, max_pages]``.
+    batch_size : int, optional
+        Scalar-form route count (``len(qo_indptr) - 1`` for packed Q or ``B * Nq`` for fixed Q).
+    num_qo_heads : int, optional
+        Scalar-form number of query/output heads.
+    num_kv_heads : int, optional
+        Scalar-form number of key/value heads.
+    head_dim : int, optional
+        Scalar-form logical head dimension.
+    page_size : int, optional
+        Scalar-form physical KV cache storage page size in tokens.
+    device : torch.device, str, or int, optional
+        Scalar-form target CUDA device; defaults to the current CUDA device.
+    q_dtype : torch.dtype, optional
+        Scalar-form query dtype (default ``torch.float16``).
+    kv_dtype : torch.dtype, optional
+        Scalar-form key/value cache dtype (``torch.uint8`` for NVFP4); defaults to ``q_dtype``.
+    packed_query : bool, optional
+        Scalar-form packed-query mode flag (default False).
 
     Returns
     -------
@@ -1255,7 +1306,7 @@ def prepare_q_token_kv_block_sparse_attention(
     )
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     q: torch.Tensor,
     paged_kv_cache: tuple[torch.Tensor, torch.Tensor],
