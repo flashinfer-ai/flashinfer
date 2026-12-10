@@ -1,4 +1,4 @@
-"""PRQ seed decoding and SIMT contraction for small-row weight-only GEMM (A16, M <= 4)."""
+"""PRQ seed decoding and SIMT contraction for small-row weight-only GEMM."""
 
 import cuda.bindings.driver as cuda
 import cutlass
