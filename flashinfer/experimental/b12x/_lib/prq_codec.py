@@ -156,12 +156,14 @@ def seed_bytes_error(name: str, layout: str, seeds) -> str | None:
 
 def seed_words(seeds: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """``seeds.view(dtype)``, through one dense copy only when the bytes are not
-    contiguous or not aligned for the word view (address and storage offset)."""
+    contiguous or not aligned for the word view (address, storage offset and
+    the outer strides, which a size-1 dimension may leave unaligned)."""
     ratio = dtype.itemsize // seeds.element_size()
     if (
         not seeds.is_contiguous()
         or seeds.data_ptr() % dtype.itemsize
         or seeds.storage_offset() % ratio
+        or any(stride % ratio for stride in seeds.stride()[:-1])
     ):
         seeds = seeds.clone(memory_format=torch.contiguous_format)
     return seeds.view(dtype)

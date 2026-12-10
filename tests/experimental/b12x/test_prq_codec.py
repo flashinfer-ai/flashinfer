@@ -483,12 +483,19 @@ def test_codec_helpers_take_uint8_seed_bytes():
     buffer[1:] = raw.flatten()
     odd = buffer[1:].view(raw.shape)  # storage offset 1: an odd address
     transposed = raw.t().contiguous().t()  # the same bytes, not contiguous
+    # "Contiguous" with an odd stride on its size-1 dimension.
+    odd_stride = torch.zeros(raw.numel() + 1, dtype=torch.uint8).as_strided(
+        (1, *raw.shape), (raw.numel() + 1, raw.shape[1], 1)
+    )
+    odd_stride.copy_(raw[None])
+    assert odd_stride.is_contiguous() and odd_stride.stride(0) % 2
     for codec in (P1, P2):
         groups = 16 * codec.values_per_seed // 128
         scales = torch.full((4, groups), 0.5).to(torch.float8_e4m3fn)
         expected = expand_words(codec, words)
         for seeds in (raw, odd, transposed):
             assert torch.equal(expand_words(codec, seeds), expected)
+        assert torch.equal(expand_words(codec, odd_stride), expected[None])
         assert torch.equal(
             decode(codec, odd, scales, 128), decode(codec, words, scales, 128)
         )

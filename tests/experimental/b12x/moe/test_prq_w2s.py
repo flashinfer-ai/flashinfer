@@ -72,7 +72,7 @@ def _run(
     deterministic=True,
     mode="a4",
     a16_max_tokens=0,
-    bindings=None,
+    route_dtypes=None,
 ):
     from b12x.preparation import FrozenMapping, PreparedCall, require_prepared
 
@@ -108,8 +108,9 @@ def _run(
         binding = state.bind(
             scratch=scratch, a=x, topk_ids=ids, topk_weights=probs, output=output
         )
-        if bindings is not None:
-            bindings.append(binding)
+        if route_dtypes is not None:  # the dtype only: keep no scratch alive
+            route = getattr(binding, "route_output", None)
+            route_dtypes.append(None if route is None else route.dtype)
         return PreparedCall(
             run=binding.run, output=output, owners=(scratch, binding, experts)
         )
@@ -1122,17 +1123,16 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
     args = ((e, h, i), topk, act, x, ids, probs, config, deterministic, mode)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as s:
         cutoff = 8 if path == "hybrid" else 0
-        bindings = {k: [] for k in cases}
+        dtypes = {k: [] for k in cases}
         out = {
-            k: _run(moe, s, source, w, *args, cutoff, bindings[k]).float()
+            k: _run(moe, s, source, w, *args, cutoff, dtypes[k]).float()
             for k, w in cases.items()
         }
     if path == "w2s":
         out["folded"] = out["none"] * 2
     if path == "nondet":  # every case ran the dynamic M1 FP32 atomic route sum
-        for case_bindings in bindings.values():
-            assert case_bindings
-            assert all(b.route_output.dtype == torch.float32 for b in case_bindings)
+        for case_dtypes in dtypes.values():
+            assert case_dtypes and set(case_dtypes) == {torch.float32}
 
     def rel(a, b):
         return ((out[a] - out[b]).norm() / out[b].norm()).item()
