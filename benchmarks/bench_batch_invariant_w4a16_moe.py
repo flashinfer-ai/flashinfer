@@ -91,6 +91,12 @@ def main():
     p.add_argument("--repeat", type=int, default=30, help="replays per ABBA block")
     p.add_argument("--raw", help="write every replay's time (JSON lines) to this file")
     a = p.parse_args()
+    if min(a.tokens) < 1:
+        p.error(f"--tokens {a.tokens} must all be positive")
+    if a.repeat < 1:
+        p.error(
+            f"--repeat {a.repeat} must be positive (the median of each block's replays)"
+        )
     if not all(1 <= a.top_k <= E for E in a.experts):
         p.error(
             f"--top-k {a.top_k} must be in [1, E] for every --experts value {a.experts}"

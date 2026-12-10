@@ -41,7 +41,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from ....batch_invariant import jit
 from ....gemm.batch_invariant.blocks.operands import ACC_DTYPE, BAR_TMEM_ALLOC
-from ....gemm.batch_invariant.generator import Knobs
+from ....gemm.batch_invariant.generator import RASTERS, Knobs
 from .. import pdl
 from .epilogue import BAR_EPI_JOIN, GroupedEpilogueBlock
 from .scheduler import MAX_E, GroupScheduler, build_group_tables
@@ -125,6 +125,10 @@ def w4a16_knobs(token_tile: int, raster: str = "m") -> Knobs:
         raise ValueError(
             f"the W4A16 swapped body takes the token tiles {W4A16_TOKEN_TILES}, not {token_tile}"
         )
+    if raster not in RASTERS:
+        raise ValueError(
+            f"the W4A16 swapped body takes the rasters {RASTERS}, not {raster!r}"
+        )
     return Knobs(
         (W4A16_WEIGHT_TILE, token_tile), (1, 1), False, True, raster, 1, swap_ab=True
     )
@@ -138,6 +142,7 @@ def is_w4a16_record(knobs: Knobs) -> bool:
         knobs.swap_ab
         and knobs.tile_m == W4A16_WEIGHT_TILE
         and knobs.tile_n in W4A16_TOKEN_TILES
+        and knobs.raster_along in RASTERS
         and knobs.cluster_shape_mn == (1, 1)
         and not knobs.use_2cta_instrs
         and knobs.swizzle_size == 1

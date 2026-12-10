@@ -87,12 +87,14 @@ def scales_ktile_major(sf: torch.Tensor) -> torch.Tensor:
 
 def scales_row_major(st: torch.Tensor) -> torch.Tensor:
     """The inverse of :func:`scales_ktile_major`: ``[E, K / 128, N]`` int32 -> ``sf [E, N, K / 32]`` uint8 (a copy, no
-    arithmetic)."""
+    arithmetic: always a fresh tensor, also at one k-tile, where the permutation keeps ``st``'s layout and ``reshape``
+    would return a view of it)."""
     E, KT, N = st.shape
     return (
         st.contiguous()
         .view(torch.uint8)
         .view(E, KT, N, 4)
         .permute(0, 2, 1, 3)
-        .reshape(E, N, 4 * KT)
+        .clone(memory_format=torch.contiguous_format)
+        .view(E, N, 4 * KT)
     )

@@ -941,7 +941,10 @@ def test_unsupported_shapes_and_flags_are_refused():
     from flashinfer.fused_moe import QuantConfig, SwiGLU
     from flashinfer.fused_moe.layer import NoEligibleBackend
     from flashinfer.fused_moe.api import QuantFormat
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
+        fused_moe_w4a16,
+        grouped_gemm_w4a16,
+    )
     from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import w4a16_knobs
     from flashinfer.fused_moe.batch_invariant.reference_w4a16 import scales_ktile_major
     from flashinfer.gemm.batch_invariant.generator import Knobs
@@ -988,6 +991,24 @@ def test_unsupported_shapes_and_flags_are_refused():
         grouped_gemm_w4a16(
             a, w4, None, cnt, w4a16_knobs(8), sft=sft_odd.view(sft.shape).copy_(sft)
         )
+    # the fused entry's x one element past a 16-byte boundary (row-major, aligned rows): refused before the gather
+    w = _weights(256, 256, 2, g)
+    ids = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+    wts = torch.ones(1, 1, dtype=torch.float32, device="cuda")
+    x_odd = torch.empty(257, dtype=torch.bfloat16, device="cuda")[1:].view(1, 256)
+    with pytest.raises(ValueError, match="x must start at a 16-byte-aligned"):
+        fused_moe_w4a16(x_odd, ids, wts, w)
+    # the same x through the layer: the pack refuses it before any kernel
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    from flashinfer.fused_moe import MoEActivationPack, RoutingInputMode
+
+    layer, W, *_ = _w4_logits_case(1, 1, 256, 128, 2, seed=3)
+    pre = MoEActivationPack(
+        x_odd, None, topk_ids=ids, topk_weights=wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+    )  # fmt: skip
+    with pytest.raises(BatchInvariantUnsupportedError, match="16 bytes"):
+        layer(pre, W)
 
 
 def _w4_logits_case(T, k, H, I, E, seed):

@@ -72,7 +72,10 @@ def test_scale_layout_copies_an_odd_offset_view():
     st = scales_ktile_major(sf)
     assert st.storage_offset() == 0 and st.data_ptr() % 16 == 0
     assert st.untyped_storage().data_ptr() != sf.untyped_storage().data_ptr()
-    assert torch.equal(scales_row_major(st), sf)
+    back = scales_row_major(st)
+    assert torch.equal(back, sf)
+    # and back: a copy too, not a view of the k-tile-major words
+    assert back.untyped_storage().data_ptr() != st.untyped_storage().data_ptr()
 
 
 def test_from_quantized_refuses_a_weight_at_an_unaligned_base():
@@ -171,6 +174,13 @@ def test_record_space_is_the_shipped_token_tiles():
             w4a16_knobs(tn)
         with pytest.raises(ValueError, match="token tiles"):
             w4a16_record(k)
+    # a raster outside the record space ("m", "n") is no W4A16 record either
+    with pytest.raises(ValueError, match="rasters"):
+        w4a16_knobs(16, raster="x")
+    k = Knobs((128, 16), (1, 1), False, True, "x", 1, swap_ab=True)
+    assert not is_w4a16_record(k)
+    with pytest.raises(ValueError, match="rasters"):
+        w4a16_record(k)
 
 
 def test_a_k_block_is_not_part_of_a_w4a16_record():

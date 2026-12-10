@@ -496,6 +496,7 @@ def fused_moe_w4a16(
         8,
         "bf16",
     )
+    _check_base("fused_moe_w4a16", x=x)  # the gather's 16-byte vector loads
     E, I = w.num_experts, w.intermediate_size
     if config1 is None or config2 is None:
         # the decoding swapped body at every token count: the token tile grows with the rows per expert, the weights stay

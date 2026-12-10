@@ -79,6 +79,18 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
                 "the row-major UE8M0 weight scales of prepare_weights / prepare_quantized_weights (the flag unset or False)",
             )
 
+    def _act_tensors(self, act) -> List[torch.Tensor]:
+        """The bf16 rows, refused at a storage offset that is not a multiple of 16 bytes (the gather's vector loads), as
+        ``fused_moe_w4a16`` refuses them (the mxfp8 and fp4 runners' rule)."""
+        xs = super()._act_tensors(act)
+        if xs[0].data_ptr() % 16:
+            raise unsupported(
+                self.CLASS,
+                "hidden_states_q at a storage offset that is not a multiple of 16 bytes",
+                "16-byte aligned rows (the gather's vector loads)",
+            )
+        return xs
+
     def _read_weights(self, view):
         w, ticket = _names.kept_weights(view, CLASS)
         if w is not None:
