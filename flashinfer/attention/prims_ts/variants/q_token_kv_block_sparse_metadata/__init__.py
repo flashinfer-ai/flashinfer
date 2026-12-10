@@ -44,6 +44,10 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, overload
 
 import torch
 from flashinfer.api_logging import flashinfer_api
+from flashinfer.trace.templates.attention import (
+    prims_ts_q_token_kv_block_sparse_trace_dispatch,
+    prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch,
+)
 from flashinfer.utils import resolve_enable_pdl
 
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
@@ -94,13 +98,16 @@ class QTokenKvBlockSparsePagedTSWrapper:
     inputs and across CUDA-graph replays.
     """
 
+    @flashinfer_api
     def __init__(self) -> None:
+        """Initialize an unplanned QToken-KvBlock-Sparse-Attention wrapper."""
         self.config: Optional[PlanConfig] = None
         self.prepared_plan: Optional[SparsePlan] = None
         self.prepared_key: Optional[tuple[object, ...]] = None
         self.default_out: Optional[torch.Tensor] = None
         self.plan_lock = threading.Lock()
 
+    @flashinfer_api
     def plan(
         self,
         batch_size: int,
@@ -197,6 +204,58 @@ class QTokenKvBlockSparsePagedTSWrapper:
         honoured where the selected attention launch supports PDL; split
         launches with fused or cluster reduction use plain stream ordering.
         It does not change the workspace size.
+
+        Parameters
+        ----------
+        batch_size : int
+            Number of query routes (``len(qo_indptr) - 1`` for packed Q or
+            ``B * Nq`` for fixed Q).
+        num_qo_heads : int
+            Number of query/output heads.
+        num_kv_heads : int
+            Number of key/value heads.
+        head_dim : int
+            Logical head dimension.
+        kv_block_size : int
+            Indexer sparse K/V block size in tokens (4, 8, 16, 32, 64, or 128).
+        page_size : int
+            Physical KV cache storage page size in tokens.
+        block_topk : int
+            Number of selected logical sparse blocks per query token.
+        max_seq_len_kv : int
+            Static maximum visible logical KV length in tokens.
+        device : torch.device, str, or int
+            Target CUDA device.
+        workspace_buffer : torch.Tensor
+            Caller-owned zero-initialized uint8/int8 workspace tensor.
+        group_size : int, optional
+            Maximum query tokens per sparse metadata route (default 1).
+        packed_query : bool, optional
+            Whether ``run()`` consumes packed 3D ``[total_q, Hq, D]`` Q with
+            ``qo_indptr`` (default False, fixed 5D ``[B, Nq, G, Hq, D]`` Q).
+        split_kv : bool, optional
+            Permit automatic split-KV fanout (default True).
+        share_pattern_across_kv_heads : bool, optional
+            Share one top-k selection per query across all KV heads (default True).
+        count_current_block_in_topk : bool, optional
+            Count the query's current block toward ``block_topk`` (default True).
+        balanced_scheduler : bool, optional
+            Enable longest-first CLC route scheduling on persistent launches
+            (default ``None`` for automatic heuristic).
+        mask_type : Literal["causal"], optional
+            Attention mask type; currently ``"causal"`` only.
+        q_dtype : torch.dtype, optional
+            Query tensor dtype (default ``torch.float16``).
+        kv_dtype : torch.dtype, optional
+            KV cache dtype (``torch.uint8`` for NVFP4); defaults to ``q_dtype``.
+        out_dtype : torch.dtype, optional
+            Output tensor dtype; defaults to ``q_dtype``.
+        sm_scale : float or torch.Tensor, optional
+            Softmax scale in natural units (host float or CUDA FP32 scalar tensor).
+        v_scale : float or torch.Tensor, optional
+            Value-cache dequantization scale (default 1.0).
+        enable_pdl : bool, optional
+            Enable programmatic dependent launch when supported (default ``None``).
         """
 
         from ...common.tensors import resolve_cuda_device, validate_runtime_device
@@ -311,7 +370,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
             raise RuntimeError("plan() must be called before run()")
         return config
 
-    @flashinfer_api
+    @flashinfer_api(trace=prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch)
     def run(
         self,
         q: torch.Tensor,
@@ -1306,7 +1365,7 @@ def prepare_q_token_kv_block_sparse_attention(
     )
 
 
-@flashinfer_api
+@flashinfer_api(trace=prims_ts_q_token_kv_block_sparse_trace_dispatch)
 def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     q: torch.Tensor,
     paged_kv_cache: tuple[torch.Tensor, torch.Tensor],

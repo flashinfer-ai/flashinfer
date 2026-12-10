@@ -175,10 +175,38 @@ _PRIMS_TS_LAZY_EXPORTS = frozenset(
 # ``name -> (module, attribute)``.  ``module`` is resolved relative to this
 # package when it starts with ``.``; an ``attribute`` of ``None`` binds the
 # module itself.  Packages whose backend sits under ``flashinfer.experimental``
-# add their top-level names here, so that importing ``flashinfer`` does not
-# import the experimental tree.
+# or optional/heavier subpackages (such as graduated PrimTS attention) add
+# their top-level names here so ``import flashinfer`` stays lightweight.
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     **{name: (".fused_moe", name) for name in sorted(_PRIMS_TS_LAZY_EXPORTS)},
+    "QTokenKvBlockSparsePagedTSWrapper": (
+        ".attention.prims_ts",
+        "QTokenKvBlockSparsePagedTSWrapper",
+    ),
+    "get_q_token_kv_block_sparse_max_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_max_workspace_size",
+    ),
+    "get_q_token_kv_block_sparse_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_workspace_size",
+    ),
+    "make_q_token_kv_block_sparse_qo_indptr": (
+        ".attention.prims_ts",
+        "make_q_token_kv_block_sparse_qo_indptr",
+    ),
+    "q_token_kv_block_sparse_attention_with_paged_kv_cache": (
+        ".attention.prims_ts",
+        "q_token_kv_block_sparse_attention_with_paged_kv_cache",
+    ),
+    "suggest_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "suggest_q_token_kv_block_sparse_group_size",
+    ),
+    "validate_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "validate_q_token_kv_block_sparse_group_size",
+    ),
 }
 
 

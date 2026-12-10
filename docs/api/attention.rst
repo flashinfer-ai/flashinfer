@@ -14,9 +14,10 @@ reduction are automatic implementation details; there are no public tuning
 knobs.
 
 See the `PrimTS guide index <https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/attention/prims_ts/README.md>`_
-for the public entry points, supported contracts, and examples. Current accuracy
-and performance signoff is on SM100a/B200; SM103a/B300 is architecture-gated
-but not yet signoff-qualified.
+for the public entry points, supported contracts, and examples. For the
+remaining experimental PrimTS families, current accuracy and performance
+signoff is on SM100a/B200; SM103a/B300 is architecture-gated but not yet
+signoff-qualified.
 
 Calling the remaining experimental PrimTS APIs is an explicit opt-in and emits
 an ``ExperimentalWarning`` once per decorated function. They provide no API

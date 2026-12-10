@@ -509,7 +509,12 @@ def _prims_ts_trace_scale_values(kwargs, names, *, bound):
     """Resolve scale bindings without inspecting device-resident values."""
     from flashinfer.attention.prims_ts.common.scales import normalize_scale
 
-    state = getattr(kwargs.get("self"), "plan_state", None) if bound else None
+    wrapper = kwargs.get("self") if bound else None
+    state = (
+        (getattr(wrapper, "plan_state", None) or getattr(wrapper, "config", None))
+        if bound
+        else None
+    )
     device = getattr(state, "device", None)
     if device is None:
         query = kwargs.get("q", kwargs.get("query"))
@@ -2036,6 +2041,486 @@ def prims_ts_decode_wrapper_trace_dispatch(**kwargs):
 
 prims_ts_decode_wrapper_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
     _PRIMS_TS_DECODE_WRAPPER_TRACE_EXAMPLES.values(), bound=True
+)
+
+
+_Q_TOKEN_DTYPE_TAGS = {
+    torch.bfloat16: ("bf16", "bfloat16"),
+    torch.float16: ("fp16", "float16"),
+    torch.float8_e4m3fn: ("fp8", "float8_e4m3fn"),
+}
+
+_Q_TOKEN_KV_ABI_DTYPE = {
+    "bf16": "bfloat16",
+    "fp16": "float16",
+    "fp8": "float8_e4m3fn",
+    "nvfp4": "uint8",
+    "nvfp4_interleaved": "uint8",
+}
+
+_Q_TOKEN_Q_TAG_DTYPE = {
+    "bf16": "bfloat16",
+    "fp16": "float16",
+    "fp8": "float8_e4m3fn",
+}
+
+
+def _q_token_kv_block_sparse_dtypes(
+    kwargs, plan_config=None
+) -> tuple[str, str, str | None]:
+    """Return ``(q_tag, kv_abi, explicit_out_dtype)`` identifying the runtime ABI."""
+
+    query = kwargs.get("q")
+    q_dtype = getattr(query, "dtype", None) or getattr(plan_config, "q_dtype", None)
+    q_tag, _ = _Q_TOKEN_DTYPE_TAGS.get(q_dtype, ("bf16", "bfloat16"))
+
+    cache = kwargs.get("paged_kv_cache")
+    k_cache = cache[0] if isinstance(cache, (tuple, list)) and cache else None
+    kv_dtype = getattr(k_cache, "dtype", None) or getattr(plan_config, "kv_dtype", None)
+    if kv_dtype is None:
+        kv_dtype = q_dtype
+
+    if kv_dtype == torch.uint8:
+        kv_scale_factors = kwargs.get("kv_scale_factors")
+        if kv_scale_factors is not None or (
+            isinstance(query, torch.Tensor)
+            and isinstance(k_cache, torch.Tensor)
+            and k_cache.shape[-1] * 2 == query.shape[-1]
+        ):
+            kv_abi = "nvfp4"
+        else:
+            kv_abi = "nvfp4_interleaved"
+    else:
+        kv_abi, _ = _Q_TOKEN_DTYPE_TAGS.get(kv_dtype, ("bf16", "bfloat16"))
+
+    out = kwargs.get("out")
+    requested_out_dtype = kwargs.get("out_dtype")
+    if isinstance(out, torch.Tensor):
+        out_dtype = out.dtype
+    elif isinstance(requested_out_dtype, torch.dtype):
+        out_dtype = requested_out_dtype
+    elif isinstance(getattr(plan_config, "out_dtype", None), torch.dtype):
+        out_dtype = plan_config.out_dtype
+    else:
+        out_dtype = q_dtype
+
+    explicit_out_dtype: str | None = None
+    if (
+        out_dtype is not None
+        and q_dtype is not None
+        and out_dtype != q_dtype
+        and out_dtype in (torch.float16, torch.bfloat16)
+    ):
+        explicit_out_dtype = str(out_dtype).removeprefix("torch.")
+    return q_tag, kv_abi, explicit_out_dtype
+
+
+@lru_cache(maxsize=None)
+def _make_prims_ts_q_token_kv_block_sparse_trace(
+    *,
+    bound: bool,
+    packed: bool,
+    shared_pattern: bool,
+    q_tag: str,
+    kv_abi: str,
+    out_dtype: str | None,
+    use_seq_lens: bool = False,
+    kv_block_size: int = 4,
+    max_seq_len_kv: int = 1,
+    planned_group_size: int = 1,
+    split_kv: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> TraceTemplate:
+    separate_nvfp4 = kv_abi == "nvfp4"
+    interleaved_nvfp4 = kv_abi == "nvfp4_interleaved"
+    q_dtype_str = _Q_TOKEN_Q_TAG_DTYPE[q_tag]
+    kv_dtype_str = _Q_TOKEN_KV_ABI_DTYPE[kv_abi]
+
+    axes: dict[str, Const | Var] = {
+        "num_qo_heads": Const(abbrev="h"),
+        "num_kv_heads": Const(abbrev="kv"),
+        "head_dim": Const(abbrev="d"),
+        "num_pages": Var(description="Total number of allocated physical KV pages."),
+        "page_size": Const(abbrev="ps"),
+        "kv_storage_head_dim": Const(
+            abbrev="",
+            description=(
+                "Stored K/V width; head_dim for native, head_dim // 2 for "
+                "separate-scale NVFP4, head_dim // 2 + head_dim // 16 for "
+                "interleaved NVFP4."
+            ),
+        ),
+        "num_requests": Var(description="Number of requests in block_table."),
+        "max_pages_per_seq": Var(description="Fixed page-table column capacity."),
+        "block_topk": Const(
+            abbrev="topk",
+            description="Selected logical sparse KV blocks per query token.",
+        ),
+        "total_q": Var(description="Total flattened query tokens."),
+    }
+    if separate_nvfp4:
+        axes["kv_scale_groups"] = Var(
+            description="NVFP4 scale groups; one per 16 logical values."
+        )
+
+    if packed:
+        axes["len_qo_indptr"] = Var(description="Packed route offsets length.")
+        q_shape = ["total_q", "num_qo_heads", "head_dim"]
+    else:
+        axes["batch_size"] = Var(description="Number of requests in fixed-Q batch.")
+        axes["num_query_groups"] = Var(description="Query groups per request.")
+        axes["group_size"] = Const(
+            abbrev="g", description="Query tokens per sparse route."
+        )
+        q_shape = [
+            "batch_size",
+            "num_query_groups",
+            "group_size",
+            "num_qo_heads",
+            "head_dim",
+        ]
+
+    # Both packed and fixed-Q runtime contracts consume flattened per-token
+    # indexer and token-metadata tensors of leading extent total_q.
+    indexer_shape = (
+        ["total_q", "block_topk"]
+        if shared_pattern
+        else ["total_q", "num_kv_heads", "block_topk"]
+    )
+
+    if bound:
+        axes["kv_block_size"] = Const(
+            abbrev="kb",
+            value=kv_block_size,
+            description="Planned logical sparse K/V block size in tokens.",
+        )
+        axes["max_seq_len_kv"] = Const(
+            abbrev="maxk",
+            value=max_seq_len_kv,
+            description="Static maximum visible logical KV length.",
+        )
+        if packed:
+            axes["group_size"] = Const(
+                abbrev="g",
+                value=planned_group_size,
+                description="Maximum query tokens per planned packed route.",
+            )
+
+    inputs: dict[str, Tensor | Scalar] = {
+        "q": Tensor(q_shape, dtype=q_dtype_str),
+        "k_cache": Tensor(
+            ["num_pages", "num_kv_heads", "page_size", "kv_storage_head_dim"],
+            dtype=kv_dtype_str,
+            param="paged_kv_cache",
+            tuple_idx=0,
+        ),
+        "v_cache": Tensor(
+            ["num_pages", "num_kv_heads", "page_size", "kv_storage_head_dim"],
+            dtype=kv_dtype_str,
+            param="paged_kv_cache",
+            tuple_idx=1,
+        ),
+    }
+    if separate_nvfp4:
+        inputs["k_sf_cache"] = Tensor(
+            ["num_pages", "num_kv_heads", "page_size", "kv_scale_groups"],
+            dtype="float8_e4m3fn",
+            param="kv_scale_factors",
+            tuple_idx=0,
+        )
+        inputs["v_sf_cache"] = Tensor(
+            ["num_pages", "num_kv_heads", "page_size", "kv_scale_groups"],
+            dtype="float8_e4m3fn",
+            param="kv_scale_factors",
+            tuple_idx=1,
+        )
+
+    inputs["block_table"] = Tensor(["num_requests", "max_pages_per_seq"], dtype="int32")
+    inputs["indexer_block_ids"] = Tensor(indexer_shape, dtype="int32")
+    if packed or not use_seq_lens:
+        inputs["token_to_request"] = Tensor(["total_q"], dtype="int32")
+        inputs["query_positions"] = Tensor(["total_q"])
+    else:
+        inputs["seq_lens"] = Tensor(["batch_size"])
+    if packed:
+        inputs["qo_indptr"] = Tensor(["len_qo_indptr"], dtype="int32")
+    inputs["sm_scale"] = Scalar("float32", optional=True)
+    inputs["v_scale"] = Scalar("float32", optional=True)
+    if bound:
+        inputs["validate"] = Scalar(
+            "bool",
+            optional=True,
+            description="Whether to validate per-run tensors and metadata.",
+        )
+    else:
+        inputs.update(
+            {
+                "max_seq_len_kv": Scalar("int32"),
+                "group_size": Scalar("int32", optional=True),
+                "kv_block_size": Scalar("int32", optional=True),
+                "mask_type": Scalar("string", optional=True),
+                "split_kv": Scalar("bool", optional=True),
+                "share_pattern_across_kv_heads": Scalar("bool", optional=True),
+                "count_current_block_in_topk": Scalar("bool", optional=True),
+                "enable_pdl": Scalar("bool", optional=True),
+            }
+        )
+
+    constraints = [
+        "head_dim in (64, 128, 192, 256)",
+        "num_qo_heads % num_kv_heads == 0",
+        "page_size > 0",
+        "page_size % 4 == 0",
+        "block_topk > 0",
+    ]
+    if separate_nvfp4:
+        constraints.append("kv_storage_head_dim * 2 == head_dim")
+        constraints.append("kv_scale_groups * 16 == head_dim")
+    elif interleaved_nvfp4:
+        constraints.append("kv_storage_head_dim == head_dim // 2 + head_dim // 16")
+    else:
+        constraints.append("kv_storage_head_dim == head_dim")
+    if bound:
+        constraints.append("kv_block_size in (4, 8, 16, 32, 64, 128)")
+        constraints.append("max_seq_len_kv > 0")
+    else:
+        constraints.append(
+            "kv_block_size is None or kv_block_size in (4, 8, 16, 32, 64, 128)"
+        )
+        constraints.append("mask_type is None or mask_type == 'causal'")
+    if packed:
+        constraints.append("len_qo_indptr >= 2")
+    else:
+        constraints.append("total_q == batch_size * num_query_groups * group_size")
+
+    q_layout_tag = (
+        "packed" if packed else ("fixed_seq_lens" if use_seq_lens else "fixed")
+    )
+    pat_tag = "shared" if shared_pattern else "per_head"
+    abi_tag = f"{q_tag}_q_{kv_abi}_kv"
+    out_tag = f"_{out_dtype}" if out_dtype else ""
+    split_tag = "_no_split" if (bound and not split_kv) else ""
+    cur_tag = "_excl_cur" if (bound and not count_current_block_in_topk) else ""
+    prefix = (
+        f"prims_ts_q_token_kv_block_sparse_{'wrapper_' if bound else ''}"
+        f"{q_layout_tag}_{pat_tag}_{abi_tag}{out_tag}{split_tag}{cur_tag}"
+    )
+    return TraceTemplate(
+        op_type="q_token_kv_block_sparse",
+        name_prefix=prefix,
+        description=(
+            "PrimTS QToken-KvBlock-Sparse-Attention over an HND paged KV cache "
+            "with per-query logical block indices and a dense physical page table."
+        ),
+        axes=axes,
+        inputs=inputs,
+        outputs={
+            "output": Tensor(
+                q_shape,
+                dtype=out_dtype,
+                dtype_from=None if out_dtype else "q",
+                param="out",
+            )
+        },
+        constraints=constraints,
+        tags=[
+            f"q-layout:{'packed' if packed else 'fixed'}",
+            "backend:prims-ts",
+            "sparse:q-token-kv-block",
+            f"pattern-heads:{pat_tag}",
+            f"kv-abi:{kv_abi}",
+            "kv-cache:paged",
+        ],
+    )
+
+
+# Finite representative examples support trace discovery and schema tests;
+# live dispatch synthesizes exact templates for all runtime Q/KV ABIs and plans.
+_PRIMS_TS_Q_TOKEN_EXAMPLE_ABIS = (
+    ("bf16", "bf16", None),
+    ("fp8", "fp8", "bfloat16"),
+    ("bf16", "nvfp4", None),
+    ("bf16", "nvfp4_interleaved", None),
+)
+
+_PRIMS_TS_Q_TOKEN_ONE_SHOT_TRACE_EXAMPLES = [
+    _make_prims_ts_q_token_kv_block_sparse_trace(
+        bound=False,
+        packed=packed,
+        shared_pattern=shared_pattern,
+        q_tag=q_tag,
+        kv_abi=kv_abi,
+        out_dtype=out_dtype,
+        use_seq_lens=use_seq_lens,
+    )
+    for packed, use_seq_lens in ((True, False), (False, False), (False, True))
+    for shared_pattern in (True, False)
+    for q_tag, kv_abi, out_dtype in _PRIMS_TS_Q_TOKEN_EXAMPLE_ABIS
+]
+
+
+def _validate_q_token_trace_inputs(
+    kwargs: dict[str, object], *, packed: bool, kv_abi: str, api_name: str
+) -> bool:
+    """Validate QToken routing and NVFP4 scale-factor contracts before tracing.
+
+    Returns ``use_seq_lens`` (``True`` only for fixed-Q ``seq_lens`` routing).
+    Rejecting incomplete or conflicting inputs here prevents ``FLASHINFER_TRACE_DUMP``
+    from persisting malformed definitions under valid trace names.
+    """
+    seq_lens = kwargs.get("seq_lens")
+    token_to_request = kwargs.get("token_to_request")
+    query_positions = kwargs.get("query_positions")
+    has_explicit_meta = token_to_request is not None or query_positions is not None
+
+    if packed:
+        if seq_lens is not None:
+            raise ValueError(
+                f"Tracing {api_name} in packed mode requires seq_lens=None"
+            )
+        use_seq_lens = False
+    else:
+        if seq_lens is not None and has_explicit_meta:
+            raise ValueError(
+                f"Tracing {api_name} cannot mix seq_lens with token_to_request/query_positions"
+            )
+        use_seq_lens = seq_lens is not None
+
+    required_tensors = (
+        "q",
+        "block_table",
+        "indexer_block_ids",
+        *(("qo_indptr",) if packed else ()),
+        *(("seq_lens",) if use_seq_lens else ("token_to_request", "query_positions")),
+    )
+    missing = [
+        name
+        for name in required_tensors
+        if not isinstance(kwargs.get(name), torch.Tensor)
+    ]
+    if missing:
+        raise ValueError(
+            f"Tracing {api_name} requires tensor argument(s): {', '.join(missing)}"
+        )
+
+    kv_scale_factors = kwargs.get("kv_scale_factors")
+    if kv_abi == "nvfp4":
+        if (
+            not isinstance(kv_scale_factors, (tuple, list))
+            or len(kv_scale_factors) != 2
+            or not all(
+                isinstance(t, torch.Tensor) and t.dtype == torch.float8_e4m3fn
+                for t in kv_scale_factors
+            )
+        ):
+            raise ValueError(
+                f"Tracing {api_name} with separate-scale NVFP4 requires "
+                "kv_scale_factors=(k_sf, v_sf) as float8_e4m3fn tensors"
+            )
+    elif kv_scale_factors is not None:
+        raise ValueError(
+            f"Tracing {api_name} with kv_abi={kv_abi!r} requires kv_scale_factors=None"
+        )
+    return use_seq_lens
+
+
+def prims_ts_q_token_kv_block_sparse_trace_dispatch(**kwargs):
+    """Select the one-shot QToken-KvBlock-Sparse-Attention trace template."""
+
+    packed = kwargs.get("qo_indptr") is not None
+    shared_pattern = bool(kwargs.get("share_pattern_across_kv_heads", True))
+    q_tag, kv_abi, out_dtype = _q_token_kv_block_sparse_dtypes(kwargs)
+    use_seq_lens = _validate_q_token_trace_inputs(
+        kwargs,
+        packed=packed,
+        kv_abi=kv_abi,
+        api_name="q_token_kv_block_sparse_attention_with_paged_kv_cache",
+    )
+    base = _make_prims_ts_q_token_kv_block_sparse_trace(
+        bound=False,
+        packed=packed,
+        shared_pattern=shared_pattern,
+        q_tag=q_tag,
+        kv_abi=kv_abi,
+        out_dtype=out_dtype,
+        use_seq_lens=use_seq_lens,
+    )
+    return _prims_ts_scale_trace(
+        base, kwargs, names=("sm_scale", "v_scale"), bound=False
+    )
+
+
+prims_ts_q_token_kv_block_sparse_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    _prims_ts_scale_trace_templates(
+        _PRIMS_TS_Q_TOKEN_ONE_SHOT_TRACE_EXAMPLES,
+        names=("sm_scale", "v_scale"),
+        bound=False,
+    )
+)
+
+
+_PRIMS_TS_Q_TOKEN_WRAPPER_TRACE_EXAMPLES = [
+    _make_prims_ts_q_token_kv_block_sparse_trace(
+        bound=True,
+        packed=packed,
+        shared_pattern=shared_pattern,
+        q_tag=q_tag,
+        kv_abi=kv_abi,
+        out_dtype=out_dtype,
+        use_seq_lens=use_seq_lens,
+    )
+    for packed, use_seq_lens in ((True, False), (False, False), (False, True))
+    for shared_pattern in (True, False)
+    for q_tag, kv_abi, out_dtype in _PRIMS_TS_Q_TOKEN_EXAMPLE_ABIS
+]
+
+
+def prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch(**kwargs):
+    """Synthesize the exact trace template for a planned QToken wrapper."""
+
+    wrapper = kwargs.get("self")
+    if wrapper is None:
+        raise ValueError(
+            "Tracing QTokenKvBlockSparsePagedTSWrapper.run requires the live "
+            "wrapper's plan config. Use flashinfer.fi_trace(wrapper.run, ...) "
+            "instead of wrapper.run.fi_trace(...)."
+        )
+    config = getattr(wrapper, "config", None)
+    if config is None:
+        raise RuntimeError("plan() must be called before run()")
+    packed = bool(config.packed_query)
+    q_tag, kv_abi, out_dtype = _q_token_kv_block_sparse_dtypes(kwargs, config)
+    use_seq_lens = _validate_q_token_trace_inputs(
+        kwargs,
+        packed=packed,
+        kv_abi=kv_abi,
+        api_name="QTokenKvBlockSparsePagedTSWrapper.run",
+    )
+    base = _make_prims_ts_q_token_kv_block_sparse_trace(
+        bound=True,
+        packed=packed,
+        shared_pattern=bool(config.share_pattern_across_kv_heads),
+        q_tag=q_tag,
+        kv_abi=kv_abi,
+        out_dtype=out_dtype,
+        use_seq_lens=use_seq_lens,
+        kv_block_size=int(config.kv_block_size),
+        max_seq_len_kv=int(config.max_seq_len_kv),
+        planned_group_size=int(config.group_size),
+        split_kv=bool(config.split_kv),
+        count_current_block_in_topk=bool(config.count_current_block_in_topk),
+    )
+    return _prims_ts_scale_trace(
+        base, kwargs, names=("sm_scale", "v_scale"), bound=True
+    )
+
+
+prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    _prims_ts_scale_trace_templates(
+        _PRIMS_TS_Q_TOKEN_WRAPPER_TRACE_EXAMPLES,
+        names=("sm_scale", "v_scale"),
+        bound=True,
+    )
 )
 
 
